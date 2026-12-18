@@ -1,0 +1,174 @@
+use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+use poimen_domain::session::SessionId;
+use poimen_protocol::StateInfo;
+use poimen_protocol::holder::{
+    SCREEN_FLAG_BOLD, ScreenColor, ScreenRow, ScreenRun, ScreenSnapshot,
+};
+use poimen_tui::focus::{Action, FocusMode, InputRouter};
+use poimen_tui::layout::{SessionSummary, ViewState, render};
+use ratatui::Terminal;
+use ratatui::backend::TestBackend;
+
+fn key(code: KeyCode, modifiers: KeyModifiers) -> KeyEvent {
+    KeyEvent::new(code, modifiers)
+}
+
+fn sample_state(ascii_only: bool) -> ViewState {
+    ViewState {
+        host_label: "workstation".to_string(),
+        sessions: vec![
+            SessionSummary {
+                id: SessionId::new(1),
+                state: StateInfo::Running,
+                attached_clients: 1,
+                child_pid: Some(4242),
+            },
+            SessionSummary {
+                id: SessionId::new(2),
+                state: StateInfo::Running,
+                attached_clients: 0,
+                child_pid: Some(4300),
+            },
+        ],
+        selected: 0,
+        focus: FocusMode::Pty,
+        prefix_armed: false,
+        sidebar_open: true,
+        screen: Some(ScreenSnapshot {
+            seq: 5,
+            output_offset: 256,
+            rows: 20,
+            cols: 60,
+            cursor_row: 1,
+            cursor_col: 10,
+            cursor_visible: true,
+            alt_screen: false,
+            lines: vec![
+                ScreenRow {
+                    runs: vec![
+                        ScreenRun {
+                            text: "$ ".into(),
+                            fg: ScreenColor::Rgb {
+                                r: 80,
+                                g: 200,
+                                b: 120,
+                            },
+                            bg: ScreenColor::Default,
+                            flags: SCREEN_FLAG_BOLD,
+                        },
+                        ScreenRun {
+                            text: "echo alive".into(),
+                            fg: ScreenColor::Default,
+                            bg: ScreenColor::Default,
+                            flags: 0,
+                        },
+                    ],
+                },
+                ScreenRow {
+                    runs: vec![ScreenRun {
+                        text: "alive".into(),
+                        fg: ScreenColor::Default,
+                        bg: ScreenColor::Default,
+                        flags: 0,
+                    }],
+                },
+            ],
+        }),
+        status_message: None,
+        ascii_only,
+    }
+}
+
+fn render_to_string(state: &ViewState, width: u16, height: u16) -> String {
+    let backend = TestBackend::new(width, height);
+    let mut terminal = Terminal::new(backend).unwrap();
+    terminal
+        .draw(|f| {
+            let _ = render(f, state);
+        })
+        .unwrap();
+    let buf = terminal.backend().buffer();
+    let mut out = String::new();
+    for y in 0..height {
+        for x in 0..width {
+            out.push_str(buf[(x, y)].symbol());
+        }
+        out.push('\n');
+    }
+    out
+}
+
+#[test]
+fn layout_renders_cleanly_at_80x24_and_140x40_in_truecolor_and_ascii() {
+    for (w, h) in [(80, 24), (140, 40)] {
+        for ascii in [false, true] {
+            let state = sample_state(ascii);
+            let rendered = render_to_string(&state, w, h);
+            assert!(rendered.contains("poimen"), "{w}x{h} ascii={ascii}");
+            assert!(rendered.contains("workstation"), "{w}x{h} ascii={ascii}");
+            assert!(rendered.contains("Sessions (2)"), "{w}x{h} ascii={ascii}");
+            assert!(
+                rendered.contains("> s1 [run] 4242"),
+                "{w}x{h} ascii={ascii}"
+            );
+            assert!(rendered.contains("s2 [run] 4300"), "{w}x{h} ascii={ascii}");
+            assert!(rendered.contains("$ echo alive"), "{w}x{h} ascii={ascii}");
+            assert!(rendered.contains("alive"), "{w}x{h} ascii={ascii}");
+            assert!(rendered.contains("Ctrl-b:"), "{w}x{h} ascii={ascii}");
+            if ascii {
+                assert!(
+                    !rendered.contains('╭'),
+                    "ASCII mode must not use rounded Unicode box corners"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn pty_focus_passes_ctrl_c_to_shell_and_ctrl_b_prefix_controls_workspace() {
+    let mut router = InputRouter::default();
+    assert_eq!(router.focus, FocusMode::Pty);
+
+    // Ctrl+C in PTY mode MUST reach the shell as 0x03 (never exits the TUI).
+    assert_eq!(
+        router.handle_key(key(KeyCode::Char('c'), KeyModifiers::CONTROL)),
+        Action::SendPty(vec![0x03])
+    );
+
+    // Ctrl-b arms prefix; Ctrl-b again forwards literal 0x02 to the shell.
+    assert_eq!(
+        router.handle_key(key(KeyCode::Char('b'), KeyModifiers::CONTROL)),
+        Action::PrefixChanged(true)
+    );
+    assert!(router.prefix_armed);
+    assert_eq!(
+        router.handle_key(key(KeyCode::Char('b'), KeyModifiers::CONTROL)),
+        Action::SendPty(vec![0x02])
+    );
+    assert!(!router.prefix_armed);
+
+    // Ctrl-b Tab switches to Nav mode; arrows navigate; Enter restores Pty mode.
+    router.handle_key(key(KeyCode::Char('b'), KeyModifiers::CONTROL));
+    assert_eq!(
+        router.handle_key(key(KeyCode::Tab, KeyModifiers::NONE)),
+        Action::FocusNav
+    );
+    assert_eq!(router.focus, FocusMode::Nav);
+    assert_eq!(
+        router.handle_key(key(KeyCode::Down, KeyModifiers::NONE)),
+        Action::SelectNext
+    );
+    assert_eq!(
+        router.handle_key(key(KeyCode::Enter, KeyModifiers::NONE)),
+        Action::FocusPty
+    );
+    assert_eq!(router.focus, FocusMode::Pty);
+
+    // Ctrl-b d detaches cleanly without stopping sessions.
+    router.handle_key(key(KeyCode::Char('b'), KeyModifiers::CONTROL));
+    assert_eq!(
+        router.handle_key(key(KeyCode::Char('d'), KeyModifiers::NONE)),
+        Action::QuitDetach
+    );
+}

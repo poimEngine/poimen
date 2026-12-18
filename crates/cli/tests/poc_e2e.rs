@@ -225,3 +225,174 @@ fn poc_shell_survives_daemon_sigkill_and_reattaches_to_same_pid() {
     let _ = daemon2.wait();
     let _ = fs::remove_dir_all(&runtime);
 }
+
+fn spawn_tui_in_pty(
+    runtime: &Path,
+) -> (
+    poimen_holder::pty::Pty,
+    mpsc::Receiver<Vec<u8>>,
+    poimen_holder::pty::Input,
+) {
+    let args = vec![
+        "--runtime-dir".to_string(),
+        runtime.display().to_string(),
+        "tui".to_string(),
+        "--ascii".to_string(),
+    ];
+    let (pty, mut reader, writer) = poimen_holder::pty::Pty::spawn(
+        BIN,
+        &args,
+        None,
+        poimen_holder::pty::Size {
+            rows: 30,
+            cols: 100,
+        },
+    )
+    .expect("spawn poimen tui in PTY");
+    let (tx, rx) = mpsc::channel();
+    thread::spawn(move || {
+        let mut buf = [0u8; 4096];
+        while let Ok(n) = reader.read(&mut buf) {
+            if n == 0 || tx.send(buf[..n].to_vec()).is_err() {
+                break;
+            }
+        }
+    });
+    (pty, rx, writer)
+}
+
+/// Strip ANSI CSI escape sequences so assertions match rendered text even when ratatui uses
+/// cursor-position jumps between adjacent words.
+fn strip_ansi(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut chars = input.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '\x1b' && chars.peek() == Some(&'[') {
+            chars.next();
+            for next in chars.by_ref() {
+                if ('@'..='~').contains(&next) {
+                    if next == 'H' || next == 'C' {
+                        out.push(' ');
+                    }
+                    break;
+                }
+            }
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
+fn wait_pty_contains(rx: &mpsc::Receiver<Vec<u8>>, seen: &mut String, needle: &str) {
+    let deadline = Instant::now() + Duration::from_secs(12);
+    while !strip_ansi(seen).contains(needle) {
+        let left = deadline.saturating_duration_since(Instant::now());
+        match rx.recv_timeout(left) {
+            Ok(bytes) => seen.push_str(&String::from_utf8_lossy(&bytes)),
+            Err(_) => panic!(
+                "timed out waiting for {needle:?} in TUI output; stripped {:?}",
+                strip_ansi(seen)
+            ),
+        }
+    }
+}
+
+#[test]
+fn interactive_tui_auto_starts_daemon_preserves_state_and_survives_detach() {
+    let runtime = unique_dir();
+
+    // 1. Run `poimen tui` with no daemon running: it auto-starts daemon and creates s1.
+    let (mut tui1, rx1, mut w1) = spawn_tui_in_pty(&runtime);
+    let mut seen1 = String::new();
+    wait_pty_contains(&rx1, &mut seen1, "Sessions (1)");
+
+    // Send a shell command into the active PTY pane and verify output appears inside the TUI.
+    w1.write_all(b"export TUI_STATE=kept; printf 'TUI_%s_OK\\n' READY\r")
+        .unwrap();
+    w1.flush().unwrap();
+    wait_pty_contains(&rx1, &mut seen1, "TUI_READY_OK");
+
+    // Ctrl+C must reach the shell without exiting the TUI.
+    w1.write_all(&[0x03]).unwrap();
+    w1.flush().unwrap();
+    thread::sleep(Duration::from_millis(80));
+    assert!(
+        tui1.try_wait().unwrap().is_none(),
+        "Ctrl+C in PTY mode must not exit the TUI"
+    );
+
+    // Ctrl-b d detaches cleanly and exits the TUI with code 0.
+    w1.write_all(&[0x02, b'd']).unwrap();
+    w1.flush().unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let exit1 = loop {
+        if let Some(e) = tui1.try_wait().unwrap() {
+            break e;
+        }
+        assert!(Instant::now() < deadline, "TUI did not exit after Ctrl-b d");
+        thread::sleep(Duration::from_millis(20));
+    };
+    assert_eq!(exit1.code, 0);
+
+    // Capture s1 shell PID — it must still be alive after TUI exited.
+    let inspect = poimen(&runtime, &["inspect", "s1"]);
+    assert!(inspect.status.success());
+    let inspect_text = String::from_utf8_lossy(&inspect.stdout);
+    let shell_pid: u32 = parse_field(&inspect_text, "child_pid").parse().unwrap();
+    assert!(
+        proc_alive(shell_pid),
+        "shell must stay alive after TUI detach"
+    );
+
+    // 2. Reopen `poimen tui`: it reconnects to s1, renders the persisted screen state,
+    // and keeps the shell's environment variables intact.
+    let (mut tui2, rx2, mut w2) = spawn_tui_in_pty(&runtime);
+    let mut seen2 = String::new();
+    wait_pty_contains(&rx2, &mut seen2, "TUI_READY_OK");
+
+    w2.write_all(b"printf 'STILL=%s\\n' \"$TUI_STATE\"\r")
+        .unwrap();
+    w2.flush().unwrap();
+    wait_pty_contains(&rx2, &mut seen2, "STILL=kept");
+
+    // Detach cleanly again.
+    w2.write_all(&[0x02, b'd']).unwrap();
+    w2.flush().unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        if let Some(e) = tui2.try_wait().unwrap() {
+            assert_eq!(e.code, 0);
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "TUI #2 did not exit after Ctrl-b d"
+        );
+        thread::sleep(Duration::from_millis(20));
+    }
+
+    // Clean up s1 and auto-started daemon.
+    let _ = poimen(&runtime, &["stop", "s1"]);
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while proc_alive(shell_pid) && Instant::now() < deadline {
+        thread::sleep(Duration::from_millis(25));
+    }
+    assert!(!proc_alive(shell_pid));
+    // Stop the detached daemon started for this isolated test runtime dir.
+    if let Ok(entries) = fs::read_dir("/proc") {
+        let needle = runtime.display().to_string();
+        for e in entries.flatten() {
+            if let Ok(pid) = e.file_name().to_string_lossy().parse::<u32>()
+                && let Ok(cmd) = fs::read_to_string(format!("/proc/{pid}/cmdline"))
+                && cmd.contains(&needle)
+                && cmd.contains("daemon")
+            {
+                let _ = Command::new("kill")
+                    .args(["-KILL", &pid.to_string()])
+                    .status();
+            }
+        }
+    }
+    let _ = fs::remove_dir_all(&runtime);
+}

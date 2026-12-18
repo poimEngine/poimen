@@ -23,6 +23,7 @@ USAGE:
   poimen [--runtime-dir <DIR>] <COMMAND> [OPTIONS]
 
 COMMANDS:
+  tui [--ascii]                Open the interactive workspace TUI (auto-starts daemon)
   daemon                       Run the per-user daemon
   start [--cwd <DIR>] [-- <CMD> [ARGS...]]
                                Start a new shell or command session
@@ -82,6 +83,13 @@ where
             Ok(())
         }
         "holder" => run_holder(&rest),
+        "tui" => {
+            let (runtime, rest) = extract_runtime_dir(runtime_override, rest)?;
+            let ascii_only = rest.iter().any(|a| a == "--ascii");
+            let exe =
+                std::env::current_exe().map_err(|e| format!("cannot locate poimen binary: {e}"))?;
+            poimen_tui::run_tui(&runtime, &exe, ascii_only)
+        }
         "daemon" => {
             let runtime = resolve_runtime_dir(runtime_override, &rest)?;
             run_daemon(&runtime)
