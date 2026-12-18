@@ -1,0 +1,18 @@
+schema_version = 1
+
+[session]
+default_shell_profile = "bash"
+max_concurrent = 8
+
+[agents]
+default_provider = "claude"
+
+[terminal]
+scrollback_lines = 20000
+
+[shell_profiles.bash]
+program = "/bin/bash"
+args = ["-l"]
+
+[shell_profiles.sh]
+program = "/bin/sh"

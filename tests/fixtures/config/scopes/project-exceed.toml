@@ -1,0 +1,4 @@
+schema_version = 1
+
+[session]
+max_concurrent = 64
