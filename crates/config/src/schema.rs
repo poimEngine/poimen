@@ -1,5 +1,6 @@
 //! Schema version 1. The `raw` module holds the serde shapes; callers only see validated values.
 
+use crate::limits::MAX_HISTORY_BYTES;
 use serde::Deserialize;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
@@ -37,10 +38,14 @@ pub struct Agents {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Terminal {
-    /// Lines kept per terminal, 0..=1_000_000.
+    /// Lines kept per terminal, 0..=1_000_000 (also accepted as `history_lines`).
     pub scrollback_lines: u32,
+    /// Optional inline-cell byte limit for retained history, 1..=67_108_864.
+    pub history_bytes: Option<u64>,
     /// Largest single paste in bytes, 1..=16_777_216.
     pub max_paste_bytes: u32,
+    /// Require confirmation before pasting multi-line payloads.
+    pub confirm_multiline_paste: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -379,8 +384,11 @@ pub(crate) mod raw {
     #[derive(Deserialize, Default)]
     #[serde(deny_unknown_fields)]
     pub struct RawTerminal {
+        #[serde(alias = "history_lines")]
         pub scrollback_lines: Option<u32>,
+        pub history_bytes: Option<u64>,
         pub max_paste_bytes: Option<u32>,
+        pub confirm_multiline_paste: Option<bool>,
     }
 
     #[derive(Deserialize)]
@@ -453,7 +461,9 @@ impl Default for Config {
             },
             terminal: Terminal {
                 scrollback_lines: 10_000,
+                history_bytes: None,
                 max_paste_bytes: 256 * 1024,
+                confirm_multiline_paste: true,
             },
             shell_profiles: BTreeMap::new(),
             tui: TuiConfig::default(),
@@ -480,7 +490,9 @@ max_concurrent = 32
 
 [terminal]
 scrollback_lines = 10000
+# history_bytes = 4194304
 max_paste_bytes = 262144
+confirm_multiline_paste = true
 
 [tui]
 sidebar_open = true
@@ -619,7 +631,9 @@ pub(crate) struct Partial {
     pub max_concurrent: Option<u32>,
     pub default_provider: Option<String>,
     pub scrollback_lines: Option<u32>,
+    pub history_bytes: Option<u64>,
     pub max_paste_bytes: Option<u32>,
+    pub confirm_multiline_paste: Option<bool>,
     pub shell_profiles: BTreeMap<String, ShellProfile>,
     pub tui: PartialTui,
     pub theme: PartialTheme,
@@ -695,6 +709,14 @@ impl Partial {
             return Err(err(
                 Some("terminal.scrollback_lines"),
                 format!("{v} is out of range 0..={MAX_SCROLLBACK_LINES}"),
+            ));
+        }
+        if let Some(v) = root.terminal.history_bytes
+            && !(1..=MAX_HISTORY_BYTES).contains(&v)
+        {
+            return Err(err(
+                Some("terminal.history_bytes"),
+                format!("{v} is out of range 1..={MAX_HISTORY_BYTES}"),
             ));
         }
         if let Some(v) = root.terminal.max_paste_bytes
@@ -820,7 +842,9 @@ impl Partial {
             max_concurrent: root.session.max_concurrent,
             default_provider: root.agents.default_provider,
             scrollback_lines: root.terminal.scrollback_lines,
+            history_bytes: root.terminal.history_bytes,
             max_paste_bytes: root.terminal.max_paste_bytes,
+            confirm_multiline_paste: root.terminal.confirm_multiline_paste,
             shell_profiles,
             tui,
             theme,
@@ -842,8 +866,14 @@ impl Partial {
         if other.scrollback_lines.is_some() {
             self.scrollback_lines = other.scrollback_lines;
         }
+        if other.history_bytes.is_some() {
+            self.history_bytes = other.history_bytes;
+        }
         if other.max_paste_bytes.is_some() {
             self.max_paste_bytes = other.max_paste_bytes;
+        }
+        if other.confirm_multiline_paste.is_some() {
+            self.confirm_multiline_paste = other.confirm_multiline_paste;
         }
         for (k, v) in other.shell_profiles {
             self.shell_profiles.insert(k, v);
@@ -951,9 +981,13 @@ impl Partial {
                 scrollback_lines: self
                     .scrollback_lines
                     .unwrap_or(base.terminal.scrollback_lines),
+                history_bytes: self.history_bytes.or(base.terminal.history_bytes),
                 max_paste_bytes: self
                     .max_paste_bytes
                     .unwrap_or(base.terminal.max_paste_bytes),
+                confirm_multiline_paste: self
+                    .confirm_multiline_paste
+                    .unwrap_or(base.terminal.confirm_multiline_paste),
             },
             shell_profiles: if self.shell_profiles.is_empty() {
                 base.shell_profiles

@@ -8,8 +8,8 @@ use crate::attach::run_attach;
 use crate::client::{DaemonClient, fmt_daemon_error};
 pub use crate::json_cli::CliError;
 use poimen_config::{
-    Source, config_root, load as load_config, user_file, user_lua_file, write_default_user_config,
-    write_default_user_lua,
+    Source, config_root, explain_key, load as load_config, user_file, user_lua_file,
+    write_default_user_config, write_default_user_lua,
 };
 use poimen_daemon::{
     Config as DaemonConfig, current_uid, default_runtime_dir, read_meta, serve as serve_daemon,
@@ -44,7 +44,8 @@ COMMANDS:
                                Scriptable JSON pane commands (0 ok, 1 runtime, 2 usage)
   agent <start|list|prompt|wait|read|send|inbox|ack|register-wait|resolve-wait|cancel-wait|waits>
                                Scriptable JSON agent control and inter-agent bus commands
-  config <init|path|show>      Manage user configuration (~/.config/poimen/config.toml)
+  config <init|path|show|check|explain>
+                               Manage and validate user configuration (~/.config/poimen/config.toml)
   holder --session <ID> --dir <DIR> [--cwd <DIR>] [--rows N] [--cols N] -- <CMD> [ARGS...]
                                Internal mode launched by the daemon to own one PTY
   version                      Print version
@@ -577,6 +578,36 @@ fn run_config(args: &[String]) -> Result<(), String> {
                 write_default_user_config(&root, force).map_err(|e| e.to_string())?
             };
             println!("wrote {}", path.display());
+            Ok(())
+        }
+        "check" => {
+            let euid = current_uid().map_err(|e| e.to_string())?;
+            let project = std::env::current_dir()
+                .ok()
+                .map(|d| d.join(".poimen").join("config.toml"))
+                .filter(|p| p.exists());
+            let _ = load_config(&root, project.as_deref(), euid).map_err(|e| e.to_string())?;
+            println!("config ok");
+            Ok(())
+        }
+        "explain" => {
+            let key = args
+                .get(1)
+                .ok_or_else(|| "usage: poimen config explain <key>".to_string())?;
+            let euid = current_uid().map_err(|e| e.to_string())?;
+            let project = std::env::current_dir()
+                .ok()
+                .map(|d| d.join(".poimen").join("config.toml"))
+                .filter(|p| p.exists());
+            let resolved =
+                load_config(&root, project.as_deref(), euid).map_err(|e| e.to_string())?;
+            let (value, source) = explain_key(&resolved, key)?;
+            let src_label = match source {
+                Source::Default => "default".to_string(),
+                Source::User(f) => format!("user ({f})"),
+                Source::Project(f) => format!("project ({f})"),
+            };
+            println!("{key} = {value} (source: {src_label})");
             Ok(())
         }
         "show" => {

@@ -2,6 +2,8 @@
 
 pub mod access;
 pub mod env;
+pub mod input;
+pub mod output;
 pub mod pty;
 mod serve;
 
