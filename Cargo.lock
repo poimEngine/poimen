@@ -157,6 +157,7 @@ dependencies = [
  "poimen-domain",
  "poimen-protocol",
  "portable-pty",
+ "serde_json",
 ]
 
 [[package]]
