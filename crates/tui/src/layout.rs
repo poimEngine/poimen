@@ -1,7 +1,10 @@
-//! Workspace shell layout and VT screen rendering driven by `poimen-config`.
+//! Workspace shell layout, clickable Tab bar, Neo-tree Workspace explorer, Herdr-style Agents panel,
+//! and VT screen rendering driven by `poimen-config`.
 
+use crate::activity::AgentActivity;
 use crate::focus::FocusMode;
 use crate::split::PaneLayout;
+use crate::workspace_tree::{TreeRow, build_agents_panel, build_tab_bar, build_workspace_tree};
 use poimen_config::{BorderStyle, KeymapConfig, RgbColor, ThemeConfig, ThemePreset, TuiConfig};
 use poimen_domain::session::SessionId;
 use poimen_domain::topology::{TabId, WorkspaceId};
@@ -16,7 +19,7 @@ use ratatui::style::{Color, Modifier, Style};
 use ratatui::symbols::border;
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Paragraph};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SessionSummary {
@@ -29,6 +32,12 @@ pub struct SessionSummary {
     pub pane_id: Option<String>,
     /// Live attributed memory (cgroup v2 `memory.current` or summed RSS) in bytes, when reported by the holder.
     pub memory_bytes: Option<u64>,
+    /// Registered agent name (from `poimen agent start` or `:agent <name>`), if any.
+    pub agent_name: Option<String>,
+    /// Registered agent provider (e.g. `claude`, `codex`), if any.
+    pub agent_provider: Option<String>,
+    /// Live heuristic activity state (`Working`, `Blocked`, `Idle`, `Done`, `Exited`).
+    pub activity: AgentActivity,
 }
 
 #[derive(Debug, Clone)]
@@ -46,6 +55,15 @@ pub struct ViewState {
     pub tui: TuiConfig,
     pub theme: ThemeConfig,
     pub keymap: KeymapConfig,
+    pub active_workspace: Option<WorkspaceId>,
+    pub active_tab: Option<TabId>,
+    pub tree_selected: usize,
+    pub collapsed_workspaces: BTreeSet<WorkspaceId>,
+    pub collapsed_tabs: BTreeSet<TabId>,
+    pub unseen_attention: BTreeSet<SessionId>,
+    pub leader_seq: String,
+    pub command_input: String,
+    pub filter_input: String,
 }
 
 impl ViewState {
@@ -60,6 +78,23 @@ impl ViewState {
 
     pub fn session_by_id(&self, id: SessionId) -> Option<&SessionSummary> {
         self.sessions.iter().find(|s| s.id == id)
+    }
+
+    pub fn has_topology(&self) -> bool {
+        self.sessions
+            .iter()
+            .any(|s| s.workspace.is_some() && s.tab.is_some())
+    }
+
+    pub fn tree_rows(&self) -> Vec<TreeRow> {
+        build_workspace_tree(
+            &self.sessions,
+            self.active_tab,
+            self.panes.focused(),
+            &self.collapsed_workspaces,
+            &self.collapsed_tabs,
+            &self.filter_input,
+        )
     }
 
     fn effective_ascii(&self) -> bool {
@@ -153,13 +188,20 @@ fn active_border_set(state: &ViewState) -> border::Set<'static> {
 pub enum HitAction {
     FocusPane(SessionId),
     SelectSession(usize),
+    ToggleWorkspace(WorkspaceId),
+    SelectTab(TabId),
+    FocusAgent(SessionId),
     ToggleFocusMode,
     ToggleSidebar,
     NewSession,
+    NewWorkspace,
+    NewTab,
     SplitVertical,
     SplitHorizontal,
     NextPane,
     ToggleZoom,
+    JumpNextAttention,
+    OpenCommandPalette,
     ReloadConfig,
     QuitDetach,
     DismissStatus,
@@ -227,11 +269,14 @@ pub fn render_with_layout(frame: &mut Frame<'_>, state: &ViewState) -> LayoutMet
     let mut metrics = LayoutMetrics::default();
 
     let top_h = if state.tui.show_top_bar { 1 } else { 0 };
+    let show_tab_bar = state.tui.show_top_bar && state.has_topology();
+    let tab_h = if show_tab_bar { 1 } else { 0 };
     let foot_h = if state.tui.show_footer { 1 } else { 0 };
     let vertical = Layout::default()
         .direction(Direction::Vertical)
         .constraints([
             Constraint::Length(top_h),
+            Constraint::Length(tab_h),
             Constraint::Min(3),
             Constraint::Length(foot_h),
         ])
@@ -240,28 +285,41 @@ pub fn render_with_layout(frame: &mut Frame<'_>, state: &ViewState) -> LayoutMet
     if state.tui.show_top_bar {
         render_top_bar(frame, vertical[0], state, &palette, &mut metrics.regions);
     }
+    if show_tab_bar {
+        render_tab_bar(frame, vertical[1], state, &palette, &mut metrics.regions);
+    }
 
-    let pane_area = if state.sidebar_open && vertical[1].width >= 48 {
-        let default_w = if vertical[1].width >= 120 { 28 } else { 22 };
+    let pane_area = if state.sidebar_open && vertical[2].width >= 48 {
+        let default_w = if vertical[2].width >= 120 { 30 } else { 22 };
         let sidebar_w = state
             .tui
             .sidebar_width
             .unwrap_or(default_w)
-            .min(vertical[1].width.saturating_sub(20));
+            .min(vertical[2].width.saturating_sub(20));
         let horiz = Layout::default()
             .direction(Direction::Horizontal)
             .constraints([Constraint::Length(sidebar_w), Constraint::Min(20)])
-            .split(vertical[1]);
+            .split(vertical[2]);
         metrics.sidebar_rect = Some(horiz[0]);
-        render_sidebar(frame, horiz[0], state, &palette, &mut metrics.regions);
+        if state.has_topology() {
+            render_workspace_and_agents_sidebar(
+                frame,
+                horiz[0],
+                state,
+                &palette,
+                &mut metrics.regions,
+            );
+        } else {
+            render_legacy_sidebar(frame, horiz[0], state, &palette, &mut metrics.regions);
+        }
         horiz[1]
     } else {
-        vertical[1]
+        vertical[2]
     };
 
     metrics.panes = render_panes(frame, pane_area, state, &palette, &mut metrics.regions);
     if state.tui.show_footer {
-        render_footer(frame, vertical[2], state, &palette, &mut metrics.regions);
+        render_footer(frame, vertical[3], state, &palette, &mut metrics.regions);
     }
     metrics
 }
@@ -286,17 +344,28 @@ fn render_top_bar(
     regions: &mut Vec<HitRegion>,
 ) {
     let active_label = match state.active_session() {
-        Some(s) => match s.child_pid {
-            Some(pid) => format!("{} (pid {pid}) [{}]", s.id, short_state(&s.state)),
-            None => format!("{} [{}]", s.id, short_state(&s.state)),
-        },
+        Some(s) => {
+            let loc = match (s.workspace, s.tab) {
+                (Some(w), Some(t)) => format!("{w}:t{} ", t.number()),
+                _ => String::new(),
+            };
+            match s.child_pid {
+                Some(pid) => format!("{loc}{} (pid {pid}) [{}]", s.id, short_state(&s.state)),
+                None => format!("{loc}{} [{}]", s.id, short_state(&s.state)),
+            }
+        }
         None => "no active session".to_string(),
     };
     let prefix_label = fmt_prefix(&state.keymap.prefix);
     let mode_label = match (state.focus, state.prefix_armed) {
         (FocusMode::Pty, true) => format!("PREFIX {prefix_label}"),
         (FocusMode::Pty, false) => "PTY".to_string(),
+        (FocusMode::Nav, _) if !state.leader_seq.is_empty() => {
+            format!("LEADER <Space>{}", state.leader_seq.trim())
+        }
         (FocusMode::Nav, _) => "NAV".to_string(),
+        (FocusMode::Command, _) => "CMD".to_string(),
+        (FocusMode::Filter, _) => "FILTER".to_string(),
     };
     let ascii = state.effective_ascii();
     let bar_style = if ascii {
@@ -306,7 +375,10 @@ fn render_top_bar(
     };
     let mode_style = if ascii {
         Style::default().add_modifier(Modifier::BOLD | Modifier::REVERSED)
-    } else if state.prefix_armed {
+    } else if state.prefix_armed
+        || !state.leader_seq.is_empty()
+        || matches!(state.focus, FocusMode::Command | FocusMode::Filter)
+    {
         Style::default()
             .bg(palette.accent_prefix)
             .fg(Color::Black)
@@ -347,6 +419,7 @@ fn render_top_bar(
         Span::raw(info),
         Span::styled(mode_pill, mode_style),
     ];
+
     let pane_count = state.panes.pane_count();
     if pane_count > 1 {
         let badge = if state.panes.is_zoomed() {
@@ -361,11 +434,36 @@ fn render_top_bar(
                 action: HitAction::ToggleZoom,
             });
         }
+        cursor_x = cursor_x.saturating_add(badge_w);
         spans.push(Span::styled(
             badge,
             Style::default().add_modifier(Modifier::BOLD),
         ));
     }
+
+    if !state.unseen_attention.is_empty() {
+        let sep = " ";
+        cursor_x = cursor_x.saturating_add(1);
+        let badge = format!(" !{} ", state.unseen_attention.len());
+        let badge_w = badge.chars().count() as u16;
+        if area.height > 0 && cursor_x < area_right {
+            regions.push(HitRegion {
+                rect: Rect::new(cursor_x, area.y, badge_w.min(area_right - cursor_x), 1),
+                action: HitAction::JumpNextAttention,
+            });
+        }
+        let attn_style = if ascii {
+            Style::default().add_modifier(Modifier::BOLD | Modifier::REVERSED)
+        } else {
+            Style::default()
+                .bg(palette.accent_prefix)
+                .fg(Color::Black)
+                .add_modifier(Modifier::BOLD)
+        };
+        spans.push(Span::raw(sep));
+        spans.push(Span::styled(badge, attn_style));
+    }
+
     if let Some(bytes) = state.active_session().and_then(|s| s.memory_bytes) {
         spans.push(Span::raw(format!(" | mem: {}", format_bytes_human(bytes))));
     }
@@ -373,22 +471,395 @@ fn render_top_bar(
     frame.render_widget(Paragraph::new(line).style(bar_style), area);
 }
 
-fn format_bytes_human(bytes: u64) -> String {
-    const KIB: u64 = 1024;
-    const MIB: u64 = 1024 * 1024;
-    const GIB: u64 = 1024 * 1024 * 1024;
-    if bytes >= GIB {
-        format!("{:.1} GiB", bytes as f64 / GIB as f64)
-    } else if bytes >= MIB {
-        format!("{:.1} MiB", bytes as f64 / MIB as f64)
-    } else if bytes >= KIB {
-        format!("{:.0} KiB", bytes as f64 / KIB as f64)
+fn render_tab_bar(
+    frame: &mut Frame<'_>,
+    area: Rect,
+    state: &ViewState,
+    palette: &Palette,
+    regions: &mut Vec<HitRegion>,
+) {
+    let ascii = state.effective_ascii();
+    let bar_style = if ascii {
+        Style::default()
     } else {
-        format!("{bytes} B")
+        Style::default().bg(palette.bar_bg).fg(palette.bar_fg)
+    };
+    let active_ws = state
+        .active_workspace
+        .or_else(|| state.active_session().and_then(|s| s.workspace));
+    let tabs = build_tab_bar(&state.sessions, active_ws, state.active_tab);
+
+    let ws_tag = match active_ws {
+        Some(w) => format!(" [{w}] "),
+        None => " [ws] ".to_string(),
+    };
+    let mut cursor_x = area.x;
+    let area_right = area.x.saturating_add(area.width);
+
+    let mut spans = vec![Span::styled(
+        ws_tag.clone(),
+        Style::default().add_modifier(Modifier::BOLD),
+    )];
+    cursor_x = cursor_x.saturating_add(ws_tag.chars().count() as u16);
+
+    for (idx, item) in tabs.iter().enumerate() {
+        let attn = if item.has_attention { "!" } else { "" };
+        let star = if item.is_active { "*" } else { "" };
+        let pane_tag = if item.pane_count > 1 {
+            format!("({})", item.pane_count)
+        } else {
+            String::new()
+        };
+        let label = format!(" {}:{}{pane_tag}{attn}{star} ", idx + 1, item.label);
+        let w = label.chars().count() as u16;
+        if area.height > 0 && cursor_x < area_right {
+            regions.push(HitRegion {
+                rect: Rect::new(cursor_x, area.y, w.min(area_right - cursor_x), 1),
+                action: HitAction::SelectTab(item.id),
+            });
+        }
+        let tab_style = if item.is_active {
+            if ascii {
+                Style::default().add_modifier(Modifier::BOLD | Modifier::REVERSED)
+            } else {
+                Style::default()
+                    .bg(palette.selection_bg)
+                    .fg(palette.selection_fg)
+                    .add_modifier(Modifier::BOLD)
+            }
+        } else if item.has_attention && !ascii {
+            Style::default()
+                .fg(palette.accent_prefix)
+                .add_modifier(Modifier::BOLD)
+        } else {
+            Style::default()
+        };
+        spans.push(Span::styled(label, tab_style));
+        cursor_x = cursor_x.saturating_add(w);
+        spans.push(Span::raw(" "));
+        cursor_x = cursor_x.saturating_add(1);
+    }
+
+    let action_pills: [(&str, HitAction); 2] = [
+        ("[+Tab]", HitAction::NewTab),
+        ("[+WS]", HitAction::NewWorkspace),
+    ];
+    let pill_style = if ascii {
+        Style::default().add_modifier(Modifier::BOLD)
+    } else {
+        Style::default()
+            .fg(palette.accent_pty)
+            .add_modifier(Modifier::BOLD)
+    };
+    for (label, action) in action_pills {
+        let w = label.chars().count() as u16;
+        if area.height > 0 && cursor_x < area_right {
+            regions.push(HitRegion {
+                rect: Rect::new(cursor_x, area.y, w.min(area_right - cursor_x), 1),
+                action,
+            });
+        }
+        spans.push(Span::styled(label, pill_style));
+        cursor_x = cursor_x.saturating_add(w);
+        spans.push(Span::raw(" "));
+        cursor_x = cursor_x.saturating_add(1);
+    }
+
+    frame.render_widget(Paragraph::new(Line::from(spans)).style(bar_style), area);
+}
+
+fn render_workspace_and_agents_sidebar(
+    frame: &mut Frame<'_>,
+    area: Rect,
+    state: &ViewState,
+    palette: &Palette,
+    regions: &mut Vec<HitRegion>,
+) {
+    let chunks = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([Constraint::Percentage(60), Constraint::Percentage(40)])
+        .split(area);
+
+    render_workspace_tree_panel(frame, chunks[0], state, palette, regions);
+    render_agents_panel(frame, chunks[1], state, palette, regions);
+}
+
+fn render_workspace_tree_panel(
+    frame: &mut Frame<'_>,
+    area: Rect,
+    state: &ViewState,
+    palette: &Palette,
+    regions: &mut Vec<HitRegion>,
+) {
+    let ascii = state.effective_ascii();
+    let border_set = active_border_set(state);
+    let focused = matches!(state.focus, FocusMode::Nav | FocusMode::Filter);
+    let border_style = if ascii {
+        Style::default()
+    } else if focused {
+        Style::default().fg(palette.accent_nav)
+    } else {
+        Style::default().fg(palette.border_inactive)
+    };
+
+    let title = if state.filter_input.is_empty() {
+        " Workspaces ".to_string()
+    } else {
+        format!(" Workspaces [/{}] ", state.filter_input)
+    };
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_set(border_set)
+        .border_style(border_style)
+        .title(title);
+    let inner = block.inner(area);
+
+    let rows = state.tree_rows();
+    let selected_idx = state.tree_selected.min(rows.len().saturating_sub(1));
+    let mut lines = Vec::new();
+
+    if rows.is_empty() {
+        lines.push(Line::from(" (no matches)"));
+    } else {
+        for (idx, row) in rows.iter().enumerate() {
+            if (idx as u16) >= inner.height {
+                break;
+            }
+            let is_sel = focused && idx == selected_idx;
+            let (text, action, base_style) = match row {
+                TreeRow::Workspace {
+                    id,
+                    tab_count,
+                    pane_count,
+                    collapsed,
+                    has_attention,
+                } => {
+                    let arrow = if *collapsed {
+                        if ascii { ">" } else { "▸" }
+                    } else if ascii {
+                        "v"
+                    } else {
+                        "▾"
+                    };
+                    let attn = if *has_attention { " !" } else { "" };
+                    let text = format!("{arrow} {id} ({tab_count}t/{pane_count}p){attn}");
+                    let style = if *has_attention && !ascii {
+                        Style::default()
+                            .fg(palette.accent_prefix)
+                            .add_modifier(Modifier::BOLD)
+                    } else {
+                        Style::default().add_modifier(Modifier::BOLD)
+                    };
+                    (text, HitAction::ToggleWorkspace(*id), style)
+                }
+                TreeRow::Tab {
+                    id,
+                    pane_count,
+                    collapsed,
+                    is_active,
+                    ..
+                } => {
+                    let arrow = if *collapsed {
+                        if ascii { ">" } else { "▸" }
+                    } else if ascii {
+                        "v"
+                    } else {
+                        "▾"
+                    };
+                    let star = if *is_active { "*" } else { "" };
+                    let text = format!("  {arrow} t{} ({pane_count}){star}", id.number());
+                    let style = if *is_active && !ascii {
+                        Style::default()
+                            .fg(palette.accent_pty)
+                            .add_modifier(Modifier::BOLD)
+                    } else {
+                        Style::default()
+                    };
+                    (text, HitAction::SelectTab(*id), style)
+                }
+                TreeRow::Pane {
+                    session,
+                    pane_label,
+                    agent_name,
+                    activity,
+                    is_focused,
+                    ..
+                } => {
+                    let icon = activity.icon(ascii);
+                    let marker = if *is_focused { ">" } else { " " };
+                    let label = match agent_name {
+                        Some(name) => format!("   {marker}{icon} {name} ({session})"),
+                        None => format!("   {marker}{icon} {pane_label} ({session})"),
+                    };
+                    let style = if *is_focused {
+                        if ascii {
+                            Style::default().add_modifier(Modifier::BOLD)
+                        } else {
+                            Style::default()
+                                .fg(palette.accent_pty)
+                                .add_modifier(Modifier::BOLD)
+                        }
+                    } else {
+                        activity_style(*activity, ascii, palette)
+                    };
+                    (label, HitAction::FocusPane(*session), style)
+                }
+            };
+
+            let row_style = if is_sel {
+                if ascii {
+                    Style::default().add_modifier(Modifier::REVERSED)
+                } else {
+                    Style::default()
+                        .bg(palette.selection_bg)
+                        .fg(palette.selection_fg)
+                        .add_modifier(Modifier::BOLD)
+                }
+            } else {
+                base_style
+            };
+            if inner.width > 0 {
+                regions.push(HitRegion {
+                    rect: Rect::new(inner.x, inner.y.saturating_add(idx as u16), inner.width, 1),
+                    action,
+                });
+            }
+            lines.push(Line::from(Span::styled(text, row_style)));
+        }
+
+        // Clickable "[+Tab]" / "[+WS]" quick row beneath the tree when vertical space allows.
+        let btn_y = rows.len() as u16 + 1;
+        if btn_y < inner.height && inner.width >= 12 {
+            lines.push(Line::default());
+            let btn_style = if ascii {
+                Style::default().add_modifier(Modifier::BOLD)
+            } else {
+                Style::default()
+                    .fg(palette.accent_pty)
+                    .add_modifier(Modifier::BOLD)
+            };
+            let t_lbl = " [+Tab]";
+            let w_lbl = " [+WS]";
+            lines.push(Line::from(vec![
+                Span::styled(t_lbl, btn_style),
+                Span::styled(w_lbl, btn_style),
+            ]));
+            let tx = inner.x;
+            let tw = (t_lbl.len() as u16).min(inner.width);
+            regions.push(HitRegion {
+                rect: Rect::new(tx, inner.y.saturating_add(btn_y), tw, 1),
+                action: HitAction::NewTab,
+            });
+            let wx = tx.saturating_add(tw);
+            if wx < inner.x.saturating_add(inner.width) {
+                let ww = (w_lbl.len() as u16).min(inner.x.saturating_add(inner.width) - wx);
+                regions.push(HitRegion {
+                    rect: Rect::new(wx, inner.y.saturating_add(btn_y), ww, 1),
+                    action: HitAction::NewWorkspace,
+                });
+            }
+        }
+    }
+
+    frame.render_widget(Paragraph::new(lines).block(block), area);
+}
+
+fn render_agents_panel(
+    frame: &mut Frame<'_>,
+    area: Rect,
+    state: &ViewState,
+    palette: &Palette,
+    regions: &mut Vec<HitRegion>,
+) {
+    let ascii = state.effective_ascii();
+    let border_set = active_border_set(state);
+    let entries = build_agents_panel(
+        &state.sessions,
+        state.panes.focused(),
+        &state.unseen_attention,
+    );
+    let active_count = entries
+        .iter()
+        .filter(|e| matches!(e.activity, AgentActivity::Working | AgentActivity::Blocked))
+        .count();
+    let title = format!(" Agents ({active_count}/{}) ", entries.len());
+    let border_style = if ascii {
+        Style::default()
+    } else if !state.unseen_attention.is_empty() {
+        Style::default().fg(palette.accent_prefix)
+    } else {
+        Style::default().fg(palette.border_inactive)
+    };
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_set(border_set)
+        .border_style(border_style)
+        .title(title);
+    let inner = block.inner(area);
+
+    let mut lines = Vec::new();
+    if entries.is_empty() {
+        lines.push(Line::from(" (no active agents)"));
+    } else {
+        for (idx, entry) in entries.iter().enumerate() {
+            if (idx as u16) >= inner.height {
+                break;
+            }
+            let icon = entry.activity.icon(ascii);
+            let loc = match (entry.workspace, entry.tab) {
+                (Some(w), Some(t)) => format!(" {w}:t{}", t.number()),
+                _ => String::new(),
+            };
+            let unseen_tag = if entry.unseen { " *" } else { "" };
+            let text = format!(
+                "{icon} {} [{}]{loc}{unseen_tag}",
+                entry.display_name,
+                entry.activity.label()
+            );
+            let style = if entry.is_focused {
+                if ascii {
+                    Style::default().add_modifier(Modifier::REVERSED)
+                } else {
+                    Style::default()
+                        .bg(palette.selection_bg)
+                        .fg(palette.selection_fg)
+                        .add_modifier(Modifier::BOLD)
+                }
+            } else {
+                activity_style(entry.activity, ascii, palette)
+            };
+            if inner.width > 0 {
+                regions.push(HitRegion {
+                    rect: Rect::new(inner.x, inner.y.saturating_add(idx as u16), inner.width, 1),
+                    action: HitAction::FocusAgent(entry.session),
+                });
+            }
+            lines.push(Line::from(Span::styled(text, style)));
+        }
+    }
+    frame.render_widget(Paragraph::new(lines).block(block), area);
+}
+
+fn activity_style(activity: AgentActivity, ascii: bool, palette: &Palette) -> Style {
+    if ascii {
+        return match activity {
+            AgentActivity::Blocked => Style::default().add_modifier(Modifier::BOLD),
+            _ => Style::default(),
+        };
+    }
+    match activity {
+        AgentActivity::Blocked => Style::default()
+            .fg(palette.accent_prefix)
+            .add_modifier(Modifier::BOLD),
+        AgentActivity::Working => Style::default()
+            .fg(palette.accent_pty)
+            .add_modifier(Modifier::BOLD),
+        AgentActivity::Done => Style::default().fg(palette.accent_nav),
+        AgentActivity::Idle | AgentActivity::Exited => Style::default().fg(palette.border_inactive),
     }
 }
 
-fn render_sidebar(
+fn render_legacy_sidebar(
     frame: &mut Frame<'_>,
     area: Rect,
     state: &ViewState,
@@ -454,7 +925,6 @@ fn render_sidebar(
             }
             lines.push(Line::from(Span::styled(row, row_style)));
         }
-        // Add a clickable "[+ New session]" button beneath the list when vertical space permits.
         let new_row_idx = state.sessions.len() as u16 + 1;
         if new_row_idx < inner.height && inner.width > 0 {
             lines.push(Line::default());
@@ -475,6 +945,21 @@ fn render_sidebar(
     frame.render_widget(Paragraph::new(lines).block(block), area);
 }
 
+fn format_bytes_human(bytes: u64) -> String {
+    const KIB: u64 = 1024;
+    const MIB: u64 = 1024 * 1024;
+    const GIB: u64 = 1024 * 1024 * 1024;
+    if bytes >= GIB {
+        format!("{:.1} GiB", bytes as f64 / GIB as f64)
+    } else if bytes >= MIB {
+        format!("{:.1} MiB", bytes as f64 / MIB as f64)
+    } else if bytes >= KIB {
+        format!("{:.0} KiB", bytes as f64 / KIB as f64)
+    } else {
+        format!("{bytes} B")
+    }
+}
+
 fn render_panes(
     frame: &mut Frame<'_>,
     area: Rect,
@@ -490,7 +975,7 @@ fn render_panes(
             .border_set(border_set)
             .title(" Terminal ");
         let msg = format!(
-            "No running sessions. Press {} {} or click [+New] to start a shell.",
+            "No running sessions. Press {} {} or click [+Tab] to start a shell.",
             fmt_prefix(&state.keymap.prefix),
             state.keymap.new_session
         );
@@ -544,9 +1029,14 @@ fn render_terminal_pane(
                 .as_deref()
                 .map(|p| format!(" [{p}]"))
                 .unwrap_or_default();
+            let agent_part = s
+                .agent_name
+                .as_deref()
+                .map(|a| format!(" @{a}"))
+                .unwrap_or_default();
             match s.child_pid {
-                Some(pid) => format!(" {}{pane_part} (pid {pid}){zoom_tag} ", s.id),
-                None => format!(" {}{pane_part}{zoom_tag} ", s.id),
+                Some(pid) => format!(" {}{agent_part}{pane_part} (pid {pid}){zoom_tag} ", s.id),
+                None => format!(" {}{agent_part}{pane_part}{zoom_tag} ", s.id),
             }
         }
         None => format!(" {session_id}{zoom_tag} "),
@@ -612,6 +1102,48 @@ fn render_footer(
         Style::default().bg(palette.bar_bg).fg(palette.bar_fg)
     };
 
+    if state.focus == FocusMode::Command {
+        let prompt = format!(
+            " :{}  (ws new | tabnew | agent <name> | vs | sp | nb | zoom | reload | q)",
+            state.command_input
+        );
+        frame.render_widget(Paragraph::new(prompt).style(style), area);
+        if area.width > 2 && area.height > 0 {
+            let cx = area
+                .x
+                .saturating_add(2 + state.command_input.chars().count() as u16)
+                .min(area.x.saturating_add(area.width.saturating_sub(1)));
+            frame.set_cursor_position(Position::new(cx, area.y));
+        }
+        return;
+    }
+
+    if state.focus == FocusMode::Filter {
+        let prompt = format!(" /{}  (Enter keep | Esc clear)", state.filter_input);
+        frame.render_widget(Paragraph::new(prompt).style(style), area);
+        if area.width > 2 && area.height > 0 {
+            let cx = area
+                .x
+                .saturating_add(2 + state.filter_input.chars().count() as u16)
+                .min(area.x.saturating_add(area.width.saturating_sub(1)));
+            frame.set_cursor_position(Position::new(cx, area.y));
+        }
+        return;
+    }
+
+    if !state.leader_seq.is_empty() {
+        let hint = match state.leader_seq.as_str() {
+            " " => " <Space>: e explorer | w window/ws | t tab | a agent | c config",
+            " w" => " <Space>w: v vsplit | s hsplit | w next-pane | z zoom | n new-ws | q stop",
+            " t" => " <Space>t: n new-tab | l next-tab | h prev-tab",
+            " a" => " <Space>a: n next-blocked-agent",
+            " c" => " <Space>c: r reload-config",
+            _ => " <Space>: Esc cancel",
+        };
+        frame.render_widget(Paragraph::new(hint).style(style), area);
+        return;
+    }
+
     if let Some(ref msg) = state.status_message {
         if area.height > 0 && area.width > 0 {
             regions.push(HitRegion {
@@ -632,7 +1164,7 @@ fn render_footer(
     };
 
     let wide = area.width >= 96;
-    let buttons: Vec<(String, HitAction)> = vec![
+    let mut buttons: Vec<(String, HitAction)> = vec![
         (format!("[{} new]", km.new_session), HitAction::NewSession),
         (
             if wide {
@@ -662,6 +1194,9 @@ fn render_footer(
         ),
         (format!("[{} detach]", km.detach), HitAction::QuitDetach),
     ];
+    if wide {
+        buttons.push(("[: cmd]".to_string(), HitAction::OpenCommandPalette));
+    }
 
     let btn_style = if ascii {
         Style::default().add_modifier(Modifier::BOLD | Modifier::REVERSED)

@@ -245,6 +245,8 @@ fn handle_client(shared: Arc<Shared>, mut conn: UnixStream, client_id: ClientId)
                 provider.as_deref(),
             ),
             RequestBody::ListAgents { workspace } => handle_list_agents(&shared, workspace),
+            RequestBody::CreateWorkspace => handle_create_workspace(&shared),
+            RequestBody::CreateTab { workspace } => handle_create_tab(&shared, workspace),
         };
         if send(&mut conn, id, body).is_err() {
             break;
@@ -428,6 +430,37 @@ fn refresh_entry(entry: &mut SessionEntry) {
                 .apply(Event::ProcessExited(ExitStatus::Signal(9)));
         }
     }
+}
+
+fn handle_create_workspace(shared: &Shared) -> ResponseBody {
+    let mut reg = lock(&shared.registry);
+    let workspace = reg.topology.allocate_workspace();
+    let persisted =
+        PersistedTopology::from_state(reg.topology.machine(), reg.next_id, reg.topology.counters());
+    if let Err(e) = save_persisted_topology(&shared.cfg.runtime_dir, &persisted) {
+        return err(
+            ErrorCode::Internal,
+            format!("failed to persist topology counters: {e}"),
+        );
+    }
+    ResponseBody::WorkspaceCreated { workspace }
+}
+
+fn handle_create_tab(shared: &Shared, workspace: WorkspaceId) -> ResponseBody {
+    let mut reg = lock(&shared.registry);
+    let tab = match reg.topology.allocate_tab(workspace) {
+        Ok(t) => t,
+        Err(e) => return err(ErrorCode::InvalidRequest, e.to_string()),
+    };
+    let persisted =
+        PersistedTopology::from_state(reg.topology.machine(), reg.next_id, reg.topology.counters());
+    if let Err(e) = save_persisted_topology(&shared.cfg.runtime_dir, &persisted) {
+        return err(
+            ErrorCode::Internal,
+            format!("failed to persist topology counters: {e}"),
+        );
+    }
+    ResponseBody::TabCreated { tab }
 }
 
 fn handle_list(shared: &Shared) -> ResponseBody {

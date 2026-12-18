@@ -305,7 +305,8 @@ fn interactive_tui_auto_starts_daemon_preserves_state_and_survives_detach() {
     // 1. Run `poimen tui` with no daemon running: it auto-starts daemon and creates s1.
     let (mut tui1, rx1, mut w1) = spawn_tui_in_pty(&runtime);
     let mut seen1 = String::new();
-    wait_pty_contains(&rx1, &mut seen1, "Sessions (1)");
+    wait_pty_contains(&rx1, &mut seen1, "Workspaces");
+    wait_pty_contains(&rx1, &mut seen1, "Agents (");
 
     // Send a shell command into the active PTY pane and verify output appears inside the TUI.
     w1.write_all(b"export TUI_STATE=kept; printf 'TUI_%s_OK\\n' READY\r")
@@ -403,7 +404,8 @@ fn interactive_tui_splits_zooms_and_keeps_both_sessions_alive_on_detach() {
 
     let (mut tui, rx, mut w) = spawn_tui_in_pty(&runtime);
     let mut seen = String::new();
-    wait_pty_contains(&rx, &mut seen, "Sessions (1)");
+    wait_pty_contains(&rx, &mut seen, "Workspaces");
+    wait_pty_contains(&rx, &mut seen, "[w1]");
 
     // Split vertically with Ctrl-b v -> spawns sibling session s2 and renders panes:2.
     w.write_all(&[0x02, b'v']).unwrap();

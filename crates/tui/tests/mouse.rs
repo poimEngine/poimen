@@ -3,6 +3,7 @@ use poimen_config::{KeymapConfig, ThemeConfig, TuiConfig};
 use poimen_domain::session::SessionId;
 use poimen_protocol::StateInfo;
 use poimen_protocol::holder::{ScreenColor, ScreenRow, ScreenRun, ScreenSnapshot};
+use poimen_tui::activity::AgentActivity;
 use poimen_tui::focus::FocusMode;
 use poimen_tui::layout::{HitAction, LayoutMetrics, SessionSummary, ViewState, render_with_layout};
 use poimen_tui::mouse::encode_pty_mouse;
@@ -55,6 +56,9 @@ fn split_state() -> (ViewState, SessionId, SessionId) {
                 tab: None,
                 pane_id: Some("w1:p1".to_string()),
                 memory_bytes: Some(8 * 1024 * 1024),
+                agent_name: None,
+                agent_provider: None,
+                activity: AgentActivity::Idle,
             },
             SessionSummary {
                 id: s2,
@@ -65,6 +69,9 @@ fn split_state() -> (ViewState, SessionId, SessionId) {
                 tab: None,
                 pane_id: Some("w1:p2".to_string()),
                 memory_bytes: Some(12 * 1024 * 1024),
+                agent_name: None,
+                agent_provider: None,
+                activity: AgentActivity::Idle,
             },
         ],
         selected: 1,
@@ -78,6 +85,15 @@ fn split_state() -> (ViewState, SessionId, SessionId) {
         tui: TuiConfig::default(),
         theme: ThemeConfig::default(),
         keymap: KeymapConfig::default(),
+        active_workspace: None,
+        active_tab: None,
+        tree_selected: 0,
+        collapsed_workspaces: Default::default(),
+        collapsed_tabs: Default::default(),
+        unseen_attention: Default::default(),
+        leader_seq: String::new(),
+        command_input: String::new(),
+        filter_input: String::new(),
     };
     (state, s1, s2)
 }

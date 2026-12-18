@@ -38,8 +38,8 @@ COMMANDS:
   inspect <SESSION>            Show session details and PIDs
   attach <SESSION>             Attach to a running session (Ctrl-] to detach)
   stop <SESSION>               Terminate a session and its process tree
-  workspace <list>             Scriptable JSON workspace commands
-  tab <list>                   Scriptable JSON tab commands
+  workspace <list|new>         Scriptable JSON workspace commands
+  tab <list|new>               Scriptable JSON tab commands
   pane <list|split|run|read|wait-output|send-keys>
                                Scriptable JSON pane commands (0 ok, 1 runtime, 2 usage)
   agent <start|list|prompt|wait|read|send|inbox|ack|register-wait|resolve-wait|cancel-wait|waits>

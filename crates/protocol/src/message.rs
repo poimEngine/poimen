@@ -203,6 +203,13 @@ pub enum RequestBody {
         )]
         workspace: Option<WorkspaceId>,
     },
+    /// Allocate a brand-new monotonic workspace (`w2`, `w3`, ...) in the daemon topology.
+    CreateWorkspace,
+    /// Allocate a brand-new monotonic tab (`w1:t2`, ...) inside an existing workspace.
+    CreateTab {
+        #[serde(with = "workspace_id")]
+        workspace: WorkspaceId,
+    },
 }
 
 /// Daemon to client.
@@ -268,6 +275,14 @@ pub enum ResponseBody {
     },
     Agents {
         agents: Vec<AgentInfo>,
+    },
+    WorkspaceCreated {
+        #[serde(with = "workspace_id")]
+        workspace: WorkspaceId,
+    },
+    TabCreated {
+        #[serde(with = "tab_id")]
+        tab: TabId,
     },
     Error {
         code: ErrorCode,

@@ -439,37 +439,56 @@ fn state_label(state: &StateInfo) -> &'static str {
 
 pub fn run_workspace(runtime_dir: &Path, args: &[String]) -> Result<(), CliError> {
     let sub = args.first().map(String::as_str).unwrap_or("");
-    if sub != "list" {
-        return Err(usage("usage: poimen workspace list"));
-    }
-    let mut client = connect_daemon(runtime_dir)?;
-    let sessions = list_sessions(&mut client)?;
-    let mut workspaces: BTreeMap<String, (BTreeSet<String>, usize)> = BTreeMap::new();
-    for s in sessions {
-        if let Some(t) = s.topology {
-            let entry = workspaces.entry(t.workspace.to_string()).or_default();
-            entry.0.insert(t.tab.to_string());
-            entry.1 += 1;
+    match sub {
+        "list" => {
+            let mut client = connect_daemon(runtime_dir)?;
+            let sessions = list_sessions(&mut client)?;
+            let mut workspaces: BTreeMap<String, (BTreeSet<String>, usize)> = BTreeMap::new();
+            for s in sessions {
+                if let Some(t) = s.topology {
+                    let entry = workspaces.entry(t.workspace.to_string()).or_default();
+                    entry.0.insert(t.tab.to_string());
+                    entry.1 += 1;
+                }
+            }
+            let list: Vec<Value> = workspaces
+                .into_iter()
+                .map(|(id, (tabs, panes))| {
+                    json!({
+                        "id": id,
+                        "tabs": tabs.into_iter().collect::<Vec<_>>(),
+                        "pane_count": panes,
+                    })
+                })
+                .collect();
+            print_json(&json!({ "ok": true, "workspaces": list }));
+            Ok(())
         }
+        "new" => {
+            let mut client = connect_daemon(runtime_dir)?;
+            match client
+                .call(RequestBody::CreateWorkspace)
+                .map_err(|e| runtime_err("daemon_error", e))?
+            {
+                ResponseBody::WorkspaceCreated { workspace } => {
+                    print_json(&json!({ "ok": true, "workspace": workspace.to_string() }));
+                    Ok(())
+                }
+                ResponseBody::Error { code, message } => Err(daemon_err(code, &message)),
+                other => Err(runtime_err(
+                    "unexpected_response",
+                    format!("unexpected create_workspace reply: {other:?}"),
+                )),
+            }
+        }
+        _ => Err(usage("usage: poimen workspace <list|new>")),
     }
-    let list: Vec<Value> = workspaces
-        .into_iter()
-        .map(|(id, (tabs, panes))| {
-            json!({
-                "id": id,
-                "tabs": tabs.into_iter().collect::<Vec<_>>(),
-                "pane_count": panes,
-            })
-        })
-        .collect();
-    print_json(&json!({ "ok": true, "workspaces": list }));
-    Ok(())
 }
 
 pub fn run_tab(runtime_dir: &Path, args: &[String]) -> Result<(), CliError> {
     let sub = args.first().map(String::as_str).unwrap_or("");
-    if sub != "list" {
-        return Err(usage("usage: poimen tab list [--workspace <W>]"));
+    if !matches!(sub, "list" | "new") {
+        return Err(usage("usage: poimen tab <list|new> [--workspace <W>]"));
     }
     let mut ws_filter: Option<WorkspaceId> = None;
     let mut i = 1;
@@ -489,6 +508,30 @@ pub fn run_tab(runtime_dir: &Path, args: &[String]) -> Result<(), CliError> {
         }
     }
     let mut client = connect_daemon(runtime_dir)?;
+    if sub == "new" {
+        let ws = match ws_filter {
+            Some(w) => w,
+            None => current_workspace_from_env()?,
+        };
+        return match client
+            .call(RequestBody::CreateTab { workspace: ws })
+            .map_err(|e| runtime_err("daemon_error", e))?
+        {
+            ResponseBody::TabCreated { tab } => {
+                print_json(&json!({
+                    "ok": true,
+                    "workspace": ws.to_string(),
+                    "tab": tab.to_string(),
+                }));
+                Ok(())
+            }
+            ResponseBody::Error { code, message } => Err(daemon_err(code, &message)),
+            other => Err(runtime_err(
+                "unexpected_response",
+                format!("unexpected create_tab reply: {other:?}"),
+            )),
+        };
+    }
     let sessions = list_sessions(&mut client)?;
     let mut tabs: BTreeMap<String, (String, Vec<String>)> = BTreeMap::new();
     for s in sessions {
