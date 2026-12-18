@@ -18,6 +18,8 @@ pub struct ExitInfo {
     pub code: u32,
     /// Name of the terminating signal when the child was killed by one.
     pub signal: Option<String>,
+    /// POSIX signal number when the child was killed by a signal.
+    pub signal_number: Option<i32>,
 }
 
 pub struct Pty {
@@ -96,9 +98,25 @@ impl Pty {
     }
 
     pub fn try_wait(&mut self) -> io::Result<Option<ExitInfo>> {
+        #[cfg(unix)]
+        if let Some(child) =
+            (&mut *self.child as &mut dyn Child).downcast_mut::<std::process::Child>()
+        {
+            use std::os::unix::process::ExitStatusExt;
+            return Ok(child.try_wait()?.map(|raw| {
+                let signal_number = raw.signal();
+                let s = portable_pty::ExitStatus::from(raw);
+                ExitInfo {
+                    code: s.exit_code(),
+                    signal: s.signal().map(str::to_owned),
+                    signal_number,
+                }
+            }));
+        }
         Ok(self.child.try_wait()?.map(|s| ExitInfo {
             code: s.exit_code(),
             signal: s.signal().map(str::to_owned),
+            signal_number: None,
         }))
     }
 
