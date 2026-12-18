@@ -182,6 +182,27 @@ pub enum RequestBody {
         #[serde(default, skip_serializing_if = "Option::is_none", with = "opt_pane_id")]
         waiter: Option<PaneId>,
     },
+    /// Register a unique per-workspace name for an agent running in a session/pane.
+    RegisterAgent {
+        name: String,
+        #[serde(with = "session_id")]
+        session: SessionId,
+        #[serde(with = "workspace_id")]
+        workspace: WorkspaceId,
+        #[serde(with = "pane_id")]
+        pane: PaneId,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        provider: Option<String>,
+    },
+    /// List registered named agents, optionally filtered by workspace.
+    ListAgents {
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            with = "opt_workspace_id"
+        )]
+        workspace: Option<WorkspaceId>,
+    },
 }
 
 /// Daemon to client.
@@ -242,6 +263,12 @@ pub enum ResponseBody {
     Waits {
         waits: Vec<WaitInfo>,
     },
+    AgentRegistered {
+        agent: AgentInfo,
+    },
+    Agents {
+        agents: Vec<AgentInfo>,
+    },
     Error {
         code: ErrorCode,
         message: String,
@@ -297,6 +324,20 @@ pub enum WaitStatusInfo {
     Pending,
     Resolved,
     Canceled,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentInfo {
+    pub name: String,
+    #[serde(with = "session_id")]
+    pub session: SessionId,
+    #[serde(with = "workspace_id")]
+    pub workspace: WorkspaceId,
+    #[serde(with = "pane_id")]
+    pub pane: PaneId,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider: Option<String>,
+    pub created_at_ms: u64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

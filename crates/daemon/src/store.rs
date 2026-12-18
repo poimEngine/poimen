@@ -6,7 +6,7 @@
 use poimen_domain::bus::{MAX_MAILBOX_RETENTION, MessageId, MessageKind, WaitId};
 use poimen_domain::session::SessionId;
 use poimen_domain::topology::{PaneId, WorkspaceId};
-use poimen_protocol::{AgentMessageInfo, MessageKindInfo, WaitInfo, WaitStatusInfo};
+use poimen_protocol::{AgentInfo, AgentMessageInfo, MessageKindInfo, WaitInfo, WaitStatusInfo};
 use rusqlite::{Connection, OptionalExtension, params};
 use std::collections::BTreeSet;
 use std::fs;
@@ -97,7 +97,16 @@ impl Store {
                  created_at_ms      INTEGER NOT NULL
              );
              CREATE INDEX IF NOT EXISTS idx_agent_waits_ws_waiter
-                 ON agent_waits (workspace, waiter_pane, id);",
+                 ON agent_waits (workspace, waiter_pane, id);
+             CREATE TABLE IF NOT EXISTS agents (
+                 workspace     TEXT NOT NULL,
+                 name          TEXT NOT NULL,
+                 session_id    TEXT NOT NULL,
+                 pane_id       TEXT NOT NULL,
+                 provider      TEXT,
+                 created_at_ms INTEGER NOT NULL,
+                 PRIMARY KEY (workspace, name)
+             );",
         )
         .map_err(db_err)?;
         Ok(Self { conn })
@@ -545,6 +554,126 @@ impl Store {
         }
         Ok(out)
     }
+
+    pub fn register_agent(
+        &self,
+        name: &str,
+        session: SessionId,
+        workspace: WorkspaceId,
+        pane: PaneId,
+        provider: Option<&str>,
+    ) -> Result<AgentInfo, RegisterAgentError> {
+        let ts = now_ms();
+        let res = self.conn.execute(
+            "INSERT INTO agents (workspace, name, session_id, pane_id, provider, created_at_ms)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            params![
+                workspace.to_string(),
+                name,
+                session.to_string(),
+                pane.to_string(),
+                provider,
+                ts as i64
+            ],
+        );
+        match res {
+            Ok(_) => Ok(AgentInfo {
+                name: name.to_owned(),
+                session,
+                workspace,
+                pane,
+                provider: provider.map(str::to_owned),
+                created_at_ms: ts,
+            }),
+            Err(rusqlite::Error::SqliteFailure(err, _))
+                if err.code == rusqlite::ErrorCode::ConstraintViolation =>
+            {
+                Err(RegisterAgentError::DuplicateName)
+            }
+            Err(e) => Err(RegisterAgentError::Io(db_err(e))),
+        }
+    }
+
+    pub fn list_agents(&self, workspace: Option<WorkspaceId>) -> io::Result<Vec<AgentInfo>> {
+        let mut out = Vec::new();
+        let mut collect =
+            |row: (String, String, String, String, Option<String>, i64)| -> io::Result<()> {
+                let (ws_raw, name, sid_raw, pane_raw, provider, ts) = row;
+                let workspace: WorkspaceId = ws_raw
+                    .parse()
+                    .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, format!("{e}")))?;
+                let session: SessionId = sid_raw
+                    .parse()
+                    .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, format!("{e:?}")))?;
+                let pane: PaneId = pane_raw
+                    .parse()
+                    .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, format!("{e}")))?;
+                out.push(AgentInfo {
+                    name,
+                    session,
+                    workspace,
+                    pane,
+                    provider,
+                    created_at_ms: ts as u64,
+                });
+                Ok(())
+            };
+
+        if let Some(ws) = workspace {
+            let mut stmt = self
+                .conn
+                .prepare(
+                    "SELECT workspace, name, session_id, pane_id, provider, created_at_ms
+                     FROM agents WHERE workspace = ?1 ORDER BY created_at_ms ASC, name ASC",
+                )
+                .map_err(db_err)?;
+            let rows = stmt
+                .query_map(params![ws.to_string()], |r| {
+                    Ok((
+                        r.get(0)?,
+                        r.get(1)?,
+                        r.get(2)?,
+                        r.get(3)?,
+                        r.get(4)?,
+                        r.get(5)?,
+                    ))
+                })
+                .map_err(db_err)?;
+            for r in rows {
+                collect(r.map_err(db_err)?)?;
+            }
+        } else {
+            let mut stmt = self
+                .conn
+                .prepare(
+                    "SELECT workspace, name, session_id, pane_id, provider, created_at_ms
+                     FROM agents ORDER BY workspace ASC, created_at_ms ASC, name ASC",
+                )
+                .map_err(db_err)?;
+            let rows = stmt
+                .query_map([], |r| {
+                    Ok((
+                        r.get(0)?,
+                        r.get(1)?,
+                        r.get(2)?,
+                        r.get(3)?,
+                        r.get(4)?,
+                        r.get(5)?,
+                    ))
+                })
+                .map_err(db_err)?;
+            for r in rows {
+                collect(r.map_err(db_err)?)?;
+            }
+        }
+        Ok(out)
+    }
+}
+
+#[derive(Debug)]
+pub enum RegisterAgentError {
+    DuplicateName,
+    Io(io::Error),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
