@@ -10,10 +10,11 @@ The core is a Cargo workspace under `crates/`.
 | `protocol` | Versioned control messages, independent of the transport | `domain` |
 | `config` | Versioned TOML schema and safe resolution | `domain` |
 | `vt` | Renderer-independent terminal state (`alacritty_terminal` + `vte`, ADR-0009) | none |
+| `sdk` | Public Rust client and `ResourceGovernor` policy traits for CLI, TUI, GUI, and `poimen-lowmem` | `domain`, `protocol` |
 | `holder` | Owns the PTY, VT screen state, and child processes | `domain`, `protocol`, `vt` |
-| `daemon` | Per-user process that serves clients | `domain`, `protocol`, `config` |
-| `tui` | Interactive keyboard-first TUI workspace (`ratatui` + `crossterm`) | `domain`, `protocol`, `config`, `daemon` |
-| `cli` | The single `poimen` binary (`daemon`, `holder`, `tui` and CLI client modes) | `domain`, `protocol`, `config`, `daemon`, `holder`, `tui` |
+| `daemon` | Per-user process that serves clients | `domain`, `protocol`, `config`, `sdk` |
+| `tui` | Interactive keyboard-first TUI workspace (`ratatui` + `crossterm`) | `domain`, `protocol`, `config`, `daemon`, `sdk` |
+| `cli` | The single `poimen` binary (`daemon`, `holder`, `tui` and CLI client modes) | `domain`, `protocol`, `config`, `daemon`, `holder`, `tui`, `sdk` |
 
 ## Process ownership
 

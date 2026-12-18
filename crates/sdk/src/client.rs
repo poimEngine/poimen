@@ -1,0 +1,186 @@
+//! Public Rust client speaking local protocol v1 over the per-user Unix socket (#44).
+
+use poimen_domain::session::SessionId;
+use poimen_domain::topology::{PaneId, TabId, WorkspaceId};
+use poimen_protocol::{
+    AgentMessageInfo, ErrorCode, FrameError, MessageKindInfo, Request, RequestBody, Response,
+    ResponseBody, SUPPORTED_VERSIONS, SessionInfo, WaitInfo, read_frame, write_frame,
+};
+use std::fmt;
+use std::io;
+use std::os::unix::net::UnixStream;
+use std::path::Path;
+use std::time::Duration;
+
+#[derive(Debug)]
+pub enum SdkError {
+    Io(io::Error),
+    Frame(FrameError),
+    Daemon { code: ErrorCode, message: String },
+    UnexpectedResponse(String),
+}
+
+impl fmt::Display for SdkError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Io(e) => write!(f, "io error: {e}"),
+            Self::Frame(e) => write!(f, "protocol frame error: {e:?}"),
+            Self::Daemon { code, message } => write!(f, "daemon error ({code:?}): {message}"),
+            Self::UnexpectedResponse(msg) => write!(f, "unexpected daemon response: {msg}"),
+        }
+    }
+}
+
+impl std::error::Error for SdkError {}
+
+/// Authenticated local client for CLI, TUI, desktop apps, and external Rust tools.
+pub struct PoimenClient {
+    stream: UnixStream,
+    next_id: u64,
+    negotiated_version: u32,
+}
+
+impl PoimenClient {
+    /// Connect to `daemon_sock` and negotiate local protocol v1.
+    pub fn connect(daemon_sock: &Path) -> Result<Self, SdkError> {
+        let stream = UnixStream::connect(daemon_sock).map_err(SdkError::Io)?;
+        stream
+            .set_read_timeout(Some(Duration::from_secs(10)))
+            .map_err(SdkError::Io)?;
+        stream
+            .set_write_timeout(Some(Duration::from_secs(10)))
+            .map_err(SdkError::Io)?;
+        let mut client = Self {
+            stream,
+            next_id: 1,
+            negotiated_version: 0,
+        };
+        match client.call(RequestBody::Hello {
+            versions: SUPPORTED_VERSIONS.to_vec(),
+        })? {
+            ResponseBody::HelloOk { version } => {
+                client.negotiated_version = version;
+                Ok(client)
+            }
+            ResponseBody::Error { code, message } => Err(SdkError::Daemon { code, message }),
+            other => Err(SdkError::UnexpectedResponse(format!("{other:?}"))),
+        }
+    }
+
+    pub fn protocol_version(&self) -> u32 {
+        self.negotiated_version
+    }
+
+    pub fn call(&mut self, body: RequestBody) -> Result<ResponseBody, SdkError> {
+        let id = self.next_id;
+        self.next_id += 1;
+        write_frame(&mut self.stream, &Request { id, body }).map_err(SdkError::Frame)?;
+        let res: Response = read_frame(&mut self.stream).map_err(SdkError::Frame)?;
+        if res.id != id {
+            return Err(SdkError::UnexpectedResponse(format!(
+                "response id mismatch: expected {id}, got {}",
+                res.id
+            )));
+        }
+        Ok(res.body)
+    }
+
+    pub fn list_sessions(&mut self) -> Result<Vec<SessionInfo>, SdkError> {
+        match self.call(RequestBody::List)? {
+            ResponseBody::Sessions { sessions } => Ok(sessions),
+            ResponseBody::Error { code, message } => Err(SdkError::Daemon { code, message }),
+            other => Err(SdkError::UnexpectedResponse(format!("{other:?}"))),
+        }
+    }
+
+    pub fn create_session(
+        &mut self,
+        program: impl Into<String>,
+        args: Vec<String>,
+        cwd: Option<String>,
+        workspace: Option<WorkspaceId>,
+        tab: Option<TabId>,
+        request_id: Option<String>,
+    ) -> Result<SessionInfo, SdkError> {
+        match self.call(RequestBody::Create {
+            program: program.into(),
+            args,
+            cwd,
+            workspace,
+            tab,
+            request_id,
+        })? {
+            ResponseBody::Created { info } => Ok(info),
+            ResponseBody::Error { code, message } => Err(SdkError::Daemon { code, message }),
+            other => Err(SdkError::UnexpectedResponse(format!("{other:?}"))),
+        }
+    }
+
+    pub fn inspect_session(&mut self, session: SessionId) -> Result<SessionInfo, SdkError> {
+        match self.call(RequestBody::Inspect { session })? {
+            ResponseBody::Info { info } => Ok(info),
+            ResponseBody::Error { code, message } => Err(SdkError::Daemon { code, message }),
+            other => Err(SdkError::UnexpectedResponse(format!("{other:?}"))),
+        }
+    }
+
+    pub fn stop_session(&mut self, session: SessionId) -> Result<SessionInfo, SdkError> {
+        match self.call(RequestBody::Stop { session })? {
+            ResponseBody::Stopping { info } => Ok(info),
+            ResponseBody::Error { code, message } => Err(SdkError::Daemon { code, message }),
+            other => Err(SdkError::UnexpectedResponse(format!("{other:?}"))),
+        }
+    }
+
+    pub fn send_message(
+        &mut self,
+        workspace: WorkspaceId,
+        from: PaneId,
+        to: Option<PaneId>,
+        kind: MessageKindInfo,
+        payload: impl Into<String>,
+    ) -> Result<AgentMessageInfo, SdkError> {
+        match self.call(RequestBody::SendMessage {
+            workspace,
+            from,
+            to,
+            kind,
+            payload: payload.into(),
+        })? {
+            ResponseBody::MessageSent { message } => Ok(message),
+            ResponseBody::Error { code, message } => Err(SdkError::Daemon { code, message }),
+            other => Err(SdkError::UnexpectedResponse(format!("{other:?}"))),
+        }
+    }
+
+    pub fn read_messages(
+        &mut self,
+        workspace: WorkspaceId,
+        pane: PaneId,
+        unread_only: bool,
+        limit: Option<u32>,
+    ) -> Result<Vec<AgentMessageInfo>, SdkError> {
+        match self.call(RequestBody::ReadMessages {
+            workspace,
+            pane,
+            unread_only,
+            limit,
+        })? {
+            ResponseBody::Messages { messages } => Ok(messages),
+            ResponseBody::Error { code, message } => Err(SdkError::Daemon { code, message }),
+            other => Err(SdkError::UnexpectedResponse(format!("{other:?}"))),
+        }
+    }
+
+    pub fn list_waits(
+        &mut self,
+        workspace: WorkspaceId,
+        waiter: Option<PaneId>,
+    ) -> Result<Vec<WaitInfo>, SdkError> {
+        match self.call(RequestBody::ListWaits { workspace, waiter })? {
+            ResponseBody::Waits { waits } => Ok(waits),
+            ResponseBody::Error { code, message } => Err(SdkError::Daemon { code, message }),
+            other => Err(SdkError::UnexpectedResponse(format!("{other:?}"))),
+        }
+    }
+}
