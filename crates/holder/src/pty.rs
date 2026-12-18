@@ -1,0 +1,109 @@
+//! A child process running on a PTY that this process owns.
+
+use portable_pty::{Child, CommandBuilder, MasterPty, PtySize, native_pty_system};
+use std::io::{self, Read, Write};
+use std::path::Path;
+
+pub type Output = Box<dyn Read + Send>;
+pub type Input = Box<dyn Write + Send>;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Size {
+    pub rows: u16,
+    pub cols: u16,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExitInfo {
+    pub code: u32,
+    /// Name of the terminating signal when the child was killed by one.
+    pub signal: Option<String>,
+}
+
+pub struct Pty {
+    master: Box<dyn MasterPty + Send>,
+    child: Box<dyn Child + Send + Sync>,
+    pid: u32,
+}
+
+fn io_err(e: impl std::fmt::Display) -> io::Error {
+    io::Error::other(e.to_string())
+}
+
+impl Pty {
+    /// Start `program` with `args` (each argument is passed as given, spaces included) on a new PTY.
+    /// Returns the PTY handle plus the output reader and input writer for the master side.
+    pub fn spawn(
+        program: &str,
+        args: &[String],
+        cwd: Option<&Path>,
+        size: Size,
+    ) -> io::Result<(Pty, Output, Input)> {
+        let pair = native_pty_system()
+            .openpty(PtySize {
+                rows: size.rows,
+                cols: size.cols,
+                pixel_width: 0,
+                pixel_height: 0,
+            })
+            .map_err(io_err)?;
+        let mut cmd = CommandBuilder::new(program);
+        cmd.args(args);
+        if let Some(dir) = cwd {
+            cmd.cwd(dir);
+        }
+        let child = pair.slave.spawn_command(cmd).map_err(io_err)?;
+        // The holder must not keep the slave side open, or the master never sees EOF.
+        drop(pair.slave);
+        let pid = child
+            .process_id()
+            .ok_or_else(|| io_err("child has no pid"))?;
+        let reader = pair.master.try_clone_reader().map_err(io_err)?;
+        let writer = pair.master.take_writer().map_err(io_err)?;
+        Ok((
+            Pty {
+                master: pair.master,
+                child,
+                pid,
+            },
+            reader,
+            writer,
+        ))
+    }
+
+    pub fn pid(&self) -> u32 {
+        self.pid
+    }
+
+    /// Change the terminal size through the master side; the child receives SIGWINCH.
+    pub fn resize(&self, size: Size) -> io::Result<()> {
+        self.master
+            .resize(PtySize {
+                rows: size.rows,
+                cols: size.cols,
+                pixel_width: 0,
+                pixel_height: 0,
+            })
+            .map_err(io_err)
+    }
+
+    pub fn size(&self) -> io::Result<Size> {
+        let s = self.master.get_size().map_err(io_err)?;
+        Ok(Size {
+            rows: s.rows,
+            cols: s.cols,
+        })
+    }
+
+    pub fn try_wait(&mut self) -> io::Result<Option<ExitInfo>> {
+        Ok(self.child.try_wait()?.map(|s| ExitInfo {
+            code: s.exit_code(),
+            signal: s.signal().map(str::to_owned),
+        }))
+    }
+
+    /// Ask the direct child to end. Descendants are not handled here (see cleanup by session).
+    pub fn kill(&mut self) -> io::Result<()> {
+        self.child.kill()
+    }
+}
