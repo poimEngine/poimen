@@ -8,3 +8,4 @@ publish.workspace = true
 [dependencies]
 poimen-domain = { path = "../domain" }
 poimen-protocol = { path = "../protocol" }
+portable-pty = "0.9"
