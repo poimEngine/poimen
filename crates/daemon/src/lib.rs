@@ -4,12 +4,14 @@ mod access;
 mod holder_client;
 mod reconcile;
 mod server;
+mod store;
 mod topology_state;
 mod transport;
 
 pub use holder_client::{HolderMeta, probe_holder, read_meta};
 pub use reconcile::{ReconcileReport, reconcile};
 pub use server::{Config, serve, serve_until};
+pub use store::{RequestOutcome, RequestReconcileReport, Store, state_db_path};
 pub use transport::{
     OwnedSocket, current_uid, default_runtime_dir, ensure_owned_dir, session_dir, sessions_dir,
     socket_path,

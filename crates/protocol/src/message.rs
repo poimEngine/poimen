@@ -93,6 +93,8 @@ pub enum RequestBody {
         workspace: Option<WorkspaceId>,
         #[serde(default, skip_serializing_if = "Option::is_none", with = "opt_tab_id")]
         tab: Option<TabId>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        request_id: Option<String>,
     },
     List,
     Inspect {
@@ -125,6 +127,60 @@ pub enum RequestBody {
     ListAccess {
         #[serde(with = "session_id")]
         session: SessionId,
+    },
+    /// Send a structured message from one agent pane to another pane (or broadcast to workspace when `to` is `None`).
+    SendMessage {
+        #[serde(with = "workspace_id")]
+        workspace: WorkspaceId,
+        #[serde(with = "pane_id")]
+        from: PaneId,
+        #[serde(default, skip_serializing_if = "Option::is_none", with = "opt_pane_id")]
+        to: Option<PaneId>,
+        kind: MessageKindInfo,
+        payload: String,
+    },
+    /// Read messages addressed to `pane` or broadcast to `workspace` in monotonic order.
+    ReadMessages {
+        #[serde(with = "workspace_id")]
+        workspace: WorkspaceId,
+        #[serde(with = "pane_id")]
+        pane: PaneId,
+        #[serde(default)]
+        unread_only: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        limit: Option<u32>,
+    },
+    /// Mark a message as acknowledged by `pane`.
+    AckMessage {
+        message_id: String,
+        #[serde(with = "pane_id")]
+        pane: PaneId,
+    },
+    /// Register a durable wait relationship (`waiter` awaiting `awaited` panes).
+    RegisterWait {
+        #[serde(with = "workspace_id")]
+        workspace: WorkspaceId,
+        #[serde(with = "pane_id")]
+        waiter: PaneId,
+        awaited: Vec<String>,
+        reason: String,
+    },
+    /// Resolve a durable wait with a verified outcome summary.
+    ResolveWait {
+        wait_id: String,
+        summary: String,
+    },
+    /// Cancel a durable wait with an explicit reason.
+    CancelWait {
+        wait_id: String,
+        reason: String,
+    },
+    /// List durable waits in `workspace`, optionally filtered by `waiter`.
+    ListWaits {
+        #[serde(with = "workspace_id")]
+        workspace: WorkspaceId,
+        #[serde(default, skip_serializing_if = "Option::is_none", with = "opt_pane_id")]
+        waiter: Option<PaneId>,
     },
 }
 
@@ -168,6 +224,24 @@ pub enum ResponseBody {
     AccessList {
         grants: Vec<GrantInfo>,
     },
+    MessageSent {
+        message: AgentMessageInfo,
+    },
+    Messages {
+        messages: Vec<AgentMessageInfo>,
+    },
+    MessageAcked {
+        message_id: String,
+    },
+    WaitRegistered {
+        wait: WaitInfo,
+    },
+    WaitUpdated {
+        wait: WaitInfo,
+    },
+    Waits {
+        waits: Vec<WaitInfo>,
+    },
     Error {
         code: ErrorCode,
         message: String,
@@ -187,7 +261,57 @@ pub enum ErrorCode {
     PermissionDenied,
     /// The session's state does not allow the operation (for example attaching to a stopped session).
     InvalidState,
+    /// An interrupted create request could not be unambiguously reconciled after a daemon restart.
+    AmbiguousRecovery,
     Internal,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MessageKindInfo {
+    Brief,
+    Update,
+    Deliverable,
+    Question,
+    System,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentMessageInfo {
+    pub id: String,
+    #[serde(with = "workspace_id")]
+    pub workspace: WorkspaceId,
+    #[serde(with = "pane_id")]
+    pub from: PaneId,
+    #[serde(default, skip_serializing_if = "Option::is_none", with = "opt_pane_id")]
+    pub to: Option<PaneId>,
+    pub kind: MessageKindInfo,
+    pub payload: String,
+    pub created_at_ms: u64,
+    pub acked: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WaitStatusInfo {
+    Pending,
+    Resolved,
+    Canceled,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WaitInfo {
+    pub id: String,
+    #[serde(with = "workspace_id")]
+    pub workspace: WorkspaceId,
+    #[serde(with = "pane_id")]
+    pub waiter: PaneId,
+    pub awaited: Vec<String>,
+    pub reason: String,
+    pub status: WaitStatusInfo,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub outcome: Option<String>,
+    pub created_at_ms: u64,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

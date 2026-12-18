@@ -1,0 +1,619 @@
+//! Durable SQLite store (`<runtime_dir>/state.db`, mode `0600`) for:
+//! - Idempotent create-request recovery across daemon crashes (#61)
+//! - Bounded inter-agent communication buffer / mailbox and workspace broadcasts (#107)
+//! - Durable wait registrations between coordinating agents (#107)
+
+use poimen_domain::bus::{MAX_MAILBOX_RETENTION, MessageId, MessageKind, WaitId};
+use poimen_domain::session::SessionId;
+use poimen_domain::topology::{PaneId, WorkspaceId};
+use poimen_protocol::{AgentMessageInfo, MessageKindInfo, WaitInfo, WaitStatusInfo};
+use rusqlite::{Connection, OptionalExtension, params};
+use std::collections::BTreeSet;
+use std::fs;
+use std::io;
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RequestOutcome {
+    InFlight { session: SessionId },
+    Completed { session: SessionId },
+    Failed { message: String },
+    Ambiguous { session: SessionId, message: String },
+}
+
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct RequestReconcileReport {
+    pub recovered_completed: Vec<String>,
+    pub marked_ambiguous: Vec<String>,
+}
+
+pub struct Store {
+    conn: Connection,
+}
+
+fn db_err(e: rusqlite::Error) -> io::Error {
+    io::Error::other(format!("sqlite error: {e}"))
+}
+
+fn now_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+pub fn state_db_path(runtime_dir: &Path) -> PathBuf {
+    runtime_dir.join("state.db")
+}
+
+impl Store {
+    /// Open or create `<runtime_dir>/state.db` with private `0600` permissions and WAL durability.
+    pub fn open(runtime_dir: &Path) -> io::Result<Self> {
+        let path = state_db_path(runtime_dir);
+        if let Ok(meta) = fs::symlink_metadata(&path)
+            && meta.file_type().is_symlink()
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("refusing to open symlinked state db {}", path.display()),
+            ));
+        }
+
+        let conn = Connection::open(&path).map_err(db_err)?;
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600))?;
+        conn.execute_batch(
+            "PRAGMA journal_mode = WAL;
+             PRAGMA synchronous = FULL;
+             PRAGMA foreign_keys = ON;
+             CREATE TABLE IF NOT EXISTS create_requests (
+                 request_id    TEXT PRIMARY KEY,
+                 status        TEXT NOT NULL,
+                 session_id    TEXT,
+                 error_msg     TEXT,
+                 created_at_ms INTEGER NOT NULL
+             );
+             CREATE TABLE IF NOT EXISTS agent_messages (
+                 id            INTEGER PRIMARY KEY AUTOINCREMENT,
+                 workspace     TEXT NOT NULL,
+                 from_pane     TEXT NOT NULL,
+                 to_pane       TEXT,
+                 kind          TEXT NOT NULL,
+                 payload       TEXT NOT NULL,
+                 created_at_ms INTEGER NOT NULL,
+                 acked_by_json TEXT NOT NULL DEFAULT '[]'
+             );
+             CREATE INDEX IF NOT EXISTS idx_agent_messages_ws_id
+                 ON agent_messages (workspace, id);
+             CREATE TABLE IF NOT EXISTS agent_waits (
+                 id                 INTEGER PRIMARY KEY AUTOINCREMENT,
+                 workspace          TEXT NOT NULL,
+                 waiter_pane        TEXT NOT NULL,
+                 awaited_panes_json TEXT NOT NULL,
+                 reason             TEXT NOT NULL,
+                 status             TEXT NOT NULL,
+                 outcome            TEXT,
+                 created_at_ms      INTEGER NOT NULL
+             );
+             CREATE INDEX IF NOT EXISTS idx_agent_waits_ws_waiter
+                 ON agent_waits (workspace, waiter_pane, id);",
+        )
+        .map_err(db_err)?;
+        Ok(Self { conn })
+    }
+
+    pub fn lookup_request(&self, request_id: &str) -> io::Result<Option<RequestOutcome>> {
+        let row: Option<(String, Option<String>, Option<String>)> = self
+            .conn
+            .query_row(
+                "SELECT status, session_id, error_msg FROM create_requests WHERE request_id = ?1",
+                params![request_id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .optional()
+            .map_err(db_err)?;
+
+        let Some((status, session_raw, error_msg)) = row else {
+            return Ok(None);
+        };
+        let parse_sid = |raw: Option<String>| -> io::Result<SessionId> {
+            raw.and_then(|s| s.parse::<SessionId>().ok())
+                .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "corrupt session_id"))
+        };
+        let outcome = match status.as_str() {
+            "in_flight" => RequestOutcome::InFlight {
+                session: parse_sid(session_raw)?,
+            },
+            "completed" => RequestOutcome::Completed {
+                session: parse_sid(session_raw)?,
+            },
+            "failed" => RequestOutcome::Failed {
+                message: error_msg.unwrap_or_else(|| "request failed".to_string()),
+            },
+            "ambiguous" => RequestOutcome::Ambiguous {
+                session: parse_sid(session_raw)?,
+                message: error_msg.unwrap_or_else(|| {
+                    "interrupted create request requires operator review".to_string()
+                }),
+            },
+            other => {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("unknown request status {other:?}"),
+                ));
+            }
+        };
+        Ok(Some(outcome))
+    }
+
+    pub fn begin_request(&self, request_id: &str, session: SessionId) -> io::Result<()> {
+        self.conn
+            .execute(
+                "INSERT INTO create_requests (request_id, status, session_id, error_msg, created_at_ms)
+                 VALUES (?1, 'in_flight', ?2, NULL, ?3)",
+                params![request_id, session.to_string(), now_ms() as i64],
+            )
+            .map_err(db_err)?;
+        Ok(())
+    }
+
+    pub fn complete_request(&self, request_id: &str, session: SessionId) -> io::Result<()> {
+        self.conn
+            .execute(
+                "UPDATE create_requests SET status = 'completed', session_id = ?2, error_msg = NULL
+                 WHERE request_id = ?1",
+                params![request_id, session.to_string()],
+            )
+            .map_err(db_err)?;
+        Ok(())
+    }
+
+    pub fn fail_request(&self, request_id: &str, message: &str) -> io::Result<()> {
+        self.conn
+            .execute(
+                "UPDATE create_requests SET status = 'failed', error_msg = ?2 WHERE request_id = ?1",
+                params![request_id, message],
+            )
+            .map_err(db_err)?;
+        Ok(())
+    }
+
+    /// Reconcile any create requests left `in_flight` when a previous daemon exited abruptly.
+    ///
+    /// If the pre-allocated session was adopted as a live holder, mark it `completed` so retries
+    /// return that existing session. Otherwise mark it `ambiguous` so retries surface explicit
+    /// uncertainty instead of launching a duplicate shell.
+    pub fn reconcile_in_flight(
+        &self,
+        adopted_sessions: &BTreeSet<SessionId>,
+    ) -> io::Result<RequestReconcileReport> {
+        let mut stmt = self
+            .conn
+            .prepare(
+                "SELECT request_id, session_id FROM create_requests WHERE status = 'in_flight'",
+            )
+            .map_err(db_err)?;
+        let rows: Vec<(String, Option<String>)> = stmt
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+            .map_err(db_err)?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(db_err)?;
+        drop(stmt);
+
+        let mut report = RequestReconcileReport::default();
+        for (req_id, sid_raw) in rows {
+            let sid = sid_raw.and_then(|s| s.parse::<SessionId>().ok());
+            if let Some(s) = sid
+                && adopted_sessions.contains(&s)
+            {
+                self.conn
+                    .execute(
+                        "UPDATE create_requests SET status = 'completed', error_msg = NULL WHERE request_id = ?1",
+                        params![&req_id],
+                    )
+                    .map_err(db_err)?;
+                report.recovered_completed.push(req_id);
+            } else {
+                self.conn
+                    .execute(
+                        "UPDATE create_requests
+                         SET status = 'ambiguous',
+                             error_msg = 'daemon restarted while create request was in flight; review before retrying'
+                         WHERE request_id = ?1",
+                        params![&req_id],
+                    )
+                    .map_err(db_err)?;
+                report.marked_ambiguous.push(req_id);
+            }
+        }
+        Ok(report)
+    }
+
+    /// Append a structured message to the bounded durable buffer for `workspace`.
+    pub fn send_message(
+        &self,
+        workspace: WorkspaceId,
+        from: PaneId,
+        to: Option<PaneId>,
+        kind: MessageKind,
+        payload: &str,
+    ) -> io::Result<AgentMessageInfo> {
+        let ts = now_ms();
+        let ws_str = workspace.to_string();
+        let from_str = from.to_string();
+        let to_str = to.map(|p| p.to_string());
+        self.conn
+            .execute(
+                "INSERT INTO agent_messages (workspace, from_pane, to_pane, kind, payload, created_at_ms, acked_by_json)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, '[]')",
+                params![ws_str, from_str, to_str, kind.as_str(), payload, ts as i64],
+            )
+            .map_err(db_err)?;
+        let row_id = self.conn.last_insert_rowid() as u64;
+
+        // Enforce bounded retention per workspace by pruning oldest excess records.
+        self.conn
+            .execute(
+                "DELETE FROM agent_messages
+                 WHERE workspace = ?1
+                   AND id NOT IN (
+                       SELECT id FROM agent_messages
+                       WHERE workspace = ?1
+                       ORDER BY id DESC
+                       LIMIT ?2
+                   )",
+                params![ws_str, MAX_MAILBOX_RETENTION as i64],
+            )
+            .map_err(db_err)?;
+
+        Ok(AgentMessageInfo {
+            id: MessageId::new(row_id).to_string(),
+            workspace,
+            from,
+            to,
+            kind: to_kind_info(kind),
+            payload: payload.to_owned(),
+            created_at_ms: ts,
+            acked: false,
+        })
+    }
+
+    /// Read messages addressed directly to `pane` or broadcast to `workspace`, in monotonic order.
+    pub fn read_messages(
+        &self,
+        workspace: WorkspaceId,
+        pane: PaneId,
+        unread_only: bool,
+        limit: Option<u32>,
+    ) -> io::Result<Vec<AgentMessageInfo>> {
+        let ws_str = workspace.to_string();
+        let pane_str = pane.to_string();
+        let mut stmt = self
+            .conn
+            .prepare(
+                "SELECT id, from_pane, to_pane, kind, payload, created_at_ms, acked_by_json
+                 FROM agent_messages
+                 WHERE workspace = ?1 AND (to_pane IS NULL OR to_pane = ?2)
+                 ORDER BY id ASC",
+            )
+            .map_err(db_err)?;
+
+        let rows = stmt
+            .query_map(params![ws_str, pane_str], |r| {
+                Ok((
+                    r.get::<_, i64>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, Option<String>>(2)?,
+                    r.get::<_, String>(3)?,
+                    r.get::<_, String>(4)?,
+                    r.get::<_, i64>(5)?,
+                    r.get::<_, String>(6)?,
+                ))
+            })
+            .map_err(db_err)?;
+
+        let max_items = limit.map(|l| l as usize).unwrap_or(usize::MAX);
+        let mut out = Vec::new();
+        for row in rows {
+            let (id, from_raw, to_raw, kind_raw, payload, ts, acked_json) = row.map_err(db_err)?;
+            let acked_by: Vec<String> = serde_json::from_str(&acked_json).unwrap_or_default();
+            let acked = acked_by.iter().any(|p| p == &pane_str);
+            if unread_only && acked {
+                continue;
+            }
+            let from: PaneId = from_raw
+                .parse()
+                .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, format!("{e}")))?;
+            let to = match to_raw {
+                Some(raw) => Some(
+                    raw.parse::<PaneId>()
+                        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, format!("{e}")))?,
+                ),
+                None => None,
+            };
+            let kind = MessageKind::parse(&kind_raw).ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("bad message kind {kind_raw:?}"),
+                )
+            })?;
+            out.push(AgentMessageInfo {
+                id: MessageId::new(id as u64).to_string(),
+                workspace,
+                from,
+                to,
+                kind: to_kind_info(kind),
+                payload,
+                created_at_ms: ts as u64,
+                acked,
+            });
+            if out.len() >= max_items {
+                break;
+            }
+        }
+        Ok(out)
+    }
+
+    /// Record acknowledgement of `message_id` by `pane` (verifying workspace ownership).
+    pub fn ack_message(&self, message_id: MessageId, pane: PaneId) -> io::Result<AckResult> {
+        let row: Option<(String, Option<String>, String)> = self
+            .conn
+            .query_row(
+                "SELECT workspace, to_pane, acked_by_json FROM agent_messages WHERE id = ?1",
+                params![message_id.number() as i64],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .optional()
+            .map_err(db_err)?;
+
+        let Some((ws_raw, to_raw, acked_json)) = row else {
+            return Ok(AckResult::NotFound);
+        };
+        let pane_str = pane.to_string();
+        if ws_raw != pane.workspace().to_string() {
+            return Ok(AckResult::ScopeDenied);
+        }
+        if let Some(target) = to_raw
+            && target != pane_str
+        {
+            return Ok(AckResult::ScopeDenied);
+        }
+
+        let mut acked_by: Vec<String> = serde_json::from_str(&acked_json).unwrap_or_default();
+        if !acked_by.iter().any(|p| p == &pane_str) {
+            acked_by.push(pane_str);
+            let encoded = serde_json::to_string(&acked_by)
+                .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))?;
+            self.conn
+                .execute(
+                    "UPDATE agent_messages SET acked_by_json = ?2 WHERE id = ?1",
+                    params![message_id.number() as i64, encoded],
+                )
+                .map_err(db_err)?;
+        }
+        Ok(AckResult::Acked)
+    }
+
+    pub fn register_wait(
+        &self,
+        workspace: WorkspaceId,
+        waiter: PaneId,
+        awaited: &[PaneId],
+        reason: &str,
+    ) -> io::Result<WaitInfo> {
+        let ts = now_ms();
+        let awaited_strs: Vec<String> = awaited.iter().map(ToString::to_string).collect();
+        let awaited_json = serde_json::to_string(&awaited_strs)
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))?;
+        self.conn
+            .execute(
+                "INSERT INTO agent_waits (workspace, waiter_pane, awaited_panes_json, reason, status, outcome, created_at_ms)
+                 VALUES (?1, ?2, ?3, ?4, 'pending', NULL, ?5)",
+                params![
+                    workspace.to_string(),
+                    waiter.to_string(),
+                    awaited_json,
+                    reason,
+                    ts as i64
+                ],
+            )
+            .map_err(db_err)?;
+        let row_id = self.conn.last_insert_rowid() as u64;
+        Ok(WaitInfo {
+            id: WaitId::new(row_id).to_string(),
+            workspace,
+            waiter,
+            awaited: awaited_strs,
+            reason: reason.to_owned(),
+            status: WaitStatusInfo::Pending,
+            outcome: None,
+            created_at_ms: ts,
+        })
+    }
+
+    pub fn update_wait(
+        &self,
+        wait_id: WaitId,
+        new_status: WaitStatusInfo,
+        outcome: &str,
+    ) -> io::Result<Option<WaitInfo>> {
+        let status_str = match new_status {
+            WaitStatusInfo::Pending => "pending",
+            WaitStatusInfo::Resolved => "resolved",
+            WaitStatusInfo::Canceled => "canceled",
+        };
+        let changed = self
+            .conn
+            .execute(
+                "UPDATE agent_waits SET status = ?2, outcome = ?3 WHERE id = ?1",
+                params![wait_id.number() as i64, status_str, outcome],
+            )
+            .map_err(db_err)?;
+        if changed == 0 {
+            return Ok(None);
+        }
+        self.get_wait(wait_id)
+    }
+
+    pub fn get_wait(&self, wait_id: WaitId) -> io::Result<Option<WaitInfo>> {
+        let row = self
+            .conn
+            .query_row(
+                "SELECT id, workspace, waiter_pane, awaited_panes_json, reason, status, outcome, created_at_ms
+                 FROM agent_waits WHERE id = ?1",
+                params![wait_id.number() as i64],
+                |r| {
+                    Ok((
+                        r.get::<_, i64>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, String>(2)?,
+                        r.get::<_, String>(3)?,
+                        r.get::<_, String>(4)?,
+                        r.get::<_, String>(5)?,
+                        r.get::<_, Option<String>>(6)?,
+                        r.get::<_, i64>(7)?,
+                    ))
+                },
+            )
+            .optional()
+            .map_err(db_err)?;
+        row.map(parse_wait_row).transpose()
+    }
+
+    pub fn list_waits(
+        &self,
+        workspace: WorkspaceId,
+        waiter: Option<PaneId>,
+    ) -> io::Result<Vec<WaitInfo>> {
+        let ws_str = workspace.to_string();
+        let mut out = Vec::new();
+        if let Some(w) = waiter {
+            let mut stmt = self
+                .conn
+                .prepare(
+                    "SELECT id, workspace, waiter_pane, awaited_panes_json, reason, status, outcome, created_at_ms
+                     FROM agent_waits
+                     WHERE workspace = ?1 AND waiter_pane = ?2
+                     ORDER BY id ASC",
+                )
+                .map_err(db_err)?;
+            let rows = stmt
+                .query_map(params![ws_str, w.to_string()], |r| {
+                    Ok((
+                        r.get::<_, i64>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, String>(2)?,
+                        r.get::<_, String>(3)?,
+                        r.get::<_, String>(4)?,
+                        r.get::<_, String>(5)?,
+                        r.get::<_, Option<String>>(6)?,
+                        r.get::<_, i64>(7)?,
+                    ))
+                })
+                .map_err(db_err)?;
+            for r in rows {
+                out.push(parse_wait_row(r.map_err(db_err)?)?);
+            }
+        } else {
+            let mut stmt = self
+                .conn
+                .prepare(
+                    "SELECT id, workspace, waiter_pane, awaited_panes_json, reason, status, outcome, created_at_ms
+                     FROM agent_waits
+                     WHERE workspace = ?1
+                     ORDER BY id ASC",
+                )
+                .map_err(db_err)?;
+            let rows = stmt
+                .query_map(params![ws_str], |r| {
+                    Ok((
+                        r.get::<_, i64>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, String>(2)?,
+                        r.get::<_, String>(3)?,
+                        r.get::<_, String>(4)?,
+                        r.get::<_, String>(5)?,
+                        r.get::<_, Option<String>>(6)?,
+                        r.get::<_, i64>(7)?,
+                    ))
+                })
+                .map_err(db_err)?;
+            for r in rows {
+                out.push(parse_wait_row(r.map_err(db_err)?)?);
+            }
+        }
+        Ok(out)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AckResult {
+    Acked,
+    NotFound,
+    ScopeDenied,
+}
+
+#[allow(clippy::type_complexity)]
+fn parse_wait_row(
+    row: (
+        i64,
+        String,
+        String,
+        String,
+        String,
+        String,
+        Option<String>,
+        i64,
+    ),
+) -> io::Result<WaitInfo> {
+    let (id, ws_raw, waiter_raw, awaited_json, reason, status_raw, outcome, ts) = row;
+    let workspace: WorkspaceId = ws_raw
+        .parse()
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, format!("{e}")))?;
+    let waiter: PaneId = waiter_raw
+        .parse()
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, format!("{e}")))?;
+    let awaited: Vec<String> = serde_json::from_str(&awaited_json).unwrap_or_default();
+    let status = match status_raw.as_str() {
+        "pending" => WaitStatusInfo::Pending,
+        "resolved" => WaitStatusInfo::Resolved,
+        "canceled" => WaitStatusInfo::Canceled,
+        other => {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("unknown wait status {other:?}"),
+            ));
+        }
+    };
+    Ok(WaitInfo {
+        id: WaitId::new(id as u64).to_string(),
+        workspace,
+        waiter,
+        awaited,
+        reason,
+        status,
+        outcome,
+        created_at_ms: ts as u64,
+    })
+}
+
+pub fn from_kind_info(k: MessageKindInfo) -> MessageKind {
+    match k {
+        MessageKindInfo::Brief => MessageKind::Brief,
+        MessageKindInfo::Update => MessageKind::Update,
+        MessageKindInfo::Deliverable => MessageKind::Deliverable,
+        MessageKindInfo::Question => MessageKind::Question,
+        MessageKindInfo::System => MessageKind::System,
+    }
+}
+
+pub fn to_kind_info(k: MessageKind) -> MessageKindInfo {
+    match k {
+        MessageKind::Brief => MessageKindInfo::Brief,
+        MessageKind::Update => MessageKindInfo::Update,
+        MessageKind::Deliverable => MessageKindInfo::Deliverable,
+        MessageKind::Question => MessageKindInfo::Question,
+        MessageKind::System => MessageKindInfo::System,
+    }
+}

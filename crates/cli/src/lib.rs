@@ -401,6 +401,7 @@ fn run_start(runtime_dir: &Path, args: &[String]) -> Result<(), String> {
         cwd,
         workspace,
         tab,
+        request_id: None,
     })? {
         ResponseBody::Created { info } => {
             let pid_str = read_meta(&session_dir(runtime_dir, info.id))
