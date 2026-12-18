@@ -19,12 +19,14 @@ pub struct Resolved {
     pub sources: BTreeMap<&'static str, Source>,
 }
 
-const KEYS: [&str; 9] = [
+const KEYS: [&str; 11] = [
     "session.default_shell_profile",
     "session.max_concurrent",
     "agents.default_provider",
     "terminal.scrollback_lines",
+    "terminal.history_bytes",
     "terminal.max_paste_bytes",
+    "terminal.confirm_multiline_paste",
     "shell_profiles",
     "tui",
     "theme",
@@ -37,7 +39,9 @@ fn set_keys(p: &Partial) -> Vec<&'static str> {
         p.max_concurrent.is_some(),
         p.default_provider.is_some(),
         p.scrollback_lines.is_some(),
+        p.history_bytes.is_some(),
         p.max_paste_bytes.is_some(),
+        p.confirm_multiline_paste.is_some(),
         !p.shell_profiles.is_empty(),
         p.tui.is_set(),
         p.theme.is_set(),
@@ -155,6 +159,23 @@ pub fn resolve_with_lua(
                     ),
                 ));
             }
+        }
+        if let (Some(wanted), Some(current)) = (p.history_bytes, config.terminal.history_bytes)
+            && wanted > current
+        {
+            return Err(err(
+                "terminal.history_bytes",
+                format!(
+                    "{wanted} exceeds the limit {current} set by {}",
+                    describe(&sources["terminal.history_bytes"])
+                ),
+            ));
+        }
+        if p.confirm_multiline_paste == Some(false) && config.terminal.confirm_multiline_paste {
+            return Err(err(
+                "terminal.confirm_multiline_paste",
+                "project files cannot disable multiline paste confirmation".into(),
+            ));
         }
         for k in set_keys(&p) {
             sources.insert(k, Source::Project(file.to_owned()));
