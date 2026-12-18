@@ -1,0 +1,314 @@
+# Manual de uso de Poimen (`poimEngine`)
+
+> **Documento vivo:** este manual describe cómo compilar, configurar y usar **Poimen** (motor persistente de terminal + TUI + CLI JSON para agentes de código). Se mantiene sincronizado en **GitHub** (`poimEngine/poimen/docs/manual/README.md`) y en **Obsidian** (`poimen-vault/wiki/concepts/Manual de uso de Poimen.md`) y se actualiza con cada nuevo issue o funcionalidad mergeada.
+
+---
+
+## 1. Qué es Poimen
+
+**Poimen** es un runtime persistente en Rust para shells y agentes de código (estilo `tmux` diseñado desde cero para agentes):
+
+- **Persistencia real:** cada sesión vive en su propio proceso `poimen holder` dueño del PTY y del estado de pantalla VT (`alacritty_terminal` + `vte`). Si cierras la TUI, te desconectas o muere el `poimen daemon`, tus shells y agentes **siguen vivos** con el mismo PID y pantalla intacta.
+- **Motor + TUI (sin GUI):** `poimEngine/poimen` es únicamente el motor de terminal, la TUI interactiva, la CLI programable y el SDK público (`poimen-sdk`). La interfaz gráfica vive aparte en `poimen-app`.
+- **Coordinación multi-agente:** topología estable (`machine`/`workspace`/`tab`/`pane`), variables `POIMEN_*` inyectadas automáticamente, bus durable de mensajes y esperas (`waits`) en SQLite (`0600`), y CLI JSON con códigos de salida estrictos (`0`/`1`/`2`).
+- **Control de memoria y limpieza segura:** colas acotadas con drenaje justo, límites `[terminal]`, limpieza de árboles de procesos por cgroup v2 delegado (o fallback `/proc` honesto) y políticas avanzadas en `poimen-lowmem`.
+
+---
+
+## 2. Compilación e instalación rápida
+
+Requiere Rust `1.96.1` (vía `rustup`):
+
+```bash
+cd /home/apolo/poimEngine/poimen
+~/.cargo/bin/cargo +1.96.1 build --release --locked --bin poimen
+```
+
+El binario queda en:
+```text
+/home/apolo/poimEngine/poimen/target/release/poimen
+```
+
+Opcional: crea un enlace simbólico en tu `PATH` para invocar solo `poimen`:
+```bash
+mkdir -p ~/.local/bin
+ln -sf /home/apolo/poimEngine/poimen/target/release/poimen ~/.local/bin/poimen
+poimen --help
+```
+
+### Directorio de ejecución (`runtime-dir`)
+Por defecto Poimen guarda sus sockets y base de datos en `$XDG_RUNTIME_DIR/poimen` (en Linux típico: `/run/user/1000/poimen`, permisos `0700`/`0600`).
+Puedes aislar un entorno de prueba en cualquier momento con:
+```bash
+poimen --runtime-dir /tmp/poimen-prueba tui
+# o mediante variable de entorno:
+POIMEN_RUNTIME_DIR=/tmp/poimen-prueba poimen list
+```
+
+---
+
+## 3. Usar la TUI interactiva (`poimen tui`)
+
+```bash
+poimen tui          # TrueColor + bordes configurables (auto-arranca el daemon)
+poimen tui --ascii  # Modo ASCII puro (sin colores ni bordes Unicode)
+```
+
+Al abrir `poimen tui`:
+1. Arranca el daemon automáticamente si no está corriendo.
+2. Si ya tenías sesiones vivas, se reconecta a ellas conservando sus pantallas VT; si no hay ninguna, abre `s1`.
+3. En la **barra superior** verás: host · sesión activa y PID · estado `[run]` · modo (`PTY`, `NAV` o `PREFIX Ctrl-b`) · número de panes (`panes:N` / `[ZOOM]`) · consumo de memoria real (**`mem: X.X MiB`**).
+
+### Modos de foco
+- **`PTY` (por defecto):** todas las teclas — incluido **`Ctrl+C`**, flechas, `vim`, `claude`, `codex` — pasan directo al shell/agente del pane enfocado. Poimen nunca secuestra `Ctrl+C`.
+- **`PREFIX` (`Ctrl-b`):** arma un comando de control de Poimen.
+- **`NAV` (`Ctrl-b Tab`):** navega por la lista de sesiones del sidebar con el teclado (`Enter` vuelve a `PTY`).
+
+### Atajos por defecto (prefijo `Ctrl-b`, personalizable)
+
+| Atajo | Acción |
+|---|---|
+| `Ctrl-b v` | Dividir el pane actual **verticalmente** (lado a lado) |
+| `Ctrl-b s` | Dividir el pane actual **horizontalmente** (arriba/abajo) |
+| `Ctrl-b o` | Rotar el foco al siguiente pane visible |
+| `Ctrl-b z` | Activar/desactivar **zoom** en el pane activo (`[ZOOM]`) |
+| `Ctrl-b n` | Crear una nueva sesión |
+| `Ctrl-b j` / `Ctrl-b k` | Siguiente / anterior sesión (en `NAV` también `↑`/`↓`) |
+| `Ctrl-b Tab` | Cambiar foco al sidebar (`NAV`) |
+| `Ctrl-b b` | Mostrar / ocultar el sidebar |
+| `Ctrl-b r` | **Recargar configuración** (`config.toml` + `init.lua`) en caliente sin perder sesiones |
+| `Ctrl-b x` | Detener la sesión activa y limpiar su árbol de procesos |
+| `Ctrl-b d` (o `q` en `NAV`) | **Desconectar (detach)** dejando vivos el daemon, las sesiones y sus pantallas |
+| `Ctrl-b Ctrl-b` | Enviar un `Ctrl-b` literal al programa dentro del pane |
+
+---
+
+## 4. Personalización estilo Neovim (TOML + Lua)
+
+Toda la terminal (tema, colores RGB, bordes, sidebar, atajos, límites de historial/paste y perfiles de shell) es configurable y recargable en vivo con `Ctrl-b r`.
+
+### Comandos de configuración
+```bash
+poimen config path                              # Muestra rutas de config.toml e init.lua
+poimen config init                              # Genera ~/.config/poimen/config.toml (0600)
+poimen config init --lua                        # Genera ~/.config/poimen/init.lua opcional (0600)
+poimen config show                              # Muestra la configuración efectiva y su origen
+poimen config check                             # Valida la configuración y los límites [terminal]
+poimen config explain terminal.history_bytes    # Explica una clave concreta, rango y valor por defecto
+```
+
+### Ejemplo de `~/.config/poimen/config.toml`
+```toml
+schema_version = 1
+
+[session]
+max_concurrent = 32
+default_shell_profile = "bash"
+
+[terminal]
+scrollback_lines = 10000
+history_lines = 10000
+history_bytes = 8388608          # 8 MiB por sesión (0 desactiva historial)
+max_paste_bytes = 262144         # 256 KiB
+confirm_multiline_paste = true
+
+[tui]
+sidebar_open = true
+sidebar_width = 26               # 16..=60
+border_style = "rounded"         # "rounded" | "plain" | "ascii"
+ascii_only = false
+show_top_bar = true
+show_footer = true
+
+[theme]
+preset = "dark"                  # "dark" | "light" | "ansi"
+# Overrides opcionales en #RRGGBB:
+# bar_bg = "#181e2a"
+# accent_pty = "#2e8b57"
+
+[keymap]
+prefix = "ctrl-b"                # ctrl-<a-z> o ctrl-space (ctrl-c está prohibido)
+split_vertical = "v"             # puedes usar "%" estilo tmux
+split_horizontal = "s"           # puedes usar '"' estilo tmux
+next_pane = "o"
+zoom_pane = "z"
+reload_config = "r"
+
+[shell_profiles.bash]
+program = "/bin/bash"
+args = ["-l"]
+```
+
+### Ejemplo de `~/.config/poimen/init.lua` (opcional, solo ámbito de usuario)
+```lua
+poimen.setup({
+  theme = {
+    preset = "dark",
+    accent_pty = "#2e8b57",
+  },
+  keymap = {
+    prefix = "ctrl-a",
+    split_vertical = "%",
+    split_horizontal = '"',
+  },
+  tui = {
+    border_style = "rounded",
+    sidebar_open = true,
+  },
+})
+```
+> **Seguridad y rendimiento de Lua:** los archivos de proyecto (`.poimen/config.toml`) **nunca ejecutan Lua**; `init.lua` solo se evalúa en `~/.config/poimen/init.lua` propiedad del usuario (`0600`). Además, la VM de Lua solo se crea si existe `init.lua` y se destruye al terminar de leer la configuración (coste `0` en tiempo de ejecución del PTY/TUI). Si un cambio tiene un error de sintaxis, `Ctrl-b r` mantiene la configuración anterior funcionando.
+
+---
+
+## 5. Gestión de sesiones desde la línea de comandos
+
+```bash
+# Arrancar el daemon manualmente (si no usas `poimen tui`)
+poimen daemon &
+
+# Crear sesiones en segundo plano
+poimen start
+poimen start --cwd /ruta/al/proyecto -- bash
+poimen start -- sh -c 'sleep 300 & echo "vivo"; exec sh'
+
+# Listar e inspeccionar
+poimen list
+poimen inspect s1
+
+# Adjuntar en crudo a una sesión (salir sin cerrarla con Ctrl-])
+poimen attach s1
+
+# Detener una sesión y limpiar todo su árbol de procesos sin dejar huérfanos
+poimen stop s1
+```
+
+---
+
+## 6. Topología estable y CLI JSON para scripts y agentes
+
+Cada pane lanzado por Poimen recibe automáticamente estas 6 variables autoritativas (sobreescribiendo cualquier intento de falsificación del entorno padre):
+
+- `POIMEN_ENV=1`
+- `POIMEN_MACHINE_ID` (ej. `local`)
+- `POIMEN_WORKSPACE_ID` (ej. `w1`)
+- `POIMEN_TAB_ID` (ej. `w1:t1`)
+- `POIMEN_PANE_ID` (ej. `w1:p1`)
+- `POIMEN_SOCKET` (ruta al socket del daemon)
+
+Los IDs son monotónicos y persistidos en `topology.json` (`0600`): nunca se reutilizan aunque cierres un pane o muera el daemon.
+
+### Contrato de salida de la CLI JSON
+Todos los subcomandos bajo `workspace`, `tab`, `pane` y `agent` siguen un contrato estricto:
+- **Código `0`:** éxito, JSON en `stdout`.
+- **Código `1`:** error en tiempo de ejecución, JSON en `stderr`.
+- **Código `2`:** error de uso (flags inválidos, tecla desconocida, argumentos faltantes).
+
+### Comandos de `workspace`, `tab` y `pane`
+```bash
+# Explorar topología
+poimen workspace list
+poimen tab list --workspace w1
+poimen pane list --workspace w1
+
+# Dividir sin robar el foco
+poimen pane split --pane w1:p1 --no-focus --cwd /ruta/repo
+
+# Ejecutar un comando y leer salida / esperar patrón
+poimen pane run w1:p2 "cargo test"
+poimen pane read w1:p2 --mode visible --lines 40     # modos: visible | recent | unwrapped
+poimen pane wait-output w1:p2 --match "test result: ok" --timeout-ms 15000
+poimen pane wait-output w1:p2 --regex "passed; 0 failed" --timeout-ms 15000
+
+# Enviar teclas con validación previa (si alguna tecla es inválida no se envía nada)
+poimen pane send-keys w1:p2 Ctrl-c Enter
+
+# Desde dentro de un pane de Poimen puedes usar --current en lugar del ID explícito:
+poimen pane read --current --mode visible
+```
+
+### Comandos de control de agentes (`poimen agent`)
+```bash
+# Lanzar y listar agentes con nombre único por workspace
+poimen agent start --name worker-1 --workspace w1 --cwd /ruta/repo -- sh
+poimen agent list --workspace w1
+
+# Enviar un prompt (bracketed paste atómico) y esperar respuesta/bloqueo/stall
+poimen agent prompt worker-1 "Ejecuta los tests unitarios" --wait --until "DONE" --timeout-ms 30000 --stall-ms 5000
+
+# Esperar y leer salida de un agente
+poimen agent wait worker-1 --until "DONE" --timeout-ms 30000
+poimen agent read worker-1 --mode recent --lines 60
+```
+
+---
+
+## 7. Bus durable de mensajes y esperas (`waits`) entre agentes
+
+El daemon mantiene un buffer/bus persistente en SQLite (`state.db`, WAL, `0600`) para coordinar agentes sin perder mensajes si el daemon se reinicia:
+
+```bash
+# Enviar mensaje directo o broadcast (omite --to para broadcast a todo el workspace)
+# Tipos (--kind): brief | update | deliverable | question | system
+poimen agent send --from w1:p1 --to w1:p2 --workspace w1 --kind brief "Revisa crates/holder"
+poimen agent send --from w1:p1 --workspace w1 --kind update "Compilación lista"
+
+# Leer buzón y confirmar lectura (ack)
+poimen agent inbox --pane w1:p2 --workspace w1 --unread --limit 20
+poimen agent ack <MSG_ID> --pane w1:p2
+
+# Registrar, consultar y resolver esperas explícitas entre agentes
+poimen agent register-wait --waiter w1:p1 --workspace w1 --await w1:p2,w1:p3 --reason "Esperando pruebas"
+poimen agent waits --workspace w1
+poimen agent resolve-wait <WAIT_ID> --summary "Pruebas en verde"
+poimen agent cancel-wait <WAIT_ID> --reason "Cancelado por el coordinador"
+```
+
+---
+
+## 8. Gestión de memoria (`lowmem`), cgroup v2 y benchmarks (`poimen-bench`)
+
+### Atribución y limpieza de procesos en Linux
+- Si el host ofrece **cgroup v2 delegado por usuario**, cada holder crea un sub-cgroup leaf propio, usa `cgroup.kill` en `poimen stop` (eliminando incluso procesos que llamaron a `setsid`) y borra el sub-cgroup al terminar.
+- Si no hay delegación cgroup v2 (o si exportas `POIMEN_DISABLE_CGROUP_SCOPE=1`), el holder hace fallback honesto a árbol `/proc` y reporta explícitamente `process_group_limited`.
+- **`detach` nunca mata procesos**; solo `poimen stop` (o `Ctrl-b x`) limpia el árbol atribuible de esa sesión sin tocar sesiones hermanas.
+
+### Políticas avanzadas (`poimen-lowmem`) y benchmarks (`poimen-bench`)
+- `poimEngine/poimen` expone el trait público `ResourceGovernor` en `crates/sdk` con un `CommunityGovernor` básico por defecto.
+- `poimEngine/poimen-lowmem` (repo privado) implementa `LowmemGovernor` (admisión por presupuesto de RAM con cola `queued: resource_capacity`, reserva del 15% para `Lead`, reclamación escalonada spill→compact→evict sin tocar `Lead` ni trabajo sin guardar) y `ScrollbackSpillStore` (`0700`/`0600` con checksum FNV-1a). Nunca cuenta `SIGSTOP`/freeze como ahorro de RAM.
+- Para correr la suite reproducible de benchmarks (runtime real + comparativa `community` vs `poimen-lowmem`):
+```bash
+cd /home/apolo/poimEngine/poimen-bench
+CARGO_NET_GIT_FETCH_WITH_CLI=true ~/.cargo/bin/cargo +1.96.1 run --release -- all \
+  --poimen-bin /home/apolo/poimEngine/poimen/target/release/poimen \
+  --sessions 6 --lines 1500 --probes 15
+```
+
+---
+
+## 9. Solución de problemas frecuentes
+
+### Error `unknown variant 'screen'` al abrir `poimen tui`
+- **Causa:** había un `poimen daemon` o `poimen holder` de una compilación antigua todavía vivo en `/run/user/1000/poimen` (porque Poimen mantiene vivas las sesiones entre reinicios).
+- **Solución:**
+  1. Sal de la TUI con `Ctrl-b d`.
+  2. Lista procesos vivos (`ps -ef | grep poimen`), detén la sesión vieja con `poimen stop s1` y mata el PID del daemon antiguo, luego abre de nuevo `poimen tui`.
+  3. Alternativa sin tocar tus sesiones viejas: usa `poimen --runtime-dir /tmp/poimen-nuevo tui`.
+
+### Error de permisos al cargar `config.toml` o `init.lua`
+- Poimen rechaza configuraciones legibles o escribibles por grupo u otros. Asegura permisos estrictos:
+```bash
+chmod 700 ~/.config/poimen
+chmod 600 ~/.config/poimen/config.toml ~/.config/poimen/init.lua 2>/dev/null || true
+```
+
+### Prompts rotos o sin colores dentro del pane
+- `Pty::spawn` inyecta `TERM=xterm-256color` (si falta o venía `TERM=dumb`) y `COLORTERM=truecolor`. Si tu terminal externo no soporta TrueColor ni Unicode, lanza `poimen tui --ascii` o configura `theme.preset = "ansi"` y `tui.border_style = "ascii"`.
+
+---
+
+## 10. Historial de actualizaciones del manual (por issue/PR)
+
+| Fecha | Issues / PRs | Cambios reflejados en este manual |
+|---|---|---|
+| 2026-12-19 | Base completa hasta `b012d8f` (PR #82–#112; `poimen-lowmem` PR #1; `poimen-bench` PR #1) | Primera edición integral del manual vivo: TUI multi-pane + `mem:`, configuración TOML+Lua y `config check`/`explain`, CLI de sesiones, topología `POIMEN_*`, CLI JSON `workspace`/`tab`/`pane`/`agent`, bus durable y `waits`, `lowmem`/cgroup v2/`poimen-bench` y solución de problemas. |
