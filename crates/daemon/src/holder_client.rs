@@ -1,0 +1,292 @@
+//! Client for talking to a holder process over its Unix socket and spawning new holders detached.
+
+use poimen_domain::session::{ExitStatus, SessionId};
+use poimen_protocol::holder::{
+    HolderRequest, HolderRequestBody, HolderResponse, HolderResponseBody, HolderStatus,
+};
+use poimen_protocol::{ExitInfo, FrameError, read_frame, write_frame};
+use std::fs;
+use std::io;
+use std::os::unix::net::UnixStream;
+use std::os::unix::process::CommandExt;
+use std::path::Path;
+use std::process::{Command, Stdio};
+use std::thread;
+use std::time::{Duration, Instant};
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HolderMeta {
+    pub session: SessionId,
+    pub holder_pid: u32,
+    pub child_pid: u32,
+}
+
+pub fn read_meta(session_dir: &Path) -> io::Result<HolderMeta> {
+    let raw = fs::read_to_string(session_dir.join("meta.json"))?;
+    let val: serde_json::Value = serde_json::from_str(&raw)
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))?;
+    let session = val
+        .get("session")
+        .and_then(|v| v.as_str())
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "missing session in meta.json"))?
+        .parse::<SessionId>()
+        .map_err(|e| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("bad session id {}", e.0),
+            )
+        })?;
+    let holder_pid = val
+        .get("holder_pid")
+        .and_then(|v| v.as_u64())
+        .and_then(|n| u32::try_from(n).ok())
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "missing holder_pid"))?;
+    let child_pid = val
+        .get("child_pid")
+        .and_then(|v| v.as_u64())
+        .and_then(|n| u32::try_from(n).ok())
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "missing child_pid"))?;
+    Ok(HolderMeta {
+        session,
+        holder_pid,
+        child_pid,
+    })
+}
+
+fn frame_to_io(e: FrameError) -> io::Error {
+    match e {
+        FrameError::Closed => io::Error::new(io::ErrorKind::UnexpectedEof, "holder closed stream"),
+        FrameError::TooLarge(n) => io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("holder frame too large: {n}"),
+        ),
+        FrameError::Io(e) => e,
+        FrameError::Json(e) => io::Error::new(io::ErrorKind::InvalidData, e.to_string()),
+    }
+}
+
+fn connect_and_hello(
+    session_dir: &Path,
+    expected_session: SessionId,
+) -> io::Result<(UnixStream, u32)> {
+    let mut stream = UnixStream::connect(session_dir.join("holder.sock"))?;
+    stream.set_read_timeout(Some(Duration::from_secs(5)))?;
+    stream.set_write_timeout(Some(Duration::from_secs(5)))?;
+    write_frame(
+        &mut stream,
+        &HolderRequest {
+            id: 1,
+            body: HolderRequestBody::Hello {
+                versions: vec![1],
+                session: expected_session,
+            },
+        },
+    )
+    .map_err(frame_to_io)?;
+    let res: HolderResponse = read_frame(&mut stream).map_err(frame_to_io)?;
+    match res.body {
+        HolderResponseBody::HelloOk {
+            version: 1,
+            child_pid,
+        } => Ok((stream, child_pid)),
+        HolderResponseBody::Error { code, message } => Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("holder rejected hello ({code:?}): {message}"),
+        )),
+        other => Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("unexpected hello response: {other:?}"),
+        )),
+    }
+}
+
+/// Verify `meta.json` and the live `holder.sock` agree on `expected_session` and `child_pid`,
+/// then return the holder's metadata and current status.
+pub fn probe_holder(
+    session_dir: &Path,
+    expected_session: SessionId,
+) -> io::Result<(HolderMeta, HolderStatus)> {
+    let meta = read_meta(session_dir)?;
+    if meta.session != expected_session {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!(
+                "meta.json session {} does not match directory {expected_session}",
+                meta.session
+            ),
+        ));
+    }
+    let (mut stream, child_pid) = connect_and_hello(session_dir, expected_session)?;
+    if child_pid != meta.child_pid {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!(
+                "holder child_pid {child_pid} does not match meta.json {}",
+                meta.child_pid
+            ),
+        ));
+    }
+    write_frame(
+        &mut stream,
+        &HolderRequest {
+            id: 2,
+            body: HolderRequestBody::Status,
+        },
+    )
+    .map_err(frame_to_io)?;
+    let res: HolderResponse = read_frame(&mut stream).map_err(frame_to_io)?;
+    match res.body {
+        HolderResponseBody::Status { status } => Ok((meta, status)),
+        HolderResponseBody::Error { code, message } => Err(io::Error::other(format!(
+            "holder status error ({code:?}): {message}"
+        ))),
+        other => Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("unexpected status response: {other:?}"),
+        )),
+    }
+}
+
+pub fn query_status(session_dir: &Path, session: SessionId) -> io::Result<HolderStatus> {
+    let (mut stream, _) = connect_and_hello(session_dir, session)?;
+    write_frame(
+        &mut stream,
+        &HolderRequest {
+            id: 2,
+            body: HolderRequestBody::Status,
+        },
+    )
+    .map_err(frame_to_io)?;
+    let res: HolderResponse = read_frame(&mut stream).map_err(frame_to_io)?;
+    match res.body {
+        HolderResponseBody::Status { status } => Ok(status),
+        HolderResponseBody::Error { code, message } => Err(io::Error::other(format!(
+            "holder status error ({code:?}): {message}"
+        ))),
+        other => Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("unexpected status response: {other:?}"),
+        )),
+    }
+}
+
+pub fn terminate_holder(session_dir: &Path, session: SessionId) -> io::Result<()> {
+    let (mut stream, _) = connect_and_hello(session_dir, session)?;
+    write_frame(
+        &mut stream,
+        &HolderRequest {
+            id: 2,
+            body: HolderRequestBody::Terminate,
+        },
+    )
+    .map_err(frame_to_io)?;
+    match read_frame::<_, HolderResponse>(&mut stream) {
+        Ok(HolderResponse {
+            body: HolderResponseBody::Done,
+            ..
+        })
+        | Err(FrameError::Closed) => Ok(()),
+        Ok(HolderResponse {
+            body: HolderResponseBody::Error { code, message },
+            ..
+        }) => Err(io::Error::other(format!(
+            "holder terminate error ({code:?}): {message}"
+        ))),
+        Ok(other) => Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("unexpected terminate response: {other:?}"),
+        )),
+        Err(e) => Err(frame_to_io(e)),
+    }
+}
+
+pub fn to_domain_exit(e: ExitInfo) -> ExitStatus {
+    match e {
+        ExitInfo::Code(c) => ExitStatus::Code(c),
+        ExitInfo::Signal(s) => ExitStatus::Signal(s),
+    }
+}
+
+/// Spawn the holder as a separate detached process (its own session when `setsid` is available,
+/// otherwise its own process group) and wait until it answers `hello_ok`.
+#[allow(clippy::too_many_arguments)]
+pub fn spawn_holder(
+    holder_program: &Path,
+    holder_args: &[String],
+    session: SessionId,
+    session_dir: &Path,
+    program: &str,
+    args: &[String],
+    cwd: Option<&str>,
+) -> io::Result<HolderMeta> {
+    let mut full_args: Vec<String> = holder_args.to_vec();
+    full_args.push("--session".to_string());
+    full_args.push(session.to_string());
+    full_args.push("--dir".to_string());
+    full_args.push(session_dir.display().to_string());
+    if let Some(dir) = cwd {
+        full_args.push("--cwd".to_string());
+        full_args.push(dir.to_string());
+    }
+    full_args.push("--".to_string());
+    full_args.push(program.to_string());
+    full_args.extend(args.iter().cloned());
+
+    let mut child = spawn_detached(holder_program, &full_args)?;
+    let meta_path = session_dir.join("meta.json");
+    let sock_path = session_dir.join("holder.sock");
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        if let Ok(Some(status)) = child.try_wait()
+            && !status.success()
+        {
+            return Err(io::Error::other(format!(
+                "holder exited before becoming ready ({status})"
+            )));
+        }
+        if meta_path.exists() && sock_path.exists() {
+            match probe_holder(session_dir, session) {
+                Ok((meta, _)) => {
+                    // Reap the short-lived `setsid` wrapper if it already exited.
+                    let _ = child.try_wait();
+                    return Ok(meta);
+                }
+                Err(_) if Instant::now() < deadline => {}
+                Err(e) => return Err(e),
+            }
+        }
+        if Instant::now() >= deadline {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                format!(
+                    "holder for {session} did not become ready at {}",
+                    session_dir.display()
+                ),
+            ));
+        }
+        thread::sleep(Duration::from_millis(20));
+    }
+}
+
+fn spawn_detached(program: &Path, args: &[String]) -> io::Result<std::process::Child> {
+    let mut setsid = Command::new("setsid");
+    setsid
+        .arg(program)
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    match setsid.spawn() {
+        Ok(child) => Ok(child),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            let mut cmd = Command::new(program);
+            cmd.args(args)
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .process_group(0);
+            cmd.spawn()
+        }
+        Err(e) => Err(e),
+    }
+}

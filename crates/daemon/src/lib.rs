@@ -1,1 +1,12 @@
 //! Per-user daemon: serves clients and tracks sessions. It starts a holder process but never links the holder crate.
+
+mod holder_client;
+mod server;
+mod transport;
+
+pub use holder_client::{HolderMeta, probe_holder, read_meta};
+pub use server::{Config, serve, serve_until};
+pub use transport::{
+    OwnedSocket, current_uid, default_runtime_dir, ensure_owned_dir, session_dir, sessions_dir,
+    socket_path,
+};
