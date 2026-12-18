@@ -1,0 +1,3 @@
+schema_version = 1
+[shell_profiles."a b"]
+program = "/bin/sh"
