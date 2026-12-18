@@ -9,6 +9,8 @@ publish.workspace = true
 poimen-domain = { path = "../domain" }
 poimen-protocol = { path = "../protocol" }
 poimen-config = { path = "../config" }
+poimen-daemon = { path = "../daemon" }
+poimen-holder = { path = "../holder" }
 
 [[bin]]
 name = "poimen"
