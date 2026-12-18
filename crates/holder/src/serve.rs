@@ -3,7 +3,10 @@
 use crate::pty::{Pty, Size};
 use poimen_domain::session::SessionId;
 use poimen_protocol::holder::*;
-use poimen_protocol::{ErrorCode, ExitInfo, FrameError, negotiate, read_frame, write_frame};
+use poimen_protocol::{
+    ErrorCode, ExitInfo, FrameError, MAX_FRAME_LEN, negotiate, read_frame, write_frame,
+};
+use poimen_vt::{Color as VtColor, Screen as VtScreen};
 use std::fs::{self, OpenOptions};
 use std::io::{self, Read, Write};
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
@@ -34,10 +37,13 @@ enum Push {
     Exited(ExitInfo),
 }
 
+const DEFAULT_SCROLLBACK_LINES: usize = 10_000;
+
 struct State {
     ring: Vec<u8>,
     /// Offset of the first byte in `ring`; `ring_start + ring.len()` is the next byte's offset.
     ring_start: u64,
+    screen: VtScreen,
     last_input_seq: u64,
     exit: Option<ExitInfo>,
     subscribers: Vec<Sender<Push>>,
@@ -50,6 +56,7 @@ impl State {
 
     fn append(&mut self, data: &[u8]) {
         let offset = self.next_offset();
+        self.screen.feed(data);
         self.ring.extend_from_slice(data);
         if self.ring.len() > RING_BYTES {
             let drop = self.ring.len() - RING_BYTES;
@@ -154,6 +161,7 @@ pub fn serve(cfg: Config) -> io::Result<()> {
         state: Mutex::new(State {
             ring: Vec::new(),
             ring_start: 0,
+            screen: VtScreen::new(cfg.size.rows, cfg.size.cols, DEFAULT_SCROLLBACK_LINES),
             last_input_seq: 0,
             exit: None,
             subscribers: Vec::new(),
@@ -290,7 +298,10 @@ fn handle(shared: Arc<Shared>, conn: UnixStream) {
             HolderRequestBody::Write { input_seq, data } => write_input(&shared, input_seq, &data),
             HolderRequestBody::Resize { rows, cols } => {
                 match lock(&shared.pty).resize(Size { rows, cols }) {
-                    Ok(()) => HolderResponseBody::Done,
+                    Ok(()) => {
+                        lock(&shared.state).screen.resize(rows, cols);
+                        HolderResponseBody::Done
+                    }
                     Err(e) => error(ErrorCode::Internal, e.to_string()),
                 }
             }
@@ -312,6 +323,7 @@ fn handle(shared: Arc<Shared>, conn: UnixStream) {
                     data: st.ring[skip..].to_vec(),
                 }
             }
+            HolderRequestBody::Screen => build_screen_response(&shared, id),
             HolderRequestBody::Subscribe { from } => {
                 let (tx, rx) = mpsc::channel();
                 // Replay and registration under one lock: no byte is missed or sent twice.
@@ -383,6 +395,77 @@ fn handle(shared: Arc<Shared>, conn: UnixStream) {
             return;
         }
     }
+}
+
+fn map_vt_color(c: VtColor) -> ScreenColor {
+    match c {
+        VtColor::Default => ScreenColor::Default,
+        VtColor::Indexed(index) => ScreenColor::Indexed { index },
+        VtColor::Rgb(r, g, b) => ScreenColor::Rgb { r, g, b },
+    }
+}
+
+fn build_screen_response(shared: &Shared, id: u64) -> HolderResponseBody {
+    let (snap, output_offset) = {
+        let st = lock(&shared.state);
+        (st.screen.snapshot(), st.next_offset())
+    };
+    let lines: Vec<ScreenRow> = snap
+        .lines
+        .iter()
+        .map(|row| ScreenRow {
+            runs: row
+                .runs
+                .iter()
+                .map(|r| ScreenRun {
+                    text: r.text.clone(),
+                    fg: map_vt_color(r.style.fg),
+                    bg: map_vt_color(r.style.bg),
+                    flags: r.style.flags,
+                })
+                .collect(),
+        })
+        .collect();
+    let mut screen = ScreenSnapshot {
+        seq: snap.seq,
+        output_offset,
+        rows: snap.rows,
+        cols: snap.cols,
+        cursor_row: snap.cursor_row,
+        cursor_col: snap.cursor_col,
+        cursor_visible: snap.cursor_visible,
+        alt_screen: snap.alt_screen,
+        lines,
+    };
+    let body = HolderResponseBody::Screen {
+        screen: screen.clone(),
+    };
+    let fits = serde_json::to_vec(&HolderResponse { id, body })
+        .map(|v| v.len() <= MAX_FRAME_LEN)
+        .unwrap_or(false);
+    if !fits {
+        // Pathological rainbow screen exceeds MAX_FRAME_LEN: fall back to plain runs per row so
+        // the frame always fits without dropping text.
+        screen.lines = snap
+            .lines
+            .iter()
+            .map(|row| {
+                let text = row.plain_text();
+                let runs = if text.is_empty() {
+                    Vec::new()
+                } else {
+                    vec![ScreenRun {
+                        text,
+                        fg: ScreenColor::Default,
+                        bg: ScreenColor::Default,
+                        flags: 0,
+                    }]
+                };
+                ScreenRow { runs }
+            })
+            .collect();
+    }
+    HolderResponseBody::Screen { screen }
 }
 
 fn status(shared: &Shared) -> HolderResponseBody {

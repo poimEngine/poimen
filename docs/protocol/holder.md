@@ -30,6 +30,7 @@ Only the owning user: the directory is `0700` and the socket `0600`. The holder 
 | `resize` | `done` | Terminal size through the master side; the child gets `SIGWINCH` |
 | `terminate` | `done` | Kill every process in the child's session, then exit |
 | `snapshot` | `snapshot` | Recent output with its byte offset |
+| `screen` | `screen` | Current rendered VT screen (styled runs, cursor, alt-screen, sequence) |
 | `subscribe` | `snapshot`, then pushed `output` and finally `exited` | Replay from an offset, then follow |
 
 Responses echo the request `id`. Pushed `output` and `exited` messages use id `0`. `exited` is sent after the last `output`, and the holder keeps running briefly afterwards so the daemon can read the exit status.

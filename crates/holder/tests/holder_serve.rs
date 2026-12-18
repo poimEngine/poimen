@@ -782,3 +782,118 @@ fn spawn_failure_returns_error_and_leaves_no_socket_or_meta() {
     assert!(!dir.join("meta.json").exists());
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn screen_preserves_vt_state_colors_and_alt_screen_across_reconnects() {
+    let h = RunningHolder::start(
+        SessionId::new(28),
+        unique_dir(),
+        "sh",
+        sh_args(r#"stty -echo; while IFS= read -r line; do eval "$line"; done"#),
+        Duration::from_millis(100),
+    );
+    let (mut c1, _) = h.connect_and_hello();
+
+    // Flood more than RING_BYTES (64 KiB), then clear screen and draw a styled line.
+    assert_eq!(
+        c1.call(HolderRequestBody::Write {
+            input_seq: 1,
+            data: b"awk 'BEGIN{for(i=0;i<1200;i++) printf \"%06d_XXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXX\\n\", i}'; printf '\\033[2J\\033[H\\033[1;38;2;10;200;30mPERSIST_OK\\033[0m\\r\\nLINE_TWO'\n".to_vec(),
+        }),
+        HolderResponseBody::Done
+    );
+    wait_snapshot_contains(&mut c1, "LINE_TWO");
+    drop(c1);
+
+    // A brand-new client asks for Screen and gets the exact VT screen with RGB color & bold flag.
+    let (mut c2, _) = h.connect_and_hello();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let screen = loop {
+        match c2.call(HolderRequestBody::Screen) {
+            HolderResponseBody::Screen { screen } => {
+                let row0: String = screen.lines[0]
+                    .runs
+                    .iter()
+                    .map(|r| r.text.as_str())
+                    .collect();
+                let row1: String = screen.lines[1]
+                    .runs
+                    .iter()
+                    .map(|r| r.text.as_str())
+                    .collect();
+                if row0.contains("PERSIST_OK") && row1.contains("LINE_TWO") {
+                    break screen;
+                }
+            }
+            other => panic!("expected Screen, got {other:?}"),
+        }
+        assert!(
+            Instant::now() < deadline,
+            "screen did not reflect drawn text"
+        );
+        thread::sleep(Duration::from_millis(20));
+    };
+    assert!(screen.output_offset > RING_BYTES as u64);
+    assert!(!screen.alt_screen);
+    assert_eq!(screen.lines[0].runs[0].text, "PERSIST_OK");
+    assert_eq!(
+        screen.lines[0].runs[0].fg,
+        ScreenColor::Rgb {
+            r: 10,
+            g: 200,
+            b: 30
+        }
+    );
+    assert_eq!(screen.lines[0].runs[0].flags, SCREEN_FLAG_BOLD);
+
+    // Enter alternate screen, verify alt_screen=true, then leave and verify primary restored.
+    assert_eq!(
+        c2.call(HolderRequestBody::Write {
+            input_seq: 2,
+            data: b"printf '\\033[?1049h\\033[HALT_VIEW'\n".to_vec(),
+        }),
+        HolderResponseBody::Done
+    );
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        if let HolderResponseBody::Screen { screen } = c2.call(HolderRequestBody::Screen)
+            && screen.alt_screen
+            && screen.lines[0]
+                .runs
+                .iter()
+                .any(|r| r.text.contains("ALT_VIEW"))
+        {
+            break;
+        }
+        assert!(Instant::now() < deadline, "alt_screen did not activate");
+        thread::sleep(Duration::from_millis(20));
+    }
+
+    assert_eq!(
+        c2.call(HolderRequestBody::Write {
+            input_seq: 3,
+            data: b"printf '\\033[?1049l'\n".to_vec(),
+        }),
+        HolderResponseBody::Done
+    );
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        if let HolderResponseBody::Screen { screen } = c2.call(HolderRequestBody::Screen)
+            && !screen.alt_screen
+            && screen.lines[0]
+                .runs
+                .iter()
+                .any(|r| r.text.contains("PERSIST_OK"))
+        {
+            break;
+        }
+        assert!(Instant::now() < deadline, "primary screen was not restored");
+        thread::sleep(Duration::from_millis(20));
+    }
+
+    assert_eq!(
+        c2.call(HolderRequestBody::Terminate),
+        HolderResponseBody::Done
+    );
+    h.join().unwrap();
+}

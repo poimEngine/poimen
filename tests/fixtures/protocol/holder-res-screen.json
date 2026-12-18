@@ -1,0 +1,36 @@
+{
+  "id": 9,
+  "screen": {
+    "alt_screen": false,
+    "cols": 20,
+    "cursor_col": 7,
+    "cursor_row": 0,
+    "cursor_visible": true,
+    "lines": [
+      {
+        "runs": [
+          {
+            "fg": {
+              "b": 120,
+              "g": 200,
+              "kind": "rgb",
+              "r": 80
+            },
+            "flags": 1,
+            "text": "$ "
+          },
+          {
+            "text": "hello"
+          }
+        ]
+      },
+      {
+        "runs": []
+      }
+    ],
+    "output_offset": 1024,
+    "rows": 2,
+    "seq": 12
+  },
+  "type": "screen"
+}

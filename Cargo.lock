@@ -336,6 +336,7 @@ version = "0.0.0"
 dependencies = [
  "poimen-domain",
  "poimen-protocol",
+ "poimen-vt",
  "portable-pty",
  "serde_json",
 ]

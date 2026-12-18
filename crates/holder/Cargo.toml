@@ -8,5 +8,6 @@ publish.workspace = true
 [dependencies]
 poimen-domain = { path = "../domain" }
 poimen-protocol = { path = "../protocol" }
+poimen-vt = { path = "../vt" }
 portable-pty = "0.9"
 serde_json = "1.0.157"

@@ -7,7 +7,7 @@ ALLOWED = {  # crate -> workspace crates it may depend on
     "protocol": {"domain"},
     "config": {"domain"},
     "vt": set(),
-    "holder": {"domain", "protocol"},
+    "holder": {"domain", "protocol", "vt"},
     "daemon": {"domain", "protocol", "config"},
     "cli": {"domain", "protocol", "config", "daemon", "holder"},
 }
