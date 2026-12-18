@@ -7,6 +7,7 @@ use crate::attach::run_attach;
 use crate::client::{DaemonClient, fmt_daemon_error};
 use poimen_config::{
     Source, config_root, load as load_config, user_file, user_lua_file, write_default_user_config,
+    write_default_user_lua,
 };
 use poimen_daemon::{
     Config as DaemonConfig, current_uid, default_runtime_dir, read_meta, serve as serve_daemon,
@@ -423,7 +424,12 @@ fn run_config(args: &[String]) -> Result<(), String> {
         }
         "init" => {
             let force = args.iter().any(|a| a == "--force");
-            let path = write_default_user_config(&root, force).map_err(|e| e.to_string())?;
+            let lua = args.iter().any(|a| a == "--lua");
+            let path = if lua {
+                write_default_user_lua(&root, force).map_err(|e| e.to_string())?
+            } else {
+                write_default_user_config(&root, force).map_err(|e| e.to_string())?
+            };
             println!("wrote {}", path.display());
             Ok(())
         }
