@@ -1,0 +1,12 @@
+{
+  "id": 7,
+  "info": {
+    "attached_clients": 1,
+    "id": "s7",
+    "owner": 1000,
+    "state": {
+      "kind": "stopping"
+    }
+  },
+  "type": "stopping"
+}
