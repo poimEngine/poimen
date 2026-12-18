@@ -124,7 +124,9 @@ name = "poimen-cli"
 version = "0.0.0"
 dependencies = [
  "poimen-config",
+ "poimen-daemon",
  "poimen-domain",
+ "poimen-holder",
  "poimen-protocol",
 ]
 

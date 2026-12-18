@@ -8,7 +8,7 @@ ALLOWED = {  # crate -> workspace crates it may depend on
     "config": {"domain"},
     "holder": {"domain", "protocol"},
     "daemon": {"domain", "protocol", "config"},
-    "cli": {"domain", "protocol", "config"},
+    "cli": {"domain", "protocol", "config", "daemon", "holder"},
 }
 PTY_CRATES = {"portable-pty", "nix", "libc", "rustix"}  # only the holder may use these
 PTY_OWNER = "holder"

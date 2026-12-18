@@ -9,13 +9,14 @@ The core is a Cargo workspace under `crates/`. The desktop renderer lives in `po
 | `config` | Versioned TOML schema and safe resolution | `domain` |
 | `holder` | Owns the PTY and child processes | `domain`, `protocol` |
 | `daemon` | Per-user process that serves clients | `domain`, `protocol`, `config` |
-| `cli` | The `poimen` binary and command line client | `domain`, `protocol`, `config` |
+| `cli` | The single `poimen` binary (`daemon`, `holder` and CLI client modes) | `domain`, `protocol`, `config`, `daemon`, `holder` |
 
 ## Process ownership
 
 - The **holder** is the only process that owns a PTY and its children. Only the `holder` crate may depend on PTY or OS process crates (`portable-pty`, `nix`, `libc`, `rustix`).
 - The **daemon** starts a holder as a separate process through an executable path and never links the `holder` crate, so a daemon restart does not end sessions.
-- Clients (the CLI now; the TUI and desktop app later) reach the daemon through `protocol` only.
+- The **`poimen` binary** (`cli`) links both `daemon` and `holder` solely to dispatch its `poimen daemon` and `poimen holder` subcommands from one executable; client subcommands (`start`, `list`, `inspect`, `attach`, `stop`) talk to the daemon and holder over `protocol` only.
+- Future external clients (the TUI and desktop app) reach the daemon through `protocol` only.
 
 ## Planned crates
 
