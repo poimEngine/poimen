@@ -6,7 +6,7 @@ use crate::holder_client::{
     to_domain_exit,
 };
 use crate::reconcile::reconcile_sessions;
-use crate::store::{AckResult, RequestOutcome, Store, from_kind_info};
+use crate::store::{AckResult, RegisterAgentError, RequestOutcome, Store, from_kind_info};
 use crate::topology_state::{PersistedTopology, save_persisted_topology};
 use crate::transport::{OwnedSocket, session_dir, socket_path};
 use poimen_domain::access::{ActorId, GrantId};
@@ -230,6 +230,21 @@ fn handle_client(shared: Arc<Shared>, mut conn: UnixStream, client_id: ClientId)
             RequestBody::ListWaits { workspace, waiter } => {
                 handle_list_waits(&shared, workspace, waiter)
             }
+            RequestBody::RegisterAgent {
+                name,
+                session,
+                workspace,
+                pane,
+                provider,
+            } => handle_register_agent(
+                &shared,
+                &name,
+                session,
+                workspace,
+                pane,
+                provider.as_deref(),
+            ),
+            RequestBody::ListAgents { workspace } => handle_list_agents(&shared, workspace),
         };
         if send(&mut conn, id, body).is_err() {
             break;
@@ -690,6 +705,49 @@ fn handle_list_waits(
     }
     match lock(&shared.store).list_waits(workspace, waiter) {
         Ok(waits) => ResponseBody::Waits { waits },
+        Err(e) => err(ErrorCode::Internal, e.to_string()),
+    }
+}
+
+fn handle_register_agent(
+    shared: &Shared,
+    name: &str,
+    session: SessionId,
+    workspace: WorkspaceId,
+    pane: PaneId,
+    provider: Option<&str>,
+) -> ResponseBody {
+    let trimmed = name.trim();
+    if trimmed.is_empty()
+        || trimmed.len() > 64
+        || !trimmed
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+    {
+        return err(
+            ErrorCode::InvalidRequest,
+            format!("invalid agent name {name:?}; use 1..=64 letters, digits, '-' or '_'"),
+        );
+    }
+    if pane.workspace() != workspace {
+        return err(
+            ErrorCode::PermissionDenied,
+            format!("pane {pane} does not belong to workspace {workspace}"),
+        );
+    }
+    match lock(&shared.store).register_agent(trimmed, session, workspace, pane, provider) {
+        Ok(agent) => ResponseBody::AgentRegistered { agent },
+        Err(RegisterAgentError::DuplicateName) => err(
+            ErrorCode::InvalidRequest,
+            format!("agent name {trimmed:?} already exists in workspace {workspace}"),
+        ),
+        Err(RegisterAgentError::Io(e)) => err(ErrorCode::Internal, e.to_string()),
+    }
+}
+
+fn handle_list_agents(shared: &Shared, workspace: Option<WorkspaceId>) -> ResponseBody {
+    match lock(&shared.store).list_agents(workspace) {
+        Ok(agents) => ResponseBody::Agents { agents },
         Err(e) => err(ErrorCode::Internal, e.to_string()),
     }
 }

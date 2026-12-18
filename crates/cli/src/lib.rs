@@ -2,9 +2,11 @@
 
 mod attach;
 mod client;
+pub mod json_cli;
 
 use crate::attach::run_attach;
 use crate::client::{DaemonClient, fmt_daemon_error};
+pub use crate::json_cli::CliError;
 use poimen_config::{
     Source, config_root, load as load_config, user_file, user_lua_file, write_default_user_config,
     write_default_user_lua,
@@ -36,6 +38,12 @@ COMMANDS:
   inspect <SESSION>            Show session details and PIDs
   attach <SESSION>             Attach to a running session (Ctrl-] to detach)
   stop <SESSION>               Terminate a session and its process tree
+  workspace <list>             Scriptable JSON workspace commands
+  tab <list>                   Scriptable JSON tab commands
+  pane <list|split|run|read|wait-output|send-keys>
+                               Scriptable JSON pane commands (0 ok, 1 runtime, 2 usage)
+  agent <start|list|prompt|wait|read|send|inbox|ack|register-wait|resolve-wait|cancel-wait|waits>
+                               Scriptable JSON agent control and inter-agent bus commands
   config <init|path|show>      Manage user configuration (~/.config/poimen/config.toml)
   holder --session <ID> --dir <DIR> [--cwd <DIR>] [--rows N] [--cols N] -- <CMD> [ARGS...]
                                Internal mode launched by the daemon to own one PTY
@@ -49,6 +57,17 @@ pub fn run<I>(args: I) -> Result<(), String>
 where
     I: IntoIterator<Item = String>,
 {
+    run_cli(args).map_err(|e| match e {
+        CliError::Message(m)
+        | CliError::JsonRuntime { message: m, .. }
+        | CliError::Usage { message: m, .. } => m,
+    })
+}
+
+pub fn run_cli<I>(args: I) -> Result<(), CliError>
+where
+    I: IntoIterator<Item = String>,
+{
     let mut iter = args.into_iter().peekable();
     let mut runtime_override: Option<PathBuf> = None;
 
@@ -56,9 +75,10 @@ where
         match arg.as_str() {
             "--runtime-dir" => {
                 iter.next();
-                let dir = iter
-                    .next()
-                    .ok_or_else(|| "--runtime-dir requires a path".to_string())?;
+                let dir = iter.next().ok_or_else(|| CliError::Usage {
+                    json: false,
+                    message: "--runtime-dir requires a path".to_string(),
+                })?;
                 runtime_override = Some(PathBuf::from(dir));
             }
             "-h" | "--help" => {
@@ -88,45 +108,85 @@ where
             println!("poimen {}", env!("CARGO_PKG_VERSION"));
             Ok(())
         }
-        "holder" => run_holder(&rest),
+        "holder" => run_holder(&rest).map_err(CliError::Message),
         "tui" => {
-            let (runtime, rest) = extract_runtime_dir(runtime_override, rest)?;
+            let (runtime, rest) =
+                extract_runtime_dir(runtime_override, rest).map_err(CliError::Message)?;
             let ascii_only = rest.iter().any(|a| a == "--ascii");
-            let exe =
-                std::env::current_exe().map_err(|e| format!("cannot locate poimen binary: {e}"))?;
-            poimen_tui::run_tui(&runtime, &exe, ascii_only)
+            let exe = std::env::current_exe()
+                .map_err(|e| CliError::Message(format!("cannot locate poimen binary: {e}")))?;
+            poimen_tui::run_tui(&runtime, &exe, ascii_only).map_err(CliError::Message)
         }
         "daemon" => {
-            let runtime = resolve_runtime_dir(runtime_override, &rest)?;
-            run_daemon(&runtime)
+            let runtime =
+                resolve_runtime_dir(runtime_override, &rest).map_err(CliError::Message)?;
+            run_daemon(&runtime).map_err(CliError::Message)
         }
         "start" => {
-            let (runtime, rest) = extract_runtime_dir(runtime_override, rest)?;
-            run_start(&runtime, &rest)
+            let (runtime, rest) =
+                extract_runtime_dir(runtime_override, rest).map_err(CliError::Message)?;
+            run_start(&runtime, &rest).map_err(CliError::Message)
         }
         "list" => {
-            let (runtime, _) = extract_runtime_dir(runtime_override, rest)?;
-            run_list(&runtime)
+            let (runtime, _) =
+                extract_runtime_dir(runtime_override, rest).map_err(CliError::Message)?;
+            run_list(&runtime).map_err(CliError::Message)
         }
         "inspect" => {
-            let (runtime, rest) = extract_runtime_dir(runtime_override, rest)?;
-            let id = parse_session_arg(&rest, "inspect")?;
-            run_inspect(&runtime, id)
+            let (runtime, rest) =
+                extract_runtime_dir(runtime_override, rest).map_err(CliError::Message)?;
+            let id = parse_session_arg(&rest, "inspect").map_err(CliError::Message)?;
+            run_inspect(&runtime, id).map_err(CliError::Message)
         }
         "attach" => {
-            let (runtime, rest) = extract_runtime_dir(runtime_override, rest)?;
-            let id = parse_session_arg(&rest, "attach")?;
-            run_attach(&runtime, id)
+            let (runtime, rest) =
+                extract_runtime_dir(runtime_override, rest).map_err(CliError::Message)?;
+            let id = parse_session_arg(&rest, "attach").map_err(CliError::Message)?;
+            run_attach(&runtime, id).map_err(CliError::Message)
         }
         "stop" => {
-            let (runtime, rest) = extract_runtime_dir(runtime_override, rest)?;
-            let id = parse_session_arg(&rest, "stop")?;
-            run_stop(&runtime, id)
+            let (runtime, rest) =
+                extract_runtime_dir(runtime_override, rest).map_err(CliError::Message)?;
+            let id = parse_session_arg(&rest, "stop").map_err(CliError::Message)?;
+            run_stop(&runtime, id).map_err(CliError::Message)
         }
-        "config" => run_config(&rest),
-        other => Err(format!(
-            "unknown command {other:?}\nrun `poimen --help` for usage"
-        )),
+        "workspace" => {
+            let (runtime, rest) =
+                extract_runtime_dir(runtime_override, rest).map_err(|m| CliError::Usage {
+                    json: true,
+                    message: m,
+                })?;
+            json_cli::run_workspace(&runtime, &rest)
+        }
+        "tab" => {
+            let (runtime, rest) =
+                extract_runtime_dir(runtime_override, rest).map_err(|m| CliError::Usage {
+                    json: true,
+                    message: m,
+                })?;
+            json_cli::run_tab(&runtime, &rest)
+        }
+        "pane" => {
+            let (runtime, rest) =
+                extract_runtime_dir(runtime_override, rest).map_err(|m| CliError::Usage {
+                    json: true,
+                    message: m,
+                })?;
+            json_cli::run_pane(&runtime, &rest)
+        }
+        "agent" => {
+            let (runtime, rest) =
+                extract_runtime_dir(runtime_override, rest).map_err(|m| CliError::Usage {
+                    json: true,
+                    message: m,
+                })?;
+            json_cli::run_agent(&runtime, &rest)
+        }
+        "config" => run_config(&rest).map_err(CliError::Message),
+        other => Err(CliError::Usage {
+            json: false,
+            message: format!("unknown command {other:?}\nrun `poimen --help` for usage"),
+        }),
     }
 }
 

@@ -12,6 +12,8 @@ poimen-config = { path = "../config" }
 poimen-daemon = { path = "../daemon" }
 poimen-holder = { path = "../holder" }
 poimen-tui = { path = "../tui" }
+serde_json = "1.0.157"
+regex-automata = "0.4.19"
 
 [[bin]]
 name = "poimen"
