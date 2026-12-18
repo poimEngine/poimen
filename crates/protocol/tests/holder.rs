@@ -109,6 +109,8 @@ fn responses() -> Vec<(&'static str, HolderResponse)> {
                         cursor_col: 7,
                         cursor_visible: true,
                         alt_screen: false,
+                        mouse_reporting: false,
+                        mouse_sgr: false,
                         lines: vec![
                             ScreenRow {
                                 runs: vec![

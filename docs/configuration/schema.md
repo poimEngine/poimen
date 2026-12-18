@@ -17,7 +17,8 @@ A TOML document with `schema_version = 1`. The `config` crate parses it and retu
 | `tui.border_style` | string | `"rounded"`, `"plain"` or `"ascii"` | `"rounded"` |
 | `tui.ascii_only` | bool | disable colors and Unicode box drawing | `false` |
 | `tui.show_top_bar` | bool | show top status bar | `true` |
-| `tui.show_footer` | bool | show bottom key-hint bar | `true` |
+| `tui.show_footer` | bool | show bottom key-hint / clickable action bar | `true` |
+| `tui.mouse` | bool | enable clickable mouse support in TUI (panes, sidebar, action bar, and inner app forwarding) | `true` |
 | `theme.preset` | string | `"dark"`, `"light"` or `"ansi"` | `"dark"` |
 | `theme.<slot>` | string | `#RRGGBB` hex override (`bar_bg`, `bar_fg`, `accent_pty`, `accent_nav`, `accent_prefix`, `border_inactive`, `selection_bg`, `selection_fg`) | from preset |
 | `keymap.prefix` | string | `ctrl-<a-z>` or `ctrl-space` (`ctrl-c` forbidden) | `"ctrl-b"` |

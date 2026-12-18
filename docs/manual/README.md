@@ -64,6 +64,14 @@ Al abrir `poimen tui`:
 - **`PREFIX` (`Ctrl-b`):** arma un comando de control de Poimen.
 - **`NAV` (`Ctrl-b Tab`):** navega por la lista de sesiones del sidebar con el teclado (`Enter` vuelve a `PTY`).
 
+### Uso con ratón (elementos clickeables, activado por defecto)
+Toda la interfaz de `poimen tui` se puede manejar tanto con teclado como con **ratón** (`tui.mouse = true` por defecto):
+- **Sidebar (`Sessions`):** haz clic en cualquier sesión para seleccionarla y enfocarla en modo `PTY`, clic en `[+ New session]` para abrir una nueva, o usa la rueda del ratón sobre el sidebar para recorrer sesiones.
+- **Panes divididos (splits):** haz clic en cualquier pane visible para enfocarlo de inmediato. Si un programa dentro del pane enfocado (como `vim`, `nvim` o `htop`) activa reporte de ratón, Poimen le reenvía clics y rueda en coordenadas locales del pane (sin ensuciar shells normales).
+- **Barra superior:** haz clic en la pastilla `PTY`/`NAV` para alternar el modo de foco, o en `panes:N` / `[ZOOM]` para alternar zoom.
+- **Barra inferior de acciones:** haz clic directamente en los botones con tu atajo configurado (`[n new]`, `[v vsplit]`/`[v|]`, `[s hsplit]`/`[s-]`, `[o pane]`, `[z zoom]`, `[b side]`, `[r reload]`, `[d detach]`).
+*(Para selección/copiado nativo del emulador de terminal mientras el ratón está activo, mantén `Shift` + arrastrar; también puedes desactivar el ratón en cualquier momento con `mouse = false` en `[tui]` y `Ctrl-b r`.)*
+
 ### Atajos por defecto (prefijo `Ctrl-b`, personalizable)
 
 | Atajo | Acción |
@@ -119,6 +127,7 @@ border_style = "rounded"         # "rounded" | "plain" | "ascii"
 ascii_only = false
 show_top_bar = true
 show_footer = true
+mouse = true                     # panes, sidebar y botones inferiores clickeables
 
 [theme]
 preset = "dark"                  # "dark" | "light" | "ansi"
@@ -311,4 +320,5 @@ chmod 600 ~/.config/poimen/config.toml ~/.config/poimen/init.lua 2>/dev/null || 
 
 | Fecha | Issues / PRs | Cambios reflejados en este manual |
 |---|---|---|
+| 2026-12-19 | Issue #114 (TUI clickeable) | Soporte de ratón clickeable en `poimen tui`: selección/rueda en sidebar, foco por clic en panes divididos, barra superior (`PTY`/`NAV`, zoom) y barra inferior de botones (`[+New]`, `[|Split]`, `[-Split]`, `[Pane]`, `[Zoom]`, `[Side]`, `[Reload]`, `[Detach]`), reenvío SGR/X10 a apps internas con reporte de ratón y opción `tui.mouse` en TOML/Lua. |
 | 2026-12-19 | Base completa hasta `b012d8f` (PR #82–#112; `poimen-lowmem` PR #1; `poimen-bench` PR #1) | Primera edición integral del manual vivo: TUI multi-pane + `mem:`, configuración TOML+Lua y `config check`/`explain`, CLI de sesiones, topología `POIMEN_*`, CLI JSON `workspace`/`tab`/`pane`/`agent`, bus durable y `waits`, `lowmem`/cgroup v2/`poimen-bench` y solución de problemas. |

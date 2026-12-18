@@ -148,11 +148,83 @@ fn active_border_set(state: &ViewState) -> border::Set<'static> {
     }
 }
 
+/// Action triggered when clicking a rendered UI region in `poimen tui`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HitAction {
+    FocusPane(SessionId),
+    SelectSession(usize),
+    ToggleFocusMode,
+    ToggleSidebar,
+    NewSession,
+    SplitVertical,
+    SplitHorizontal,
+    NextPane,
+    ToggleZoom,
+    ReloadConfig,
+    QuitDetach,
+    DismissStatus,
+}
+
+/// Clickable rectangular region produced during layout rendering.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HitRegion {
+    pub rect: Rect,
+    pub action: HitAction,
+}
+
+impl HitRegion {
+    pub fn contains(&self, col: u16, row: u16) -> bool {
+        col >= self.rect.x
+            && col < self.rect.x.saturating_add(self.rect.width)
+            && row >= self.rect.y
+            && row < self.rect.y.saturating_add(self.rect.height)
+    }
+}
+
+/// Layout geometry and clickable hit-test regions returned by `render_with_layout`.
+#[derive(Debug, Clone, Default)]
+pub struct LayoutMetrics {
+    pub panes: Vec<(SessionId, Rect)>,
+    pub sidebar_rect: Option<Rect>,
+    pub regions: Vec<HitRegion>,
+}
+
+impl LayoutMetrics {
+    pub fn hit_test(&self, col: u16, row: u16) -> Option<HitAction> {
+        self.regions
+            .iter()
+            .rev()
+            .find(|r| r.contains(col, row))
+            .map(|r| r.action)
+    }
+
+    pub fn pane_inner_rect(&self, session: SessionId) -> Option<Rect> {
+        self.panes
+            .iter()
+            .find_map(|&(id, rect)| (id == session).then_some(rect))
+    }
+
+    pub fn sidebar_contains(&self, col: u16, row: u16) -> bool {
+        self.sidebar_rect.is_some_and(|r| {
+            col >= r.x
+                && col < r.x.saturating_add(r.width)
+                && row >= r.y
+                && row < r.y.saturating_add(r.height)
+        })
+    }
+}
+
 /// Render the full workspace shell and return the inner `Rect` of every visible terminal pane
 /// (for per-pane PTY resize).
 pub fn render(frame: &mut Frame<'_>, state: &ViewState) -> Vec<(SessionId, Rect)> {
+    render_with_layout(frame, state).panes
+}
+
+/// Render the full workspace shell and return both inner pane rects and exact clickable hit regions.
+pub fn render_with_layout(frame: &mut Frame<'_>, state: &ViewState) -> LayoutMetrics {
     let area = frame.area();
     let palette = resolve_palette(&state.theme);
+    let mut metrics = LayoutMetrics::default();
 
     let top_h = if state.tui.show_top_bar { 1 } else { 0 };
     let foot_h = if state.tui.show_footer { 1 } else { 0 };
@@ -166,7 +238,7 @@ pub fn render(frame: &mut Frame<'_>, state: &ViewState) -> Vec<(SessionId, Rect)
         .split(area);
 
     if state.tui.show_top_bar {
-        render_top_bar(frame, vertical[0], state, &palette);
+        render_top_bar(frame, vertical[0], state, &palette, &mut metrics.regions);
     }
 
     let pane_area = if state.sidebar_open && vertical[1].width >= 48 {
@@ -180,17 +252,18 @@ pub fn render(frame: &mut Frame<'_>, state: &ViewState) -> Vec<(SessionId, Rect)
             .direction(Direction::Horizontal)
             .constraints([Constraint::Length(sidebar_w), Constraint::Min(20)])
             .split(vertical[1]);
-        render_sidebar(frame, horiz[0], state, &palette);
+        metrics.sidebar_rect = Some(horiz[0]);
+        render_sidebar(frame, horiz[0], state, &palette, &mut metrics.regions);
         horiz[1]
     } else {
         vertical[1]
     };
 
-    let inner_panes = render_panes(frame, pane_area, state, &palette);
+    metrics.panes = render_panes(frame, pane_area, state, &palette, &mut metrics.regions);
     if state.tui.show_footer {
-        render_footer(frame, vertical[2], state, &palette);
+        render_footer(frame, vertical[2], state, &palette, &mut metrics.regions);
     }
-    inner_panes
+    metrics
 }
 
 fn fmt_prefix(prefix: &str) -> String {
@@ -205,7 +278,13 @@ fn fmt_prefix(prefix: &str) -> String {
     format!("{cap_first}-{second}")
 }
 
-fn render_top_bar(frame: &mut Frame<'_>, area: Rect, state: &ViewState, palette: &Palette) {
+fn render_top_bar(
+    frame: &mut Frame<'_>,
+    area: Rect,
+    state: &ViewState,
+    palette: &Palette,
+    regions: &mut Vec<HitRegion>,
+) {
     let active_label = match state.active_session() {
         Some(s) => match s.child_pid {
             Some(pid) => format!("{} (pid {pid}) [{}]", s.id, short_state(&s.state)),
@@ -244,10 +323,29 @@ fn render_top_bar(frame: &mut Frame<'_>, area: Rect, state: &ViewState, palette:
             .add_modifier(Modifier::BOLD)
     };
 
+    let brand = " poimen ";
+    let info = format!("| {} | {} | ", state.host_label, active_label);
+    let mode_pill = format!(" {mode_label} ");
+
+    let mut cursor_x = area.x;
+    let brand_w = brand.chars().count() as u16;
+    let info_w = info.chars().count() as u16;
+    let mode_w = mode_pill.chars().count() as u16;
+    cursor_x = cursor_x.saturating_add(brand_w).saturating_add(info_w);
+
+    let area_right = area.x.saturating_add(area.width);
+    if area.height > 0 && cursor_x < area_right {
+        regions.push(HitRegion {
+            rect: Rect::new(cursor_x, area.y, mode_w.min(area_right - cursor_x), 1),
+            action: HitAction::ToggleFocusMode,
+        });
+    }
+    cursor_x = cursor_x.saturating_add(mode_w);
+
     let mut spans = vec![
-        Span::styled(" poimen ", Style::default().add_modifier(Modifier::BOLD)),
-        Span::raw(format!("| {} | {} | ", state.host_label, active_label)),
-        Span::styled(format!(" {mode_label} "), mode_style),
+        Span::styled(brand, Style::default().add_modifier(Modifier::BOLD)),
+        Span::raw(info),
+        Span::styled(mode_pill, mode_style),
     ];
     let pane_count = state.panes.pane_count();
     if pane_count > 1 {
@@ -256,6 +354,13 @@ fn render_top_bar(frame: &mut Frame<'_>, area: Rect, state: &ViewState, palette:
         } else {
             format!(" | panes:{pane_count}")
         };
+        let badge_w = badge.chars().count() as u16;
+        if area.height > 0 && cursor_x < area_right {
+            regions.push(HitRegion {
+                rect: Rect::new(cursor_x, area.y, badge_w.min(area_right - cursor_x), 1),
+                action: HitAction::ToggleZoom,
+            });
+        }
         spans.push(Span::styled(
             badge,
             Style::default().add_modifier(Modifier::BOLD),
@@ -283,7 +388,13 @@ fn format_bytes_human(bytes: u64) -> String {
     }
 }
 
-fn render_sidebar(frame: &mut Frame<'_>, area: Rect, state: &ViewState, palette: &Palette) {
+fn render_sidebar(
+    frame: &mut Frame<'_>,
+    area: Rect,
+    state: &ViewState,
+    palette: &Palette,
+    regions: &mut Vec<HitRegion>,
+) {
     let ascii = state.effective_ascii();
     let border_set = active_border_set(state);
     let focused = state.focus == FocusMode::Nav;
@@ -299,6 +410,7 @@ fn render_sidebar(frame: &mut Frame<'_>, area: Rect, state: &ViewState, palette:
         .border_set(border_set)
         .border_style(border_style)
         .title(format!(" Sessions ({}) ", state.sessions.len()));
+    let inner = block.inner(area);
 
     let mut lines = Vec::new();
     if state.sessions.is_empty() {
@@ -308,6 +420,12 @@ fn render_sidebar(frame: &mut Frame<'_>, area: Rect, state: &ViewState, palette:
             fmt_prefix(&state.keymap.prefix),
             state.keymap.new_session
         )));
+        if inner.height >= 2 && inner.width > 0 {
+            regions.push(HitRegion {
+                rect: Rect::new(inner.x, inner.y.saturating_add(1), inner.width, 1),
+                action: HitAction::NewSession,
+            });
+        }
     } else {
         for (idx, s) in state.sessions.iter().enumerate() {
             let marker = if idx == state.selected { ">" } else { " " };
@@ -328,7 +446,30 @@ fn render_sidebar(frame: &mut Frame<'_>, area: Rect, state: &ViewState, palette:
             } else {
                 Style::default()
             };
+            if (idx as u16) < inner.height && inner.width > 0 {
+                regions.push(HitRegion {
+                    rect: Rect::new(inner.x, inner.y.saturating_add(idx as u16), inner.width, 1),
+                    action: HitAction::SelectSession(idx),
+                });
+            }
             lines.push(Line::from(Span::styled(row, row_style)));
+        }
+        // Add a clickable "[+ New session]" button beneath the list when vertical space permits.
+        let new_row_idx = state.sessions.len() as u16 + 1;
+        if new_row_idx < inner.height && inner.width > 0 {
+            lines.push(Line::default());
+            let btn_style = if ascii {
+                Style::default().add_modifier(Modifier::BOLD)
+            } else {
+                Style::default()
+                    .fg(palette.accent_pty)
+                    .add_modifier(Modifier::BOLD)
+            };
+            lines.push(Line::from(Span::styled(" [+ New session]", btn_style)));
+            regions.push(HitRegion {
+                rect: Rect::new(inner.x, inner.y.saturating_add(new_row_idx), inner.width, 1),
+                action: HitAction::NewSession,
+            });
         }
     }
     frame.render_widget(Paragraph::new(lines).block(block), area);
@@ -339,6 +480,7 @@ fn render_panes(
     area: Rect,
     state: &ViewState,
     palette: &Palette,
+    regions: &mut Vec<HitRegion>,
 ) -> Vec<(SessionId, Rect)> {
     let visible = state.panes.visible_rects(area);
     if visible.is_empty() {
@@ -348,7 +490,7 @@ fn render_panes(
             .border_set(border_set)
             .title(" Terminal ");
         let msg = format!(
-            "No running sessions. Press {} {} to start a shell.",
+            "No running sessions. Press {} {} or click [+New] to start a shell.",
             fmt_prefix(&state.keymap.prefix),
             state.keymap.new_session
         );
@@ -360,6 +502,10 @@ fn render_panes(
     let mut inner_rects = Vec::with_capacity(visible.len());
     for (sid, rect) in visible {
         let is_focused = focused_id == Some(sid);
+        regions.push(HitRegion {
+            rect,
+            action: HitAction::FocusPane(sid),
+        });
         let inner = render_terminal_pane(frame, rect, sid, is_focused, state, palette);
         inner_rects.push((sid, inner));
     }
@@ -452,43 +598,101 @@ fn render_terminal_pane(
     inner
 }
 
-fn render_footer(frame: &mut Frame<'_>, area: Rect, state: &ViewState, palette: &Palette) {
-    let km = &state.keymap;
-    let pfx = fmt_prefix(&km.prefix);
-    let text = if let Some(ref msg) = state.status_message {
-        format!(" {msg}")
-    } else if state.focus == FocusMode::Nav {
-        format!(
-            " NAV: {}/{} select | Enter PTY | {} new | {} stop | {} sidebar | {} reload | {} detach",
-            km.prev_session,
-            km.next_session,
-            km.new_session,
-            km.stop_session,
-            km.toggle_sidebar,
-            km.reload_config,
-            km.detach
-        )
-    } else {
-        format!(
-            " {pfx}: {}/{} split | {} pane | {} zoom | {} new | {} detach | {} sidebar | {} nav | {} reload | {} stop",
-            km.split_vertical,
-            km.split_horizontal,
-            km.next_pane,
-            km.zoom_pane,
-            km.new_session,
-            km.detach,
-            km.toggle_sidebar,
-            km.focus_nav,
-            km.reload_config,
-            km.stop_session
-        )
-    };
-    let style = if state.effective_ascii() {
+fn render_footer(
+    frame: &mut Frame<'_>,
+    area: Rect,
+    state: &ViewState,
+    palette: &Palette,
+    regions: &mut Vec<HitRegion>,
+) {
+    let ascii = state.effective_ascii();
+    let style = if ascii {
         Style::default().add_modifier(Modifier::REVERSED)
     } else {
         Style::default().bg(palette.bar_bg).fg(palette.bar_fg)
     };
-    frame.render_widget(Paragraph::new(text).style(style), area);
+
+    if let Some(ref msg) = state.status_message {
+        if area.height > 0 && area.width > 0 {
+            regions.push(HitRegion {
+                rect: area,
+                action: HitAction::DismissStatus,
+            });
+        }
+        frame.render_widget(Paragraph::new(format!(" {msg}")).style(style), area);
+        return;
+    }
+
+    let km = &state.keymap;
+    let pfx = fmt_prefix(&km.prefix);
+    let lead = if state.focus == FocusMode::Nav {
+        " NAV: ".to_string()
+    } else {
+        format!(" {pfx}: ")
+    };
+
+    let wide = area.width >= 96;
+    let buttons: Vec<(String, HitAction)> = vec![
+        (format!("[{} new]", km.new_session), HitAction::NewSession),
+        (
+            if wide {
+                format!("[{} vsplit]", km.split_vertical)
+            } else {
+                format!("[{}|]", km.split_vertical)
+            },
+            HitAction::SplitVertical,
+        ),
+        (
+            if wide {
+                format!("[{} hsplit]", km.split_horizontal)
+            } else {
+                format!("[{}-]", km.split_horizontal)
+            },
+            HitAction::SplitHorizontal,
+        ),
+        (format!("[{} pane]", km.next_pane), HitAction::NextPane),
+        (format!("[{} zoom]", km.zoom_pane), HitAction::ToggleZoom),
+        (
+            format!("[{} side]", km.toggle_sidebar),
+            HitAction::ToggleSidebar,
+        ),
+        (
+            format!("[{} reload]", km.reload_config),
+            HitAction::ReloadConfig,
+        ),
+        (format!("[{} detach]", km.detach), HitAction::QuitDetach),
+    ];
+
+    let btn_style = if ascii {
+        Style::default().add_modifier(Modifier::BOLD | Modifier::REVERSED)
+    } else {
+        Style::default()
+            .bg(palette.selection_bg)
+            .fg(palette.selection_fg)
+            .add_modifier(Modifier::BOLD)
+    };
+
+    let mut spans = vec![Span::raw(lead.clone())];
+    let mut cursor_x = area.x.saturating_add(lead.chars().count() as u16);
+    let area_right = area.x.saturating_add(area.width);
+
+    for (idx, (label, action)) in buttons.into_iter().enumerate() {
+        if idx > 0 {
+            spans.push(Span::raw(" "));
+            cursor_x = cursor_x.saturating_add(1);
+        }
+        let w = label.chars().count() as u16;
+        if area.height > 0 && cursor_x < area_right {
+            regions.push(HitRegion {
+                rect: Rect::new(cursor_x, area.y, w.min(area_right - cursor_x), 1),
+                action,
+            });
+        }
+        spans.push(Span::styled(label, btn_style));
+        cursor_x = cursor_x.saturating_add(w);
+    }
+
+    frame.render_widget(Paragraph::new(Line::from(spans)).style(style), area);
 }
 
 fn vt_style(fg: ScreenColor, bg: ScreenColor, flags: u8) -> Style {

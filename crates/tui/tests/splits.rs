@@ -21,6 +21,8 @@ fn snap(line: &str) -> ScreenSnapshot {
         cursor_col: 0,
         cursor_visible: true,
         alt_screen: false,
+        mouse_reporting: false,
+        mouse_sgr: false,
         lines: vec![ScreenRow {
             runs: vec![ScreenRun {
                 text: line.to_string(),

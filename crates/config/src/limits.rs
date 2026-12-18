@@ -179,6 +179,7 @@ pub fn explain_key<'a>(resolved: &'a Resolved, key: &str) -> Result<(String, &'a
         )),
         "tui.border_style" => Ok((c.tui.border_style.as_str().to_string(), src("tui"))),
         "tui.ascii_only" => Ok((c.tui.ascii_only.to_string(), src("tui"))),
+        "tui.mouse" => Ok((c.tui.mouse.to_string(), src("tui"))),
         "theme.preset" => Ok((c.theme.preset.as_str().to_string(), src("theme"))),
         "keymap.prefix" => Ok((c.keymap.prefix.clone(), src("keymap"))),
         other => Err(format!("unknown configuration key {other:?}")),

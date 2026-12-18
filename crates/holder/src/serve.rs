@@ -480,6 +480,8 @@ fn build_screen_response(shared: &Shared, id: u64) -> HolderResponseBody {
         cursor_col: snap.cursor_col,
         cursor_visible: snap.cursor_visible,
         alt_screen: snap.alt_screen,
+        mouse_reporting: snap.mouse_reporting,
+        mouse_sgr: snap.mouse_sgr,
         lines,
     };
     let body = HolderResponseBody::Screen {

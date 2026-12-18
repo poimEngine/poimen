@@ -139,3 +139,21 @@ fn cursor_position_and_visibility_are_tracked() {
     screen.feed(b"\x1b[?25h");
     assert!(screen.snapshot().cursor_visible);
 }
+
+#[test]
+fn mouse_reporting_and_sgr_modes_are_tracked() {
+    let mut screen = Screen::new(6, 20, 50);
+    let initial = screen.snapshot();
+    assert!(!initial.mouse_reporting);
+    assert!(!initial.mouse_sgr);
+
+    screen.feed(b"\x1b[?1000h\x1b[?1006h");
+    let enabled = screen.snapshot();
+    assert!(enabled.mouse_reporting);
+    assert!(enabled.mouse_sgr);
+
+    screen.feed(b"\x1b[?1000l\x1b[?1006l");
+    let disabled = screen.snapshot();
+    assert!(!disabled.mouse_reporting);
+    assert!(!disabled.mouse_sgr);
+}
