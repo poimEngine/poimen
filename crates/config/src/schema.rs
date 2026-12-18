@@ -91,6 +91,9 @@ pub struct TuiConfig {
     pub ascii_only: bool,
     pub show_top_bar: bool,
     pub show_footer: bool,
+    /// Enable clickable mouse support in the TUI (panes, sidebar sessions, action buttons, and
+    /// forwarding to inner apps that request mouse reporting).
+    pub mouse: bool,
 }
 
 impl Default for TuiConfig {
@@ -102,6 +105,7 @@ impl Default for TuiConfig {
             ascii_only: false,
             show_top_bar: true,
             show_footer: true,
+            mouse: true,
         }
     }
 }
@@ -408,6 +412,7 @@ pub(crate) mod raw {
         pub ascii_only: Option<bool>,
         pub show_top_bar: Option<bool>,
         pub show_footer: Option<bool>,
+        pub mouse: Option<bool>,
     }
 
     #[derive(Deserialize, Default)]
@@ -501,6 +506,7 @@ border_style = "rounded"   # "rounded" | "plain" | "ascii"
 ascii_only = false
 show_top_bar = true
 show_footer = true
+mouse = true               # clickable panes, sidebar sessions, and action buttons
 
 [theme]
 preset = "dark"            # "dark" | "light" | "ansi"
@@ -549,6 +555,7 @@ pub(crate) struct PartialTui {
     pub ascii_only: Option<bool>,
     pub show_top_bar: Option<bool>,
     pub show_footer: Option<bool>,
+    pub mouse: Option<bool>,
 }
 
 impl PartialTui {
@@ -559,6 +566,7 @@ impl PartialTui {
             || self.ascii_only.is_some()
             || self.show_top_bar.is_some()
             || self.show_footer.is_some()
+            || self.mouse.is_some()
     }
 }
 
@@ -793,6 +801,7 @@ impl Partial {
             ascii_only: root.tui.ascii_only,
             show_top_bar: root.tui.show_top_bar,
             show_footer: root.tui.show_footer,
+            mouse: root.tui.mouse,
         };
 
         let preset = match root.theme.preset {
@@ -895,6 +904,9 @@ impl Partial {
         }
         if other.tui.show_footer.is_some() {
             self.tui.show_footer = other.tui.show_footer;
+        }
+        if other.tui.mouse.is_some() {
+            self.tui.mouse = other.tui.mouse;
         }
         if other.theme.preset.is_some() {
             self.theme.preset = other.theme.preset;
@@ -1001,6 +1013,7 @@ impl Partial {
                 ascii_only: self.tui.ascii_only.unwrap_or(base.tui.ascii_only),
                 show_top_bar: self.tui.show_top_bar.unwrap_or(base.tui.show_top_bar),
                 show_footer: self.tui.show_footer.unwrap_or(base.tui.show_footer),
+                mouse: self.tui.mouse.unwrap_or(base.tui.mouse),
             },
             theme: ThemeConfig {
                 preset: self.theme.preset.unwrap_or(base.theme.preset),

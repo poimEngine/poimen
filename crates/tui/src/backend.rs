@@ -1,9 +1,12 @@
 //! Runtime backend connecting the interactive TUI to the per-user daemon and active holder.
 
 use crate::focus::{Action, FocusMode, InputRouter};
-use crate::layout::{SessionSummary, ViewState, render};
+use crate::layout::{HitAction, LayoutMetrics, SessionSummary, ViewState, render_with_layout};
+use crate::mouse::encode_pty_mouse;
 use crate::split::{PaneLayout, SplitAxis};
-use crossterm::event::{self, Event};
+use crossterm::event::{
+    self, DisableMouseCapture, EnableMouseCapture, Event, MouseButton, MouseEventKind,
+};
 use crossterm::execute;
 use crossterm::terminal::{
     EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode,
@@ -298,31 +301,60 @@ fn holder_call(
 
 struct TerminalGuard {
     terminal: Terminal<CrosstermBackend<Stdout>>,
+    mouse_enabled: bool,
 }
 
 impl TerminalGuard {
-    fn enter() -> Result<Self, String> {
+    fn enter(mouse_enabled: bool) -> Result<Self, String> {
         enable_raw_mode().map_err(|e| format!("enable raw mode: {e}"))?;
         let mut stdout = io::stdout();
         if let Err(e) = execute!(stdout, EnterAlternateScreen) {
             let _ = disable_raw_mode();
             return Err(format!("enter alternate screen: {e}"));
         }
+        if mouse_enabled && let Err(e) = execute!(stdout, EnableMouseCapture) {
+            let _ = execute!(stdout, LeaveAlternateScreen);
+            let _ = disable_raw_mode();
+            return Err(format!("enable mouse capture: {e}"));
+        }
         let backend = CrosstermBackend::new(stdout);
         let terminal = match Terminal::new(backend) {
             Ok(t) => t,
             Err(e) => {
+                if mouse_enabled {
+                    let _ = execute!(io::stdout(), DisableMouseCapture);
+                }
                 let _ = disable_raw_mode();
                 let _ = execute!(io::stdout(), LeaveAlternateScreen);
                 return Err(format!("init terminal: {e}"));
             }
         };
-        Ok(Self { terminal })
+        Ok(Self {
+            terminal,
+            mouse_enabled,
+        })
+    }
+
+    fn set_mouse_enabled(&mut self, enabled: bool) {
+        if self.mouse_enabled == enabled {
+            return;
+        }
+        let ok = if enabled {
+            execute!(self.terminal.backend_mut(), EnableMouseCapture).is_ok()
+        } else {
+            execute!(self.terminal.backend_mut(), DisableMouseCapture).is_ok()
+        };
+        if ok {
+            self.mouse_enabled = enabled;
+        }
     }
 }
 
 impl Drop for TerminalGuard {
     fn drop(&mut self) {
+        if self.mouse_enabled {
+            let _ = execute!(self.terminal.backend_mut(), DisableMouseCapture);
+        }
         let _ = disable_raw_mode();
         let _ = execute!(self.terminal.backend_mut(), LeaveAlternateScreen);
         let _ = self.terminal.show_cursor();
@@ -497,7 +529,8 @@ pub fn run_tui(runtime_dir: &Path, poimen_exe: &Path, ascii_only: bool) -> Resul
     let mut holders: BTreeMap<SessionId, ActiveHolder> = BTreeMap::new();
     let mut last_pane_sizes: BTreeMap<SessionId, (u16, u16)> = BTreeMap::new();
     let mut dirty_panes: BTreeSet<SessionId> = BTreeSet::new();
-    let mut guard = TerminalGuard::enter()?;
+    let mut last_layout = LayoutMetrics::default();
+    let mut guard = TerminalGuard::enter(initial_cfg.tui.mouse)?;
 
     let mut needs_draw = true;
     let mut last_refresh = Instant::now() - Duration::from_secs(1);
@@ -615,16 +648,16 @@ pub fn run_tui(runtime_dir: &Path, poimen_exe: &Path, ascii_only: bool) -> Resul
         state.prefix_armed = router.prefix_armed;
 
         if needs_draw {
-            let mut pane_rects: Vec<(SessionId, ratatui::layout::Rect)> = Vec::new();
+            let mut layout_metrics = LayoutMetrics::default();
             guard
                 .terminal
                 .draw(|f| {
-                    pane_rects = render(f, &state);
+                    layout_metrics = render_with_layout(f, &state);
                 })
                 .map_err(|e| format!("draw error: {e}"))?;
             needs_draw = false;
 
-            for (sid, rect) in pane_rects {
+            for &(sid, rect) in &layout_metrics.panes {
                 let new_size = (rect.height.max(1), rect.width.max(1));
                 if last_pane_sizes.get(&sid).copied() != Some(new_size) {
                     last_pane_sizes.insert(sid, new_size);
@@ -635,197 +668,127 @@ pub fn run_tui(runtime_dir: &Path, poimen_exe: &Path, ascii_only: bool) -> Resul
                     }
                 }
             }
+            last_layout = layout_metrics;
         }
 
         if event::poll(Duration::from_millis(20)).map_err(|e| format!("poll error: {e}"))? {
-            match event::read().map_err(|e| format!("read event: {e}"))? {
+            let pending_action: Option<Action> = match event::read()
+                .map_err(|e| format!("read event: {e}"))?
+            {
                 Event::Key(key) => {
                     state.status_message = None;
                     needs_draw = true;
-                    match router.handle_key(key) {
-                        Action::None
-                        | Action::PrefixChanged(_)
-                        | Action::FocusPty
-                        | Action::FocusNav => {}
-                        Action::SendPty(bytes) => {
-                            if let Some(fid) = state.panes.focused()
-                                && let Some(h) = holders.get_mut(&fid)
-                            {
-                                if let Err(e) = h.write_input(bytes) {
-                                    state.status_message = Some(e);
-                                } else {
-                                    dirty_panes.insert(fid);
+                    Some(router.handle_key(key))
+                }
+                Event::Mouse(mouse) if state.tui.mouse => {
+                    let col = mouse.column;
+                    let row = mouse.row;
+                    match mouse.kind {
+                        MouseEventKind::Down(MouseButton::Left) => {
+                            router.prefix_armed = false;
+                            match last_layout.hit_test(col, row) {
+                                Some(HitAction::DismissStatus) => {
+                                    state.status_message = None;
+                                    needs_draw = true;
+                                    None
                                 }
-                            }
-                        }
-                        Action::SelectNext => {
-                            if !state.sessions.is_empty() {
-                                state.selected = (state.selected + 1) % state.sessions.len();
-                                let sid = state.sessions[state.selected].id;
-                                state.panes.focus_session(sid);
-                            }
-                        }
-                        Action::SelectPrev => {
-                            if !state.sessions.is_empty() {
-                                state.selected = if state.selected == 0 {
-                                    state.sessions.len() - 1
-                                } else {
-                                    state.selected - 1
-                                };
-                                let sid = state.sessions[state.selected].id;
-                                state.panes.focus_session(sid);
-                            }
-                        }
-                        Action::ToggleSidebar => {
-                            state.sidebar_open = !state.sidebar_open;
-                        }
-                        Action::NewSession => {
-                            let active_cfg = current_cfg
-                                .as_ref()
-                                .map(|c| c.get().config.clone())
-                                .unwrap_or_default();
-                            match create_shell_session(&mut daemon, &active_cfg, None, None) {
-                                Ok(new_id) => {
-                                    if let Ok(fresh) = load_sessions(&mut daemon, &runtime_dir) {
-                                        state.sessions = fresh;
-                                        state.panes.focus_session(new_id);
+                                Some(HitAction::ToggleFocusMode) => {
+                                    router.focus = match router.focus {
+                                        FocusMode::Pty => FocusMode::Nav,
+                                        FocusMode::Nav => FocusMode::Pty,
+                                    };
+                                    needs_draw = true;
+                                    None
+                                }
+                                Some(HitAction::SelectSession(idx)) => {
+                                    if let Some(s) = state.sessions.get(idx) {
+                                        let sid = s.id;
+                                        state.selected = idx;
+                                        state.panes.focus_session(sid);
+                                        router.focus = FocusMode::Pty;
+                                        state.status_message = None;
+                                        needs_draw = true;
+                                    }
+                                    None
+                                }
+                                Some(HitAction::FocusPane(sid)) => {
+                                    let already_focused = state.panes.focused() == Some(sid)
+                                        && router.focus == FocusMode::Pty;
+                                    if !already_focused {
+                                        state.panes.focus_session(sid);
                                         sync_selected_to_focused(&mut state);
                                         router.focus = FocusMode::Pty;
-                                        state.status_message = Some(format!("started {new_id}"));
+                                        state.status_message = None;
+                                        needs_draw = true;
+                                        None
+                                    } else {
+                                        forward_mouse_to_pane(
+                                            &state,
+                                            &last_layout,
+                                            sid,
+                                            mouse.kind,
+                                            mouse.modifiers,
+                                            col,
+                                            row,
+                                        )
+                                        .map(Action::SendPty)
                                     }
                                 }
-                                Err(e) => state.status_message = Some(e),
-                            }
-                        }
-                        Action::SplitVertical => {
-                            let active_cfg = current_cfg
-                                .as_ref()
-                                .map(|c| c.get().config.clone())
-                                .unwrap_or_default();
-                            let (ws, tab) = state
-                                .active_session()
-                                .map(|s| (s.workspace, s.tab))
-                                .unwrap_or((None, None));
-                            match create_shell_session(&mut daemon, &active_cfg, ws, tab) {
-                                Ok(new_id) => {
-                                    if let Ok(fresh) = load_sessions(&mut daemon, &runtime_dir) {
-                                        state.sessions = fresh;
-                                        state.panes.split_focused(SplitAxis::Vertical, new_id);
-                                        sync_selected_to_focused(&mut state);
-                                        router.focus = FocusMode::Pty;
-                                        state.status_message =
-                                            Some(format!("split vertical -> {new_id}"));
-                                    }
+                                Some(HitAction::NewSession) => {
+                                    needs_draw = true;
+                                    Some(Action::NewSession)
                                 }
-                                Err(e) => state.status_message = Some(e),
-                            }
-                        }
-                        Action::SplitHorizontal => {
-                            let active_cfg = current_cfg
-                                .as_ref()
-                                .map(|c| c.get().config.clone())
-                                .unwrap_or_default();
-                            let (ws, tab) = state
-                                .active_session()
-                                .map(|s| (s.workspace, s.tab))
-                                .unwrap_or((None, None));
-                            match create_shell_session(&mut daemon, &active_cfg, ws, tab) {
-                                Ok(new_id) => {
-                                    if let Ok(fresh) = load_sessions(&mut daemon, &runtime_dir) {
-                                        state.sessions = fresh;
-                                        state.panes.split_focused(SplitAxis::Horizontal, new_id);
-                                        sync_selected_to_focused(&mut state);
-                                        router.focus = FocusMode::Pty;
-                                        state.status_message =
-                                            Some(format!("split horizontal -> {new_id}"));
-                                    }
+                                Some(HitAction::SplitVertical) => {
+                                    needs_draw = true;
+                                    Some(Action::SplitVertical)
                                 }
-                                Err(e) => state.status_message = Some(e),
-                            }
-                        }
-                        Action::NextPane => {
-                            if let Some(next_id) = state.panes.focus_next_pane() {
-                                sync_selected_to_focused(&mut state);
-                                router.focus = FocusMode::Pty;
-                                state.status_message = Some(format!("focused {next_id}"));
-                            }
-                        }
-                        Action::ToggleZoom => {
-                            let zoomed = state.panes.toggle_zoom();
-                            state.status_message = Some(if zoomed {
-                                "zoomed pane".to_string()
-                            } else {
-                                "unzoomed pane".to_string()
-                            });
-                        }
-                        Action::ReloadConfig => {
-                            if let Some(ref root_path) = cfg_root {
-                                let res = match current_cfg.as_mut() {
-                                    Some(cur) => {
-                                        cur.reload(root_path, project_cfg.as_deref(), euid)
-                                    }
-                                    None => {
-                                        match Current::load(root_path, project_cfg.as_deref(), euid)
-                                        {
-                                            Ok(cur) => {
-                                                current_cfg = Some(cur);
-                                                Ok(())
-                                            }
-                                            Err(e) => Err(e),
-                                        }
-                                    }
-                                };
-                                match res {
-                                    Ok(()) => {
-                                        if let Some(ref cur) = current_cfg {
-                                            let c = &cur.get().config;
-                                            state.tui = c.tui.clone();
-                                            state.theme = c.theme.clone();
-                                            state.keymap = c.keymap.clone();
-                                            state.sidebar_open = c.tui.sidebar_open;
-                                            router.set_keymap(c.keymap.clone());
-                                            state.status_message =
-                                                Some("reloaded config".to_string());
-                                        }
-                                    }
-                                    Err(e) => {
-                                        state.status_message =
-                                            Some(format!("reload failed (kept previous): {e}"));
-                                    }
+                                Some(HitAction::SplitHorizontal) => {
+                                    needs_draw = true;
+                                    Some(Action::SplitHorizontal)
                                 }
-                            } else {
-                                state.status_message =
-                                    Some("no config root (HOME/XDG_CONFIG_HOME unset)".to_string());
-                            }
-                        }
-                        Action::StopSession => {
-                            if let Some(id) = state.active_session().map(|s| s.id) {
-                                holders.remove(&id);
-                                state.screens.remove(&id);
-                                last_pane_sizes.remove(&id);
-                                dirty_panes.remove(&id);
-                                state.panes.remove_session(id);
-                                let _ = daemon.call(RequestBody::Stop { session: id });
-                                thread::sleep(Duration::from_millis(60));
-                                if let Ok(fresh) = load_sessions(&mut daemon, &runtime_dir) {
-                                    state.sessions = fresh;
-                                    if state.panes.pane_count() == 0
-                                        && let Some(first) = state.sessions.first()
-                                    {
-                                        state.panes = PaneLayout::single(first.id);
-                                    }
-                                    sync_selected_to_focused(&mut state);
+                                Some(HitAction::NextPane) => {
+                                    needs_draw = true;
+                                    Some(Action::NextPane)
                                 }
-                                state.status_message = Some(format!("stopped {id}"));
+                                Some(HitAction::ToggleZoom) => {
+                                    needs_draw = true;
+                                    Some(Action::ToggleZoom)
+                                }
+                                Some(HitAction::ToggleSidebar) => {
+                                    needs_draw = true;
+                                    Some(Action::ToggleSidebar)
+                                }
+                                Some(HitAction::ReloadConfig) => {
+                                    needs_draw = true;
+                                    Some(Action::ReloadConfig)
+                                }
+                                Some(HitAction::QuitDetach) => Some(Action::QuitDetach),
+                                None => None,
                             }
                         }
-                        Action::QuitDetach => {
-                            for id in holders.keys().copied().collect::<Vec<_>>() {
-                                let _ = daemon.call(RequestBody::Detach { session: id });
-                            }
-                            holders.clear();
-                            break;
+                        MouseEventKind::ScrollUp if last_layout.sidebar_contains(col, row) => {
+                            needs_draw = true;
+                            Some(Action::SelectPrev)
                         }
+                        MouseEventKind::ScrollDown if last_layout.sidebar_contains(col, row) => {
+                            needs_draw = true;
+                            Some(Action::SelectNext)
+                        }
+                        other => state
+                            .panes
+                            .focused()
+                            .and_then(|sid| {
+                                forward_mouse_to_pane(
+                                    &state,
+                                    &last_layout,
+                                    sid,
+                                    other,
+                                    mouse.modifiers,
+                                    col,
+                                    row,
+                                )
+                            })
+                            .map(Action::SendPty),
                     }
                 }
                 Event::Resize(_, _) => {
@@ -833,12 +796,224 @@ pub fn run_tui(runtime_dir: &Path, poimen_exe: &Path, ascii_only: bool) -> Resul
                         dirty_panes.insert(sid);
                     }
                     needs_draw = true;
+                    None
                 }
-                _ => {}
+                _ => None,
+            };
+
+            if let Some(action) = pending_action {
+                match action {
+                    Action::None
+                    | Action::PrefixChanged(_)
+                    | Action::FocusPty
+                    | Action::FocusNav => {}
+                    Action::SendPty(bytes) => {
+                        if let Some(fid) = state.panes.focused()
+                            && let Some(h) = holders.get_mut(&fid)
+                        {
+                            if let Err(e) = h.write_input(bytes) {
+                                state.status_message = Some(e);
+                            } else {
+                                dirty_panes.insert(fid);
+                            }
+                        }
+                    }
+                    Action::SelectNext => {
+                        if !state.sessions.is_empty() {
+                            state.selected = (state.selected + 1) % state.sessions.len();
+                            let sid = state.sessions[state.selected].id;
+                            state.panes.focus_session(sid);
+                        }
+                    }
+                    Action::SelectPrev => {
+                        if !state.sessions.is_empty() {
+                            state.selected = if state.selected == 0 {
+                                state.sessions.len() - 1
+                            } else {
+                                state.selected - 1
+                            };
+                            let sid = state.sessions[state.selected].id;
+                            state.panes.focus_session(sid);
+                        }
+                    }
+                    Action::ToggleSidebar => {
+                        state.sidebar_open = !state.sidebar_open;
+                    }
+                    Action::NewSession => {
+                        let active_cfg = current_cfg
+                            .as_ref()
+                            .map(|c| c.get().config.clone())
+                            .unwrap_or_default();
+                        match create_shell_session(&mut daemon, &active_cfg, None, None) {
+                            Ok(new_id) => {
+                                if let Ok(fresh) = load_sessions(&mut daemon, &runtime_dir) {
+                                    state.sessions = fresh;
+                                    state.panes.focus_session(new_id);
+                                    sync_selected_to_focused(&mut state);
+                                    router.focus = FocusMode::Pty;
+                                    state.status_message = Some(format!("started {new_id}"));
+                                }
+                            }
+                            Err(e) => state.status_message = Some(e),
+                        }
+                    }
+                    Action::SplitVertical => {
+                        let active_cfg = current_cfg
+                            .as_ref()
+                            .map(|c| c.get().config.clone())
+                            .unwrap_or_default();
+                        let (ws, tab) = state
+                            .active_session()
+                            .map(|s| (s.workspace, s.tab))
+                            .unwrap_or((None, None));
+                        match create_shell_session(&mut daemon, &active_cfg, ws, tab) {
+                            Ok(new_id) => {
+                                if let Ok(fresh) = load_sessions(&mut daemon, &runtime_dir) {
+                                    state.sessions = fresh;
+                                    state.panes.split_focused(SplitAxis::Vertical, new_id);
+                                    sync_selected_to_focused(&mut state);
+                                    router.focus = FocusMode::Pty;
+                                    state.status_message =
+                                        Some(format!("split vertical -> {new_id}"));
+                                }
+                            }
+                            Err(e) => state.status_message = Some(e),
+                        }
+                    }
+                    Action::SplitHorizontal => {
+                        let active_cfg = current_cfg
+                            .as_ref()
+                            .map(|c| c.get().config.clone())
+                            .unwrap_or_default();
+                        let (ws, tab) = state
+                            .active_session()
+                            .map(|s| (s.workspace, s.tab))
+                            .unwrap_or((None, None));
+                        match create_shell_session(&mut daemon, &active_cfg, ws, tab) {
+                            Ok(new_id) => {
+                                if let Ok(fresh) = load_sessions(&mut daemon, &runtime_dir) {
+                                    state.sessions = fresh;
+                                    state.panes.split_focused(SplitAxis::Horizontal, new_id);
+                                    sync_selected_to_focused(&mut state);
+                                    router.focus = FocusMode::Pty;
+                                    state.status_message =
+                                        Some(format!("split horizontal -> {new_id}"));
+                                }
+                            }
+                            Err(e) => state.status_message = Some(e),
+                        }
+                    }
+                    Action::NextPane => {
+                        if let Some(next_id) = state.panes.focus_next_pane() {
+                            sync_selected_to_focused(&mut state);
+                            router.focus = FocusMode::Pty;
+                            state.status_message = Some(format!("focused {next_id}"));
+                        }
+                    }
+                    Action::ToggleZoom => {
+                        let zoomed = state.panes.toggle_zoom();
+                        state.status_message = Some(if zoomed {
+                            "zoomed pane".to_string()
+                        } else {
+                            "unzoomed pane".to_string()
+                        });
+                    }
+                    Action::ReloadConfig => {
+                        if let Some(ref root_path) = cfg_root {
+                            let res = match current_cfg.as_mut() {
+                                Some(cur) => cur.reload(root_path, project_cfg.as_deref(), euid),
+                                None => {
+                                    match Current::load(root_path, project_cfg.as_deref(), euid) {
+                                        Ok(cur) => {
+                                            current_cfg = Some(cur);
+                                            Ok(())
+                                        }
+                                        Err(e) => Err(e),
+                                    }
+                                }
+                            };
+                            match res {
+                                Ok(()) => {
+                                    if let Some(ref cur) = current_cfg {
+                                        let c = &cur.get().config;
+                                        state.tui = c.tui.clone();
+                                        state.theme = c.theme.clone();
+                                        state.keymap = c.keymap.clone();
+                                        state.sidebar_open = c.tui.sidebar_open;
+                                        guard.set_mouse_enabled(c.tui.mouse);
+                                        router.set_keymap(c.keymap.clone());
+                                        state.status_message = Some("reloaded config".to_string());
+                                    }
+                                }
+                                Err(e) => {
+                                    state.status_message =
+                                        Some(format!("reload failed (kept previous): {e}"));
+                                }
+                            }
+                        } else {
+                            state.status_message =
+                                Some("no config root (HOME/XDG_CONFIG_HOME unset)".to_string());
+                        }
+                    }
+                    Action::StopSession => {
+                        if let Some(id) = state.active_session().map(|s| s.id) {
+                            holders.remove(&id);
+                            state.screens.remove(&id);
+                            last_pane_sizes.remove(&id);
+                            dirty_panes.remove(&id);
+                            state.panes.remove_session(id);
+                            let _ = daemon.call(RequestBody::Stop { session: id });
+                            thread::sleep(Duration::from_millis(60));
+                            if let Ok(fresh) = load_sessions(&mut daemon, &runtime_dir) {
+                                state.sessions = fresh;
+                                if state.panes.pane_count() == 0
+                                    && let Some(first) = state.sessions.first()
+                                {
+                                    state.panes = PaneLayout::single(first.id);
+                                }
+                                sync_selected_to_focused(&mut state);
+                            }
+                            state.status_message = Some(format!("stopped {id}"));
+                        }
+                    }
+                    Action::QuitDetach => {
+                        for id in holders.keys().copied().collect::<Vec<_>>() {
+                            let _ = daemon.call(RequestBody::Detach { session: id });
+                        }
+                        holders.clear();
+                        break;
+                    }
+                }
             }
         }
     }
 
     drop(guard);
     Ok(())
+}
+
+fn forward_mouse_to_pane(
+    state: &ViewState,
+    layout: &LayoutMetrics,
+    sid: SessionId,
+    kind: MouseEventKind,
+    modifiers: crossterm::event::KeyModifiers,
+    col: u16,
+    row: u16,
+) -> Option<Vec<u8>> {
+    let screen = state.screens.get(&sid)?;
+    if !screen.mouse_reporting {
+        return None;
+    }
+    let inner = layout.pane_inner_rect(sid)?;
+    if col < inner.x
+        || col >= inner.x.saturating_add(inner.width)
+        || row < inner.y
+        || row >= inner.y.saturating_add(inner.height)
+    {
+        return None;
+    }
+    let local_col = col - inner.x;
+    let local_row = row - inner.y;
+    encode_pty_mouse(kind, modifiers, local_col, local_row, screen.mouse_sgr)
 }

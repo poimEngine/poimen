@@ -68,6 +68,8 @@ pub struct Snapshot {
     pub cursor_col: u16,
     pub cursor_visible: bool,
     pub alt_screen: bool,
+    pub mouse_reporting: bool,
+    pub mouse_sgr: bool,
     pub scrollback_lines: usize,
     pub lines: Vec<Row>,
 }
@@ -257,6 +259,8 @@ impl Screen {
             cursor_col,
             cursor_visible: mode.contains(TermMode::SHOW_CURSOR),
             alt_screen: mode.contains(TermMode::ALT_SCREEN),
+            mouse_reporting: mode.intersects(TermMode::MOUSE_MODE),
+            mouse_sgr: mode.contains(TermMode::SGR_MOUSE),
             scrollback_lines: grid.history_size(),
             lines,
         }

@@ -197,6 +197,10 @@ fn is_zero_u8(v: &u8) -> bool {
     *v == 0
 }
 
+fn is_false(v: &bool) -> bool {
+    !*v
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum ScreenColor {
@@ -246,5 +250,11 @@ pub struct ScreenSnapshot {
     pub cursor_col: u16,
     pub cursor_visible: bool,
     pub alt_screen: bool,
+    /// True when the child terminal application explicitly enabled mouse reporting (e.g. vim/htop).
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub mouse_reporting: bool,
+    /// True when the child terminal application requested SGR (1006) mouse encoding.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub mouse_sgr: bool,
     pub lines: Vec<ScreenRow>,
 }

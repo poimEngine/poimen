@@ -1,0 +1,223 @@
+use crossterm::event::{KeyModifiers, MouseButton, MouseEventKind};
+use poimen_config::{KeymapConfig, ThemeConfig, TuiConfig};
+use poimen_domain::session::SessionId;
+use poimen_protocol::StateInfo;
+use poimen_protocol::holder::{ScreenColor, ScreenRow, ScreenRun, ScreenSnapshot};
+use poimen_tui::focus::FocusMode;
+use poimen_tui::layout::{HitAction, LayoutMetrics, SessionSummary, ViewState, render_with_layout};
+use poimen_tui::mouse::encode_pty_mouse;
+use poimen_tui::split::{PaneLayout, SplitAxis};
+use ratatui::Terminal;
+use ratatui::backend::TestBackend;
+use std::collections::BTreeMap;
+
+fn snap(line: &str) -> ScreenSnapshot {
+    ScreenSnapshot {
+        seq: 1,
+        output_offset: line.len() as u64,
+        rows: 10,
+        cols: 40,
+        cursor_row: 0,
+        cursor_col: 0,
+        cursor_visible: true,
+        alt_screen: false,
+        mouse_reporting: false,
+        mouse_sgr: false,
+        lines: vec![ScreenRow {
+            runs: vec![ScreenRun {
+                text: line.to_string(),
+                fg: ScreenColor::Default,
+                bg: ScreenColor::Default,
+                flags: 0,
+            }],
+        }],
+    }
+}
+
+fn split_state() -> (ViewState, SessionId, SessionId) {
+    let s1 = SessionId::new(1);
+    let s2 = SessionId::new(2);
+    let mut panes = PaneLayout::single(s1);
+    panes.split_focused(SplitAxis::Vertical, s2);
+    let mut screens = BTreeMap::new();
+    screens.insert(s1, snap("LEFT"));
+    screens.insert(s2, snap("RIGHT"));
+
+    let state = ViewState {
+        host_label: "host".to_string(),
+        sessions: vec![
+            SessionSummary {
+                id: s1,
+                state: StateInfo::Running,
+                attached_clients: 1,
+                child_pid: Some(1001),
+                workspace: None,
+                tab: None,
+                pane_id: Some("w1:p1".to_string()),
+                memory_bytes: Some(8 * 1024 * 1024),
+            },
+            SessionSummary {
+                id: s2,
+                state: StateInfo::Running,
+                attached_clients: 1,
+                child_pid: Some(1002),
+                workspace: None,
+                tab: None,
+                pane_id: Some("w1:p2".to_string()),
+                memory_bytes: Some(12 * 1024 * 1024),
+            },
+        ],
+        selected: 1,
+        panes,
+        focus: FocusMode::Pty,
+        prefix_armed: false,
+        sidebar_open: true,
+        screens,
+        status_message: None,
+        ascii_only: false,
+        tui: TuiConfig::default(),
+        theme: ThemeConfig::default(),
+        keymap: KeymapConfig::default(),
+    };
+    (state, s1, s2)
+}
+
+fn render_metrics(state: &ViewState, width: u16, height: u16) -> (LayoutMetrics, String) {
+    let backend = TestBackend::new(width, height);
+    let mut terminal = Terminal::new(backend).unwrap();
+    let mut metrics = LayoutMetrics::default();
+    terminal
+        .draw(|f| {
+            metrics = render_with_layout(f, state);
+        })
+        .unwrap();
+    let buf = terminal.backend().buffer();
+    let mut out = String::new();
+    for y in 0..height {
+        for x in 0..width {
+            out.push_str(buf[(x, y)].symbol());
+        }
+        out.push('\n');
+    }
+    (metrics, out)
+}
+
+#[test]
+fn sidebar_sessions_split_panes_topbar_and_footer_buttons_are_clickable_at_80x24_and_140x40() {
+    let (state, s1, s2) = split_state();
+    for (w, h) in [(80u16, 24u16), (140, 40)] {
+        let (metrics, rendered) = render_metrics(&state, w, h);
+
+        // Sidebar session rows + [+ New session] button
+        let sidebar = metrics.sidebar_rect.expect("sidebar visible");
+        assert!(metrics.sidebar_contains(sidebar.x + 1, sidebar.y + 1));
+        assert_eq!(
+            metrics.hit_test(sidebar.x + 2, sidebar.y + 1),
+            Some(HitAction::SelectSession(0))
+        );
+        assert_eq!(
+            metrics.hit_test(sidebar.x + 2, sidebar.y + 2),
+            Some(HitAction::SelectSession(1))
+        );
+        assert_eq!(
+            metrics.hit_test(sidebar.x + 2, sidebar.y + 4),
+            Some(HitAction::NewSession)
+        );
+
+        // Clicking inside either visible split pane focuses that exact session.
+        let r1 = metrics.pane_inner_rect(s1).expect("pane s1 rect");
+        let r2 = metrics.pane_inner_rect(s2).expect("pane s2 rect");
+        assert_eq!(
+            metrics.hit_test(r1.x + 1, r1.y + 1),
+            Some(HitAction::FocusPane(s1))
+        );
+        assert_eq!(
+            metrics.hit_test(r2.x + 1, r2.y + 1),
+            Some(HitAction::FocusPane(s2))
+        );
+
+        // Top bar mode pill toggles focus mode; panes badge toggles zoom.
+        let mode_region = metrics
+            .regions
+            .iter()
+            .find(|r| r.action == HitAction::ToggleFocusMode)
+            .expect("mode pill hit region");
+        assert_eq!(
+            metrics.hit_test(mode_region.rect.x, mode_region.rect.y),
+            Some(HitAction::ToggleFocusMode)
+        );
+
+        // Every footer action button must fit and hit-test cleanly even at 80 columns!
+        for expected in [
+            HitAction::NewSession,
+            HitAction::SplitVertical,
+            HitAction::SplitHorizontal,
+            HitAction::NextPane,
+            HitAction::ToggleZoom,
+            HitAction::ToggleSidebar,
+            HitAction::ReloadConfig,
+            HitAction::QuitDetach,
+        ] {
+            let region = metrics
+                .regions
+                .iter()
+                .rev()
+                .find(|r| r.action == expected && r.rect.y == h - 1)
+                .unwrap_or_else(|| panic!("missing footer button {expected:?} at {w}x{h}"));
+            assert!(region.rect.width >= 4);
+            assert_eq!(
+                metrics.hit_test(region.rect.x + 1, region.rect.y),
+                Some(expected)
+            );
+        }
+
+        assert!(rendered.contains("[n new]"));
+        assert!(rendered.contains("[d detach]"));
+    }
+}
+
+#[test]
+fn clicking_footer_with_status_message_dismisses_status() {
+    let (mut state, _, _) = split_state();
+    state.status_message = Some("reloaded config".to_string());
+    let (metrics, rendered) = render_metrics(&state, 80, 24);
+    assert!(rendered.contains("reloaded config"));
+    assert_eq!(metrics.hit_test(5, 23), Some(HitAction::DismissStatus));
+}
+
+#[test]
+fn sgr_and_x10_mouse_encoding_match_terminal_standards() {
+    let press = encode_pty_mouse(
+        MouseEventKind::Down(MouseButton::Left),
+        KeyModifiers::NONE,
+        10,
+        5,
+        true,
+    )
+    .unwrap();
+    assert_eq!(press, b"\x1b[<0;11;6M");
+
+    let release = encode_pty_mouse(
+        MouseEventKind::Up(MouseButton::Left),
+        KeyModifiers::NONE,
+        10,
+        5,
+        true,
+    )
+    .unwrap();
+    assert_eq!(release, b"\x1b[<0;11;6m");
+
+    let wheel_up =
+        encode_pty_mouse(MouseEventKind::ScrollUp, KeyModifiers::CONTROL, 0, 0, true).unwrap();
+    assert_eq!(wheel_up, b"\x1b[<80;1;1M");
+
+    let x10 = encode_pty_mouse(
+        MouseEventKind::Down(MouseButton::Right),
+        KeyModifiers::NONE,
+        2,
+        3,
+        false,
+    )
+    .unwrap();
+    assert_eq!(x10, vec![0x1b, b'[', b'M', 34, 35, 36]);
+}

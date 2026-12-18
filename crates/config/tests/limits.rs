@@ -76,3 +76,17 @@ history_bytes = 1024
     let err = resolve(Some((user, "u")), Some((bad_paste, "p"))).unwrap_err();
     assert_eq!(err.key.as_deref(), Some("terminal.confirm_multiline_paste"));
 }
+
+#[test]
+fn tui_mouse_defaults_true_and_can_be_toggled_and_explained() {
+    let def = resolve(None, None).unwrap();
+    assert!(def.config.tui.mouse);
+    let (v, _) = explain_key(&def, "tui.mouse").unwrap();
+    assert_eq!(v, "true");
+
+    let user = "schema_version = 1\n[tui]\nmouse = false\n";
+    let res = resolve(Some((user, "user.toml")), None).unwrap();
+    assert!(!res.config.tui.mouse);
+    let (v2, _) = explain_key(&res, "tui.mouse").unwrap();
+    assert_eq!(v2, "false");
+}

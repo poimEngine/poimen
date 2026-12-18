@@ -29,6 +29,8 @@ fn sample_state(ascii_only: bool) -> ViewState {
             cursor_col: 10,
             cursor_visible: true,
             alt_screen: false,
+            mouse_reporting: false,
+            mouse_sgr: false,
             lines: vec![
                 ScreenRow {
                     runs: vec![
