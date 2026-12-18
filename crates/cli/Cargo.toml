@@ -1,0 +1,15 @@
+[package]
+name = "poimen-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+poimen-domain = { path = "../domain" }
+poimen-protocol = { path = "../protocol" }
+poimen-config = { path = "../config" }
+
+[[bin]]
+name = "poimen"
+path = "src/main.rs"

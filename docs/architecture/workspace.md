@@ -1,0 +1,32 @@
+# Rust workspace layout
+
+The core is a Cargo workspace under `crates/`. The desktop renderer lives in `poimen-app`; nothing here depends on graphics libraries.
+
+| Crate | Role | May depend on |
+| --- | --- | --- |
+| `domain` | Session identity, ownership, lifecycle. Pure logic | none |
+| `protocol` | Versioned control messages, independent of the transport | `domain` |
+| `config` | Versioned TOML schema and safe resolution | `domain` |
+| `holder` | Owns the PTY and child processes | `domain`, `protocol` |
+| `daemon` | Per-user process that serves clients | `domain`, `protocol`, `config` |
+| `cli` | The `poimen` binary and command line client | `domain`, `protocol`, `config` |
+
+## Process ownership
+
+- The **holder** is the only process that owns a PTY and its children. Only the `holder` crate may depend on PTY or OS process crates (`portable-pty`, `nix`, `libc`, `rustix`).
+- The **daemon** starts a holder as a separate process through an executable path and never links the `holder` crate, so a daemon restart does not end sessions.
+- Clients (the CLI now; the TUI and desktop app later) reach the daemon through `protocol` only.
+
+## Planned crates
+
+`vt` (terminal state, decided in ADR-0009), `keymap`, `theme`, `agent`, `net` and `tui` are tracked in their own issues and will be added to the table and to `scripts/check-deps.py` when they land.
+
+## Checks
+
+```sh
+cargo metadata --locked --format-version 1 >/dev/null
+cargo check --workspace --locked
+python3 scripts/check-deps.py
+```
+
+`scripts/check-deps.py` fails when a crate adds a dependency edge that is not in the table, or when a crate other than `holder` depends on a PTY or OS process crate. The license is `LicenseRef-Pending` until the license decision is made; the minimum supported Rust version is not declared yet.
