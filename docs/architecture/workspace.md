@@ -7,6 +7,7 @@ The core is a Cargo workspace under `crates/`. The desktop renderer lives in `po
 | `domain` | Session identity, ownership, lifecycle. Pure logic | none |
 | `protocol` | Versioned control messages, independent of the transport | `domain` |
 | `config` | Versioned TOML schema and safe resolution | `domain` |
+| `vt` | Renderer-independent terminal state (`alacritty_terminal` + `vte`, ADR-0009) | none |
 | `holder` | Owns the PTY and child processes | `domain`, `protocol` |
 | `daemon` | Per-user process that serves clients | `domain`, `protocol`, `config` |
 | `cli` | The single `poimen` binary (`daemon`, `holder` and CLI client modes) | `domain`, `protocol`, `config`, `daemon`, `holder` |
@@ -20,7 +21,7 @@ The core is a Cargo workspace under `crates/`. The desktop renderer lives in `po
 
 ## Planned crates
 
-`vt` (terminal state, decided in ADR-0009), `keymap`, `theme`, `agent`, `net` and `tui` are tracked in their own issues and will be added to the table and to `scripts/check-deps.py` when they land.
+`keymap`, `theme`, `agent`, `net` and `tui` are tracked in their own issues and will be added to the table and to `scripts/check-deps.py` when they land.
 
 ## Checks
 
