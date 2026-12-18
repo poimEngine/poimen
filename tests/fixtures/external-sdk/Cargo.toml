@@ -1,0 +1,8 @@
+[package]
+name = "poimen-external-sdk-consumer"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+poimen-sdk = { path = "../../../crates/sdk" }

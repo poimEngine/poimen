@@ -881,6 +881,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "poimen-sdk"
+version = "0.0.0"
+dependencies = [
+ "poimen-domain",
+ "poimen-protocol",
+]
+
+[[package]]
 name = "poimen-tui"
 version = "0.0.0"
 dependencies = [
