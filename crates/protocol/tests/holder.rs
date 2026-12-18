@@ -40,6 +40,7 @@ fn requests() -> Vec<(&'static str, HolderRequest)> {
         ),
         ("holder-req-terminate", r(5, HolderRequestBody::Terminate)),
         ("holder-req-snapshot", r(6, HolderRequestBody::Snapshot)),
+        ("holder-req-screen", r(9, HolderRequestBody::Screen)),
         (
             "holder-req-subscribe",
             r(7, HolderRequestBody::Subscribe { from: Some(1024) }),
@@ -85,6 +86,47 @@ fn responses() -> Vec<(&'static str, HolderResponse)> {
                 HolderResponseBody::Snapshot {
                     offset: 512,
                     data: b"$ \x1b[0m".to_vec(),
+                },
+            ),
+        ),
+        (
+            "holder-res-screen",
+            r(
+                9,
+                HolderResponseBody::Screen {
+                    screen: ScreenSnapshot {
+                        seq: 12,
+                        output_offset: 1024,
+                        rows: 2,
+                        cols: 20,
+                        cursor_row: 0,
+                        cursor_col: 7,
+                        cursor_visible: true,
+                        alt_screen: false,
+                        lines: vec![
+                            ScreenRow {
+                                runs: vec![
+                                    ScreenRun {
+                                        text: "$ ".into(),
+                                        fg: ScreenColor::Rgb {
+                                            r: 80,
+                                            g: 200,
+                                            b: 120,
+                                        },
+                                        bg: ScreenColor::Default,
+                                        flags: SCREEN_FLAG_BOLD,
+                                    },
+                                    ScreenRun {
+                                        text: "hello".into(),
+                                        fg: ScreenColor::Default,
+                                        bg: ScreenColor::Default,
+                                        flags: 0,
+                                    },
+                                ],
+                            },
+                            ScreenRow { runs: Vec::new() },
+                        ],
+                    },
                 },
             ),
         ),

@@ -8,7 +8,7 @@ The core is a Cargo workspace under `crates/`. The desktop renderer lives in `po
 | `protocol` | Versioned control messages, independent of the transport | `domain` |
 | `config` | Versioned TOML schema and safe resolution | `domain` |
 | `vt` | Renderer-independent terminal state (`alacritty_terminal` + `vte`, ADR-0009) | none |
-| `holder` | Owns the PTY and child processes | `domain`, `protocol` |
+| `holder` | Owns the PTY, VT screen state, and child processes | `domain`, `protocol`, `vt` |
 | `daemon` | Per-user process that serves clients | `domain`, `protocol`, `config` |
 | `cli` | The single `poimen` binary (`daemon`, `holder` and CLI client modes) | `domain`, `protocol`, `config`, `daemon`, `holder` |
 

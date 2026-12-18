@@ -72,6 +72,8 @@ pub enum HolderRequestBody {
     Terminate,
     /// The recent output, without subscribing.
     Snapshot,
+    /// Current rendered VT screen snapshot (cells/runs, colors, cursor, alt-screen, seq).
+    Screen,
     /// Replay output from byte offset `from` (when still held), then push new output on this connection.
     Subscribe {
         from: Option<u64>,
@@ -106,6 +108,10 @@ pub enum HolderResponseBody {
         #[serde(with = "bytes")]
         data: Vec<u8>,
     },
+    /// Current rendered VT screen owned by the holder.
+    Screen {
+        screen: ScreenSnapshot,
+    },
     Output {
         offset: u64,
         #[serde(with = "bytes")]
@@ -131,4 +137,64 @@ pub struct HolderStatus {
     /// Highest `input_seq` applied so far (0 when none).
     pub last_input_seq: u64,
     pub exit: Option<ExitInfo>,
+}
+
+fn is_default_color(c: &ScreenColor) -> bool {
+    *c == ScreenColor::Default
+}
+
+fn is_zero_u8(v: &u8) -> bool {
+    *v == 0
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum ScreenColor {
+    #[default]
+    Default,
+    Indexed {
+        index: u8,
+    },
+    Rgb {
+        r: u8,
+        g: u8,
+        b: u8,
+    },
+}
+
+/// Style attribute bitflags for `ScreenRun::flags`.
+pub const SCREEN_FLAG_BOLD: u8 = 1 << 0;
+pub const SCREEN_FLAG_DIM: u8 = 1 << 1;
+pub const SCREEN_FLAG_ITALIC: u8 = 1 << 2;
+pub const SCREEN_FLAG_UNDERLINE: u8 = 1 << 3;
+pub const SCREEN_FLAG_INVERSE: u8 = 1 << 4;
+pub const SCREEN_FLAG_STRIKEOUT: u8 = 1 << 5;
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ScreenRun {
+    pub text: String,
+    #[serde(default, skip_serializing_if = "is_default_color")]
+    pub fg: ScreenColor,
+    #[serde(default, skip_serializing_if = "is_default_color")]
+    pub bg: ScreenColor,
+    #[serde(default, skip_serializing_if = "is_zero_u8")]
+    pub flags: u8,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct ScreenRow {
+    pub runs: Vec<ScreenRun>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ScreenSnapshot {
+    pub seq: u64,
+    pub output_offset: u64,
+    pub rows: u16,
+    pub cols: u16,
+    pub cursor_row: u16,
+    pub cursor_col: u16,
+    pub cursor_visible: bool,
+    pub alt_screen: bool,
+    pub lines: Vec<ScreenRow>,
 }
