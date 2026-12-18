@@ -3,7 +3,7 @@
 use poimen_domain::session::{ExitStatus, SessionId};
 use poimen_domain::topology::{MachineId, PaneContext, PaneId, TabId, WorkspaceId};
 use poimen_protocol::holder::{
-    HolderRequest, HolderRequestBody, HolderResponse, HolderResponseBody, HolderStatus,
+    HolderRequest, HolderRequestBody, HolderResponse, HolderResponseBody, HolderRole, HolderStatus,
 };
 use poimen_protocol::{ExitInfo, FrameError, SessionTopology, read_frame, write_frame};
 use std::fs;
@@ -222,6 +222,76 @@ pub fn terminate_holder(session_dir: &Path, session: SessionId) -> io::Result<()
             format!("unexpected terminate response: {other:?}"),
         )),
         Err(e) => Err(frame_to_io(e)),
+    }
+}
+
+pub fn grant_holder_access(
+    session_dir: &Path,
+    session: SessionId,
+    grant_id: &str,
+    role: HolderRole,
+) -> io::Result<()> {
+    let (mut stream, _) = connect_and_hello(session_dir, session)?;
+    write_frame(
+        &mut stream,
+        &HolderRequest {
+            id: 2,
+            body: HolderRequestBody::GrantAccess {
+                grant_id: grant_id.to_owned(),
+                role,
+            },
+        },
+    )
+    .map_err(frame_to_io)?;
+    match read_frame::<_, HolderResponse>(&mut stream).map_err(frame_to_io)? {
+        HolderResponse {
+            body: HolderResponseBody::Done,
+            ..
+        } => Ok(()),
+        HolderResponse {
+            body: HolderResponseBody::Error { code, message },
+            ..
+        } => Err(io::Error::other(format!(
+            "holder grant_access error ({code:?}): {message}"
+        ))),
+        other => Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("unexpected grant_access response: {other:?}"),
+        )),
+    }
+}
+
+pub fn revoke_holder_access(
+    session_dir: &Path,
+    session: SessionId,
+    grant_id: &str,
+) -> io::Result<()> {
+    let (mut stream, _) = connect_and_hello(session_dir, session)?;
+    write_frame(
+        &mut stream,
+        &HolderRequest {
+            id: 2,
+            body: HolderRequestBody::RevokeAccess {
+                grant_id: grant_id.to_owned(),
+            },
+        },
+    )
+    .map_err(frame_to_io)?;
+    match read_frame::<_, HolderResponse>(&mut stream).map_err(frame_to_io)? {
+        HolderResponse {
+            body: HolderResponseBody::Done,
+            ..
+        } => Ok(()),
+        HolderResponse {
+            body: HolderResponseBody::Error { code, message },
+            ..
+        } => Err(io::Error::other(format!(
+            "holder revoke_access error ({code:?}): {message}"
+        ))),
+        other => Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("unexpected revoke_access response: {other:?}"),
+        )),
     }
 }
 

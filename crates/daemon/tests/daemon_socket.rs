@@ -1,7 +1,8 @@
 use poimen_daemon::{Config, OwnedSocket, current_uid, serve_until, sessions_dir, socket_path};
 use poimen_domain::session::SessionId;
 use poimen_protocol::{
-    ErrorCode, Request, RequestBody, Response, ResponseBody, StateInfo, read_frame, write_frame,
+    AccessRoleInfo, ErrorCode, Request, RequestBody, Response, ResponseBody, StateInfo, read_frame,
+    write_frame,
 };
 use std::fs;
 use std::io;
@@ -403,6 +404,37 @@ fn daemon_serves_local_protocol_v1_with_separate_holder_process() {
             assert_eq!(info.state, StateInfo::Running);
         }
         other => panic!("expected Info, got {other:?}"),
+    }
+
+    // Grant observer and writer access, list grants, and revoke cleanly.
+    let grant = match c1.call(RequestBody::GrantAccess {
+        session: info.id,
+        actor: "agent:w1:p2".to_string(),
+        role: AccessRoleInfo::Writer,
+    }) {
+        ResponseBody::AccessGranted { grant } => grant,
+        other => panic!("expected AccessGranted, got {other:?}"),
+    };
+    assert_eq!(grant.grant_id, "g1");
+    assert_eq!(grant.role, AccessRoleInfo::Writer);
+    assert!(!grant.revoked);
+
+    match c1.call(RequestBody::ListAccess { session: info.id }) {
+        ResponseBody::AccessList { grants } => assert_eq!(grants.len(), 1),
+        other => panic!("expected AccessList, got {other:?}"),
+    }
+    assert_eq!(
+        c1.call(RequestBody::RevokeAccess {
+            session: info.id,
+            grant_id: grant.grant_id.clone(),
+        }),
+        ResponseBody::AccessRevoked {
+            grant_id: grant.grant_id.clone(),
+        }
+    );
+    match c1.call(RequestBody::ListAccess { session: info.id }) {
+        ResponseBody::AccessList { grants } => assert!(grants[0].revoked),
+        other => panic!("expected AccessList, got {other:?}"),
     }
 
     // Stop terminates the holder and transitions to Terminated.

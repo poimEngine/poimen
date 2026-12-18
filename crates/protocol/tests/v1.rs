@@ -277,4 +277,19 @@ fn topology_fields_round_trip_and_reject_bad_ids() {
         read_frame::<_, Request>(&mut Cursor::new(f)),
         Err(FrameError::Json(_))
     ));
+
+    let grant_req = Request {
+        id: 11,
+        body: RequestBody::GrantAccess {
+            session: sid(1),
+            actor: "agent:w1:p2".into(),
+            role: AccessRoleInfo::Observer,
+        },
+    };
+    let mut buf = Vec::new();
+    write_frame(&mut buf, &grant_req).unwrap();
+    assert_eq!(
+        read_frame::<_, Request>(&mut Cursor::new(buf)).unwrap(),
+        grant_req
+    );
 }

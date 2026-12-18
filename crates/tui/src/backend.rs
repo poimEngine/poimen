@@ -219,6 +219,7 @@ impl ActiveHolder {
             HolderRequestBody::Write {
                 input_seq: seq,
                 data,
+                grant_id: None,
             },
         )? {
             HolderResponseBody::Done | HolderResponseBody::Duplicate => Ok(()),
