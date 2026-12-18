@@ -1,0 +1,3 @@
+schema_version = 1
+[terminal]
+max_paste_bytes = 0

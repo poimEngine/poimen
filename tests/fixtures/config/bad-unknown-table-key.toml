@@ -1,0 +1,3 @@
+schema_version = 1
+[terminal]
+scroll_back = 5

@@ -1,0 +1,3 @@
+schema_version = 1
+[agents]
+default_provider = "no spaces allowed"

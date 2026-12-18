@@ -1,0 +1,3 @@
+schema_version = 1
+[terminal]
+scrollback_lines = -1
