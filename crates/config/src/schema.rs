@@ -179,6 +179,10 @@ pub struct KeymapConfig {
     pub prev_session: String,
     pub stop_session: String,
     pub reload_config: String,
+    pub split_vertical: String,
+    pub split_horizontal: String,
+    pub next_pane: String,
+    pub zoom_pane: String,
 }
 
 impl Default for KeymapConfig {
@@ -193,6 +197,10 @@ impl Default for KeymapConfig {
             prev_session: "k".to_string(),
             stop_session: "x".to_string(),
             reload_config: "r".to_string(),
+            split_vertical: "v".to_string(),
+            split_horizontal: "s".to_string(),
+            next_pane: "o".to_string(),
+            zoom_pane: "z".to_string(),
         }
     }
 }
@@ -222,6 +230,10 @@ impl KeymapConfig {
             ("keymap.prev_session", &self.prev_session),
             ("keymap.stop_session", &self.stop_session),
             ("keymap.reload_config", &self.reload_config),
+            ("keymap.split_vertical", &self.split_vertical),
+            ("keymap.split_horizontal", &self.split_horizontal),
+            ("keymap.next_pane", &self.next_pane),
+            ("keymap.zoom_pane", &self.zoom_pane),
         ];
         let mut seen = BTreeSet::new();
         for (key, value) in bindings {
@@ -229,7 +241,7 @@ impl KeymapConfig {
                 return Err(err(
                     key,
                     format!(
-                        "invalid key {:?}; expected a single ASCII letter/digit or tab/left/right/up/down/enter/esc",
+                        "invalid key {:?}; expected a single ASCII key (e.g. a-z, 0-9, %, \", |, -) or tab/left/right/up/down/enter/esc",
                         value
                     ),
                 ));
@@ -266,7 +278,10 @@ pub fn is_valid_action_key(s: &str) -> bool {
     let mut chars = s.chars();
     matches!(
         (chars.next(), chars.next()),
-        (Some(c), None) if c.is_ascii_lowercase() || c.is_ascii_digit()
+        (Some(c), None)
+            if c.is_ascii_lowercase()
+                || c.is_ascii_digit()
+                || matches!(c, '%' | '"' | '|' | '-' | '/' | '\\')
     )
 }
 
@@ -413,6 +428,10 @@ pub(crate) mod raw {
         pub prev_session: Option<String>,
         pub stop_session: Option<String>,
         pub reload_config: Option<String>,
+        pub split_vertical: Option<String>,
+        pub split_horizontal: Option<String>,
+        pub next_pane: Option<String>,
+        pub zoom_pane: Option<String>,
     }
 }
 
@@ -492,6 +511,10 @@ next_session = "j"
 prev_session = "k"
 stop_session = "x"
 reload_config = "r"
+split_vertical = "v"       # e.g. "v" or "%" (side-by-side split)
+split_horizontal = "s"     # e.g. "s" or "\"" (top/bottom split)
+next_pane = "o"            # cycle focus across visible split panes
+zoom_pane = "z"            # toggle zoom on active pane
 
 # [shell_profiles.bash]
 # program = "/bin/bash"
@@ -565,6 +588,10 @@ pub(crate) struct PartialKeymap {
     pub prev_session: Option<String>,
     pub stop_session: Option<String>,
     pub reload_config: Option<String>,
+    pub split_vertical: Option<String>,
+    pub split_horizontal: Option<String>,
+    pub next_pane: Option<String>,
+    pub zoom_pane: Option<String>,
 }
 
 impl PartialKeymap {
@@ -578,6 +605,10 @@ impl PartialKeymap {
             || self.prev_session.is_some()
             || self.stop_session.is_some()
             || self.reload_config.is_some()
+            || self.split_vertical.is_some()
+            || self.split_horizontal.is_some()
+            || self.next_pane.is_some()
+            || self.zoom_pane.is_some()
     }
 }
 
@@ -778,6 +809,10 @@ impl Partial {
             prev_session: norm(root.keymap.prev_session),
             stop_session: norm(root.keymap.stop_session),
             reload_config: norm(root.keymap.reload_config),
+            split_vertical: norm(root.keymap.split_vertical),
+            split_horizontal: norm(root.keymap.split_horizontal),
+            next_pane: norm(root.keymap.next_pane),
+            zoom_pane: norm(root.keymap.zoom_pane),
         };
 
         Ok(Partial {
@@ -885,6 +920,18 @@ impl Partial {
         if other.keymap.reload_config.is_some() {
             self.keymap.reload_config = other.keymap.reload_config;
         }
+        if other.keymap.split_vertical.is_some() {
+            self.keymap.split_vertical = other.keymap.split_vertical;
+        }
+        if other.keymap.split_horizontal.is_some() {
+            self.keymap.split_horizontal = other.keymap.split_horizontal;
+        }
+        if other.keymap.next_pane.is_some() {
+            self.keymap.next_pane = other.keymap.next_pane;
+        }
+        if other.keymap.zoom_pane.is_some() {
+            self.keymap.zoom_pane = other.keymap.zoom_pane;
+        }
         self
     }
 
@@ -948,6 +995,16 @@ impl Partial {
                     .keymap
                     .reload_config
                     .unwrap_or(base.keymap.reload_config),
+                split_vertical: self
+                    .keymap
+                    .split_vertical
+                    .unwrap_or(base.keymap.split_vertical),
+                split_horizontal: self
+                    .keymap
+                    .split_horizontal
+                    .unwrap_or(base.keymap.split_horizontal),
+                next_pane: self.keymap.next_pane.unwrap_or(base.keymap.next_pane),
+                zoom_pane: self.keymap.zoom_pane.unwrap_or(base.keymap.zoom_pane),
             },
         }
     }

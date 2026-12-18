@@ -27,6 +27,10 @@ poimen.setup({
   keymap = {
     prefix = "ctrl-b", -- e.g. "ctrl-b", "ctrl-a", "ctrl-space" (never "ctrl-c")
     reload_config = "r",
+    split_vertical = "v",   -- e.g. "v" or "%"
+    split_horizontal = "s", -- e.g. "s" or "\""
+    next_pane = "o",
+    zoom_pane = "z",
   },
 })
 "##

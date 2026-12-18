@@ -396,3 +396,66 @@ fn interactive_tui_auto_starts_daemon_preserves_state_and_survives_detach() {
     }
     let _ = fs::remove_dir_all(&runtime);
 }
+
+#[test]
+fn interactive_tui_splits_zooms_and_keeps_both_sessions_alive_on_detach() {
+    let runtime = unique_dir();
+
+    let (mut tui, rx, mut w) = spawn_tui_in_pty(&runtime);
+    let mut seen = String::new();
+    wait_pty_contains(&rx, &mut seen, "Sessions (1)");
+
+    // Split vertically with Ctrl-b v -> spawns sibling session s2 and renders panes:2.
+    w.write_all(&[0x02, b'v']).unwrap();
+    w.flush().unwrap();
+    wait_pty_contains(&rx, &mut seen, "panes:2");
+
+    // Verify focused pane (s2) accepts input live.
+    w.write_all(b"printf 'SPLIT_%s_OK\\n' PANE2\r").unwrap();
+    w.flush().unwrap();
+    wait_pty_contains(&rx, &mut seen, "SPLIT_PANE2_OK");
+
+    // Toggle zoom with Ctrl-b z -> [ZOOM] badge appears; unzoom with Ctrl-b z.
+    w.write_all(&[0x02, b'z']).unwrap();
+    w.flush().unwrap();
+    wait_pty_contains(&rx, &mut seen, "[ZOOM]");
+    w.write_all(&[0x02, b'z']).unwrap();
+    w.flush().unwrap();
+
+    // Detach with Ctrl-b d: both split sessions s1 and s2 must remain alive.
+    w.write_all(&[0x02, b'd']).unwrap();
+    w.flush().unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let exit = loop {
+        if let Some(e) = tui.try_wait().unwrap() {
+            break e;
+        }
+        assert!(Instant::now() < deadline, "TUI did not exit after Ctrl-b d");
+        thread::sleep(Duration::from_millis(20));
+    };
+    assert_eq!(exit.code, 0);
+
+    let list = poimen(&runtime, &["list"]);
+    assert!(list.status.success());
+    let list_text = String::from_utf8_lossy(&list.stdout);
+    assert!(list_text.contains("s1"), "s1 must stay alive: {list_text}");
+    assert!(list_text.contains("s2"), "s2 must stay alive: {list_text}");
+
+    let _ = poimen(&runtime, &["stop", "s1"]);
+    let _ = poimen(&runtime, &["stop", "s2"]);
+    if let Ok(entries) = fs::read_dir("/proc") {
+        let needle = runtime.display().to_string();
+        for e in entries.flatten() {
+            if let Ok(pid) = e.file_name().to_string_lossy().parse::<u32>()
+                && let Ok(cmd) = fs::read_to_string(format!("/proc/{pid}/cmdline"))
+                && cmd.contains(&needle)
+                && cmd.contains("daemon")
+            {
+                let _ = Command::new("kill")
+                    .args(["-KILL", &pid.to_string()])
+                    .status();
+            }
+        }
+    }
+    let _ = fs::remove_dir_all(&runtime);
+}

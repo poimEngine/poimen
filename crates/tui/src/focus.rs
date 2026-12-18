@@ -23,6 +23,10 @@ pub enum Action {
     ToggleSidebar,
     NewSession,
     StopSession,
+    SplitVertical,
+    SplitHorizontal,
+    NextPane,
+    ToggleZoom,
     ReloadConfig,
     QuitDetach,
 }
@@ -132,6 +136,18 @@ impl InputRouter {
             }
             if matches_binding(key.code, &self.keymap.stop_session) {
                 return Action::StopSession;
+            }
+            if matches_binding(key.code, &self.keymap.split_vertical) {
+                return Action::SplitVertical;
+            }
+            if matches_binding(key.code, &self.keymap.split_horizontal) {
+                return Action::SplitHorizontal;
+            }
+            if matches_binding(key.code, &self.keymap.next_pane) {
+                return Action::NextPane;
+            }
+            if matches_binding(key.code, &self.keymap.zoom_pane) {
+                return Action::ToggleZoom;
             }
             if matches_binding(key.code, &self.keymap.reload_config) {
                 return Action::ReloadConfig;

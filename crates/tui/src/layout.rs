@@ -1,8 +1,10 @@
 //! Workspace shell layout and VT screen rendering driven by `poimen-config`.
 
 use crate::focus::FocusMode;
+use crate::split::PaneLayout;
 use poimen_config::{BorderStyle, KeymapConfig, RgbColor, ThemeConfig, ThemePreset, TuiConfig};
 use poimen_domain::session::SessionId;
+use poimen_domain::topology::{TabId, WorkspaceId};
 use poimen_protocol::holder::{
     SCREEN_FLAG_BOLD, SCREEN_FLAG_DIM, SCREEN_FLAG_INVERSE, SCREEN_FLAG_ITALIC,
     SCREEN_FLAG_STRIKEOUT, SCREEN_FLAG_UNDERLINE, ScreenColor, ScreenSnapshot,
@@ -14,6 +16,7 @@ use ratatui::style::{Color, Modifier, Style};
 use ratatui::symbols::border;
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Paragraph};
+use std::collections::BTreeMap;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SessionSummary {
@@ -21,6 +24,9 @@ pub struct SessionSummary {
     pub state: StateInfo,
     pub attached_clients: u32,
     pub child_pid: Option<u32>,
+    pub workspace: Option<WorkspaceId>,
+    pub tab: Option<TabId>,
+    pub pane_id: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -28,10 +34,11 @@ pub struct ViewState {
     pub host_label: String,
     pub sessions: Vec<SessionSummary>,
     pub selected: usize,
+    pub panes: PaneLayout,
     pub focus: FocusMode,
     pub prefix_armed: bool,
     pub sidebar_open: bool,
-    pub screen: Option<ScreenSnapshot>,
+    pub screens: BTreeMap<SessionId, ScreenSnapshot>,
     pub status_message: Option<String>,
     pub ascii_only: bool,
     pub tui: TuiConfig,
@@ -41,7 +48,16 @@ pub struct ViewState {
 
 impl ViewState {
     pub fn active_session(&self) -> Option<&SessionSummary> {
+        if let Some(focused) = self.panes.focused()
+            && let Some(found) = self.sessions.iter().find(|s| s.id == focused)
+        {
+            return Some(found);
+        }
         self.sessions.get(self.selected)
+    }
+
+    pub fn session_by_id(&self, id: SessionId) -> Option<&SessionSummary> {
+        self.sessions.iter().find(|s| s.id == id)
     }
 
     fn effective_ascii(&self) -> bool {
@@ -130,8 +146,9 @@ fn active_border_set(state: &ViewState) -> border::Set<'static> {
     }
 }
 
-/// Render the full workspace shell and return the inner `Rect` of the terminal pane (for PTY resize).
-pub fn render(frame: &mut Frame<'_>, state: &ViewState) -> Rect {
+/// Render the full workspace shell and return the inner `Rect` of every visible terminal pane
+/// (for per-pane PTY resize).
+pub fn render(frame: &mut Frame<'_>, state: &ViewState) -> Vec<(SessionId, Rect)> {
     let area = frame.area();
     let palette = resolve_palette(&state.theme);
 
@@ -167,11 +184,11 @@ pub fn render(frame: &mut Frame<'_>, state: &ViewState) -> Rect {
         vertical[1]
     };
 
-    let inner_pane = render_terminal_pane(frame, pane_area, state, &palette);
+    let inner_panes = render_panes(frame, pane_area, state, &palette);
     if state.tui.show_footer {
         render_footer(frame, vertical[2], state, &palette);
     }
-    inner_pane
+    inner_panes
 }
 
 fn fmt_prefix(prefix: &str) -> String {
@@ -225,11 +242,24 @@ fn render_top_bar(frame: &mut Frame<'_>, area: Rect, state: &ViewState, palette:
             .add_modifier(Modifier::BOLD)
     };
 
-    let line = Line::from(vec![
+    let mut spans = vec![
         Span::styled(" poimen ", Style::default().add_modifier(Modifier::BOLD)),
         Span::raw(format!("| {} | {} | ", state.host_label, active_label)),
         Span::styled(format!(" {mode_label} "), mode_style),
-    ]);
+    ];
+    let pane_count = state.panes.pane_count();
+    if pane_count > 1 {
+        let badge = if state.panes.is_zoomed() {
+            format!(" | panes:{pane_count} [ZOOM]")
+        } else {
+            format!(" | panes:{pane_count}")
+        };
+        spans.push(Span::styled(
+            badge,
+            Style::default().add_modifier(Modifier::BOLD),
+        ));
+    }
+    let line = Line::from(spans);
     frame.render_widget(Paragraph::new(line).style(bar_style), area);
 }
 
@@ -284,30 +314,76 @@ fn render_sidebar(frame: &mut Frame<'_>, area: Rect, state: &ViewState, palette:
     frame.render_widget(Paragraph::new(lines).block(block), area);
 }
 
+fn render_panes(
+    frame: &mut Frame<'_>,
+    area: Rect,
+    state: &ViewState,
+    palette: &Palette,
+) -> Vec<(SessionId, Rect)> {
+    let visible = state.panes.visible_rects(area);
+    if visible.is_empty() {
+        let border_set = active_border_set(state);
+        let block = Block::default()
+            .borders(Borders::ALL)
+            .border_set(border_set)
+            .title(" Terminal ");
+        let msg = format!(
+            "No running sessions. Press {} {} to start a shell.",
+            fmt_prefix(&state.keymap.prefix),
+            state.keymap.new_session
+        );
+        frame.render_widget(Paragraph::new(msg).block(block), area);
+        return Vec::new();
+    }
+
+    let focused_id = state.panes.focused();
+    let mut inner_rects = Vec::with_capacity(visible.len());
+    for (sid, rect) in visible {
+        let is_focused = focused_id == Some(sid);
+        let inner = render_terminal_pane(frame, rect, sid, is_focused, state, palette);
+        inner_rects.push((sid, inner));
+    }
+    inner_rects
+}
+
 fn render_terminal_pane(
     frame: &mut Frame<'_>,
     area: Rect,
+    session_id: SessionId,
+    is_focused_pane: bool,
     state: &ViewState,
     palette: &Palette,
 ) -> Rect {
     let ascii = state.effective_ascii();
     let border_set = active_border_set(state);
-    let focused = state.focus == FocusMode::Pty;
+    let focused = is_focused_pane && state.focus == FocusMode::Pty;
     let border_style = if ascii {
         Style::default()
-    } else if state.prefix_armed {
+    } else if focused && state.prefix_armed {
         Style::default().fg(palette.accent_prefix)
     } else if focused {
         Style::default().fg(palette.accent_pty)
     } else {
         Style::default().fg(palette.border_inactive)
     };
-    let title = match state.active_session() {
-        Some(s) => match s.child_pid {
-            Some(pid) => format!(" {} (pid {pid}) ", s.id),
-            None => format!(" {} ", s.id),
-        },
-        None => " Terminal ".to_string(),
+    let zoom_tag = if is_focused_pane && state.panes.is_zoomed() {
+        " [ZOOM]"
+    } else {
+        ""
+    };
+    let title = match state.session_by_id(session_id) {
+        Some(s) => {
+            let pane_part = s
+                .pane_id
+                .as_deref()
+                .map(|p| format!(" [{p}]"))
+                .unwrap_or_default();
+            match s.child_pid {
+                Some(pid) => format!(" {}{pane_part} (pid {pid}){zoom_tag} ", s.id),
+                None => format!(" {}{pane_part}{zoom_tag} ", s.id),
+            }
+        }
+        None => format!(" {session_id}{zoom_tag} "),
     };
     let block = Block::default()
         .borders(Borders::ALL)
@@ -316,7 +392,7 @@ fn render_terminal_pane(
         .title(title);
     let inner = block.inner(area);
 
-    if let Some(ref snap) = state.screen {
+    if let Some(snap) = state.screens.get(&session_id) {
         let mut lines = Vec::with_capacity(inner.height as usize);
         for row in snap.lines.iter().take(inner.height as usize) {
             if row.runs.is_empty() {
@@ -349,15 +425,7 @@ fn render_terminal_pane(
             frame.set_cursor_position(Position::new(cx, cy));
         }
     } else {
-        let msg = if state.sessions.is_empty() {
-            format!(
-                "No running sessions. Press {} {} to start a shell.",
-                fmt_prefix(&state.keymap.prefix),
-                state.keymap.new_session
-            )
-        } else {
-            "Connecting to session holder...".to_string()
-        };
+        let msg = "Connecting to session holder...".to_string();
         frame.render_widget(Paragraph::new(msg).block(block), area);
     }
 
@@ -382,7 +450,11 @@ fn render_footer(frame: &mut Frame<'_>, area: Rect, state: &ViewState, palette: 
         )
     } else {
         format!(
-            " {pfx}: {} new | {} detach | {} sidebar | {} nav | {} reload | {} stop",
+            " {pfx}: {}/{} split | {} pane | {} zoom | {} new | {} detach | {} sidebar | {} nav | {} reload | {} stop",
+            km.split_vertical,
+            km.split_horizontal,
+            km.next_pane,
+            km.zoom_pane,
             km.new_session,
             km.detach,
             km.toggle_sidebar,

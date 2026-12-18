@@ -7,35 +7,20 @@ use poimen_protocol::holder::{
 };
 use poimen_tui::focus::{Action, FocusMode, InputRouter};
 use poimen_tui::layout::{SessionSummary, ViewState, render};
+use poimen_tui::split::PaneLayout;
 use ratatui::Terminal;
 use ratatui::backend::TestBackend;
+use std::collections::BTreeMap;
 
 fn key(code: KeyCode, modifiers: KeyModifiers) -> KeyEvent {
     KeyEvent::new(code, modifiers)
 }
 
 fn sample_state(ascii_only: bool) -> ViewState {
-    ViewState {
-        host_label: "workstation".to_string(),
-        sessions: vec![
-            SessionSummary {
-                id: SessionId::new(1),
-                state: StateInfo::Running,
-                attached_clients: 1,
-                child_pid: Some(4242),
-            },
-            SessionSummary {
-                id: SessionId::new(2),
-                state: StateInfo::Running,
-                attached_clients: 0,
-                child_pid: Some(4300),
-            },
-        ],
-        selected: 0,
-        focus: FocusMode::Pty,
-        prefix_armed: false,
-        sidebar_open: true,
-        screen: Some(ScreenSnapshot {
+    let mut screens = BTreeMap::new();
+    screens.insert(
+        SessionId::new(1),
+        ScreenSnapshot {
             seq: 5,
             output_offset: 256,
             rows: 20,
@@ -74,7 +59,36 @@ fn sample_state(ascii_only: bool) -> ViewState {
                     }],
                 },
             ],
-        }),
+        },
+    );
+    ViewState {
+        host_label: "workstation".to_string(),
+        sessions: vec![
+            SessionSummary {
+                id: SessionId::new(1),
+                state: StateInfo::Running,
+                attached_clients: 1,
+                child_pid: Some(4242),
+                workspace: None,
+                tab: None,
+                pane_id: Some("w1:p1".to_string()),
+            },
+            SessionSummary {
+                id: SessionId::new(2),
+                state: StateInfo::Running,
+                attached_clients: 0,
+                child_pid: Some(4300),
+                workspace: None,
+                tab: None,
+                pane_id: Some("w1:p2".to_string()),
+            },
+        ],
+        selected: 0,
+        panes: PaneLayout::single(SessionId::new(1)),
+        focus: FocusMode::Pty,
+        prefix_armed: false,
+        sidebar_open: true,
+        screens,
         status_message: None,
         ascii_only,
         tui: TuiConfig::default(),
@@ -181,7 +195,7 @@ fn pty_focus_passes_ctrl_c_to_shell_and_ctrl_b_prefix_controls_workspace() {
 fn custom_keymap_theme_and_tui_config_drive_router_and_layout() {
     let custom_km = KeymapConfig {
         prefix: "ctrl-a".to_string(),
-        reload_config: "z".to_string(),
+        reload_config: "g".to_string(),
         ..KeymapConfig::default()
     };
     let mut router = InputRouter::from_keymap(custom_km.clone());
@@ -192,13 +206,13 @@ fn custom_keymap_theme_and_tui_config_drive_router_and_layout() {
         Action::SendPty(vec![0x02])
     );
 
-    // Ctrl-a arms prefix; Ctrl-a z triggers ReloadConfig; Ctrl-a Ctrl-a forwards 0x01.
+    // Ctrl-a arms prefix; Ctrl-a g triggers ReloadConfig; Ctrl-a Ctrl-a forwards 0x01.
     assert_eq!(
         router.handle_key(key(KeyCode::Char('a'), KeyModifiers::CONTROL)),
         Action::PrefixChanged(true)
     );
     assert_eq!(
-        router.handle_key(key(KeyCode::Char('z'), KeyModifiers::NONE)),
+        router.handle_key(key(KeyCode::Char('g'), KeyModifiers::NONE)),
         Action::ReloadConfig
     );
     router.handle_key(key(KeyCode::Char('a'), KeyModifiers::CONTROL));
@@ -223,8 +237,8 @@ fn custom_keymap_theme_and_tui_config_drive_router_and_layout() {
         }),
         ..ThemeConfig::default()
     };
-    let rendered = render_to_string(&state, 100, 24);
+    let rendered = render_to_string(&state, 120, 24);
     assert!(rendered.contains("Ctrl-a:"));
-    assert!(rendered.contains("z reload"));
+    assert!(rendered.contains("g reload"));
     assert!(!rendered.contains('╭'), "ascii border_style must use ASCII");
 }
