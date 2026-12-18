@@ -1,6 +1,7 @@
 //! Find and read the configuration files, refusing files that other users could have changed.
 
-use crate::resolve::{Resolved, resolve};
+use crate::lua::default_lua_template;
+use crate::resolve::{Resolved, resolve_with_lua};
 use crate::schema::{ConfigError, default_template};
 use std::ffi::OsStr;
 use std::fs::{self, DirBuilder, OpenOptions};
@@ -75,17 +76,51 @@ pub fn write_default_user_config(root: &Path, force: bool) -> Result<PathBuf, Co
     Ok(path)
 }
 
+/// Write the starter `init.lua` under `<root>/poimen/init.lua` with private `0700`/`0600` modes.
+pub fn write_default_user_lua(root: &Path, force: bool) -> Result<PathBuf, ConfigError> {
+    let dir = root.join("poimen");
+    DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(&dir)
+        .map_err(|e| err(&dir, e.to_string()))?;
+    fs::set_permissions(&dir, fs::Permissions::from_mode(0o700))
+        .map_err(|e| err(&dir, e.to_string()))?;
+
+    let path = user_lua_file(root);
+    if path.exists() && !force {
+        return Err(err(&path, "already exists; pass --force to overwrite it"));
+    }
+    let mut f = OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .mode(0o600)
+        .open(&path)
+        .map_err(|e| err(&path, e.to_string()))?;
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o600))
+        .map_err(|e| err(&path, e.to_string()))?;
+    f.write_all(default_lua_template().as_bytes())
+        .map_err(|e| err(&path, e.to_string()))?;
+    f.sync_all().map_err(|e| err(&path, e.to_string()))?;
+    Ok(path)
+}
+
 fn not_found(e: &std::io::Error) -> bool {
     matches!(e.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory)
 }
 
-/// The caller supplies the effective user id; this crate has no OS dependency.
-fn read_user(root: &Path, euid: u32) -> Result<Option<(String, String)>, ConfigError> {
+/// Read optional user TOML and optional user `init.lua`, both enforcing strict private ownership.
+#[allow(clippy::type_complexity)]
+fn read_user_files(
+    root: &Path,
+    euid: u32,
+) -> Result<(Option<(String, String)>, Option<(String, String)>), ConfigError> {
     // The configuration root is chosen by the user and may be a symlink. Its mode is not checked: on systems
     // with user-private groups a plain `mkdir` yields 775 and that is normal. It must be ours.
     let meta = match fs::metadata(root) {
         Ok(m) => m,
-        Err(e) if not_found(&e) => return Ok(None),
+        Err(e) if not_found(&e) => return Ok((None, None)),
         Err(e) => return Err(err(root, e.to_string())),
     };
     if !meta.is_dir() || meta.uid() != euid {
@@ -95,20 +130,35 @@ fn read_user(root: &Path, euid: u32) -> Result<Option<(String, String)>, ConfigE
         ));
     }
 
-    // Below the root, everything that can define an executable must be ours and closed to group and others.
+    // Below the root, everything that can define an executable or execute Lua must be ours and closed to group and others.
     let dir = root.join("poimen");
     match fs::symlink_metadata(&dir) {
         Ok(m) => check_private(&dir, &m, true, euid)?,
-        Err(e) if not_found(&e) => return Ok(None),
+        Err(e) if not_found(&e) => return Ok((None, None)),
         Err(e) => return Err(err(&dir, e.to_string())),
     }
-    let file = user_file(root);
-    match fs::symlink_metadata(&file) {
-        Ok(m) => check_private(&file, &m, false, euid)?,
-        Err(e) if not_found(&e) => return Ok(None),
-        Err(e) => return Err(err(&file, e.to_string())),
-    }
-    read_text(&file).map(|t| Some((t, file.display().to_string())))
+
+    let toml_file = user_file(root);
+    let toml = match fs::symlink_metadata(&toml_file) {
+        Ok(m) => {
+            check_private(&toml_file, &m, false, euid)?;
+            Some((read_text(&toml_file)?, toml_file.display().to_string()))
+        }
+        Err(e) if not_found(&e) => None,
+        Err(e) => return Err(err(&toml_file, e.to_string())),
+    };
+
+    let lua_file = user_lua_file(root);
+    let lua = match fs::symlink_metadata(&lua_file) {
+        Ok(m) => {
+            check_private(&lua_file, &m, false, euid)?;
+            Some((read_text(&lua_file)?, lua_file.display().to_string()))
+        }
+        Err(e) if not_found(&e) => None,
+        Err(e) => return Err(err(&lua_file, e.to_string())),
+    };
+
+    Ok((toml, lua))
 }
 
 fn check_private(path: &Path, m: &fs::Metadata, dir: bool, euid: u32) -> Result<(), ConfigError> {
@@ -161,12 +211,13 @@ fn read_project(file: &Path) -> Result<Option<(String, String)>, ConfigError> {
     }
 }
 
-/// Read and resolve the user file under `root` and, if given, the project file.
+/// Read and resolve the user TOML, optional user `init.lua`, and optional project TOML.
 pub fn load(root: &Path, project_file: Option<&Path>, euid: u32) -> Result<Resolved, ConfigError> {
-    let user = read_user(root, euid)?;
+    let (user_toml, user_lua) = read_user_files(root, euid)?;
     let project = project_file.map(read_project).transpose()?.flatten();
-    resolve(
-        user.as_ref().map(|(t, f)| (t.as_str(), f.as_str())),
+    resolve_with_lua(
+        user_toml.as_ref().map(|(t, f)| (t.as_str(), f.as_str())),
+        user_lua.as_ref().map(|(t, f)| (t.as_str(), f.as_str())),
         project.as_ref().map(|(t, f)| (t.as_str(), f.as_str())),
     )
 }

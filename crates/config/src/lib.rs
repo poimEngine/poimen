@@ -1,11 +1,16 @@
 //! Versioned TOML configuration and safe resolution of user and project settings.
 
 mod load;
+mod lua;
 mod resolve;
 mod schema;
 
-pub use load::{Current, config_root, load, user_file, user_lua_file, write_default_user_config};
-pub use resolve::{Resolved, Source, resolve};
+pub use load::{
+    Current, config_root, load, user_file, user_lua_file, write_default_user_config,
+    write_default_user_lua,
+};
+pub use lua::default_lua_template;
+pub use resolve::{Resolved, Source, resolve, resolve_with_lua};
 pub use schema::{
     Agents, BorderStyle, Config, ConfigError, KeymapConfig, RgbColor, SCHEMA_VERSION, Session,
     ShellProfile, Terminal, ThemeConfig, ThemePreset, TuiConfig, default_template,

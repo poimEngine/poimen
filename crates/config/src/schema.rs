@@ -289,7 +289,7 @@ impl fmt::Display for ConfigError {
 
 impl std::error::Error for ConfigError {}
 
-mod raw {
+pub(crate) mod raw {
     use super::*;
 
     #[derive(Deserialize)]
@@ -298,6 +298,40 @@ mod raw {
         /// Checked earlier by `VersionProbe`; kept so unknown-key detection still accepts it.
         #[serde(rename = "schema_version")]
         pub _schema_version: u32,
+        #[serde(default)]
+        pub session: RawSession,
+        #[serde(default)]
+        pub agents: RawAgents,
+        #[serde(default)]
+        pub terminal: RawTerminal,
+        #[serde(default)]
+        pub shell_profiles: BTreeMap<String, RawProfile>,
+        #[serde(default)]
+        pub tui: RawTui,
+        #[serde(default)]
+        pub theme: RawTheme,
+        #[serde(default)]
+        pub keymap: RawKeymap,
+    }
+
+    impl From<Root> for Patch {
+        fn from(r: Root) -> Self {
+            Self {
+                session: r.session,
+                agents: r.agents,
+                terminal: r.terminal,
+                shell_profiles: r.shell_profiles,
+                tui: r.tui,
+                theme: r.theme,
+                keymap: r.keymap,
+            }
+        }
+    }
+
+    /// Version-less patch accepted by Lua (`poimen.setup({ ... })`) and converted from TOML `Root`.
+    #[derive(Deserialize, Default)]
+    #[serde(deny_unknown_fields)]
+    pub struct Patch {
         #[serde(default)]
         pub session: RawSession,
         #[serde(default)]
@@ -605,6 +639,16 @@ impl Partial {
         }
 
         let root: raw::Root = toml::from_str(text).map_err(|e| err(None, e.to_string()))?;
+        Self::from_raw_patch(root.into(), file)
+    }
+
+    /// Validate a deserialized patch (shared by both TOML and Lua configuration loaders).
+    pub(crate) fn from_raw_patch(root: raw::Patch, file: &str) -> Result<Partial, ConfigError> {
+        let err = |key: Option<&str>, message: String| ConfigError {
+            file: file.to_owned(),
+            key: key.map(str::to_owned),
+            message,
+        };
 
         if let Some(v) = root.session.max_concurrent
             && !(1..=MAX_CONCURRENT_SESSIONS).contains(&v)
@@ -747,6 +791,101 @@ impl Partial {
             theme,
             keymap,
         })
+    }
+
+    /// Overlay another `Partial` onto `self` (used to combine multiple `poimen.setup()` calls).
+    pub(crate) fn merge(mut self, other: Partial) -> Partial {
+        if other.default_shell_profile.is_some() {
+            self.default_shell_profile = other.default_shell_profile;
+        }
+        if other.max_concurrent.is_some() {
+            self.max_concurrent = other.max_concurrent;
+        }
+        if other.default_provider.is_some() {
+            self.default_provider = other.default_provider;
+        }
+        if other.scrollback_lines.is_some() {
+            self.scrollback_lines = other.scrollback_lines;
+        }
+        if other.max_paste_bytes.is_some() {
+            self.max_paste_bytes = other.max_paste_bytes;
+        }
+        for (k, v) in other.shell_profiles {
+            self.shell_profiles.insert(k, v);
+        }
+        if other.tui.sidebar_open.is_some() {
+            self.tui.sidebar_open = other.tui.sidebar_open;
+        }
+        if other.tui.sidebar_width.is_some() {
+            self.tui.sidebar_width = other.tui.sidebar_width;
+        }
+        if other.tui.border_style.is_some() {
+            self.tui.border_style = other.tui.border_style;
+        }
+        if other.tui.ascii_only.is_some() {
+            self.tui.ascii_only = other.tui.ascii_only;
+        }
+        if other.tui.show_top_bar.is_some() {
+            self.tui.show_top_bar = other.tui.show_top_bar;
+        }
+        if other.tui.show_footer.is_some() {
+            self.tui.show_footer = other.tui.show_footer;
+        }
+        if other.theme.preset.is_some() {
+            self.theme.preset = other.theme.preset;
+        }
+        if other.theme.bar_bg.is_some() {
+            self.theme.bar_bg = other.theme.bar_bg;
+        }
+        if other.theme.bar_fg.is_some() {
+            self.theme.bar_fg = other.theme.bar_fg;
+        }
+        if other.theme.accent_pty.is_some() {
+            self.theme.accent_pty = other.theme.accent_pty;
+        }
+        if other.theme.accent_nav.is_some() {
+            self.theme.accent_nav = other.theme.accent_nav;
+        }
+        if other.theme.accent_prefix.is_some() {
+            self.theme.accent_prefix = other.theme.accent_prefix;
+        }
+        if other.theme.border_inactive.is_some() {
+            self.theme.border_inactive = other.theme.border_inactive;
+        }
+        if other.theme.selection_bg.is_some() {
+            self.theme.selection_bg = other.theme.selection_bg;
+        }
+        if other.theme.selection_fg.is_some() {
+            self.theme.selection_fg = other.theme.selection_fg;
+        }
+        if other.keymap.prefix.is_some() {
+            self.keymap.prefix = other.keymap.prefix;
+        }
+        if other.keymap.new_session.is_some() {
+            self.keymap.new_session = other.keymap.new_session;
+        }
+        if other.keymap.detach.is_some() {
+            self.keymap.detach = other.keymap.detach;
+        }
+        if other.keymap.toggle_sidebar.is_some() {
+            self.keymap.toggle_sidebar = other.keymap.toggle_sidebar;
+        }
+        if other.keymap.focus_nav.is_some() {
+            self.keymap.focus_nav = other.keymap.focus_nav;
+        }
+        if other.keymap.next_session.is_some() {
+            self.keymap.next_session = other.keymap.next_session;
+        }
+        if other.keymap.prev_session.is_some() {
+            self.keymap.prev_session = other.keymap.prev_session;
+        }
+        if other.keymap.stop_session.is_some() {
+            self.keymap.stop_session = other.keymap.stop_session;
+        }
+        if other.keymap.reload_config.is_some() {
+            self.keymap.reload_config = other.keymap.reload_config;
+        }
+        self
     }
 
     /// Overlay the keys this document sets onto `base`.

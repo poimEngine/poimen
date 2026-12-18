@@ -1,5 +1,6 @@
 //! Merge built-in defaults, the user file and the project file, and record where each key came from.
 
+use crate::lua::eval_lua;
 use crate::schema::{Config, ConfigError, Partial};
 use std::collections::BTreeMap;
 
@@ -65,12 +66,31 @@ pub fn resolve(
     user: Option<(&str, &str)>,
     project: Option<(&str, &str)>,
 ) -> Result<Resolved, ConfigError> {
+    resolve_with_lua(user, None, project)
+}
+
+/// Resolve defaults, user TOML, optional user Lua (`init.lua`), and optional project TOML.
+///
+/// Project files never execute Lua and may only tighten limits or select approved profiles/providers.
+pub fn resolve_with_lua(
+    user: Option<(&str, &str)>,
+    user_lua: Option<(&str, &str)>,
+    project: Option<(&str, &str)>,
+) -> Result<Resolved, ConfigError> {
     let mut config = Config::default();
     let mut sources: BTreeMap<&'static str, Source> =
         KEYS.iter().map(|k| (*k, Source::Default)).collect();
 
     if let Some((text, file)) = user {
         let p = Partial::parse(text, file)?;
+        for k in set_keys(&p) {
+            sources.insert(k, Source::User(file.to_owned()));
+        }
+        config = p.apply(config);
+    }
+
+    if let Some((text, file)) = user_lua {
+        let p = eval_lua(text, file)?;
         for k in set_keys(&p) {
             sources.insert(k, Source::User(file.to_owned()));
         }

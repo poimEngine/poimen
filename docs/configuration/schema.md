@@ -27,4 +27,4 @@ Profile names use 1 to 64 letters, digits, `-` or `_`. Generate a starter file w
 
 ## Neovim-style Lua layer (user scope only)
 
-An optional `~/.config/poimen/init.lua` layer (tracked in poimen#100) will evaluate after `config.toml` at user scope only, allowing dynamic customization of themes, keymaps and profiles. Project files (`.poimen/`) never execute Lua.
+An optional `~/.config/poimen/init.lua` file is evaluated after `config.toml` at user scope only (generate a starter with `poimen config init --lua`). It accepts `poimen.setup({ ... })` calls and/or a returned Lua table using the same validated fields (`session`, `agents`, `terminal`, `shell_profiles`, `tui`, `theme`, `keymap`). Project files (`.poimen/`) never execute Lua.
