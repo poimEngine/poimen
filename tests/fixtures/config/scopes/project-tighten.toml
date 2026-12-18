@@ -1,0 +1,10 @@
+schema_version = 1
+
+[session]
+max_concurrent = 4
+
+[agents]
+default_provider = "codex"
+
+[terminal]
+scrollback_lines = 5000

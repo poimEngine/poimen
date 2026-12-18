@@ -144,9 +144,20 @@ fn valid_name(s: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
 }
 
-impl Config {
+/// The keys one document actually sets, validated on their own. Used to resolve scopes.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub(crate) struct Partial {
+    pub default_shell_profile: Option<String>,
+    pub max_concurrent: Option<u32>,
+    pub default_provider: Option<String>,
+    pub scrollback_lines: Option<u32>,
+    pub max_paste_bytes: Option<u32>,
+    pub shell_profiles: BTreeMap<String, ShellProfile>,
+}
+
+impl Partial {
     /// Parse and validate one document. `file` is only used in diagnostics.
-    pub fn parse(text: &str, file: &str) -> Result<Config, ConfigError> {
+    pub(crate) fn parse(text: &str, file: &str) -> Result<Partial, ConfigError> {
         let err = |key: Option<&str>, message: String| ConfigError {
             file: file.to_owned(),
             key: key.map(str::to_owned),
@@ -171,36 +182,29 @@ impl Config {
         }
 
         let root: raw::Root = toml::from_str(text).map_err(|e| err(None, e.to_string()))?;
-        let defaults = Config::default();
 
-        let max_concurrent = root
-            .session
-            .max_concurrent
-            .unwrap_or(defaults.session.max_concurrent);
-        if !(1..=MAX_CONCURRENT_SESSIONS).contains(&max_concurrent) {
+        if let Some(v) = root.session.max_concurrent
+            && !(1..=MAX_CONCURRENT_SESSIONS).contains(&v)
+        {
             return Err(err(
                 Some("session.max_concurrent"),
-                format!("{max_concurrent} is out of range 1..={MAX_CONCURRENT_SESSIONS}"),
+                format!("{v} is out of range 1..={MAX_CONCURRENT_SESSIONS}"),
             ));
         }
-        let scrollback_lines = root
-            .terminal
-            .scrollback_lines
-            .unwrap_or(defaults.terminal.scrollback_lines);
-        if scrollback_lines > MAX_SCROLLBACK_LINES {
+        if let Some(v) = root.terminal.scrollback_lines
+            && v > MAX_SCROLLBACK_LINES
+        {
             return Err(err(
                 Some("terminal.scrollback_lines"),
-                format!("{scrollback_lines} is out of range 0..={MAX_SCROLLBACK_LINES}"),
+                format!("{v} is out of range 0..={MAX_SCROLLBACK_LINES}"),
             ));
         }
-        let max_paste_bytes = root
-            .terminal
-            .max_paste_bytes
-            .unwrap_or(defaults.terminal.max_paste_bytes);
-        if !(1..=MAX_PASTE_BYTES).contains(&max_paste_bytes) {
+        if let Some(v) = root.terminal.max_paste_bytes
+            && !(1..=MAX_PASTE_BYTES).contains(&v)
+        {
             return Err(err(
                 Some("terminal.max_paste_bytes"),
-                format!("{max_paste_bytes} is out of range 1..={MAX_PASTE_BYTES}"),
+                format!("{v} is out of range 1..={MAX_PASTE_BYTES}"),
             ));
         }
 
@@ -234,14 +238,6 @@ impl Config {
             );
         }
 
-        if let Some(name) = &root.session.default_shell_profile
-            && !shell_profiles.contains_key(name)
-        {
-            return Err(err(
-                Some("session.default_shell_profile"),
-                format!("unknown profile {name:?}"),
-            ));
-        }
         if let Some(p) = &root.agents.default_provider
             && !valid_name(p)
         {
@@ -251,19 +247,62 @@ impl Config {
             ));
         }
 
-        Ok(Config {
-            session: Session {
-                default_shell_profile: root.session.default_shell_profile,
-                max_concurrent,
-            },
-            agents: Agents {
-                default_provider: root.agents.default_provider,
-            },
-            terminal: Terminal {
-                scrollback_lines,
-                max_paste_bytes,
-            },
+        Ok(Partial {
+            default_shell_profile: root.session.default_shell_profile,
+            max_concurrent: root.session.max_concurrent,
+            default_provider: root.agents.default_provider,
+            scrollback_lines: root.terminal.scrollback_lines,
+            max_paste_bytes: root.terminal.max_paste_bytes,
             shell_profiles,
         })
+    }
+
+    /// Overlay the keys this document sets onto `base`.
+    pub(crate) fn apply(self, base: Config) -> Config {
+        Config {
+            session: Session {
+                default_shell_profile: self
+                    .default_shell_profile
+                    .or(base.session.default_shell_profile),
+                max_concurrent: self.max_concurrent.unwrap_or(base.session.max_concurrent),
+            },
+            agents: Agents {
+                default_provider: self.default_provider.or(base.agents.default_provider),
+            },
+            terminal: Terminal {
+                scrollback_lines: self
+                    .scrollback_lines
+                    .unwrap_or(base.terminal.scrollback_lines),
+                max_paste_bytes: self
+                    .max_paste_bytes
+                    .unwrap_or(base.terminal.max_paste_bytes),
+            },
+            shell_profiles: if self.shell_profiles.is_empty() {
+                base.shell_profiles
+            } else {
+                self.shell_profiles
+            },
+        }
+    }
+}
+
+impl Config {
+    /// Parse and validate one document on its own. `file` is only used in diagnostics.
+    pub fn parse(text: &str, file: &str) -> Result<Config, ConfigError> {
+        let config = Partial::parse(text, file)?.apply(Config::default());
+        config.check_default_profile(file)?;
+        Ok(config)
+    }
+
+    /// The default shell profile, when set, must name a configured profile.
+    pub(crate) fn check_default_profile(&self, file: &str) -> Result<(), ConfigError> {
+        match &self.session.default_shell_profile {
+            Some(name) if !self.shell_profiles.contains_key(name) => Err(ConfigError {
+                file: file.to_owned(),
+                key: Some("session.default_shell_profile".into()),
+                message: format!("unknown profile {name:?}"),
+            }),
+            _ => Ok(()),
+        }
     }
 }

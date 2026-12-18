@@ -1,0 +1,161 @@
+//! Find and read the configuration files, refusing files that other users could have changed.
+
+use crate::resolve::{Resolved, resolve};
+use crate::schema::ConfigError;
+use std::ffi::OsStr;
+use std::fs;
+use std::io::ErrorKind;
+use std::os::unix::fs::MetadataExt;
+use std::path::{Path, PathBuf};
+
+/// Configuration files are small; anything bigger is a mistake or an attack.
+const MAX_FILE_BYTES: u64 = 64 * 1024;
+
+fn err(path: &Path, message: impl Into<String>) -> ConfigError {
+    ConfigError {
+        file: path.display().to_string(),
+        key: None,
+        message: message.into(),
+    }
+}
+
+/// `$XDG_CONFIG_HOME` when it is an absolute path, otherwise `$HOME/.config`.
+pub fn config_root(
+    xdg_config_home: Option<&OsStr>,
+    home: Option<&OsStr>,
+) -> Result<PathBuf, ConfigError> {
+    let abs = |v: &OsStr| Some(PathBuf::from(v)).filter(|p| p.is_absolute());
+    xdg_config_home
+        .and_then(abs)
+        .or_else(|| home.and_then(abs).map(|h| h.join(".config")))
+        .ok_or_else(|| ConfigError {
+            file: "environment".into(),
+            key: None,
+            message: "neither XDG_CONFIG_HOME nor HOME is an absolute path".into(),
+        })
+}
+
+/// The user file lives at `<root>/poimen/config.toml`.
+pub fn user_file(root: &Path) -> PathBuf {
+    root.join("poimen").join("config.toml")
+}
+
+fn not_found(e: &std::io::Error) -> bool {
+    matches!(e.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory)
+}
+
+/// The caller supplies the effective user id; this crate has no OS dependency.
+fn read_user(root: &Path, euid: u32) -> Result<Option<(String, String)>, ConfigError> {
+    // The configuration root is chosen by the user and may be a symlink. Its mode is not checked: on systems
+    // with user-private groups a plain `mkdir` yields 775 and that is normal. It must be ours.
+    let meta = match fs::metadata(root) {
+        Ok(m) => m,
+        Err(e) if not_found(&e) => return Ok(None),
+        Err(e) => return Err(err(root, e.to_string())),
+    };
+    if !meta.is_dir() || meta.uid() != euid {
+        return Err(err(
+            root,
+            "the configuration root must be a directory owned by the current user",
+        ));
+    }
+
+    // Below the root, everything that can define an executable must be ours and closed to group and others.
+    let dir = root.join("poimen");
+    match fs::symlink_metadata(&dir) {
+        Ok(m) => check_private(&dir, &m, true, euid)?,
+        Err(e) if not_found(&e) => return Ok(None),
+        Err(e) => return Err(err(&dir, e.to_string())),
+    }
+    let file = user_file(root);
+    match fs::symlink_metadata(&file) {
+        Ok(m) => check_private(&file, &m, false, euid)?,
+        Err(e) if not_found(&e) => return Ok(None),
+        Err(e) => return Err(err(&file, e.to_string())),
+    }
+    read_text(&file).map(|t| Some((t, file.display().to_string())))
+}
+
+fn check_private(path: &Path, m: &fs::Metadata, dir: bool, euid: u32) -> Result<(), ConfigError> {
+    let kind = if dir { "directory" } else { "regular file" };
+    if m.file_type().is_symlink() || m.is_dir() != dir || (!dir && !m.is_file()) {
+        return Err(err(
+            path,
+            format!("must be a real {kind}, not a link or another file type"),
+        ));
+    }
+    if m.uid() != euid {
+        return Err(err(path, "must be owned by the current user"));
+    }
+    if m.mode() & 0o022 != 0 {
+        return Err(err(
+            path,
+            format!(
+                "is writable by group or others (mode {:o}); run `chmod go-w {}`",
+                m.mode() & 0o777,
+                path.display()
+            ),
+        ));
+    }
+    Ok(())
+}
+
+fn read_text(path: &Path) -> Result<String, ConfigError> {
+    let len = fs::metadata(path)
+        .map_err(|e| err(path, e.to_string()))?
+        .len();
+    if len > MAX_FILE_BYTES {
+        return Err(err(
+            path,
+            format!("{len} bytes is over the {MAX_FILE_BYTES} byte limit"),
+        ));
+    }
+    fs::read_to_string(path).map_err(|e| err(path, e.to_string()))
+}
+
+/// The project file may be changed by anyone who can edit the repository, so it can only tighten limits.
+/// It must be a regular file, not a link, and small.
+fn read_project(file: &Path) -> Result<Option<(String, String)>, ConfigError> {
+    match fs::symlink_metadata(file) {
+        Ok(m) if m.file_type().is_symlink() || !m.is_file() => {
+            Err(err(file, "must be a regular file, not a link"))
+        }
+        Ok(_) => read_text(file).map(|t| Some((t, file.display().to_string()))),
+        Err(e) if not_found(&e) => Ok(None),
+        Err(e) => Err(err(file, e.to_string())),
+    }
+}
+
+/// Read and resolve the user file under `root` and, if given, the project file.
+pub fn load(root: &Path, project_file: Option<&Path>, euid: u32) -> Result<Resolved, ConfigError> {
+    let user = read_user(root, euid)?;
+    let project = project_file.map(read_project).transpose()?.flatten();
+    resolve(
+        user.as_ref().map(|(t, f)| (t.as_str(), f.as_str())),
+        project.as_ref().map(|(t, f)| (t.as_str(), f.as_str())),
+    )
+}
+
+/// The configuration in use. A reload that fails leaves the last valid one in place.
+#[derive(Debug, Clone)]
+pub struct Current(Resolved);
+
+impl Current {
+    pub fn load(root: &Path, project_file: Option<&Path>, euid: u32) -> Result<Self, ConfigError> {
+        load(root, project_file, euid).map(Current)
+    }
+
+    pub fn get(&self) -> &Resolved {
+        &self.0
+    }
+
+    pub fn reload(
+        &mut self,
+        root: &Path,
+        project_file: Option<&Path>,
+        euid: u32,
+    ) -> Result<(), ConfigError> {
+        self.0 = load(root, project_file, euid)?;
+        Ok(())
+    }
+}

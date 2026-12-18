@@ -1,0 +1,358 @@
+use poimen_config::{Current, Source, config_root, load, resolve, user_file};
+use std::ffi::OsStr;
+use std::fs;
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt, symlink};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU32, Ordering};
+
+fn fixture(name: &str) -> String {
+    let p = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../tests/fixtures/config/scopes")
+        .join(name);
+    fs::read_to_string(p).unwrap()
+}
+
+/// A scratch directory that removes itself.
+struct Tmp(PathBuf);
+
+impl Tmp {
+    fn new() -> Tmp {
+        static N: AtomicU32 = AtomicU32::new(0);
+        let p = std::env::temp_dir().join(format!(
+            "poimen-config-test-{}-{}",
+            std::process::id(),
+            N.fetch_add(1, Ordering::SeqCst)
+        ));
+        fs::create_dir(&p).unwrap();
+        Tmp(p)
+    }
+
+    fn euid(&self) -> u32 {
+        fs::metadata(&self.0).unwrap().uid()
+    }
+
+    /// Lay out `<root>/poimen/config.toml` with explicit modes, so results do not depend on the umask.
+    fn user(&self, text: &str) -> PathBuf {
+        let dir = self.0.join("poimen");
+        fs::DirBuilder::new().mode(0o700).create(&dir).unwrap();
+        let f = dir.join("config.toml");
+        fs::write(&f, text).unwrap();
+        fs::set_permissions(&f, fs::Permissions::from_mode(0o600)).unwrap();
+        f
+    }
+}
+
+impl Drop for Tmp {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+fn chmod(p: &Path, mode: u32) {
+    fs::set_permissions(p, fs::Permissions::from_mode(mode)).unwrap();
+}
+
+// ---- resolution ----
+
+#[test]
+fn with_no_files_everything_comes_from_defaults() {
+    let r = resolve(None, None).unwrap();
+    assert_eq!(r.config, Default::default());
+    assert!(r.sources.values().all(|s| *s == Source::Default));
+}
+
+#[test]
+fn the_user_file_wins_over_defaults_and_is_recorded() {
+    let r = resolve(Some((&fixture("user.toml"), "user.toml")), None).unwrap();
+    assert_eq!(r.config.session.max_concurrent, 8);
+    assert_eq!(
+        r.config.session.default_shell_profile.as_deref(),
+        Some("bash")
+    );
+    assert_eq!(
+        r.sources["session.max_concurrent"],
+        Source::User("user.toml".into())
+    );
+    assert_eq!(r.sources["terminal.max_paste_bytes"], Source::Default);
+}
+
+#[test]
+fn a_project_file_can_tighten_limits_and_select_a_provider() {
+    let r = resolve(
+        Some((&fixture("user.toml"), "user.toml")),
+        Some((&fixture("project-tighten.toml"), "project.toml")),
+    )
+    .unwrap();
+    assert_eq!(
+        (
+            r.config.session.max_concurrent,
+            r.config.terminal.scrollback_lines
+        ),
+        (4, 5000)
+    );
+    assert_eq!(r.config.agents.default_provider.as_deref(), Some("codex"));
+    assert_eq!(
+        r.sources["session.max_concurrent"],
+        Source::Project("project.toml".into())
+    );
+    assert_eq!(
+        r.sources["shell_profiles"],
+        Source::User("user.toml".into())
+    );
+    assert_eq!(
+        r.config.shell_profiles.len(),
+        2,
+        "profiles still come from the user file"
+    );
+}
+
+#[test]
+fn a_project_file_cannot_exceed_a_user_limit() {
+    let e = resolve(
+        Some((&fixture("user.toml"), "user.toml")),
+        Some((&fixture("project-exceed.toml"), "project.toml")),
+    )
+    .unwrap_err();
+    assert_eq!(e.key.as_deref(), Some("session.max_concurrent"));
+    assert!(
+        e.message.contains("exceeds the limit 8 set by user.toml"),
+        "{e}"
+    );
+    assert_eq!(e.file, "project.toml");
+}
+
+#[test]
+fn a_project_file_cannot_exceed_the_built_in_default_either() {
+    let e = resolve(
+        None,
+        Some((&fixture("project-exceed.toml"), "project.toml")),
+    )
+    .unwrap_err();
+    assert!(
+        e.message
+            .contains("exceeds the limit 32 set by the built-in default"),
+        "{e}"
+    );
+}
+
+#[test]
+fn a_project_file_cannot_define_an_executable() {
+    let e = resolve(
+        Some((&fixture("user.toml"), "user.toml")),
+        Some((&fixture("project-profile.toml"), "project.toml")),
+    )
+    .unwrap_err();
+    assert_eq!(e.key.as_deref(), Some("shell_profiles"));
+    assert!(e.message.contains("user scope only"), "{e}");
+}
+
+#[test]
+fn a_project_cannot_select_a_profile_the_user_never_approved() {
+    let e = resolve(
+        Some((&fixture("user.toml"), "user.toml")),
+        Some((&fixture("project-unknown-profile.toml"), "project.toml")),
+    )
+    .unwrap_err();
+    assert_eq!(e.key.as_deref(), Some("session.default_shell_profile"));
+    assert_eq!(
+        e.file, "project.toml",
+        "the project file is blamed for the selection"
+    );
+}
+
+// ---- finding the files ----
+
+#[test]
+fn the_config_root_follows_xdg_then_home() {
+    let o = |s: &str| Some(OsStr::new(s).to_owned());
+    let (x, h) = (o("/xdg"), o("/home/u"));
+    assert_eq!(
+        config_root(x.as_deref(), h.as_deref()).unwrap(),
+        PathBuf::from("/xdg")
+    );
+    assert_eq!(
+        config_root(None, h.as_deref()).unwrap(),
+        PathBuf::from("/home/u/.config")
+    );
+    let rel = o("relative/dir");
+    assert_eq!(
+        config_root(rel.as_deref(), h.as_deref()).unwrap(),
+        PathBuf::from("/home/u/.config"),
+        "a relative XDG path is ignored"
+    );
+    assert!(config_root(None, None).is_err());
+    assert_eq!(
+        user_file(Path::new("/xdg")),
+        PathBuf::from("/xdg/poimen/config.toml")
+    );
+}
+
+#[test]
+fn absent_files_are_not_an_error() {
+    let t = Tmp::new();
+    assert_eq!(
+        load(&t.0, None, t.euid()).unwrap().config,
+        Default::default()
+    );
+    assert!(
+        load(
+            &t.0.join("missing"),
+            Some(&t.0.join("no-project.toml")),
+            t.euid()
+        )
+        .is_ok()
+    );
+}
+
+#[test]
+fn a_valid_user_file_on_disk_is_loaded() {
+    let t = Tmp::new();
+    t.user(&fixture("user.toml"));
+    let r = load(&t.0, None, t.euid()).unwrap();
+    assert_eq!(r.config.session.max_concurrent, 8);
+    assert!(
+        matches!(&r.sources["session.max_concurrent"], Source::User(f) if f.ends_with("poimen/config.toml"))
+    );
+}
+
+// ---- permissions (poimen#69) ----
+
+#[test]
+fn a_user_owned_root_is_accepted_whatever_its_mode() {
+    let t = Tmp::new();
+    t.user(&fixture("user.toml"));
+    for mode in [0o700, 0o755, 0o775] {
+        chmod(&t.0, mode);
+        assert!(
+            load(&t.0, None, t.euid()).is_ok(),
+            "root mode {mode:o} should be accepted"
+        );
+    }
+    // A root made with the default umask (775 under umask 0002) must work too.
+    let made_by_umask = Tmp::new();
+    let root = made_by_umask.0.join("cfg");
+    fs::create_dir(&root).unwrap();
+    assert!(load(&root, None, made_by_umask.euid()).is_ok());
+}
+
+#[test]
+fn a_root_that_is_a_symlink_is_followed() {
+    let t = Tmp::new();
+    let real = t.0.join("real");
+    fs::create_dir(&real).unwrap();
+    let link = t.0.join("link");
+    symlink(&real, &link).unwrap();
+    assert!(load(&link, None, t.euid()).is_ok());
+}
+
+#[test]
+fn a_root_owned_by_someone_else_is_rejected() {
+    let t = Tmp::new();
+    let e = load(&t.0, None, t.euid() + 1).unwrap_err();
+    assert!(e.message.contains("owned by the current user"), "{e}");
+}
+
+#[test]
+fn the_poimen_directory_and_file_must_be_closed_to_group_and_others() {
+    for (target, mode) in [
+        ("dir", 0o775),
+        ("dir", 0o707),
+        ("file", 0o664),
+        ("file", 0o606),
+    ] {
+        let t = Tmp::new();
+        let f = t.user(&fixture("user.toml"));
+        let path = if target == "dir" {
+            f.parent().unwrap().to_owned()
+        } else {
+            f.clone()
+        };
+        chmod(&path, mode);
+        let e = load(&t.0, None, t.euid()).unwrap_err();
+        assert!(
+            e.message.contains("writable by group or others") && e.message.contains("chmod go-w"),
+            "{target} {mode:o}: {e}"
+        );
+        assert_eq!(e.file, path.display().to_string());
+        chmod(&path, if target == "dir" { 0o700 } else { 0o600 });
+        assert!(load(&t.0, None, t.euid()).is_ok(), "fixed by chmod");
+    }
+}
+
+#[test]
+fn links_and_foreign_owners_below_the_root_are_rejected() {
+    let t = Tmp::new();
+    let f = t.user(&fixture("user.toml"));
+    assert!(load(&t.0, None, t.euid() + 1).is_err());
+    // file replaced by a symlink to a valid file elsewhere
+    let elsewhere = t.0.join("elsewhere.toml");
+    fs::write(&elsewhere, fixture("user.toml")).unwrap();
+    fs::remove_file(&f).unwrap();
+    symlink(&elsewhere, &f).unwrap();
+    assert!(
+        load(&t.0, None, t.euid())
+            .unwrap_err()
+            .message
+            .contains("not a link")
+    );
+    // directory replaced by a symlink
+    let t2 = Tmp::new();
+    let real = t2.0.join("real");
+    fs::DirBuilder::new().mode(0o700).create(&real).unwrap();
+    fs::write(real.join("config.toml"), fixture("user.toml")).unwrap();
+    symlink(&real, t2.0.join("poimen")).unwrap();
+    assert!(
+        load(&t2.0, None, t2.euid())
+            .unwrap_err()
+            .message
+            .contains("not a link")
+    );
+}
+
+#[test]
+fn oversized_and_symlinked_project_files_are_rejected() {
+    let t = Tmp::new();
+    let big = t.0.join("big.toml");
+    fs::write(
+        &big,
+        format!("schema_version = 1\n# {}\n", "x".repeat(70_000)),
+    )
+    .unwrap();
+    assert!(
+        load(&t.0, Some(&big), t.euid())
+            .unwrap_err()
+            .message
+            .contains("byte limit")
+    );
+    let link = t.0.join("link.toml");
+    symlink(t.0.join("big.toml"), &link).unwrap();
+    assert!(
+        load(&t.0, Some(&link), t.euid())
+            .unwrap_err()
+            .message
+            .contains("not a link")
+    );
+}
+
+// ---- reload ----
+
+#[test]
+fn a_failed_reload_keeps_the_last_valid_configuration() {
+    let t = Tmp::new();
+    let f = t.user(&fixture("user.toml"));
+    let mut cur = Current::load(&t.0, None, t.euid()).unwrap();
+    assert_eq!(cur.get().config.session.max_concurrent, 8);
+
+    fs::write(&f, fixture("user-invalid.toml")).unwrap();
+    let e = cur.reload(&t.0, None, t.euid()).unwrap_err();
+    assert!(e.message.contains("colour"), "{e}");
+    assert_eq!(
+        cur.get().config.session.max_concurrent,
+        8,
+        "still the last valid value"
+    );
+
+    fs::write(&f, "schema_version = 1\n[session]\nmax_concurrent = 2\n").unwrap();
+    cur.reload(&t.0, None, t.euid()).unwrap();
+    assert_eq!(cur.get().config.session.max_concurrent, 2);
+}

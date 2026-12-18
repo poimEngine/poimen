@@ -1,0 +1,126 @@
+//! Merge built-in defaults, the user file and the project file, and record where each key came from.
+
+use crate::schema::{Config, ConfigError, Partial};
+use std::collections::BTreeMap;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Source {
+    Default,
+    /// The user file, by the name given to `resolve`.
+    User(String),
+    Project(String),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Resolved {
+    pub config: Config,
+    /// Winning source per key. `shell_profiles` is tracked as one key.
+    pub sources: BTreeMap<&'static str, Source>,
+}
+
+const KEYS: [&str; 6] = [
+    "session.default_shell_profile",
+    "session.max_concurrent",
+    "agents.default_provider",
+    "terminal.scrollback_lines",
+    "terminal.max_paste_bytes",
+    "shell_profiles",
+];
+
+fn set_keys(p: &Partial) -> Vec<&'static str> {
+    let flags = [
+        p.default_shell_profile.is_some(),
+        p.max_concurrent.is_some(),
+        p.default_provider.is_some(),
+        p.scrollback_lines.is_some(),
+        p.max_paste_bytes.is_some(),
+        !p.shell_profiles.is_empty(),
+    ];
+    KEYS.iter()
+        .zip(flags)
+        .filter(|(_, set)| *set)
+        .map(|(k, _)| *k)
+        .collect()
+}
+
+fn describe(s: &Source) -> String {
+    match s {
+        Source::Default => "the built-in default".into(),
+        Source::User(f) | Source::Project(f) => f.clone(),
+    }
+}
+
+/// Each argument is `(document text, file name for diagnostics)`.
+///
+/// The user file may set everything, including shell profiles (executables are trusted at user scope only).
+/// A project file may select a default profile or provider and may lower a numeric limit, never raise it,
+/// and it cannot define shell profiles.
+pub fn resolve(
+    user: Option<(&str, &str)>,
+    project: Option<(&str, &str)>,
+) -> Result<Resolved, ConfigError> {
+    let mut config = Config::default();
+    let mut sources: BTreeMap<&'static str, Source> =
+        KEYS.iter().map(|k| (*k, Source::Default)).collect();
+
+    if let Some((text, file)) = user {
+        let p = Partial::parse(text, file)?;
+        for k in set_keys(&p) {
+            sources.insert(k, Source::User(file.to_owned()));
+        }
+        config = p.apply(config);
+    }
+
+    if let Some((text, file)) = project {
+        let p = Partial::parse(text, file)?;
+        let err = |key: &str, message: String| ConfigError {
+            file: file.to_owned(),
+            key: Some(key.to_owned()),
+            message,
+        };
+        if !p.shell_profiles.is_empty() {
+            return Err(err("shell_profiles", "project files cannot define shell profiles; executables are trusted at user scope only".into()));
+        }
+        let limits = [
+            (
+                "session.max_concurrent",
+                p.max_concurrent,
+                config.session.max_concurrent,
+            ),
+            (
+                "terminal.scrollback_lines",
+                p.scrollback_lines,
+                config.terminal.scrollback_lines,
+            ),
+            (
+                "terminal.max_paste_bytes",
+                p.max_paste_bytes,
+                config.terminal.max_paste_bytes,
+            ),
+        ];
+        for (key, wanted, current) in limits {
+            if let Some(v) = wanted
+                && v > current
+            {
+                return Err(err(
+                    key,
+                    format!(
+                        "{v} exceeds the limit {current} set by {}",
+                        describe(&sources[key])
+                    ),
+                ));
+            }
+        }
+        for k in set_keys(&p) {
+            sources.insert(k, Source::Project(file.to_owned()));
+        }
+        config = p.apply(config);
+    }
+
+    let blame = match &sources["session.default_shell_profile"] {
+        Source::Default => "built-in defaults".to_owned(),
+        Source::User(f) | Source::Project(f) => f.clone(),
+    };
+    config.check_default_profile(&blame)?;
+    Ok(Resolved { config, sources })
+}
