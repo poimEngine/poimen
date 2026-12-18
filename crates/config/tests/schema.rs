@@ -108,3 +108,70 @@ fn a_failed_parse_returns_an_error_and_never_a_partial_config() {
         .is_err()
     );
 }
+
+#[test]
+fn tui_theme_keymap_sections_and_default_template_are_validated() {
+    // Starter template must parse cleanly and match defaults.
+    let parsed_template = Config::parse(poimen_config::default_template(), "template.toml")
+        .expect("default_template must be valid TOML");
+    assert_eq!(parsed_template, Config::default());
+
+    // Custom values parse cleanly.
+    let custom = Config::parse(
+        r##"
+schema_version = 1
+[tui]
+sidebar_open = false
+sidebar_width = 24
+border_style = "ascii"
+ascii_only = true
+show_top_bar = false
+show_footer = true
+
+[theme]
+preset = "light"
+bar_bg = "#112233"
+accent_pty = "#00ff88"
+
+[keymap]
+prefix = "ctrl-a"
+new_session = "c"
+detach = "q"
+reload_config = "r"
+"##,
+        "custom.toml",
+    )
+    .unwrap();
+    assert!(!custom.tui.sidebar_open);
+    assert_eq!(custom.tui.sidebar_width, Some(24));
+    assert_eq!(custom.tui.border_style, poimen_config::BorderStyle::Ascii);
+    assert_eq!(custom.theme.preset, poimen_config::ThemePreset::Light);
+    assert_eq!(
+        custom.theme.bar_bg,
+        Some(poimen_config::RgbColor {
+            r: 0x11,
+            g: 0x22,
+            b: 0x33
+        })
+    );
+    assert_eq!(custom.keymap.prefix, "ctrl-a");
+    assert_eq!(custom.keymap.new_session, "c");
+
+    // ctrl-c prefix is forbidden.
+    let err =
+        Config::parse("schema_version = 1\n[keymap]\nprefix = \"ctrl-c\"\n", "bad").unwrap_err();
+    assert_eq!(err.key.as_deref(), Some("keymap.prefix"));
+
+    // Colliding keybindings fail validation.
+    let err = Config::parse(
+        "schema_version = 1\n[keymap]\nnew_session = \"d\"\ndetach = \"d\"\n",
+        "bad",
+    )
+    .unwrap_err();
+    assert!(err.message.contains("duplicate key binding"), "{err}");
+
+    // Bad hex color fails validation with exact key.
+    let err =
+        Config::parse("schema_version = 1\n[theme]\nbar_bg = \"not-hex\"\n", "bad").unwrap_err();
+    assert_eq!(err.key.as_deref(), Some("theme.bar_bg"));
+}

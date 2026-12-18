@@ -1,6 +1,6 @@
 # Configuration schema, version 1
 
-A TOML document with `schema_version = 1`. The `config` crate parses it and returns validated values; unknown keys, a missing or unsupported version, wrong types and out-of-range numbers are rejected. Errors name the file and, where the key is known, the key. Examples are in `tests/fixtures/config/` (`minimal.toml`, `full.toml` and one `bad-*.toml` per rejected case).
+A TOML document with `schema_version = 1`. The `config` crate parses it and returns validated values; unknown keys, a missing or unsupported version, wrong types, invalid colors, colliding keymaps and out-of-range numbers are rejected. Errors name the file and, where the key is known, the key. Examples are in `tests/fixtures/config/` (`minimal.toml`, `full.toml` and one `bad-*.toml` per rejected case).
 
 | Key | Type | Unit and range | Default |
 | --- | --- | --- | --- |
@@ -12,9 +12,19 @@ A TOML document with `schema_version = 1`. The `config` crate parses it and retu
 | `terminal.max_paste_bytes` | integer | bytes, `1..=16777216` | `262144` |
 | `shell_profiles.<name>.program` | string | non-empty path, no NUL | required |
 | `shell_profiles.<name>.args` | array of strings | passed one by one, never joined into a shell string | `[]` |
+| `tui.sidebar_open` | bool | show sidebar on startup | `true` |
+| `tui.sidebar_width` | integer | columns, `16..=60` | auto (`22`/`28`) |
+| `tui.border_style` | string | `"rounded"`, `"plain"` or `"ascii"` | `"rounded"` |
+| `tui.ascii_only` | bool | disable colors and Unicode box drawing | `false` |
+| `tui.show_top_bar` | bool | show top status bar | `true` |
+| `tui.show_footer` | bool | show bottom key-hint bar | `true` |
+| `theme.preset` | string | `"dark"`, `"light"` or `"ansi"` | `"dark"` |
+| `theme.<slot>` | string | `#RRGGBB` hex override (`bar_bg`, `bar_fg`, `accent_pty`, `accent_nav`, `accent_prefix`, `border_inactive`, `selection_bg`, `selection_fg`) | from preset |
+| `keymap.prefix` | string | `ctrl-<a-z>` or `ctrl-space` (`ctrl-c` forbidden) | `"ctrl-b"` |
+| `keymap.<action>` | string | single key after prefix (`new_session`, `detach`, `toggle_sidebar`, `focus_nav`, `next_session`, `prev_session`, `stop_session`, `reload_config`); no collisions allowed | `n`, `d`, `b`, `tab`, `j`, `k`, `x`, `r` |
 
-Profile names use 1 to 64 letters, digits, `-` or `_`.
+Profile names use 1 to 64 letters, digits, `-` or `_`. Generate a starter file with `poimen config init` and inspect effective values with `poimen config show`.
 
-## Not decided here
+## Neovim-style Lua layer (user scope only)
 
-Which provider ids are supported is checked when profiles and agents are configured (#19). Which scopes may set which keys, and how a project file may tighten a user limit, is the resolution step (#18); this document describes a single file.
+An optional `~/.config/poimen/init.lua` layer (tracked in poimen#100) will evaluate after `config.toml` at user scope only, allowing dynamic customization of themes, keymaps and profiles. Project files (`.poimen/`) never execute Lua.

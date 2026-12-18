@@ -5,10 +5,11 @@ Three layers, lowest to highest: built-in defaults, the user file, the project f
 | Layer | Path | May set |
 | --- | --- | --- |
 | Defaults | built in | everything |
-| User | `$XDG_CONFIG_HOME/poimen/config.toml`, or `~/.config/poimen/config.toml` when `XDG_CONFIG_HOME` is unset or not absolute | everything, including `shell_profiles` |
+| User | `$XDG_CONFIG_HOME/poimen/config.toml`, or `~/.config/poimen/config.toml` when `XDG_CONFIG_HOME` is unset or not absolute | everything, including `shell_profiles`, `tui`, `theme` and `keymap` |
+| User Lua (planned, #100) | `<root>/poimen/init.lua` | dynamic user-only overrides on top of `config.toml` |
 | Project | `<workspace>/.poimen/config.toml` | `session.default_shell_profile`, `agents.default_provider`, and lower values for `session.max_concurrent`, `terminal.scrollback_lines`, `terminal.max_paste_bytes` |
 
-A project file can tighten a limit but not raise it above the user value (or the built-in default when the user sets none). It cannot define shell profiles: executables are trusted at user scope only, and a project may only select a profile the user already approved. Anything else is rejected with the file, the key and the reason.
+A project file can tighten a limit but not raise it above the user value (or the built-in default when the user sets none). It cannot define shell profiles, cannot execute Lua, and cannot override `tui`, `theme` or `keymap`: executables, scripts, UI presentation and keybindings are trusted at user scope only, and a project may only select a profile the user already approved. Anything else is rejected with the file, the key and the reason.
 
 `resolve` returns the final values and, for each key, the source that won (`Default`, `User(file)` or `Project(file)`). `shell_profiles` is tracked as one key.
 

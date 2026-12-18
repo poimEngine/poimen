@@ -1,11 +1,11 @@
 //! Find and read the configuration files, refusing files that other users could have changed.
 
 use crate::resolve::{Resolved, resolve};
-use crate::schema::ConfigError;
+use crate::schema::{ConfigError, default_template};
 use std::ffi::OsStr;
-use std::fs;
-use std::io::ErrorKind;
-use std::os::unix::fs::MetadataExt;
+use std::fs::{self, DirBuilder, OpenOptions};
+use std::io::{ErrorKind, Write};
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
 /// Configuration files are small; anything bigger is a mistake or an attack.
@@ -38,6 +38,41 @@ pub fn config_root(
 /// The user file lives at `<root>/poimen/config.toml`.
 pub fn user_file(root: &Path) -> PathBuf {
     root.join("poimen").join("config.toml")
+}
+
+/// Optional user-scope Lua configuration file (`<root>/poimen/init.lua`, issue #100).
+pub fn user_lua_file(root: &Path) -> PathBuf {
+    root.join("poimen").join("init.lua")
+}
+
+/// Write the starter `config.toml` under `<root>/poimen/config.toml` with private `0700`/`0600` modes.
+pub fn write_default_user_config(root: &Path, force: bool) -> Result<PathBuf, ConfigError> {
+    let dir = root.join("poimen");
+    DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(&dir)
+        .map_err(|e| err(&dir, e.to_string()))?;
+    fs::set_permissions(&dir, fs::Permissions::from_mode(0o700))
+        .map_err(|e| err(&dir, e.to_string()))?;
+
+    let path = user_file(root);
+    if path.exists() && !force {
+        return Err(err(&path, "already exists; pass --force to overwrite it"));
+    }
+    let mut f = OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .mode(0o600)
+        .open(&path)
+        .map_err(|e| err(&path, e.to_string()))?;
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o600))
+        .map_err(|e| err(&path, e.to_string()))?;
+    f.write_all(default_template().as_bytes())
+        .map_err(|e| err(&path, e.to_string()))?;
+    f.sync_all().map_err(|e| err(&path, e.to_string()))?;
+    Ok(path)
 }
 
 fn not_found(e: &std::io::Error) -> bool {

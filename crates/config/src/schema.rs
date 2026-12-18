@@ -1,7 +1,7 @@
 //! Schema version 1. The `raw` module holds the serde shapes; callers only see validated values.
 
 use serde::Deserialize;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
 pub const SCHEMA_VERSION: u32 = 1;
@@ -9,6 +9,8 @@ pub const SCHEMA_VERSION: u32 = 1;
 const MAX_SCROLLBACK_LINES: u32 = 1_000_000;
 const MAX_PASTE_BYTES: u32 = 16 * 1024 * 1024;
 const MAX_CONCURRENT_SESSIONS: u32 = 256;
+const MIN_SIDEBAR_WIDTH: u16 = 16;
+const MAX_SIDEBAR_WIDTH: u16 = 60;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Config {
@@ -16,6 +18,9 @@ pub struct Config {
     pub agents: Agents,
     pub terminal: Terminal,
     pub shell_profiles: BTreeMap<String, ShellProfile>,
+    pub tui: TuiConfig,
+    pub theme: ThemeConfig,
+    pub keymap: KeymapConfig,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -43,6 +48,226 @@ pub struct ShellProfile {
     pub program: String,
     /// Passed to the program one by one; never joined into a shell string.
     pub args: Vec<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum BorderStyle {
+    #[default]
+    Rounded,
+    Plain,
+    Ascii,
+}
+
+impl BorderStyle {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            BorderStyle::Rounded => "rounded",
+            BorderStyle::Plain => "plain",
+            BorderStyle::Ascii => "ascii",
+        }
+    }
+
+    pub fn parse_str(s: &str) -> Option<Self> {
+        match s {
+            "rounded" => Some(BorderStyle::Rounded),
+            "plain" => Some(BorderStyle::Plain),
+            "ascii" => Some(BorderStyle::Ascii),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TuiConfig {
+    pub sidebar_open: bool,
+    /// Fixed sidebar width in columns (16..=60), or `None` for responsive auto width.
+    pub sidebar_width: Option<u16>,
+    pub border_style: BorderStyle,
+    pub ascii_only: bool,
+    pub show_top_bar: bool,
+    pub show_footer: bool,
+}
+
+impl Default for TuiConfig {
+    fn default() -> Self {
+        Self {
+            sidebar_open: true,
+            sidebar_width: None,
+            border_style: BorderStyle::Rounded,
+            ascii_only: false,
+            show_top_bar: true,
+            show_footer: true,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ThemePreset {
+    #[default]
+    Dark,
+    Light,
+    Ansi,
+}
+
+impl ThemePreset {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            ThemePreset::Dark => "dark",
+            ThemePreset::Light => "light",
+            ThemePreset::Ansi => "ansi",
+        }
+    }
+
+    pub fn parse_str(s: &str) -> Option<Self> {
+        match s {
+            "dark" => Some(ThemePreset::Dark),
+            "light" => Some(ThemePreset::Light),
+            "ansi" => Some(ThemePreset::Ansi),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RgbColor {
+    pub r: u8,
+    pub g: u8,
+    pub b: u8,
+}
+
+impl RgbColor {
+    pub fn parse_hex(s: &str) -> Option<Self> {
+        let hex = s.strip_prefix('#')?;
+        if hex.len() != 6 || !hex.is_ascii() {
+            return None;
+        }
+        let r = u8::from_str_radix(&hex[0..2], 16).ok()?;
+        let g = u8::from_str_radix(&hex[2..4], 16).ok()?;
+        let b = u8::from_str_radix(&hex[4..6], 16).ok()?;
+        Some(Self { r, g, b })
+    }
+}
+
+impl fmt::Display for RgbColor {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "#{:02x}{:02x}{:02x}", self.r, self.g, self.b)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct ThemeConfig {
+    pub preset: ThemePreset,
+    pub bar_bg: Option<RgbColor>,
+    pub bar_fg: Option<RgbColor>,
+    pub accent_pty: Option<RgbColor>,
+    pub accent_nav: Option<RgbColor>,
+    pub accent_prefix: Option<RgbColor>,
+    pub border_inactive: Option<RgbColor>,
+    pub selection_bg: Option<RgbColor>,
+    pub selection_fg: Option<RgbColor>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct KeymapConfig {
+    /// Prefix key in PTY mode (e.g. `"ctrl-b"`, `"ctrl-a"`, `"ctrl-space"`). Never `"ctrl-c"`.
+    pub prefix: String,
+    pub new_session: String,
+    pub detach: String,
+    pub toggle_sidebar: String,
+    pub focus_nav: String,
+    pub next_session: String,
+    pub prev_session: String,
+    pub stop_session: String,
+    pub reload_config: String,
+}
+
+impl Default for KeymapConfig {
+    fn default() -> Self {
+        Self {
+            prefix: "ctrl-b".to_string(),
+            new_session: "n".to_string(),
+            detach: "d".to_string(),
+            toggle_sidebar: "b".to_string(),
+            focus_nav: "tab".to_string(),
+            next_session: "j".to_string(),
+            prev_session: "k".to_string(),
+            stop_session: "x".to_string(),
+            reload_config: "r".to_string(),
+        }
+    }
+}
+
+impl KeymapConfig {
+    pub fn validate(&self, file: &str) -> Result<(), ConfigError> {
+        let err = |key: &str, message: String| ConfigError {
+            file: file.to_owned(),
+            key: Some(key.to_owned()),
+            message,
+        };
+        if !is_valid_prefix(&self.prefix) {
+            return Err(err(
+                "keymap.prefix",
+                format!(
+                    "invalid prefix {:?}; expected \"ctrl-<a-z>\" (except ctrl-c) or \"ctrl-space\"",
+                    self.prefix
+                ),
+            ));
+        }
+        let bindings = [
+            ("keymap.new_session", &self.new_session),
+            ("keymap.detach", &self.detach),
+            ("keymap.toggle_sidebar", &self.toggle_sidebar),
+            ("keymap.focus_nav", &self.focus_nav),
+            ("keymap.next_session", &self.next_session),
+            ("keymap.prev_session", &self.prev_session),
+            ("keymap.stop_session", &self.stop_session),
+            ("keymap.reload_config", &self.reload_config),
+        ];
+        let mut seen = BTreeSet::new();
+        for (key, value) in bindings {
+            if !is_valid_action_key(value) {
+                return Err(err(
+                    key,
+                    format!(
+                        "invalid key {:?}; expected a single ASCII letter/digit or tab/left/right/up/down/enter/esc",
+                        value
+                    ),
+                ));
+            }
+            if !seen.insert(value.as_str()) {
+                return Err(err(
+                    key,
+                    format!("duplicate key binding {:?} in keymap", value),
+                ));
+            }
+        }
+        Ok(())
+    }
+}
+
+pub fn is_valid_prefix(s: &str) -> bool {
+    if s == "ctrl-space" {
+        return true;
+    }
+    let Some(rest) = s.strip_prefix("ctrl-") else {
+        return false;
+    };
+    let mut chars = rest.chars();
+    matches!((chars.next(), chars.next()), (Some(c), None) if c.is_ascii_lowercase() && c != 'c')
+}
+
+pub fn is_valid_action_key(s: &str) -> bool {
+    if matches!(
+        s,
+        "tab" | "left" | "right" | "up" | "down" | "enter" | "esc"
+    ) {
+        return true;
+    }
+    let mut chars = s.chars();
+    matches!(
+        (chars.next(), chars.next()),
+        (Some(c), None) if c.is_ascii_lowercase() || c.is_ascii_digit()
+    )
 }
 
 /// A problem in one configuration file. `Display` names the file and, when known, the key.
@@ -81,6 +306,12 @@ mod raw {
         pub terminal: RawTerminal,
         #[serde(default)]
         pub shell_profiles: BTreeMap<String, RawProfile>,
+        #[serde(default)]
+        pub tui: RawTui,
+        #[serde(default)]
+        pub theme: RawTheme,
+        #[serde(default)]
+        pub keymap: RawKeymap,
     }
 
     #[derive(Deserialize, Default)]
@@ -110,6 +341,45 @@ mod raw {
         #[serde(default)]
         pub args: Vec<String>,
     }
+
+    #[derive(Deserialize, Default)]
+    #[serde(deny_unknown_fields)]
+    pub struct RawTui {
+        pub sidebar_open: Option<bool>,
+        pub sidebar_width: Option<u16>,
+        pub border_style: Option<String>,
+        pub ascii_only: Option<bool>,
+        pub show_top_bar: Option<bool>,
+        pub show_footer: Option<bool>,
+    }
+
+    #[derive(Deserialize, Default)]
+    #[serde(deny_unknown_fields)]
+    pub struct RawTheme {
+        pub preset: Option<String>,
+        pub bar_bg: Option<String>,
+        pub bar_fg: Option<String>,
+        pub accent_pty: Option<String>,
+        pub accent_nav: Option<String>,
+        pub accent_prefix: Option<String>,
+        pub border_inactive: Option<String>,
+        pub selection_bg: Option<String>,
+        pub selection_fg: Option<String>,
+    }
+
+    #[derive(Deserialize, Default)]
+    #[serde(deny_unknown_fields)]
+    pub struct RawKeymap {
+        pub prefix: Option<String>,
+        pub new_session: Option<String>,
+        pub detach: Option<String>,
+        pub toggle_sidebar: Option<String>,
+        pub focus_nav: Option<String>,
+        pub next_session: Option<String>,
+        pub prev_session: Option<String>,
+        pub stop_session: Option<String>,
+        pub reload_config: Option<String>,
+    }
 }
 
 /// Only reads `schema_version`, so an unsupported version gets a clear error instead of unknown-key noise.
@@ -133,8 +403,66 @@ impl Default for Config {
                 max_paste_bytes: 256 * 1024,
             },
             shell_profiles: BTreeMap::new(),
+            tui: TuiConfig::default(),
+            theme: ThemeConfig::default(),
+            keymap: KeymapConfig::default(),
         }
     }
+}
+
+/// Neovim-style commented starter configuration for `poimen config init`.
+pub fn default_template() -> &'static str {
+    r##"# Poimen user configuration (TOML)
+# Reload live inside `poimen tui` with Ctrl-b r (or your custom reload_config key).
+# Optional user-scope Lua overrides live in init.lua next to this file.
+
+schema_version = 1
+
+[session]
+max_concurrent = 32
+# default_shell_profile = "bash"
+
+[agents]
+# default_provider = "claude"
+
+[terminal]
+scrollback_lines = 10000
+max_paste_bytes = 262144
+
+[tui]
+sidebar_open = true
+# sidebar_width = 24
+border_style = "rounded"   # "rounded" | "plain" | "ascii"
+ascii_only = false
+show_top_bar = true
+show_footer = true
+
+[theme]
+preset = "dark"            # "dark" | "light" | "ansi"
+# bar_bg = "#181e2a"
+# bar_fg = "#dce4f0"
+# accent_pty = "#2e8b57"
+# accent_nav = "#466eb4"
+# accent_prefix = "#d29628"
+# border_inactive = "#666666"
+# selection_bg = "#283448"
+# selection_fg = "#ffffff"
+
+[keymap]
+prefix = "ctrl-b"          # e.g. "ctrl-b", "ctrl-a", "ctrl-space" (never "ctrl-c")
+new_session = "n"
+detach = "d"
+toggle_sidebar = "b"
+focus_nav = "tab"
+next_session = "j"
+prev_session = "k"
+stop_session = "x"
+reload_config = "r"
+
+# [shell_profiles.bash]
+# program = "/bin/bash"
+# args = ["-i"]
+"##
 }
 
 fn valid_name(s: &str) -> bool {
@@ -142,6 +470,81 @@ fn valid_name(s: &str) -> bool {
         && s.len() <= 64
         && s.bytes()
             .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+}
+
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub(crate) struct PartialTui {
+    pub sidebar_open: Option<bool>,
+    pub sidebar_width: Option<u16>,
+    pub border_style: Option<BorderStyle>,
+    pub ascii_only: Option<bool>,
+    pub show_top_bar: Option<bool>,
+    pub show_footer: Option<bool>,
+}
+
+impl PartialTui {
+    pub(crate) fn is_set(&self) -> bool {
+        self.sidebar_open.is_some()
+            || self.sidebar_width.is_some()
+            || self.border_style.is_some()
+            || self.ascii_only.is_some()
+            || self.show_top_bar.is_some()
+            || self.show_footer.is_some()
+    }
+}
+
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub(crate) struct PartialTheme {
+    pub preset: Option<ThemePreset>,
+    pub bar_bg: Option<RgbColor>,
+    pub bar_fg: Option<RgbColor>,
+    pub accent_pty: Option<RgbColor>,
+    pub accent_nav: Option<RgbColor>,
+    pub accent_prefix: Option<RgbColor>,
+    pub border_inactive: Option<RgbColor>,
+    pub selection_bg: Option<RgbColor>,
+    pub selection_fg: Option<RgbColor>,
+}
+
+impl PartialTheme {
+    pub(crate) fn is_set(&self) -> bool {
+        self.preset.is_some()
+            || self.bar_bg.is_some()
+            || self.bar_fg.is_some()
+            || self.accent_pty.is_some()
+            || self.accent_nav.is_some()
+            || self.accent_prefix.is_some()
+            || self.border_inactive.is_some()
+            || self.selection_bg.is_some()
+            || self.selection_fg.is_some()
+    }
+}
+
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub(crate) struct PartialKeymap {
+    pub prefix: Option<String>,
+    pub new_session: Option<String>,
+    pub detach: Option<String>,
+    pub toggle_sidebar: Option<String>,
+    pub focus_nav: Option<String>,
+    pub next_session: Option<String>,
+    pub prev_session: Option<String>,
+    pub stop_session: Option<String>,
+    pub reload_config: Option<String>,
+}
+
+impl PartialKeymap {
+    pub(crate) fn is_set(&self) -> bool {
+        self.prefix.is_some()
+            || self.new_session.is_some()
+            || self.detach.is_some()
+            || self.toggle_sidebar.is_some()
+            || self.focus_nav.is_some()
+            || self.next_session.is_some()
+            || self.prev_session.is_some()
+            || self.stop_session.is_some()
+            || self.reload_config.is_some()
+    }
 }
 
 /// The keys one document actually sets, validated on their own. Used to resolve scopes.
@@ -153,6 +556,26 @@ pub(crate) struct Partial {
     pub scrollback_lines: Option<u32>,
     pub max_paste_bytes: Option<u32>,
     pub shell_profiles: BTreeMap<String, ShellProfile>,
+    pub tui: PartialTui,
+    pub theme: PartialTheme,
+    pub keymap: PartialKeymap,
+}
+
+fn parse_opt_hex(
+    val: Option<String>,
+    file: &str,
+    key: &str,
+) -> Result<Option<RgbColor>, ConfigError> {
+    match val {
+        None => Ok(None),
+        Some(s) => RgbColor::parse_hex(&s)
+            .map(Some)
+            .ok_or_else(|| ConfigError {
+                file: file.to_owned(),
+                key: Some(key.to_owned()),
+                message: format!("invalid hex color {s:?}; expected #RRGGBB"),
+            }),
+    }
 }
 
 impl Partial {
@@ -247,6 +670,72 @@ impl Partial {
             ));
         }
 
+        if let Some(w) = root.tui.sidebar_width
+            && !(MIN_SIDEBAR_WIDTH..=MAX_SIDEBAR_WIDTH).contains(&w)
+        {
+            return Err(err(
+                Some("tui.sidebar_width"),
+                format!("{w} is out of range {MIN_SIDEBAR_WIDTH}..={MAX_SIDEBAR_WIDTH}"),
+            ));
+        }
+        let border_style = match root.tui.border_style {
+            None => None,
+            Some(ref s) => Some(BorderStyle::parse_str(s).ok_or_else(|| {
+                err(
+                    Some("tui.border_style"),
+                    format!(
+                        "unknown border style {s:?}; expected \"rounded\", \"plain\" or \"ascii\""
+                    ),
+                )
+            })?),
+        };
+        let tui = PartialTui {
+            sidebar_open: root.tui.sidebar_open,
+            sidebar_width: root.tui.sidebar_width,
+            border_style,
+            ascii_only: root.tui.ascii_only,
+            show_top_bar: root.tui.show_top_bar,
+            show_footer: root.tui.show_footer,
+        };
+
+        let preset = match root.theme.preset {
+            None => None,
+            Some(ref s) => Some(ThemePreset::parse_str(s).ok_or_else(|| {
+                err(
+                    Some("theme.preset"),
+                    format!("unknown theme preset {s:?}; expected \"dark\", \"light\" or \"ansi\""),
+                )
+            })?),
+        };
+        let theme = PartialTheme {
+            preset,
+            bar_bg: parse_opt_hex(root.theme.bar_bg, file, "theme.bar_bg")?,
+            bar_fg: parse_opt_hex(root.theme.bar_fg, file, "theme.bar_fg")?,
+            accent_pty: parse_opt_hex(root.theme.accent_pty, file, "theme.accent_pty")?,
+            accent_nav: parse_opt_hex(root.theme.accent_nav, file, "theme.accent_nav")?,
+            accent_prefix: parse_opt_hex(root.theme.accent_prefix, file, "theme.accent_prefix")?,
+            border_inactive: parse_opt_hex(
+                root.theme.border_inactive,
+                file,
+                "theme.border_inactive",
+            )?,
+            selection_bg: parse_opt_hex(root.theme.selection_bg, file, "theme.selection_bg")?,
+            selection_fg: parse_opt_hex(root.theme.selection_fg, file, "theme.selection_fg")?,
+        };
+
+        let norm = |o: Option<String>| o.map(|s| s.trim().to_ascii_lowercase());
+        let keymap = PartialKeymap {
+            prefix: norm(root.keymap.prefix),
+            new_session: norm(root.keymap.new_session),
+            detach: norm(root.keymap.detach),
+            toggle_sidebar: norm(root.keymap.toggle_sidebar),
+            focus_nav: norm(root.keymap.focus_nav),
+            next_session: norm(root.keymap.next_session),
+            prev_session: norm(root.keymap.prev_session),
+            stop_session: norm(root.keymap.stop_session),
+            reload_config: norm(root.keymap.reload_config),
+        };
+
         Ok(Partial {
             default_shell_profile: root.session.default_shell_profile,
             max_concurrent: root.session.max_concurrent,
@@ -254,6 +743,9 @@ impl Partial {
             scrollback_lines: root.terminal.scrollback_lines,
             max_paste_bytes: root.terminal.max_paste_bytes,
             shell_profiles,
+            tui,
+            theme,
+            keymap,
         })
     }
 
@@ -282,6 +774,42 @@ impl Partial {
             } else {
                 self.shell_profiles
             },
+            tui: TuiConfig {
+                sidebar_open: self.tui.sidebar_open.unwrap_or(base.tui.sidebar_open),
+                sidebar_width: self.tui.sidebar_width.or(base.tui.sidebar_width),
+                border_style: self.tui.border_style.unwrap_or(base.tui.border_style),
+                ascii_only: self.tui.ascii_only.unwrap_or(base.tui.ascii_only),
+                show_top_bar: self.tui.show_top_bar.unwrap_or(base.tui.show_top_bar),
+                show_footer: self.tui.show_footer.unwrap_or(base.tui.show_footer),
+            },
+            theme: ThemeConfig {
+                preset: self.theme.preset.unwrap_or(base.theme.preset),
+                bar_bg: self.theme.bar_bg.or(base.theme.bar_bg),
+                bar_fg: self.theme.bar_fg.or(base.theme.bar_fg),
+                accent_pty: self.theme.accent_pty.or(base.theme.accent_pty),
+                accent_nav: self.theme.accent_nav.or(base.theme.accent_nav),
+                accent_prefix: self.theme.accent_prefix.or(base.theme.accent_prefix),
+                border_inactive: self.theme.border_inactive.or(base.theme.border_inactive),
+                selection_bg: self.theme.selection_bg.or(base.theme.selection_bg),
+                selection_fg: self.theme.selection_fg.or(base.theme.selection_fg),
+            },
+            keymap: KeymapConfig {
+                prefix: self.keymap.prefix.unwrap_or(base.keymap.prefix),
+                new_session: self.keymap.new_session.unwrap_or(base.keymap.new_session),
+                detach: self.keymap.detach.unwrap_or(base.keymap.detach),
+                toggle_sidebar: self
+                    .keymap
+                    .toggle_sidebar
+                    .unwrap_or(base.keymap.toggle_sidebar),
+                focus_nav: self.keymap.focus_nav.unwrap_or(base.keymap.focus_nav),
+                next_session: self.keymap.next_session.unwrap_or(base.keymap.next_session),
+                prev_session: self.keymap.prev_session.unwrap_or(base.keymap.prev_session),
+                stop_session: self.keymap.stop_session.unwrap_or(base.keymap.stop_session),
+                reload_config: self
+                    .keymap
+                    .reload_config
+                    .unwrap_or(base.keymap.reload_config),
+            },
         }
     }
 }
@@ -291,6 +819,7 @@ impl Config {
     pub fn parse(text: &str, file: &str) -> Result<Config, ConfigError> {
         let config = Partial::parse(text, file)?.apply(Config::default());
         config.check_default_profile(file)?;
+        config.keymap.validate(file)?;
         Ok(config)
     }
 

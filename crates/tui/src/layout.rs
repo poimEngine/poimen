@@ -1,6 +1,7 @@
-//! Workspace shell layout and VT screen rendering with `ratatui` (supports 80x24, 140x40, TrueColor and plain ASCII).
+//! Workspace shell layout and VT screen rendering driven by `poimen-config`.
 
 use crate::focus::FocusMode;
+use poimen_config::{BorderStyle, KeymapConfig, RgbColor, ThemeConfig, ThemePreset, TuiConfig};
 use poimen_domain::session::SessionId;
 use poimen_protocol::holder::{
     SCREEN_FLAG_BOLD, SCREEN_FLAG_DIM, SCREEN_FLAG_INVERSE, SCREEN_FLAG_ITALIC,
@@ -33,90 +34,78 @@ pub struct ViewState {
     pub screen: Option<ScreenSnapshot>,
     pub status_message: Option<String>,
     pub ascii_only: bool,
+    pub tui: TuiConfig,
+    pub theme: ThemeConfig,
+    pub keymap: KeymapConfig,
 }
 
 impl ViewState {
     pub fn active_session(&self) -> Option<&SessionSummary> {
         self.sessions.get(self.selected)
     }
+
+    fn effective_ascii(&self) -> bool {
+        self.ascii_only || self.tui.ascii_only
+    }
 }
 
-/// Render the full workspace shell and return the inner `Rect` of the terminal pane (for PTY resize).
-pub fn render(frame: &mut Frame<'_>, state: &ViewState) -> Rect {
-    let area = frame.area();
-    let vertical = Layout::default()
-        .direction(Direction::Vertical)
-        .constraints([
-            Constraint::Length(1),
-            Constraint::Min(3),
-            Constraint::Length(1),
-        ])
-        .split(area);
-
-    render_top_bar(frame, vertical[0], state);
-
-    let pane_area = if state.sidebar_open && vertical[1].width >= 48 {
-        let sidebar_w = if vertical[1].width >= 120 { 28 } else { 22 };
-        let horiz = Layout::default()
-            .direction(Direction::Horizontal)
-            .constraints([Constraint::Length(sidebar_w), Constraint::Min(20)])
-            .split(vertical[1]);
-        render_sidebar(frame, horiz[0], state);
-        horiz[1]
-    } else {
-        vertical[1]
-    };
-
-    let inner_pane = render_terminal_pane(frame, pane_area, state);
-    render_footer(frame, vertical[2], state);
-    inner_pane
+struct Palette {
+    bar_bg: Color,
+    bar_fg: Color,
+    accent_pty: Color,
+    accent_nav: Color,
+    accent_prefix: Color,
+    border_inactive: Color,
+    selection_bg: Color,
+    selection_fg: Color,
 }
 
-fn render_top_bar(frame: &mut Frame<'_>, area: Rect, state: &ViewState) {
-    let active_label = match state.active_session() {
-        Some(s) => match s.child_pid {
-            Some(pid) => format!("{} (pid {pid}) [{}]", s.id, short_state(&s.state)),
-            None => format!("{} [{}]", s.id, short_state(&s.state)),
+fn resolve_palette(theme: &ThemeConfig) -> Palette {
+    let base = match theme.preset {
+        ThemePreset::Dark => Palette {
+            bar_bg: Color::Rgb(24, 30, 42),
+            bar_fg: Color::Rgb(220, 228, 240),
+            accent_pty: Color::Rgb(46, 139, 87),
+            accent_nav: Color::Rgb(70, 110, 180),
+            accent_prefix: Color::Rgb(210, 150, 40),
+            border_inactive: Color::DarkGray,
+            selection_bg: Color::Rgb(40, 52, 72),
+            selection_fg: Color::White,
         },
-        None => "no active session".to_string(),
+        ThemePreset::Light => Palette {
+            bar_bg: Color::Rgb(230, 234, 240),
+            bar_fg: Color::Rgb(24, 28, 36),
+            accent_pty: Color::Rgb(26, 127, 55),
+            accent_nav: Color::Rgb(30, 90, 180),
+            accent_prefix: Color::Rgb(190, 120, 10),
+            border_inactive: Color::Gray,
+            selection_bg: Color::Rgb(200, 214, 235),
+            selection_fg: Color::Black,
+        },
+        ThemePreset::Ansi => Palette {
+            bar_bg: Color::Black,
+            bar_fg: Color::White,
+            accent_pty: Color::Green,
+            accent_nav: Color::Blue,
+            accent_prefix: Color::Yellow,
+            border_inactive: Color::DarkGray,
+            selection_bg: Color::DarkGray,
+            selection_fg: Color::White,
+        },
     };
-    let mode_label = match (state.focus, state.prefix_armed) {
-        (FocusMode::Pty, true) => "PREFIX Ctrl-b",
-        (FocusMode::Pty, false) => "PTY",
-        (FocusMode::Nav, _) => "NAV",
+    let ov = |opt: Option<RgbColor>, fallback: Color| {
+        opt.map(|c| Color::Rgb(c.r, c.g, c.b)).unwrap_or(fallback)
     };
-    let bar_style = if state.ascii_only {
-        Style::default().add_modifier(Modifier::REVERSED)
-    } else {
-        Style::default()
-            .bg(Color::Rgb(24, 30, 42))
-            .fg(Color::Rgb(220, 228, 240))
-    };
-    let mode_style = if state.ascii_only {
-        Style::default().add_modifier(Modifier::BOLD | Modifier::REVERSED)
-    } else if state.prefix_armed {
-        Style::default()
-            .bg(Color::Rgb(210, 150, 40))
-            .fg(Color::Black)
-            .add_modifier(Modifier::BOLD)
-    } else if state.focus == FocusMode::Pty {
-        Style::default()
-            .bg(Color::Rgb(46, 139, 87))
-            .fg(Color::White)
-            .add_modifier(Modifier::BOLD)
-    } else {
-        Style::default()
-            .bg(Color::Rgb(70, 110, 180))
-            .fg(Color::White)
-            .add_modifier(Modifier::BOLD)
-    };
-
-    let line = Line::from(vec![
-        Span::styled(" poimen ", Style::default().add_modifier(Modifier::BOLD)),
-        Span::raw(format!("| {} | {} | ", state.host_label, active_label)),
-        Span::styled(format!(" {mode_label} "), mode_style),
-    ]);
-    frame.render_widget(Paragraph::new(line).style(bar_style), area);
+    Palette {
+        bar_bg: ov(theme.bar_bg, base.bar_bg),
+        bar_fg: ov(theme.bar_fg, base.bar_fg),
+        accent_pty: ov(theme.accent_pty, base.accent_pty),
+        accent_nav: ov(theme.accent_nav, base.accent_nav),
+        accent_prefix: ov(theme.accent_prefix, base.accent_prefix),
+        border_inactive: ov(theme.border_inactive, base.border_inactive),
+        selection_bg: ov(theme.selection_bg, base.selection_bg),
+        selection_fg: ov(theme.selection_fg, base.selection_fg),
+    }
 }
 
 const ASCII_BORDER: border::Set<'static> = border::Set {
@@ -130,19 +119,130 @@ const ASCII_BORDER: border::Set<'static> = border::Set {
     horizontal_bottom: "-",
 };
 
-fn render_sidebar(frame: &mut Frame<'_>, area: Rect, state: &ViewState) {
-    let border_set = if state.ascii_only {
-        ASCII_BORDER
+fn active_border_set(state: &ViewState) -> border::Set<'static> {
+    if state.effective_ascii() {
+        return ASCII_BORDER;
+    }
+    match state.tui.border_style {
+        BorderStyle::Rounded => border::ROUNDED,
+        BorderStyle::Plain => border::PLAIN,
+        BorderStyle::Ascii => ASCII_BORDER,
+    }
+}
+
+/// Render the full workspace shell and return the inner `Rect` of the terminal pane (for PTY resize).
+pub fn render(frame: &mut Frame<'_>, state: &ViewState) -> Rect {
+    let area = frame.area();
+    let palette = resolve_palette(&state.theme);
+
+    let top_h = if state.tui.show_top_bar { 1 } else { 0 };
+    let foot_h = if state.tui.show_footer { 1 } else { 0 };
+    let vertical = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([
+            Constraint::Length(top_h),
+            Constraint::Min(3),
+            Constraint::Length(foot_h),
+        ])
+        .split(area);
+
+    if state.tui.show_top_bar {
+        render_top_bar(frame, vertical[0], state, &palette);
+    }
+
+    let pane_area = if state.sidebar_open && vertical[1].width >= 48 {
+        let default_w = if vertical[1].width >= 120 { 28 } else { 22 };
+        let sidebar_w = state
+            .tui
+            .sidebar_width
+            .unwrap_or(default_w)
+            .min(vertical[1].width.saturating_sub(20));
+        let horiz = Layout::default()
+            .direction(Direction::Horizontal)
+            .constraints([Constraint::Length(sidebar_w), Constraint::Min(20)])
+            .split(vertical[1]);
+        render_sidebar(frame, horiz[0], state, &palette);
+        horiz[1]
     } else {
-        border::ROUNDED
+        vertical[1]
     };
+
+    let inner_pane = render_terminal_pane(frame, pane_area, state, &palette);
+    if state.tui.show_footer {
+        render_footer(frame, vertical[2], state, &palette);
+    }
+    inner_pane
+}
+
+fn fmt_prefix(prefix: &str) -> String {
+    let mut parts = prefix.split('-');
+    let first = parts.next().unwrap_or("ctrl");
+    let second = parts.next().unwrap_or("b");
+    let mut chars = first.chars();
+    let cap_first = match chars.next() {
+        Some(c) => format!("{}{}", c.to_ascii_uppercase(), chars.as_str()),
+        None => "Ctrl".to_string(),
+    };
+    format!("{cap_first}-{second}")
+}
+
+fn render_top_bar(frame: &mut Frame<'_>, area: Rect, state: &ViewState, palette: &Palette) {
+    let active_label = match state.active_session() {
+        Some(s) => match s.child_pid {
+            Some(pid) => format!("{} (pid {pid}) [{}]", s.id, short_state(&s.state)),
+            None => format!("{} [{}]", s.id, short_state(&s.state)),
+        },
+        None => "no active session".to_string(),
+    };
+    let prefix_label = fmt_prefix(&state.keymap.prefix);
+    let mode_label = match (state.focus, state.prefix_armed) {
+        (FocusMode::Pty, true) => format!("PREFIX {prefix_label}"),
+        (FocusMode::Pty, false) => "PTY".to_string(),
+        (FocusMode::Nav, _) => "NAV".to_string(),
+    };
+    let ascii = state.effective_ascii();
+    let bar_style = if ascii {
+        Style::default().add_modifier(Modifier::REVERSED)
+    } else {
+        Style::default().bg(palette.bar_bg).fg(palette.bar_fg)
+    };
+    let mode_style = if ascii {
+        Style::default().add_modifier(Modifier::BOLD | Modifier::REVERSED)
+    } else if state.prefix_armed {
+        Style::default()
+            .bg(palette.accent_prefix)
+            .fg(Color::Black)
+            .add_modifier(Modifier::BOLD)
+    } else if state.focus == FocusMode::Pty {
+        Style::default()
+            .bg(palette.accent_pty)
+            .fg(Color::White)
+            .add_modifier(Modifier::BOLD)
+    } else {
+        Style::default()
+            .bg(palette.accent_nav)
+            .fg(Color::White)
+            .add_modifier(Modifier::BOLD)
+    };
+
+    let line = Line::from(vec![
+        Span::styled(" poimen ", Style::default().add_modifier(Modifier::BOLD)),
+        Span::raw(format!("| {} | {} | ", state.host_label, active_label)),
+        Span::styled(format!(" {mode_label} "), mode_style),
+    ]);
+    frame.render_widget(Paragraph::new(line).style(bar_style), area);
+}
+
+fn render_sidebar(frame: &mut Frame<'_>, area: Rect, state: &ViewState, palette: &Palette) {
+    let ascii = state.effective_ascii();
+    let border_set = active_border_set(state);
     let focused = state.focus == FocusMode::Nav;
-    let border_style = if state.ascii_only {
+    let border_style = if ascii {
         Style::default()
     } else if focused {
-        Style::default().fg(Color::Rgb(96, 165, 250))
+        Style::default().fg(palette.accent_nav)
     } else {
-        Style::default().fg(Color::DarkGray)
+        Style::default().fg(palette.border_inactive)
     };
     let block = Block::default()
         .borders(Borders::ALL)
@@ -153,7 +253,11 @@ fn render_sidebar(frame: &mut Frame<'_>, area: Rect, state: &ViewState) {
     let mut lines = Vec::new();
     if state.sessions.is_empty() {
         lines.push(Line::from(" (none)"));
-        lines.push(Line::from(" Ctrl-b n: new"));
+        lines.push(Line::from(format!(
+            " {} {}: new",
+            fmt_prefix(&state.keymap.prefix),
+            state.keymap.new_session
+        )));
     } else {
         for (idx, s) in state.sessions.iter().enumerate() {
             let marker = if idx == state.selected { ">" } else { " " };
@@ -163,12 +267,12 @@ fn render_sidebar(frame: &mut Frame<'_>, area: Rect, state: &ViewState) {
                 .unwrap_or_else(|| "-".to_string());
             let row = format!("{marker} {} [{}] {pid}", s.id, short_state(&s.state));
             let row_style = if idx == state.selected {
-                if state.ascii_only {
+                if ascii {
                     Style::default().add_modifier(Modifier::REVERSED)
                 } else {
                     Style::default()
-                        .bg(Color::Rgb(40, 52, 72))
-                        .fg(Color::White)
+                        .bg(palette.selection_bg)
+                        .fg(palette.selection_fg)
                         .add_modifier(Modifier::BOLD)
                 }
             } else {
@@ -180,21 +284,23 @@ fn render_sidebar(frame: &mut Frame<'_>, area: Rect, state: &ViewState) {
     frame.render_widget(Paragraph::new(lines).block(block), area);
 }
 
-fn render_terminal_pane(frame: &mut Frame<'_>, area: Rect, state: &ViewState) -> Rect {
-    let border_set = if state.ascii_only {
-        ASCII_BORDER
-    } else {
-        border::ROUNDED
-    };
+fn render_terminal_pane(
+    frame: &mut Frame<'_>,
+    area: Rect,
+    state: &ViewState,
+    palette: &Palette,
+) -> Rect {
+    let ascii = state.effective_ascii();
+    let border_set = active_border_set(state);
     let focused = state.focus == FocusMode::Pty;
-    let border_style = if state.ascii_only {
+    let border_style = if ascii {
         Style::default()
     } else if state.prefix_armed {
-        Style::default().fg(Color::Rgb(210, 150, 40))
+        Style::default().fg(palette.accent_prefix)
     } else if focused {
-        Style::default().fg(Color::Rgb(74, 222, 128))
+        Style::default().fg(palette.accent_pty)
     } else {
-        Style::default().fg(Color::DarkGray)
+        Style::default().fg(palette.border_inactive)
     };
     let title = match state.active_session() {
         Some(s) => match s.child_pid {
@@ -220,7 +326,7 @@ fn render_terminal_pane(frame: &mut Frame<'_>, area: Rect, state: &ViewState) ->
                     .runs
                     .iter()
                     .map(|r| {
-                        let style = if state.ascii_only {
+                        let style = if ascii {
                             ascii_style(r.flags)
                         } else {
                             vt_style(r.fg, r.bg, r.flags)
@@ -244,9 +350,13 @@ fn render_terminal_pane(frame: &mut Frame<'_>, area: Rect, state: &ViewState) ->
         }
     } else {
         let msg = if state.sessions.is_empty() {
-            "No running sessions. Press Ctrl-b n to start a shell."
+            format!(
+                "No running sessions. Press {} {} to start a shell.",
+                fmt_prefix(&state.keymap.prefix),
+                state.keymap.new_session
+            )
         } else {
-            "Connecting to session holder..."
+            "Connecting to session holder...".to_string()
         };
         frame.render_widget(Paragraph::new(msg).block(block), area);
     }
@@ -254,21 +364,37 @@ fn render_terminal_pane(frame: &mut Frame<'_>, area: Rect, state: &ViewState) ->
     inner
 }
 
-fn render_footer(frame: &mut Frame<'_>, area: Rect, state: &ViewState) {
+fn render_footer(frame: &mut Frame<'_>, area: Rect, state: &ViewState, palette: &Palette) {
+    let km = &state.keymap;
+    let pfx = fmt_prefix(&km.prefix);
     let text = if let Some(ref msg) = state.status_message {
         format!(" {msg}")
     } else if state.focus == FocusMode::Nav {
-        " NAV: up/down select | Enter PTY | n new | x stop | b sidebar | q detach".to_string()
+        format!(
+            " NAV: {}/{} select | Enter PTY | {} new | {} stop | {} sidebar | {} reload | {} detach",
+            km.prev_session,
+            km.next_session,
+            km.new_session,
+            km.stop_session,
+            km.toggle_sidebar,
+            km.reload_config,
+            km.detach
+        )
     } else {
-        " Ctrl-b: n new | d detach | b sidebar | Tab nav | up/down switch | x stop | Ctrl-b Ctrl-b send"
-            .to_string()
+        format!(
+            " {pfx}: {} new | {} detach | {} sidebar | {} nav | {} reload | {} stop",
+            km.new_session,
+            km.detach,
+            km.toggle_sidebar,
+            km.focus_nav,
+            km.reload_config,
+            km.stop_session
+        )
     };
-    let style = if state.ascii_only {
+    let style = if state.effective_ascii() {
         Style::default().add_modifier(Modifier::REVERSED)
     } else {
-        Style::default()
-            .bg(Color::Rgb(24, 30, 42))
-            .fg(Color::Rgb(170, 182, 200))
+        Style::default().bg(palette.bar_bg).fg(palette.bar_fg)
     };
     frame.render_widget(Paragraph::new(text).style(style), area);
 }

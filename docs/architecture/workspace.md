@@ -1,6 +1,8 @@
 # Rust workspace layout
 
-The core is a Cargo workspace under `crates/`. The desktop renderer lives in `poimen-app`; nothing here depends on graphics libraries.
+`poimEngine/poimen` is **the core engine and terminal runtime only** — it never contains a graphical user interface. The desktop GUI lives separately (and remains pending) in `poimEngine/poimen-app`, which consumes this engine over the versioned protocol. Nothing in this workspace depends on graphics or window-system libraries.
+
+The core is a Cargo workspace under `crates/`.
 
 | Crate | Role | May depend on |
 | --- | --- | --- |

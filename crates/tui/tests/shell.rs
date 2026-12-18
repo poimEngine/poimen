@@ -1,4 +1,5 @@
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+use poimen_config::{BorderStyle, KeymapConfig, RgbColor, ThemeConfig, ThemePreset, TuiConfig};
 use poimen_domain::session::SessionId;
 use poimen_protocol::StateInfo;
 use poimen_protocol::holder::{
@@ -76,6 +77,9 @@ fn sample_state(ascii_only: bool) -> ViewState {
         }),
         status_message: None,
         ascii_only,
+        tui: TuiConfig::default(),
+        theme: ThemeConfig::default(),
+        keymap: KeymapConfig::default(),
     }
 }
 
@@ -171,4 +175,56 @@ fn pty_focus_passes_ctrl_c_to_shell_and_ctrl_b_prefix_controls_workspace() {
         router.handle_key(key(KeyCode::Char('d'), KeyModifiers::NONE)),
         Action::QuitDetach
     );
+}
+
+#[test]
+fn custom_keymap_theme_and_tui_config_drive_router_and_layout() {
+    let custom_km = KeymapConfig {
+        prefix: "ctrl-a".to_string(),
+        reload_config: "z".to_string(),
+        ..KeymapConfig::default()
+    };
+    let mut router = InputRouter::from_keymap(custom_km.clone());
+
+    // Ctrl-b is no longer the prefix; it passes straight to the shell.
+    assert_eq!(
+        router.handle_key(key(KeyCode::Char('b'), KeyModifiers::CONTROL)),
+        Action::SendPty(vec![0x02])
+    );
+
+    // Ctrl-a arms prefix; Ctrl-a z triggers ReloadConfig; Ctrl-a Ctrl-a forwards 0x01.
+    assert_eq!(
+        router.handle_key(key(KeyCode::Char('a'), KeyModifiers::CONTROL)),
+        Action::PrefixChanged(true)
+    );
+    assert_eq!(
+        router.handle_key(key(KeyCode::Char('z'), KeyModifiers::NONE)),
+        Action::ReloadConfig
+    );
+    router.handle_key(key(KeyCode::Char('a'), KeyModifiers::CONTROL));
+    assert_eq!(
+        router.handle_key(key(KeyCode::Char('a'), KeyModifiers::CONTROL)),
+        Action::SendPty(vec![0x01])
+    );
+
+    let mut state = sample_state(false);
+    state.keymap = custom_km;
+    state.tui = TuiConfig {
+        border_style: BorderStyle::Ascii,
+        sidebar_width: Some(26),
+        ..TuiConfig::default()
+    };
+    state.theme = ThemeConfig {
+        preset: ThemePreset::Light,
+        accent_pty: Some(RgbColor {
+            r: 10,
+            g: 180,
+            b: 90,
+        }),
+        ..ThemeConfig::default()
+    };
+    let rendered = render_to_string(&state, 100, 24);
+    assert!(rendered.contains("Ctrl-a:"));
+    assert!(rendered.contains("z reload"));
+    assert!(!rendered.contains('╭'), "ascii border_style must use ASCII");
 }
