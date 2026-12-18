@@ -2,6 +2,7 @@
 
 use crate::focus::{Action, FocusMode, InputRouter};
 use crate::layout::{SessionSummary, ViewState, render};
+use crate::split::{PaneLayout, SplitAxis};
 use crossterm::event::{self, Event};
 use crossterm::execute;
 use crossterm::terminal::{
@@ -10,6 +11,7 @@ use crossterm::terminal::{
 use poimen_config::{Config, Current, config_root};
 use poimen_daemon::{current_uid, read_meta, session_dir, socket_path};
 use poimen_domain::session::SessionId;
+use poimen_domain::topology::{TabId, WorkspaceId};
 use poimen_protocol::holder::{
     HolderRequest, HolderRequestBody, HolderResponse, HolderResponseBody, ScreenSnapshot,
 };
@@ -18,6 +20,7 @@ use poimen_protocol::{
 };
 use ratatui::Terminal;
 use ratatui::backend::CrosstermBackend;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::{self, Stdout};
 use std::net::Shutdown;
 use std::os::unix::net::UnixStream;
@@ -117,7 +120,6 @@ enum HolderSignal {
 /// Active connection to one session's holder: one control socket for Screen/Write/Resize and
 /// one lightweight subscriber socket that pushes `Dirty` notifications on live PTY output.
 struct ActiveHolder {
-    session: SessionId,
     ctrl: UnixStream,
     next_req_id: u64,
     next_input_seq: u64,
@@ -188,7 +190,6 @@ impl ActiveHolder {
         });
 
         Ok(Self {
-            session,
             ctrl,
             next_req_id: 10,
             next_input_seq: status.last_input_seq + 1,
@@ -340,11 +341,18 @@ fn load_sessions(
                 let child_pid = read_meta(&session_dir(runtime_dir, s.id))
                     .ok()
                     .map(|m| m.child_pid);
+                let (workspace, tab, pane_id) = match s.topology {
+                    Some(t) => (Some(t.workspace), Some(t.tab), Some(t.pane.to_string())),
+                    None => (None, None, None),
+                };
                 SessionSummary {
                     id: s.id,
                     state: s.state,
                     attached_clients: s.attached_clients,
                     child_pid,
+                    workspace,
+                    tab,
+                    pane_id,
                 }
             })
             .collect()),
@@ -352,7 +360,12 @@ fn load_sessions(
     }
 }
 
-fn create_shell_session(daemon: &mut DaemonConn, cfg: &Config) -> Result<SessionId, String> {
+fn create_shell_session(
+    daemon: &mut DaemonConn,
+    cfg: &Config,
+    workspace: Option<WorkspaceId>,
+    tab: Option<TabId>,
+) -> Result<SessionId, String> {
     let (program, args) = if let Some(ref name) = cfg.session.default_shell_profile
         && let Some(profile) = cfg.shell_profiles.get(name)
     {
@@ -366,8 +379,8 @@ fn create_shell_session(daemon: &mut DaemonConn, cfg: &Config) -> Result<Session
         cwd: std::env::current_dir()
             .ok()
             .map(|p| p.display().to_string()),
-        workspace: None,
-        tab: None,
+        workspace,
+        tab,
     })? {
         ResponseBody::Created { info } => Ok(info.id),
         ResponseBody::Error { code, message } => {
@@ -414,9 +427,19 @@ fn load_initial_config() -> (
     }
 }
 
+fn sync_selected_to_focused(state: &mut ViewState) {
+    if let Some(focused) = state.panes.focused()
+        && let Some(pos) = state.sessions.iter().position(|s| s.id == focused)
+    {
+        state.selected = pos;
+    } else if state.selected >= state.sessions.len() {
+        state.selected = state.sessions.len().saturating_sub(1);
+    }
+}
+
 /// Launch the interactive TUI workspace. Automatically starts the per-user daemon if not running,
 /// reconciles existing live sessions, loads user/project configuration with live reload (`Ctrl-b r`),
-/// and leaves all sessions alive on detach/quit.
+/// supports horizontal/vertical splits and pane zoom, and leaves all sessions alive on detach/quit.
 pub fn run_tui(runtime_dir: &Path, poimen_exe: &Path, ascii_only: bool) -> Result<(), String> {
     let runtime_dir = PathBuf::from(runtime_dir);
     let (cfg_root, project_cfg, euid, mut current_cfg, startup_cfg_err) = load_initial_config();
@@ -428,19 +451,25 @@ pub fn run_tui(runtime_dir: &Path, poimen_exe: &Path, ascii_only: bool) -> Resul
     let mut daemon = DaemonConn::connect_or_spawn(&runtime_dir, poimen_exe)?;
     let mut sessions = load_sessions(&mut daemon, &runtime_dir)?;
     if sessions.is_empty() {
-        let _ = create_shell_session(&mut daemon, &initial_cfg)?;
+        let _ = create_shell_session(&mut daemon, &initial_cfg, None, None)?;
         sessions = load_sessions(&mut daemon, &runtime_dir)?;
     }
+
+    let initial_panes = sessions
+        .first()
+        .map(|s| PaneLayout::single(s.id))
+        .unwrap_or_else(PaneLayout::empty);
 
     let mut router = InputRouter::from_keymap(initial_cfg.keymap.clone());
     let mut state = ViewState {
         host_label: host_label(),
         sessions,
         selected: 0,
+        panes: initial_panes,
         focus: router.focus,
         prefix_armed: router.prefix_armed,
         sidebar_open: initial_cfg.tui.sidebar_open,
-        screen: None,
+        screens: BTreeMap::new(),
         status_message: startup_cfg_err,
         ascii_only,
         tui: initial_cfg.tui.clone(),
@@ -448,72 +477,100 @@ pub fn run_tui(runtime_dir: &Path, poimen_exe: &Path, ascii_only: bool) -> Resul
         keymap: initial_cfg.keymap.clone(),
     };
 
-    let mut active: Option<ActiveHolder> = None;
+    let mut holders: BTreeMap<SessionId, ActiveHolder> = BTreeMap::new();
+    let mut last_pane_sizes: BTreeMap<SessionId, (u16, u16)> = BTreeMap::new();
+    let mut dirty_panes: BTreeSet<SessionId> = BTreeSet::new();
     let mut guard = TerminalGuard::enter()?;
 
-    let mut last_pane_size = (0u16, 0u16);
-    let mut needs_screen_refresh = true;
     let mut needs_draw = true;
     let mut last_refresh = Instant::now() - Duration::from_secs(1);
 
     loop {
-        // Ensure active holder matches the currently selected session.
-        let desired = state.active_session().map(|s| s.id);
-        if active.as_ref().map(|a| a.session) != desired {
-            if let Some(prev) = active.take() {
-                let _ = daemon.call(RequestBody::Detach {
-                    session: prev.session,
-                });
-            }
-            state.screen = None;
-            if let Some(id) = desired {
+        // Reconcile connected holders with the set of sessions currently present in the pane layout.
+        let desired_panes: BTreeSet<SessionId> = state.panes.leaves().into_iter().collect();
+        let stale_holders: Vec<SessionId> = holders
+            .keys()
+            .copied()
+            .filter(|id| !desired_panes.contains(id))
+            .collect();
+        for id in stale_holders {
+            holders.remove(&id);
+            state.screens.remove(&id);
+            last_pane_sizes.remove(&id);
+            dirty_panes.remove(&id);
+            let _ = daemon.call(RequestBody::Detach { session: id });
+            needs_draw = true;
+        }
+        for &id in &desired_panes {
+            if let std::collections::btree_map::Entry::Vacant(slot) = holders.entry(id) {
                 let _ = daemon.call(RequestBody::Attach { session: id });
                 match ActiveHolder::connect(&runtime_dir, id) {
                     Ok(mut h) => {
-                        if last_pane_size.0 > 0 && last_pane_size.1 > 0 {
-                            let _ = h.resize_if_needed(last_pane_size.0, last_pane_size.1);
+                        if let Some(&(rows, cols)) = last_pane_sizes.get(&id)
+                            && rows > 0
+                            && cols > 0
+                        {
+                            let _ = h.resize_if_needed(rows, cols);
                         }
-                        state.screen = h.fetch_screen().ok();
-                        active = Some(h);
+                        if let Ok(screen) = h.fetch_screen() {
+                            state.screens.insert(id, screen);
+                        }
+                        slot.insert(h);
                     }
                     Err(e) => {
                         state.status_message = Some(e);
                     }
                 }
+                needs_draw = true;
             }
-            needs_screen_refresh = false;
-            needs_draw = true;
         }
 
-        // Drain holder dirty/exit signals without blocking.
-        let mut session_exited = false;
-        if let Some(ref h) = active {
+        // Drain holder dirty/exit signals across ALL visible panes so unfocused splits stay live.
+        let mut exited_sessions = Vec::new();
+        for (&sid, h) in &holders {
             while let Ok(sig) = h.signals.try_recv() {
                 match sig {
-                    HolderSignal::Dirty => needs_screen_refresh = true,
-                    HolderSignal::Exited => session_exited = true,
+                    HolderSignal::Dirty => {
+                        dirty_panes.insert(sid);
+                    }
+                    HolderSignal::Exited => {
+                        exited_sessions.push(sid);
+                    }
                 }
             }
         }
-        if session_exited {
-            active = None;
-            state.screen = None;
+        if !exited_sessions.is_empty() {
+            for sid in exited_sessions {
+                holders.remove(&sid);
+                state.screens.remove(&sid);
+                last_pane_sizes.remove(&sid);
+                dirty_panes.remove(&sid);
+                state.panes.remove_session(sid);
+            }
             if let Ok(fresh) = load_sessions(&mut daemon, &runtime_dir) {
                 state.sessions = fresh;
-                if state.selected >= state.sessions.len() {
-                    state.selected = state.sessions.len().saturating_sub(1);
+                if state.panes.pane_count() == 0
+                    && let Some(first) = state.sessions.first()
+                {
+                    state.panes = PaneLayout::single(first.id);
                 }
+                sync_selected_to_focused(&mut state);
             }
             state.status_message = Some("session exited".to_string());
             needs_draw = true;
-        } else if needs_screen_refresh && last_refresh.elapsed() >= Duration::from_millis(16) {
-            if let Some(ref mut h) = active {
-                match h.fetch_screen() {
-                    Ok(screen) => state.screen = Some(screen),
-                    Err(e) => state.status_message = Some(e),
+        } else if !dirty_panes.is_empty() && last_refresh.elapsed() >= Duration::from_millis(16) {
+            let to_refresh: Vec<SessionId> = dirty_panes.iter().copied().collect();
+            dirty_panes.clear();
+            for sid in to_refresh {
+                if let Some(h) = holders.get_mut(&sid) {
+                    match h.fetch_screen() {
+                        Ok(screen) => {
+                            state.screens.insert(sid, screen);
+                        }
+                        Err(e) => state.status_message = Some(e),
+                    }
                 }
             }
-            needs_screen_refresh = false;
             needs_draw = true;
             last_refresh = Instant::now();
         }
@@ -522,22 +579,24 @@ pub fn run_tui(runtime_dir: &Path, poimen_exe: &Path, ascii_only: bool) -> Resul
         state.prefix_armed = router.prefix_armed;
 
         if needs_draw {
-            let mut pane_rect = ratatui::layout::Rect::default();
+            let mut pane_rects: Vec<(SessionId, ratatui::layout::Rect)> = Vec::new();
             guard
                 .terminal
                 .draw(|f| {
-                    pane_rect = render(f, &state);
+                    pane_rects = render(f, &state);
                 })
                 .map_err(|e| format!("draw error: {e}"))?;
             needs_draw = false;
 
-            let new_size = (pane_rect.height.max(1), pane_rect.width.max(1));
-            if new_size != last_pane_size {
-                last_pane_size = new_size;
-                if let Some(ref mut h) = active
-                    && h.resize_if_needed(new_size.0, new_size.1).unwrap_or(false)
-                {
-                    needs_screen_refresh = true;
+            for (sid, rect) in pane_rects {
+                let new_size = (rect.height.max(1), rect.width.max(1));
+                if last_pane_sizes.get(&sid).copied() != Some(new_size) {
+                    last_pane_sizes.insert(sid, new_size);
+                    if let Some(h) = holders.get_mut(&sid)
+                        && h.resize_if_needed(new_size.0, new_size.1).unwrap_or(false)
+                    {
+                        dirty_panes.insert(sid);
+                    }
                 }
             }
         }
@@ -553,17 +612,21 @@ pub fn run_tui(runtime_dir: &Path, poimen_exe: &Path, ascii_only: bool) -> Resul
                         | Action::FocusPty
                         | Action::FocusNav => {}
                         Action::SendPty(bytes) => {
-                            if let Some(ref mut h) = active {
+                            if let Some(fid) = state.panes.focused()
+                                && let Some(h) = holders.get_mut(&fid)
+                            {
                                 if let Err(e) = h.write_input(bytes) {
                                     state.status_message = Some(e);
                                 } else {
-                                    needs_screen_refresh = true;
+                                    dirty_panes.insert(fid);
                                 }
                             }
                         }
                         Action::SelectNext => {
                             if !state.sessions.is_empty() {
                                 state.selected = (state.selected + 1) % state.sessions.len();
+                                let sid = state.sessions[state.selected].id;
+                                state.panes.focus_session(sid);
                             }
                         }
                         Action::SelectPrev => {
@@ -573,6 +636,8 @@ pub fn run_tui(runtime_dir: &Path, poimen_exe: &Path, ascii_only: bool) -> Resul
                                 } else {
                                     state.selected - 1
                                 };
+                                let sid = state.sessions[state.selected].id;
+                                state.panes.focus_session(sid);
                             }
                         }
                         Action::ToggleSidebar => {
@@ -583,21 +648,79 @@ pub fn run_tui(runtime_dir: &Path, poimen_exe: &Path, ascii_only: bool) -> Resul
                                 .as_ref()
                                 .map(|c| c.get().config.clone())
                                 .unwrap_or_default();
-                            match create_shell_session(&mut daemon, &active_cfg) {
+                            match create_shell_session(&mut daemon, &active_cfg, None, None) {
                                 Ok(new_id) => {
                                     if let Ok(fresh) = load_sessions(&mut daemon, &runtime_dir) {
                                         state.sessions = fresh;
-                                        if let Some(pos) =
-                                            state.sessions.iter().position(|s| s.id == new_id)
-                                        {
-                                            state.selected = pos;
-                                        }
+                                        state.panes.focus_session(new_id);
+                                        sync_selected_to_focused(&mut state);
                                         router.focus = FocusMode::Pty;
                                         state.status_message = Some(format!("started {new_id}"));
                                     }
                                 }
                                 Err(e) => state.status_message = Some(e),
                             }
+                        }
+                        Action::SplitVertical => {
+                            let active_cfg = current_cfg
+                                .as_ref()
+                                .map(|c| c.get().config.clone())
+                                .unwrap_or_default();
+                            let (ws, tab) = state
+                                .active_session()
+                                .map(|s| (s.workspace, s.tab))
+                                .unwrap_or((None, None));
+                            match create_shell_session(&mut daemon, &active_cfg, ws, tab) {
+                                Ok(new_id) => {
+                                    if let Ok(fresh) = load_sessions(&mut daemon, &runtime_dir) {
+                                        state.sessions = fresh;
+                                        state.panes.split_focused(SplitAxis::Vertical, new_id);
+                                        sync_selected_to_focused(&mut state);
+                                        router.focus = FocusMode::Pty;
+                                        state.status_message =
+                                            Some(format!("split vertical -> {new_id}"));
+                                    }
+                                }
+                                Err(e) => state.status_message = Some(e),
+                            }
+                        }
+                        Action::SplitHorizontal => {
+                            let active_cfg = current_cfg
+                                .as_ref()
+                                .map(|c| c.get().config.clone())
+                                .unwrap_or_default();
+                            let (ws, tab) = state
+                                .active_session()
+                                .map(|s| (s.workspace, s.tab))
+                                .unwrap_or((None, None));
+                            match create_shell_session(&mut daemon, &active_cfg, ws, tab) {
+                                Ok(new_id) => {
+                                    if let Ok(fresh) = load_sessions(&mut daemon, &runtime_dir) {
+                                        state.sessions = fresh;
+                                        state.panes.split_focused(SplitAxis::Horizontal, new_id);
+                                        sync_selected_to_focused(&mut state);
+                                        router.focus = FocusMode::Pty;
+                                        state.status_message =
+                                            Some(format!("split horizontal -> {new_id}"));
+                                    }
+                                }
+                                Err(e) => state.status_message = Some(e),
+                            }
+                        }
+                        Action::NextPane => {
+                            if let Some(next_id) = state.panes.focus_next_pane() {
+                                sync_selected_to_focused(&mut state);
+                                router.focus = FocusMode::Pty;
+                                state.status_message = Some(format!("focused {next_id}"));
+                            }
+                        }
+                        Action::ToggleZoom => {
+                            let zoomed = state.panes.toggle_zoom();
+                            state.status_message = Some(if zoomed {
+                                "zoomed pane".to_string()
+                            } else {
+                                "unzoomed pane".to_string()
+                            });
                         }
                         Action::ReloadConfig => {
                             if let Some(ref root_path) = cfg_root {
@@ -641,31 +764,38 @@ pub fn run_tui(runtime_dir: &Path, poimen_exe: &Path, ascii_only: bool) -> Resul
                         }
                         Action::StopSession => {
                             if let Some(id) = state.active_session().map(|s| s.id) {
-                                active = None;
-                                state.screen = None;
+                                holders.remove(&id);
+                                state.screens.remove(&id);
+                                last_pane_sizes.remove(&id);
+                                dirty_panes.remove(&id);
+                                state.panes.remove_session(id);
                                 let _ = daemon.call(RequestBody::Stop { session: id });
                                 thread::sleep(Duration::from_millis(60));
                                 if let Ok(fresh) = load_sessions(&mut daemon, &runtime_dir) {
                                     state.sessions = fresh;
-                                    if state.selected >= state.sessions.len() {
-                                        state.selected = state.sessions.len().saturating_sub(1);
+                                    if state.panes.pane_count() == 0
+                                        && let Some(first) = state.sessions.first()
+                                    {
+                                        state.panes = PaneLayout::single(first.id);
                                     }
+                                    sync_selected_to_focused(&mut state);
                                 }
                                 state.status_message = Some(format!("stopped {id}"));
                             }
                         }
                         Action::QuitDetach => {
-                            if let Some(prev) = active.take() {
-                                let _ = daemon.call(RequestBody::Detach {
-                                    session: prev.session,
-                                });
+                            for id in holders.keys().copied().collect::<Vec<_>>() {
+                                let _ = daemon.call(RequestBody::Detach { session: id });
                             }
+                            holders.clear();
                             break;
                         }
                     }
                 }
                 Event::Resize(_, _) => {
-                    needs_screen_refresh = true;
+                    for &sid in holders.keys() {
+                        dirty_panes.insert(sid);
+                    }
                     needs_draw = true;
                 }
                 _ => {}

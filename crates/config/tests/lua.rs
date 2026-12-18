@@ -54,6 +54,8 @@ poimen.setup({
   keymap = {
     prefix = "ctrl-a",
     reload_config = "r",
+    split_vertical = "%",
+    split_horizontal = "\"",
   },
 })
 return {
@@ -82,6 +84,8 @@ return {
     );
     assert_eq!(resolved.sources["theme"], Source::User("init.lua".into()));
     assert_eq!(resolved.config.keymap.prefix, "ctrl-a");
+    assert_eq!(resolved.config.keymap.split_vertical, "%");
+    assert_eq!(resolved.config.keymap.split_horizontal, "\"");
     assert_eq!(resolved.config.tui.border_style, BorderStyle::Ascii);
     assert_eq!(resolved.config.tui.sidebar_width, Some(26));
 }

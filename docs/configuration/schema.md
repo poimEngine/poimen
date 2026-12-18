@@ -21,7 +21,7 @@ A TOML document with `schema_version = 1`. The `config` crate parses it and retu
 | `theme.preset` | string | `"dark"`, `"light"` or `"ansi"` | `"dark"` |
 | `theme.<slot>` | string | `#RRGGBB` hex override (`bar_bg`, `bar_fg`, `accent_pty`, `accent_nav`, `accent_prefix`, `border_inactive`, `selection_bg`, `selection_fg`) | from preset |
 | `keymap.prefix` | string | `ctrl-<a-z>` or `ctrl-space` (`ctrl-c` forbidden) | `"ctrl-b"` |
-| `keymap.<action>` | string | single key after prefix (`new_session`, `detach`, `toggle_sidebar`, `focus_nav`, `next_session`, `prev_session`, `stop_session`, `reload_config`); no collisions allowed | `n`, `d`, `b`, `tab`, `j`, `k`, `x`, `r` |
+| `keymap.<action>` | string | single key after prefix (`new_session`, `detach`, `toggle_sidebar`, `focus_nav`, `next_session`, `prev_session`, `stop_session`, `reload_config`, `split_vertical`, `split_horizontal`, `next_pane`, `zoom_pane`); no collisions allowed | `n`, `d`, `b`, `tab`, `j`, `k`, `x`, `r`, `v`, `s`, `o`, `z` |
 
 Profile names use 1 to 64 letters, digits, `-` or `_`. Generate a starter file with `poimen config init` and inspect effective values with `poimen config show`.
 

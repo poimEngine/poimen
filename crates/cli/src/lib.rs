@@ -549,7 +549,7 @@ fn run_config(args: &[String]) -> Result<(), String> {
             println!("theme.preset: {}", c.theme.preset.as_str());
             println!("keymap.prefix: {}", c.keymap.prefix);
             println!(
-                "keymap.actions: new={} detach={} sidebar={} nav={} next={} prev={} stop={} reload={}",
+                "keymap.actions: new={} detach={} sidebar={} nav={} next={} prev={} stop={} reload={} vsplit={} hsplit={} next_pane={} zoom={}",
                 c.keymap.new_session,
                 c.keymap.detach,
                 c.keymap.toggle_sidebar,
@@ -557,7 +557,11 @@ fn run_config(args: &[String]) -> Result<(), String> {
                 c.keymap.next_session,
                 c.keymap.prev_session,
                 c.keymap.stop_session,
-                c.keymap.reload_config
+                c.keymap.reload_config,
+                c.keymap.split_vertical,
+                c.keymap.split_horizontal,
+                c.keymap.next_pane,
+                c.keymap.zoom_pane
             );
             println!("sources:");
             for (k, src) in &resolved.sources {

@@ -138,6 +138,10 @@ prefix = "ctrl-a"
 new_session = "c"
 detach = "q"
 reload_config = "r"
+split_vertical = "%"
+split_horizontal = "\""
+next_pane = "o"
+zoom_pane = "z"
 "##,
         "custom.toml",
     )
@@ -156,6 +160,10 @@ reload_config = "r"
     );
     assert_eq!(custom.keymap.prefix, "ctrl-a");
     assert_eq!(custom.keymap.new_session, "c");
+    assert_eq!(custom.keymap.split_vertical, "%");
+    assert_eq!(custom.keymap.split_horizontal, "\"");
+    assert_eq!(custom.keymap.next_pane, "o");
+    assert_eq!(custom.keymap.zoom_pane, "z");
 
     // ctrl-c prefix is forbidden.
     let err =
