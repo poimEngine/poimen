@@ -66,7 +66,7 @@ Al abrir `poimen tui`:
 
 ### Workspaces, múltiples Tabs, barra Neo-tree y panel de Agentes (estilo Herdr + LazyVim)
 Cuando hay sesiones con topología (`w1`/`w2`, `t1`/`t2`), la TUI muestra:
-- **Barra de Tabs superior (por workspace activo):** `[w1]  1:t1:lead*  2:t2:worker-1!  [+Tab]  [+WS]` — cada tab conserva su propio árbol de splits independiente; haz clic en cualquier tab, en `[+Tab]` o en `[+WS]`.
+- **Barra de Tabs superior (por workspace activo):** `[w1]  1:t1:lead* ×  2:t2:worker-1! ×  [+Tab]  [+WS]` — cada tab conserva su propio árbol de splits independiente; haz clic en el nombre para cambiar de tab, en **`×`** (o `x` en `--ascii`) para cerrar ese tab, en `[+Tab]` o en `[+WS]`. También cada pane tiene su botón **`[×]`** en la esquina superior derecha del borde para cerrarlo con un clic.
 - **Explorador `Workspaces` (estilo Neo-tree):** árbol colapsable `Workspace → Tab → Pane` en la parte superior del sidebar (`▸`/`▾`), filtrable en vivo con `/`.
 - **Panel `Agents` (estilo Herdr):** lista en tiempo real en la parte inferior del sidebar ordenada por prioridad (`! blocked`, `● working`, `○ idle`, `✓ done`) con badge de atención no vista (`!N`) en la barra superior; haz clic en cualquier agente o pulsa `Ctrl-b !` para saltar directo a su workspace/tab/pane.
 
@@ -353,6 +353,7 @@ chmod 600 ~/.config/poimen/config.toml ~/.config/poimen/init.lua 2>/dev/null || 
 
 | Fecha | Issues / PRs | Cambios reflejados en este manual |
 |---|---|---|
+| 2026-12-19 | Issue #118 (Botón `×` clickeable en tabs y panes) | Botón de cierre clickeable **`×`** (`x` en `--ascii`) en cada tab de la barra superior (`HitAction::CloseTab`) y **`[×]`** en la esquina superior derecha de cada pane (`HitAction::ClosePane`), deteniendo limpiamente solo las sesiones del tab/pane cerrado y reenfocando el siguiente tab/pane vivo. |
 | 2026-12-19 | Issue #116 (Workspaces, Tabs, Neo-tree y LazyVim) | API `CreateWorkspace`/`CreateTab` (`poimen workspace new`, `poimen tab new`), barra superior de Tabs independiente por workspace con layouts por tab, sidebar dividido en explorador Neo-tree (`Workspaces`) + panel en vivo `Agents` estilo Herdr (`working`/`blocked`/`idle`/`done`, badge `!N`), acordes `<Space>` estilo LazyVim, teclas Neo-tree (`j/k/h/l/a/v/s/W/t/H/L/1..9//`) y paleta de comandos `:` (`:ws new`, `:tabnew`, `:agent <name>`, `:vs`, `:sp`, `:nb`, `:zoom`, `:reload`, `:q`). |
 | 2026-12-19 | Issue #114 (TUI clickeable) | Soporte de ratón clickeable en `poimen tui`: selección/rueda en sidebar, foco por clic en panes divididos, barra superior (`PTY`/`NAV`, zoom) y barra inferior de botones (`[+New]`, `[|Split]`, `[-Split]`, `[Pane]`, `[Zoom]`, `[Side]`, `[Reload]`, `[Detach]`), reenvío SGR/X10 a apps internas con reporte de ratón y opción `tui.mouse` en TOML/Lua. |
 | 2026-12-19 | Base completa hasta `b012d8f` (PR #82–#112; `poimen-lowmem` PR #1; `poimen-bench` PR #1) | Primera edición integral del manual vivo: TUI multi-pane + `mem:`, configuración TOML+Lua y `config check`/`explain`, CLI de sesiones, topología `POIMEN_*`, CLI JSON `workspace`/`tab`/`pane`/`agent`, bus durable y `waits`, `lowmem`/cgroup v2/`poimen-bench` y solución de problemas. |

@@ -968,6 +968,34 @@ pub fn run_tui(runtime_dir: &Path, poimen_exe: &Path, ascii_only: bool) -> Resul
                                     needs_draw = true;
                                     None
                                 }
+                                Some(HitAction::CloseTab(tab)) => {
+                                    close_tab_sessions(
+                                        &mut daemon,
+                                        &runtime_dir,
+                                        &mut state,
+                                        &mut tab_layouts,
+                                        &mut holders,
+                                        &mut last_pane_sizes,
+                                        &mut dirty_panes,
+                                        tab,
+                                    );
+                                    needs_draw = true;
+                                    None
+                                }
+                                Some(HitAction::ClosePane(sid)) => {
+                                    close_single_session(
+                                        &mut daemon,
+                                        &runtime_dir,
+                                        &mut state,
+                                        &mut tab_layouts,
+                                        &mut holders,
+                                        &mut last_pane_sizes,
+                                        &mut dirty_panes,
+                                        sid,
+                                    );
+                                    needs_draw = true;
+                                    None
+                                }
                                 Some(HitAction::FocusAgent(sid)) => {
                                     focus_session_anywhere(
                                         &mut state,
@@ -1608,37 +1636,16 @@ pub fn run_tui(runtime_dir: &Path, poimen_exe: &Path, ascii_only: bool) -> Resul
                     }
                     Action::StopSession => {
                         if let Some(id) = state.active_session().map(|s| s.id) {
-                            holders.remove(&id);
-                            state.screens.remove(&id);
-                            last_pane_sizes.remove(&id);
-                            dirty_panes.remove(&id);
-                            state.panes.remove_session(id);
-                            for layout in tab_layouts.values_mut() {
-                                layout.remove_session(id);
-                            }
-                            let _ = daemon.call(RequestBody::Stop { session: id });
-                            thread::sleep(Duration::from_millis(60));
-                            if let Ok(fresh) =
-                                load_sessions(&mut daemon, &runtime_dir, &state.sessions)
-                            {
-                                state.sessions = fresh;
-                                if state.panes.pane_count() == 0
-                                    && let Some(first) = state.sessions.first().cloned()
-                                {
-                                    if let Some(tab) = first.tab {
-                                        switch_to_tab(
-                                            &mut state,
-                                            &mut tab_layouts,
-                                            tab,
-                                            Some(first.id),
-                                        );
-                                    } else {
-                                        state.panes = PaneLayout::single(first.id);
-                                    }
-                                }
-                                sync_selected_to_focused(&mut state);
-                            }
-                            state.status_message = Some(format!("stopped {id}"));
+                            close_single_session(
+                                &mut daemon,
+                                &runtime_dir,
+                                &mut state,
+                                &mut tab_layouts,
+                                &mut holders,
+                                &mut last_pane_sizes,
+                                &mut dirty_panes,
+                                id,
+                            );
                         }
                     }
                     Action::QuitDetach => {
@@ -1655,6 +1662,104 @@ pub fn run_tui(runtime_dir: &Path, poimen_exe: &Path, ascii_only: bool) -> Resul
 
     drop(guard);
     Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn close_single_session(
+    daemon: &mut DaemonConn,
+    runtime_dir: &Path,
+    state: &mut ViewState,
+    tab_layouts: &mut BTreeMap<TabId, PaneLayout>,
+    holders: &mut BTreeMap<SessionId, ActiveHolder>,
+    last_pane_sizes: &mut BTreeMap<SessionId, (u16, u16)>,
+    dirty_panes: &mut BTreeSet<SessionId>,
+    id: SessionId,
+) {
+    holders.remove(&id);
+    state.screens.remove(&id);
+    last_pane_sizes.remove(&id);
+    dirty_panes.remove(&id);
+    state.panes.remove_session(id);
+    for layout in tab_layouts.values_mut() {
+        layout.remove_session(id);
+    }
+    let _ = daemon.call(RequestBody::Stop { session: id });
+    thread::sleep(Duration::from_millis(60));
+    reconcile_after_close(daemon, runtime_dir, state, tab_layouts);
+    state.status_message = Some(format!("closed {id}"));
+}
+
+#[allow(clippy::too_many_arguments)]
+fn close_tab_sessions(
+    daemon: &mut DaemonConn,
+    runtime_dir: &Path,
+    state: &mut ViewState,
+    tab_layouts: &mut BTreeMap<TabId, PaneLayout>,
+    holders: &mut BTreeMap<SessionId, ActiveHolder>,
+    last_pane_sizes: &mut BTreeMap<SessionId, (u16, u16)>,
+    dirty_panes: &mut BTreeSet<SessionId>,
+    tab: TabId,
+) {
+    let target_ids: Vec<SessionId> = state
+        .sessions
+        .iter()
+        .filter(|s| s.tab == Some(tab))
+        .map(|s| s.id)
+        .collect();
+    if target_ids.is_empty() {
+        return;
+    }
+    tab_layouts.remove(&tab);
+    for &id in &target_ids {
+        holders.remove(&id);
+        state.screens.remove(&id);
+        last_pane_sizes.remove(&id);
+        dirty_panes.remove(&id);
+        state.panes.remove_session(id);
+        for layout in tab_layouts.values_mut() {
+            layout.remove_session(id);
+        }
+        let _ = daemon.call(RequestBody::Stop { session: id });
+    }
+    if state.active_tab == Some(tab) {
+        state.active_tab = None;
+    }
+    thread::sleep(Duration::from_millis(60));
+    reconcile_after_close(daemon, runtime_dir, state, tab_layouts);
+    state.status_message = Some(format!("closed tab {tab}"));
+}
+
+fn reconcile_after_close(
+    daemon: &mut DaemonConn,
+    runtime_dir: &Path,
+    state: &mut ViewState,
+    tab_layouts: &mut BTreeMap<TabId, PaneLayout>,
+) {
+    if let Ok(fresh) = load_sessions(daemon, runtime_dir, &state.sessions) {
+        state.sessions = fresh;
+        if state.panes.pane_count() == 0 {
+            let active_ws = state.active_workspace;
+            let next_same_ws = active_ws.and_then(|ws| {
+                state
+                    .sessions
+                    .iter()
+                    .find(|s| s.workspace == Some(ws))
+                    .cloned()
+            });
+            let next_any = next_same_ws.or_else(|| state.sessions.first().cloned());
+            if let Some(target) = next_any {
+                if let Some(tab) = target.tab {
+                    switch_to_tab(state, tab_layouts, tab, Some(target.id));
+                } else {
+                    state.panes = PaneLayout::single(target.id);
+                }
+            } else {
+                state.active_tab = None;
+                state.active_workspace = None;
+            }
+        }
+        sync_selected_to_focused(state);
+    }
 }
 
 fn forward_mouse_to_pane(

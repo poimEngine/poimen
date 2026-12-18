@@ -163,7 +163,7 @@ fn renders_clickable_tab_bar_neotree_workspaces_and_herdr_agents_panel() {
     assert!(rendered.contains("Agents (2/3)"), "{rendered}");
     assert!(rendered.contains("!1"), "{rendered}");
 
-    // Clicking tab 2 in the top tab bar selects tab t2.
+    // Clicking tab 2 in the top tab bar selects tab t2; clicking its close glyph `×` closes t2.
     let tab2_region = metrics
         .regions
         .iter()
@@ -173,6 +173,44 @@ fn renders_clickable_tab_bar_neotree_workspaces_and_herdr_agents_panel() {
         metrics.hit_test(tab2_region.rect.x + 1, tab2_region.rect.y),
         Some(HitAction::SelectTab(t2))
     );
+    let close_t2_region = metrics
+        .regions
+        .iter()
+        .find(|r| r.action == HitAction::CloseTab(t2) && r.rect.y == 1)
+        .expect("tab 2 close button hit region on row 1");
+    assert_eq!(
+        metrics.hit_test(close_t2_region.rect.x, close_t2_region.rect.y),
+        Some(HitAction::CloseTab(t2))
+    );
+    assert!(rendered.contains('×'), "unicode tab close glyph expected");
+
+    // Clicking `[×]` on the active pane top-right border hits ClosePane(s1) without blocking FocusPane.
+    let close_p1_region = metrics
+        .regions
+        .iter()
+        .find(|r| r.action == HitAction::ClosePane(SessionId::new(1)))
+        .expect("pane close button hit region");
+    assert_eq!(
+        metrics.hit_test(close_p1_region.rect.x + 1, close_p1_region.rect.y),
+        Some(HitAction::ClosePane(SessionId::new(1)))
+    );
+    let p1_inner = metrics.pane_inner_rect(SessionId::new(1)).unwrap();
+    assert_eq!(
+        metrics.hit_test(p1_inner.x + 1, p1_inner.y + 1),
+        Some(HitAction::FocusPane(SessionId::new(1)))
+    );
+
+    // ASCII mode uses `x` and `[x]` cleanly.
+    state.ascii_only = true;
+    let (ascii_metrics, ascii_rendered) = render_metrics(&state, 140, 36);
+    assert!(ascii_rendered.contains("[x]"));
+    assert!(
+        ascii_metrics
+            .regions
+            .iter()
+            .any(|r| r.action == HitAction::CloseTab(t2))
+    );
+    state.ascii_only = false;
 
     // Clicking [+Tab] and [+WS] hit NewTab and NewWorkspace.
     assert!(

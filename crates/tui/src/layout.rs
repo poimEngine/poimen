@@ -187,9 +187,11 @@ fn active_border_set(state: &ViewState) -> border::Set<'static> {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HitAction {
     FocusPane(SessionId),
+    ClosePane(SessionId),
     SelectSession(usize),
     ToggleWorkspace(WorkspaceId),
     SelectTab(TabId),
+    CloseTab(TabId),
     FocusAgent(SessionId),
     ToggleFocusMode,
     ToggleSidebar,
@@ -502,6 +504,9 @@ fn render_tab_bar(
     )];
     cursor_x = cursor_x.saturating_add(ws_tag.chars().count() as u16);
 
+    let close_glyph = if ascii { "x " } else { "× " };
+    let close_w = close_glyph.chars().count() as u16;
+
     for (idx, item) in tabs.iter().enumerate() {
         let attn = if item.has_attention { "!" } else { "" };
         let star = if item.is_active { "*" } else { "" };
@@ -534,8 +539,28 @@ fn render_tab_bar(
         } else {
             Style::default()
         };
+        let close_style = if ascii {
+            tab_style
+        } else if item.is_active {
+            Style::default()
+                .bg(palette.selection_bg)
+                .fg(Color::Red)
+                .add_modifier(Modifier::BOLD)
+        } else {
+            Style::default().fg(palette.border_inactive)
+        };
         spans.push(Span::styled(label, tab_style));
         cursor_x = cursor_x.saturating_add(w);
+
+        if area.height > 0 && cursor_x < area_right {
+            regions.push(HitRegion {
+                rect: Rect::new(cursor_x, area.y, close_w.min(area_right - cursor_x), 1),
+                action: HitAction::CloseTab(item.id),
+            });
+        }
+        spans.push(Span::styled(close_glyph, close_style));
+        cursor_x = cursor_x.saturating_add(close_w);
+
         spans.push(Span::raw(" "));
         cursor_x = cursor_x.saturating_add(1);
     }
@@ -607,11 +632,21 @@ fn render_workspace_tree_panel(
     } else {
         format!(" Workspaces [/{}] ", state.filter_input)
     };
-    let block = Block::default()
+    let close_title = if ascii { "[x]" } else { "[×]" };
+    let close_title_style = if ascii {
+        Style::default().add_modifier(Modifier::BOLD)
+    } else {
+        Style::default().fg(Color::Red).add_modifier(Modifier::BOLD)
+    };
+    let mut block = Block::default()
         .borders(Borders::ALL)
         .border_set(border_set)
         .border_style(border_style)
         .title(title);
+    if area.width >= 16 && area.height >= 2 {
+        block = block
+            .title_top(Line::from(Span::styled(close_title, close_title_style)).right_aligned());
+    }
     let inner = block.inner(area);
 
     let rows = state.tree_rows();
@@ -790,11 +825,21 @@ fn render_agents_panel(
     } else {
         Style::default().fg(palette.border_inactive)
     };
-    let block = Block::default()
+    let close_title = if ascii { "[x]" } else { "[×]" };
+    let close_title_style = if ascii {
+        Style::default().add_modifier(Modifier::BOLD)
+    } else {
+        Style::default().fg(Color::Red).add_modifier(Modifier::BOLD)
+    };
+    let mut block = Block::default()
         .borders(Borders::ALL)
         .border_set(border_set)
         .border_style(border_style)
         .title(title);
+    if area.width >= 16 && area.height >= 2 {
+        block = block
+            .title_top(Line::from(Span::styled(close_title, close_title_style)).right_aligned());
+    }
     let inner = block.inner(area);
 
     let mut lines = Vec::new();
@@ -992,6 +1037,15 @@ fn render_panes(
             action: HitAction::FocusPane(sid),
         });
         let inner = render_terminal_pane(frame, rect, sid, is_focused, state, palette);
+        // Clickable close button `[×]` / `[x]` rendered at the top-right corner of the pane border.
+        if rect.width >= 16 && rect.height >= 2 {
+            let btn_w = 3u16;
+            let btn_x = rect.x.saturating_add(rect.width.saturating_sub(btn_w + 1));
+            regions.push(HitRegion {
+                rect: Rect::new(btn_x, rect.y, btn_w, 1),
+                action: HitAction::ClosePane(sid),
+            });
+        }
         inner_rects.push((sid, inner));
     }
     inner_rects
@@ -1041,11 +1095,21 @@ fn render_terminal_pane(
         }
         None => format!(" {session_id}{zoom_tag} "),
     };
-    let block = Block::default()
+    let close_title = if ascii { "[x]" } else { "[×]" };
+    let close_title_style = if ascii {
+        Style::default().add_modifier(Modifier::BOLD)
+    } else {
+        Style::default().fg(Color::Red).add_modifier(Modifier::BOLD)
+    };
+    let mut block = Block::default()
         .borders(Borders::ALL)
         .border_set(border_set)
         .border_style(border_style)
         .title(title);
+    if area.width >= 16 && area.height >= 2 {
+        block = block
+            .title_top(Line::from(Span::styled(close_title, close_title_style)).right_aligned());
+    }
     let inner = block.inner(area);
 
     if let Some(snap) = state.screens.get(&session_id) {
