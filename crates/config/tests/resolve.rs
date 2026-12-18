@@ -356,3 +356,32 @@ fn a_failed_reload_keeps_the_last_valid_configuration() {
     cur.reload(&t.0, None, t.euid()).unwrap();
     assert_eq!(cur.get().config.session.max_concurrent, 2);
 }
+
+#[test]
+fn project_files_cannot_override_user_tui_theme_or_keymap() {
+    for (section, body) in [
+        ("tui", "schema_version = 1\n[tui]\nsidebar_open = false\n"),
+        ("theme", "schema_version = 1\n[theme]\npreset = \"light\"\n"),
+        (
+            "keymap",
+            "schema_version = 1\n[keymap]\nprefix = \"ctrl-a\"\n",
+        ),
+    ] {
+        let e = resolve(None, Some((body, "project.toml"))).unwrap_err();
+        assert_eq!(e.key.as_deref(), Some(section), "{e}");
+        assert!(e.message.contains("user scope only"), "{e}");
+    }
+}
+
+#[test]
+fn write_default_user_config_creates_private_loadable_file() {
+    let t = Tmp::new();
+    let path = poimen_config::write_default_user_config(&t.0, false).unwrap();
+    assert!(path.exists());
+    // Must refuse overwrite without --force.
+    assert!(poimen_config::write_default_user_config(&t.0, false).is_err());
+    // Must pass strict permission and schema checks under any umask.
+    let resolved = load(&t.0, None, t.euid()).unwrap();
+    assert_eq!(resolved.config, poimen_config::Config::default());
+    assert!(poimen_config::write_default_user_config(&t.0, true).is_ok());
+}

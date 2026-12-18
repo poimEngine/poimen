@@ -5,6 +5,9 @@ mod client;
 
 use crate::attach::run_attach;
 use crate::client::{DaemonClient, fmt_daemon_error};
+use poimen_config::{
+    Source, config_root, load as load_config, user_file, user_lua_file, write_default_user_config,
+};
 use poimen_daemon::{
     Config as DaemonConfig, current_uid, default_runtime_dir, read_meta, serve as serve_daemon,
     session_dir, socket_path,
@@ -31,6 +34,7 @@ COMMANDS:
   inspect <SESSION>            Show session details and PIDs
   attach <SESSION>             Attach to a running session (Ctrl-] to detach)
   stop <SESSION>               Terminate a session and its process tree
+  config <init|path|show>      Manage user configuration (~/.config/poimen/config.toml)
   holder --session <ID> --dir <DIR> [--cwd <DIR>] [--rows N] [--cols N] -- <CMD> [ARGS...]
                                Internal mode launched by the daemon to own one PTY
   version                      Print version
@@ -117,6 +121,7 @@ where
             let id = parse_session_arg(&rest, "stop")?;
             run_stop(&runtime, id)
         }
+        "config" => run_config(&rest),
         other => Err(format!(
             "unknown command {other:?}\nrun `poimen --help` for usage"
         )),
@@ -396,6 +401,87 @@ fn run_stop(runtime_dir: &Path, id: SessionId) -> Result<(), String> {
         }
         ResponseBody::Error { code, message } => Err(fmt_daemon_error(code, &message)),
         other => Err(format!("unexpected reply to stop: {other:?}")),
+    }
+}
+
+fn run_config(args: &[String]) -> Result<(), String> {
+    let sub = args
+        .first()
+        .map(String::as_str)
+        .ok_or_else(|| "usage: poimen config <init [--force]|path|show>".to_string())?;
+    let root = config_root(
+        std::env::var_os("XDG_CONFIG_HOME").as_deref(),
+        std::env::var_os("HOME").as_deref(),
+    )
+    .map_err(|e| e.to_string())?;
+
+    match sub {
+        "path" => {
+            println!("toml: {}", user_file(&root).display());
+            println!("lua:  {}", user_lua_file(&root).display());
+            Ok(())
+        }
+        "init" => {
+            let force = args.iter().any(|a| a == "--force");
+            let path = write_default_user_config(&root, force).map_err(|e| e.to_string())?;
+            println!("wrote {}", path.display());
+            Ok(())
+        }
+        "show" => {
+            let euid = current_uid().map_err(|e| e.to_string())?;
+            let project = std::env::current_dir()
+                .ok()
+                .map(|d| d.join(".poimen").join("config.toml"))
+                .filter(|p| p.exists());
+            let resolved =
+                load_config(&root, project.as_deref(), euid).map_err(|e| e.to_string())?;
+            let c = &resolved.config;
+            println!("config_toml: {}", user_file(&root).display());
+            println!("init_lua: {}", user_lua_file(&root).display());
+            println!("session.max_concurrent: {}", c.session.max_concurrent);
+            println!(
+                "session.default_shell_profile: {}",
+                c.session.default_shell_profile.as_deref().unwrap_or("-")
+            );
+            println!("terminal.scrollback_lines: {}", c.terminal.scrollback_lines);
+            println!("terminal.max_paste_bytes: {}", c.terminal.max_paste_bytes);
+            println!("tui.sidebar_open: {}", c.tui.sidebar_open);
+            println!(
+                "tui.sidebar_width: {}",
+                c.tui
+                    .sidebar_width
+                    .map(|w| w.to_string())
+                    .unwrap_or_else(|| "auto".to_string())
+            );
+            println!("tui.border_style: {}", c.tui.border_style.as_str());
+            println!("tui.ascii_only: {}", c.tui.ascii_only);
+            println!("theme.preset: {}", c.theme.preset.as_str());
+            println!("keymap.prefix: {}", c.keymap.prefix);
+            println!(
+                "keymap.actions: new={} detach={} sidebar={} nav={} next={} prev={} stop={} reload={}",
+                c.keymap.new_session,
+                c.keymap.detach,
+                c.keymap.toggle_sidebar,
+                c.keymap.focus_nav,
+                c.keymap.next_session,
+                c.keymap.prev_session,
+                c.keymap.stop_session,
+                c.keymap.reload_config
+            );
+            println!("sources:");
+            for (k, src) in &resolved.sources {
+                let label = match src {
+                    Source::Default => "default".to_string(),
+                    Source::User(f) => format!("user ({f})"),
+                    Source::Project(f) => format!("project ({f})"),
+                };
+                println!("  {k}: {label}");
+            }
+            Ok(())
+        }
+        other => Err(format!(
+            "unknown config subcommand {other:?} (expected init, path, or show)"
+        )),
     }
 }
 

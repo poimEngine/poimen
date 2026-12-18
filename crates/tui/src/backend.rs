@@ -7,7 +7,8 @@ use crossterm::execute;
 use crossterm::terminal::{
     EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode,
 };
-use poimen_daemon::{read_meta, session_dir, socket_path};
+use poimen_config::{Config, Current, config_root};
+use poimen_daemon::{current_uid, read_meta, session_dir, socket_path};
 use poimen_domain::session::SessionId;
 use poimen_protocol::holder::{
     HolderRequest, HolderRequestBody, HolderResponse, HolderResponseBody, ScreenSnapshot,
@@ -351,10 +352,17 @@ fn load_sessions(
     }
 }
 
-fn create_shell_session(daemon: &mut DaemonConn) -> Result<SessionId, String> {
+fn create_shell_session(daemon: &mut DaemonConn, cfg: &Config) -> Result<SessionId, String> {
+    let (program, args) = if let Some(ref name) = cfg.session.default_shell_profile
+        && let Some(profile) = cfg.shell_profiles.get(name)
+    {
+        (profile.program.clone(), profile.args.clone())
+    } else {
+        (default_shell(), Vec::new())
+    };
     match daemon.call(RequestBody::Create {
-        program: default_shell(),
-        args: Vec::new(),
+        program,
+        args,
         cwd: std::env::current_dir()
             .ok()
             .map(|p| p.display().to_string()),
@@ -367,28 +375,75 @@ fn create_shell_session(daemon: &mut DaemonConn) -> Result<SessionId, String> {
     }
 }
 
+fn detect_project_config() -> Option<PathBuf> {
+    let p = std::env::current_dir()
+        .ok()?
+        .join(".poimen")
+        .join("config.toml");
+    p.exists().then_some(p)
+}
+
+fn load_initial_config() -> (
+    Option<PathBuf>,
+    Option<PathBuf>,
+    u32,
+    Option<Current>,
+    Option<String>,
+) {
+    let euid = current_uid().unwrap_or(0);
+    let project = detect_project_config();
+    let root = config_root(
+        std::env::var_os("XDG_CONFIG_HOME").as_deref(),
+        std::env::var_os("HOME").as_deref(),
+    )
+    .ok();
+    let Some(ref root_path) = root else {
+        return (None, project, euid, None, None);
+    };
+    match Current::load(root_path, project.as_deref(), euid) {
+        Ok(cur) => (root, project, euid, Some(cur), None),
+        Err(e) => (
+            root,
+            project,
+            euid,
+            None,
+            Some(format!("config error: {e}")),
+        ),
+    }
+}
+
 /// Launch the interactive TUI workspace. Automatically starts the per-user daemon if not running,
-/// reconciles existing live sessions, and leaves all sessions alive on detach/quit (`Ctrl-b d`).
+/// reconciles existing live sessions, loads user/project configuration with live reload (`Ctrl-b r`),
+/// and leaves all sessions alive on detach/quit.
 pub fn run_tui(runtime_dir: &Path, poimen_exe: &Path, ascii_only: bool) -> Result<(), String> {
     let runtime_dir = PathBuf::from(runtime_dir);
+    let (cfg_root, project_cfg, euid, mut current_cfg, startup_cfg_err) = load_initial_config();
+    let initial_cfg = current_cfg
+        .as_ref()
+        .map(|c| c.get().config.clone())
+        .unwrap_or_default();
+
     let mut daemon = DaemonConn::connect_or_spawn(&runtime_dir, poimen_exe)?;
     let mut sessions = load_sessions(&mut daemon, &runtime_dir)?;
     if sessions.is_empty() {
-        let _ = create_shell_session(&mut daemon)?;
+        let _ = create_shell_session(&mut daemon, &initial_cfg)?;
         sessions = load_sessions(&mut daemon, &runtime_dir)?;
     }
 
-    let mut router = InputRouter::default();
+    let mut router = InputRouter::from_keymap(initial_cfg.keymap.clone());
     let mut state = ViewState {
         host_label: host_label(),
         sessions,
         selected: 0,
         focus: router.focus,
         prefix_armed: router.prefix_armed,
-        sidebar_open: true,
+        sidebar_open: initial_cfg.tui.sidebar_open,
         screen: None,
-        status_message: None,
+        status_message: startup_cfg_err,
         ascii_only,
+        tui: initial_cfg.tui.clone(),
+        theme: initial_cfg.theme.clone(),
+        keymap: initial_cfg.keymap.clone(),
     };
 
     let mut active: Option<ActiveHolder> = None;
@@ -521,21 +576,67 @@ pub fn run_tui(runtime_dir: &Path, poimen_exe: &Path, ascii_only: bool) -> Resul
                         Action::ToggleSidebar => {
                             state.sidebar_open = !state.sidebar_open;
                         }
-                        Action::NewSession => match create_shell_session(&mut daemon) {
-                            Ok(new_id) => {
-                                if let Ok(fresh) = load_sessions(&mut daemon, &runtime_dir) {
-                                    state.sessions = fresh;
-                                    if let Some(pos) =
-                                        state.sessions.iter().position(|s| s.id == new_id)
-                                    {
-                                        state.selected = pos;
+                        Action::NewSession => {
+                            let active_cfg = current_cfg
+                                .as_ref()
+                                .map(|c| c.get().config.clone())
+                                .unwrap_or_default();
+                            match create_shell_session(&mut daemon, &active_cfg) {
+                                Ok(new_id) => {
+                                    if let Ok(fresh) = load_sessions(&mut daemon, &runtime_dir) {
+                                        state.sessions = fresh;
+                                        if let Some(pos) =
+                                            state.sessions.iter().position(|s| s.id == new_id)
+                                        {
+                                            state.selected = pos;
+                                        }
+                                        router.focus = FocusMode::Pty;
+                                        state.status_message = Some(format!("started {new_id}"));
                                     }
-                                    router.focus = FocusMode::Pty;
-                                    state.status_message = Some(format!("started {new_id}"));
                                 }
+                                Err(e) => state.status_message = Some(e),
                             }
-                            Err(e) => state.status_message = Some(e),
-                        },
+                        }
+                        Action::ReloadConfig => {
+                            if let Some(ref root_path) = cfg_root {
+                                let res = match current_cfg.as_mut() {
+                                    Some(cur) => {
+                                        cur.reload(root_path, project_cfg.as_deref(), euid)
+                                    }
+                                    None => {
+                                        match Current::load(root_path, project_cfg.as_deref(), euid)
+                                        {
+                                            Ok(cur) => {
+                                                current_cfg = Some(cur);
+                                                Ok(())
+                                            }
+                                            Err(e) => Err(e),
+                                        }
+                                    }
+                                };
+                                match res {
+                                    Ok(()) => {
+                                        if let Some(ref cur) = current_cfg {
+                                            let c = &cur.get().config;
+                                            state.tui = c.tui.clone();
+                                            state.theme = c.theme.clone();
+                                            state.keymap = c.keymap.clone();
+                                            state.sidebar_open = c.tui.sidebar_open;
+                                            router.set_keymap(c.keymap.clone());
+                                            state.status_message =
+                                                Some("reloaded config".to_string());
+                                        }
+                                    }
+                                    Err(e) => {
+                                        state.status_message =
+                                            Some(format!("reload failed (kept previous): {e}"));
+                                    }
+                                }
+                            } else {
+                                state.status_message =
+                                    Some("no config root (HOME/XDG_CONFIG_HOME unset)".to_string());
+                            }
+                        }
                         Action::StopSession => {
                             if let Some(id) = state.active_session().map(|s| s.id) {
                                 active = None;

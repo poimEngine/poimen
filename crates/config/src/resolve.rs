@@ -18,13 +18,16 @@ pub struct Resolved {
     pub sources: BTreeMap<&'static str, Source>,
 }
 
-const KEYS: [&str; 6] = [
+const KEYS: [&str; 9] = [
     "session.default_shell_profile",
     "session.max_concurrent",
     "agents.default_provider",
     "terminal.scrollback_lines",
     "terminal.max_paste_bytes",
     "shell_profiles",
+    "tui",
+    "theme",
+    "keymap",
 ];
 
 fn set_keys(p: &Partial) -> Vec<&'static str> {
@@ -35,6 +38,9 @@ fn set_keys(p: &Partial) -> Vec<&'static str> {
         p.scrollback_lines.is_some(),
         p.max_paste_bytes.is_some(),
         !p.shell_profiles.is_empty(),
+        p.tui.is_set(),
+        p.theme.is_set(),
+        p.keymap.is_set(),
     ];
     KEYS.iter()
         .zip(flags)
@@ -81,6 +87,25 @@ pub fn resolve(
         if !p.shell_profiles.is_empty() {
             return Err(err("shell_profiles", "project files cannot define shell profiles; executables are trusted at user scope only".into()));
         }
+        if p.tui.is_set() {
+            return Err(err(
+                "tui",
+                "project files cannot override TUI layout; UI preferences are user scope only"
+                    .into(),
+            ));
+        }
+        if p.theme.is_set() {
+            return Err(err(
+                "theme",
+                "project files cannot override theme; UI preferences are user scope only".into(),
+            ));
+        }
+        if p.keymap.is_set() {
+            return Err(err(
+                "keymap",
+                "project files cannot override keymaps; keybindings are user scope only".into(),
+            ));
+        }
         let limits = [
             (
                 "session.max_concurrent",
@@ -122,5 +147,10 @@ pub fn resolve(
         Source::User(f) | Source::Project(f) => f.clone(),
     };
     config.check_default_profile(&blame)?;
+    let keymap_blame = match &sources["keymap"] {
+        Source::Default => "built-in defaults".to_owned(),
+        Source::User(f) | Source::Project(f) => f.clone(),
+    };
+    config.keymap.validate(&keymap_blame)?;
     Ok(Resolved { config, sources })
 }

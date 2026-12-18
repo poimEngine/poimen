@@ -1,6 +1,7 @@
-//! Focus routing and tmux-style `Ctrl-b` prefix handling for the interactive TUI.
+//! Focus routing and configurable tmux-style prefix handling for the interactive TUI.
 
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
+use poimen_config::KeymapConfig;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FocusMode {
@@ -22,6 +23,7 @@ pub enum Action {
     ToggleSidebar,
     NewSession,
     StopSession,
+    ReloadConfig,
     QuitDetach,
 }
 
@@ -29,18 +31,33 @@ pub enum Action {
 pub struct InputRouter {
     pub focus: FocusMode,
     pub prefix_armed: bool,
+    keymap: KeymapConfig,
 }
 
 impl Default for InputRouter {
     fn default() -> Self {
-        Self {
-            focus: FocusMode::Pty,
-            prefix_armed: false,
-        }
+        Self::from_keymap(KeymapConfig::default())
     }
 }
 
 impl InputRouter {
+    pub fn from_keymap(keymap: KeymapConfig) -> Self {
+        Self {
+            focus: FocusMode::Pty,
+            prefix_armed: false,
+            keymap,
+        }
+    }
+
+    pub fn set_keymap(&mut self, keymap: KeymapConfig) {
+        self.keymap = keymap;
+        self.prefix_armed = false;
+    }
+
+    pub fn keymap(&self) -> &KeymapConfig {
+        &self.keymap
+    }
+
     pub fn handle_key(&mut self, key: KeyEvent) -> Action {
         if key.kind == KeyEventKind::Release {
             return Action::None;
@@ -51,27 +68,76 @@ impl InputRouter {
         }
     }
 
+    fn matches_prefix(&self, key: KeyEvent) -> bool {
+        if !key.modifiers.contains(KeyModifiers::CONTROL) {
+            return false;
+        }
+        if self.keymap.prefix == "ctrl-space" {
+            return matches!(key.code, KeyCode::Char(' '));
+        }
+        if let Some(rest) = self.keymap.prefix.strip_prefix("ctrl-")
+            && let Some(target) = rest.chars().next()
+        {
+            return matches!(key.code, KeyCode::Char(c) if c.eq_ignore_ascii_case(&target));
+        }
+        false
+    }
+
+    fn prefix_literal_byte(&self) -> u8 {
+        if self.keymap.prefix == "ctrl-space" {
+            return 0x00;
+        }
+        if let Some(rest) = self.keymap.prefix.strip_prefix("ctrl-")
+            && let Some(c) = rest.chars().next()
+            && let Some(b) = ctrl_byte(c)
+        {
+            return b;
+        }
+        0x02
+    }
+
     fn handle_pty_key(&mut self, key: KeyEvent) -> Action {
-        let is_prefix = key.modifiers.contains(KeyModifiers::CONTROL)
-            && matches!(key.code, KeyCode::Char('b') | KeyCode::Char('B'));
+        let is_prefix = self.matches_prefix(key);
 
         if self.prefix_armed {
             self.prefix_armed = false;
             if is_prefix {
-                // `Ctrl-b Ctrl-b` forwards literal Ctrl-b (0x02) to the shell.
-                return Action::SendPty(vec![0x02]);
+                // Pressing the prefix twice forwards the literal control byte to the shell.
+                return Action::SendPty(vec![self.prefix_literal_byte()]);
+            }
+            if matches_binding(key.code, &self.keymap.new_session) {
+                return Action::NewSession;
+            }
+            if matches_binding(key.code, &self.keymap.detach) {
+                return Action::QuitDetach;
+            }
+            if matches_binding(key.code, &self.keymap.toggle_sidebar) {
+                return Action::ToggleSidebar;
+            }
+            if matches_binding(key.code, &self.keymap.focus_nav)
+                || matches!(key.code, KeyCode::Left)
+            {
+                self.focus = FocusMode::Nav;
+                return Action::FocusNav;
+            }
+            if matches_binding(key.code, &self.keymap.next_session)
+                || matches!(key.code, KeyCode::Down)
+            {
+                return Action::SelectNext;
+            }
+            if matches_binding(key.code, &self.keymap.prev_session)
+                || matches!(key.code, KeyCode::Up)
+            {
+                return Action::SelectPrev;
+            }
+            if matches_binding(key.code, &self.keymap.stop_session) {
+                return Action::StopSession;
+            }
+            if matches_binding(key.code, &self.keymap.reload_config) {
+                return Action::ReloadConfig;
             }
             return match key.code {
-                KeyCode::Char('n') | KeyCode::Char('c') => Action::NewSession,
-                KeyCode::Char('b') => Action::ToggleSidebar,
-                KeyCode::Tab | KeyCode::Left | KeyCode::Char('h') => {
-                    self.focus = FocusMode::Nav;
-                    Action::FocusNav
-                }
-                KeyCode::Down | KeyCode::Char('j') => Action::SelectNext,
-                KeyCode::Up | KeyCode::Char('k') | KeyCode::Char('p') => Action::SelectPrev,
-                KeyCode::Char('x') => Action::StopSession,
-                KeyCode::Char('d') | KeyCode::Char('q') => Action::QuitDetach,
+                KeyCode::Char('q') => Action::QuitDetach,
                 _ => Action::PrefixChanged(false),
             };
         }
@@ -91,19 +157,52 @@ impl InputRouter {
 
     fn handle_nav_key(&mut self, key: KeyEvent) -> Action {
         self.prefix_armed = false;
+        if matches_binding(key.code, &self.keymap.prev_session) || matches!(key.code, KeyCode::Up) {
+            return Action::SelectPrev;
+        }
+        if matches_binding(key.code, &self.keymap.next_session) || matches!(key.code, KeyCode::Down)
+        {
+            return Action::SelectNext;
+        }
+        if matches_binding(key.code, &self.keymap.new_session) {
+            return Action::NewSession;
+        }
+        if matches_binding(key.code, &self.keymap.toggle_sidebar) {
+            return Action::ToggleSidebar;
+        }
+        if matches_binding(key.code, &self.keymap.stop_session) {
+            return Action::StopSession;
+        }
+        if matches_binding(key.code, &self.keymap.reload_config) {
+            return Action::ReloadConfig;
+        }
+        if matches_binding(key.code, &self.keymap.detach) {
+            return Action::QuitDetach;
+        }
         match key.code {
-            KeyCode::Up | KeyCode::Char('k') => Action::SelectPrev,
-            KeyCode::Down | KeyCode::Char('j') => Action::SelectNext,
             KeyCode::Enter | KeyCode::Right | KeyCode::Char('l') | KeyCode::Esc | KeyCode::Tab => {
                 self.focus = FocusMode::Pty;
                 Action::FocusPty
             }
-            KeyCode::Char('n') | KeyCode::Char('c') => Action::NewSession,
-            KeyCode::Char('b') => Action::ToggleSidebar,
-            KeyCode::Char('x') => Action::StopSession,
-            KeyCode::Char('q') | KeyCode::Char('d') => Action::QuitDetach,
+            KeyCode::Char('q') => Action::QuitDetach,
             _ => Action::None,
         }
+    }
+}
+
+fn matches_binding(code: KeyCode, spec: &str) -> bool {
+    match spec {
+        "tab" => matches!(code, KeyCode::Tab),
+        "left" => matches!(code, KeyCode::Left),
+        "right" => matches!(code, KeyCode::Right),
+        "up" => matches!(code, KeyCode::Up),
+        "down" => matches!(code, KeyCode::Down),
+        "enter" => matches!(code, KeyCode::Enter),
+        "esc" => matches!(code, KeyCode::Esc),
+        s => s
+            .chars()
+            .next()
+            .is_some_and(|ch| matches!(code, KeyCode::Char(c) if c.eq_ignore_ascii_case(&ch))),
     }
 }
 
