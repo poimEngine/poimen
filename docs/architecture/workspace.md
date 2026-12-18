@@ -10,7 +10,8 @@ The core is a Cargo workspace under `crates/`. The desktop renderer lives in `po
 | `vt` | Renderer-independent terminal state (`alacritty_terminal` + `vte`, ADR-0009) | none |
 | `holder` | Owns the PTY, VT screen state, and child processes | `domain`, `protocol`, `vt` |
 | `daemon` | Per-user process that serves clients | `domain`, `protocol`, `config` |
-| `cli` | The single `poimen` binary (`daemon`, `holder` and CLI client modes) | `domain`, `protocol`, `config`, `daemon`, `holder` |
+| `tui` | Interactive keyboard-first TUI workspace (`ratatui` + `crossterm`) | `domain`, `protocol`, `config`, `daemon` |
+| `cli` | The single `poimen` binary (`daemon`, `holder`, `tui` and CLI client modes) | `domain`, `protocol`, `config`, `daemon`, `holder`, `tui` |
 
 ## Process ownership
 
@@ -21,7 +22,7 @@ The core is a Cargo workspace under `crates/`. The desktop renderer lives in `po
 
 ## Planned crates
 
-`keymap`, `theme`, `agent`, `net` and `tui` are tracked in their own issues and will be added to the table and to `scripts/check-deps.py` when they land.
+`keymap`, `theme`, `agent` and `net` are tracked in their own issues and will be added to the table and to `scripts/check-deps.py` when they land.
 
 ## Checks
 

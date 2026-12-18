@@ -11,6 +11,7 @@ poimen-protocol = { path = "../protocol" }
 poimen-config = { path = "../config" }
 poimen-daemon = { path = "../daemon" }
 poimen-holder = { path = "../holder" }
+poimen-tui = { path = "../tui" }
 
 [[bin]]
 name = "poimen"

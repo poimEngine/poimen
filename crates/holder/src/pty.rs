@@ -54,6 +54,17 @@ impl Pty {
         if let Some(dir) = cwd {
             cmd.cwd(dir);
         }
+        // The holder owns an xterm-256color / TrueColor VT emulator; avoid inheriting TERM=dumb
+        // from detached daemon environments so prompts, vim, and agents work out of the box.
+        let needs_term = std::env::var("TERM")
+            .map(|t| t.is_empty() || t == "dumb")
+            .unwrap_or(true);
+        if needs_term {
+            cmd.env("TERM", "xterm-256color");
+        }
+        if std::env::var_os("COLORTERM").is_none() {
+            cmd.env("COLORTERM", "truecolor");
+        }
         let child = pair.slave.spawn_command(cmd).map_err(io_err)?;
         // The holder must not keep the slave side open, or the master never sees EOF.
         drop(pair.slave);
