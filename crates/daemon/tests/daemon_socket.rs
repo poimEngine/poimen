@@ -1,0 +1,421 @@
+use poimen_daemon::{Config, OwnedSocket, current_uid, serve_until, sessions_dir, socket_path};
+use poimen_domain::session::SessionId;
+use poimen_protocol::{
+    ErrorCode, Request, RequestBody, Response, ResponseBody, StateInfo, read_frame, write_frame,
+};
+use std::fs;
+use std::io;
+use std::os::unix::fs::{PermissionsExt, symlink};
+use std::os::unix::net::{UnixListener, UnixStream};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
+
+/// Minimal stand-in holder process written in Python so `poimen-daemon` tests stay independent
+/// of `poimen-holder` (matching the workspace dependency boundary in `scripts/check-deps.py`).
+const FAKE_HOLDER_PY: &str = r#"#!/usr/bin/env python3
+import json, os, signal, socket, struct, subprocess, sys
+
+args = sys.argv[1:]
+session = None
+session_dir = None
+cmd = None
+i = 0
+while i < len(args):
+    if args[i] == "--session":
+        session = args[i + 1]; i += 2
+    elif args[i] == "--dir":
+        session_dir = args[i + 1]; i += 2
+    elif args[i] == "--cwd":
+        i += 2
+    elif args[i] == "--":
+        cmd = args[i + 1:]; break
+    else:
+        i += 1
+
+os.makedirs(session_dir, mode=0o700, exist_ok=True)
+os.chmod(session_dir, 0o700)
+sock_path = os.path.join(session_dir, "holder.sock")
+if os.path.exists(sock_path):
+    os.unlink(sock_path)
+
+srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+srv.bind(sock_path)
+os.chmod(sock_path, 0o600)
+srv.listen(8)
+srv.settimeout(0.05)
+
+proc = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+meta = {"session": session, "holder_pid": os.getpid(), "child_pid": proc.pid}
+tmp = os.path.join(session_dir, "meta.json.tmp")
+with open(tmp, "w") as f:
+    json.dump(meta, f)
+os.chmod(tmp, 0o600)
+os.replace(tmp, os.path.join(session_dir, "meta.json"))
+
+def read_frame(c):
+    head = b""
+    while len(head) < 4:
+        chunk = c.recv(4 - len(head))
+        if not chunk:
+            return None
+        head += chunk
+    n = struct.unpack(">I", head)[0]
+    buf = b""
+    while len(buf) < n:
+        chunk = c.recv(n - len(buf))
+        if not chunk:
+            return None
+        buf += chunk
+    return json.loads(buf.decode("utf-8"))
+
+def write_frame(c, obj):
+    payload = json.dumps(obj).encode("utf-8")
+    c.sendall(struct.pack(">I", len(payload)) + payload)
+
+stop = False
+while not stop:
+    try:
+        conn, _ = srv.accept()
+    except socket.timeout:
+        if proc.poll() is not None:
+            break
+        continue
+    with conn:
+        while True:
+            req = read_frame(conn)
+            if req is None:
+                break
+            rid = req["id"]
+            t = req["type"]
+            if t == "hello":
+                if req["session"] != session:
+                    write_frame(conn, {"id": rid, "type": "error", "code": "unknown_session", "message": "wrong session"})
+                else:
+                    write_frame(conn, {"id": rid, "type": "hello_ok", "version": 1, "child_pid": proc.pid})
+            elif t == "status":
+                rc = proc.poll()
+                ex = None if rc is None else ({"signal": -rc} if rc < 0 else {"code": rc})
+                write_frame(conn, {"id": rid, "type": "status", "status": {
+                    "child_pid": proc.pid, "rows": 24, "cols": 80,
+                    "output_offset": 0, "last_input_seq": 0, "exit": ex,
+                }})
+            elif t == "terminate":
+                try:
+                    proc.kill()
+                    proc.wait(timeout=2)
+                except Exception:
+                    pass
+                write_frame(conn, {"id": rid, "type": "done"})
+                stop = True
+                break
+            else:
+                write_frame(conn, {"id": rid, "type": "done"})
+
+srv.close()
+for p in (sock_path, os.path.join(session_dir, "meta.json")):
+    try:
+        os.unlink(p)
+    except OSError:
+        pass
+"#;
+
+fn unique_dir() -> PathBuf {
+    static N: AtomicU32 = AtomicU32::new(0);
+    std::env::temp_dir().join(format!(
+        "pd-{}-{}",
+        std::process::id(),
+        N.fetch_add(1, Ordering::SeqCst)
+    ))
+}
+
+fn write_fake_holder(base: &Path) -> PathBuf {
+    let script = base.join("fake-holder.py");
+    fs::write(&script, FAKE_HOLDER_PY).unwrap();
+    fs::set_permissions(&script, fs::Permissions::from_mode(0o700)).unwrap();
+    script
+}
+
+fn mode_bits(path: &Path) -> u32 {
+    fs::metadata(path).unwrap().permissions().mode() & 0o777
+}
+
+struct RunningDaemon {
+    runtime_dir: PathBuf,
+    shutdown: Arc<AtomicBool>,
+    handle: Option<JoinHandle<io::Result<()>>>,
+}
+
+impl RunningDaemon {
+    fn start(runtime_dir: PathBuf, holder_program: PathBuf) -> Self {
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let cfg = Config {
+            runtime_dir: runtime_dir.clone(),
+            holder_program,
+            holder_args: Vec::new(),
+            owner_uid: current_uid().unwrap(),
+        };
+        let s = shutdown.clone();
+        let handle = thread::spawn(move || serve_until(cfg, s));
+        let sock = socket_path(&runtime_dir);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !sock.exists() {
+            assert!(
+                Instant::now() < deadline,
+                "daemon did not bind socket in time"
+            );
+            thread::sleep(Duration::from_millis(10));
+        }
+        Self {
+            runtime_dir,
+            shutdown,
+            handle: Some(handle),
+        }
+    }
+
+    fn connect(&self) -> Client {
+        let stream = UnixStream::connect(socket_path(&self.runtime_dir)).unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(10)))
+            .unwrap();
+        stream
+            .set_write_timeout(Some(Duration::from_secs(10)))
+            .unwrap();
+        Client { stream, next_id: 1 }
+    }
+
+    fn stop(mut self) -> io::Result<()> {
+        self.shutdown.store(true, Ordering::SeqCst);
+        self.handle.take().unwrap().join().unwrap()
+    }
+}
+
+impl Drop for RunningDaemon {
+    fn drop(&mut self) {
+        self.shutdown.store(true, Ordering::SeqCst);
+        if let Some(h) = self.handle.take() {
+            let _ = h.join();
+        }
+    }
+}
+
+struct Client {
+    stream: UnixStream,
+    next_id: u64,
+}
+
+impl Client {
+    fn call(&mut self, body: RequestBody) -> ResponseBody {
+        let id = self.next_id;
+        self.next_id += 1;
+        write_frame(&mut self.stream, &Request { id, body }).unwrap();
+        let res: Response = read_frame(&mut self.stream).unwrap();
+        assert_eq!(res.id, id);
+        res.body
+    }
+
+    fn hello(&mut self) {
+        assert_eq!(
+            self.call(RequestBody::Hello { versions: vec![1] }),
+            ResponseBody::HelloOk { version: 1 }
+        );
+    }
+}
+
+#[test]
+fn socket_permissions_live_incumbent_and_clean_shutdown() {
+    let root = unique_dir();
+    fs::create_dir(&root).unwrap();
+    let runtime = root.join("poimen");
+    fs::create_dir(&runtime).unwrap();
+    fs::set_permissions(&runtime, fs::Permissions::from_mode(0o755)).unwrap();
+    let holder = write_fake_holder(&root);
+
+    let uid = current_uid().unwrap();
+    assert_ne!(uid, 0, "tests must run under an unprivileged account");
+
+    let daemon = RunningDaemon::start(runtime.clone(), holder.clone());
+    let sock = socket_path(&runtime);
+    assert_eq!(mode_bits(&runtime), 0o700);
+    assert_eq!(mode_bits(&sessions_dir(&runtime)), 0o700);
+    assert_eq!(mode_bits(&sock), 0o600);
+
+    // A second daemon cannot take the live socket.
+    let err = OwnedSocket::bind(&runtime, uid).err().unwrap();
+    assert_eq!(err.kind(), io::ErrorKind::AddrInUse);
+
+    // Incumbent still serves requests normally.
+    let mut c = daemon.connect();
+    c.hello();
+    assert_eq!(
+        c.call(RequestBody::List),
+        ResponseBody::Sessions {
+            sessions: Vec::new()
+        }
+    );
+    drop(c);
+
+    // Clean shutdown removes the owned socket.
+    daemon.stop().unwrap();
+    assert!(!sock.exists(), "clean shutdown must remove daemon.sock");
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn stale_socket_is_recovered_but_unrelated_files_are_never_replaced() {
+    let root = unique_dir();
+    fs::create_dir(&root).unwrap();
+    let runtime = root.join("poimen");
+    fs::create_dir(&runtime).unwrap();
+    let sock = socket_path(&runtime);
+    let uid = current_uid().unwrap();
+
+    // 1. Stale Unix socket (bound then dropped without unlinking) IS recovered.
+    let stale_listener = UnixListener::bind(&sock).unwrap();
+    drop(stale_listener);
+    assert!(sock.exists());
+    let owned = OwnedSocket::bind(&runtime, uid).expect("stale socket must be recovered");
+    assert_eq!(mode_bits(&sock), 0o600);
+    drop(owned);
+    assert!(!sock.exists());
+
+    // 2. Unrelated regular file at daemon.sock must NOT be replaced.
+    fs::write(&sock, b"precious").unwrap();
+    let err = OwnedSocket::bind(&runtime, uid).err().unwrap();
+    assert_eq!(err.kind(), io::ErrorKind::AlreadyExists);
+    assert_eq!(fs::read(&sock).unwrap(), b"precious");
+    fs::remove_file(&sock).unwrap();
+
+    // 3. Symlink at daemon.sock must NOT be replaced.
+    let target = root.join("target");
+    fs::write(&target, b"keep").unwrap();
+    symlink(&target, &sock).unwrap();
+    let err = OwnedSocket::bind(&runtime, uid).err().unwrap();
+    assert_eq!(err.kind(), io::ErrorKind::AlreadyExists);
+    assert_eq!(fs::read(&target).unwrap(), b"keep");
+    fs::remove_file(&sock).unwrap();
+
+    // 4. Shutdown cleans up ONLY its own socket inode.
+    let owned = OwnedSocket::bind(&runtime, uid).unwrap();
+    fs::remove_file(&sock).unwrap();
+    fs::write(&sock, b"replacement").unwrap();
+    drop(owned);
+    assert_eq!(
+        fs::read(&sock).unwrap(),
+        b"replacement",
+        "shutdown must not remove a replaced path"
+    );
+
+    // 5. Foreign owner uid is rejected.
+    let err = OwnedSocket::bind(&runtime, uid + 1).err().unwrap();
+    assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
+
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn daemon_serves_local_protocol_v1_with_separate_holder_process() {
+    let root = unique_dir();
+    fs::create_dir(&root).unwrap();
+    let runtime = root.join("poimen");
+    let holder = write_fake_holder(&root);
+    let daemon = RunningDaemon::start(runtime.clone(), holder);
+
+    let mut c1 = daemon.connect();
+    // Handshake required and version checked.
+    match c1.call(RequestBody::List) {
+        ResponseBody::Error { code, .. } => assert_eq!(code, ErrorCode::HandshakeRequired),
+        other => panic!("expected HandshakeRequired, got {other:?}"),
+    }
+    match c1.call(RequestBody::Hello { versions: vec![99] }) {
+        ResponseBody::Error { code, .. } => assert_eq!(code, ErrorCode::UnsupportedVersion),
+        other => panic!("expected UnsupportedVersion, got {other:?}"),
+    }
+    c1.hello();
+
+    // Unknown session fails cleanly.
+    match c1.call(RequestBody::Inspect {
+        session: SessionId::new(77),
+    }) {
+        ResponseBody::Error { code, .. } => assert_eq!(code, ErrorCode::UnknownSession),
+        other => panic!("expected UnknownSession, got {other:?}"),
+    }
+
+    // Create starts a separate holder process.
+    let info = match c1.call(RequestBody::Create {
+        program: "sh".to_string(),
+        args: vec!["-c".to_string(), "sleep 30".to_string()],
+        cwd: None,
+    }) {
+        ResponseBody::Created { info } => info,
+        other => panic!("expected Created, got {other:?}"),
+    };
+    assert_eq!(info.id, SessionId::new(1));
+    assert_eq!(info.state, StateInfo::Running);
+    assert_eq!(info.attached_clients, 0);
+
+    // Attach / duplicate attach / detach / auto-detach on disconnect.
+    let attached = match c1.call(RequestBody::Attach { session: info.id }) {
+        ResponseBody::Attached { info } => info,
+        other => panic!("expected Attached, got {other:?}"),
+    };
+    assert_eq!(attached.attached_clients, 1);
+    match c1.call(RequestBody::Attach { session: info.id }) {
+        ResponseBody::Error { code, .. } => assert_eq!(code, ErrorCode::InvalidState),
+        other => panic!("expected InvalidState on duplicate attach, got {other:?}"),
+    }
+
+    let mut c2 = daemon.connect();
+    c2.hello();
+    match c2.call(RequestBody::Attach { session: info.id }) {
+        ResponseBody::Attached { info } => assert_eq!(info.attached_clients, 2),
+        other => panic!("expected Attached for second client, got {other:?}"),
+    }
+    // Dropping c2 auto-detaches without stopping the session.
+    drop(c2);
+    let deadline = Instant::now() + Duration::from_secs(3);
+    loop {
+        match c1.call(RequestBody::Inspect { session: info.id }) {
+            ResponseBody::Info { info } if info.attached_clients == 1 => {
+                assert_eq!(info.state, StateInfo::Running);
+                break;
+            }
+            _ if Instant::now() < deadline => thread::sleep(Duration::from_millis(20)),
+            other => panic!("c2 did not auto-detach: {other:?}"),
+        }
+    }
+
+    assert_eq!(
+        c1.call(RequestBody::Detach { session: info.id }),
+        ResponseBody::Detached
+    );
+    match c1.call(RequestBody::Inspect { session: info.id }) {
+        ResponseBody::Info { info } => {
+            assert_eq!(info.attached_clients, 0);
+            assert_eq!(info.state, StateInfo::Running);
+        }
+        other => panic!("expected Info, got {other:?}"),
+    }
+
+    // Stop terminates the holder and transitions to Terminated.
+    match c1.call(RequestBody::Stop { session: info.id }) {
+        ResponseBody::Stopping { info } => assert_eq!(info.state, StateInfo::Stopping),
+        other => panic!("expected Stopping, got {other:?}"),
+    }
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        match c1.call(RequestBody::Inspect { session: info.id }) {
+            ResponseBody::Info { info } if matches!(info.state, StateInfo::Terminated { .. }) => {
+                break;
+            }
+            _ if Instant::now() < deadline => thread::sleep(Duration::from_millis(25)),
+            other => panic!("session did not reach Terminated: {other:?}"),
+        }
+    }
+
+    drop(c1);
+    daemon.stop().unwrap();
+    let _ = fs::remove_dir_all(&root);
+}
