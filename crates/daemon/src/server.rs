@@ -1,6 +1,7 @@
 //! Local protocol v1 server for the per-user daemon.
 
 use crate::holder_client::{query_status, spawn_holder, terminate_holder, to_domain_exit};
+use crate::reconcile::reconcile_sessions;
 use crate::transport::{OwnedSocket, session_dir};
 use poimen_domain::session::{AttachError, ClientId, Event, ExitStatus, Owner, Session, SessionId};
 use poimen_protocol::{
@@ -65,12 +66,10 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 /// Bind the user-owned daemon socket and serve local protocol v1 clients until `shutdown` becomes `true`.
 pub fn serve_until(cfg: Config, shutdown: Arc<AtomicBool>) -> io::Result<()> {
     let owned = OwnedSocket::bind(&cfg.runtime_dir, cfg.owner_uid)?;
+    let (sessions, next_id, _) = reconcile_sessions(&cfg.runtime_dir, cfg.owner_uid)?;
     let shared = Arc::new(Shared {
         cfg,
-        registry: Mutex::new(Registry {
-            next_id: 1,
-            sessions: BTreeMap::new(),
-        }),
+        registry: Mutex::new(Registry { next_id, sessions }),
         next_client: AtomicU64::new(1),
     });
 
