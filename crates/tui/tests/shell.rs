@@ -5,6 +5,7 @@ use poimen_protocol::StateInfo;
 use poimen_protocol::holder::{
     SCREEN_FLAG_BOLD, ScreenColor, ScreenRow, ScreenRun, ScreenSnapshot,
 };
+use poimen_tui::activity::AgentActivity;
 use poimen_tui::focus::{Action, FocusMode, InputRouter};
 use poimen_tui::layout::{SessionSummary, ViewState, render};
 use poimen_tui::split::PaneLayout;
@@ -75,6 +76,9 @@ fn sample_state(ascii_only: bool) -> ViewState {
                 tab: None,
                 pane_id: Some("w1:p1".to_string()),
                 memory_bytes: Some(12 * 1024 * 1024),
+                agent_name: None,
+                agent_provider: None,
+                activity: AgentActivity::Idle,
             },
             SessionSummary {
                 id: SessionId::new(2),
@@ -85,6 +89,9 @@ fn sample_state(ascii_only: bool) -> ViewState {
                 tab: None,
                 pane_id: Some("w1:p2".to_string()),
                 memory_bytes: None,
+                agent_name: None,
+                agent_provider: None,
+                activity: AgentActivity::Idle,
             },
         ],
         selected: 0,
@@ -98,6 +105,15 @@ fn sample_state(ascii_only: bool) -> ViewState {
         tui: TuiConfig::default(),
         theme: ThemeConfig::default(),
         keymap: KeymapConfig::default(),
+        active_workspace: None,
+        active_tab: None,
+        tree_selected: 0,
+        collapsed_workspaces: Default::default(),
+        collapsed_tabs: Default::default(),
+        unseen_attention: Default::default(),
+        leader_seq: String::new(),
+        command_input: String::new(),
+        filter_input: String::new(),
     }
 }
 

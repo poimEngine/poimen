@@ -1,9 +1,12 @@
-//! Runtime backend connecting the interactive TUI to the per-user daemon and active holder.
+//! Runtime backend connecting the interactive TUI to the per-user daemon and active holders.
 
+use crate::activity::{ActivityTracker, AgentActivity, pane_has_pending_wait};
+use crate::commands::{PaletteCommand, parse_command};
 use crate::focus::{Action, FocusMode, InputRouter};
 use crate::layout::{HitAction, LayoutMetrics, SessionSummary, ViewState, render_with_layout};
 use crate::mouse::encode_pty_mouse;
 use crate::split::{PaneLayout, SplitAxis};
+use crate::workspace_tree::{TreeRow, build_tab_bar};
 use crossterm::event::{
     self, DisableMouseCapture, EnableMouseCapture, Event, MouseButton, MouseEventKind,
 };
@@ -14,12 +17,13 @@ use crossterm::terminal::{
 use poimen_config::{Config, Current, config_root};
 use poimen_daemon::{current_uid, read_meta, session_dir, socket_path};
 use poimen_domain::session::SessionId;
-use poimen_domain::topology::{TabId, WorkspaceId};
+use poimen_domain::topology::{PaneId, TabId, WorkspaceId};
 use poimen_protocol::holder::{
     HolderRequest, HolderRequestBody, HolderResponse, HolderResponseBody, ScreenSnapshot,
 };
 use poimen_protocol::{
-    FrameError, Request, RequestBody, Response, ResponseBody, StateInfo, read_frame, write_frame,
+    AgentInfo, FrameError, Request, RequestBody, Response, ResponseBody, StateInfo, WaitInfo,
+    read_frame, write_frame,
 };
 use ratatui::Terminal;
 use ratatui::backend::CrosstermBackend;
@@ -159,7 +163,6 @@ impl ActiveHolder {
             },
         )
         .map_err(|e| format!("subscribe write failed: {e:?}"))?;
-        // Consume initial empty Snapshot for `from: None`.
         let _ = read_frame::<_, HolderResponse>(&mut sub_read);
 
         let sub_socket = sub_read
@@ -379,7 +382,20 @@ fn host_label() -> String {
 fn load_sessions(
     daemon: &mut DaemonConn,
     runtime_dir: &Path,
+    previous: &[SessionSummary],
 ) -> Result<Vec<SessionSummary>, String> {
+    let prev_map: BTreeMap<SessionId, (Option<u64>, AgentActivity)> = previous
+        .iter()
+        .map(|s| (s.id, (s.memory_bytes, s.activity)))
+        .collect();
+
+    let agents: Vec<AgentInfo> = match daemon.call(RequestBody::ListAgents { workspace: None }) {
+        Ok(ResponseBody::Agents { agents }) => agents,
+        _ => Vec::new(),
+    };
+    let agent_by_session: BTreeMap<SessionId, &AgentInfo> =
+        agents.iter().map(|a| (a.session, a)).collect();
+
     match daemon.call(RequestBody::List)? {
         ResponseBody::Sessions { sessions } => Ok(sessions
             .into_iter()
@@ -392,6 +408,11 @@ fn load_sessions(
                     Some(t) => (Some(t.workspace), Some(t.tab), Some(t.pane.to_string())),
                     None => (None, None, None),
                 };
+                let (memory_bytes, activity) = prev_map
+                    .get(&s.id)
+                    .copied()
+                    .unwrap_or((None, AgentActivity::Idle));
+                let agent = agent_by_session.get(&s.id).copied();
                 SessionSummary {
                     id: s.id,
                     state: s.state,
@@ -400,7 +421,10 @@ fn load_sessions(
                     workspace,
                     tab,
                     pane_id,
-                    memory_bytes: None,
+                    memory_bytes,
+                    agent_name: agent.map(|a| a.name.clone()),
+                    agent_provider: agent.and_then(|a| a.provider.clone()),
+                    activity,
                 }
             })
             .collect()),
@@ -408,12 +432,33 @@ fn load_sessions(
     }
 }
 
+fn load_waits(daemon: &mut DaemonConn, sessions: &[SessionSummary]) -> Vec<WaitInfo> {
+    let workspaces: BTreeSet<WorkspaceId> = sessions.iter().filter_map(|s| s.workspace).collect();
+    let mut all = Vec::new();
+    for ws in workspaces {
+        if let Ok(ResponseBody::Waits { waits }) = daemon.call(RequestBody::ListWaits {
+            workspace: ws,
+            waiter: None,
+        }) {
+            all.extend(waits);
+        }
+    }
+    all
+}
+
+type CreatedSessionTuple = (
+    SessionId,
+    Option<WorkspaceId>,
+    Option<TabId>,
+    Option<PaneId>,
+);
+
 fn create_shell_session(
     daemon: &mut DaemonConn,
     cfg: &Config,
     workspace: Option<WorkspaceId>,
     tab: Option<TabId>,
-) -> Result<SessionId, String> {
+) -> Result<CreatedSessionTuple, String> {
     let (program, args) = if let Some(ref name) = cfg.session.default_shell_profile
         && let Some(profile) = cfg.shell_profiles.get(name)
     {
@@ -421,6 +466,16 @@ fn create_shell_session(
     } else {
         (default_shell(), Vec::new())
     };
+    create_command_session(daemon, program, args, workspace, tab)
+}
+
+fn create_command_session(
+    daemon: &mut DaemonConn,
+    program: String,
+    args: Vec<String>,
+    workspace: Option<WorkspaceId>,
+    tab: Option<TabId>,
+) -> Result<CreatedSessionTuple, String> {
     match daemon.call(RequestBody::Create {
         program,
         args,
@@ -431,11 +486,140 @@ fn create_shell_session(
         tab,
         request_id: None,
     })? {
-        ResponseBody::Created { info } => Ok(info.id),
+        ResponseBody::Created { info } => {
+            let (ws, t, p) = match info.topology {
+                Some(topo) => (Some(topo.workspace), Some(topo.tab), Some(topo.pane)),
+                None => (None, None, None),
+            };
+            Ok((info.id, ws, t, p))
+        }
         ResponseBody::Error { code, message } => {
             Err(format!("create failed ({code:?}): {message}"))
         }
         other => Err(format!("unexpected create reply: {other:?}")),
+    }
+}
+
+fn create_new_workspace_with_shell(
+    daemon: &mut DaemonConn,
+    cfg: &Config,
+) -> Result<(SessionId, WorkspaceId, TabId), String> {
+    let ws = match daemon.call(RequestBody::CreateWorkspace)? {
+        ResponseBody::WorkspaceCreated { workspace } => workspace,
+        ResponseBody::Error { code, message } => {
+            return Err(format!("create workspace failed ({code:?}): {message}"));
+        }
+        other => return Err(format!("unexpected create_workspace reply: {other:?}")),
+    };
+    let tab = match daemon.call(RequestBody::CreateTab { workspace: ws })? {
+        ResponseBody::TabCreated { tab } => tab,
+        ResponseBody::Error { code, message } => {
+            return Err(format!("create tab failed ({code:?}): {message}"));
+        }
+        other => return Err(format!("unexpected create_tab reply: {other:?}")),
+    };
+    let (sid, _, _, _) = create_shell_session(daemon, cfg, Some(ws), Some(tab))?;
+    Ok((sid, ws, tab))
+}
+
+fn create_new_tab_with_shell(
+    daemon: &mut DaemonConn,
+    cfg: &Config,
+    workspace: WorkspaceId,
+) -> Result<(SessionId, TabId), String> {
+    let tab = match daemon.call(RequestBody::CreateTab { workspace })? {
+        ResponseBody::TabCreated { tab } => tab,
+        ResponseBody::Error { code, message } => {
+            return Err(format!("create tab failed ({code:?}): {message}"));
+        }
+        other => return Err(format!("unexpected create_tab reply: {other:?}")),
+    };
+    let (sid, _, _, _) = create_shell_session(daemon, cfg, Some(workspace), Some(tab))?;
+    Ok((sid, tab))
+}
+
+fn build_tab_layout_from_sessions(sessions: &[SessionSummary], tab: TabId) -> PaneLayout {
+    let mut ids = sessions.iter().filter(|s| s.tab == Some(tab)).map(|s| s.id);
+    let Some(first) = ids.next() else {
+        return PaneLayout::empty();
+    };
+    let mut layout = PaneLayout::single(first);
+    for sid in ids {
+        layout.split_focused(SplitAxis::Vertical, sid);
+    }
+    layout
+}
+
+fn switch_to_tab(
+    state: &mut ViewState,
+    tab_layouts: &mut BTreeMap<TabId, PaneLayout>,
+    target_tab: TabId,
+    focus_session: Option<SessionId>,
+) {
+    if let Some(cur_tab) = state.active_tab
+        && cur_tab != target_tab
+        && state.panes.pane_count() > 0
+    {
+        tab_layouts.insert(cur_tab, state.panes.clone());
+    }
+    let mut next_layout = tab_layouts
+        .remove(&target_tab)
+        .unwrap_or_else(|| build_tab_layout_from_sessions(&state.sessions, target_tab));
+
+    // Ensure every live session belonging to `target_tab` is present and remove dead leaves.
+    let tab_sessions: BTreeSet<SessionId> = state
+        .sessions
+        .iter()
+        .filter(|s| s.tab == Some(target_tab))
+        .map(|s| s.id)
+        .collect();
+    for leaf in next_layout.leaves() {
+        if !tab_sessions.contains(&leaf) {
+            next_layout.remove_session(leaf);
+        }
+    }
+    for &sid in &tab_sessions {
+        if !next_layout.leaves().contains(&sid) {
+            if next_layout.pane_count() == 0 {
+                next_layout = PaneLayout::single(sid);
+            } else {
+                next_layout.split_focused(SplitAxis::Vertical, sid);
+            }
+        }
+    }
+
+    if let Some(target_sid) = focus_session {
+        next_layout.focus_session(target_sid);
+    }
+
+    state.active_workspace = Some(target_tab.workspace());
+    state.active_tab = Some(target_tab);
+    state.panes = next_layout;
+    state.collapsed_workspaces.remove(&target_tab.workspace());
+    state.collapsed_tabs.remove(&target_tab);
+    sync_selected_to_focused(state);
+}
+
+fn focus_session_anywhere(
+    state: &mut ViewState,
+    tab_layouts: &mut BTreeMap<TabId, PaneLayout>,
+    sid: SessionId,
+    tracker: &mut ActivityTracker,
+) {
+    if let Some(s) = state.session_by_id(sid).cloned() {
+        if let Some(tab) = s.tab {
+            if state.active_tab != Some(tab) {
+                switch_to_tab(state, tab_layouts, tab, Some(sid));
+            } else {
+                state.panes.focus_session(sid);
+                sync_selected_to_focused(state);
+            }
+        } else {
+            state.panes.focus_session(sid);
+            sync_selected_to_focused(state);
+        }
+        tracker.mark_seen(sid);
+        state.unseen_attention = tracker.unseen_sessions().clone();
     }
 }
 
@@ -481,14 +665,19 @@ fn sync_selected_to_focused(state: &mut ViewState) {
         && let Some(pos) = state.sessions.iter().position(|s| s.id == focused)
     {
         state.selected = pos;
+        if let Some(ws) = state.sessions[pos].workspace {
+            state.active_workspace = Some(ws);
+        }
+        if let Some(tab) = state.sessions[pos].tab {
+            state.active_tab = Some(tab);
+        }
     } else if state.selected >= state.sessions.len() {
         state.selected = state.sessions.len().saturating_sub(1);
     }
 }
 
-/// Launch the interactive TUI workspace. Automatically starts the per-user daemon if not running,
-/// reconciles existing live sessions, loads user/project configuration with live reload (`Ctrl-b r`),
-/// supports horizontal/vertical splits and pane zoom, and leaves all sessions alive on detach/quit.
+/// Launch the interactive TUI workspace with Herdr-style multi-workspace/multi-tab layouts,
+/// Neo-tree Workspace explorer, live Agents panel, LazyVim leader/command palette, and clickable mouse support.
 pub fn run_tui(runtime_dir: &Path, poimen_exe: &Path, ascii_only: bool) -> Result<(), String> {
     let runtime_dir = PathBuf::from(runtime_dir);
     let (cfg_root, project_cfg, euid, mut current_cfg, startup_cfg_err) = load_initial_config();
@@ -498,16 +687,21 @@ pub fn run_tui(runtime_dir: &Path, poimen_exe: &Path, ascii_only: bool) -> Resul
         .unwrap_or_default();
 
     let mut daemon = DaemonConn::connect_or_spawn(&runtime_dir, poimen_exe)?;
-    let mut sessions = load_sessions(&mut daemon, &runtime_dir)?;
+    let mut sessions = load_sessions(&mut daemon, &runtime_dir, &[])?;
     if sessions.is_empty() {
         let _ = create_shell_session(&mut daemon, &initial_cfg, None, None)?;
-        sessions = load_sessions(&mut daemon, &runtime_dir)?;
+        sessions = load_sessions(&mut daemon, &runtime_dir, &[])?;
     }
 
-    let initial_panes = sessions
-        .first()
-        .map(|s| PaneLayout::single(s.id))
-        .unwrap_or_else(PaneLayout::empty);
+    let initial_ws = sessions.first().and_then(|s| s.workspace);
+    let initial_tab = sessions.first().and_then(|s| s.tab);
+    let initial_panes = match initial_tab {
+        Some(tab) => build_tab_layout_from_sessions(&sessions, tab),
+        None => sessions
+            .first()
+            .map(|s| PaneLayout::single(s.id))
+            .unwrap_or_else(PaneLayout::empty),
+    };
 
     let mut router = InputRouter::from_keymap(initial_cfg.keymap.clone());
     let mut state = ViewState {
@@ -524,20 +718,31 @@ pub fn run_tui(runtime_dir: &Path, poimen_exe: &Path, ascii_only: bool) -> Resul
         tui: initial_cfg.tui.clone(),
         theme: initial_cfg.theme.clone(),
         keymap: initial_cfg.keymap.clone(),
+        active_workspace: initial_ws,
+        active_tab: initial_tab,
+        tree_selected: 0,
+        collapsed_workspaces: BTreeSet::new(),
+        collapsed_tabs: BTreeSet::new(),
+        unseen_attention: BTreeSet::new(),
+        leader_seq: String::new(),
+        command_input: String::new(),
+        filter_input: String::new(),
     };
 
+    let mut tab_layouts: BTreeMap<TabId, PaneLayout> = BTreeMap::new();
     let mut holders: BTreeMap<SessionId, ActiveHolder> = BTreeMap::new();
     let mut last_pane_sizes: BTreeMap<SessionId, (u16, u16)> = BTreeMap::new();
     let mut dirty_panes: BTreeSet<SessionId> = BTreeSet::new();
+    let mut tracker = ActivityTracker::default();
     let mut last_layout = LayoutMetrics::default();
     let mut guard = TerminalGuard::enter(initial_cfg.tui.mouse)?;
 
     let mut needs_draw = true;
     let mut last_refresh = Instant::now() - Duration::from_secs(1);
-    let mut last_mem_refresh = Instant::now();
+    let mut last_meta_refresh = Instant::now();
 
     loop {
-        // Reconcile connected holders with the set of sessions currently present in the pane layout.
+        // Reconcile connected holders with the set of sessions visible in the active tab's pane layout.
         let desired_panes: BTreeSet<SessionId> = state.panes.leaves().into_iter().collect();
         let stale_holders: Vec<SessionId> = holders
             .keys()
@@ -546,7 +751,6 @@ pub fn run_tui(runtime_dir: &Path, poimen_exe: &Path, ascii_only: bool) -> Resul
             .collect();
         for id in stale_holders {
             holders.remove(&id);
-            state.screens.remove(&id);
             last_pane_sizes.remove(&id);
             dirty_panes.remove(&id);
             let _ = daemon.call(RequestBody::Detach { session: id });
@@ -600,13 +804,20 @@ pub fn run_tui(runtime_dir: &Path, poimen_exe: &Path, ascii_only: bool) -> Resul
                 last_pane_sizes.remove(&sid);
                 dirty_panes.remove(&sid);
                 state.panes.remove_session(sid);
+                for layout in tab_layouts.values_mut() {
+                    layout.remove_session(sid);
+                }
             }
-            if let Ok(fresh) = load_sessions(&mut daemon, &runtime_dir) {
+            if let Ok(fresh) = load_sessions(&mut daemon, &runtime_dir, &state.sessions) {
                 state.sessions = fresh;
                 if state.panes.pane_count() == 0
-                    && let Some(first) = state.sessions.first()
+                    && let Some(first) = state.sessions.first().cloned()
                 {
-                    state.panes = PaneLayout::single(first.id);
+                    if let Some(tab) = first.tab {
+                        switch_to_tab(&mut state, &mut tab_layouts, tab, Some(first.id));
+                    } else {
+                        state.panes = PaneLayout::single(first.id);
+                    }
                 }
                 sync_selected_to_focused(&mut state);
             }
@@ -629,7 +840,9 @@ pub fn run_tui(runtime_dir: &Path, poimen_exe: &Path, ascii_only: bool) -> Resul
             last_refresh = Instant::now();
         }
 
-        if last_mem_refresh.elapsed() >= Duration::from_secs(2) {
+        // Periodic lightweight telemetry + agent activity refresh (every 1.5s).
+        if last_meta_refresh.elapsed() >= Duration::from_millis(1500) {
+            let now = Instant::now();
             if let Some(fid) = state.panes.focused()
                 && let Some(h) = holders.get_mut(&fid)
             {
@@ -641,11 +854,48 @@ pub fn run_tui(runtime_dir: &Path, poimen_exe: &Path, ascii_only: bool) -> Resul
                     needs_draw = true;
                 }
             }
-            last_mem_refresh = Instant::now();
+            if let Ok(fresh) = load_sessions(&mut daemon, &runtime_dir, &state.sessions)
+                && (fresh.len() != state.sessions.len()
+                    || fresh
+                        .iter()
+                        .zip(&state.sessions)
+                        .any(|(a, b)| a.id != b.id || a.agent_name != b.agent_name))
+            {
+                state.sessions = fresh;
+                needs_draw = true;
+            }
+            let waits = load_waits(&mut daemon, &state.sessions);
+            let focused_id = state.panes.focused();
+            let live_ids: BTreeSet<SessionId> = state.sessions.iter().map(|s| s.id).collect();
+            tracker.prune(&live_ids);
+            for s in &mut state.sessions {
+                let has_wait = pane_has_pending_wait(s.pane_id.as_deref(), &waits);
+                let act = tracker.observe(
+                    s.id,
+                    &s.state,
+                    state.screens.get(&s.id),
+                    has_wait,
+                    focused_id == Some(s.id),
+                    now,
+                );
+                if s.activity != act {
+                    s.activity = act;
+                    needs_draw = true;
+                }
+            }
+            let new_unseen = tracker.unseen_sessions().clone();
+            if state.unseen_attention != new_unseen {
+                state.unseen_attention = new_unseen;
+                needs_draw = true;
+            }
+            last_meta_refresh = now;
         }
 
         state.focus = router.focus;
         state.prefix_armed = router.prefix_armed;
+        state.leader_seq = router.leader_seq.clone();
+        state.command_input = router.command_input.clone();
+        state.filter_input = router.filter_input.clone();
 
         if needs_draw {
             let mut layout_metrics = LayoutMetrics::default();
@@ -676,7 +926,9 @@ pub fn run_tui(runtime_dir: &Path, poimen_exe: &Path, ascii_only: bool) -> Resul
                 .map_err(|e| format!("read event: {e}"))?
             {
                 Event::Key(key) => {
-                    state.status_message = None;
+                    if !matches!(router.focus, FocusMode::Command | FocusMode::Filter) {
+                        state.status_message = None;
+                    }
                     needs_draw = true;
                     Some(router.handle_key(key))
                 }
@@ -686,6 +938,7 @@ pub fn run_tui(runtime_dir: &Path, poimen_exe: &Path, ascii_only: bool) -> Resul
                     match mouse.kind {
                         MouseEventKind::Down(MouseButton::Left) => {
                             router.prefix_armed = false;
+                            router.leader_seq.clear();
                             match last_layout.hit_test(col, row) {
                                 Some(HitAction::DismissStatus) => {
                                     state.status_message = None;
@@ -695,16 +948,46 @@ pub fn run_tui(runtime_dir: &Path, poimen_exe: &Path, ascii_only: bool) -> Resul
                                 Some(HitAction::ToggleFocusMode) => {
                                     router.focus = match router.focus {
                                         FocusMode::Pty => FocusMode::Nav,
-                                        FocusMode::Nav => FocusMode::Pty,
+                                        _ => FocusMode::Pty,
                                     };
                                     needs_draw = true;
                                     None
                                 }
+                                Some(HitAction::ToggleWorkspace(ws)) => {
+                                    if !state.collapsed_workspaces.remove(&ws) {
+                                        state.collapsed_workspaces.insert(ws);
+                                    }
+                                    state.active_workspace = Some(ws);
+                                    needs_draw = true;
+                                    None
+                                }
+                                Some(HitAction::SelectTab(tab)) => {
+                                    switch_to_tab(&mut state, &mut tab_layouts, tab, None);
+                                    router.focus = FocusMode::Pty;
+                                    state.status_message = None;
+                                    needs_draw = true;
+                                    None
+                                }
+                                Some(HitAction::FocusAgent(sid)) => {
+                                    focus_session_anywhere(
+                                        &mut state,
+                                        &mut tab_layouts,
+                                        sid,
+                                        &mut tracker,
+                                    );
+                                    router.focus = FocusMode::Pty;
+                                    state.status_message = None;
+                                    needs_draw = true;
+                                    None
+                                }
                                 Some(HitAction::SelectSession(idx)) => {
-                                    if let Some(s) = state.sessions.get(idx) {
-                                        let sid = s.id;
-                                        state.selected = idx;
-                                        state.panes.focus_session(sid);
+                                    if let Some(s) = state.sessions.get(idx).cloned() {
+                                        focus_session_anywhere(
+                                            &mut state,
+                                            &mut tab_layouts,
+                                            s.id,
+                                            &mut tracker,
+                                        );
                                         router.focus = FocusMode::Pty;
                                         state.status_message = None;
                                         needs_draw = true;
@@ -715,8 +998,12 @@ pub fn run_tui(runtime_dir: &Path, poimen_exe: &Path, ascii_only: bool) -> Resul
                                     let already_focused = state.panes.focused() == Some(sid)
                                         && router.focus == FocusMode::Pty;
                                     if !already_focused {
-                                        state.panes.focus_session(sid);
-                                        sync_selected_to_focused(&mut state);
+                                        focus_session_anywhere(
+                                            &mut state,
+                                            &mut tab_layouts,
+                                            sid,
+                                            &mut tracker,
+                                        );
                                         router.focus = FocusMode::Pty;
                                         state.status_message = None;
                                         needs_draw = true;
@@ -738,6 +1025,14 @@ pub fn run_tui(runtime_dir: &Path, poimen_exe: &Path, ascii_only: bool) -> Resul
                                     needs_draw = true;
                                     Some(Action::NewSession)
                                 }
+                                Some(HitAction::NewWorkspace) => {
+                                    needs_draw = true;
+                                    Some(Action::NewWorkspace)
+                                }
+                                Some(HitAction::NewTab) => {
+                                    needs_draw = true;
+                                    Some(Action::NewTab)
+                                }
                                 Some(HitAction::SplitVertical) => {
                                     needs_draw = true;
                                     Some(Action::SplitVertical)
@@ -757,6 +1052,16 @@ pub fn run_tui(runtime_dir: &Path, poimen_exe: &Path, ascii_only: bool) -> Resul
                                 Some(HitAction::ToggleSidebar) => {
                                     needs_draw = true;
                                     Some(Action::ToggleSidebar)
+                                }
+                                Some(HitAction::JumpNextAttention) => {
+                                    needs_draw = true;
+                                    Some(Action::JumpNextAttention)
+                                }
+                                Some(HitAction::OpenCommandPalette) => {
+                                    router.command_input.clear();
+                                    router.focus = FocusMode::Command;
+                                    needs_draw = true;
+                                    Some(Action::OpenCommandPalette)
                                 }
                                 Some(HitAction::ReloadConfig) => {
                                     needs_draw = true;
@@ -802,11 +1107,268 @@ pub fn run_tui(runtime_dir: &Path, poimen_exe: &Path, ascii_only: bool) -> Resul
             };
 
             if let Some(action) = pending_action {
-                match action {
+                let active_cfg = current_cfg
+                    .as_ref()
+                    .map(|c| c.get().config.clone())
+                    .unwrap_or_default();
+
+                let resolved_action = match action {
+                    Action::SubmitCommand(raw) => match parse_command(&raw) {
+                        Ok(PaletteCommand::NewWorkspace) => Action::NewWorkspace,
+                        Ok(PaletteCommand::NewTab) => Action::NewTab,
+                        Ok(PaletteCommand::NextTab) => Action::NextTab,
+                        Ok(PaletteCommand::PrevTab) => Action::PrevTab,
+                        Ok(PaletteCommand::SplitVertical) => Action::SplitVertical,
+                        Ok(PaletteCommand::SplitHorizontal) => Action::SplitHorizontal,
+                        Ok(PaletteCommand::JumpNextAttention) => Action::JumpNextAttention,
+                        Ok(PaletteCommand::ToggleZoom) => Action::ToggleZoom,
+                        Ok(PaletteCommand::ToggleSidebar) => Action::ToggleSidebar,
+                        Ok(PaletteCommand::ReloadConfig) => Action::ReloadConfig,
+                        Ok(PaletteCommand::StopSession) => Action::StopSession,
+                        Ok(PaletteCommand::Detach) => Action::QuitDetach,
+                        Ok(PaletteCommand::Help) => {
+                            state.status_message = Some(
+                                ":ws new | :tabnew | :agent <name> [cmd] | :vs | :sp | :nb | :zoom | :reload | :q"
+                                    .to_string(),
+                            );
+                            Action::None
+                        }
+                        Ok(PaletteCommand::StartAgent {
+                            name,
+                            program,
+                            args,
+                        }) => {
+                            let ws = state
+                                .active_workspace
+                                .or_else(|| state.active_session().and_then(|s| s.workspace));
+                            let target_tab_res = match ws {
+                                Some(w) => match daemon
+                                    .call(RequestBody::CreateTab { workspace: w })
+                                {
+                                    Ok(ResponseBody::TabCreated { tab }) => Ok((w, tab)),
+                                    Ok(ResponseBody::Error { code, message }) => {
+                                        Err(format!("create tab failed ({code:?}): {message}"))
+                                    }
+                                    Ok(other) => Err(format!("unexpected tab reply: {other:?}")),
+                                    Err(e) => Err(e),
+                                },
+                                None => Err("no active workspace".to_string()),
+                            };
+                            match target_tab_res {
+                                Ok((w, tab)) => {
+                                    let prog = program.unwrap_or_else(default_shell);
+                                    match create_command_session(
+                                        &mut daemon,
+                                        prog,
+                                        args,
+                                        Some(w),
+                                        Some(tab),
+                                    ) {
+                                        Ok((sid, _, _, pane_opt)) => {
+                                            if let Some(pane) = pane_opt {
+                                                let _ = daemon.call(RequestBody::RegisterAgent {
+                                                    name: name.clone(),
+                                                    session: sid,
+                                                    workspace: w,
+                                                    pane,
+                                                    provider: None,
+                                                });
+                                            }
+                                            if let Ok(fresh) = load_sessions(
+                                                &mut daemon,
+                                                &runtime_dir,
+                                                &state.sessions,
+                                            ) {
+                                                state.sessions = fresh;
+                                                switch_to_tab(
+                                                    &mut state,
+                                                    &mut tab_layouts,
+                                                    tab,
+                                                    Some(sid),
+                                                );
+                                                router.focus = FocusMode::Pty;
+                                                state.status_message =
+                                                    Some(format!("started agent @{name} in {tab}"));
+                                            }
+                                        }
+                                        Err(e) => state.status_message = Some(e),
+                                    }
+                                }
+                                Err(e) => state.status_message = Some(e),
+                            }
+                            Action::None
+                        }
+                        Err(msg) => {
+                            state.status_message = Some(msg);
+                            Action::None
+                        }
+                    },
+                    other => other,
+                };
+
+                match resolved_action {
                     Action::None
                     | Action::PrefixChanged(_)
-                    | Action::FocusPty
-                    | Action::FocusNav => {}
+                    | Action::LeaderChanged
+                    | Action::OpenCommandPalette
+                    | Action::CancelCommand
+                    | Action::OpenFilter
+                    | Action::SubmitCommand(_) => {}
+                    Action::FilterUpdated(_) => {
+                        state.tree_selected = 0;
+                    }
+                    Action::FocusNav => {
+                        state.sidebar_open = true;
+                    }
+                    Action::FocusPty => {
+                        if state.has_topology() {
+                            let rows = state.tree_rows();
+                            if let Some(row) = rows.get(state.tree_selected).cloned() {
+                                match row {
+                                    TreeRow::Workspace { id, .. } => {
+                                        state.collapsed_workspaces.remove(&id);
+                                        if let Some(s) =
+                                            state.sessions.iter().find(|s| s.workspace == Some(id))
+                                        {
+                                            let sid = s.id;
+                                            focus_session_anywhere(
+                                                &mut state,
+                                                &mut tab_layouts,
+                                                sid,
+                                                &mut tracker,
+                                            );
+                                        }
+                                    }
+                                    TreeRow::Tab { id, .. } => {
+                                        switch_to_tab(&mut state, &mut tab_layouts, id, None);
+                                    }
+                                    TreeRow::Pane { session, .. } => {
+                                        focus_session_anywhere(
+                                            &mut state,
+                                            &mut tab_layouts,
+                                            session,
+                                            &mut tracker,
+                                        );
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    Action::TreeCollapse => {
+                        let rows = state.tree_rows();
+                        if let Some(row) = rows.get(state.tree_selected).cloned() {
+                            match row {
+                                TreeRow::Workspace { id, .. } => {
+                                    state.collapsed_workspaces.insert(id);
+                                }
+                                TreeRow::Tab { id, .. } => {
+                                    state.collapsed_tabs.insert(id);
+                                }
+                                TreeRow::Pane {
+                                    tab: Some(tab_id), ..
+                                } => {
+                                    state.collapsed_tabs.insert(tab_id);
+                                    let new_rows = state.tree_rows();
+                                    if let Some(pos) = new_rows.iter().position(
+                                        |r| matches!(r, TreeRow::Tab { id, .. } if *id == tab_id),
+                                    ) {
+                                        state.tree_selected = pos;
+                                    }
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                    Action::TreeExpandOrFocus => {
+                        let rows = state.tree_rows();
+                        if let Some(row) = rows.get(state.tree_selected).cloned() {
+                            match row {
+                                TreeRow::Workspace { id, collapsed, .. } => {
+                                    if collapsed {
+                                        state.collapsed_workspaces.remove(&id);
+                                    } else if let Some(s) =
+                                        state.sessions.iter().find(|s| s.workspace == Some(id))
+                                    {
+                                        let sid = s.id;
+                                        focus_session_anywhere(
+                                            &mut state,
+                                            &mut tab_layouts,
+                                            sid,
+                                            &mut tracker,
+                                        );
+                                        router.focus = FocusMode::Pty;
+                                    }
+                                }
+                                TreeRow::Tab { id, collapsed, .. } => {
+                                    if collapsed {
+                                        state.collapsed_tabs.remove(&id);
+                                    } else {
+                                        switch_to_tab(&mut state, &mut tab_layouts, id, None);
+                                        router.focus = FocusMode::Pty;
+                                    }
+                                }
+                                TreeRow::Pane { session, .. } => {
+                                    focus_session_anywhere(
+                                        &mut state,
+                                        &mut tab_layouts,
+                                        session,
+                                        &mut tracker,
+                                    );
+                                    router.focus = FocusMode::Pty;
+                                }
+                            }
+                        }
+                    }
+                    Action::TreeAdd => {
+                        let rows = state.tree_rows();
+                        match rows.get(state.tree_selected).cloned() {
+                            Some(TreeRow::Workspace { id, .. }) => {
+                                match create_new_tab_with_shell(&mut daemon, &active_cfg, id) {
+                                    Ok((sid, tab)) => {
+                                        if let Ok(fresh) = load_sessions(
+                                            &mut daemon,
+                                            &runtime_dir,
+                                            &state.sessions,
+                                        ) {
+                                            state.sessions = fresh;
+                                            switch_to_tab(
+                                                &mut state,
+                                                &mut tab_layouts,
+                                                tab,
+                                                Some(sid),
+                                            );
+                                            router.focus = FocusMode::Pty;
+                                            state.status_message = Some(format!("new tab {tab}"));
+                                        }
+                                    }
+                                    Err(e) => state.status_message = Some(e),
+                                }
+                            }
+                            _ => {
+                                let (ws, tab) = state
+                                    .active_session()
+                                    .map(|s| (s.workspace, s.tab))
+                                    .unwrap_or((state.active_workspace, state.active_tab));
+                                match create_shell_session(&mut daemon, &active_cfg, ws, tab) {
+                                    Ok((new_id, _, _, _)) => {
+                                        if let Ok(fresh) = load_sessions(
+                                            &mut daemon,
+                                            &runtime_dir,
+                                            &state.sessions,
+                                        ) {
+                                            state.sessions = fresh;
+                                            state.panes.split_focused(SplitAxis::Vertical, new_id);
+                                            sync_selected_to_focused(&mut state);
+                                            router.focus = FocusMode::Pty;
+                                            state.status_message =
+                                                Some(format!("added pane {new_id}"));
+                                        }
+                                    }
+                                    Err(e) => state.status_message = Some(e),
+                                }
+                            }
+                        }
+                    }
                     Action::SendPty(bytes) => {
                         if let Some(fid) = state.panes.focused()
                             && let Some(h) = holders.get_mut(&fid)
@@ -819,56 +1381,147 @@ pub fn run_tui(runtime_dir: &Path, poimen_exe: &Path, ascii_only: bool) -> Resul
                         }
                     }
                     Action::SelectNext => {
-                        if !state.sessions.is_empty() {
+                        if state.has_topology() && router.focus == FocusMode::Nav {
+                            let rows = state.tree_rows();
+                            if !rows.is_empty() {
+                                state.tree_selected = (state.tree_selected + 1) % rows.len();
+                            }
+                        } else if !state.sessions.is_empty() {
                             state.selected = (state.selected + 1) % state.sessions.len();
                             let sid = state.sessions[state.selected].id;
-                            state.panes.focus_session(sid);
+                            focus_session_anywhere(&mut state, &mut tab_layouts, sid, &mut tracker);
                         }
                     }
                     Action::SelectPrev => {
-                        if !state.sessions.is_empty() {
+                        if state.has_topology() && router.focus == FocusMode::Nav {
+                            let rows = state.tree_rows();
+                            if !rows.is_empty() {
+                                state.tree_selected = if state.tree_selected == 0 {
+                                    rows.len() - 1
+                                } else {
+                                    state.tree_selected - 1
+                                };
+                            }
+                        } else if !state.sessions.is_empty() {
                             state.selected = if state.selected == 0 {
                                 state.sessions.len() - 1
                             } else {
                                 state.selected - 1
                             };
                             let sid = state.sessions[state.selected].id;
-                            state.panes.focus_session(sid);
+                            focus_session_anywhere(&mut state, &mut tab_layouts, sid, &mut tracker);
                         }
                     }
                     Action::ToggleSidebar => {
                         state.sidebar_open = !state.sidebar_open;
                     }
-                    Action::NewSession => {
-                        let active_cfg = current_cfg
-                            .as_ref()
-                            .map(|c| c.get().config.clone())
-                            .unwrap_or_default();
-                        match create_shell_session(&mut daemon, &active_cfg, None, None) {
-                            Ok(new_id) => {
-                                if let Ok(fresh) = load_sessions(&mut daemon, &runtime_dir) {
+                    Action::NewSession | Action::NewTab => {
+                        let ws = state
+                            .active_workspace
+                            .or_else(|| state.active_session().and_then(|s| s.workspace));
+                        let created = match ws {
+                            Some(w) => create_new_tab_with_shell(&mut daemon, &active_cfg, w)
+                                .map(|(sid, tab)| (sid, Some(tab))),
+                            None => create_shell_session(&mut daemon, &active_cfg, None, None)
+                                .map(|(sid, _, tab, _)| (sid, tab)),
+                        };
+                        match created {
+                            Ok((new_id, tab_opt)) => {
+                                if let Ok(fresh) =
+                                    load_sessions(&mut daemon, &runtime_dir, &state.sessions)
+                                {
                                     state.sessions = fresh;
-                                    state.panes.focus_session(new_id);
-                                    sync_selected_to_focused(&mut state);
+                                    if let Some(tab) = tab_opt {
+                                        switch_to_tab(
+                                            &mut state,
+                                            &mut tab_layouts,
+                                            tab,
+                                            Some(new_id),
+                                        );
+                                        state.status_message = Some(format!("new tab {tab}"));
+                                    } else {
+                                        state.panes.focus_session(new_id);
+                                        sync_selected_to_focused(&mut state);
+                                        state.status_message = Some(format!("started {new_id}"));
+                                    }
                                     router.focus = FocusMode::Pty;
-                                    state.status_message = Some(format!("started {new_id}"));
                                 }
                             }
                             Err(e) => state.status_message = Some(e),
                         }
                     }
+                    Action::NewWorkspace => {
+                        match create_new_workspace_with_shell(&mut daemon, &active_cfg) {
+                            Ok((sid, ws, tab)) => {
+                                if let Ok(fresh) =
+                                    load_sessions(&mut daemon, &runtime_dir, &state.sessions)
+                                {
+                                    state.sessions = fresh;
+                                    switch_to_tab(&mut state, &mut tab_layouts, tab, Some(sid));
+                                    router.focus = FocusMode::Pty;
+                                    state.status_message =
+                                        Some(format!("new workspace {ws} ({tab})"));
+                                }
+                            }
+                            Err(e) => state.status_message = Some(e),
+                        }
+                    }
+                    Action::NextTab => {
+                        let tabs = build_tab_bar(
+                            &state.sessions,
+                            state.active_workspace,
+                            state.active_tab,
+                        );
+                        if tabs.len() > 1 {
+                            let cur = tabs.iter().position(|t| t.is_active).unwrap_or(0);
+                            let next = tabs[(cur + 1) % tabs.len()].id;
+                            switch_to_tab(&mut state, &mut tab_layouts, next, None);
+                            router.focus = FocusMode::Pty;
+                        }
+                    }
+                    Action::PrevTab => {
+                        let tabs = build_tab_bar(
+                            &state.sessions,
+                            state.active_workspace,
+                            state.active_tab,
+                        );
+                        if tabs.len() > 1 {
+                            let cur = tabs.iter().position(|t| t.is_active).unwrap_or(0);
+                            let prev = tabs[(cur + tabs.len() - 1) % tabs.len()].id;
+                            switch_to_tab(&mut state, &mut tab_layouts, prev, None);
+                            router.focus = FocusMode::Pty;
+                        }
+                    }
+                    Action::SelectTabIndex(idx) => {
+                        let tabs = build_tab_bar(
+                            &state.sessions,
+                            state.active_workspace,
+                            state.active_tab,
+                        );
+                        if let Some(target) = tabs.get(idx) {
+                            switch_to_tab(&mut state, &mut tab_layouts, target.id, None);
+                            router.focus = FocusMode::Pty;
+                        }
+                    }
+                    Action::JumpNextAttention => {
+                        if let Some(sid) = tracker.next_attention_session(state.panes.focused()) {
+                            focus_session_anywhere(&mut state, &mut tab_layouts, sid, &mut tracker);
+                            router.focus = FocusMode::Pty;
+                            state.status_message = Some(format!("jumped to attention {sid}"));
+                        } else {
+                            state.status_message = Some("no blocked/attention agents".to_string());
+                        }
+                    }
                     Action::SplitVertical => {
-                        let active_cfg = current_cfg
-                            .as_ref()
-                            .map(|c| c.get().config.clone())
-                            .unwrap_or_default();
                         let (ws, tab) = state
                             .active_session()
                             .map(|s| (s.workspace, s.tab))
-                            .unwrap_or((None, None));
+                            .unwrap_or((state.active_workspace, state.active_tab));
                         match create_shell_session(&mut daemon, &active_cfg, ws, tab) {
-                            Ok(new_id) => {
-                                if let Ok(fresh) = load_sessions(&mut daemon, &runtime_dir) {
+                            Ok((new_id, _, _, _)) => {
+                                if let Ok(fresh) =
+                                    load_sessions(&mut daemon, &runtime_dir, &state.sessions)
+                                {
                                     state.sessions = fresh;
                                     state.panes.split_focused(SplitAxis::Vertical, new_id);
                                     sync_selected_to_focused(&mut state);
@@ -881,17 +1534,15 @@ pub fn run_tui(runtime_dir: &Path, poimen_exe: &Path, ascii_only: bool) -> Resul
                         }
                     }
                     Action::SplitHorizontal => {
-                        let active_cfg = current_cfg
-                            .as_ref()
-                            .map(|c| c.get().config.clone())
-                            .unwrap_or_default();
                         let (ws, tab) = state
                             .active_session()
                             .map(|s| (s.workspace, s.tab))
-                            .unwrap_or((None, None));
+                            .unwrap_or((state.active_workspace, state.active_tab));
                         match create_shell_session(&mut daemon, &active_cfg, ws, tab) {
-                            Ok(new_id) => {
-                                if let Ok(fresh) = load_sessions(&mut daemon, &runtime_dir) {
+                            Ok((new_id, _, _, _)) => {
+                                if let Ok(fresh) =
+                                    load_sessions(&mut daemon, &runtime_dir, &state.sessions)
+                                {
                                     state.sessions = fresh;
                                     state.panes.split_focused(SplitAxis::Horizontal, new_id);
                                     sync_selected_to_focused(&mut state);
@@ -962,14 +1613,28 @@ pub fn run_tui(runtime_dir: &Path, poimen_exe: &Path, ascii_only: bool) -> Resul
                             last_pane_sizes.remove(&id);
                             dirty_panes.remove(&id);
                             state.panes.remove_session(id);
+                            for layout in tab_layouts.values_mut() {
+                                layout.remove_session(id);
+                            }
                             let _ = daemon.call(RequestBody::Stop { session: id });
                             thread::sleep(Duration::from_millis(60));
-                            if let Ok(fresh) = load_sessions(&mut daemon, &runtime_dir) {
+                            if let Ok(fresh) =
+                                load_sessions(&mut daemon, &runtime_dir, &state.sessions)
+                            {
                                 state.sessions = fresh;
                                 if state.panes.pane_count() == 0
-                                    && let Some(first) = state.sessions.first()
+                                    && let Some(first) = state.sessions.first().cloned()
                                 {
-                                    state.panes = PaneLayout::single(first.id);
+                                    if let Some(tab) = first.tab {
+                                        switch_to_tab(
+                                            &mut state,
+                                            &mut tab_layouts,
+                                            tab,
+                                            Some(first.id),
+                                        );
+                                    } else {
+                                        state.panes = PaneLayout::single(first.id);
+                                    }
                                 }
                                 sync_selected_to_focused(&mut state);
                             }

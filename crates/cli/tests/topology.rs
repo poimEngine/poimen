@@ -202,6 +202,27 @@ fn injected_poimen_env_matches_daemon_cannot_be_spoofed_and_ids_are_never_reused
     assert_ne!(pane3, &pane2, "sibling pane must get a fresh pane id");
     assert_ne!(pane3, "w1:p1", "sibling pane must never reuse closed id");
 
+    // 5. Explicitly allocate a new workspace and new tab via JSON CLI.
+    let ws_new = poimen(&runtime, &["workspace", "new"]);
+    assert!(
+        ws_new.status.success(),
+        "workspace new failed: {}",
+        String::from_utf8_lossy(&ws_new.stderr)
+    );
+    let ws_new_json: serde_json::Value = serde_json::from_slice(&ws_new.stdout).unwrap();
+    let new_ws = ws_new_json["workspace"].as_str().unwrap().to_string();
+    assert_ne!(new_ws, ws2);
+
+    let tab_new = poimen(&runtime, &["tab", "new", "--workspace", &new_ws]);
+    assert!(
+        tab_new.status.success(),
+        "tab new failed: {}",
+        String::from_utf8_lossy(&tab_new.stderr)
+    );
+    let tab_new_json: serde_json::Value = serde_json::from_slice(&tab_new.stdout).unwrap();
+    let new_tab = tab_new_json["tab"].as_str().unwrap().to_string();
+    assert!(new_tab.starts_with(&format!("{new_ws}:t")));
+
     // Clean up sessions and daemon.
     let _ = poimen(&runtime, &["stop", "s2"]);
     let _ = poimen(&runtime, &["stop", "s3"]);

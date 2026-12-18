@@ -1,0 +1,397 @@
+use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+use poimen_config::{KeymapConfig, ThemeConfig, TuiConfig};
+use poimen_domain::session::SessionId;
+use poimen_domain::topology::{TabId, WorkspaceId};
+use poimen_protocol::StateInfo;
+use poimen_protocol::holder::{ScreenColor, ScreenRow, ScreenRun, ScreenSnapshot};
+use poimen_tui::activity::{ActivityTracker, AgentActivity, looks_blocked_prompt};
+use poimen_tui::commands::{PaletteCommand, parse_command};
+use poimen_tui::focus::{Action, FocusMode, InputRouter};
+use poimen_tui::layout::{HitAction, LayoutMetrics, SessionSummary, ViewState, render_with_layout};
+use poimen_tui::split::PaneLayout;
+use poimen_tui::workspace_tree::{TreeRow, build_agents_panel};
+use ratatui::Terminal;
+use ratatui::backend::TestBackend;
+use std::collections::{BTreeMap, BTreeSet};
+use std::time::{Duration, Instant};
+
+fn key(code: KeyCode, modifiers: KeyModifiers) -> KeyEvent {
+    KeyEvent::new(code, modifiers)
+}
+
+fn snap(line: &str, offset: u64) -> ScreenSnapshot {
+    ScreenSnapshot {
+        seq: 1,
+        output_offset: offset,
+        rows: 10,
+        cols: 40,
+        cursor_row: 0,
+        cursor_col: 0,
+        cursor_visible: true,
+        alt_screen: false,
+        mouse_reporting: false,
+        mouse_sgr: false,
+        lines: vec![ScreenRow {
+            runs: vec![ScreenRun {
+                text: line.to_string(),
+                fg: ScreenColor::Default,
+                bg: ScreenColor::Default,
+                flags: 0,
+            }],
+        }],
+    }
+}
+
+fn multi_workspace_state() -> (ViewState, WorkspaceId, WorkspaceId, TabId, TabId, TabId) {
+    let w1 = WorkspaceId::new(1);
+    let w2 = WorkspaceId::new(2);
+    let t1 = TabId::new(w1, 1);
+    let t2 = TabId::new(w1, 2);
+    let t3 = TabId::new(w2, 3);
+
+    let s1 = SessionId::new(1);
+    let s2 = SessionId::new(2);
+    let s3 = SessionId::new(3);
+
+    let mut screens = BTreeMap::new();
+    screens.insert(s1, snap("lead running...", 120));
+    screens.insert(s2, snap("Approve command? [y/N]", 240));
+    screens.insert(s3, snap("$ ", 50));
+
+    let mut unseen = BTreeSet::new();
+    unseen.insert(s2);
+
+    let state = ViewState {
+        host_label: "apolo".to_string(),
+        sessions: vec![
+            SessionSummary {
+                id: s1,
+                state: StateInfo::Running,
+                attached_clients: 1,
+                child_pid: Some(1001),
+                workspace: Some(w1),
+                tab: Some(t1),
+                pane_id: Some("w1:p1".to_string()),
+                memory_bytes: Some(16 * 1024 * 1024),
+                agent_name: Some("lead".to_string()),
+                agent_provider: Some("claude".to_string()),
+                activity: AgentActivity::Working,
+            },
+            SessionSummary {
+                id: s2,
+                state: StateInfo::Running,
+                attached_clients: 0,
+                child_pid: Some(1002),
+                workspace: Some(w1),
+                tab: Some(t2),
+                pane_id: Some("w1:p2".to_string()),
+                memory_bytes: Some(24 * 1024 * 1024),
+                agent_name: Some("worker-1".to_string()),
+                agent_provider: Some("codex".to_string()),
+                activity: AgentActivity::Blocked,
+            },
+            SessionSummary {
+                id: s3,
+                state: StateInfo::Running,
+                attached_clients: 0,
+                child_pid: Some(1003),
+                workspace: Some(w2),
+                tab: Some(t3),
+                pane_id: Some("w2:p3".to_string()),
+                memory_bytes: Some(10 * 1024 * 1024),
+                agent_name: Some("reviewer".to_string()),
+                agent_provider: None,
+                activity: AgentActivity::Idle,
+            },
+        ],
+        selected: 0,
+        panes: PaneLayout::single(s1),
+        focus: FocusMode::Nav,
+        prefix_armed: false,
+        sidebar_open: true,
+        screens,
+        status_message: None,
+        ascii_only: false,
+        tui: TuiConfig::default(),
+        theme: ThemeConfig::default(),
+        keymap: KeymapConfig::default(),
+        active_workspace: Some(w1),
+        active_tab: Some(t1),
+        tree_selected: 0,
+        collapsed_workspaces: BTreeSet::new(),
+        collapsed_tabs: BTreeSet::new(),
+        unseen_attention: unseen,
+        leader_seq: String::new(),
+        command_input: String::new(),
+        filter_input: String::new(),
+    };
+    (state, w1, w2, t1, t2, t3)
+}
+
+fn render_metrics(state: &ViewState, width: u16, height: u16) -> (LayoutMetrics, String) {
+    let backend = TestBackend::new(width, height);
+    let mut terminal = Terminal::new(backend).unwrap();
+    let mut metrics = LayoutMetrics::default();
+    terminal
+        .draw(|f| {
+            metrics = render_with_layout(f, state);
+        })
+        .unwrap();
+    let buf = terminal.backend().buffer();
+    let mut out = String::new();
+    for y in 0..height {
+        for x in 0..width {
+            out.push_str(buf[(x, y)].symbol());
+        }
+        out.push('\n');
+    }
+    (metrics, out)
+}
+
+#[test]
+fn renders_clickable_tab_bar_neotree_workspaces_and_herdr_agents_panel() {
+    let (mut state, w1, _w2, t1, t2, _t3) = multi_workspace_state();
+    let (metrics, rendered) = render_metrics(&state, 140, 36);
+
+    // Tab bar for active workspace w1 shows both tabs plus [+Tab] and [+WS].
+    assert!(rendered.contains("[w1]"), "{rendered}");
+    assert!(rendered.contains("1:t1:lead*"), "{rendered}");
+    assert!(rendered.contains("2:t2:worker-1!"), "{rendered}");
+    assert!(rendered.contains("[+Tab]"), "{rendered}");
+    assert!(rendered.contains("[+WS]"), "{rendered}");
+    assert!(rendered.contains("Workspaces"), "{rendered}");
+    assert!(rendered.contains("Agents (2/3)"), "{rendered}");
+    assert!(rendered.contains("!1"), "{rendered}");
+
+    // Clicking tab 2 in the top tab bar selects tab t2.
+    let tab2_region = metrics
+        .regions
+        .iter()
+        .find(|r| r.action == HitAction::SelectTab(t2) && r.rect.y == 1)
+        .expect("tab 2 hit region on row 1");
+    assert_eq!(
+        metrics.hit_test(tab2_region.rect.x + 1, tab2_region.rect.y),
+        Some(HitAction::SelectTab(t2))
+    );
+
+    // Clicking [+Tab] and [+WS] hit NewTab and NewWorkspace.
+    assert!(
+        metrics
+            .regions
+            .iter()
+            .any(|r| r.action == HitAction::NewTab && r.rect.y == 1)
+    );
+    assert!(
+        metrics
+            .regions
+            .iter()
+            .any(|r| r.action == HitAction::NewWorkspace && r.rect.y == 1)
+    );
+
+    // Clicking workspace row w1 toggles collapse; clicking agent row focuses that agent.
+    assert!(
+        metrics
+            .regions
+            .iter()
+            .any(|r| r.action == HitAction::ToggleWorkspace(w1))
+    );
+    assert!(
+        metrics
+            .regions
+            .iter()
+            .any(|r| r.action == HitAction::FocusAgent(SessionId::new(2)))
+    );
+    assert!(
+        metrics
+            .regions
+            .iter()
+            .any(|r| r.action == HitAction::JumpNextAttention)
+    );
+
+    // Agents panel sorts Blocked before Working before Idle.
+    let panel = build_agents_panel(
+        &state.sessions,
+        Some(SessionId::new(1)),
+        &state.unseen_attention,
+    );
+    assert_eq!(panel[0].display_name, "worker-1");
+    assert_eq!(panel[0].activity, AgentActivity::Blocked);
+    assert_eq!(panel[1].display_name, "lead");
+    assert_eq!(panel[1].activity, AgentActivity::Working);
+    assert_eq!(panel[2].display_name, "reviewer");
+    assert_eq!(panel[2].activity, AgentActivity::Idle);
+
+    // Collapsing workspace w1 hides its child tabs t1/t2 from the Neo-tree rows.
+    state.collapsed_workspaces.insert(w1);
+    let collapsed_rows = state.tree_rows();
+    assert!(
+        !collapsed_rows
+            .iter()
+            .any(|r| matches!(r, TreeRow::Tab { id, .. } if *id == t1))
+    );
+
+    // Filter `/` narrows tree rows to matching agent/workspace even when collapsed.
+    state.filter_input = "worker".to_string();
+    let filtered = state.tree_rows();
+    assert!(
+        filtered
+            .iter()
+            .any(|r| matches!(r, TreeRow::Pane { agent_name: Some(n), .. } if n == "worker-1"))
+    );
+    assert!(
+        !filtered
+            .iter()
+            .any(|r| matches!(r, TreeRow::Pane { agent_name: Some(n), .. } if n == "reviewer"))
+    );
+}
+
+#[test]
+fn lazyvim_leader_neotree_keys_and_command_palette_work_cleanly() {
+    let mut router = InputRouter::default();
+
+    // Ctrl-b e opens Neo-tree sidebar (NAV).
+    router.handle_key(key(KeyCode::Char('b'), KeyModifiers::CONTROL));
+    assert_eq!(
+        router.handle_key(key(KeyCode::Char('e'), KeyModifiers::NONE)),
+        Action::FocusNav
+    );
+    assert_eq!(router.focus, FocusMode::Nav);
+
+    // Neo-tree navigation keys: h collapse, l expand/focus, a add, W new workspace, H/L tabs, 2 tab index.
+    assert_eq!(
+        router.handle_key(key(KeyCode::Char('h'), KeyModifiers::NONE)),
+        Action::TreeCollapse
+    );
+    assert_eq!(
+        router.handle_key(key(KeyCode::Char('l'), KeyModifiers::NONE)),
+        Action::TreeExpandOrFocus
+    );
+    assert_eq!(
+        router.handle_key(key(KeyCode::Char('a'), KeyModifiers::NONE)),
+        Action::TreeAdd
+    );
+    assert_eq!(
+        router.handle_key(key(KeyCode::Char('W'), KeyModifiers::SHIFT)),
+        Action::NewWorkspace
+    );
+    assert_eq!(
+        router.handle_key(key(KeyCode::Char('L'), KeyModifiers::SHIFT)),
+        Action::NextTab
+    );
+    assert_eq!(
+        router.handle_key(key(KeyCode::Char('2'), KeyModifiers::NONE)),
+        Action::SelectTabIndex(1)
+    );
+
+    // LazyVim <Space> leader chords in NAV mode.
+    assert_eq!(
+        router.handle_key(key(KeyCode::Char(' '), KeyModifiers::NONE)),
+        Action::LeaderChanged
+    );
+    assert_eq!(
+        router.handle_key(key(KeyCode::Char('t'), KeyModifiers::NONE)),
+        Action::LeaderChanged
+    );
+    assert_eq!(
+        router.handle_key(key(KeyCode::Char('n'), KeyModifiers::NONE)),
+        Action::NewTab
+    );
+
+    router.handle_key(key(KeyCode::Char(' '), KeyModifiers::NONE));
+    router.handle_key(key(KeyCode::Char('w'), KeyModifiers::NONE));
+    assert_eq!(
+        router.handle_key(key(KeyCode::Char('v'), KeyModifiers::NONE)),
+        Action::SplitVertical
+    );
+    assert_eq!(router.focus, FocusMode::Pty);
+
+    // Ctrl-b : opens LazyVim command palette and submits `:agent worker-2 cargo test`.
+    router.handle_key(key(KeyCode::Char('b'), KeyModifiers::CONTROL));
+    assert_eq!(
+        router.handle_key(key(KeyCode::Char(':'), KeyModifiers::NONE)),
+        Action::OpenCommandPalette
+    );
+    for ch in "agent worker-2 cargo test".chars() {
+        router.handle_key(key(KeyCode::Char(ch), KeyModifiers::NONE));
+    }
+    let submitted = router.handle_key(key(KeyCode::Enter, KeyModifiers::NONE));
+    assert_eq!(
+        submitted,
+        Action::SubmitCommand("agent worker-2 cargo test".to_string())
+    );
+    assert_eq!(router.focus, FocusMode::Pty);
+
+    // Verify command parser coverage.
+    assert_eq!(
+        parse_command("agent worker-2 cargo test").unwrap(),
+        PaletteCommand::StartAgent {
+            name: "worker-2".to_string(),
+            program: Some("cargo".to_string()),
+            args: vec!["test".to_string()],
+        }
+    );
+    assert_eq!(
+        parse_command("ws new").unwrap(),
+        PaletteCommand::NewWorkspace
+    );
+    assert_eq!(parse_command("tabnew").unwrap(), PaletteCommand::NewTab);
+    assert_eq!(parse_command("vs").unwrap(), PaletteCommand::SplitVertical);
+    assert_eq!(
+        parse_command("sp").unwrap(),
+        PaletteCommand::SplitHorizontal
+    );
+    assert_eq!(
+        parse_command("nb").unwrap(),
+        PaletteCommand::JumpNextAttention
+    );
+    assert_eq!(parse_command("q").unwrap(), PaletteCommand::Detach);
+    assert!(parse_command("bogus").is_err());
+}
+
+#[test]
+fn activity_tracker_detects_working_blocked_and_unseen_attention() {
+    let mut tracker = ActivityTracker::default();
+    let s1 = SessionId::new(1);
+    let t0 = Instant::now();
+
+    let sc1 = snap("$ ", 10);
+    assert_eq!(
+        tracker.observe(s1, &StateInfo::Running, Some(&sc1), false, false, t0),
+        AgentActivity::Idle
+    );
+
+    // Output offset increases -> Working.
+    let sc2 = snap("compiling...", 250);
+    assert_eq!(
+        tracker.observe(
+            s1,
+            &StateInfo::Running,
+            Some(&sc2),
+            false,
+            false,
+            t0 + Duration::from_millis(500),
+        ),
+        AgentActivity::Working
+    );
+
+    // Approval prompt detected -> Blocked + unseen attention badge.
+    let sc3 = snap("Do you want to proceed? [y/N]", 300);
+    assert!(looks_blocked_prompt(&sc3));
+    assert_eq!(
+        tracker.observe(
+            s1,
+            &StateInfo::Running,
+            Some(&sc3),
+            false,
+            false,
+            t0 + Duration::from_secs(1),
+        ),
+        AgentActivity::Blocked
+    );
+    assert_eq!(tracker.unseen_count(), 1);
+    assert_eq!(tracker.next_attention_session(None), Some(s1));
+
+    // Focusing the blocked session clears its unseen badge.
+    tracker.mark_seen(s1);
+    assert_eq!(tracker.unseen_count(), 0);
+}

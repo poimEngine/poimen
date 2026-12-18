@@ -3,6 +3,7 @@ use poimen_config::{KeymapConfig, ThemeConfig, TuiConfig};
 use poimen_domain::session::SessionId;
 use poimen_protocol::StateInfo;
 use poimen_protocol::holder::{ScreenColor, ScreenRow, ScreenRun, ScreenSnapshot};
+use poimen_tui::activity::AgentActivity;
 use poimen_tui::focus::{Action, FocusMode, InputRouter};
 use poimen_tui::layout::{SessionSummary, ViewState, render};
 use poimen_tui::split::{PaneLayout, SplitAxis};
@@ -129,6 +130,9 @@ fn multi_pane_layout_and_zoom_render_cleanly_at_80x24_and_140x40() {
                 tab: None,
                 pane_id: Some("w1:p1".to_string()),
                 memory_bytes: None,
+                agent_name: None,
+                agent_provider: None,
+                activity: AgentActivity::Idle,
             },
             SessionSummary {
                 id: s2,
@@ -139,6 +143,9 @@ fn multi_pane_layout_and_zoom_render_cleanly_at_80x24_and_140x40() {
                 tab: None,
                 pane_id: Some("w1:p2".to_string()),
                 memory_bytes: None,
+                agent_name: None,
+                agent_provider: None,
+                activity: AgentActivity::Idle,
             },
         ],
         selected: 1,
@@ -152,6 +159,15 @@ fn multi_pane_layout_and_zoom_render_cleanly_at_80x24_and_140x40() {
         tui: TuiConfig::default(),
         theme: ThemeConfig::default(),
         keymap: KeymapConfig::default(),
+        active_workspace: None,
+        active_tab: None,
+        tree_selected: 0,
+        collapsed_workspaces: Default::default(),
+        collapsed_tabs: Default::default(),
+        unseen_attention: Default::default(),
+        leader_seq: String::new(),
+        command_input: String::new(),
+        filter_input: String::new(),
     };
 
     for (w, h) in [(80, 24), (140, 40)] {

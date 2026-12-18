@@ -64,6 +64,31 @@ Al abrir `poimen tui`:
 - **`PREFIX` (`Ctrl-b`):** arma un comando de control de Poimen.
 - **`NAV` (`Ctrl-b Tab`):** navega por la lista de sesiones del sidebar con el teclado (`Enter` vuelve a `PTY`).
 
+### Workspaces, múltiples Tabs, barra Neo-tree y panel de Agentes (estilo Herdr + LazyVim)
+Cuando hay sesiones con topología (`w1`/`w2`, `t1`/`t2`), la TUI muestra:
+- **Barra de Tabs superior (por workspace activo):** `[w1]  1:t1:lead*  2:t2:worker-1!  [+Tab]  [+WS]` — cada tab conserva su propio árbol de splits independiente; haz clic en cualquier tab, en `[+Tab]` o en `[+WS]`.
+- **Explorador `Workspaces` (estilo Neo-tree):** árbol colapsable `Workspace → Tab → Pane` en la parte superior del sidebar (`▸`/`▾`), filtrable en vivo con `/`.
+- **Panel `Agents` (estilo Herdr):** lista en tiempo real en la parte inferior del sidebar ordenada por prioridad (`! blocked`, `● working`, `○ idle`, `✓ done`) con badge de atención no vista (`!N`) en la barra superior; haz clic en cualquier agente o pulsa `Ctrl-b !` para saltar directo a su workspace/tab/pane.
+
+### Comandos estilo LazyVim y Neo-tree
+- **Entrar al explorador Neo-tree (`NAV`):** `Ctrl-b e` o `Ctrl-b Tab` (o clic en el sidebar / pastilla de modo).
+- **Dentro de `NAV` (teclas Neo-tree):**
+  - `j` / `k` (o `↑` / `↓`): moverse por el árbol de workspaces, tabs y panes.
+  - `l` / `→` / `Enter`: expandir nodo o enfocar el tab/pane y volver a `PTY`.
+  - `h` / `←`: colapsar el workspace o tab seleccionado.
+  - `a`: añadir hijo (sobre un workspace crea un **Tab** nuevo; sobre un tab/pane añade un **split**).
+  - `W` / `t`: crear un **Workspace** nuevo (`w2`, …) o un **Tab** nuevo en el workspace actual.
+  - `v` / `s`: split vertical / horizontal · `d` / `x`: cerrar sesión · `/` filtrar en vivo.
+  - `H` / `L` (o `[` / `]`): tab anterior / siguiente · `1`..`9`: ir directo al tab `1..9` · `!`: saltar al siguiente agente bloqueado.
+- **Acordes `<Space>` estilo LazyVim (en modo `NAV`):**
+  - `Space e` → alternar explorador lateral
+  - `Space w v` / `Space w s` / `Space w w` / `Space w z` / `Space w n` → split vertical, horizontal, siguiente pane, zoom, nuevo workspace
+  - `Space t n` / `Space t l` / `Space t h` → nuevo tab, tab siguiente, tab anterior
+  - `Space a n` → saltar al siguiente agente que requiere atención (`blocked`/`done`)
+  - `Space c r` → recargar configuración
+- **Paleta de comandos `:` estilo Vim/LazyVim** (`Ctrl-b :` desde `PTY`, `:` desde `NAV`, o clic en `[: cmd]`):
+  - `:ws new` · `:tabnew` · `:agent <nombre> [comando]` (crea tab dedicado y registra el agente en el panel `Agents`) · `:vs` / `:sp` · `:nb` (siguiente bloqueado) · `:zoom` · `:neotree` · `:reload` · `:stop` · `:q` (detach) · `:help`.
+
 ### Uso con ratón (elementos clickeables, activado por defecto)
 Toda la interfaz de `poimen tui` se puede manejar tanto con teclado como con **ratón** (`tui.mouse = true` por defecto):
 - **Sidebar (`Sessions`):** haz clic en cualquier sesión para seleccionarla y enfocarla en modo `PTY`, clic en `[+ New session]` para abrir una nueva, o usa la rueda del ratón sobre el sidebar para recorrer sesiones.
@@ -76,6 +101,12 @@ Toda la interfaz de `poimen tui` se puede manejar tanto con teclado como con **r
 
 | Atajo | Acción |
 |---|---|
+| `Ctrl-b e` / `Ctrl-b Tab` | Abrir y enfocar el explorador Neo-tree (`NAV`) |
+| `Ctrl-b :` | Abrir la paleta de comandos `:` estilo LazyVim/Vim |
+| `Ctrl-b W` / `Ctrl-b t` | Crear un nuevo **Workspace** / nuevo **Tab** en el workspace actual |
+| `Ctrl-b [` / `Ctrl-b ]` (`H`/`L`) | Cambiar al tab anterior / siguiente del workspace actual |
+| `Ctrl-b 1..9` | Saltar directamente al tab `1..9` del workspace actual |
+| `Ctrl-b !` | Saltar al siguiente agente `blocked`/`done` que requiere atención |
 | `Ctrl-b v` | Dividir el pane actual **verticalmente** (lado a lado) |
 | `Ctrl-b s` | Dividir el pane actual **horizontalmente** (arriba/abajo) |
 | `Ctrl-b o` | Rotar el foco al siguiente pane visible |
@@ -215,9 +246,11 @@ Todos los subcomandos bajo `workspace`, `tab`, `pane` y `agent` siguen un contra
 
 ### Comandos de `workspace`, `tab` y `pane`
 ```bash
-# Explorar topología
+# Explorar y crear topología
 poimen workspace list
+poimen workspace new
 poimen tab list --workspace w1
+poimen tab new --workspace w1
 poimen pane list --workspace w1
 
 # Dividir sin robar el foco
@@ -320,5 +353,6 @@ chmod 600 ~/.config/poimen/config.toml ~/.config/poimen/init.lua 2>/dev/null || 
 
 | Fecha | Issues / PRs | Cambios reflejados en este manual |
 |---|---|---|
+| 2026-12-19 | Issue #116 (Workspaces, Tabs, Neo-tree y LazyVim) | API `CreateWorkspace`/`CreateTab` (`poimen workspace new`, `poimen tab new`), barra superior de Tabs independiente por workspace con layouts por tab, sidebar dividido en explorador Neo-tree (`Workspaces`) + panel en vivo `Agents` estilo Herdr (`working`/`blocked`/`idle`/`done`, badge `!N`), acordes `<Space>` estilo LazyVim, teclas Neo-tree (`j/k/h/l/a/v/s/W/t/H/L/1..9//`) y paleta de comandos `:` (`:ws new`, `:tabnew`, `:agent <name>`, `:vs`, `:sp`, `:nb`, `:zoom`, `:reload`, `:q`). |
 | 2026-12-19 | Issue #114 (TUI clickeable) | Soporte de ratón clickeable en `poimen tui`: selección/rueda en sidebar, foco por clic en panes divididos, barra superior (`PTY`/`NAV`, zoom) y barra inferior de botones (`[+New]`, `[|Split]`, `[-Split]`, `[Pane]`, `[Zoom]`, `[Side]`, `[Reload]`, `[Detach]`), reenvío SGR/X10 a apps internas con reporte de ratón y opción `tui.mouse` en TOML/Lua. |
 | 2026-12-19 | Base completa hasta `b012d8f` (PR #82–#112; `poimen-lowmem` PR #1; `poimen-bench` PR #1) | Primera edición integral del manual vivo: TUI multi-pane + `mem:`, configuración TOML+Lua y `config check`/`explain`, CLI de sesiones, topología `POIMEN_*`, CLI JSON `workspace`/`tab`/`pane`/`agent`, bus durable y `waits`, `lowmem`/cgroup v2/`poimen-bench` y solución de problemas. |

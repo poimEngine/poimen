@@ -1,4 +1,4 @@
-//! Focus routing and configurable tmux-style prefix handling for the interactive TUI.
+//! Focus routing, configurable tmux-style prefix, Neo-tree navigation, and LazyVim leader/command handling.
 
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use poimen_config::KeymapConfig;
@@ -7,21 +7,40 @@ use poimen_config::KeymapConfig;
 pub enum FocusMode {
     /// Keyboard input goes directly to the active shell (including `Ctrl+C`).
     Pty,
-    /// Keyboard input navigates the session sidebar.
+    /// Neo-tree / LazyVim navigation inside the Workspace & Agents sidebar.
     Nav,
+    /// LazyVim / Vim `:` command bar input.
+    Command,
+    /// Neo-tree `/` live tree filter input.
+    Filter,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Action {
     None,
     PrefixChanged(bool),
+    LeaderChanged,
     SendPty(Vec<u8>),
     FocusPty,
     FocusNav,
+    OpenCommandPalette,
+    SubmitCommand(String),
+    CancelCommand,
+    OpenFilter,
+    FilterUpdated(String),
     SelectNext,
     SelectPrev,
+    TreeCollapse,
+    TreeExpandOrFocus,
+    TreeAdd,
     ToggleSidebar,
     NewSession,
+    NewWorkspace,
+    NewTab,
+    NextTab,
+    PrevTab,
+    SelectTabIndex(usize),
+    JumpNextAttention,
     StopSession,
     SplitVertical,
     SplitHorizontal,
@@ -35,6 +54,12 @@ pub enum Action {
 pub struct InputRouter {
     pub focus: FocusMode,
     pub prefix_armed: bool,
+    /// Pending LazyVim `<Space>` leader sequence while in `NAV` mode (e.g. `""`, `" "`, `" w"`).
+    pub leader_seq: String,
+    /// Current `:` command input buffer when `focus == FocusMode::Command`.
+    pub command_input: String,
+    /// Current `/` filter buffer when `focus == FocusMode::Filter` (persisted until cleared).
+    pub filter_input: String,
     keymap: KeymapConfig,
 }
 
@@ -49,6 +74,9 @@ impl InputRouter {
         Self {
             focus: FocusMode::Pty,
             prefix_armed: false,
+            leader_seq: String::new(),
+            command_input: String::new(),
+            filter_input: String::new(),
             keymap,
         }
     }
@@ -56,10 +84,15 @@ impl InputRouter {
     pub fn set_keymap(&mut self, keymap: KeymapConfig) {
         self.keymap = keymap;
         self.prefix_armed = false;
+        self.leader_seq.clear();
     }
 
     pub fn keymap(&self) -> &KeymapConfig {
         &self.keymap
+    }
+
+    pub fn leader_armed(&self) -> bool {
+        !self.leader_seq.is_empty()
     }
 
     pub fn handle_key(&mut self, key: KeyEvent) -> Action {
@@ -69,6 +102,8 @@ impl InputRouter {
         match self.focus {
             FocusMode::Pty => self.handle_pty_key(key),
             FocusMode::Nav => self.handle_nav_key(key),
+            FocusMode::Command => self.handle_command_key(key),
+            FocusMode::Filter => self.handle_filter_key(key),
         }
     }
 
@@ -153,6 +188,21 @@ impl InputRouter {
                 return Action::ReloadConfig;
             }
             return match key.code {
+                KeyCode::Char('e') => {
+                    self.focus = FocusMode::Nav;
+                    Action::FocusNav
+                }
+                KeyCode::Char(':') => {
+                    self.command_input.clear();
+                    self.focus = FocusMode::Command;
+                    Action::OpenCommandPalette
+                }
+                KeyCode::Char('t' | 'c') => Action::NewTab,
+                KeyCode::Char('W') => Action::NewWorkspace,
+                KeyCode::Char(']' | 'L') => Action::NextTab,
+                KeyCode::Char('[' | 'H') => Action::PrevTab,
+                KeyCode::Char('!') => Action::JumpNextAttention,
+                KeyCode::Char(d @ '1'..='9') => Action::SelectTabIndex((d as u8 - b'1') as usize),
                 KeyCode::Char('q') => Action::QuitDetach,
                 _ => Action::PrefixChanged(false),
             };
@@ -173,6 +223,40 @@ impl InputRouter {
 
     fn handle_nav_key(&mut self, key: KeyEvent) -> Action {
         self.prefix_armed = false;
+
+        // Handle LazyVim `<Space>` leader sequences in NAV mode.
+        if !self.leader_seq.is_empty() {
+            return self.handle_leader_key(key);
+        }
+
+        // Case-sensitive Neo-tree & LazyVim shortcuts checked before case-insensitive keymap matches.
+        match key.code {
+            KeyCode::Char(' ') => {
+                self.leader_seq = " ".to_string();
+                return Action::LeaderChanged;
+            }
+            KeyCode::Char(':') => {
+                self.command_input.clear();
+                self.focus = FocusMode::Command;
+                return Action::OpenCommandPalette;
+            }
+            KeyCode::Char('/') => {
+                self.focus = FocusMode::Filter;
+                return Action::OpenFilter;
+            }
+            KeyCode::Char('W') => return Action::NewWorkspace,
+            KeyCode::Char('H' | '[') => return Action::PrevTab,
+            KeyCode::Char('L' | ']') => return Action::NextTab,
+            KeyCode::Char('!') => return Action::JumpNextAttention,
+            KeyCode::Char(d @ '1'..='9') => {
+                return Action::SelectTabIndex((d as u8 - b'1') as usize);
+            }
+            KeyCode::Char('h') | KeyCode::Left => return Action::TreeCollapse,
+            KeyCode::Char('a') => return Action::TreeAdd,
+            KeyCode::Char('t') => return Action::NewTab,
+            _ => {}
+        }
+
         if matches_binding(key.code, &self.keymap.prev_session) || matches!(key.code, KeyCode::Up) {
             return Action::SelectPrev;
         }
@@ -189,6 +273,15 @@ impl InputRouter {
         if matches_binding(key.code, &self.keymap.stop_session) {
             return Action::StopSession;
         }
+        if matches_binding(key.code, &self.keymap.split_vertical) {
+            return Action::SplitVertical;
+        }
+        if matches_binding(key.code, &self.keymap.split_horizontal) {
+            return Action::SplitHorizontal;
+        }
+        if matches_binding(key.code, &self.keymap.zoom_pane) {
+            return Action::ToggleZoom;
+        }
         if matches_binding(key.code, &self.keymap.reload_config) {
             return Action::ReloadConfig;
         }
@@ -196,11 +289,146 @@ impl InputRouter {
             return Action::QuitDetach;
         }
         match key.code {
-            KeyCode::Enter | KeyCode::Right | KeyCode::Char('l') | KeyCode::Esc | KeyCode::Tab => {
+            KeyCode::Char('l') | KeyCode::Right => Action::TreeExpandOrFocus,
+            KeyCode::Enter | KeyCode::Esc | KeyCode::Tab => {
                 self.focus = FocusMode::Pty;
                 Action::FocusPty
             }
             KeyCode::Char('q') => Action::QuitDetach,
+            _ => Action::None,
+        }
+    }
+
+    fn handle_leader_key(&mut self, key: KeyEvent) -> Action {
+        let KeyCode::Char(ch) = key.code else {
+            self.leader_seq.clear();
+            return Action::LeaderChanged;
+        };
+        let seq = self.leader_seq.as_str();
+        match (seq, ch) {
+            (" ", 'e') => {
+                self.leader_seq.clear();
+                Action::ToggleSidebar
+            }
+            (" ", 'w') => {
+                self.leader_seq = " w".to_string();
+                Action::LeaderChanged
+            }
+            (" ", 't') => {
+                self.leader_seq = " t".to_string();
+                Action::LeaderChanged
+            }
+            (" ", 'a') => {
+                self.leader_seq = " a".to_string();
+                Action::LeaderChanged
+            }
+            (" ", 'c') => {
+                self.leader_seq = " c".to_string();
+                Action::LeaderChanged
+            }
+            (" w", 'v') => {
+                self.leader_seq.clear();
+                self.focus = FocusMode::Pty;
+                Action::SplitVertical
+            }
+            (" w", 's') => {
+                self.leader_seq.clear();
+                self.focus = FocusMode::Pty;
+                Action::SplitHorizontal
+            }
+            (" w", 'w') => {
+                self.leader_seq.clear();
+                self.focus = FocusMode::Pty;
+                Action::NextPane
+            }
+            (" w", 'z') => {
+                self.leader_seq.clear();
+                self.focus = FocusMode::Pty;
+                Action::ToggleZoom
+            }
+            (" w", 'n') => {
+                self.leader_seq.clear();
+                Action::NewWorkspace
+            }
+            (" w", 'q') => {
+                self.leader_seq.clear();
+                Action::StopSession
+            }
+            (" t", 'n') => {
+                self.leader_seq.clear();
+                Action::NewTab
+            }
+            (" t", 'l') => {
+                self.leader_seq.clear();
+                Action::NextTab
+            }
+            (" t", 'h') => {
+                self.leader_seq.clear();
+                Action::PrevTab
+            }
+            (" a", 'n') => {
+                self.leader_seq.clear();
+                Action::JumpNextAttention
+            }
+            (" c", 'r') => {
+                self.leader_seq.clear();
+                Action::ReloadConfig
+            }
+            _ => {
+                self.leader_seq.clear();
+                Action::LeaderChanged
+            }
+        }
+    }
+
+    fn handle_command_key(&mut self, key: KeyEvent) -> Action {
+        match key.code {
+            KeyCode::Esc => {
+                self.command_input.clear();
+                self.focus = FocusMode::Pty;
+                Action::CancelCommand
+            }
+            KeyCode::Enter => {
+                let cmd = std::mem::take(&mut self.command_input);
+                self.focus = FocusMode::Pty;
+                Action::SubmitCommand(cmd)
+            }
+            KeyCode::Backspace => {
+                self.command_input.pop();
+                Action::None
+            }
+            KeyCode::Char('c') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                self.command_input.clear();
+                self.focus = FocusMode::Pty;
+                Action::CancelCommand
+            }
+            KeyCode::Char(ch) if !key.modifiers.contains(KeyModifiers::CONTROL) => {
+                self.command_input.push(ch);
+                Action::None
+            }
+            _ => Action::None,
+        }
+    }
+
+    fn handle_filter_key(&mut self, key: KeyEvent) -> Action {
+        match key.code {
+            KeyCode::Esc => {
+                self.filter_input.clear();
+                self.focus = FocusMode::Nav;
+                Action::FilterUpdated(String::new())
+            }
+            KeyCode::Enter => {
+                self.focus = FocusMode::Nav;
+                Action::FilterUpdated(self.filter_input.clone())
+            }
+            KeyCode::Backspace => {
+                self.filter_input.pop();
+                Action::FilterUpdated(self.filter_input.clone())
+            }
+            KeyCode::Char(ch) if !key.modifiers.contains(KeyModifiers::CONTROL) => {
+                self.filter_input.push(ch);
+                Action::FilterUpdated(self.filter_input.clone())
+            }
             _ => Action::None,
         }
     }
