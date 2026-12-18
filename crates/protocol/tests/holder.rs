@@ -62,6 +62,11 @@ fn responses() -> Vec<(&'static str, HolderResponse)> {
         output_offset: 9000,
         last_input_seq: 5,
         exit: None,
+        rss_bytes: None,
+        cgroup_memory_bytes: None,
+        scrollback_bytes: None,
+        descendant_count: None,
+        cleanup_capability: None,
     };
     vec![
         (
@@ -256,4 +261,31 @@ fn malformed_holder_messages_are_rejected() {
     ] {
         assert!(serde_json::from_str::<HolderRequest>(bad).is_err(), "{bad}");
     }
+}
+
+#[test]
+fn holder_status_telemetry_fields_round_trip() {
+    let status = HolderStatus {
+        child_pid: 4242,
+        rows: 24,
+        cols: 80,
+        output_offset: 1024,
+        last_input_seq: 3,
+        exit: None,
+        rss_bytes: Some(12 * 1024 * 1024),
+        cgroup_memory_bytes: Some(14 * 1024 * 1024),
+        scrollback_bytes: Some(64 * 1024),
+        descendant_count: Some(2),
+        cleanup_capability: Some(HolderCleanupCapability::ProcessGroupLimited {
+            reason: "cgroup v2 unavailable".to_string(),
+        }),
+    };
+    let msg = HolderResponse {
+        id: 7,
+        body: HolderResponseBody::Status { status },
+    };
+    let mut buf = Vec::new();
+    write_frame(&mut buf, &msg).unwrap();
+    let back: HolderResponse = read_frame(&mut Cursor::new(buf)).unwrap();
+    assert_eq!(back, msg);
 }

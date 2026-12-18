@@ -1,0 +1,444 @@
+//! Linux per-session process scope attribution, real memory telemetry, and safe cleanup (#62).
+//!
+//! Uses a delegated per-user cgroup v2 leaf when the host grants write access to the holder's
+//! cgroup directory, and falls back honestly to `/proc` session/process-tree tracking with an
+//! explicit `HolderCleanupCapability::ProcessGroupLimited` report when delegation is unavailable.
+
+use crate::pty::{ExitInfo as PtyExitInfo, Pty};
+use poimen_domain::session::SessionId;
+use poimen_protocol::holder::HolderCleanupCapability;
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::sync::Mutex;
+use std::thread;
+use std::time::{Duration, Instant};
+
+/// Strategy for creating a session process scope.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ScopeMode {
+    /// Use delegated cgroup v2 when available on this host, falling back honestly if unavailable.
+    Auto,
+    /// Explicitly disable delegated cgroup v2 (useful for deterministic fallback testing).
+    ForceFallback { reason: String },
+}
+
+/// Real-time memory and process attribution snapshot for one session.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ScopeTelemetry {
+    pub rss_bytes: u64,
+    pub cgroup_memory_bytes: Option<u64>,
+    pub scrollback_bytes: u64,
+    pub descendant_count: u32,
+    pub capability: HolderCleanupCapability,
+}
+
+impl ScopeTelemetry {
+    pub fn effective_memory_bytes(&self) -> u64 {
+        self.cgroup_memory_bytes.unwrap_or(self.rss_bytes)
+    }
+}
+
+/// Structured outcome reported after explicitly terminating a session's process scope.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CleanupOutcome {
+    pub session: SessionId,
+    pub capability: HolderCleanupCapability,
+    pub reaped_pids: Vec<u32>,
+    pub surviving_pids: Vec<u32>,
+    pub reclaimed_bytes: u64,
+    pub note: Option<String>,
+}
+
+/// Owned Linux process scope for one holder session.
+#[derive(Debug)]
+pub struct ProcessScope {
+    session: SessionId,
+    root_pid: u32,
+    capability: HolderCleanupCapability,
+    cgroup_dir: Option<PathBuf>,
+}
+
+impl ProcessScope {
+    /// Attach a process scope to a freshly spawned session child `root_pid`.
+    pub fn attach(session: SessionId, root_pid: u32, mode: ScopeMode) -> Self {
+        match mode {
+            ScopeMode::ForceFallback { reason } => Self {
+                session,
+                root_pid,
+                capability: HolderCleanupCapability::ProcessGroupLimited { reason },
+                cgroup_dir: None,
+            },
+            ScopeMode::Auto => {
+                if env_disables_cgroup() {
+                    return Self {
+                        session,
+                        root_pid,
+                        capability: HolderCleanupCapability::ProcessGroupLimited {
+                            reason: "delegated cgroup v2 disabled via POIMEN_DISABLE_CGROUP_SCOPE"
+                                .to_string(),
+                        },
+                        cgroup_dir: None,
+                    };
+                }
+                match try_create_delegated_cgroup(session, root_pid) {
+                    Ok(dir) => Self {
+                        session,
+                        root_pid,
+                        capability: HolderCleanupCapability::CgroupV2Delegated,
+                        cgroup_dir: Some(dir),
+                    },
+                    Err(reason) => Self {
+                        session,
+                        root_pid,
+                        capability: HolderCleanupCapability::ProcessGroupLimited { reason },
+                        cgroup_dir: None,
+                    },
+                }
+            }
+        }
+    }
+
+    pub fn capability(&self) -> &HolderCleanupCapability {
+        &self.capability
+    }
+
+    pub fn cgroup_dir(&self) -> Option<&Path> {
+        self.cgroup_dir.as_deref()
+    }
+
+    /// Return all live, non-zombie PIDs currently attributable to this session (excluding the holder itself).
+    pub fn attributable_pids(&self) -> Vec<u32> {
+        let self_pid = std::process::id();
+        let mut pids = BTreeSet::new();
+
+        if let Some(ref dir) = self.cgroup_dir {
+            for pid in read_cgroup_procs(dir) {
+                if pid > 1 && pid != self_pid && is_live_non_zombie(pid) {
+                    pids.insert(pid);
+                }
+            }
+        }
+
+        // Also union with /proc session + process-tree descendants of `root_pid` (covers fallback mode
+        // and any child forked in the brief window before `root_pid` was moved into the leaf cgroup).
+        for pid in proc_attributable_pids(self.root_pid, self_pid) {
+            pids.insert(pid);
+        }
+
+        pids.into_iter().collect()
+    }
+
+    /// Collect live memory and process-count telemetry for this session.
+    pub fn telemetry(&self, scrollback_bytes: u64) -> ScopeTelemetry {
+        let pids = self.attributable_pids();
+        let rss_bytes = pids
+            .iter()
+            .copied()
+            .map(read_proc_rss_bytes)
+            .fold(0u64, u64::saturating_add);
+        let cgroup_memory_bytes = self
+            .cgroup_dir
+            .as_deref()
+            .and_then(read_cgroup_memory_current);
+        let descendant_count = pids.iter().filter(|&&p| p != self.root_pid).count() as u32;
+        ScopeTelemetry {
+            rss_bytes,
+            cgroup_memory_bytes,
+            scrollback_bytes,
+            descendant_count,
+            capability: self.capability.clone(),
+        }
+    }
+
+    /// Terminate ONLY the processes attributable to this session and reap the direct PTY child.
+    /// Never touches sibling sessions or unrelated processes.
+    pub fn cleanup(
+        &self,
+        pty: &Mutex<Pty>,
+        timeout: Duration,
+    ) -> (CleanupOutcome, Option<PtyExitInfo>) {
+        let before_mem = self.telemetry(0).effective_memory_bytes();
+        let mut seen: BTreeSet<u32> = self.attributable_pids().into_iter().collect();
+        let mut exit: Option<PtyExitInfo> = None;
+
+        if let Some(ref dir) = self.cgroup_dir {
+            let _ = write_cgroup_kill(dir);
+        }
+        let initial: Vec<u32> = seen.iter().copied().collect();
+        kill_pids(&initial);
+        let _ = pty.lock().unwrap_or_else(|e| e.into_inner()).kill();
+
+        let deadline = Instant::now() + timeout;
+        loop {
+            if exit.is_none()
+                && let Ok(Some(e)) = pty.lock().unwrap_or_else(|e| e.into_inner()).try_wait()
+            {
+                exit = Some(e);
+            }
+            let remaining = self.attributable_pids();
+            for &pid in &remaining {
+                seen.insert(pid);
+            }
+            if remaining.is_empty() && exit.is_some() {
+                break;
+            }
+            if Instant::now() >= deadline {
+                break;
+            }
+            if let Some(ref dir) = self.cgroup_dir {
+                let _ = write_cgroup_kill(dir);
+            }
+            if !remaining.is_empty() {
+                kill_pids(&remaining);
+            }
+            thread::sleep(Duration::from_millis(15));
+        }
+
+        let surviving_pids = self.attributable_pids();
+        let surviving_set: BTreeSet<u32> = surviving_pids.iter().copied().collect();
+        let reaped_pids: Vec<u32> = seen
+            .into_iter()
+            .filter(|pid| !surviving_set.contains(pid))
+            .collect();
+        let after_mem = self.telemetry(0).effective_memory_bytes();
+        let reclaimed_bytes = before_mem.saturating_sub(after_mem);
+
+        if surviving_pids.is_empty() {
+            self.remove_empty_cgroup();
+        }
+
+        let note = match &self.capability {
+            HolderCleanupCapability::CgroupV2Delegated => None,
+            HolderCleanupCapability::ProcessGroupLimited { reason } => Some(format!(
+                "fallback session/tree cleanup ({reason}); descendants that call setsid() and reparent away may escape"
+            )),
+        };
+
+        (
+            CleanupOutcome {
+                session: self.session,
+                capability: self.capability.clone(),
+                reaped_pids,
+                surviving_pids,
+                reclaimed_bytes,
+                note,
+            },
+            exit,
+        )
+    }
+
+    /// Remove the empty leaf cgroup directory if one was created (safe on normal exit; kills nothing).
+    pub fn remove_empty_cgroup(&self) {
+        if let Some(ref dir) = self.cgroup_dir {
+            let _ = fs::remove_dir(dir);
+        }
+    }
+}
+
+fn env_disables_cgroup() -> bool {
+    matches!(
+        std::env::var("POIMEN_DISABLE_CGROUP_SCOPE").as_deref(),
+        Ok("1" | "true" | "TRUE" | "yes")
+    )
+}
+
+fn current_cgroup_v2_dir() -> Result<PathBuf, String> {
+    let raw = fs::read_to_string("/proc/self/cgroup")
+        .map_err(|e| format!("cannot read /proc/self/cgroup: {e}"))?;
+    let rel = raw
+        .lines()
+        .find_map(|line| line.strip_prefix("0::"))
+        .ok_or_else(|| "cgroup v2 unified hierarchy (0::) not mounted".to_string())?;
+    let rel_trimmed = rel.trim().trim_start_matches('/');
+    let dir = if rel_trimmed.is_empty() {
+        PathBuf::from("/sys/fs/cgroup")
+    } else {
+        Path::new("/sys/fs/cgroup").join(rel_trimmed)
+    };
+    if !dir.is_dir() {
+        return Err(format!("cgroup directory {} does not exist", dir.display()));
+    }
+    Ok(dir)
+}
+
+fn try_create_delegated_cgroup(session: SessionId, root_pid: u32) -> Result<PathBuf, String> {
+    let parent = current_cgroup_v2_dir()?;
+    let leaf_name = format!("poimen-{session}-{root_pid}-{}", std::process::id());
+    let leaf = parent.join(leaf_name);
+
+    if leaf.exists() {
+        let _ = fs::remove_dir(&leaf);
+    }
+    fs::create_dir(&leaf).map_err(|e| {
+        format!(
+            "cannot create delegated cgroup leaf under {}: {e}",
+            parent.display()
+        )
+    })?;
+
+    let procs = leaf.join("cgroup.procs");
+    if let Err(e) = fs::write(&procs, format!("{root_pid}\n")) {
+        let _ = fs::remove_dir(&leaf);
+        return Err(format!(
+            "cannot migrate pid {root_pid} into {}: {e}",
+            leaf.display()
+        ));
+    }
+
+    Ok(leaf)
+}
+
+fn write_cgroup_kill(dir: &Path) -> std::io::Result<()> {
+    fs::write(dir.join("cgroup.kill"), "1")
+}
+
+fn read_cgroup_procs(dir: &Path) -> Vec<u32> {
+    let Ok(raw) = fs::read_to_string(dir.join("cgroup.procs")) else {
+        return Vec::new();
+    };
+    raw.lines()
+        .filter_map(|line| line.trim().parse::<u32>().ok())
+        .collect()
+}
+
+fn read_cgroup_memory_current(dir: &Path) -> Option<u64> {
+    fs::read_to_string(dir.join("memory.current"))
+        .ok()?
+        .trim()
+        .parse::<u64>()
+        .ok()
+}
+
+#[derive(Debug, Clone, Copy)]
+struct ProcEntry {
+    state: char,
+    ppid: u32,
+    pgrp: u32,
+    sid: u32,
+}
+
+fn parse_proc_stat(stat: &str) -> Option<ProcEntry> {
+    let (_, rest) = stat.rsplit_once(')')?;
+    let mut fields = rest.split_whitespace();
+    let state = fields.next()?.chars().next()?;
+    let ppid = fields.next()?.parse::<u32>().ok()?;
+    let pgrp = fields.next()?.parse::<u32>().ok()?;
+    let sid = fields.next()?.parse::<u32>().ok()?;
+    Some(ProcEntry {
+        state,
+        ppid,
+        pgrp,
+        sid,
+    })
+}
+
+fn is_live_non_zombie(pid: u32) -> bool {
+    let Ok(stat) = fs::read_to_string(format!("/proc/{pid}/stat")) else {
+        return false;
+    };
+    parse_proc_stat(&stat).is_some_and(|e| e.state != 'Z' && e.state != 'X')
+}
+
+/// Discover live non-zombie processes attributable to `root_pid` via `/proc`:
+/// - `root_pid` itself (when live)
+/// - processes whose session id (`sid`) or process group (`pgrp`) equals `root_pid`
+/// - transitive `ppid` descendants of any attributable process
+fn proc_attributable_pids(root_pid: u32, self_pid: u32) -> Vec<u32> {
+    let Ok(dir) = fs::read_dir("/proc") else {
+        return Vec::new();
+    };
+    let mut entries: BTreeMap<u32, ProcEntry> = BTreeMap::new();
+    for entry in dir.flatten() {
+        let Ok(pid) = entry.file_name().to_string_lossy().parse::<u32>() else {
+            continue;
+        };
+        if pid <= 1 || pid == self_pid {
+            continue;
+        }
+        let Ok(stat) = fs::read_to_string(format!("/proc/{pid}/stat")) else {
+            continue;
+        };
+        let Some(parsed) = parse_proc_stat(&stat) else {
+            continue;
+        };
+        if parsed.state == 'Z' || parsed.state == 'X' {
+            continue;
+        }
+        entries.insert(pid, parsed);
+    }
+
+    let mut owned = BTreeSet::new();
+    for (&pid, info) in &entries {
+        if pid == root_pid || info.sid == root_pid || info.pgrp == root_pid {
+            owned.insert(pid);
+        }
+    }
+
+    // Fixed-point expansion over parent -> child relationships.
+    loop {
+        let mut added = false;
+        for (&pid, info) in &entries {
+            if !owned.contains(&pid) && owned.contains(&info.ppid) {
+                owned.insert(pid);
+                added = true;
+            }
+        }
+        if !added {
+            break;
+        }
+    }
+
+    owned.into_iter().collect()
+}
+
+/// Read `VmRSS` in bytes for `pid` from `/proc/<pid>/status` (0 if exited or unreadable).
+pub fn read_proc_rss_bytes(pid: u32) -> u64 {
+    let Ok(status) = fs::read_to_string(format!("/proc/{pid}/status")) else {
+        return 0;
+    };
+    parse_vm_rss_bytes(&status).unwrap_or(0)
+}
+
+fn parse_vm_rss_bytes(status: &str) -> Option<u64> {
+    for line in status.lines() {
+        if let Some(rest) = line.strip_prefix("VmRSS:") {
+            let kb = rest.split_whitespace().next()?.parse::<u64>().ok()?;
+            return Some(kb.saturating_mul(1024));
+        }
+    }
+    None
+}
+
+fn kill_pids(pids: &[u32]) {
+    for &pid in pids {
+        let _ = Command::new("kill")
+            .args(["-KILL", &pid.to_string()])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_proc_stat_with_spaces_and_parens_in_comm() {
+        let stat = "12345 (my (weird) proc) S 100 12345 12345 0 -1 4194304";
+        let parsed = parse_proc_stat(stat).expect("valid stat line");
+        assert_eq!(parsed.state, 'S');
+        assert_eq!(parsed.ppid, 100);
+        assert_eq!(parsed.pgrp, 12345);
+        assert_eq!(parsed.sid, 12345);
+    }
+
+    #[test]
+    fn parses_vm_rss_kb_into_bytes() {
+        let status = "Name:\tsh\nVmPeak:\t   10000 kB\nVmRSS:\t    4096 kB\nThreads:\t1\n";
+        assert_eq!(parse_vm_rss_bytes(status), Some(4096 * 1024));
+    }
+}

@@ -4,6 +4,7 @@
 //! implement `ResourceGovernor` against these public types without the core depending on them.
 
 use poimen_domain::session::SessionId;
+use poimen_protocol::holder::{HolderCleanupCapability, HolderStatus};
 
 /// Operational role of a session used by resource governors to prioritize memory protection.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -27,6 +28,17 @@ pub enum CleanupCapability {
     ProcessGroupLimited { reason: String },
 }
 
+impl From<HolderCleanupCapability> for CleanupCapability {
+    fn from(cap: HolderCleanupCapability) -> Self {
+        match cap {
+            HolderCleanupCapability::CgroupV2Delegated => Self::CgroupV2Delegated,
+            HolderCleanupCapability::ProcessGroupLimited { reason } => {
+                Self::ProcessGroupLimited { reason }
+            }
+        }
+    }
+}
+
 /// Point-in-time resource observation for one managed session.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SessionResourceSnapshot {
@@ -46,6 +58,26 @@ pub struct SessionResourceSnapshot {
 }
 
 impl SessionResourceSnapshot {
+    /// Build a resource snapshot from a live `HolderStatus` response.
+    pub fn from_holder_status(
+        session: SessionId,
+        role: ResourceRole,
+        has_unsaved_work: bool,
+        idle_secs: u64,
+        status: &HolderStatus,
+    ) -> Self {
+        Self {
+            session,
+            role,
+            has_unsaved_work,
+            rss_bytes: status.rss_bytes.unwrap_or(0),
+            cgroup_memory_bytes: status.cgroup_memory_bytes,
+            scrollback_bytes: status.scrollback_bytes.unwrap_or(0),
+            descendant_count: status.descendant_count.unwrap_or(0),
+            idle_secs,
+        }
+    }
+
     /// Effective attributed memory in bytes (preferring authoritative cgroup accounting when available).
     pub fn effective_memory_bytes(&self) -> u64 {
         self.cgroup_memory_bytes.unwrap_or(self.rss_bytes)

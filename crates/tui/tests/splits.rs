@@ -126,6 +126,7 @@ fn multi_pane_layout_and_zoom_render_cleanly_at_80x24_and_140x40() {
                 workspace: None,
                 tab: None,
                 pane_id: Some("w1:p1".to_string()),
+                memory_bytes: None,
             },
             SessionSummary {
                 id: s2,
@@ -135,6 +136,7 @@ fn multi_pane_layout_and_zoom_render_cleanly_at_80x24_and_140x40() {
                 workspace: None,
                 tab: None,
                 pane_id: Some("w1:p2".to_string()),
+                memory_bytes: None,
             },
         ],
         selected: 1,

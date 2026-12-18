@@ -1,6 +1,7 @@
 //! One holder serves one session over a Unix socket (see `docs/protocol/holder.md`).
 
 use crate::access::InputGate;
+use crate::process_scope::{ProcessScope, ScopeMode};
 use crate::pty::{Pty, Size};
 use poimen_domain::session::SessionId;
 use poimen_domain::topology::PaneContext;
@@ -14,7 +15,6 @@ use std::io::{self, Read, Write};
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Sender};
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -83,6 +83,7 @@ struct Shared {
     pty: Mutex<Pty>,
     input: Mutex<crate::pty::Input>,
     access: Mutex<InputGate>,
+    scope: ProcessScope,
     session: SessionId,
     child_pid: u32,
     stop: AtomicBool,
@@ -177,7 +178,9 @@ pub fn serve(cfg: Config) -> io::Result<()> {
         }
     };
     let child_pid = pty.pid();
+    let scope = ProcessScope::attach(cfg.session, child_pid, ScopeMode::Auto);
     if let Err(e) = write_meta(&cfg.dir, cfg.session, child_pid, cfg.context.as_ref()) {
+        scope.remove_empty_cgroup();
         let _ = fs::remove_file(&sock);
         let _ = fs::remove_file(cfg.dir.join("meta.json.tmp"));
         return Err(e);
@@ -195,6 +198,7 @@ pub fn serve(cfg: Config) -> io::Result<()> {
         pty: Mutex::new(pty),
         input: Mutex::new(input),
         access: Mutex::new(InputGate::new()),
+        scope,
         session: cfg.session,
         child_pid,
         stop: AtomicBool::new(false),
@@ -261,6 +265,7 @@ pub fn serve(cfg: Config) -> io::Result<()> {
     lock(&shared.state).subscribers.clear();
     let _ = accept_thread.join();
 
+    shared.scope.remove_empty_cgroup();
     let _ = fs::remove_file(&sock);
     let _ = fs::remove_file(cfg.dir.join("meta.json"));
     let _ = fs::remove_file(cfg.dir.join("meta.json.tmp"));
@@ -513,15 +518,31 @@ fn status(shared: &Shared) -> HolderResponseBody {
         Ok(s) => s,
         Err(e) => return error(ErrorCode::Internal, e.to_string()),
     };
-    let st = lock(&shared.state);
+    let (output_offset, last_input_seq, exit, scrollback_bytes) = {
+        let st = lock(&shared.state);
+        (
+            st.next_offset(),
+            st.last_input_seq,
+            st.exit,
+            st.screen
+                .estimated_scrollback_bytes()
+                .saturating_add(st.ring.len() as u64),
+        )
+    };
+    let tel = shared.scope.telemetry(scrollback_bytes);
     HolderResponseBody::Status {
         status: HolderStatus {
             child_pid: shared.child_pid,
             rows: size.rows,
             cols: size.cols,
-            output_offset: st.next_offset(),
-            last_input_seq: st.last_input_seq,
-            exit: st.exit,
+            output_offset,
+            last_input_seq,
+            exit,
+            rss_bytes: Some(tel.rss_bytes),
+            cgroup_memory_bytes: tel.cgroup_memory_bytes,
+            scrollback_bytes: Some(tel.scrollback_bytes),
+            descendant_count: Some(tel.descendant_count),
+            cleanup_capability: Some(tel.capability),
         },
     }
 }
@@ -578,73 +599,10 @@ fn write_terminal_reply(shared: &Shared, data: &[u8]) -> HolderResponseBody {
     }
 }
 
-/// Live (non-zombie) processes in session `sid`, excluding the current process.
-fn session_pids(sid: u32) -> Vec<u32> {
-    let Ok(dir) = fs::read_dir("/proc") else {
-        return Vec::new();
-    };
-    let self_pid = std::process::id();
-    let mut pids = Vec::new();
-    for entry in dir.flatten() {
-        let Ok(pid) = entry.file_name().to_string_lossy().parse::<u32>() else {
-            continue;
-        };
-        if pid == self_pid {
-            continue;
-        }
-        let Ok(stat) = fs::read_to_string(format!("/proc/{pid}/stat")) else {
-            continue;
-        };
-        let Some((_, rest)) = stat.rsplit_once(')') else {
-            continue;
-        };
-        let fields: Vec<&str> = rest.split_whitespace().take(4).collect();
-        if fields.first().copied() == Some("Z") {
-            continue;
-        }
-        // After ')': 0=state, 1=ppid, 2=pgrp, 3=session.
-        if fields.get(3).and_then(|x| x.parse::<u32>().ok()) == Some(sid) {
-            pids.push(pid);
-        }
-    }
-    pids
-}
-
-fn kill_pids(pids: &[u32]) {
-    for &pid in pids {
-        let _ = Command::new("kill")
-            .args(["-KILL", &pid.to_string()])
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status();
-    }
-}
-
-/// Kill every process whose session id is the child's and reap the child.
-/// An interactive shell gives each job its own process group, so a group kill would leave jobs
-/// behind (EXP-0004). A process that starts its own session escapes this.
+/// Terminate only the processes attributable to this session's `ProcessScope` and reap the direct child.
 fn terminate_session(shared: &Shared) {
-    let sid = shared.child_pid;
-    kill_pids(&session_pids(sid));
-    let _ = lock(&shared.pty).kill();
-
-    let deadline = Instant::now() + Duration::from_secs(2);
-    loop {
-        if let Ok(Some(e)) = lock(&shared.pty).try_wait() {
-            record_exit(shared, exit_info(e));
-        }
-        let remaining = session_pids(sid);
-        let reaped = lock(&shared.state).exit.is_some();
-        if remaining.is_empty() && reaped {
-            break;
-        }
-        if Instant::now() >= deadline {
-            break;
-        }
-        if !remaining.is_empty() {
-            kill_pids(&remaining);
-        }
-        thread::sleep(Duration::from_millis(15));
+    let (_outcome, exit) = shared.scope.cleanup(&shared.pty, Duration::from_secs(2));
+    if let Some(e) = exit {
+        record_exit(shared, exit_info(e));
     }
 }

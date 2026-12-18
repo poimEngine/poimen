@@ -152,6 +152,16 @@ pub enum HolderResponseBody {
     },
 }
 
+/// Honest capability level of process-tree cleanup on the holder's host.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "mode", rename_all = "snake_case")]
+pub enum HolderCleanupCapability {
+    /// Linux delegated per-user cgroup v2 leaf scope.
+    CgroupV2Delegated,
+    /// Fallback `/proc` session and parent-child process tree cleanup when cgroup v2 delegation is unavailable.
+    ProcessGroupLimited { reason: String },
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HolderStatus {
     pub child_pid: u32,
@@ -162,6 +172,21 @@ pub struct HolderStatus {
     /// Highest `input_seq` applied so far (0 when none).
     pub last_input_seq: u64,
     pub exit: Option<ExitInfo>,
+    /// Resident set size summed across live attributable processes in this session.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rss_bytes: Option<u64>,
+    /// Authoritative cgroup v2 `memory.current` bytes when the delegated leaf exposes memory accounting.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cgroup_memory_bytes: Option<u64>,
+    /// In-memory VT scrollback + ring buffer bytes currently retained by the holder.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scrollback_bytes: Option<u64>,
+    /// Number of live attributable descendant processes (excluding the direct shell root).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub descendant_count: Option<u32>,
+    /// Reported process-tree cleanup capability for this session.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cleanup_capability: Option<HolderCleanupCapability>,
 }
 
 fn is_default_color(c: &ScreenColor) -> bool {
