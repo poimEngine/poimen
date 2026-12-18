@@ -2,6 +2,7 @@
 
 use crate::pty::{Pty, Size};
 use poimen_domain::session::SessionId;
+use poimen_domain::topology::PaneContext;
 use poimen_protocol::holder::*;
 use poimen_protocol::{
     ErrorCode, ExitInfo, FrameError, MAX_FRAME_LEN, negotiate, read_frame, write_frame,
@@ -29,6 +30,8 @@ pub struct Config {
     pub size: Size,
     /// How long to keep answering after the child ended, so the daemon can read its exit status.
     pub linger: Duration,
+    /// Authoritative `POIMEN_*` topology context injected into the child PTY and recorded in `meta.json`.
+    pub context: Option<PaneContext>,
 }
 
 #[derive(Debug)]
@@ -105,12 +108,28 @@ fn record_exit(shared: &Shared, exit: ExitInfo) {
         .retain(|s| s.send(Push::Exited(exit)).is_ok());
 }
 
-fn write_meta(dir: &Path, session: SessionId, child_pid: u32) -> io::Result<()> {
-    let meta = serde_json::json!({
+fn write_meta(
+    dir: &Path,
+    session: SessionId,
+    child_pid: u32,
+    context: Option<&PaneContext>,
+) -> io::Result<()> {
+    let mut meta = serde_json::json!({
         "session": session.to_string(),
         "holder_pid": std::process::id(),
         "child_pid": child_pid,
     });
+    if let Some(ctx) = context
+        && let Some(obj) = meta.as_object_mut()
+    {
+        obj.insert("machine".into(), serde_json::json!(ctx.machine.to_string()));
+        obj.insert(
+            "workspace".into(),
+            serde_json::json!(ctx.workspace.to_string()),
+        );
+        obj.insert("tab".into(), serde_json::json!(ctx.tab.to_string()));
+        obj.insert("pane".into(), serde_json::json!(ctx.pane.to_string()));
+    }
     let tmp = dir.join("meta.json.tmp");
     let final_path = dir.join("meta.json");
     let mut file = OpenOptions::new()
@@ -142,16 +161,21 @@ pub fn serve(cfg: Config) -> io::Result<()> {
     fs::set_permissions(&sock, fs::Permissions::from_mode(0o600))?;
     listener.set_nonblocking(true)?;
 
-    let (pty, mut reader, input) =
-        match Pty::spawn(&cfg.program, &cfg.args, cfg.cwd.as_deref(), cfg.size) {
-            Ok(spawned) => spawned,
-            Err(e) => {
-                let _ = fs::remove_file(&sock);
-                return Err(e);
-            }
-        };
+    let (pty, mut reader, input) = match Pty::spawn_with_context(
+        &cfg.program,
+        &cfg.args,
+        cfg.cwd.as_deref(),
+        cfg.size,
+        cfg.context.as_ref(),
+    ) {
+        Ok(spawned) => spawned,
+        Err(e) => {
+            let _ = fs::remove_file(&sock);
+            return Err(e);
+        }
+    };
     let child_pid = pty.pid();
-    if let Err(e) = write_meta(&cfg.dir, cfg.session, child_pid) {
+    if let Err(e) = write_meta(&cfg.dir, cfg.session, child_pid, cfg.context.as_ref()) {
         let _ = fs::remove_file(&sock);
         let _ = fs::remove_file(cfg.dir.join("meta.json.tmp"));
         return Err(e);

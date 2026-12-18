@@ -1,5 +1,7 @@
 //! A child process running on a PTY that this process owns.
 
+use crate::env::apply_pane_context;
+use poimen_domain::topology::PaneContext;
 use portable_pty::{Child, CommandBuilder, MasterPty, PtySize, native_pty_system};
 use std::io::{self, Read, Write};
 use std::path::Path;
@@ -41,6 +43,18 @@ impl Pty {
         cwd: Option<&Path>,
         size: Size,
     ) -> io::Result<(Pty, Output, Input)> {
+        Self::spawn_with_context(program, args, cwd, size, None)
+    }
+
+    /// Start `program` with `args` on a new PTY, injecting authoritative `POIMEN_*` caller context
+    /// variables when `context` is provided.
+    pub fn spawn_with_context(
+        program: &str,
+        args: &[String],
+        cwd: Option<&Path>,
+        size: Size,
+        context: Option<&PaneContext>,
+    ) -> io::Result<(Pty, Output, Input)> {
         let pair = native_pty_system()
             .openpty(PtySize {
                 rows: size.rows,
@@ -64,6 +78,9 @@ impl Pty {
         }
         if std::env::var_os("COLORTERM").is_none() {
             cmd.env("COLORTERM", "truecolor");
+        }
+        if let Some(ctx) = context {
+            apply_pane_context(&mut cmd, ctx);
         }
         let child = pair.slave.spawn_command(cmd).map_err(io_err)?;
         // The holder must not keep the slave side open, or the master never sees EOF.

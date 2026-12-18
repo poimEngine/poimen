@@ -21,6 +21,10 @@ import json, os, socket, struct, subprocess, sys
 args = sys.argv[1:]
 session = None
 session_dir = None
+machine = None
+workspace = None
+tab = None
+pane = None
 cmd = None
 i = 0
 while i < len(args):
@@ -28,7 +32,15 @@ while i < len(args):
         session = args[i + 1]; i += 2
     elif args[i] == "--dir":
         session_dir = args[i + 1]; i += 2
-    elif args[i] == "--cwd":
+    elif args[i] == "--machine":
+        machine = args[i + 1]; i += 2
+    elif args[i] == "--workspace":
+        workspace = args[i + 1]; i += 2
+    elif args[i] == "--tab":
+        tab = args[i + 1]; i += 2
+    elif args[i] == "--pane":
+        pane = args[i + 1]; i += 2
+    elif args[i] in ("--cwd", "--socket"):
         i += 2
     elif args[i] == "--":
         cmd = args[i + 1:]; break
@@ -49,6 +61,8 @@ srv.settimeout(0.05)
 
 proc = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 meta = {"session": session, "holder_pid": os.getpid(), "child_pid": proc.pid}
+if machine and workspace and tab and pane:
+    meta.update({"machine": machine, "workspace": workspace, "tab": tab, "pane": pane})
 tmp = os.path.join(session_dir, "meta.json.tmp")
 with open(tmp, "w") as f:
     json.dump(meta, f)
@@ -236,6 +250,8 @@ fn reattach_survives_daemon_sigkill_and_cleans_stale_records() {
         program: "sh".to_string(),
         args: vec!["-c".to_string(), "sleep 300".to_string()],
         cwd: None,
+        workspace: None,
+        tab: None,
     }) {
         ResponseBody::Created { info } => info,
         other => panic!("expected Created, got {other:?}"),
@@ -358,16 +374,24 @@ fn reattach_survives_daemon_sigkill_and_cleans_stale_records() {
     }
     assert_eq!(read_meta(&s1_dir).unwrap().child_pid, meta_before.child_pid);
 
-    // Creating a new session allocates an ID strictly above reconciled/stale IDs (s5).
+    // Creating a new session allocates an ID strictly above reconciled/stale IDs (s5)
+    // and a never-reused pane ID (w1:p2).
     let s_new = match c2.call(RequestBody::Create {
         program: "sh".to_string(),
         args: vec!["-c".to_string(), "sleep 300".to_string()],
         cwd: None,
+        workspace: None,
+        tab: None,
     }) {
         ResponseBody::Created { info } => info,
         other => panic!("expected Created, got {other:?}"),
     };
     assert_eq!(s_new.id, SessionId::new(5));
+    assert_eq!(
+        s_new.topology.as_ref().unwrap().pane.to_string(),
+        "w1:p2",
+        "pane id must never be reused after daemon restart"
+    );
 
     // Clean up all sessions and helper processes.
     let _ = c2.call(RequestBody::Stop {

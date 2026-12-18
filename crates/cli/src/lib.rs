@@ -14,6 +14,7 @@ use poimen_daemon::{
     session_dir, socket_path,
 };
 use poimen_domain::session::SessionId;
+use poimen_domain::topology::{MachineId, PaneContext, PaneId, TabId, WorkspaceId};
 use poimen_holder::pty::Size;
 use poimen_holder::{Config as HolderConfig, serve as serve_holder};
 use poimen_protocol::{ExitInfo, RequestBody, ResponseBody, StateInfo};
@@ -207,6 +208,11 @@ fn run_holder(args: &[String]) -> Result<(), String> {
     let mut session: Option<SessionId> = None;
     let mut dir: Option<PathBuf> = None;
     let mut cwd: Option<PathBuf> = None;
+    let mut machine: Option<MachineId> = None;
+    let mut workspace: Option<WorkspaceId> = None;
+    let mut tab: Option<TabId> = None;
+    let mut pane: Option<PaneId> = None;
+    let mut socket: Option<String> = None;
     let mut rows: u16 = 24;
     let mut cols: u16 = 80;
     let mut linger_ms: u64 = 2000;
@@ -234,6 +240,41 @@ fn run_holder(args: &[String]) -> Result<(), String> {
                     .get(i + 1)
                     .ok_or_else(|| "--cwd requires a path".to_string())?;
                 cwd = Some(PathBuf::from(v));
+                i += 2;
+            }
+            "--machine" => {
+                let v = args
+                    .get(i + 1)
+                    .ok_or_else(|| "--machine requires a value".to_string())?;
+                machine = Some(v.parse().map_err(|e| format!("invalid --machine: {e}"))?);
+                i += 2;
+            }
+            "--workspace" => {
+                let v = args
+                    .get(i + 1)
+                    .ok_or_else(|| "--workspace requires a value".to_string())?;
+                workspace = Some(v.parse().map_err(|e| format!("invalid --workspace: {e}"))?);
+                i += 2;
+            }
+            "--tab" => {
+                let v = args
+                    .get(i + 1)
+                    .ok_or_else(|| "--tab requires a value".to_string())?;
+                tab = Some(v.parse().map_err(|e| format!("invalid --tab: {e}"))?);
+                i += 2;
+            }
+            "--pane" => {
+                let v = args
+                    .get(i + 1)
+                    .ok_or_else(|| "--pane requires a value".to_string())?;
+                pane = Some(v.parse().map_err(|e| format!("invalid --pane: {e}"))?);
+                i += 2;
+            }
+            "--socket" => {
+                let v = args
+                    .get(i + 1)
+                    .ok_or_else(|| "--socket requires a path".to_string())?;
+                socket = Some(v.clone());
                 i += 2;
             }
             "--rows" => {
@@ -277,6 +318,19 @@ fn run_holder(args: &[String]) -> Result<(), String> {
         .split_first()
         .ok_or_else(|| "holder requires `-- <program> [args...]`".to_string())?;
 
+    let context = match (machine, workspace, tab, pane, socket) {
+        (Some(m), Some(w), Some(t), Some(p), Some(sock)) => {
+            Some(PaneContext::new(m, w, t, p, sock))
+        }
+        (None, None, None, None, None) => None,
+        _ => {
+            return Err(
+                "holder topology flags (--machine, --workspace, --tab, --pane, --socket) must be passed together"
+                    .to_string(),
+            );
+        }
+    };
+
     serve_holder(HolderConfig {
         session,
         dir,
@@ -285,12 +339,15 @@ fn run_holder(args: &[String]) -> Result<(), String> {
         cwd,
         size: Size { rows, cols },
         linger: Duration::from_millis(linger_ms),
+        context,
     })
     .map_err(|e| format!("holder error: {e}"))
 }
 
 fn run_start(runtime_dir: &Path, args: &[String]) -> Result<(), String> {
     let mut cwd: Option<String> = None;
+    let mut workspace: Option<WorkspaceId> = None;
+    let mut tab: Option<TabId> = None;
     let mut cmd_slice: &[String] = &[];
     let mut i = 0;
     while i < args.len() {
@@ -300,6 +357,20 @@ fn run_start(runtime_dir: &Path, args: &[String]) -> Result<(), String> {
                     .get(i + 1)
                     .ok_or_else(|| "--cwd requires a path".to_string())?;
                 cwd = Some(v.clone());
+                i += 2;
+            }
+            "--workspace" => {
+                let v = args
+                    .get(i + 1)
+                    .ok_or_else(|| "--workspace requires a workspace id (e.g. w1)".to_string())?;
+                workspace = Some(v.parse().map_err(|e| format!("invalid --workspace: {e}"))?);
+                i += 2;
+            }
+            "--tab" => {
+                let v = args
+                    .get(i + 1)
+                    .ok_or_else(|| "--tab requires a tab id (e.g. w1:t1)".to_string())?;
+                tab = Some(v.parse().map_err(|e| format!("invalid --tab: {e}"))?);
                 i += 2;
             }
             "--" => {
@@ -328,16 +399,24 @@ fn run_start(runtime_dir: &Path, args: &[String]) -> Result<(), String> {
         program,
         args: prog_args,
         cwd,
+        workspace,
+        tab,
     })? {
         ResponseBody::Created { info } => {
             let pid_str = read_meta(&session_dir(runtime_dir, info.id))
                 .map(|m| m.child_pid.to_string())
                 .unwrap_or_else(|_| "-".to_string());
+            let pane_suffix = info
+                .topology
+                .as_ref()
+                .map(|t| format!(", pane {}", t.pane))
+                .unwrap_or_default();
             println!(
-                "{} (pid {}, state {})",
+                "{} (pid {}, state {}{})",
                 info.id,
                 pid_str,
-                fmt_state(&info.state)
+                fmt_state(&info.state),
+                pane_suffix
             );
             Ok(())
         }
@@ -382,6 +461,12 @@ fn run_inspect(runtime_dir: &Path, id: SessionId) -> Result<(), String> {
             println!("owner: {}", info.owner);
             println!("state: {}", fmt_state(&info.state));
             println!("attached_clients: {}", info.attached_clients);
+            if let Some(ref t) = info.topology {
+                println!("machine: {}", t.machine);
+                println!("workspace: {}", t.workspace);
+                println!("tab: {}", t.tab);
+                println!("pane: {}", t.pane);
+            }
             if let Ok(meta) = read_meta(&session_dir(runtime_dir, info.id)) {
                 println!("holder_pid: {}", meta.holder_pid);
                 println!("child_pid: {}", meta.child_pid);

@@ -348,6 +348,8 @@ fn daemon_serves_local_protocol_v1_with_separate_holder_process() {
         program: "sh".to_string(),
         args: vec!["-c".to_string(), "sleep 30".to_string()],
         cwd: None,
+        workspace: None,
+        tab: None,
     }) {
         ResponseBody::Created { info } => info,
         other => panic!("expected Created, got {other:?}"),
@@ -355,6 +357,10 @@ fn daemon_serves_local_protocol_v1_with_separate_holder_process() {
     assert_eq!(info.id, SessionId::new(1));
     assert_eq!(info.state, StateInfo::Running);
     assert_eq!(info.attached_clients, 0);
+    let topo = info.topology.as_ref().expect("topology must be populated");
+    assert_eq!(topo.workspace.to_string(), "w1");
+    assert_eq!(topo.tab.to_string(), "w1:t1");
+    assert_eq!(topo.pane.to_string(), "w1:p1");
 
     // Attach / duplicate attach / detach / auto-detach on disconnect.
     let attached = match c1.call(RequestBody::Attach { session: info.id }) {

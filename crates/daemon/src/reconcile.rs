@@ -2,8 +2,13 @@
 
 use crate::holder_client::{probe_holder, to_domain_exit};
 use crate::server::SessionEntry;
+use crate::topology_state::{
+    PersistedTopology, default_machine_id, load_persisted_topology, save_persisted_topology,
+};
 use crate::transport::sessions_dir;
 use poimen_domain::session::{Event, Owner, Session, SessionId};
+use poimen_domain::topology::{MachineId, PaneLocation, Topology};
+use poimen_protocol::SessionTopology;
 use std::collections::BTreeMap;
 use std::fs;
 use std::io;
@@ -27,22 +32,44 @@ fn is_owned_regular_or_socket(path: &Path, owner_uid: u32) -> bool {
 ///
 /// Unverifiable or stale session directories owned by `owner_uid` are removed and never cause
 /// a new shell to be started. Returns the reconciled session map, the next unused session number,
-/// and a summary report.
+/// the recovered monotonic topology registry, and a summary report.
 pub(crate) fn reconcile_sessions(
     runtime_dir: &Path,
     owner_uid: u32,
-) -> io::Result<(BTreeMap<SessionId, SessionEntry>, u64, ReconcileReport)> {
+) -> io::Result<(
+    BTreeMap<SessionId, SessionEntry>,
+    u64,
+    Topology,
+    ReconcileReport,
+)> {
+    let persisted = load_persisted_topology(runtime_dir, owner_uid);
+    let machine = persisted
+        .as_ref()
+        .and_then(|p| p.machine_id.parse::<MachineId>().ok())
+        .unwrap_or_else(default_machine_id);
+    let initial_counters = persisted
+        .as_ref()
+        .map(PersistedTopology::counters)
+        .unwrap_or_default();
+    let mut next_session = persisted
+        .as_ref()
+        .map(|p| p.next_session.max(1))
+        .unwrap_or(1);
+
+    let mut topology = Topology::new(machine.clone(), initial_counters);
     let dir = sessions_dir(runtime_dir);
     let mut sessions = BTreeMap::new();
-    let mut max_seen: u64 = 0;
     let mut report = ReconcileReport::default();
 
     let entries = match fs::read_dir(&dir) {
         Ok(rd) => rd,
-        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok((sessions, 1, report)),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            return Ok((sessions, next_session, topology, report));
+        }
         Err(e) => return Err(e),
     };
 
+    let mut legacy_adopted: Vec<SessionId> = Vec::new();
     for entry in entries.flatten() {
         let path = entry.path();
         let Ok(meta) = fs::symlink_metadata(&path) else {
@@ -54,7 +81,7 @@ pub(crate) fn reconcile_sessions(
         let Ok(id) = entry.file_name().to_string_lossy().parse::<SessionId>() else {
             continue;
         };
-        max_seen = max_seen.max(id.number());
+        next_session = next_session.max(id.number().saturating_add(1));
 
         let meta_ok = is_owned_regular_or_socket(&path.join("meta.json"), owner_uid);
         let sock_ok = is_owned_regular_or_socket(&path.join("holder.sock"), owner_uid);
@@ -67,12 +94,27 @@ pub(crate) fn reconcile_sessions(
             if let Some(exit) = status.exit {
                 let _ = session.apply(Event::ProcessExited(to_domain_exit(exit)));
             }
+            let session_topo = if let Some(t) = hmeta.topology {
+                topology.register_adopted(
+                    PaneLocation {
+                        workspace: t.workspace,
+                        tab: t.tab,
+                        pane: t.pane,
+                    },
+                    id,
+                );
+                Some(t)
+            } else {
+                legacy_adopted.push(id);
+                None
+            };
             sessions.insert(
                 id,
                 SessionEntry {
                     session,
                     dir: path,
                     child_pid: Some(hmeta.child_pid),
+                    topology: session_topo,
                 },
             );
             report.adopted.push(id);
@@ -82,13 +124,33 @@ pub(crate) fn reconcile_sessions(
         }
     }
 
+    // Assign monotonic topology locations to any legacy holders that lacked topology fields.
+    legacy_adopted.sort();
+    for id in legacy_adopted {
+        if let Ok(loc) = topology.allocate_pane(None, None, id)
+            && let Some(entry) = sessions.get_mut(&id)
+        {
+            entry.topology = Some(SessionTopology {
+                machine: machine.clone(),
+                workspace: loc.workspace,
+                tab: loc.tab,
+                pane: loc.pane,
+            });
+        }
+    }
+
+    if runtime_dir.is_dir() {
+        let state = PersistedTopology::from_state(&machine, next_session, topology.counters());
+        let _ = save_persisted_topology(runtime_dir, &state);
+    }
+
     report.adopted.sort();
     report.removed_stale.sort();
-    Ok((sessions, max_seen + 1, report))
+    Ok((sessions, next_session, topology, report))
 }
 
 /// Public helper to inspect/run reconciliation directly against a runtime directory.
 pub fn reconcile(runtime_dir: &Path, owner_uid: u32) -> io::Result<ReconcileReport> {
-    let (_, _, report) = reconcile_sessions(runtime_dir, owner_uid)?;
+    let (_, _, _, report) = reconcile_sessions(runtime_dir, owner_uid)?;
     Ok(report)
 }
