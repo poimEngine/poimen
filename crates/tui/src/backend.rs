@@ -124,6 +124,7 @@ struct ActiveHolder {
     next_req_id: u64,
     next_input_seq: u64,
     last_size: (u16, u16),
+    last_memory_bytes: Option<u64>,
     sub_socket: UnixStream,
     signals: Receiver<HolderSignal>,
 }
@@ -189,14 +190,27 @@ impl ActiveHolder {
             }
         });
 
+        let last_memory_bytes = status.cgroup_memory_bytes.or(status.rss_bytes);
         Ok(Self {
             ctrl,
             next_req_id: 10,
             next_input_seq: status.last_input_seq + 1,
             last_size: (status.rows, status.cols),
+            last_memory_bytes,
             sub_socket,
             signals: rx,
         })
+    }
+
+    fn refresh_memory_bytes(&mut self) -> Option<u64> {
+        let id = self.next_req_id;
+        self.next_req_id += 1;
+        if let Ok(HolderResponseBody::Status { status }) =
+            holder_call(&mut self.ctrl, id, HolderRequestBody::Status)
+        {
+            self.last_memory_bytes = status.cgroup_memory_bytes.or(status.rss_bytes);
+        }
+        self.last_memory_bytes
     }
 
     fn fetch_screen(&mut self) -> Result<ScreenSnapshot, String> {
@@ -354,6 +368,7 @@ fn load_sessions(
                     workspace,
                     tab,
                     pane_id,
+                    memory_bytes: None,
                 }
             })
             .collect()),
@@ -486,6 +501,7 @@ pub fn run_tui(runtime_dir: &Path, poimen_exe: &Path, ascii_only: bool) -> Resul
 
     let mut needs_draw = true;
     let mut last_refresh = Instant::now() - Duration::from_secs(1);
+    let mut last_mem_refresh = Instant::now();
 
     loop {
         // Reconcile connected holders with the set of sessions currently present in the pane layout.
@@ -516,6 +532,9 @@ pub fn run_tui(runtime_dir: &Path, poimen_exe: &Path, ascii_only: bool) -> Resul
                         }
                         if let Ok(screen) = h.fetch_screen() {
                             state.screens.insert(id, screen);
+                        }
+                        if let Some(s) = state.sessions.iter_mut().find(|s| s.id == id) {
+                            s.memory_bytes = h.last_memory_bytes;
                         }
                         slot.insert(h);
                     }
@@ -575,6 +594,21 @@ pub fn run_tui(runtime_dir: &Path, poimen_exe: &Path, ascii_only: bool) -> Resul
             }
             needs_draw = true;
             last_refresh = Instant::now();
+        }
+
+        if last_mem_refresh.elapsed() >= Duration::from_secs(2) {
+            if let Some(fid) = state.panes.focused()
+                && let Some(h) = holders.get_mut(&fid)
+            {
+                let mem = h.refresh_memory_bytes();
+                if let Some(s) = state.sessions.iter_mut().find(|s| s.id == fid)
+                    && s.memory_bytes != mem
+                {
+                    s.memory_bytes = mem;
+                    needs_draw = true;
+                }
+            }
+            last_mem_refresh = Instant::now();
         }
 
         state.focus = router.focus;

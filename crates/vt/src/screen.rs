@@ -196,6 +196,14 @@ impl Screen {
         self.term.grid().history_size()
     }
 
+    /// Estimated heap bytes occupied by the retained VT scrollback grid cells.
+    pub fn estimated_scrollback_bytes(&self) -> u64 {
+        let cell_bytes = std::mem::size_of::<alacritty_terminal::term::cell::Cell>() as u64;
+        (self.scrollback_lines() as u64)
+            .saturating_mul(self.cols as u64)
+            .saturating_mul(cell_bytes)
+    }
+
     /// Extract the current visible screen as styled runs plus cursor and mode metadata.
     pub fn snapshot(&self) -> Snapshot {
         let grid = self.term.grid();

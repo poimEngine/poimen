@@ -27,6 +27,8 @@ pub struct SessionSummary {
     pub workspace: Option<WorkspaceId>,
     pub tab: Option<TabId>,
     pub pane_id: Option<String>,
+    /// Live attributed memory (cgroup v2 `memory.current` or summed RSS) in bytes, when reported by the holder.
+    pub memory_bytes: Option<u64>,
 }
 
 #[derive(Debug, Clone)]
@@ -259,8 +261,26 @@ fn render_top_bar(frame: &mut Frame<'_>, area: Rect, state: &ViewState, palette:
             Style::default().add_modifier(Modifier::BOLD),
         ));
     }
+    if let Some(bytes) = state.active_session().and_then(|s| s.memory_bytes) {
+        spans.push(Span::raw(format!(" | mem: {}", format_bytes_human(bytes))));
+    }
     let line = Line::from(spans);
     frame.render_widget(Paragraph::new(line).style(bar_style), area);
+}
+
+fn format_bytes_human(bytes: u64) -> String {
+    const KIB: u64 = 1024;
+    const MIB: u64 = 1024 * 1024;
+    const GIB: u64 = 1024 * 1024 * 1024;
+    if bytes >= GIB {
+        format!("{:.1} GiB", bytes as f64 / GIB as f64)
+    } else if bytes >= MIB {
+        format!("{:.1} MiB", bytes as f64 / MIB as f64)
+    } else if bytes >= KIB {
+        format!("{:.0} KiB", bytes as f64 / KIB as f64)
+    } else {
+        format!("{bytes} B")
+    }
 }
 
 fn render_sidebar(frame: &mut Frame<'_>, area: Rect, state: &ViewState, palette: &Palette) {

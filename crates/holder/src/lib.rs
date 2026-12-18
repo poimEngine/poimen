@@ -4,6 +4,7 @@ pub mod access;
 pub mod env;
 pub mod input;
 pub mod output;
+pub mod process_scope;
 pub mod pty;
 mod serve;
 

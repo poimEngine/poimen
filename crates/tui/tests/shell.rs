@@ -72,6 +72,7 @@ fn sample_state(ascii_only: bool) -> ViewState {
                 workspace: None,
                 tab: None,
                 pane_id: Some("w1:p1".to_string()),
+                memory_bytes: Some(12 * 1024 * 1024),
             },
             SessionSummary {
                 id: SessionId::new(2),
@@ -81,6 +82,7 @@ fn sample_state(ascii_only: bool) -> ViewState {
                 workspace: None,
                 tab: None,
                 pane_id: Some("w1:p2".to_string()),
+                memory_bytes: None,
             },
         ],
         selected: 0,
@@ -133,6 +135,9 @@ fn layout_renders_cleanly_at_80x24_and_140x40_in_truecolor_and_ascii() {
             assert!(rendered.contains("$ echo alive"), "{w}x{h} ascii={ascii}");
             assert!(rendered.contains("alive"), "{w}x{h} ascii={ascii}");
             assert!(rendered.contains("Ctrl-b:"), "{w}x{h} ascii={ascii}");
+            if w >= 120 {
+                assert!(rendered.contains("mem: 12.0 MiB"), "{w}x{h} ascii={ascii}");
+            }
             if ascii {
                 assert!(
                     !rendered.contains('╭'),
