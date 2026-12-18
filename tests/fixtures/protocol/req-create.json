@@ -1,0 +1,10 @@
+{
+  "args": [
+    "-i",
+    "a b"
+  ],
+  "cwd": "/tmp",
+  "id": 2,
+  "program": "/bin/bash",
+  "type": "create"
+}
