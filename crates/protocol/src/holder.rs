@@ -48,6 +48,13 @@ pub struct HolderRequest {
     pub body: HolderRequestBody,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HolderRole {
+    Observer,
+    Writer,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum HolderRequestBody {
@@ -59,10 +66,28 @@ pub enum HolderRequestBody {
     },
     Status,
     /// Input for the child. `input_seq` increases by one per write for the whole session, so a repeated write is not applied twice.
+    /// When `grant_id` is present, the holder enforces live writer authorization at the input boundary.
     Write {
         input_seq: u64,
         #[serde(with = "bytes")]
         data: Vec<u8>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        grant_id: Option<String>,
+    },
+    /// Internal terminal-generated reply (e.g. DSR/DA response), kept separate from user/agent writer grants
+    /// so revoking a writer never suppresses a valid terminal reply.
+    TerminalReply {
+        #[serde(with = "bytes")]
+        data: Vec<u8>,
+    },
+    /// Register or update an observer/writer access grant enforced by this holder.
+    GrantAccess {
+        grant_id: String,
+        role: HolderRole,
+    },
+    /// Revoke an access grant and immediately cancel any pending uncommitted input queued under it.
+    RevokeAccess {
+        grant_id: String,
     },
     Resize {
         rows: u16,

@@ -334,6 +334,7 @@ fn writes_are_applied_in_order_and_duplicates_are_ignored() {
     match c.call(HolderRequestBody::Write {
         input_seq: 0,
         data: b"zero\n".to_vec(),
+        grant_id: None,
     }) {
         HolderResponseBody::Error { code, .. } => assert_eq!(code, ErrorCode::InvalidRequest),
         other => panic!("expected InvalidRequest for seq 0, got {other:?}"),
@@ -343,6 +344,7 @@ fn writes_are_applied_in_order_and_duplicates_are_ignored() {
         c.call(HolderRequestBody::Write {
             input_seq: 1,
             data: b"first\n".to_vec(),
+            grant_id: None,
         }),
         HolderResponseBody::Done
     );
@@ -350,6 +352,7 @@ fn writes_are_applied_in_order_and_duplicates_are_ignored() {
         c.call(HolderRequestBody::Write {
             input_seq: 2,
             data: b"second\n".to_vec(),
+            grant_id: None,
         }),
         HolderResponseBody::Done
     );
@@ -358,6 +361,7 @@ fn writes_are_applied_in_order_and_duplicates_are_ignored() {
         c.call(HolderRequestBody::Write {
             input_seq: 2,
             data: b"SHOULD_NOT_APPEAR\n".to_vec(),
+            grant_id: None,
         }),
         HolderResponseBody::Duplicate
     );
@@ -365,6 +369,7 @@ fn writes_are_applied_in_order_and_duplicates_are_ignored() {
         c.call(HolderRequestBody::Write {
             input_seq: 1,
             data: b"ALSO_IGNORED\n".to_vec(),
+            grant_id: None,
         }),
         HolderResponseBody::Duplicate
     );
@@ -373,6 +378,7 @@ fn writes_are_applied_in_order_and_duplicates_are_ignored() {
         c.call(HolderRequestBody::Write {
             input_seq: 5,
             data: b"third\n".to_vec(),
+            grant_id: None,
         }),
         HolderResponseBody::Done
     );
@@ -472,6 +478,7 @@ fn snapshot_and_subscribe_replay_from_offset_and_handle_ring_overflow() {
         ctrl.call(HolderRequestBody::Write {
             input_seq: 1,
             data: b"echo LIVE_TWO\n".to_vec(),
+            grant_id: None,
         }),
         HolderResponseBody::Done
     );
@@ -496,6 +503,7 @@ fn snapshot_and_subscribe_replay_from_offset_and_handle_ring_overflow() {
         ctrl.call(HolderRequestBody::Write {
             input_seq: 2,
             data: b"awk 'BEGIN{for(i=0;i<1200;i++) printf \"%06d_AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA\\n\", i}'; echo FLOOD_END\n".to_vec(),
+            grant_id: None,
         }),
         HolderResponseBody::Done
     );
@@ -568,6 +576,7 @@ fn snapshot_and_subscribe_replay_from_offset_and_handle_ring_overflow() {
         ctrl.call(HolderRequestBody::Write {
             input_seq: 3,
             data: b"echo ONLY_NEW\n".to_vec(),
+            grant_id: None,
         }),
         HolderResponseBody::Done
     );
@@ -613,6 +622,7 @@ fn terminate_kills_interactive_shell_and_background_job_in_separate_pgrp() {
         c.call(HolderRequestBody::Write {
             input_seq: 1,
             data: b"sleep 1000 & printf 'BG_%s=%s_END\\n' PID $!\n".to_vec(),
+            grant_id: None,
         }),
         HolderResponseBody::Done
     );
@@ -692,6 +702,7 @@ fn child_exit_sends_exited_after_all_output_and_lingers_for_status() {
         ctrl.call(HolderRequestBody::Write {
             input_seq: 1,
             data: b"go\n".to_vec(),
+            grant_id: None,
         }),
         HolderResponseBody::Done
     );
@@ -721,6 +732,7 @@ fn child_exit_sends_exited_after_all_output_and_lingers_for_status() {
     match ctrl.call(HolderRequestBody::Write {
         input_seq: 2,
         data: b"too late\n".to_vec(),
+        grant_id: None,
     }) {
         HolderResponseBody::Error { code, .. } => assert_eq!(code, ErrorCode::InvalidState),
         other => panic!("expected InvalidState on write after exit, got {other:?}"),
@@ -812,6 +824,7 @@ fn screen_preserves_vt_state_colors_and_alt_screen_across_reconnects() {
         c1.call(HolderRequestBody::Write {
             input_seq: 1,
             data: b"awk 'BEGIN{for(i=0;i<1200;i++) printf \"%06d_XXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXX\\n\", i}'; printf '\\033[2J\\033[H\\033[1;38;2;10;200;30mPERSIST_OK\\033[0m\\r\\nLINE_TWO'\n".to_vec(),
+            grant_id: None,
         }),
         HolderResponseBody::Done
     );
@@ -864,6 +877,7 @@ fn screen_preserves_vt_state_colors_and_alt_screen_across_reconnects() {
         c2.call(HolderRequestBody::Write {
             input_seq: 2,
             data: b"printf '\\033[?1049h\\033[HALT_VIEW'\n".to_vec(),
+            grant_id: None,
         }),
         HolderResponseBody::Done
     );
@@ -886,6 +900,7 @@ fn screen_preserves_vt_state_colors_and_alt_screen_across_reconnects() {
         c2.call(HolderRequestBody::Write {
             input_seq: 3,
             data: b"printf '\\033[?1049l'\n".to_vec(),
+            grant_id: None,
         }),
         HolderResponseBody::Done
     );

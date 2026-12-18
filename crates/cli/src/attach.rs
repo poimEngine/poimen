@@ -207,6 +207,7 @@ pub fn run_attach(runtime_dir: &Path, session: SessionId) -> Result<(), String> 
                                 HolderRequestBody::Write {
                                     input_seq: seq,
                                     data: slice[..pos].to_vec(),
+                                    grant_id: None,
                                 },
                             );
                         }
@@ -221,6 +222,7 @@ pub fn run_attach(runtime_dir: &Path, session: SessionId) -> Result<(), String> 
                         HolderRequestBody::Write {
                             input_seq: seq,
                             data: slice.to_vec(),
+                            grant_id: None,
                         },
                     )
                     .is_err()

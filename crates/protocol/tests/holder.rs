@@ -25,6 +25,7 @@ fn requests() -> Vec<(&'static str, HolderRequest)> {
                 HolderRequestBody::Write {
                     input_seq: 5,
                     data: b"ls -la\r\x1b[A\xff".to_vec(),
+                    grant_id: None,
                 },
             ),
         ),
@@ -214,6 +215,7 @@ fn every_byte_value_survives_the_encoding() {
         body: HolderRequestBody::Write {
             input_seq: 1,
             data: all.clone(),
+            grant_id: None,
         },
     };
     let mut buf = Vec::new();
@@ -223,7 +225,8 @@ fn every_byte_value_survives_the_encoding() {
         back.body,
         HolderRequestBody::Write {
             input_seq: 1,
-            data: all
+            data: all,
+            grant_id: None,
         }
     );
 }

@@ -111,6 +111,21 @@ pub enum RequestBody {
         #[serde(with = "session_id")]
         session: SessionId,
     },
+    GrantAccess {
+        #[serde(with = "session_id")]
+        session: SessionId,
+        actor: String,
+        role: AccessRoleInfo,
+    },
+    RevokeAccess {
+        #[serde(with = "session_id")]
+        session: SessionId,
+        grant_id: String,
+    },
+    ListAccess {
+        #[serde(with = "session_id")]
+        session: SessionId,
+    },
 }
 
 /// Daemon to client.
@@ -144,6 +159,15 @@ pub enum ResponseBody {
     Stopping {
         info: SessionInfo,
     },
+    AccessGranted {
+        grant: GrantInfo,
+    },
+    AccessRevoked {
+        grant_id: String,
+    },
+    AccessList {
+        grants: Vec<GrantInfo>,
+    },
     Error {
         code: ErrorCode,
         message: String,
@@ -164,6 +188,23 @@ pub enum ErrorCode {
     /// The session's state does not allow the operation (for example attaching to a stopped session).
     InvalidState,
     Internal,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AccessRoleInfo {
+    Observer,
+    Writer,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GrantInfo {
+    pub grant_id: String,
+    #[serde(with = "session_id")]
+    pub session: SessionId,
+    pub actor: String,
+    pub role: AccessRoleInfo,
+    pub revoked: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

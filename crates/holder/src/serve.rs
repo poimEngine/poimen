@@ -1,5 +1,6 @@
 //! One holder serves one session over a Unix socket (see `docs/protocol/holder.md`).
 
+use crate::access::InputGate;
 use crate::pty::{Pty, Size};
 use poimen_domain::session::SessionId;
 use poimen_domain::topology::PaneContext;
@@ -81,6 +82,7 @@ struct Shared {
     state: Mutex<State>,
     pty: Mutex<Pty>,
     input: Mutex<crate::pty::Input>,
+    access: Mutex<InputGate>,
     session: SessionId,
     child_pid: u32,
     stop: AtomicBool,
@@ -192,6 +194,7 @@ pub fn serve(cfg: Config) -> io::Result<()> {
         }),
         pty: Mutex::new(pty),
         input: Mutex::new(input),
+        access: Mutex::new(InputGate::new()),
         session: cfg.session,
         child_pid,
         stop: AtomicBool::new(false),
@@ -319,7 +322,20 @@ fn handle(shared: Arc<Shared>, conn: UnixStream) {
             },
             _ if !greeted => error(ErrorCode::HandshakeRequired, "send hello first"),
             HolderRequestBody::Status => status(&shared),
-            HolderRequestBody::Write { input_seq, data } => write_input(&shared, input_seq, &data),
+            HolderRequestBody::Write {
+                input_seq,
+                data,
+                grant_id,
+            } => write_input(&shared, input_seq, &data, grant_id.as_deref()),
+            HolderRequestBody::TerminalReply { data } => write_terminal_reply(&shared, &data),
+            HolderRequestBody::GrantAccess { grant_id, role } => {
+                lock(&shared.access).grant(grant_id, role);
+                HolderResponseBody::Done
+            }
+            HolderRequestBody::RevokeAccess { grant_id } => {
+                let _ = lock(&shared.access).revoke(&grant_id);
+                HolderResponseBody::Done
+            }
             HolderRequestBody::Resize { rows, cols } => {
                 match lock(&shared.pty).resize(Size { rows, cols }) {
                     Ok(()) => {
@@ -510,12 +526,25 @@ fn status(shared: &Shared) -> HolderResponseBody {
     }
 }
 
-fn write_input(shared: &Shared, input_seq: u64, data: &[u8]) -> HolderResponseBody {
+fn write_input(
+    shared: &Shared,
+    input_seq: u64,
+    data: &[u8],
+    grant_id: Option<&str>,
+) -> HolderResponseBody {
     if input_seq == 0 {
         return error(ErrorCode::InvalidRequest, "input_seq must be at least 1");
     }
+    if let Err(rej) = lock(&shared.access).check_write(grant_id) {
+        return error(ErrorCode::PermissionDenied, rej.to_string());
+    }
     // Serialize writers via `input` without holding `state` across the PTY write, so output draining cannot deadlock.
     let mut input = lock(&shared.input);
+    // Re-check live grant immediately before committing to the PTY so a revocation while queued
+    // cancels uncommitted input cleanly.
+    if let Err(rej) = lock(&shared.access).check_write(grant_id) {
+        return error(ErrorCode::PermissionDenied, rej.to_string());
+    }
     {
         let st = lock(&shared.state);
         if input_seq <= st.last_input_seq {
@@ -530,6 +559,21 @@ fn write_input(shared: &Shared, input_seq: u64, data: &[u8]) -> HolderResponseBo
             lock(&shared.state).last_input_seq = input_seq;
             HolderResponseBody::Done
         }
+        Err(e) => error(ErrorCode::Internal, e.to_string()),
+    }
+}
+
+/// Separate internal path for terminal-generated replies (e.g. DSR/DA), never blocked by writer revocation.
+fn write_terminal_reply(shared: &Shared, data: &[u8]) -> HolderResponseBody {
+    if data.is_empty() {
+        return HolderResponseBody::Done;
+    }
+    let mut input = lock(&shared.input);
+    if lock(&shared.state).exit.is_some() {
+        return error(ErrorCode::InvalidState, "the child has ended");
+    }
+    match input.write_all(data).and_then(|_| input.flush()) {
+        Ok(()) => HolderResponseBody::Done,
         Err(e) => error(ErrorCode::Internal, e.to_string()),
     }
 }

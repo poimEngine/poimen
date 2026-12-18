@@ -1,14 +1,19 @@
 //! Local protocol v1 server for the per-user daemon.
 
-use crate::holder_client::{query_status, spawn_holder, terminate_holder, to_domain_exit};
+use crate::access::{DaemonAccess, from_role_info, to_grant_info, to_holder_role};
+use crate::holder_client::{
+    grant_holder_access, query_status, revoke_holder_access, spawn_holder, terminate_holder,
+    to_domain_exit,
+};
 use crate::reconcile::reconcile_sessions;
 use crate::topology_state::{PersistedTopology, save_persisted_topology};
 use crate::transport::{OwnedSocket, session_dir, socket_path};
+use poimen_domain::access::{ActorId, GrantId};
 use poimen_domain::session::{AttachError, ClientId, Event, ExitStatus, Owner, Session, SessionId};
 use poimen_domain::topology::{PaneContext, TabId, Topology, WorkspaceId};
 use poimen_protocol::{
-    ErrorCode, FrameError, Request, RequestBody, Response, ResponseBody, SessionInfo,
-    SessionTopology, StateInfo, negotiate, read_frame, write_frame,
+    AccessRoleInfo, ErrorCode, FrameError, Request, RequestBody, Response, ResponseBody,
+    SessionInfo, SessionTopology, StateInfo, negotiate, read_frame, write_frame,
 };
 use std::collections::BTreeMap;
 use std::fs;
@@ -55,6 +60,7 @@ impl SessionEntry {
 struct Registry {
     next_id: u64,
     topology: Topology,
+    access: DaemonAccess,
     sessions: BTreeMap<SessionId, SessionEntry>,
 }
 
@@ -77,6 +83,7 @@ pub fn serve_until(cfg: Config, shutdown: Arc<AtomicBool>) -> io::Result<()> {
         registry: Mutex::new(Registry {
             next_id,
             topology,
+            access: DaemonAccess::default(),
             sessions,
         }),
         next_client: AtomicU64::new(1),
@@ -162,6 +169,15 @@ fn handle_client(shared: Arc<Shared>, mut conn: UnixStream, client_id: ClientId)
             RequestBody::Attach { session } => handle_attach(&shared, session, client_id),
             RequestBody::Detach { session } => handle_detach(&shared, session, client_id),
             RequestBody::Stop { session } => handle_stop(&shared, session),
+            RequestBody::GrantAccess {
+                session,
+                actor,
+                role,
+            } => handle_grant_access(&shared, session, &actor, role),
+            RequestBody::RevokeAccess { session, grant_id } => {
+                handle_revoke_access(&shared, session, &grant_id)
+            }
+            RequestBody::ListAccess { session } => handle_list_access(&shared, session),
         };
         if send(&mut conn, id, body).is_err() {
             break;
@@ -349,4 +365,87 @@ fn handle_stop(shared: &Shared, id: SessionId) -> ResponseBody {
 
     let _ = terminate_holder(&dir, id);
     ResponseBody::Stopping { info }
+}
+
+fn handle_grant_access(
+    shared: &Shared,
+    session: SessionId,
+    actor: &str,
+    role: AccessRoleInfo,
+) -> ResponseBody {
+    let actor_id = match ActorId::parse(actor) {
+        Ok(a) => a,
+        Err(msg) => return err(ErrorCode::InvalidRequest, msg),
+    };
+    let domain_role = from_role_info(role);
+    let (dir, grant) = {
+        let mut reg = lock(&shared.registry);
+        let Some(entry) = reg.sessions.get_mut(&session) else {
+            return err(
+                ErrorCode::UnknownSession,
+                format!("unknown session {session}"),
+            );
+        };
+        refresh_entry(entry);
+        let dir = entry.dir.clone();
+        let grant = reg.access.grant(session, actor_id, domain_role);
+        (dir, grant)
+    };
+    if let Err(e) = grant_holder_access(
+        &dir,
+        session,
+        &grant.id.to_string(),
+        to_holder_role(domain_role),
+    ) {
+        let mut reg = lock(&shared.registry);
+        let _ = reg.access.revoke(session, grant.id);
+        return err(
+            ErrorCode::Internal,
+            format!("failed to register grant on holder: {e}"),
+        );
+    }
+    ResponseBody::AccessGranted {
+        grant: to_grant_info(&grant),
+    }
+}
+
+fn handle_revoke_access(shared: &Shared, session: SessionId, grant_id: &str) -> ResponseBody {
+    let parsed: GrantId = match grant_id.parse() {
+        Ok(g) => g,
+        Err(e) => return err(ErrorCode::InvalidRequest, e.to_string()),
+    };
+    let dir = {
+        let mut reg = lock(&shared.registry);
+        let Some(entry) = reg.sessions.get(&session) else {
+            return err(
+                ErrorCode::UnknownSession,
+                format!("unknown session {session}"),
+            );
+        };
+        let dir = entry.dir.clone();
+        if !reg.access.revoke(session, parsed) {
+            return err(
+                ErrorCode::InvalidRequest,
+                format!("unknown or already revoked grant {grant_id} on {session}"),
+            );
+        }
+        dir
+    };
+    let _ = revoke_holder_access(&dir, session, grant_id);
+    ResponseBody::AccessRevoked {
+        grant_id: grant_id.to_owned(),
+    }
+}
+
+fn handle_list_access(shared: &Shared, session: SessionId) -> ResponseBody {
+    let reg = lock(&shared.registry);
+    if !reg.sessions.contains_key(&session) {
+        return err(
+            ErrorCode::UnknownSession,
+            format!("unknown session {session}"),
+        );
+    }
+    ResponseBody::AccessList {
+        grants: reg.access.list(session),
+    }
 }
