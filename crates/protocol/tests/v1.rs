@@ -13,6 +13,7 @@ fn info(state: StateInfo) -> SessionInfo {
         owner: 1000,
         state,
         attached_clients: 1,
+        topology: None,
     }
 }
 
@@ -28,6 +29,8 @@ fn requests() -> Vec<(&'static str, Request)> {
                     program: "/bin/bash".into(),
                     args: vec!["-i".into(), "a b".into()],
                     cwd: Some("/tmp".into()),
+                    workspace: None,
+                    tab: None,
                 },
             ),
         ),
@@ -170,6 +173,8 @@ fn oversized_frames_are_rejected_before_allocating() {
             program: "x".repeat(MAX_FRAME_LEN),
             args: vec![],
             cwd: None,
+            workspace: None,
+            tab: None,
         },
     };
     assert!(matches!(
@@ -219,4 +224,57 @@ fn version_negotiation_is_deterministic() {
     );
     assert_eq!(negotiate(&[2, 3]), None);
     assert_eq!(negotiate(&[]), None);
+}
+
+#[test]
+fn topology_fields_round_trip_and_reject_bad_ids() {
+    let req = Request {
+        id: 10,
+        body: RequestBody::Create {
+            program: "/bin/sh".into(),
+            args: vec![],
+            cwd: None,
+            workspace: Some("w1".parse().unwrap()),
+            tab: Some("w1:t2".parse().unwrap()),
+        },
+    };
+    let mut buf = Vec::new();
+    write_frame(&mut buf, &req).unwrap();
+    assert_eq!(
+        read_frame::<_, Request>(&mut Cursor::new(buf)).unwrap(),
+        req
+    );
+
+    let res = Response {
+        id: 10,
+        body: ResponseBody::Created {
+            info: SessionInfo {
+                id: sid(1),
+                owner: 1000,
+                state: StateInfo::Running,
+                attached_clients: 0,
+                topology: Some(SessionTopology {
+                    machine: "local".parse().unwrap(),
+                    workspace: "w1".parse().unwrap(),
+                    tab: "w1:t2".parse().unwrap(),
+                    pane: "w1:p3".parse().unwrap(),
+                }),
+            },
+        },
+    };
+    let mut buf = Vec::new();
+    write_frame(&mut buf, &res).unwrap();
+    assert_eq!(
+        read_frame::<_, Response>(&mut Cursor::new(buf)).unwrap(),
+        res
+    );
+
+    let bad =
+        br#"{"id":1,"type":"create","program":"/bin/sh","args":[],"cwd":null,"workspace":"w01"}"#;
+    let mut f = (bad.len() as u32).to_be_bytes().to_vec();
+    f.extend_from_slice(bad);
+    assert!(matches!(
+        read_frame::<_, Request>(&mut Cursor::new(f)),
+        Err(FrameError::Json(_))
+    ));
 }

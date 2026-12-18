@@ -366,6 +366,8 @@ fn create_shell_session(daemon: &mut DaemonConn, cfg: &Config) -> Result<Session
         cwd: std::env::current_dir()
             .ok()
             .map(|p| p.display().to_string()),
+        workspace: None,
+        tab: None,
     })? {
         ResponseBody::Created { info } => Ok(info.id),
         ResponseBody::Error { code, message } => {

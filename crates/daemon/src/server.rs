@@ -2,11 +2,13 @@
 
 use crate::holder_client::{query_status, spawn_holder, terminate_holder, to_domain_exit};
 use crate::reconcile::reconcile_sessions;
-use crate::transport::{OwnedSocket, session_dir};
+use crate::topology_state::{PersistedTopology, save_persisted_topology};
+use crate::transport::{OwnedSocket, session_dir, socket_path};
 use poimen_domain::session::{AttachError, ClientId, Event, ExitStatus, Owner, Session, SessionId};
+use poimen_domain::topology::{PaneContext, TabId, Topology, WorkspaceId};
 use poimen_protocol::{
-    ErrorCode, FrameError, Request, RequestBody, Response, ResponseBody, SessionInfo, StateInfo,
-    negotiate, read_frame, write_frame,
+    ErrorCode, FrameError, Request, RequestBody, Response, ResponseBody, SessionInfo,
+    SessionTopology, StateInfo, negotiate, read_frame, write_frame,
 };
 use std::collections::BTreeMap;
 use std::fs;
@@ -35,6 +37,7 @@ pub(crate) struct SessionEntry {
     pub(crate) session: Session,
     pub(crate) dir: PathBuf,
     pub(crate) child_pid: Option<u32>,
+    pub(crate) topology: Option<SessionTopology>,
 }
 
 impl SessionEntry {
@@ -44,12 +47,14 @@ impl SessionEntry {
             owner: self.session.owner().0,
             state: StateInfo::from(self.session.state()),
             attached_clients: self.session.attached().count() as u32,
+            topology: self.topology.clone(),
         }
     }
 }
 
 struct Registry {
     next_id: u64,
+    topology: Topology,
     sessions: BTreeMap<SessionId, SessionEntry>,
 }
 
@@ -66,10 +71,14 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 /// Bind the user-owned daemon socket and serve local protocol v1 clients until `shutdown` becomes `true`.
 pub fn serve_until(cfg: Config, shutdown: Arc<AtomicBool>) -> io::Result<()> {
     let owned = OwnedSocket::bind(&cfg.runtime_dir, cfg.owner_uid)?;
-    let (sessions, next_id, _) = reconcile_sessions(&cfg.runtime_dir, cfg.owner_uid)?;
+    let (sessions, next_id, topology, _) = reconcile_sessions(&cfg.runtime_dir, cfg.owner_uid)?;
     let shared = Arc::new(Shared {
         cfg,
-        registry: Mutex::new(Registry { next_id, sessions }),
+        registry: Mutex::new(Registry {
+            next_id,
+            topology,
+            sessions,
+        }),
         next_client: AtomicU64::new(1),
     });
 
@@ -141,9 +150,13 @@ fn handle_client(shared: Arc<Shared>, mut conn: UnixStream, client_id: ClientId)
                 ),
             },
             _ if !greeted => err(ErrorCode::HandshakeRequired, "send hello first"),
-            RequestBody::Create { program, args, cwd } => {
-                handle_create(&shared, &program, &args, cwd.as_deref())
-            }
+            RequestBody::Create {
+                program,
+                args,
+                cwd,
+                workspace,
+                tab,
+            } => handle_create(&shared, &program, &args, cwd.as_deref(), workspace, tab),
             RequestBody::List => handle_list(&shared),
             RequestBody::Inspect { session } => handle_inspect(&shared, session),
             RequestBody::Attach { session } => handle_attach(&shared, session, client_id),
@@ -167,14 +180,43 @@ fn handle_create(
     program: &str,
     args: &[String],
     cwd: Option<&str>,
+    workspace: Option<WorkspaceId>,
+    tab: Option<TabId>,
 ) -> ResponseBody {
     if program.trim().is_empty() {
         return err(ErrorCode::InvalidRequest, "program must not be empty");
     }
-    let (id, dir) = {
+    let (id, dir, ctx) = {
         let mut reg = lock(&shared.registry);
         let id = SessionId::new(reg.next_id);
+        let loc = match reg.topology.allocate_pane(workspace, tab, id) {
+            Ok(loc) => loc,
+            Err(e) => return err(ErrorCode::InvalidRequest, e.to_string()),
+        };
         reg.next_id += 1;
+        let machine = reg.topology.machine().clone();
+        let persisted =
+            PersistedTopology::from_state(&machine, reg.next_id, reg.topology.counters());
+        if let Err(e) = save_persisted_topology(&shared.cfg.runtime_dir, &persisted) {
+            reg.topology.close_pane(loc.pane);
+            return err(
+                ErrorCode::Internal,
+                format!("failed to persist topology counters: {e}"),
+            );
+        }
+        let session_topo = SessionTopology {
+            machine: machine.clone(),
+            workspace: loc.workspace,
+            tab: loc.tab,
+            pane: loc.pane,
+        };
+        let ctx = PaneContext::new(
+            machine,
+            loc.workspace,
+            loc.tab,
+            loc.pane,
+            socket_path(&shared.cfg.runtime_dir).display().to_string(),
+        );
         let dir = session_dir(&shared.cfg.runtime_dir, id);
         reg.sessions.insert(
             id,
@@ -182,9 +224,10 @@ fn handle_create(
                 session: Session::new(id, Owner(shared.cfg.owner_uid)),
                 dir: dir.clone(),
                 child_pid: None,
+                topology: Some(session_topo),
             },
         );
-        (id, dir)
+        (id, dir, ctx)
     };
 
     match spawn_holder(
@@ -192,6 +235,7 @@ fn handle_create(
         &shared.cfg.holder_args,
         id,
         &dir,
+        &ctx,
         program,
         args,
         cwd,
@@ -209,6 +253,7 @@ fn handle_create(
         Err(e) => {
             let _ = fs::remove_dir_all(&dir);
             let mut reg = lock(&shared.registry);
+            reg.topology.close_pane(ctx.pane);
             if let Some(entry) = reg.sessions.get_mut(&id) {
                 let _ = entry.session.apply(Event::StartFailed);
             }

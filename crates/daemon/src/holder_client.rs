@@ -1,10 +1,11 @@
 //! Client for talking to a holder process over its Unix socket and spawning new holders detached.
 
 use poimen_domain::session::{ExitStatus, SessionId};
+use poimen_domain::topology::{MachineId, PaneContext, PaneId, TabId, WorkspaceId};
 use poimen_protocol::holder::{
     HolderRequest, HolderRequestBody, HolderResponse, HolderResponseBody, HolderStatus,
 };
-use poimen_protocol::{ExitInfo, FrameError, read_frame, write_frame};
+use poimen_protocol::{ExitInfo, FrameError, SessionTopology, read_frame, write_frame};
 use std::fs;
 use std::io;
 use std::os::unix::net::UnixStream;
@@ -19,6 +20,7 @@ pub struct HolderMeta {
     pub session: SessionId,
     pub holder_pid: u32,
     pub child_pid: u32,
+    pub topology: Option<SessionTopology>,
 }
 
 pub fn read_meta(session_dir: &Path) -> io::Result<HolderMeta> {
@@ -46,10 +48,33 @@ pub fn read_meta(session_dir: &Path) -> io::Result<HolderMeta> {
         .and_then(|v| v.as_u64())
         .and_then(|n| u32::try_from(n).ok())
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "missing child_pid"))?;
+    let topology = match (
+        val.get("machine")
+            .and_then(|v| v.as_str())
+            .and_then(|s| s.parse::<MachineId>().ok()),
+        val.get("workspace")
+            .and_then(|v| v.as_str())
+            .and_then(|s| s.parse::<WorkspaceId>().ok()),
+        val.get("tab")
+            .and_then(|v| v.as_str())
+            .and_then(|s| s.parse::<TabId>().ok()),
+        val.get("pane")
+            .and_then(|v| v.as_str())
+            .and_then(|s| s.parse::<PaneId>().ok()),
+    ) {
+        (Some(machine), Some(workspace), Some(tab), Some(pane)) => Some(SessionTopology {
+            machine,
+            workspace,
+            tab,
+            pane,
+        }),
+        _ => None,
+    };
     Ok(HolderMeta {
         session,
         holder_pid,
         child_pid,
+        topology,
     })
 }
 
@@ -215,6 +240,7 @@ pub fn spawn_holder(
     holder_args: &[String],
     session: SessionId,
     session_dir: &Path,
+    context: &PaneContext,
     program: &str,
     args: &[String],
     cwd: Option<&str>,
@@ -224,6 +250,16 @@ pub fn spawn_holder(
     full_args.push(session.to_string());
     full_args.push("--dir".to_string());
     full_args.push(session_dir.display().to_string());
+    full_args.push("--machine".to_string());
+    full_args.push(context.machine.to_string());
+    full_args.push("--workspace".to_string());
+    full_args.push(context.workspace.to_string());
+    full_args.push("--tab".to_string());
+    full_args.push(context.tab.to_string());
+    full_args.push("--pane".to_string());
+    full_args.push(context.pane.to_string());
+    full_args.push("--socket".to_string());
+    full_args.push(context.socket.clone());
     if let Some(dir) = cwd {
         full_args.push("--cwd".to_string());
         full_args.push(dir.to_string());

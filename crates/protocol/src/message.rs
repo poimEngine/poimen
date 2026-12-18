@@ -1,4 +1,5 @@
 use poimen_domain::session::{ExitStatus, SessionId, State};
+use poimen_domain::topology::{MachineId, PaneId, TabId, WorkspaceId};
 use serde::{Deserialize, Serialize};
 
 mod session_id {
@@ -17,6 +18,53 @@ mod session_id {
             })
     }
 }
+
+macro_rules! string_id_serde {
+    ($mod_name:ident, $opt_mod_name:ident, $ty:ident, $label:expr) => {
+        mod $mod_name {
+            use super::$ty;
+            use serde::{Deserialize, Deserializer, Serializer, de::Error};
+
+            pub fn serialize<S: Serializer>(id: &$ty, s: S) -> Result<S::Ok, S::Error> {
+                s.collect_str(id)
+            }
+
+            pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<$ty, D::Error> {
+                String::deserialize(d)?
+                    .parse()
+                    .map_err(|e| D::Error::custom(format!("invalid {} ({e})", $label)))
+            }
+        }
+
+        #[allow(dead_code)]
+        mod $opt_mod_name {
+            use super::$ty;
+            use serde::{Deserialize, Deserializer, Serializer, de::Error};
+
+            pub fn serialize<S: Serializer>(id: &Option<$ty>, s: S) -> Result<S::Ok, S::Error> {
+                match id {
+                    Some(v) => s.collect_str(v),
+                    None => s.serialize_none(),
+                }
+            }
+
+            pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<Option<$ty>, D::Error> {
+                match Option::<String>::deserialize(d)? {
+                    Some(raw) => raw
+                        .parse()
+                        .map(Some)
+                        .map_err(|e| D::Error::custom(format!("invalid {} ({e})", $label))),
+                    None => Ok(None),
+                }
+            }
+        }
+    };
+}
+
+string_id_serde!(machine_id, opt_machine_id, MachineId, "machine id");
+string_id_serde!(workspace_id, opt_workspace_id, WorkspaceId, "workspace id");
+string_id_serde!(tab_id, opt_tab_id, TabId, "tab id");
+string_id_serde!(pane_id, opt_pane_id, PaneId, "pane id");
 
 /// Client to daemon. `id` is chosen by the client and echoed in the response.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -37,6 +85,14 @@ pub enum RequestBody {
         program: String,
         args: Vec<String>,
         cwd: Option<String>,
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            with = "opt_workspace_id"
+        )]
+        workspace: Option<WorkspaceId>,
+        #[serde(default, skip_serializing_if = "Option::is_none", with = "opt_tab_id")]
+        tab: Option<TabId>,
     },
     List,
     Inspect {
@@ -111,12 +167,26 @@ pub enum ErrorCode {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionTopology {
+    #[serde(with = "machine_id")]
+    pub machine: MachineId,
+    #[serde(with = "workspace_id")]
+    pub workspace: WorkspaceId,
+    #[serde(with = "tab_id")]
+    pub tab: TabId,
+    #[serde(with = "pane_id")]
+    pub pane: PaneId,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SessionInfo {
     #[serde(with = "session_id")]
     pub id: SessionId,
     pub owner: u32,
     pub state: StateInfo,
     pub attached_clients: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub topology: Option<SessionTopology>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

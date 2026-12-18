@@ -3,6 +3,7 @@
 mod holder_client;
 mod reconcile;
 mod server;
+mod topology_state;
 mod transport;
 
 pub use holder_client::{HolderMeta, probe_holder, read_meta};
