@@ -611,19 +611,30 @@ fn terminate_kills_interactive_shell_and_background_job_in_separate_pgrp() {
     assert_eq!(
         c.call(HolderRequestBody::Write {
             input_seq: 1,
-            data: b"sleep 1000 & echo BG_PID=$!_END\n".to_vec(),
+            data: b"sleep 1000 & printf 'BG_%s=%s_END\\n' PID $!\n".to_vec(),
         }),
         HolderResponseBody::Done
     );
-    let (_, text) = wait_snapshot_contains(&mut c, "_END");
-    let bg_pid: u32 = text
-        .lines()
-        .find_map(|line| {
+    let (_, text) = wait_snapshot_contains(&mut c, "BG_PID=");
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut text = text;
+    let bg_pid: u32 = loop {
+        if let Some(pid) = text.lines().find_map(|line| {
             let rest = line.split("BG_PID=").nth(1)?;
             let digits = rest.split("_END").next()?;
             digits.trim().parse().ok()
-        })
-        .unwrap_or_else(|| panic!("could not parse BG_PID from {text:?}"));
+        }) {
+            break pid;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "could not parse BG_PID from {text:?}"
+        );
+        thread::sleep(Duration::from_millis(20));
+        if let HolderResponseBody::Snapshot { data, .. } = c.call(HolderRequestBody::Snapshot) {
+            text = String::from_utf8_lossy(&data).into_owned();
+        }
+    };
 
     assert!(proc_alive(shell_pid), "shell {shell_pid} should be alive");
     assert!(proc_alive(bg_pid), "bg job {bg_pid} should be alive");
