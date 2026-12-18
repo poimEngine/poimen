@@ -1,0 +1,12 @@
+{
+  "id": 2,
+  "status": {
+    "child_pid": 4242,
+    "cols": 80,
+    "exit": null,
+    "last_input_seq": 5,
+    "output_offset": 9000,
+    "rows": 24
+  },
+  "type": "status"
+}

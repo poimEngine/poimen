@@ -1,0 +1,54 @@
+# Daemon to holder control channel, version 1
+
+One holder process owns one session: a PTY, its child and everything the child starts. The daemon starts the holder as a separate process and talks to it over a Unix socket, so a daemon restart does not end the session. Types live in `crates/protocol/src/holder.rs`; fixtures are `tests/fixtures/protocol/holder-*.json`.
+
+Framing, the 64 KiB frame limit and version negotiation are the same as in [local.md](local.md). Terminal bytes travel inside the JSON as standard base64, so every byte value survives. A chunk is at most `MAX_CHUNK_BYTES` (32 KiB), which always fits one frame.
+
+## Where a holder lives and how it is found again
+
+Each session has a directory `<runtime>/poimen/sessions/<session id>/` with mode `0700`, where `<runtime>` is `$XDG_RUNTIME_DIR` (a directory only the user can enter). It holds the socket `holder.sock` (mode `0600`) and `meta.json`, written by the holder when it starts, with the session id, the holder's process id and the child's process id.
+
+After a daemon restart the daemon lists `sessions/`, and for each directory:
+
+1. Reads `meta.json`. A missing or unreadable file means the record is stale.
+2. Connects to `holder.sock` and sends `hello` with the session id it expects.
+3. Accepts the holder only if it answers `hello_ok` with the same `child_pid` as `meta.json`. A holder that serves another session answers `unknown_session`. A socket nobody answers on, or a `child_pid` that does not match, is a stale record and the daemon removes the directory.
+
+A stale record never causes a second shell to be started: starting a session is a separate request (`create`), and the daemon will not create one for a request id it already recorded (poimen#61).
+
+## Who may connect
+
+Only the owning user: the directory is `0700` and the socket `0600`. The holder does **not** yet check the connecting process's user id. That needs an operating-system call this workspace keeps out of every crate except `holder` (see `docs/architecture/workspace.md`), so it is left for the daemon work and tracked there.
+
+## Messages
+
+| Request | Reply | Effect |
+| --- | --- | --- |
+| `hello` | `hello_ok` or `error` | Version and session check |
+| `status` | `status` | pid, size, bytes of output so far, last applied input, exit |
+| `write` | `done` or `duplicate` | Input for the child, applied in the order received |
+| `resize` | `done` | Terminal size through the master side; the child gets `SIGWINCH` |
+| `terminate` | `done` | Kill every process in the child's session, then exit |
+| `snapshot` | `snapshot` | Recent output with its byte offset |
+| `subscribe` | `snapshot`, then pushed `output` and finally `exited` | Replay from an offset, then follow |
+
+Responses echo the request `id`. Pushed `output` and `exited` messages use id `0`. `exited` is sent after the last `output`, and the holder keeps running briefly afterwards so the daemon can read the exit status.
+
+## Input ordering
+
+Every `write` carries `input_seq`, which the daemon increases by one per write for the whole session. The holder applies writes in the order received on a connection and remembers the highest `input_seq` applied. A `write` whose number was already applied is answered `duplicate` and not sent to the child again. This makes a retry after a lost reply safe. A number that skips ahead is accepted and the gap is the daemon's to explain; the holder does not reorder.
+
+## Output offsets
+
+Output is numbered by byte offset from the start of the session. The holder keeps the last `RING_BYTES` (64 KiB) of output. `snapshot` and `subscribe` report the offset of the first byte they return. If it is greater than the requested `from`, older bytes were dropped and the client should repaint from the screen state instead of appending. A slow subscriber never blocks the child: the holder drains the PTY into the ring regardless.
+
+## What can be repeated
+
+| Request | Safe to repeat |
+| --- | --- |
+| `hello`, `status`, `snapshot`, `subscribe`, `resize`, `terminate` | Yes |
+| `write` | Yes, with the same `input_seq` |
+
+## Not covered yet
+
+The peer user check above; streaming to several clients with backpressure and a full screen snapshot (#50); input priority for terminal replies (#26); descendants that start their own session escape `terminate` (see EXP-0004 and ADR-0005).

@@ -4,6 +4,7 @@
 //! See `docs/protocol/local.md`.
 
 mod frame;
+pub mod holder;
 mod message;
 
 pub use frame::{FrameError, MAX_FRAME_LEN, read_frame, write_frame};

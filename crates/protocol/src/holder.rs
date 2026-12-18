@@ -1,0 +1,134 @@
+//! Control channel between the daemon and one holder. Same framing as the local protocol; one holder serves one session.
+
+use crate::message::{ErrorCode, ExitInfo};
+use poimen_domain::session::SessionId;
+use serde::{Deserialize, Serialize};
+
+/// Terminal bytes inside JSON: standard base64, so any byte value survives.
+mod bytes {
+    use base64::{Engine, engine::general_purpose::STANDARD};
+    use serde::{Deserialize, Deserializer, Serializer, de::Error};
+
+    pub fn serialize<S: Serializer>(b: &[u8], s: S) -> Result<S::Ok, S::Error> {
+        s.serialize_str(&STANDARD.encode(b))
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<Vec<u8>, D::Error> {
+        STANDARD
+            .decode(String::deserialize(d)?)
+            .map_err(|e| D::Error::custom(format!("invalid base64: {e}")))
+    }
+}
+
+mod session_id {
+    use super::SessionId;
+    use serde::{Deserialize, Deserializer, Serializer, de::Error};
+
+    pub fn serialize<S: Serializer>(id: &SessionId, s: S) -> Result<S::Ok, S::Error> {
+        s.collect_str(id)
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<SessionId, D::Error> {
+        let s = String::deserialize(d)?;
+        s.parse()
+            .map_err(|_| D::Error::custom(format!("invalid session id {s:?}")))
+    }
+}
+
+/// Largest chunk of terminal bytes in one message, so a frame always fits `MAX_FRAME_LEN` after base64.
+pub const MAX_CHUNK_BYTES: usize = 32 * 1024;
+
+/// Bytes of recent output a holder keeps for snapshots and late subscribers.
+pub const RING_BYTES: usize = 64 * 1024;
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HolderRequest {
+    pub id: u64,
+    #[serde(flatten)]
+    pub body: HolderRequestBody,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum HolderRequestBody {
+    /// First message. `session` is the session the daemon believes this holder serves; a mismatch means a stale record.
+    Hello {
+        versions: Vec<u32>,
+        #[serde(with = "session_id")]
+        session: SessionId,
+    },
+    Status,
+    /// Input for the child. `input_seq` increases by one per write for the whole session, so a repeated write is not applied twice.
+    Write {
+        input_seq: u64,
+        #[serde(with = "bytes")]
+        data: Vec<u8>,
+    },
+    Resize {
+        rows: u16,
+        cols: u16,
+    },
+    /// End the session: kill every process in the child's session, then exit.
+    Terminate,
+    /// The recent output, without subscribing.
+    Snapshot,
+    /// Replay output from byte offset `from` (when still held), then push new output on this connection.
+    Subscribe {
+        from: Option<u64>,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HolderResponse {
+    /// Echoes the request id. Pushed `output` and `exited` messages use id 0.
+    pub id: u64,
+    #[serde(flatten)]
+    pub body: HolderResponseBody,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum HolderResponseBody {
+    HelloOk {
+        version: u32,
+        child_pid: u32,
+    },
+    Status {
+        status: HolderStatus,
+    },
+    /// The request was applied.
+    Done,
+    /// A repeated `write`: already applied, nothing was sent to the child again.
+    Duplicate,
+    /// Output starting at byte offset `offset`. When `offset` is larger than the requested `from`, the older bytes were dropped.
+    Snapshot {
+        offset: u64,
+        #[serde(with = "bytes")]
+        data: Vec<u8>,
+    },
+    Output {
+        offset: u64,
+        #[serde(with = "bytes")]
+        data: Vec<u8>,
+    },
+    /// The child ended. Sent after all of its output.
+    Exited {
+        exit: ExitInfo,
+    },
+    Error {
+        code: ErrorCode,
+        message: String,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HolderStatus {
+    pub child_pid: u32,
+    pub rows: u16,
+    pub cols: u16,
+    /// Bytes of output produced so far; the offset the next byte will have.
+    pub output_offset: u64,
+    /// Highest `input_seq` applied so far (0 when none).
+    pub last_input_seq: u64,
+    pub exit: Option<ExitInfo>,
+}

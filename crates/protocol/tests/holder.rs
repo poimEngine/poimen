@@ -1,0 +1,214 @@
+use poimen_domain::session::SessionId;
+use poimen_protocol::holder::*;
+use poimen_protocol::{ErrorCode, ExitInfo, MAX_FRAME_LEN, read_frame, write_frame};
+use serde_json::Value;
+use std::{fs, io::Cursor, path::PathBuf};
+
+fn requests() -> Vec<(&'static str, HolderRequest)> {
+    let r = |id, body| HolderRequest { id, body };
+    vec![
+        (
+            "holder-req-hello",
+            r(
+                1,
+                HolderRequestBody::Hello {
+                    versions: vec![1],
+                    session: SessionId::new(7),
+                },
+            ),
+        ),
+        ("holder-req-status", r(2, HolderRequestBody::Status)),
+        (
+            "holder-req-write",
+            r(
+                3,
+                HolderRequestBody::Write {
+                    input_seq: 5,
+                    data: b"ls -la\r\x1b[A\xff".to_vec(),
+                },
+            ),
+        ),
+        (
+            "holder-req-resize",
+            r(
+                4,
+                HolderRequestBody::Resize {
+                    rows: 40,
+                    cols: 132,
+                },
+            ),
+        ),
+        ("holder-req-terminate", r(5, HolderRequestBody::Terminate)),
+        ("holder-req-snapshot", r(6, HolderRequestBody::Snapshot)),
+        (
+            "holder-req-subscribe",
+            r(7, HolderRequestBody::Subscribe { from: Some(1024) }),
+        ),
+        (
+            "holder-req-subscribe-latest",
+            r(8, HolderRequestBody::Subscribe { from: None }),
+        ),
+    ]
+}
+
+fn responses() -> Vec<(&'static str, HolderResponse)> {
+    let r = |id, body| HolderResponse { id, body };
+    let status = HolderStatus {
+        child_pid: 4242,
+        rows: 24,
+        cols: 80,
+        output_offset: 9000,
+        last_input_seq: 5,
+        exit: None,
+    };
+    vec![
+        (
+            "holder-res-hello-ok",
+            r(
+                1,
+                HolderResponseBody::HelloOk {
+                    version: 1,
+                    child_pid: 4242,
+                },
+            ),
+        ),
+        (
+            "holder-res-status",
+            r(2, HolderResponseBody::Status { status }),
+        ),
+        ("holder-res-done", r(4, HolderResponseBody::Done)),
+        ("holder-res-duplicate", r(3, HolderResponseBody::Duplicate)),
+        (
+            "holder-res-snapshot",
+            r(
+                6,
+                HolderResponseBody::Snapshot {
+                    offset: 512,
+                    data: b"$ \x1b[0m".to_vec(),
+                },
+            ),
+        ),
+        (
+            "holder-res-output",
+            r(
+                0,
+                HolderResponseBody::Output {
+                    offset: 9000,
+                    data: vec![0, 1, 2, 255],
+                },
+            ),
+        ),
+        (
+            "holder-res-exited",
+            r(
+                0,
+                HolderResponseBody::Exited {
+                    exit: ExitInfo::Code(0),
+                },
+            ),
+        ),
+        (
+            "holder-res-error",
+            r(
+                1,
+                HolderResponseBody::Error {
+                    code: ErrorCode::UnknownSession,
+                    message: "this holder serves s7, not s9".into(),
+                },
+            ),
+        ),
+    ]
+}
+
+fn fixture(name: &str) -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../tests/fixtures/protocol")
+        .join(format!("{name}.json"))
+}
+
+fn check<T: serde::Serialize + serde::de::DeserializeOwned + PartialEq + std::fmt::Debug>(
+    name: &str,
+    msg: &T,
+) {
+    let value = serde_json::to_value(msg).unwrap();
+    if std::env::var_os("UPDATE_FIXTURES").is_some() {
+        fs::write(
+            fixture(name),
+            serde_json::to_string_pretty(&value).unwrap() + "\n",
+        )
+        .unwrap();
+    }
+    let on_disk: Value = serde_json::from_str(
+        &fs::read_to_string(fixture(name))
+            .unwrap_or_else(|_| panic!("missing fixture {name}; run with UPDATE_FIXTURES=1")),
+    )
+    .unwrap();
+    assert_eq!(value, on_disk, "{name}: wire form changed");
+    assert_eq!(
+        &serde_json::from_value::<T>(on_disk).unwrap(),
+        msg,
+        "{name}: round trip"
+    );
+    let mut buf = Vec::new();
+    write_frame(&mut buf, msg).unwrap();
+    assert_eq!(&read_frame::<_, T>(&mut Cursor::new(buf)).unwrap(), msg);
+}
+
+#[test]
+fn every_holder_message_matches_its_fixture_and_round_trips() {
+    for (n, m) in requests() {
+        check(n, &m);
+    }
+    for (n, m) in responses() {
+        check(n, &m);
+    }
+}
+
+#[test]
+fn every_byte_value_survives_the_encoding() {
+    let all: Vec<u8> = (0..=255).collect();
+    let msg = HolderRequest {
+        id: 1,
+        body: HolderRequestBody::Write {
+            input_seq: 1,
+            data: all.clone(),
+        },
+    };
+    let mut buf = Vec::new();
+    write_frame(&mut buf, &msg).unwrap();
+    let back: HolderRequest = read_frame(&mut Cursor::new(buf)).unwrap();
+    assert_eq!(
+        back.body,
+        HolderRequestBody::Write {
+            input_seq: 1,
+            data: all
+        }
+    );
+}
+
+#[test]
+fn a_maximum_chunk_always_fits_in_one_frame() {
+    let chunk = vec![0xffu8; MAX_CHUNK_BYTES];
+    let msg = HolderResponse {
+        id: 0,
+        body: HolderResponseBody::Output {
+            offset: u64::MAX,
+            data: chunk,
+        },
+    };
+    let mut buf = Vec::new();
+    write_frame(&mut buf, &msg).expect("32 KiB of worst-case bytes must fit under MAX_FRAME_LEN");
+    assert!(buf.len() - 4 <= MAX_FRAME_LEN);
+}
+
+#[test]
+fn malformed_holder_messages_are_rejected() {
+    for bad in [
+        r#"{"id":1,"type":"write","input_seq":1,"data":"not base64!!"}"#,
+        r#"{"id":1,"type":"hello","versions":[1],"session":"banana"}"#,
+        r#"{"id":1,"type":"write","data":"AA=="}"#,
+        r#"{"id":1,"type":"detonate"}"#,
+    ] {
+        assert!(serde_json::from_str::<HolderRequest>(bad).is_err(), "{bad}");
+    }
+}
