@@ -1,0 +1,141 @@
+use poimen_vt::{Color, FLAG_BOLD, FLAG_INVERSE, FLAG_ITALIC, FLAG_UNDERLINE, Screen};
+
+/// Feed `bytes` in fixed-size chunks and return the resulting snapshot (ignoring `seq`).
+fn replay_chunked(rows: u16, cols: u16, bytes: &[u8], chunk_size: usize) -> poimen_vt::Snapshot {
+    let mut screen = Screen::new(rows, cols, 1000);
+    for chunk in bytes.chunks(chunk_size) {
+        screen.feed(chunk);
+    }
+    let mut snap = screen.snapshot();
+    snap.seq = 0;
+    snap
+}
+
+#[test]
+fn whole_buffer_and_fragmented_replays_match_for_unicode_and_control_sequences() {
+    // Mix ASCII, CJK wide chars, combining diacritics, emoji, and ANSI SGR/cursor sequences.
+    let stream = concat!(
+        "\x1b[1;38;2;255;128;64mHola\x1b[0m ",
+        "日本語 ",
+        "e\u{0301} ",
+        "🚀 ",
+        "\x1b[4;7mestilo\x1b[0m\r\n",
+        "linea 2\x1b[3DXYZ"
+    )
+    .as_bytes();
+
+    let whole = replay_chunked(10, 40, stream, stream.len());
+    for chunk_size in [1, 2, 3, 7, 13] {
+        let fragmented = replay_chunked(10, 40, stream, chunk_size);
+        assert_eq!(
+            fragmented, whole,
+            "chunk size {chunk_size} diverged from whole-buffer replay"
+        );
+    }
+
+    let plain = whole.plain_lines();
+    assert!(
+        plain[0].contains("Hola 日本語 e\u{0301} 🚀 estilo"),
+        "{plain:?}"
+    );
+    assert_eq!(plain[1], "lineXYZ");
+}
+
+#[test]
+fn seven_byte_split_multibyte_regression() {
+    // 7-byte chunking intentionally splits 2-, 3-, and 4-byte UTF-8 sequences and CSI escapes
+    // mid-sequence across chunk boundaries.
+    let mut payload = Vec::new();
+    for i in 0..20 {
+        payload.extend_from_slice(
+            format!("\x1b[38;5;{}m[{}] café 漢字 🧪\x1b[0m ", 16 + i, i).as_bytes(),
+        );
+    }
+    let whole = replay_chunked(12, 60, &payload, payload.len());
+    let split7 = replay_chunked(12, 60, &payload, 7);
+    let split1 = replay_chunked(12, 60, &payload, 1);
+    assert_eq!(split7, whole);
+    assert_eq!(split1, whole);
+    let joined = split7.plain_lines().join("");
+    assert!(joined.contains("café 漢字 🧪"), "{joined:?}");
+}
+
+#[test]
+fn sgr_colors_and_attributes_are_preserved_in_runs() {
+    let mut screen = Screen::new(4, 40, 100);
+    screen.feed(b"\x1b[1;3;4;7;38;2;10;20;30;48;5;200mHi\x1b[0m plain");
+    let snap = screen.snapshot();
+    assert_eq!(snap.lines[0].runs.len(), 2);
+    let styled = &snap.lines[0].runs[0];
+    assert_eq!(styled.text, "Hi");
+    assert_eq!(styled.style.fg, Color::Rgb(10, 20, 30));
+    assert_eq!(styled.style.bg, Color::Indexed(200));
+    assert_eq!(
+        styled.style.flags,
+        FLAG_BOLD | FLAG_ITALIC | FLAG_UNDERLINE | FLAG_INVERSE
+    );
+    let plain = &snap.lines[0].runs[1];
+    assert_eq!(plain.text, " plain");
+    assert!(plain.style.is_default());
+}
+
+#[test]
+fn alternate_screen_preserves_and_restores_primary_buffer() {
+    let mut screen = Screen::new(5, 30, 100);
+    screen.feed(b"primary line 1\r\nprimary line 2");
+    let before = screen.snapshot();
+    assert!(!before.alt_screen);
+    assert_eq!(before.plain_lines()[0], "primary line 1");
+    assert_eq!(before.plain_lines()[1], "primary line 2");
+
+    // Enter alternate screen (DECSET 1049) and draw fullscreen app content.
+    screen.feed(b"\x1b[?1049h\x1b[HALT APP SCREEN");
+    let during = screen.snapshot();
+    assert!(during.alt_screen);
+    assert_eq!(during.plain_lines()[0], "ALT APP SCREEN");
+    assert_eq!(during.plain_lines()[1], "");
+
+    // Leave alternate screen (DECRST 1049): primary content returns intact.
+    screen.feed(b"\x1b[?1049l");
+    let after = screen.snapshot();
+    assert!(!after.alt_screen);
+    assert_eq!(after.plain_lines()[0], "primary line 1");
+    assert_eq!(after.plain_lines()[1], "primary line 2");
+}
+
+#[test]
+fn scrollback_history_respects_configured_limit_and_resize_updates_grid() {
+    let mut screen = Screen::new(4, 20, 10);
+    for i in 0..50 {
+        screen.feed(format!("row {i}\r\n").as_bytes());
+    }
+    assert!(
+        screen.scrollback_lines() <= 10,
+        "scrollback {} exceeded limit 10",
+        screen.scrollback_lines()
+    );
+    let snap = screen.snapshot();
+    assert!(snap.plain_lines().iter().any(|l| l == "row 49"));
+
+    let seq_before = screen.seq();
+    screen.resize(8, 50);
+    assert_eq!(screen.size(), (8, 50));
+    assert!(screen.seq() > seq_before);
+    let resized = screen.snapshot();
+    assert_eq!((resized.rows, resized.cols), (8, 50));
+    assert_eq!(resized.lines.len(), 8);
+}
+
+#[test]
+fn cursor_position_and_visibility_are_tracked() {
+    let mut screen = Screen::new(6, 20, 50);
+    screen.feed(b"\x1b[3;5HX");
+    let snap = screen.snapshot();
+    assert!(snap.cursor_visible);
+    assert_eq!((snap.cursor_row, snap.cursor_col), (2, 5));
+
+    screen.feed(b"\x1b[?25l");
+    assert!(!screen.snapshot().cursor_visible);
+    screen.feed(b"\x1b[?25h");
+    assert!(screen.snapshot().cursor_visible);
+}

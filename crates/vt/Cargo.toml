@@ -1,0 +1,9 @@
+[package]
+name = "poimen-vt"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+alacritty_terminal = "0.26.0"
