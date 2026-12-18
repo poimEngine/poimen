@@ -6,16 +6,22 @@ use crate::holder_client::{
     to_domain_exit,
 };
 use crate::reconcile::reconcile_sessions;
+use crate::store::{AckResult, RequestOutcome, Store, from_kind_info};
 use crate::topology_state::{PersistedTopology, save_persisted_topology};
 use crate::transport::{OwnedSocket, session_dir, socket_path};
 use poimen_domain::access::{ActorId, GrantId};
-use poimen_domain::session::{AttachError, ClientId, Event, ExitStatus, Owner, Session, SessionId};
-use poimen_domain::topology::{PaneContext, TabId, Topology, WorkspaceId};
-use poimen_protocol::{
-    AccessRoleInfo, ErrorCode, FrameError, Request, RequestBody, Response, ResponseBody,
-    SessionInfo, SessionTopology, StateInfo, negotiate, read_frame, write_frame,
+use poimen_domain::bus::{
+    MessageId, WaitId, validate_message_scope, validate_payload, validate_request_id,
+    validate_wait_scope,
 };
-use std::collections::BTreeMap;
+use poimen_domain::session::{AttachError, ClientId, Event, ExitStatus, Owner, Session, SessionId};
+use poimen_domain::topology::{PaneContext, PaneId, TabId, Topology, WorkspaceId};
+use poimen_protocol::{
+    AccessRoleInfo, ErrorCode, FrameError, MessageKindInfo, Request, RequestBody, Response,
+    ResponseBody, SessionInfo, SessionTopology, StateInfo, WaitStatusInfo, negotiate, read_frame,
+    write_frame,
+};
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io;
 use std::os::unix::net::UnixStream;
@@ -67,6 +73,7 @@ struct Registry {
 struct Shared {
     cfg: Config,
     registry: Mutex<Registry>,
+    store: Mutex<Store>,
     next_client: AtomicU64,
 }
 
@@ -77,7 +84,11 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 /// Bind the user-owned daemon socket and serve local protocol v1 clients until `shutdown` becomes `true`.
 pub fn serve_until(cfg: Config, shutdown: Arc<AtomicBool>) -> io::Result<()> {
     let owned = OwnedSocket::bind(&cfg.runtime_dir, cfg.owner_uid)?;
-    let (sessions, next_id, topology, _) = reconcile_sessions(&cfg.runtime_dir, cfg.owner_uid)?;
+    let (sessions, next_id, topology, report) =
+        reconcile_sessions(&cfg.runtime_dir, cfg.owner_uid)?;
+    let store = Store::open(&cfg.runtime_dir)?;
+    let adopted_set: BTreeSet<SessionId> = report.adopted.iter().copied().collect();
+    let _ = store.reconcile_in_flight(&adopted_set)?;
     let shared = Arc::new(Shared {
         cfg,
         registry: Mutex::new(Registry {
@@ -86,6 +97,7 @@ pub fn serve_until(cfg: Config, shutdown: Arc<AtomicBool>) -> io::Result<()> {
             access: DaemonAccess::default(),
             sessions,
         }),
+        store: Mutex::new(store),
         next_client: AtomicU64::new(1),
     });
 
@@ -163,7 +175,16 @@ fn handle_client(shared: Arc<Shared>, mut conn: UnixStream, client_id: ClientId)
                 cwd,
                 workspace,
                 tab,
-            } => handle_create(&shared, &program, &args, cwd.as_deref(), workspace, tab),
+                request_id,
+            } => handle_create(
+                &shared,
+                &program,
+                &args,
+                cwd.as_deref(),
+                workspace,
+                tab,
+                request_id.as_deref(),
+            ),
             RequestBody::List => handle_list(&shared),
             RequestBody::Inspect { session } => handle_inspect(&shared, session),
             RequestBody::Attach { session } => handle_attach(&shared, session, client_id),
@@ -178,6 +199,37 @@ fn handle_client(shared: Arc<Shared>, mut conn: UnixStream, client_id: ClientId)
                 handle_revoke_access(&shared, session, &grant_id)
             }
             RequestBody::ListAccess { session } => handle_list_access(&shared, session),
+            RequestBody::SendMessage {
+                workspace,
+                from,
+                to,
+                kind,
+                payload,
+            } => handle_send_message(&shared, workspace, from, to, kind, &payload),
+            RequestBody::ReadMessages {
+                workspace,
+                pane,
+                unread_only,
+                limit,
+            } => handle_read_messages(&shared, workspace, pane, unread_only, limit),
+            RequestBody::AckMessage { message_id, pane } => {
+                handle_ack_message(&shared, &message_id, pane)
+            }
+            RequestBody::RegisterWait {
+                workspace,
+                waiter,
+                awaited,
+                reason,
+            } => handle_register_wait(&shared, workspace, waiter, &awaited, &reason),
+            RequestBody::ResolveWait { wait_id, summary } => {
+                handle_update_wait(&shared, &wait_id, WaitStatusInfo::Resolved, &summary)
+            }
+            RequestBody::CancelWait { wait_id, reason } => {
+                handle_update_wait(&shared, &wait_id, WaitStatusInfo::Canceled, &reason)
+            }
+            RequestBody::ListWaits { workspace, waiter } => {
+                handle_list_waits(&shared, workspace, waiter)
+            }
         };
         if send(&mut conn, id, body).is_err() {
             break;
@@ -198,10 +250,57 @@ fn handle_create(
     cwd: Option<&str>,
     workspace: Option<WorkspaceId>,
     tab: Option<TabId>,
+    request_id: Option<&str>,
 ) -> ResponseBody {
     if program.trim().is_empty() {
         return err(ErrorCode::InvalidRequest, "program must not be empty");
     }
+    if let Some(rid) = request_id {
+        if let Err(e) = validate_request_id(rid) {
+            return err(ErrorCode::InvalidRequest, e.to_string());
+        }
+        match lock(&shared.store).lookup_request(rid) {
+            Ok(Some(RequestOutcome::Completed { session })) => {
+                let mut reg = lock(&shared.registry);
+                if let Some(entry) = reg.sessions.get_mut(&session) {
+                    refresh_entry(entry);
+                    return ResponseBody::Created { info: entry.info() };
+                }
+                return err(
+                    ErrorCode::AmbiguousRecovery,
+                    format!(
+                        "request {rid} completed as {session}, but that session is no longer running"
+                    ),
+                );
+            }
+            Ok(Some(RequestOutcome::InFlight { session })) => {
+                return err(
+                    ErrorCode::AmbiguousRecovery,
+                    format!("request {rid} is already in flight for {session}"),
+                );
+            }
+            Ok(Some(RequestOutcome::Ambiguous { session, message })) => {
+                return err(
+                    ErrorCode::AmbiguousRecovery,
+                    format!("request {rid} ({session}): {message}"),
+                );
+            }
+            Ok(Some(RequestOutcome::Failed { message })) => {
+                return err(
+                    ErrorCode::Internal,
+                    format!("previous request {rid} failed: {message}"),
+                );
+            }
+            Ok(None) => {}
+            Err(e) => {
+                return err(
+                    ErrorCode::Internal,
+                    format!("failed to read durable request store: {e}"),
+                );
+            }
+        }
+    }
+
     let (id, dir, ctx) = {
         let mut reg = lock(&shared.registry);
         let id = SessionId::new(reg.next_id);
@@ -218,6 +317,15 @@ fn handle_create(
             return err(
                 ErrorCode::Internal,
                 format!("failed to persist topology counters: {e}"),
+            );
+        }
+        if let Some(rid) = request_id
+            && let Err(e) = lock(&shared.store).begin_request(rid, id)
+        {
+            reg.topology.close_pane(loc.pane);
+            return err(
+                ErrorCode::Internal,
+                format!("failed to record in-flight request {rid}: {e}"),
             );
         }
         let session_topo = SessionTopology {
@@ -257,6 +365,9 @@ fn handle_create(
         cwd,
     ) {
         Ok(meta) => {
+            if let Some(rid) = request_id {
+                let _ = lock(&shared.store).complete_request(rid, id);
+            }
             let mut reg = lock(&shared.registry);
             if let Some(entry) = reg.sessions.get_mut(&id) {
                 let _ = entry.session.apply(Event::Started);
@@ -267,13 +378,17 @@ fn handle_create(
             }
         }
         Err(e) => {
+            let msg = format!("failed to start holder: {e}");
+            if let Some(rid) = request_id {
+                let _ = lock(&shared.store).fail_request(rid, &msg);
+            }
             let _ = fs::remove_dir_all(&dir);
             let mut reg = lock(&shared.registry);
             reg.topology.close_pane(ctx.pane);
             if let Some(entry) = reg.sessions.get_mut(&id) {
                 let _ = entry.session.apply(Event::StartFailed);
             }
-            err(ErrorCode::Internal, format!("failed to start holder: {e}"))
+            err(ErrorCode::Internal, msg)
         }
     }
 }
@@ -447,5 +562,134 @@ fn handle_list_access(shared: &Shared, session: SessionId) -> ResponseBody {
     }
     ResponseBody::AccessList {
         grants: reg.access.list(session),
+    }
+}
+
+fn handle_send_message(
+    shared: &Shared,
+    workspace: WorkspaceId,
+    from: PaneId,
+    to: Option<PaneId>,
+    kind: MessageKindInfo,
+    payload: &str,
+) -> ResponseBody {
+    if let Err(e) = validate_message_scope(workspace, from, to) {
+        return err(ErrorCode::PermissionDenied, e.to_string());
+    }
+    if let Err(e) = validate_payload(payload) {
+        return err(ErrorCode::InvalidRequest, e.to_string());
+    }
+    match lock(&shared.store).send_message(workspace, from, to, from_kind_info(kind), payload) {
+        Ok(message) => ResponseBody::MessageSent { message },
+        Err(e) => err(ErrorCode::Internal, e.to_string()),
+    }
+}
+
+fn handle_read_messages(
+    shared: &Shared,
+    workspace: WorkspaceId,
+    pane: PaneId,
+    unread_only: bool,
+    limit: Option<u32>,
+) -> ResponseBody {
+    if pane.workspace() != workspace {
+        return err(
+            ErrorCode::PermissionDenied,
+            format!(
+                "pane {pane} in workspace {} cannot read messages from workspace {workspace}",
+                pane.workspace()
+            ),
+        );
+    }
+    match lock(&shared.store).read_messages(workspace, pane, unread_only, limit) {
+        Ok(messages) => ResponseBody::Messages { messages },
+        Err(e) => err(ErrorCode::Internal, e.to_string()),
+    }
+}
+
+fn handle_ack_message(shared: &Shared, message_id: &str, pane: PaneId) -> ResponseBody {
+    let parsed: MessageId = match message_id.parse() {
+        Ok(m) => m,
+        Err(e) => return err(ErrorCode::InvalidRequest, e.to_string()),
+    };
+    match lock(&shared.store).ack_message(parsed, pane) {
+        Ok(AckResult::Acked) => ResponseBody::MessageAcked {
+            message_id: parsed.to_string(),
+        },
+        Ok(AckResult::NotFound) => err(
+            ErrorCode::InvalidRequest,
+            format!("unknown message {message_id}"),
+        ),
+        Ok(AckResult::ScopeDenied) => err(
+            ErrorCode::PermissionDenied,
+            format!("pane {pane} is not authorized to ack message {message_id}"),
+        ),
+        Err(e) => err(ErrorCode::Internal, e.to_string()),
+    }
+}
+
+fn handle_register_wait(
+    shared: &Shared,
+    workspace: WorkspaceId,
+    waiter: PaneId,
+    awaited_raw: &[String],
+    reason: &str,
+) -> ResponseBody {
+    if reason.trim().is_empty() {
+        return err(ErrorCode::InvalidRequest, "wait reason must not be empty");
+    }
+    let mut awaited = Vec::with_capacity(awaited_raw.len());
+    for raw in awaited_raw {
+        match raw.parse::<PaneId>() {
+            Ok(p) => awaited.push(p),
+            Err(e) => return err(ErrorCode::InvalidRequest, e.to_string()),
+        }
+    }
+    if let Err(e) = validate_wait_scope(workspace, waiter, &awaited) {
+        let code = match e {
+            poimen_domain::bus::BusError::CrossWorkspaceScope { .. } => ErrorCode::PermissionDenied,
+            _ => ErrorCode::InvalidRequest,
+        };
+        return err(code, e.to_string());
+    }
+    match lock(&shared.store).register_wait(workspace, waiter, &awaited, reason) {
+        Ok(wait) => ResponseBody::WaitRegistered { wait },
+        Err(e) => err(ErrorCode::Internal, e.to_string()),
+    }
+}
+
+fn handle_update_wait(
+    shared: &Shared,
+    wait_id: &str,
+    status: WaitStatusInfo,
+    outcome: &str,
+) -> ResponseBody {
+    let parsed: WaitId = match wait_id.parse() {
+        Ok(w) => w,
+        Err(e) => return err(ErrorCode::InvalidRequest, e.to_string()),
+    };
+    match lock(&shared.store).update_wait(parsed, status, outcome) {
+        Ok(Some(wait)) => ResponseBody::WaitUpdated { wait },
+        Ok(None) => err(ErrorCode::InvalidRequest, format!("unknown wait {wait_id}")),
+        Err(e) => err(ErrorCode::Internal, e.to_string()),
+    }
+}
+
+fn handle_list_waits(
+    shared: &Shared,
+    workspace: WorkspaceId,
+    waiter: Option<PaneId>,
+) -> ResponseBody {
+    if let Some(w) = waiter
+        && w.workspace() != workspace
+    {
+        return err(
+            ErrorCode::PermissionDenied,
+            format!("pane {w} cannot list waits in workspace {workspace}"),
+        );
+    }
+    match lock(&shared.store).list_waits(workspace, waiter) {
+        Ok(waits) => ResponseBody::Waits { waits },
+        Err(e) => err(ErrorCode::Internal, e.to_string()),
     }
 }

@@ -382,6 +382,7 @@ fn create_shell_session(
             .map(|p| p.display().to_string()),
         workspace,
         tab,
+        request_id: None,
     })? {
         ResponseBody::Created { info } => Ok(info.id),
         ResponseBody::Error { code, message } => {

@@ -31,6 +31,7 @@ fn requests() -> Vec<(&'static str, Request)> {
                     cwd: Some("/tmp".into()),
                     workspace: None,
                     tab: None,
+                    request_id: None,
                 },
             ),
         ),
@@ -175,6 +176,7 @@ fn oversized_frames_are_rejected_before_allocating() {
             cwd: None,
             workspace: None,
             tab: None,
+            request_id: None,
         },
     };
     assert!(matches!(
@@ -236,6 +238,7 @@ fn topology_fields_round_trip_and_reject_bad_ids() {
             cwd: None,
             workspace: Some("w1".parse().unwrap()),
             tab: Some("w1:t2".parse().unwrap()),
+            request_id: Some("req-001".into()),
         },
     };
     let mut buf = Vec::new();
@@ -291,5 +294,22 @@ fn topology_fields_round_trip_and_reject_bad_ids() {
     assert_eq!(
         read_frame::<_, Request>(&mut Cursor::new(buf)).unwrap(),
         grant_req
+    );
+
+    let msg_req = Request {
+        id: 12,
+        body: RequestBody::SendMessage {
+            workspace: "w1".parse().unwrap(),
+            from: "w1:p1".parse().unwrap(),
+            to: Some("w1:p2".parse().unwrap()),
+            kind: MessageKindInfo::Brief,
+            payload: "implement tests".into(),
+        },
+    };
+    let mut buf = Vec::new();
+    write_frame(&mut buf, &msg_req).unwrap();
+    assert_eq!(
+        read_frame::<_, Request>(&mut Cursor::new(buf)).unwrap(),
+        msg_req
     );
 }
