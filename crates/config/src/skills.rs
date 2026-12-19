@@ -159,14 +159,43 @@ pub fn builtin_skills() -> BTreeMap<String, SkillDoc> {
             "# Go Conventions\n\n- Run `go vet ./...` and `go test -race ./...`; keep error wrapping explicit and context cancellation clean.",
         ),
         (
+            "poimen-comms",
+            "Global agent protocol guide: discover yourself and peer agents, inspect topology/worktrees/machines, and coordinate over Poimen's durable bus and waits.",
+            "# Poimen Agent Communication & Discovery Protocol\n\n\
+You are running inside a managed **Poimen** pane. Every `poimen` CLI command automatically connects to your daemon via `$POIMEN_SOCKET` and returns structured JSON (exit `0` ok stdout, `1` runtime error JSON stderr, `2` usage error).\n\n\
+## 1. Know Yourself & Discover Peer Agents\n\
+- Authoritative environment variables injected by Poimen: `POIMEN_ENV`, `POIMEN_MACHINE_ID`, `POIMEN_WORKSPACE_ID`, `POIMEN_TAB_ID`, `POIMEN_PANE_ID`, `POIMEN_SOCKET`, plus role metadata `POIMEN_AGENT_NAME`, `POIMEN_ROLE`, `POIMEN_VENDOR`, `POIMEN_MODEL`, `POIMEN_RESOURCE_ROLE`, `POIMEN_PERMISSION_CEILING`, `POIMEN_READ_ONLY`, `POIMEN_SKILLS_DIR`, `POIMEN_WORKTREE`.\n\
+- **Single-shot situational awareness:** `poimen agent whoami` — returns your identity, pane/tab/workspace/worktree, all live peer agents, unread inbox count, active waits, and configured WireGuard machines.\n\
+- **Find where other agents are:** `poimen agent list` (shows each agent's `name`, `role`, `provider`, `workspace`, `tab`, `pane`, `state`, and `worktree_path`).\n\
+- **Inspect topology & hosts:** `poimen workspace list`, `poimen tab list`, `poimen pane list`, `poimen machine list`, `poimen role list`, `poimen pattern list`.\n\n\
+## 2. Durable Inter-Agent Message Bus (`send` / `inbox` / `ack`)\n\
+- **Direct message (by agent name or pane ID):**\n  `poimen agent send --to <agent-name|pane-id> --kind <brief|update|deliverable|question> \"<payload>\"`\n\
+- **Workspace broadcast (all peers in your workspace — omit `--to`):**\n  `poimen agent send --kind update \"<payload>\"`\n\
+- **Check unread messages:**\n  `poimen agent inbox --current --unread`\n\
+- **Acknowledge every processed message:**\n  `poimen agent ack <MSG_ID> --current`\n\
+- Message kinds: `brief` (assignment), `update` (progress), `deliverable` (finished artifact/branch/commit/test result), `question` (needs input), `system` (runtime event).\n\n\
+## 3. Explicit Blocking Waits (`register-wait` / `resolve-wait`)\n\
+- When waiting on one or more peers, register a durable wait so peers and the operator TUI (`[blocked]` / `!`) see it:\n  `poimen agent register-wait --await <agent-or-pane>[,...] --reason \"<what you need>\"`\n\
+- Inspect waits: `poimen agent waits --workspace $POIMEN_WORKSPACE_ID`.\n\
+- Always resolve or cancel once unblocked: `poimen agent resolve-wait <WAIT_ID> --summary \"<result>\"` or `poimen agent cancel-wait <WAIT_ID> --reason \"<why>\"`.\n\n\
+## 4. Non-Intrusive Peer Reading & Safe Prompting\n\
+- Read a peer's terminal safely without interrupting them: `poimen agent read <agent-name|pane-id> --mode visible --lines 40` (or `--mode recent`).\n\
+- Wait for a peer milestone: `poimen agent wait <agent-name|pane-id> --until \"<TEXT>\" --timeout-ms 10000`.\n\
+- Send a prompt safely (aborts with `agent_blocked` if the peer is at an approval prompt): `poimen agent prompt <agent-name|pane-id> \"<text>\" [--wait --until \"<marker>\"]`.\n\n\
+## 5. Coordination & Safety Boundaries\n\
+- Honor `POIMEN_PERMISSION_CEILING` (`deny|ask|edit|full`) and `POIMEN_READ_ONLY` (`1` = strictly read-only, never mutate repo files).\n\
+- Never edit another agent's `worktree_path`; hand off commits/branches via `deliverable` bus messages.\n\
+- Only lead roles (`can_spawn = true`, e.g. `brain`) should spawn workers with `poimen spawn <role> \"<task>\"` or `poimen pattern run <pattern> \"<task>\"`.",
+        ),
+        (
             "poimen-bus",
             "Use when coordinating with peer agents over Poimen's durable message bus and waits.",
-            "# Poimen Agent Bus\n\n- Use `poimen agent send --from $POIMEN_PANE_ID --workspace $POIMEN_WORKSPACE_ID --kind <brief|update|deliverable|question> <payload>`.\n- Read unread messages with `poimen agent inbox --current --unread` and confirm with `poimen agent ack <ID> --current`.\n- Track blocking dependencies with `poimen agent register-wait` and `resolve-wait`.",
+            "# Poimen Agent Bus\n\n- Discover peers first with `poimen agent whoami` or `poimen agent list`.\n- Send direct messages by agent name or pane ID: `poimen agent send --to <agent|pane> --kind <brief|update|deliverable|question> \"<payload>\"` (omit `--to` to broadcast to the workspace).\n- Read unread messages with `poimen agent inbox --current --unread` and confirm every processed message with `poimen agent ack <ID> --current`.\n- Track blocking dependencies with `poimen agent register-wait --await <agent|pane> --reason \"...\"` and finish with `resolve-wait` or `cancel-wait`.",
         ),
         (
             "poimen-orchestrate",
             "Use when spawning, inspecting, or coordinating panes and agents via the Poimen JSON CLI.",
-            "# Poimen Orchestration\n\n- Inspect topology via `poimen workspace list`, `poimen tab list`, and `poimen pane list`.\n- Launch role-based agents with `poimen spawn <role> <task>` or raw panes via `poimen pane split --no-focus`.\n- Check exit codes strictly: `0` ok JSON stdout, `1` runtime error JSON stderr, `2` usage error.",
+            "# Poimen Orchestration\n\n- Inspect topology and peers via `poimen agent whoami`, `poimen agent list`, `poimen workspace list`, `poimen tab list`, and `poimen pane list`.\n- Launch single role agents with `poimen spawn <role> \"<task>\"`, multi-role teams with `poimen pattern run <pattern> \"<task>\"`, or raw panes via `poimen pane split --no-focus`.\n- Check exit codes strictly: `0` ok JSON stdout, `1` runtime error JSON stderr, `2` usage error.",
         ),
     ];
 
@@ -181,7 +210,7 @@ pub fn builtin_skills() -> BTreeMap<String, SkillDoc> {
                 tier: SkillTier::Builtin,
                 path: None,
                 shadowed_tiers: Vec::new(),
-                is_global: false,
+                is_global: name == "poimen-comms",
                 is_disabled: false,
             },
         );

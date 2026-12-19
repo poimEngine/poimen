@@ -224,8 +224,11 @@ impl InputRouter {
 
         // Contract 10 §3.5 universal PTY Escape Hatch: Ctrl+\ exits PTY focus into NAV
         // while keeping Esc and Ctrl+C untouched for inner programs (vim/nvim/k9s).
+        // Note: standard Unix terminals send byte 0x1c for Ctrl+\ which crossterm parses as
+        // `KeyCode::Char('4') + CONTROL`, while Kitty keyboard protocol sends `Char('\\') + CONTROL`.
         // Use `:send-sigquit` from the command palette to forward literal Ctrl+\ (0x1c).
-        if key.modifiers.contains(KeyModifiers::CONTROL) && matches!(key.code, KeyCode::Char('\\'))
+        if key.modifiers.contains(KeyModifiers::CONTROL)
+            && matches!(key.code, KeyCode::Char('\\') | KeyCode::Char('4'))
         {
             self.focus = FocusMode::Nav;
             self.prefix_armed = false;

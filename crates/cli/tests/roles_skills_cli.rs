@@ -76,11 +76,11 @@ fn vendor_role_and_skill_cli_end_to_end() {
         .collect();
     assert!(eff.contains(&"lang-rust"), "expected lang-rust in {eff:?}");
 
-    // 3. skill list -> 16 built-ins
+    // 3. skill list -> 17 built-ins (including global `poimen-comms`)
     let out = run_poimen(&xdg, &repo, &["skill", "list"]);
     assert_eq!(out.status.code(), Some(0));
     let s = parse_stdout_json(&out);
-    assert_eq!(s["skills"].as_array().unwrap().len(), 16);
+    assert_eq!(s["skills"].as_array().unwrap().len(), 17);
 
     // 4. create a custom skill and attach it to a newly created custom role
     let out = run_poimen(

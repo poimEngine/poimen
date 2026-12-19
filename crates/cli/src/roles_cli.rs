@@ -14,7 +14,7 @@ use poimen_config::{
 };
 use poimen_daemon::{current_uid, read_meta, session_dir};
 use poimen_domain::topology::WorkspaceId;
-use poimen_protocol::{RequestBody, ResponseBody};
+use poimen_protocol::{MessageKindInfo, RequestBody, ResponseBody};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
@@ -147,9 +147,11 @@ pub fn run_machine(args: &[String]) -> Result<(), CliError> {
     Ok(())
 }
 
-pub fn run_pattern(args: &[String]) -> Result<(), CliError> {
+pub fn run_pattern(runtime_dir: &Path, args: &[String]) -> Result<(), CliError> {
     let Some(sub) = args.first().map(String::as_str) else {
-        return Err(usage("usage: poimen pattern <list|show> [NAME]"));
+        return Err(usage(
+            "usage: poimen pattern <list|show|run> [NAME] [TASK...]",
+        ));
     };
     let env = load_env()?;
     match sub {
@@ -195,8 +197,177 @@ pub fn run_pattern(args: &[String]) -> Result<(), CliError> {
             }));
             Ok(())
         }
+        "run" => run_pattern_launch(runtime_dir, &env, &args[1..]),
         other => Err(usage(format!("unknown pattern subcommand {other:?}"))),
     }
+}
+
+fn run_pattern_launch(
+    runtime_dir: &Path,
+    env: &LoadedEnv,
+    args: &[String],
+) -> Result<(), CliError> {
+    let Some(name) = args.first().filter(|a| !a.starts_with('-')) else {
+        return Err(usage(
+            "usage: poimen pattern run <NAME> [TASK...] [--workspace <W>] [--cwd <DIR>] [--no-worktree] [--shell-fallback] [--command <CMD>] [--no-prompt-paste]",
+        ));
+    };
+    let Some(pattern) = env.config.patterns.get(name) else {
+        return Err(runtime_err(
+            "unknown_pattern",
+            format!("unknown pattern {name:?} (run `poimen pattern list`)"),
+        ));
+    };
+
+    let mut workspace_override: Option<WorkspaceId> = None;
+    let mut cwd_override: Option<PathBuf> = None;
+    let mut no_worktree = false;
+    let mut shell_fallback = false;
+    let mut command_override: Option<String> = None;
+    let mut no_prompt_paste = false;
+    let mut task_parts: Vec<String> = Vec::new();
+
+    let mut i = 1;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--workspace" => {
+                let v = args
+                    .get(i + 1)
+                    .ok_or_else(|| usage("--workspace requires a workspace id"))?;
+                workspace_override = Some(
+                    v.parse()
+                        .map_err(|e| usage(format!("invalid --workspace {v:?}: {e}")))?,
+                );
+                i += 2;
+            }
+            "--cwd" => {
+                let v = args
+                    .get(i + 1)
+                    .ok_or_else(|| usage("--cwd requires a directory path"))?;
+                cwd_override = Some(PathBuf::from(v));
+                i += 2;
+            }
+            "--no-worktree" => {
+                no_worktree = true;
+                i += 1;
+            }
+            "--shell-fallback" => {
+                shell_fallback = true;
+                i += 1;
+            }
+            "--command" => {
+                let v = args
+                    .get(i + 1)
+                    .ok_or_else(|| usage("--command requires an executable path or name"))?;
+                command_override = Some(v.clone());
+                i += 2;
+            }
+            "--no-prompt-paste" => {
+                no_prompt_paste = true;
+                i += 1;
+            }
+            other if other.starts_with('-') => {
+                return Err(usage(format!("unknown pattern run option {other:?}")));
+            }
+            other => {
+                task_parts.push(other.to_string());
+                i += 1;
+            }
+        }
+    }
+
+    let base_task = task_parts.join(" ");
+    let mut spawned = Vec::new();
+    let mut first_pane: Option<poimen_domain::topology::PaneId> = None;
+    let mut target_ws: Option<WorkspaceId> = workspace_override;
+
+    for step in &pattern.steps {
+        let step_task = match (base_task.is_empty(), step.task_hint.as_deref()) {
+            (false, Some(h)) => format!("{base_task} ({h})"),
+            (false, None) => base_task.clone(),
+            (true, Some(h)) => h.to_string(),
+            (true, None) => String::new(),
+        };
+        let spawned_val = spawn_role_inner(
+            runtime_dir,
+            env,
+            SpawnRoleOpts {
+                role_name: &step.role,
+                explicit_name: None,
+                vendor_override: None,
+                model_override: None,
+                workspace_override: target_ws,
+                cwd_override: cwd_override.as_deref(),
+                no_worktree,
+                shell_fallback,
+                command_override: command_override.as_deref(),
+                no_prompt_paste,
+                task: &step_task,
+            },
+        )?;
+        if target_ws.is_none()
+            && let Some(ws_str) = spawned_val["workspace"].as_str()
+        {
+            target_ws = ws_str.parse().ok();
+        }
+        if first_pane.is_none()
+            && let Some(p_str) = spawned_val["pane"].as_str()
+        {
+            first_pane = p_str.parse().ok();
+        }
+        spawned.push(spawned_val);
+    }
+
+    // Broadcast a durable team brief on the workspace bus so every spawned agent knows its peers & panes.
+    let mut team_brief_id: Option<String> = None;
+    if let (Some(ws), Some(from_pane)) = (target_ws, first_pane)
+        && let Ok(mut client) = connect_daemon(runtime_dir)
+    {
+        let roster: Vec<String> = spawned
+            .iter()
+            .map(|a| {
+                let name = a["agent"].as_str().unwrap_or("?");
+                let role = a["role"].as_str().unwrap_or("?");
+                let pane = a["pane"].as_str().unwrap_or("?");
+                match a["worktree"].as_str() {
+                    Some(wt) => format!("@{name} [{role}] pane={pane} worktree={wt}"),
+                    None => format!("@{name} [{role}] pane={pane}"),
+                }
+            })
+            .collect();
+        let brief_payload = if base_task.is_empty() {
+            format!(
+                "Pattern `{}` launched. Roster: {}. Use `poimen agent whoami` and `poimen agent send --to <agent>` to coordinate.",
+                pattern.name,
+                roster.join(" | ")
+            )
+        } else {
+            format!(
+                "Pattern `{}` launched for task: {}. Roster: {}. Use `poimen agent whoami` and `poimen agent send --to <agent>` to coordinate.",
+                pattern.name,
+                base_task,
+                roster.join(" | ")
+            )
+        };
+        if let Ok(ResponseBody::MessageSent { message }) = client.call(RequestBody::SendMessage {
+            workspace: ws,
+            from: from_pane,
+            to: None,
+            kind: MessageKindInfo::Brief,
+            payload: brief_payload,
+        }) {
+            team_brief_id = Some(message.id);
+        }
+    }
+
+    print_json(&json!({
+        "ok": true,
+        "pattern": pattern.name,
+        "workspace": target_ws.map(|w| w.to_string()),
+        "team_brief_id": team_brief_id,
+        "agents": spawned,
+    }));
+    Ok(())
 }
 
 pub fn run_role(args: &[String]) -> Result<(), CliError> {
@@ -289,6 +460,8 @@ fn run_role_show(args: &[String]) -> Result<(), CliError> {
             "worktree": r.worktree,
             "can_spawn": r.can_spawn,
             "resource_role": r.resource_role.as_str(),
+            "permission_ceiling": r.permission_ceiling.as_str(),
+            "read_only_default": r.read_only_default,
             "skills": r.skills,
             "effective_skills": effective_skills,
             "prompt": r.prompt,
@@ -1006,10 +1179,54 @@ pub fn run_spawn(runtime_dir: &Path, args: &[String]) -> Result<(), CliError> {
     }
 
     let env = load_env()?;
-    let Some(role) = env.config.roles.get(role_name) else {
+    let task = task_parts.join(" ");
+    let val = spawn_role_inner(
+        runtime_dir,
+        &env,
+        SpawnRoleOpts {
+            role_name,
+            explicit_name: explicit_name.as_deref(),
+            vendor_override: vendor_override.as_deref(),
+            model_override: model_override.as_deref(),
+            workspace_override,
+            cwd_override: cwd_override.as_deref(),
+            no_worktree,
+            shell_fallback,
+            command_override: command_override.as_deref(),
+            no_prompt_paste,
+            task: &task,
+        },
+    )?;
+    print_json(&val);
+    Ok(())
+}
+
+struct SpawnRoleOpts<'a> {
+    role_name: &'a str,
+    explicit_name: Option<&'a str>,
+    vendor_override: Option<&'a str>,
+    model_override: Option<&'a str>,
+    workspace_override: Option<WorkspaceId>,
+    cwd_override: Option<&'a Path>,
+    no_worktree: bool,
+    shell_fallback: bool,
+    command_override: Option<&'a str>,
+    no_prompt_paste: bool,
+    task: &'a str,
+}
+
+fn spawn_role_inner(
+    runtime_dir: &Path,
+    env: &LoadedEnv,
+    opts: SpawnRoleOpts<'_>,
+) -> Result<Value, CliError> {
+    let Some(role) = env.config.roles.get(opts.role_name) else {
         return Err(runtime_err(
             "unknown_role",
-            format!("unknown role {role_name:?} (run `poimen role list` to see available roles)"),
+            format!(
+                "unknown role {:?} (run `poimen role list` to see available roles)",
+                opts.role_name
+            ),
         ));
     };
 
@@ -1017,13 +1234,13 @@ pub fn run_spawn(runtime_dir: &Path, args: &[String]) -> Result<(), CliError> {
     let mut used_fallback = false;
     let mut used_shell_fallback = false;
     let mut cross_review_note: Option<String> = None;
-    let (vendor_name, model, program, prog_args) = if let Some(cmd) = command_override {
+    let (vendor_name, model, program, prog_args) = if let Some(cmd) = opts.command_override {
         let resolved = resolve_vendor_for_role(
             role,
             &env.config.roles,
             &env.config.vendors,
-            vendor_override.as_deref(),
-            model_override.as_deref(),
+            opts.vendor_override,
+            opts.model_override,
             false,
         )
         .ok();
@@ -1031,17 +1248,18 @@ pub fn run_spawn(runtime_dir: &Path, args: &[String]) -> Result<(), CliError> {
             .as_ref()
             .map(|r| r.vendor.name.clone())
             .unwrap_or_else(|| role.vendor.clone());
-        let mdl = model_override
-            .clone()
+        let mdl = opts
+            .model_override
+            .map(str::to_owned)
             .or_else(|| resolved.and_then(|r| r.model));
-        (v_name, mdl, cmd, Vec::new())
+        (v_name, mdl, cmd.to_string(), Vec::new())
     } else {
         match resolve_vendor_for_role(
             role,
             &env.config.roles,
             &env.config.vendors,
-            vendor_override.as_deref(),
-            model_override.as_deref(),
+            opts.vendor_override,
+            opts.model_override,
             true,
         ) {
             Ok(resolved) => {
@@ -1059,7 +1277,7 @@ pub fn run_spawn(runtime_dir: &Path, args: &[String]) -> Result<(), CliError> {
                     argv,
                 )
             }
-            Err(_) if shell_fallback => {
+            Err(_) if opts.shell_fallback => {
                 used_shell_fallback = true;
                 let shell = std::env::var("SHELL")
                     .ok()
@@ -1067,7 +1285,9 @@ pub fn run_spawn(runtime_dir: &Path, args: &[String]) -> Result<(), CliError> {
                     .unwrap_or_else(|| "sh".to_string());
                 (
                     role.vendor.clone(),
-                    model_override.or_else(|| role.model.clone()),
+                    opts.model_override
+                        .map(str::to_owned)
+                        .or_else(|| role.model.clone()),
                     shell,
                     Vec::new(),
                 )
@@ -1083,7 +1303,7 @@ pub fn run_spawn(runtime_dir: &Path, args: &[String]) -> Result<(), CliError> {
 
     let mut client = connect_daemon(runtime_dir)?;
     let existing_sessions = list_sessions(&mut client)?;
-    let target_ws: WorkspaceId = if let Some(ws) = workspace_override {
+    let target_ws: WorkspaceId = if let Some(ws) = opts.workspace_override {
         ws
     } else if let Some(env_ws) = std::env::var("POIMEN_WORKSPACE_ID")
         .ok()
@@ -1112,14 +1332,14 @@ pub fn run_spawn(runtime_dir: &Path, args: &[String]) -> Result<(), CliError> {
     };
 
     let existing_agents = list_agents(&mut client, Some(target_ws))?;
-    let agent_name = if let Some(name) = explicit_name {
+    let agent_name = if let Some(name) = opts.explicit_name {
         if existing_agents.iter().any(|a| a.name == name) {
             return Err(runtime_err(
                 "duplicate_agent_name",
                 format!("agent name {name:?} already exists in workspace {target_ws}"),
             ));
         }
-        name
+        name.to_string()
     } else {
         let mut n = 1usize;
         loop {
@@ -1131,8 +1351,11 @@ pub fn run_spawn(runtime_dir: &Path, args: &[String]) -> Result<(), CliError> {
         }
     };
 
-    let base_cwd = cwd_override.unwrap_or_else(|| env.cwd.clone());
-    let (effective_cwd, worktree_path, worktree_branch) = if role.worktree && !no_worktree {
+    let base_cwd = opts
+        .cwd_override
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|| env.cwd.clone());
+    let (effective_cwd, worktree_path, worktree_branch) = if role.worktree && !opts.no_worktree {
         match maybe_create_git_worktree(&base_cwd, &agent_name) {
             Ok(Some((wt_path, branch))) => (wt_path.clone(), Some(wt_path), Some(branch)),
             Ok(None) => (base_cwd, None, None),
@@ -1156,6 +1379,7 @@ pub fn run_spawn(runtime_dir: &Path, args: &[String]) -> Result<(), CliError> {
         .map_err(|e| runtime_err("skills_bundle_failed", e.to_string()))?;
 
     let mut extra_env = BTreeMap::new();
+    extra_env.insert("POIMEN_AGENT_NAME".into(), agent_name.clone());
     extra_env.insert("POIMEN_ROLE".into(), role.name.clone());
     extra_env.insert("POIMEN_VENDOR".into(), vendor_name.clone());
     extra_env.insert(
@@ -1244,13 +1468,12 @@ pub fn run_spawn(runtime_dir: &Path, args: &[String]) -> Result<(), CliError> {
         }
     };
 
-    let task = task_parts.join(" ");
     let mut prompt_sent = false;
-    if !task.is_empty() && !no_prompt_paste {
+    if !opts.task.is_empty() && !opts.no_prompt_paste {
         thread::sleep(Duration::from_millis(80));
-        let mut payload = Vec::with_capacity(task.len() + 16);
+        let mut payload = Vec::with_capacity(opts.task.len() + 16);
         payload.extend_from_slice(b"\x1b[200~");
-        payload.extend_from_slice(task.as_bytes());
+        payload.extend_from_slice(opts.task.as_bytes());
         payload.extend_from_slice(b"\x1b[201~\r");
         let _ = holder_write(runtime_dir, created.id, payload);
         prompt_sent = true;
@@ -1260,13 +1483,15 @@ pub fn run_spawn(runtime_dir: &Path, args: &[String]) -> Result<(), CliError> {
         .ok()
         .map(|m| m.child_pid);
     let skill_names: Vec<String> = eff_skills.into_iter().map(|s| s.name).collect();
-    print_json(&json!({
+    Ok(json!({
         "ok": true,
         "agent": agent.name,
         "role": role.name,
         "vendor": vendor_name,
         "model": model,
         "resource_role": role.resource_role.as_str(),
+        "permission_ceiling": role.permission_ceiling.as_str(),
+        "read_only_default": role.read_only_default,
         "used_fallback": used_fallback,
         "used_shell_fallback": used_shell_fallback,
         "cross_review_note": cross_review_note,
@@ -1281,8 +1506,7 @@ pub fn run_spawn(runtime_dir: &Path, args: &[String]) -> Result<(), CliError> {
         "skills_dir": bundle_dir.display().to_string(),
         "skills": skill_names,
         "prompt_sent": prompt_sent,
-    }));
-    Ok(())
+    }))
 }
 
 /// If `base_cwd` is inside a git repository with a valid `HEAD`, create an isolated git worktree

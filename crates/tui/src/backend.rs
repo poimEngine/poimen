@@ -29,15 +29,15 @@ use poimen_config::{
     project_skills_dir, resolve_vendor_for_role, upsert_role_in_toml, user_file, user_skills_dir,
     validate_slug, write_session_skills_bundle,
 };
-use poimen_daemon::{current_uid, read_meta, session_dir, socket_path};
+use poimen_daemon::{current_uid, query_status, read_meta, session_dir, socket_path};
 use poimen_domain::session::SessionId;
 use poimen_domain::topology::{PaneId, TabId, WorkspaceId};
 use poimen_protocol::holder::{
     HolderRequest, HolderRequestBody, HolderResponse, HolderResponseBody, ScreenSnapshot,
 };
 use poimen_protocol::{
-    AgentInfo, FrameError, Request, RequestBody, Response, ResponseBody, StateInfo, WaitInfo,
-    read_frame, write_frame,
+    AgentInfo, FrameError, MessageKindInfo, Request, RequestBody, Response, ResponseBody,
+    StateInfo, WaitInfo, read_frame, write_frame,
 };
 use ratatui::Terminal;
 use ratatui::backend::CrosstermBackend;
@@ -491,23 +491,25 @@ fn create_command_session(
     workspace: Option<WorkspaceId>,
     tab: Option<TabId>,
 ) -> Result<CreatedSessionTuple, String> {
-    create_command_session_with_env(daemon, program, args, workspace, tab, BTreeMap::new())
+    create_command_session_with_env(daemon, program, args, None, workspace, tab, BTreeMap::new())
 }
 
 fn create_command_session_with_env(
     daemon: &mut DaemonConn,
     program: String,
     args: Vec<String>,
+    cwd_override: Option<PathBuf>,
     workspace: Option<WorkspaceId>,
     tab: Option<TabId>,
     extra_env: BTreeMap<String, String>,
 ) -> Result<CreatedSessionTuple, String> {
+    let cwd = cwd_override
+        .or_else(|| std::env::current_dir().ok())
+        .map(|p| p.display().to_string());
     match daemon.call(RequestBody::Create {
         program,
         args,
-        cwd: std::env::current_dir()
-            .ok()
-            .map(|p| p.display().to_string()),
+        cwd,
         workspace,
         tab,
         request_id: None,
@@ -1003,6 +1005,7 @@ pub fn run_tui(runtime_dir: &Path, poimen_exe: &Path, ascii_only: bool) -> Resul
                                 None
                             }
                             KeyCode::Char('T') => {
+                                refresh_all_sessions_memory(&runtime_dir, &mut state, &mut holders);
                                 state.overlay = OverlayMode::Tasks;
                                 state.overlay_selected = 0;
                                 None
@@ -1109,6 +1112,17 @@ pub fn run_tui(runtime_dir: &Path, poimen_exe: &Path, ascii_only: bool) -> Resul
                             KeyCode::Char('r') if state.overlay == OverlayMode::Changes => {
                                 refresh_changes_modal(&mut state, false);
                                 state.status_message = Some("refreshed git changes".into());
+                                None
+                            }
+                            KeyCode::Char('c') if state.overlay == OverlayMode::Changes => {
+                                state.overlay = OverlayMode::None;
+                                router.command_input = "commit ".to_string();
+                                router.focus = FocusMode::Command;
+                                Some(Action::OpenCommandPalette)
+                            }
+                            KeyCode::Char('r') if state.overlay == OverlayMode::Tasks => {
+                                refresh_all_sessions_memory(&runtime_dir, &mut state, &mut holders);
+                                state.status_message = Some("refreshed tasks telemetry".into());
                                 None
                             }
                             KeyCode::Enter if state.overlay == OverlayMode::Tasks => {
@@ -2249,6 +2263,7 @@ pub fn run_tui(runtime_dir: &Path, poimen_exe: &Path, ascii_only: bool) -> Resul
                         state.overlay = if state.overlay == OverlayMode::Tasks {
                             OverlayMode::None
                         } else {
+                            refresh_all_sessions_memory(&runtime_dir, &mut state, &mut holders);
                             state.overlay_selected = 0;
                             OverlayMode::Tasks
                         };
@@ -2625,6 +2640,20 @@ fn attach_machine_in_tui(
     }
 }
 
+fn refresh_all_sessions_memory(
+    runtime_dir: &Path,
+    state: &mut ViewState,
+    holders: &mut BTreeMap<SessionId, ActiveHolder>,
+) {
+    for s in &mut state.sessions {
+        if let Some(h) = holders.get_mut(&s.id) {
+            s.memory_bytes = h.refresh_memory_bytes();
+        } else if let Ok(st) = query_status(&session_dir(runtime_dir, s.id), s.id) {
+            s.memory_bytes = st.cgroup_memory_bytes.or(st.rss_bytes);
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn run_pattern_in_tui(
     daemon: &mut DaemonConn,
@@ -2644,6 +2673,7 @@ fn run_pattern_in_tui(
         return;
     };
     let mut spawned = Vec::new();
+    let mut roster: Vec<(String, String, WorkspaceId, PaneId, Option<PathBuf>)> = Vec::new();
     for step in &pattern.steps {
         let step_task = match (task, step.task_hint.as_deref()) {
             (Some(t), Some(h)) => Some(format!("{t} ({h})")),
@@ -2651,7 +2681,7 @@ fn run_pattern_in_tui(
             (None, Some(h)) => Some(h.to_string()),
             (None, None) => None,
         };
-        spawn_role_in_tui(
+        if let Some(info) = spawn_role_in_tui(
             daemon,
             runtime_dir,
             state,
@@ -2661,8 +2691,40 @@ fn run_pattern_in_tui(
             cfg_root,
             &step.role,
             step_task.as_deref(),
-        );
-        spawned.push(step.role.clone());
+        ) {
+            roster.push(info);
+            spawned.push(step.role.clone());
+        }
+    }
+    if let Some((_, _, ws, from_pane, _)) = roster.first() {
+        let ws = *ws;
+        let from_pane = *from_pane;
+        let summary: Vec<String> = roster
+            .iter()
+            .map(|(name, role, _, pane, wt)| match wt {
+                Some(p) => format!("@{name} [{role}] pane={pane} worktree={}", p.display()),
+                None => format!("@{name} [{role}] pane={pane}"),
+            })
+            .collect();
+        let payload = match task.filter(|t| !t.trim().is_empty()) {
+            Some(t) => format!(
+                "Pattern `{}` launched for task: {t}. Roster: {}. Use `poimen agent whoami` and `poimen agent send --to <agent>` to coordinate.",
+                pattern.name,
+                summary.join(" | ")
+            ),
+            None => format!(
+                "Pattern `{}` launched. Roster: {}. Use `poimen agent whoami` and `poimen agent send --to <agent>` to coordinate.",
+                pattern.name,
+                summary.join(" | ")
+            ),
+        };
+        let _ = daemon.call(RequestBody::SendMessage {
+            workspace: ws,
+            from: from_pane,
+            to: None,
+            kind: MessageKindInfo::Brief,
+            payload,
+        });
     }
     state.status_message = Some(format!(
         "launched pattern {:?}: {}",
@@ -2795,6 +2857,67 @@ fn toggle_skill_global_in_tui(
     }
 }
 
+fn maybe_create_tui_git_worktree(
+    base_cwd: &Path,
+    agent_name: &str,
+) -> Result<Option<PathBuf>, String> {
+    let top_out = Command::new("git")
+        .arg("-C")
+        .arg(base_cwd)
+        .args(["rev-parse", "--show-toplevel"])
+        .output();
+    let Ok(top_out) = top_out else {
+        return Ok(None);
+    };
+    if !top_out.status.success() {
+        return Ok(None);
+    }
+    let repo_root = PathBuf::from(String::from_utf8_lossy(&top_out.stdout).trim());
+    let head_ok = Command::new("git")
+        .arg("-C")
+        .arg(&repo_root)
+        .args(["rev-parse", "--verify", "HEAD"])
+        .output()
+        .map(|o| o.status.success())
+        .unwrap_or(false);
+    if !head_ok {
+        return Ok(None);
+    }
+    let parent = repo_root.parent().unwrap_or_else(|| Path::new("/tmp"));
+    let wt_root = parent.join("_worktrees");
+    std::fs::create_dir_all(&wt_root)
+        .map_err(|e| format!("cannot create worktrees dir {}: {e}", wt_root.display()))?;
+    let mut suffix = 0usize;
+    let (wt_path, branch) = loop {
+        let slug = if suffix == 0 {
+            agent_name.to_string()
+        } else {
+            format!("{agent_name}-{suffix}")
+        };
+        let path = wt_root.join(format!("poimen-{slug}"));
+        let branch = format!("poimen/{slug}");
+        if !path.exists() {
+            break (path, branch);
+        }
+        suffix += 1;
+    };
+    let out = Command::new("git")
+        .arg("-C")
+        .arg(&repo_root)
+        .args(["worktree", "add", "-b", &branch])
+        .arg(&wt_path)
+        .arg("HEAD")
+        .output()
+        .map_err(|e| format!("failed to run git worktree add: {e}"))?;
+    if !out.status.success() {
+        return Err(format!(
+            "git worktree add failed: {}",
+            String::from_utf8_lossy(&out.stderr).trim()
+        ));
+    }
+    Ok(Some(wt_path))
+}
+
 #[allow(clippy::too_many_arguments)]
 fn spawn_role_in_tui(
     daemon: &mut DaemonConn,
@@ -2806,17 +2929,17 @@ fn spawn_role_in_tui(
     cfg_root: Option<&Path>,
     role_name: &str,
     task: Option<&str>,
-) {
+) -> Option<(String, String, WorkspaceId, PaneId, Option<PathBuf>)> {
     let Some(role) = cfg.roles.get(role_name) else {
         state.status_message = Some(format!("unknown role {role_name:?} (press R for roles)"));
-        return;
+        return None;
     };
     let Some(ws) = state
         .active_workspace
         .or_else(|| state.active_session().and_then(|s| s.workspace))
     else {
         state.status_message = Some("no active workspace".into());
-        return;
+        return None;
     };
 
     let (vendor_name, model, program, prog_args, note) =
@@ -2842,15 +2965,15 @@ fn spawn_role_in_tui(
         Ok(ResponseBody::TabCreated { tab }) => tab,
         Ok(ResponseBody::Error { code, message }) => {
             state.status_message = Some(format!("create tab failed ({code:?}): {message}"));
-            return;
+            return None;
         }
         Ok(other) => {
             state.status_message = Some(format!("unexpected tab reply: {other:?}"));
-            return;
+            return None;
         }
         Err(e) => {
             state.status_message = Some(e);
-            return;
+            return None;
         }
     };
 
@@ -2870,26 +2993,53 @@ fn spawn_role_in_tui(
         n += 1;
     };
 
+    let base_cwd = std::env::current_dir().ok();
+    let worktree_path = if role.worktree
+        && let Some(ref base) = base_cwd
+    {
+        match maybe_create_tui_git_worktree(base, &agent_name) {
+            Ok(wt) => wt,
+            Err(e) => {
+                state.status_message = Some(format!("worktree warning: {e}"));
+                None
+            }
+        }
+    } else {
+        None
+    };
+    let effective_cwd = worktree_path.clone().or(base_cwd);
+
     let mut extra_env = BTreeMap::new();
+    extra_env.insert("POIMEN_AGENT_NAME".into(), agent_name.clone());
     extra_env.insert("POIMEN_ROLE".into(), role.name.clone());
     extra_env.insert("POIMEN_VENDOR".into(), vendor_name.clone());
     extra_env.insert(
         "POIMEN_RESOURCE_ROLE".into(),
         role.resource_role.as_str().to_string(),
     );
+    extra_env.insert(
+        "POIMEN_PERMISSION_CEILING".into(),
+        role.permission_ceiling.as_str().to_string(),
+    );
+    extra_env.insert(
+        "POIMEN_READ_ONLY".into(),
+        if role.read_only_default { "1" } else { "0" }.to_string(),
+    );
     if let Some(ref mdl) = model {
         extra_env.insert("POIMEN_MODEL".into(), mdl.clone());
     }
+    if let Some(ref wt) = worktree_path {
+        extra_env.insert("POIMEN_WORKTREE".into(), wt.display().to_string());
+    }
 
-    let cwd = std::env::current_dir().ok();
     let u_dir = cfg_root.map(user_skills_dir);
-    let p_dir = cwd.as_deref().map(project_skills_dir);
+    let p_dir = effective_cwd.as_deref().map(project_skills_dir);
     if let Ok(catalog) = load_skill_catalog(
         u_dir.as_deref(),
         p_dir.as_deref().filter(|p| p.is_dir()),
         &cfg.skills,
     ) {
-        let eff = effective_skills_for_role(role, &catalog, &cfg.skills, cwd.as_deref());
+        let eff = effective_skills_for_role(role, &catalog, &cfg.skills, effective_cwd.as_deref());
         let ts = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_millis())
@@ -2906,6 +3056,7 @@ fn spawn_role_in_tui(
         daemon,
         program,
         prog_args,
+        effective_cwd,
         Some(ws),
         Some(tab),
         extra_env,
@@ -2920,7 +3071,7 @@ fn spawn_role_in_tui(
                     provider: Some(vendor_name.clone()),
                     role: Some(role.name.clone()),
                     model: model.clone(),
-                    worktree_path: None,
+                    worktree_path: worktree_path.as_ref().map(|p| p.display().to_string()),
                 });
             }
             if let Some(prompt_text) = task
@@ -2946,8 +3097,12 @@ fn spawn_role_in_tui(
                     None => format!("spawned @{agent_name} [{role_name}·{vendor_name}] in {tab}"),
                 });
             }
+            pane_opt.map(|p| (agent_name, role.name.clone(), ws, p, worktree_path))
         }
-        Err(e) => state.status_message = Some(e),
+        Err(e) => {
+            state.status_message = Some(e);
+            None
+        }
     }
 }
 
