@@ -308,6 +308,52 @@ poimen agent cancel-wait <WAIT_ID> --reason "Cancelado por el coordinador"
 
 ---
 
+## 7b. Vendors, Roles y Skills (inspirado en Shepherd + `lowmem`)
+
+Poimen incluye de serie **3 vendors**, **6 roles** y **16 skills** integrados y configurables en TOML (`config.toml` / `.poimen/config.toml`) y Lua (`~/.config/poimen/init.lua`):
+
+- **Vendors integrados:** `claude` (`native`), `codex` (`instructions`) y `gemini` (`agy`, `prompt`). Puedes declarar vendors propios en `[vendors.<nombre>]` **solo en ámbito de usuario** (el archivo de proyecto `.poimen/config.toml` rechaza `[vendors]` por seguridad).
+- **Roles integrados:**
+  - `brain` (`claude`, `resource_role = "lead"`, `can_spawn = true`, skills: `plan-tasks`, `poimen-orchestrate`, `poimen-bus`)
+  - `coder` (`codex`, `worktree = true`, `resource_role = "active"`, skills: `implement-task`, `write-tests`, `conventional-commits`)
+  - `reviewer` (`gemini`, `must_differ_from = "coder"`, skills: `code-review`, `security-review`)
+  - `tester` (`claude`, skills: `write-tests`, `debug`)
+  - `docs` (`gemini`, skills: `docs-lookup`, `manual-sync`)
+  - `architect` (`claude`, `resource_role = "lead"`, skills: `plan-tasks`, `security-review`, `docs-lookup`)
+- **Catálogo de Skills en 3 niveles (`project > user > built-in`):**
+  - 16 skills listos al instante (`plan-tasks`, `implement-task`, `code-review`, `security-review`, `write-tests`, `debug`, `conventional-commits`, `pr-workflow`, `docs-lookup`, `manual-sync`, `lang-rust`, `lang-ts`, `lang-python`, `lang-go`, `poimen-bus`, `poimen-orchestrate`).
+  - Detección automática de lenguaje del repositorio (`Cargo.toml` → `lang-rust`, `package.json`/`tsconfig.json` → `lang-ts`, `pyproject.toml`/`requirements.txt` → `lang-python`, `go.mod` → `lang-go`).
+  - Directorio `_global/` (en `~/.config/poimen/skills/_global/` o `.poimen/skills/_global/`) o `[skills].global` para aplicar skills a todos los roles, `[skills].disabled` para excluirlos, y `poimen skill reset` para restaurar un built-in sobreescrito.
+
+### Comandos JSON de `vendor`, `role` y `skill`
+```bash
+# Vendors instalados y detectados en $PATH
+poimen vendor list
+
+# Roles (integrados y personalizados)
+poimen role list
+poimen role show coder
+poimen role create migrator --vendor claude --worktree --skill implement-task,write-tests
+poimen role add-skill coder security-review
+poimen role remove-skill coder security-review
+poimen role delete migrator
+
+# Skills (creación en 0600, adjuntar a roles, globales, desactivar, reset y explicación de precedencia)
+poimen skill list
+poimen skill show code-review
+poimen skill create sql-safety --description "Use when writing SQL queries or migrations." --role coder
+poimen skill attach sql-safety --role reviewer
+poimen skill global conventional-commits
+poimen skill disable lang-go
+poimen skill explain code-review
+poimen skill reset code-review
+
+# Validación cruzada (roles, vendors y frontmatter YAML de SKILL.md)
+poimen config check
+```
+
+---
+
 ## 8. Gestión de memoria (`lowmem`), cgroup v2 y benchmarks (`poimen-bench`)
 
 ### Atribución y limpieza de procesos en Linux
@@ -353,6 +399,7 @@ chmod 600 ~/.config/poimen/config.toml ~/.config/poimen/init.lua 2>/dev/null || 
 
 | Fecha | Issues / PRs | Cambios reflejados en este manual |
 |---|---|---|
+| 2026-12-19 | Issue #120 (Vendors, Roles y Skills core + CLI JSON) | 3 vendors integrados (`claude`/`codex`/`gemini`), 6 roles (`brain`/`coder`/`reviewer`/`tester`/`docs`/`architect` con `fallback`, `must_differ_from`, `worktree` y `resource_role` conectado a `lowmem`), 16 skills integrados en catálogo de 3 niveles (`project > user > built-in`), autodetección de lenguaje, validación en `poimen config check` y comandos CLI `poimen vendor|role|skill`. |
 | 2026-12-19 | Issue #118 (Botón `×` clickeable en tabs y panes) | Botón de cierre clickeable **`×`** (`x` en `--ascii`) en cada tab de la barra superior (`HitAction::CloseTab`) y **`[×]`** en la esquina superior derecha de cada pane (`HitAction::ClosePane`), deteniendo limpiamente solo las sesiones del tab/pane cerrado y reenfocando el siguiente tab/pane vivo. |
 | 2026-12-19 | Issue #116 (Workspaces, Tabs, Neo-tree y LazyVim) | API `CreateWorkspace`/`CreateTab` (`poimen workspace new`, `poimen tab new`), barra superior de Tabs independiente por workspace con layouts por tab, sidebar dividido en explorador Neo-tree (`Workspaces`) + panel en vivo `Agents` estilo Herdr (`working`/`blocked`/`idle`/`done`, badge `!N`), acordes `<Space>` estilo LazyVim, teclas Neo-tree (`j/k/h/l/a/v/s/W/t/H/L/1..9//`) y paleta de comandos `:` (`:ws new`, `:tabnew`, `:agent <name>`, `:vs`, `:sp`, `:nb`, `:zoom`, `:reload`, `:q`). |
 | 2026-12-19 | Issue #114 (TUI clickeable) | Soporte de ratón clickeable en `poimen tui`: selección/rueda en sidebar, foco por clic en panes divididos, barra superior (`PTY`/`NAV`, zoom) y barra inferior de botones (`[+New]`, `[|Split]`, `[-Split]`, `[Pane]`, `[Zoom]`, `[Side]`, `[Reload]`, `[Detach]`), reenvío SGR/X10 a apps internas con reporte de ratón y opción `tui.mouse` en TOML/Lua. |

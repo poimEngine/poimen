@@ -3,6 +3,7 @@
 mod attach;
 mod client;
 pub mod json_cli;
+pub mod roles_cli;
 
 use crate::attach::run_attach;
 use crate::client::{DaemonClient, fmt_daemon_error};
@@ -44,6 +45,11 @@ COMMANDS:
                                Scriptable JSON pane commands (0 ok, 1 runtime, 2 usage)
   agent <start|list|prompt|wait|read|send|inbox|ack|register-wait|resolve-wait|cancel-wait|waits>
                                Scriptable JSON agent control and inter-agent bus commands
+  vendor <list>                List built-in and configured agent CLI vendors
+  role <list|show|create|add-skill|remove-skill|delete>
+                               Manage built-in and custom agent roles
+  skill <list|show|create|attach|global|disable|reset|explain>
+                               Manage 3-tier agent skills (project > user > built-in)
   config <init|path|show|check|explain>
                                Manage and validate user configuration (~/.config/poimen/config.toml)
   holder --session <ID> --dir <DIR> [--cwd <DIR>] [--rows N] [--cols N] -- <CMD> [ARGS...]
@@ -183,6 +189,9 @@ where
                 })?;
             json_cli::run_agent(&runtime, &rest)
         }
+        "vendor" => roles_cli::run_vendor(&rest),
+        "role" => roles_cli::run_role(&rest),
+        "skill" => roles_cli::run_skill(&rest),
         "config" => run_config(&rest).map_err(CliError::Message),
         other => Err(CliError::Usage {
             json: false,
@@ -587,6 +596,7 @@ fn run_config(args: &[String]) -> Result<(), String> {
                 .map(|d| d.join(".poimen").join("config.toml"))
                 .filter(|p| p.exists());
             let _ = load_config(&root, project.as_deref(), euid).map_err(|e| e.to_string())?;
+            roles_cli::validate_all_roles_and_skills()?;
             println!("config ok");
             Ok(())
         }
