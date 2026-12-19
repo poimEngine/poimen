@@ -61,12 +61,12 @@ fn vendor_role_and_skill_cli_end_to_end() {
     assert_eq!(v["ok"], true);
     assert_eq!(v["vendors"].as_array().unwrap().len(), 3);
 
-    // 2. role list -> 6 built-ins including `coder` with auto-detected `lang-rust`
+    // 2. role list -> 8 built-ins including `coder` with auto-detected `lang-rust`
     let out = run_poimen(&xdg, &repo, &["role", "list"]);
     assert_eq!(out.status.code(), Some(0));
     let r = parse_stdout_json(&out);
     let roles = r["roles"].as_array().unwrap();
-    assert_eq!(roles.len(), 6);
+    assert_eq!(roles.len(), 8);
     let coder = roles.iter().find(|x| x["name"] == "coder").unwrap();
     let eff: Vec<&str> = coder["effective_skills"]
         .as_array()
@@ -172,11 +172,36 @@ fn vendor_role_and_skill_cli_end_to_end() {
     let exp_cr_after = parse_stdout_json(&out);
     assert_eq!(exp_cr_after["winning_tier"], "built-in");
 
-    // 9. role delete removes custom role cleanly
+    // 9. role export & import round-trip, then role delete removes custom role cleanly
+    let export_file = root.join("db-migrator.toml");
+    let out = run_poimen(
+        &xdg,
+        &repo,
+        &[
+            "role",
+            "export",
+            "db-migrator",
+            "--out",
+            &export_file.display().to_string(),
+        ],
+    );
+    assert_eq!(out.status.code(), Some(0));
+    assert!(export_file.is_file());
+
     let out = run_poimen(&xdg, &repo, &["role", "delete", "db-migrator"]);
     assert_eq!(out.status.code(), Some(0));
     let del = parse_stdout_json(&out);
     assert_eq!(del["removed"], true);
+
+    let out = run_poimen(
+        &xdg,
+        &repo,
+        &["role", "import", &export_file.display().to_string()],
+    );
+    assert_eq!(out.status.code(), Some(0));
+    let imp = parse_stdout_json(&out);
+    assert_eq!(imp["imported"], serde_json::json!(["db-migrator"]));
+    let _ = run_poimen(&xdg, &repo, &["role", "delete", "db-migrator"]);
 
     // 10. creating a role with an unknown skill returns exit code 1 with JSON error
     let out = run_poimen(

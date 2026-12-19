@@ -41,6 +41,7 @@ pub enum Action {
     PrevTab,
     SelectTabIndex(usize),
     JumpNextAttention,
+    ToggleReadOnly,
     OpenRolesOverlay,
     OpenSkillsOverlay,
     OpenHelpOverlay,
@@ -205,6 +206,7 @@ impl InputRouter {
                 KeyCode::Char(']' | 'L') => Action::NextTab,
                 KeyCode::Char('[' | 'H') => Action::PrevTab,
                 KeyCode::Char('!') => Action::JumpNextAttention,
+                KeyCode::Char('l') => Action::ToggleReadOnly,
                 KeyCode::Char(d @ '1'..='9') => Action::SelectTabIndex((d as u8 - b'1') as usize),
                 KeyCode::Char('q') => Action::QuitDetach,
                 _ => Action::PrefixChanged(false),
@@ -425,6 +427,10 @@ impl InputRouter {
             (" a", 'n') => {
                 self.leader_seq.clear();
                 Action::JumpNextAttention
+            }
+            (" a", 'l') => {
+                self.leader_seq.clear();
+                Action::ToggleReadOnly
             }
             (" c", 'r') => {
                 self.leader_seq.clear();

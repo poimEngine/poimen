@@ -131,6 +131,7 @@ fn multi_workspace_state() -> (ViewState, WorkspaceId, WorkspaceId, TabId, TabId
         overlay_selected: 0,
         role_rows: Vec::new(),
         skill_rows: Vec::new(),
+        read_only_panes: Default::default(),
     };
     (state, w1, w2, t1, t2, t3)
 }

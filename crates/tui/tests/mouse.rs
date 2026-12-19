@@ -100,6 +100,7 @@ fn split_state() -> (ViewState, SessionId, SessionId) {
         overlay_selected: 0,
         role_rows: Vec::new(),
         skill_rows: Vec::new(),
+        read_only_panes: Default::default(),
     };
     (state, s1, s2)
 }

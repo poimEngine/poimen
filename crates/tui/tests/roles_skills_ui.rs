@@ -61,6 +61,8 @@ fn sample_overlay_state(overlay: OverlayMode, ascii_only: bool) -> ViewState {
             vendor: r.vendor.clone(),
             worktree: r.worktree,
             resource_role: r.resource_role.as_str().to_string(),
+            permission_ceiling: r.permission_ceiling.as_str().to_string(),
+            read_only_default: r.read_only_default,
             skills: r.skills.clone(),
             builtin: r.builtin,
         })
@@ -116,6 +118,7 @@ fn sample_overlay_state(overlay: OverlayMode, ascii_only: bool) -> ViewState {
         overlay_selected: 0,
         role_rows,
         skill_rows,
+        read_only_panes: BTreeSet::new(),
     }
 }
 
@@ -195,6 +198,11 @@ fn parses_lazyvim_role_skill_spawn_and_sigquit_commands() {
         parse_command("send-sigquit").unwrap(),
         PaletteCommand::SendCtrlBackslash
     );
+    assert_eq!(parse_command("ro").unwrap(), PaletteCommand::ToggleReadOnly);
+    assert_eq!(
+        parse_command("intervene").unwrap(),
+        PaletteCommand::Intervene
+    );
 }
 
 #[test]
@@ -205,8 +213,22 @@ fn ctrl_backslash_pty_escape_hatch_and_lazyvim_role_skill_leader_chords() {
     // Contract 10 §3.5: Ctrl+\ exits PTY focus into NAV, while Ctrl-c stays PTY passthrough.
     assert_eq!(r.handle_key(ctrl('c')), Action::SendPty(vec![0x03]));
     assert_eq!(r.focus, FocusMode::Pty);
+    // Ctrl-b l toggles Read-Only observation lock (`[RO]`).
+    assert_eq!(r.handle_key(ctrl('b')), Action::PrefixChanged(true));
+    assert_eq!(
+        r.handle_key(key(KeyCode::Char('l'))),
+        Action::ToggleReadOnly
+    );
     assert_eq!(r.handle_key(ctrl('\\')), Action::FocusNav);
     assert_eq!(r.focus, FocusMode::Nav);
+
+    // Space a l also toggles Read-Only lock from NAV.
+    assert_eq!(r.handle_key(key(KeyCode::Char(' '))), Action::LeaderChanged);
+    assert_eq!(r.handle_key(key(KeyCode::Char('a'))), Action::LeaderChanged);
+    assert_eq!(
+        r.handle_key(key(KeyCode::Char('l'))),
+        Action::ToggleReadOnly
+    );
 
     // Direct NAV modal triggers: R (Roles), S (Skills), ? (Help).
     assert_eq!(
@@ -247,11 +269,22 @@ fn ctrl_backslash_pty_escape_hatch_and_lazyvim_role_skill_leader_chords() {
 #[test]
 fn renders_clickable_roles_skills_help_overlays_and_enriched_agents_panel() {
     // 1. No overlay: Agents panel displays neutral `@name [role·vendor]` identity and tab bar exposes [Roles]/[Skills]/[?].
-    let base = sample_overlay_state(OverlayMode::None, false);
+    let mut base = sample_overlay_state(OverlayMode::None, false);
+    base.read_only_panes.insert(SessionId::new(1));
     let (m_base, out_base) = render_metrics(&base, 120, 32);
     assert!(
         out_base.contains("coder-1 [coder·codex]"),
         "rendered:\n{out_base}"
+    );
+    assert!(
+        out_base.contains("[RO]"),
+        "expected [RO] badge:\n{out_base}"
+    );
+    assert!(
+        m_base
+            .regions
+            .iter()
+            .any(|r| r.action == HitAction::ToggleReadOnly)
     );
     assert!(
         m_base
@@ -276,7 +309,8 @@ fn renders_clickable_roles_skills_help_overlays_and_enriched_agents_panel() {
     for (w, h, ascii) in [(80, 24, true), (120, 32, false)] {
         let st = sample_overlay_state(OverlayMode::Roles, ascii);
         let (m, out) = render_metrics(&st, w, h);
-        assert!(out.contains("Roles (6)"), "rendered ({w}x{h}):\n{out}");
+        assert!(out.contains("Roles (8)"), "rendered ({w}x{h}):\n{out}");
+        assert!(out.contains("perm:"), "rendered ({w}x{h}):\n{out}");
         assert!(out.contains("[Spawn]"), "rendered ({w}x{h}):\n{out}");
         assert!(
             m.regions

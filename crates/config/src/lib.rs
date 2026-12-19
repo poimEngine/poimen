@@ -16,9 +16,10 @@ pub use load::{
 pub use lua::default_lua_template;
 pub use resolve::{Resolved, Source, resolve, resolve_with_lua};
 pub use roles::{
-    ResolvedVendor, RoleResourceTier, RoleSpec, VendorSkillsMode, VendorSpec, builtin_roles,
-    builtin_vendors, delete_role_in_toml, is_command_on_path, mutate_role_skill_in_toml,
-    resolve_vendor_for_role, upsert_role_in_toml, validate_roles_and_vendors,
+    PermissionCeiling, ResolvedVendor, RoleResourceTier, RoleSpec, VendorSkillsMode, VendorSpec,
+    builtin_roles, builtin_vendors, delete_role_in_toml, export_role_toml, is_command_on_path,
+    mutate_role_skill_in_toml, parse_imported_roles_toml, resolve_vendor_for_role,
+    upsert_role_in_toml, validate_roles_and_vendors,
 };
 pub use schema::{
     Agents, BorderStyle, Config, ConfigError, KeymapConfig, RgbColor, SCHEMA_VERSION, Session,

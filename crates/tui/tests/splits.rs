@@ -174,6 +174,7 @@ fn multi_pane_layout_and_zoom_render_cleanly_at_80x24_and_140x40() {
         overlay_selected: 0,
         role_rows: Vec::new(),
         skill_rows: Vec::new(),
+        read_only_panes: Default::default(),
     };
 
     for (w, h) in [(80, 24), (140, 40)] {

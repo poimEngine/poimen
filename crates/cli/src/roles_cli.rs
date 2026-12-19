@@ -4,9 +4,10 @@ use crate::json_cli::{
     CliError, connect_daemon, daemon_err, holder_write, list_agents, list_sessions,
 };
 use poimen_config::{
-    Config, RoleResourceTier, RoleSpec, SkillDoc, config_root, create_skill_file,
-    delete_role_in_toml, effective_skills_for_role, is_command_on_path, load as load_config,
-    load_skill_catalog, mutate_role_skill_in_toml, mutate_skills_list_in_toml, project_skills_dir,
+    Config, PermissionCeiling, RoleResourceTier, RoleSpec, SkillDoc, config_root,
+    create_skill_file, delete_role_in_toml, effective_skills_for_role, export_role_toml,
+    is_command_on_path, load as load_config, load_skill_catalog, mutate_role_skill_in_toml,
+    mutate_skills_list_in_toml, parse_imported_roles_toml, project_skills_dir,
     reset_or_delete_skill_dir, resolve_vendor_for_role, upsert_role_in_toml, user_file,
     user_skills_dir, validate_roles_and_vendors, validate_slug, write_session_skills_bundle,
 };
@@ -118,7 +119,7 @@ pub fn run_vendor(args: &[String]) -> Result<(), CliError> {
 pub fn run_role(args: &[String]) -> Result<(), CliError> {
     let Some(sub) = args.first().map(String::as_str) else {
         return Err(usage(
-            "usage: poimen role <list|show|create|add-skill|remove-skill|delete> ...",
+            "usage: poimen role <list|show|create|add-skill|remove-skill|delete|export|import> ...",
         ));
     };
     let rest = &args[1..];
@@ -129,6 +130,8 @@ pub fn run_role(args: &[String]) -> Result<(), CliError> {
         "add-skill" => run_role_skill_mut(rest, true),
         "remove-skill" => run_role_skill_mut(rest, false),
         "delete" => run_role_delete(rest),
+        "export" => run_role_export(rest),
+        "import" => run_role_import(rest),
         other => Err(usage(format!("unknown role subcommand {other:?}"))),
     }
 }
@@ -164,6 +167,8 @@ fn run_role_list() -> Result<(), CliError> {
                 "worktree": r.worktree,
                 "can_spawn": r.can_spawn,
                 "resource_role": r.resource_role.as_str(),
+                "permission_ceiling": r.permission_ceiling.as_str(),
+                "read_only_default": r.read_only_default,
                 "skills": r.skills,
                 "effective_skills": effective_skills,
                 "builtin": r.builtin,
@@ -228,6 +233,8 @@ fn run_role_create(args: &[String]) -> Result<(), CliError> {
     let mut worktree = false;
     let mut can_spawn = false;
     let mut resource_role = RoleResourceTier::Worker;
+    let mut permission_ceiling = PermissionCeiling::Edit;
+    let mut read_only_default = false;
     let mut skills: Vec<String> = Vec::new();
     let mut prompt: Option<String> = None;
     let mut project_scope = false;
@@ -285,6 +292,18 @@ fn run_role_create(args: &[String]) -> Result<(), CliError> {
                     .ok_or_else(|| usage(format!("invalid --resource-role {raw:?}")))?;
                 i += 2;
             }
+            "--permission-ceiling" => {
+                let raw = args
+                    .get(i + 1)
+                    .ok_or_else(|| usage("--permission-ceiling requires deny|ask|edit|full"))?;
+                permission_ceiling = PermissionCeiling::parse_str(raw)
+                    .ok_or_else(|| usage(format!("invalid --permission-ceiling {raw:?}")))?;
+                i += 2;
+            }
+            "--read-only" => {
+                read_only_default = true;
+                i += 1;
+            }
             "--skill" => {
                 let raw = args
                     .get(i + 1)
@@ -339,6 +358,8 @@ fn run_role_create(args: &[String]) -> Result<(), CliError> {
         worktree,
         can_spawn,
         resource_role,
+        permission_ceiling,
+        read_only_default,
         skills,
         prompt,
         builtin: false,
@@ -416,6 +437,99 @@ fn run_role_delete(args: &[String]) -> Result<(), CliError> {
         "role": name,
         "removed": removed,
         "path": target_toml.display().to_string(),
+    }));
+    Ok(())
+}
+
+fn run_role_export(args: &[String]) -> Result<(), CliError> {
+    let name = args
+        .first()
+        .ok_or_else(|| usage("usage: poimen role export <NAME> [--out <FILE>]"))?;
+    let mut out_path: Option<PathBuf> = None;
+    let mut i = 1;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--out" => {
+                let v = args
+                    .get(i + 1)
+                    .ok_or_else(|| usage("--out requires a file path"))?;
+                out_path = Some(PathBuf::from(v));
+                i += 2;
+            }
+            other => return Err(usage(format!("unknown role export option {other:?}"))),
+        }
+    }
+    let env = load_env()?;
+    let Some(role) = env.config.roles.get(name) else {
+        return Err(runtime_err(
+            "unknown_role",
+            format!("unknown role {name:?}"),
+        ));
+    };
+    let toml_text = export_role_toml(role).map_err(|e| runtime_err("export_failed", e))?;
+    if let Some(path) = out_path {
+        std::fs::write(&path, &toml_text)
+            .map_err(|e| runtime_err("write_failed", e.to_string()))?;
+        print_json(&json!({
+            "ok": true,
+            "role": name,
+            "path": path.display().to_string(),
+        }));
+    } else {
+        print_json(&json!({
+            "ok": true,
+            "role": name,
+            "toml": toml_text,
+        }));
+    }
+    Ok(())
+}
+
+fn run_role_import(args: &[String]) -> Result<(), CliError> {
+    let path_raw = args
+        .first()
+        .ok_or_else(|| usage("usage: poimen role import <FILE> [--project|--user]"))?;
+    let project_scope = args.iter().any(|a| a == "--project");
+    let raw = std::fs::read_to_string(path_raw)
+        .map_err(|e| runtime_err("read_failed", format!("cannot read {path_raw}: {e}")))?;
+    let roles = parse_imported_roles_toml(&raw, path_raw)
+        .map_err(|e| runtime_err("invalid_role_file", e))?;
+
+    let env = load_env()?;
+    let mut imported_names = Vec::new();
+    let target_toml = if project_scope {
+        env.cwd.join(".poimen").join("config.toml")
+    } else {
+        user_file(&env.config_root)
+    };
+    for spec in roles {
+        if !env.config.vendors.contains_key(&spec.vendor) {
+            return Err(runtime_err(
+                "unknown_vendor",
+                format!(
+                    "imported role {:?} references unknown vendor {:?}",
+                    spec.name, spec.vendor
+                ),
+            ));
+        }
+        if project_scope && spec.permission_ceiling > PermissionCeiling::Edit {
+            return Err(runtime_err(
+                "permission_escalation",
+                format!(
+                    "project import cannot grant permission_ceiling = \"full\" on role {:?}",
+                    spec.name
+                ),
+            ));
+        }
+        upsert_role_in_toml(&target_toml, &spec)
+            .map_err(|e| runtime_err("write_failed", e.to_string()))?;
+        imported_names.push(spec.name);
+    }
+    print_json(&json!({
+        "ok": true,
+        "imported": imported_names,
+        "path": target_toml.display().to_string(),
+        "scope": if project_scope { "project" } else { "user" },
     }));
     Ok(())
 }
@@ -964,6 +1078,14 @@ pub fn run_spawn(runtime_dir: &Path, args: &[String]) -> Result<(), CliError> {
     extra_env.insert(
         "POIMEN_RESOURCE_ROLE".into(),
         role.resource_role.as_str().to_string(),
+    );
+    extra_env.insert(
+        "POIMEN_PERMISSION_CEILING".into(),
+        role.permission_ceiling.as_str().to_string(),
+    );
+    extra_env.insert(
+        "POIMEN_READ_ONLY".into(),
+        if role.read_only_default { "1" } else { "0" }.to_string(),
     );
     extra_env.insert("POIMEN_SKILLS_DIR".into(), bundle_dir.display().to_string());
     if let Some(ref mdl) = model {

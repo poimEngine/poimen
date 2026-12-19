@@ -82,6 +82,37 @@ pub struct VendorSpec {
     pub builtin: bool,
 }
 
+/// Maximum tool/write privilege allowed for a role (`11 §7` safety ceiling; project config may only tighten).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Default)]
+pub enum PermissionCeiling {
+    Deny = 0,
+    Ask = 1,
+    #[default]
+    Edit = 2,
+    Full = 3,
+}
+
+impl PermissionCeiling {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Deny => "deny",
+            Self::Ask => "ask",
+            Self::Edit => "edit",
+            Self::Full => "full",
+        }
+    }
+
+    pub fn parse_str(s: &str) -> Option<Self> {
+        match s {
+            "deny" => Some(Self::Deny),
+            "ask" => Some(Self::Ask),
+            "edit" => Some(Self::Edit),
+            "full" => Some(Self::Full),
+            _ => None,
+        }
+    }
+}
+
 /// Definition of an agent role (built-in or user/project custom).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RoleSpec {
@@ -93,6 +124,8 @@ pub struct RoleSpec {
     pub worktree: bool,
     pub can_spawn: bool,
     pub resource_role: RoleResourceTier,
+    pub permission_ceiling: PermissionCeiling,
+    pub read_only_default: bool,
     pub skills: Vec<String>,
     pub prompt: Option<String>,
     pub builtin: bool,
@@ -138,7 +171,8 @@ pub fn builtin_vendors() -> BTreeMap<String, VendorSpec> {
     map
 }
 
-/// Built-in agent roles shipped out of the box (`brain`, `coder`, `reviewer`, `tester`, `docs`, `architect`).
+/// Built-in agent roles shipped out of the box (`brain`, `coder`, `reviewer`, `auditor`,
+/// `tester`, `researcher`, `docs`, `architect`) aligned with `poimen-context` `11 §7`.
 pub fn builtin_roles() -> BTreeMap<String, RoleSpec> {
     let s = |list: &[&str]| list.iter().map(|x| (*x).to_string()).collect::<Vec<_>>();
     let mut map = BTreeMap::new();
@@ -152,6 +186,8 @@ pub fn builtin_roles() -> BTreeMap<String, RoleSpec> {
             worktree: false,
             can_spawn: true,
             resource_role: RoleResourceTier::Lead,
+            permission_ceiling: PermissionCeiling::Full,
+            read_only_default: false,
             skills: s(&["plan-tasks", "poimen-orchestrate", "poimen-bus"]),
             prompt: Some(
                 "Plan work, split independent subtasks with clear acceptance criteria, coordinate workers over the Poimen bus, and aggregate verified outcomes."
@@ -168,6 +204,8 @@ pub fn builtin_roles() -> BTreeMap<String, RoleSpec> {
             worktree: true,
             can_spawn: false,
             resource_role: RoleResourceTier::Active,
+            permission_ceiling: PermissionCeiling::Edit,
+            read_only_default: false,
             skills: s(&["implement-task", "write-tests", "conventional-commits"]),
             prompt: Some(
                 "Implement focused, well-tested changes inside your isolated worktree and verify all relevant checks before reporting completion."
@@ -184,9 +222,29 @@ pub fn builtin_roles() -> BTreeMap<String, RoleSpec> {
             worktree: false,
             can_spawn: false,
             resource_role: RoleResourceTier::Worker,
+            permission_ceiling: PermissionCeiling::Ask,
+            read_only_default: true,
             skills: s(&["code-review", "security-review"]),
             prompt: Some(
                 "Perform an independent correctness, regression, and security review. Report concrete defects with file/line evidence before approving."
+                    .into(),
+            ),
+            builtin: true,
+        },
+        RoleSpec {
+            name: "auditor".into(),
+            vendor: "claude".into(),
+            model: Some("opus".into()),
+            fallback: s(&["gemini", "codex"]),
+            must_differ_from: Some("coder".into()),
+            worktree: false,
+            can_spawn: false,
+            resource_role: RoleResourceTier::Worker,
+            permission_ceiling: PermissionCeiling::Ask,
+            read_only_default: true,
+            skills: s(&["security-review", "code-review"]),
+            prompt: Some(
+                "Audit security boundaries, permissions, secrets handling, and supply-chain invariants in read-only mode without modifying repository files."
                     .into(),
             ),
             builtin: true,
@@ -200,9 +258,29 @@ pub fn builtin_roles() -> BTreeMap<String, RoleSpec> {
             worktree: false,
             can_spawn: false,
             resource_role: RoleResourceTier::Worker,
+            permission_ceiling: PermissionCeiling::Edit,
+            read_only_default: false,
             skills: s(&["write-tests", "debug"]),
             prompt: Some(
                 "Design edge-case and regression tests, reproduce failures deterministically, isolate root causes, and verify fixes with real test runs."
+                    .into(),
+            ),
+            builtin: true,
+        },
+        RoleSpec {
+            name: "researcher".into(),
+            vendor: "gemini".into(),
+            model: None,
+            fallback: s(&["claude", "codex"]),
+            must_differ_from: None,
+            worktree: false,
+            can_spawn: false,
+            resource_role: RoleResourceTier::Worker,
+            permission_ceiling: PermissionCeiling::Ask,
+            read_only_default: true,
+            skills: s(&["docs-lookup", "plan-tasks"]),
+            prompt: Some(
+                "Survey codebases, protocols, and documentation in read-only mode and return concise, evidence-backed findings with exact file references."
                     .into(),
             ),
             builtin: true,
@@ -216,6 +294,8 @@ pub fn builtin_roles() -> BTreeMap<String, RoleSpec> {
             worktree: false,
             can_spawn: false,
             resource_role: RoleResourceTier::Worker,
+            permission_ceiling: PermissionCeiling::Edit,
+            read_only_default: false,
             skills: s(&["docs-lookup", "manual-sync"]),
             prompt: Some(
                 "Keep user manuals, architecture notes, and examples accurate and verified against the current code and CLI flags."
@@ -232,6 +312,8 @@ pub fn builtin_roles() -> BTreeMap<String, RoleSpec> {
             worktree: false,
             can_spawn: false,
             resource_role: RoleResourceTier::Lead,
+            permission_ceiling: PermissionCeiling::Ask,
+            read_only_default: true,
             skills: s(&["plan-tasks", "security-review", "docs-lookup"]),
             prompt: Some(
                 "Evaluate architectural boundaries, protocol stability, dependency edges, and trade-offs; produce concise ADRs and design specs."
@@ -512,6 +594,14 @@ pub fn upsert_role_in_toml(path: &Path, role: &RoleSpec) -> io::Result<()> {
         toml::Value::String(role.resource_role.as_str().to_string()),
     );
     entry.insert(
+        "permission_ceiling".into(),
+        toml::Value::String(role.permission_ceiling.as_str().to_string()),
+    );
+    entry.insert(
+        "read_only_default".into(),
+        toml::Value::Boolean(role.read_only_default),
+    );
+    entry.insert(
         "skills".into(),
         toml::Value::Array(
             role.skills
@@ -561,4 +651,82 @@ pub fn mutate_role_skill_in_toml(
     }
     upsert_role_in_toml(path, &updated)?;
     Ok(updated.skills)
+}
+
+/// Serialize one role as a portable TOML document (`schema_version = 1`, `[roles.<name>]`)
+/// suitable for `poimen role export` / `poimen role import` (`07.17c`).
+pub fn export_role_toml(role: &RoleSpec) -> Result<String, String> {
+    let mut root = toml::Table::new();
+    root.insert("schema_version".into(), toml::Value::Integer(1));
+    let mut roles_tbl = toml::Table::new();
+    let mut entry = toml::Table::new();
+    entry.insert("vendor".into(), toml::Value::String(role.vendor.clone()));
+    if let Some(ref model) = role.model {
+        entry.insert("model".into(), toml::Value::String(model.clone()));
+    }
+    if !role.fallback.is_empty() {
+        entry.insert(
+            "fallback".into(),
+            toml::Value::Array(
+                role.fallback
+                    .iter()
+                    .cloned()
+                    .map(toml::Value::String)
+                    .collect(),
+            ),
+        );
+    }
+    if let Some(ref mdf) = role.must_differ_from {
+        entry.insert("must_differ_from".into(), toml::Value::String(mdf.clone()));
+    }
+    entry.insert("worktree".into(), toml::Value::Boolean(role.worktree));
+    entry.insert("can_spawn".into(), toml::Value::Boolean(role.can_spawn));
+    entry.insert(
+        "resource_role".into(),
+        toml::Value::String(role.resource_role.as_str().to_string()),
+    );
+    entry.insert(
+        "permission_ceiling".into(),
+        toml::Value::String(role.permission_ceiling.as_str().to_string()),
+    );
+    entry.insert(
+        "read_only_default".into(),
+        toml::Value::Boolean(role.read_only_default),
+    );
+    entry.insert(
+        "skills".into(),
+        toml::Value::Array(
+            role.skills
+                .iter()
+                .cloned()
+                .map(toml::Value::String)
+                .collect(),
+        ),
+    );
+    if let Some(ref prompt) = role.prompt {
+        entry.insert("prompt".into(), toml::Value::String(prompt.clone()));
+    }
+    roles_tbl.insert(role.name.clone(), toml::Value::Table(entry));
+    root.insert("roles".into(), toml::Value::Table(roles_tbl));
+    toml::to_string_pretty(&root).map_err(|e| e.to_string())
+}
+
+/// Parse an exported roles TOML file (`schema_version = 1`, `[roles.<name>]`) and return
+/// only the roles explicitly defined inside that document.
+pub fn parse_imported_roles_toml(raw: &str, file: &str) -> Result<Vec<RoleSpec>, String> {
+    let parsed = crate::Config::parse(raw, file).map_err(|e| e.to_string())?;
+    let tbl: toml::Table = toml::from_str(raw).map_err(|e| e.to_string())?;
+    let Some(roles_tbl) = tbl.get("roles").and_then(toml::Value::as_table) else {
+        return Err("imported file does not contain a [roles.<name>] table".to_string());
+    };
+    let builtins = builtin_roles();
+    let mut out = Vec::new();
+    for name in roles_tbl.keys() {
+        if let Some(role) = parsed.roles.get(name) {
+            let mut spec = role.clone();
+            spec.builtin = builtins.contains_key(name);
+            out.push(spec);
+        }
+    }
+    Ok(out)
 }

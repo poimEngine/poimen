@@ -38,6 +38,8 @@ pub struct RoleOverlayRow {
     pub vendor: String,
     pub worktree: bool,
     pub resource_role: String,
+    pub permission_ceiling: String,
+    pub read_only_default: bool,
     pub skills: Vec<String>,
     pub builtin: bool,
 }
@@ -101,6 +103,8 @@ pub struct ViewState {
     pub overlay_selected: usize,
     pub role_rows: Vec<RoleOverlayRow>,
     pub skill_rows: Vec<SkillOverlayRow>,
+    /// Panes currently in read-only observation lock (`[RO]`, contracts `06.8` & `06.10`).
+    pub read_only_panes: BTreeSet<SessionId>,
 }
 
 impl ViewState {
@@ -231,6 +235,7 @@ pub enum HitAction {
     CloseTab(TabId),
     FocusAgent(SessionId),
     ToggleFocusMode,
+    ToggleReadOnly,
     ToggleSidebar,
     NewSession,
     NewWorkspace,
@@ -469,6 +474,32 @@ fn render_top_bar(
         Span::raw(info),
         Span::styled(mode_pill, mode_style),
     ];
+
+    if let Some(focused_id) = state.panes.focused() {
+        let is_ro = state.read_only_panes.contains(&focused_id);
+        let ro_label = if is_ro { " [RO]" } else { " [RW]" };
+        let ro_w = ro_label.chars().count() as u16;
+        if area.height > 0 && cursor_x < area_right {
+            regions.push(HitRegion {
+                rect: Rect::new(cursor_x, area.y, ro_w.min(area_right - cursor_x), 1),
+                action: HitAction::ToggleReadOnly,
+            });
+        }
+        let ro_style = if is_ro {
+            if ascii {
+                Style::default().add_modifier(Modifier::BOLD | Modifier::REVERSED)
+            } else {
+                Style::default()
+                    .bg(palette.accent_prefix)
+                    .fg(Color::Black)
+                    .add_modifier(Modifier::BOLD)
+            }
+        } else {
+            Style::default()
+        };
+        spans.push(Span::styled(ro_label, ro_style));
+        cursor_x = cursor_x.saturating_add(ro_w);
+    }
 
     let pane_count = state.panes.pane_count();
     if pane_count > 1 {
@@ -1133,6 +1164,11 @@ fn render_terminal_pane(
     } else {
         ""
     };
+    let ro_tag = if state.read_only_panes.contains(&session_id) {
+        " [RO]"
+    } else {
+        ""
+    };
     let title = match state.session_by_id(session_id) {
         Some(s) => {
             let pane_part = s
@@ -1146,11 +1182,16 @@ fn render_terminal_pane(
                 .map(|a| format!(" @{a}"))
                 .unwrap_or_default();
             match s.child_pid {
-                Some(pid) => format!(" {}{agent_part}{pane_part} (pid {pid}){zoom_tag} ", s.id),
-                None => format!(" {}{agent_part}{pane_part}{zoom_tag} ", s.id),
+                Some(pid) => {
+                    format!(
+                        " {}{agent_part}{pane_part} (pid {pid}){ro_tag}{zoom_tag} ",
+                        s.id
+                    )
+                }
+                None => format!(" {}{agent_part}{pane_part}{ro_tag}{zoom_tag} ", s.id),
             }
         }
-        None => format!(" {session_id}{zoom_tag} "),
+        None => format!(" {session_id}{ro_tag}{zoom_tag} "),
     };
     let close_title = if ascii { "[x]" } else { "[×]" };
     let close_title_style = if ascii {
@@ -1540,12 +1581,13 @@ fn render_modal_overlay(
                 }
                 let selected = idx == state.overlay_selected;
                 let wt = if r.worktree { "wt" } else { "-" };
+                let ro = if r.read_only_default { "RO" } else { "RW" };
                 let marker = if selected { ">" } else { " " };
                 let row_text = format!(
-                    "{marker} [Spawn] {:<11} vendor:{:<7} tier:{:<6} {wt:<2} skills:{}",
+                    "{marker} [Spawn] {:<10} {:<7} perm:{:<4} {ro} {wt:<2} sk:{}",
                     r.name,
                     r.vendor,
-                    r.resource_role,
+                    r.permission_ceiling,
                     r.skills.len()
                 );
                 let st = if selected {

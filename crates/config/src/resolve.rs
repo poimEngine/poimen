@@ -190,6 +190,36 @@ pub fn resolve_with_lua(
                 "project files cannot disable multiline paste confirmation".into(),
             ));
         }
+        // Contract 11 §7 safety: project files may restrict role permissions, never widen them.
+        for (role_name, pr) in &p.roles {
+            if let Some(existing) = config.roles.get(role_name) {
+                if let Some(wanted) = pr.permission_ceiling
+                    && wanted > existing.permission_ceiling
+                {
+                    return Err(err(
+                        &format!("roles.{role_name}.permission_ceiling"),
+                        format!(
+                            "project files cannot widen permission_ceiling from {:?} to {:?}",
+                            existing.permission_ceiling.as_str(),
+                            wanted.as_str()
+                        ),
+                    ));
+                }
+                if pr.read_only_default == Some(false) && existing.read_only_default {
+                    return Err(err(
+                        &format!("roles.{role_name}.read_only_default"),
+                        "project files cannot disable read_only_default on a read-only role".into(),
+                    ));
+                }
+            } else if let Some(wanted) = pr.permission_ceiling
+                && wanted > crate::roles::PermissionCeiling::Edit
+            {
+                return Err(err(
+                    &format!("roles.{role_name}.permission_ceiling"),
+                    "project-defined roles cannot grant permission_ceiling = \"full\"".into(),
+                ));
+            }
+        }
         for k in set_keys(&p) {
             sources.insert(k, Source::Project(file.to_owned()));
         }
