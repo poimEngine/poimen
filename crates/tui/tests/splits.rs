@@ -131,6 +131,7 @@ fn multi_pane_layout_and_zoom_render_cleanly_at_80x24_and_140x40() {
                 pane_id: Some("w1:p1".to_string()),
                 memory_bytes: None,
                 agent_name: None,
+                agent_role: None,
                 agent_provider: None,
                 activity: AgentActivity::Idle,
             },
@@ -144,6 +145,7 @@ fn multi_pane_layout_and_zoom_render_cleanly_at_80x24_and_140x40() {
                 pane_id: Some("w1:p2".to_string()),
                 memory_bytes: None,
                 agent_name: None,
+                agent_role: None,
                 agent_provider: None,
                 activity: AgentActivity::Idle,
             },
@@ -168,6 +170,10 @@ fn multi_pane_layout_and_zoom_render_cleanly_at_80x24_and_140x40() {
         leader_seq: String::new(),
         command_input: String::new(),
         filter_input: String::new(),
+        overlay: Default::default(),
+        overlay_selected: 0,
+        role_rows: Vec::new(),
+        skill_rows: Vec::new(),
     };
 
     for (w, h) in [(80, 24), (140, 40)] {

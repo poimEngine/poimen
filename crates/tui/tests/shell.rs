@@ -77,6 +77,7 @@ fn sample_state(ascii_only: bool) -> ViewState {
                 pane_id: Some("w1:p1".to_string()),
                 memory_bytes: Some(12 * 1024 * 1024),
                 agent_name: None,
+                agent_role: None,
                 agent_provider: None,
                 activity: AgentActivity::Idle,
             },
@@ -90,6 +91,7 @@ fn sample_state(ascii_only: bool) -> ViewState {
                 pane_id: Some("w1:p2".to_string()),
                 memory_bytes: None,
                 agent_name: None,
+                agent_role: None,
                 agent_provider: None,
                 activity: AgentActivity::Idle,
             },
@@ -114,6 +116,10 @@ fn sample_state(ascii_only: bool) -> ViewState {
         leader_seq: String::new(),
         command_input: String::new(),
         filter_input: String::new(),
+        overlay: Default::default(),
+        overlay_selected: 0,
+        role_rows: Vec::new(),
+        skill_rows: Vec::new(),
     }
 }
 

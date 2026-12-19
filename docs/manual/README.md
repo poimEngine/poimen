@@ -59,16 +59,21 @@ Al abrir `poimen tui`:
 2. Si ya tenías sesiones vivas, se reconecta a ellas conservando sus pantallas VT; si no hay ninguna, abre `s1`.
 3. En la **barra superior** verás: host · sesión activa y PID · estado `[run]` · modo (`PTY`, `NAV` o `PREFIX Ctrl-b`) · número de panes (`panes:N` / `[ZOOM]`) · consumo de memoria real (**`mem: X.X MiB`**).
 
-### Modos de foco
-- **`PTY` (por defecto):** todas las teclas — incluido **`Ctrl+C`**, flechas, `vim`, `claude`, `codex` — pasan directo al shell/agente del pane enfocado. Poimen nunca secuestra `Ctrl+C`.
+### Modos de foco y escape universal (`Ctrl+\`)
+- **`PTY` (por defecto):** todas las teclas — incluido **`Ctrl+C`** y **`Esc`** — pasan directo al shell/agente del pane enfocado (`vim`, `nvim`, `k9s`, `claude`, `codex`). Poimen nunca secuestra `Ctrl+C` ni `Esc`.
+- **Escape Hatch universal del PTY (`Ctrl+\`, contrato `10 §3.5`):** pulsar **`Ctrl+\`** desde `PTY` sale de golpe al modo navegación (`NAV`). Si necesitas enviar `Ctrl+\` (`SIGQUIT`, `0x1c`) explícitamente al proceso dentro del pane, ejecuta **`:send-sigquit`** desde la paleta de comandos.
 - **`PREFIX` (`Ctrl-b`):** arma un comando de control de Poimen.
-- **`NAV` (`Ctrl-b Tab`):** navega por la lista de sesiones del sidebar con el teclado (`Enter` vuelve a `PTY`).
+- **`NAV` (`Ctrl+\`, `Ctrl-b e` o `Ctrl-b Tab`):** navega por el árbol Neo-tree de workspaces/tabs/panes, abre los modales de **Roles (`R`)**, **Skills (`S`)** o **Ayuda (`?`)**, o dispara acordes `<Space>` (`Enter` vuelve a `PTY`).
 
 ### Workspaces, múltiples Tabs, barra Neo-tree y panel de Agentes (estilo Herdr + LazyVim)
 Cuando hay sesiones con topología (`w1`/`w2`, `t1`/`t2`), la TUI muestra:
 - **Barra de Tabs superior (por workspace activo):** `[w1]  1:t1:lead* ×  2:t2:worker-1! ×  [+Tab]  [+WS]` — cada tab conserva su propio árbol de splits independiente; haz clic en el nombre para cambiar de tab, en **`×`** (o `x` en `--ascii`) para cerrar ese tab, en `[+Tab]` o en `[+WS]`. También cada pane tiene su botón **`[×]`** en la esquina superior derecha del borde para cerrarlo con un clic.
 - **Explorador `Workspaces` (estilo Neo-tree):** árbol colapsable `Workspace → Tab → Pane` en la parte superior del sidebar (`▸`/`▾`), filtrable en vivo con `/`.
-- **Panel `Agents` (estilo Herdr):** lista en tiempo real en la parte inferior del sidebar ordenada por prioridad (`! blocked`, `● working`, `○ idle`, `✓ done`) con badge de atención no vista (`!N`) en la barra superior; haz clic en cualquier agente o pulsa `Ctrl-b !` para saltar directo a su workspace/tab/pane.
+- **Panel `Agents` (estilo Herdr):** lista en tiempo real en la parte inferior del sidebar ordenada por prioridad (`! blocked`, `● working`, `○ idle`, `✓ done`) mostrando identidad neutral `@nombre [rol·vendor]` y badge de atención no vista (`!N`) en la barra superior; haz clic en cualquier agente o pulsa `Ctrl-b !` para saltar directo a su workspace/tab/pane.
+- **Modales interactivos clickeables (`[Roles]`, `[Skills]`, `[?]`):** pulsa `R`, `S` o `?` en `NAV` (o haz clic en `[Roles]`/`[Skills]`/`[?]` en la barra superior/inferior) para abrir el modal centrado:
+  - **Roles (`R`):** lista los 6 roles integrados y tus roles personalizados; haz clic o pulsa `Enter` en `[Spawn]` para lanzar ese rol en un tab nuevo, o clic en `[+New Role]`.
+  - **Skills (`S`):** lista el catálogo de 3 niveles (`built-in`/`user`/`project`); haz clic o pulsa `Space` para activar/desactivar `[global]`, o clic en `[+New Skill]`.
+  - **Ayuda (`?`):** chuleta contextual K9s/Vim con `Ctrl+\`, prefijo `Ctrl-b`, acordes `<Space>` y paleta `:`.
 
 ### Comandos estilo LazyVim y Neo-tree
 - **Entrar al explorador Neo-tree (`NAV`):** `Ctrl-b e` o `Ctrl-b Tab` (o clic en el sidebar / pastilla de modo).
@@ -82,12 +87,18 @@ Cuando hay sesiones con topología (`w1`/`w2`, `t1`/`t2`), la TUI muestra:
   - `H` / `L` (o `[` / `]`): tab anterior / siguiente · `1`..`9`: ir directo al tab `1..9` · `!`: saltar al siguiente agente bloqueado.
 - **Acordes `<Space>` estilo LazyVim (en modo `NAV`):**
   - `Space e` → alternar explorador lateral
+  - `Space r s` / `Space r n` / `Space r l` → prellenar `:spawn `, prellenar `:role new `, abrir modal de **Roles**
+  - `Space s n` / `Space s a` / `Space s l` → prellenar `:skill new ` (crea `SKILL.md` y lo abre en `$EDITOR`), prellenar `:skill add `, abrir modal de **Skills**
   - `Space w v` / `Space w s` / `Space w w` / `Space w z` / `Space w n` → split vertical, horizontal, siguiente pane, zoom, nuevo workspace
   - `Space t n` / `Space t l` / `Space t h` → nuevo tab, tab siguiente, tab anterior
   - `Space a n` → saltar al siguiente agente que requiere atención (`blocked`/`done`)
   - `Space c r` → recargar configuración
 - **Paleta de comandos `:` estilo Vim/LazyVim** (`Ctrl-b :` desde `PTY`, `:` desde `NAV`, o clic en `[: cmd]`):
-  - `:ws new` · `:tabnew` · `:agent <nombre> [comando]` (crea tab dedicado y registra el agente en el panel `Agents`) · `:vs` / `:sp` · `:nb` (siguiente bloqueado) · `:zoom` · `:neotree` · `:reload` · `:stop` · `:q` (detach) · `:help`.
+  - `:spawn <rol> [tarea]` (lanza un agente por rol en un tab nuevo con su bundle privado de skills y lo registra con rol/vendor)
+  - `:role list` · `:role new <nombre> [vendor] [skills...]` · `:role add-skill <rol> <skill>`
+  - `:skill list` · `:skill new <nombre> [descripción]` (crea `~/.config/poimen/skills/<nombre>/SKILL.md` en `0600` y lo abre en `$EDITOR` en un tab nuevo) · `:skill add <skill> <rol>` · `:skill global <skill>`
+  - `:send-sigquit` (envía `Ctrl+\` / `0x1c` literal al proceso enfocado)
+  - `:ws new` · `:tabnew` · `:agent <nombre> [comando]` · `:vs` / `:sp` · `:nb` (siguiente bloqueado) · `:zoom` · `:neotree` · `:reload` · `:stop` · `:q` (detach) · `:help` (abre modal `?`).
 
 ### Uso con ratón (elementos clickeables, activado por defecto)
 Toda la interfaz de `poimen tui` se puede manejar tanto con teclado como con **ratón** (`tui.mouse = true` por defecto):
@@ -404,6 +415,7 @@ chmod 600 ~/.config/poimen/config.toml ~/.config/poimen/init.lua 2>/dev/null || 
 
 | Fecha | Issues / PRs | Cambios reflejados en este manual |
 |---|---|---|
+| 2026-12-19 | Issue #122 (Comandos LazyVim, modal clickeable Roles/Skills y alineación contratos `poimen-context`) | Comandos `:` (`:spawn <rol>`, `:role list/new/add-skill`, `:skill list/new/add/global` con apertura en `$EDITOR`, `:send-sigquit`), acordes `<Space> r/s`, modales clickeables y de teclado **Roles (`R`)**, **Skills (`S`)** y **Ayuda K9s/Vim (`?`)**, escape hatch universal `Ctrl+\` del contrato `10 §3.5` y panel `Agents` enriquecido con identidad neutral `@nombre [rol·vendor]`. |
 | 2026-12-19 | Issue #121 (`poimen spawn <role> [task]`) | Comando `poimen spawn <ROLE> [TASK...]` con resolución automática de vendor (`fallback` + `must_differ_from`), creación automática de `git worktree` aislado cuando `role.worktree = true`, materialización de skills en directorio privado `0700`/`0600` (`POIMEN_ROLE`, `POIMEN_VENDOR`, `POIMEN_SKILLS_DIR`, `POIMEN_WORKTREE`) y persistencia de `role`/`model`/`worktree_path` en `state.db` y `poimen agent list`. |
 | 2026-12-19 | Issue #120 (Vendors, Roles y Skills core + CLI JSON) | 3 vendors integrados (`claude`/`codex`/`gemini`), 6 roles (`brain`/`coder`/`reviewer`/`tester`/`docs`/`architect` con `fallback`, `must_differ_from`, `worktree` y `resource_role` conectado a `lowmem`), 16 skills integrados en catálogo de 3 niveles (`project > user > built-in`), autodetección de lenguaje, validación en `poimen config check` y comandos CLI `poimen vendor|role|skill`. |
 | 2026-12-19 | Issue #118 (Botón `×` clickeable en tabs y panes) | Botón de cierre clickeable **`×`** (`x` en `--ascii`) en cada tab de la barra superior (`HitAction::CloseTab`) y **`[×]`** en la esquina superior derecha de cada pane (`HitAction::ClosePane`), deteniendo limpiamente solo las sesiones del tab/pane cerrado y reenfocando el siguiente tab/pane vivo. |

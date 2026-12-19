@@ -41,6 +41,9 @@ pub enum Action {
     PrevTab,
     SelectTabIndex(usize),
     JumpNextAttention,
+    OpenRolesOverlay,
+    OpenSkillsOverlay,
+    OpenHelpOverlay,
     StopSession,
     SplitVertical,
     SplitHorizontal,
@@ -213,6 +216,16 @@ impl InputRouter {
             return Action::PrefixChanged(true);
         }
 
+        // Contract 10 §3.5 universal PTY Escape Hatch: Ctrl+\ exits PTY focus into NAV
+        // while keeping Esc and Ctrl+C untouched for inner programs (vim/nvim/k9s).
+        // Use `:send-sigquit` from the command palette to forward literal Ctrl+\ (0x1c).
+        if key.modifiers.contains(KeyModifiers::CONTROL) && matches!(key.code, KeyCode::Char('\\'))
+        {
+            self.focus = FocusMode::Nav;
+            self.prefix_armed = false;
+            return Action::FocusNav;
+        }
+
         let bytes = encode_key_event(key);
         if bytes.is_empty() {
             Action::None
@@ -245,6 +258,9 @@ impl InputRouter {
                 return Action::OpenFilter;
             }
             KeyCode::Char('W') => return Action::NewWorkspace,
+            KeyCode::Char('R') => return Action::OpenRolesOverlay,
+            KeyCode::Char('S') => return Action::OpenSkillsOverlay,
+            KeyCode::Char('?') => return Action::OpenHelpOverlay,
             KeyCode::Char('H' | '[') => return Action::PrevTab,
             KeyCode::Char('L' | ']') => return Action::NextTab,
             KeyCode::Char('!') => return Action::JumpNextAttention,
@@ -325,6 +341,46 @@ impl InputRouter {
             (" ", 'c') => {
                 self.leader_seq = " c".to_string();
                 Action::LeaderChanged
+            }
+            (" ", 'r') => {
+                self.leader_seq = " r".to_string();
+                Action::LeaderChanged
+            }
+            (" ", 's') => {
+                self.leader_seq = " s".to_string();
+                Action::LeaderChanged
+            }
+            (" r", 'l') => {
+                self.leader_seq.clear();
+                Action::OpenRolesOverlay
+            }
+            (" r", 'n') => {
+                self.leader_seq.clear();
+                self.command_input = "role new ".to_string();
+                self.focus = FocusMode::Command;
+                Action::OpenCommandPalette
+            }
+            (" r", 's') => {
+                self.leader_seq.clear();
+                self.command_input = "spawn ".to_string();
+                self.focus = FocusMode::Command;
+                Action::OpenCommandPalette
+            }
+            (" s", 'l') => {
+                self.leader_seq.clear();
+                Action::OpenSkillsOverlay
+            }
+            (" s", 'n') => {
+                self.leader_seq.clear();
+                self.command_input = "skill new ".to_string();
+                self.focus = FocusMode::Command;
+                Action::OpenCommandPalette
+            }
+            (" s", 'a') => {
+                self.leader_seq.clear();
+                self.command_input = "skill add ".to_string();
+                self.focus = FocusMode::Command;
+                Action::OpenCommandPalette
             }
             (" w", 'v') => {
                 self.leader_seq.clear();
