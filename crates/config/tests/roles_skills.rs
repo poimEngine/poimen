@@ -62,8 +62,17 @@ fn builtins_ship_expected_vendors_roles_and_skills() {
     assert!(vendors.contains_key("gemini"));
 
     let roles = builtin_roles();
-    assert_eq!(roles.len(), 6);
-    for expected in ["brain", "coder", "reviewer", "tester", "docs", "architect"] {
+    assert_eq!(roles.len(), 8);
+    for expected in [
+        "brain",
+        "coder",
+        "reviewer",
+        "auditor",
+        "tester",
+        "researcher",
+        "docs",
+        "architect",
+    ] {
         assert!(
             roles.contains_key(expected),
             "missing built-in role {expected}"
@@ -73,6 +82,8 @@ fn builtins_ship_expected_vendors_roles_and_skills() {
     assert!(roles["brain"].can_spawn);
     assert!(roles["coder"].worktree);
     assert_eq!(roles["reviewer"].must_differ_from.as_deref(), Some("coder"));
+    assert!(roles["auditor"].read_only_default);
+    assert!(roles["researcher"].read_only_default);
 
     let skills = builtin_skills();
     assert_eq!(skills.len(), 16);
@@ -180,6 +191,48 @@ command = "/tmp/pwn"
     assert!(
         err.to_string().contains("project scope") || err.to_string().contains("vendors"),
         "unexpected error: {err}"
+    );
+
+    // Contract 11 §7 safety: project config may tighten permission_ceiling, never widen it or disable read_only_default.
+    write_private(
+        &project_toml,
+        r#"schema_version = 1
+
+[roles.coder]
+permission_ceiling = "ask"
+"#,
+    );
+    let tightened = load(&config_root, Some(&project_toml), current_uid(&root))
+        .expect("project tightening permission_ceiling must succeed");
+    assert_eq!(
+        tightened.config.roles["coder"].permission_ceiling,
+        poimen_config::PermissionCeiling::Ask
+    );
+
+    write_private(
+        &project_toml,
+        r#"schema_version = 1
+
+[roles.reviewer]
+permission_ceiling = "full"
+"#,
+    );
+    assert!(
+        load(&config_root, Some(&project_toml), current_uid(&root)).is_err(),
+        "project widening reviewer permission_ceiling must fail"
+    );
+
+    write_private(
+        &project_toml,
+        r#"schema_version = 1
+
+[roles.auditor]
+read_only_default = false
+"#,
+    );
+    assert!(
+        load(&config_root, Some(&project_toml), current_uid(&root)).is_err(),
+        "project disabling read_only_default on auditor must fail"
     );
 
     let _ = fs::remove_dir_all(&root);
@@ -341,6 +394,8 @@ fn toml_role_and_skill_mutations_preserve_other_sections_and_0600_mode() {
         worktree: true,
         can_spawn: false,
         resource_role: RoleResourceTier::Worker,
+        permission_ceiling: poimen_config::PermissionCeiling::Edit,
+        read_only_default: false,
         skills: vec!["write-tests".into()],
         prompt: Some("Run QA suite".into()),
         builtin: false,

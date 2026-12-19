@@ -2,7 +2,8 @@
 
 use crate::limits::MAX_HISTORY_BYTES;
 use crate::roles::{
-    RoleResourceTier, RoleSpec, VendorSkillsMode, VendorSpec, builtin_roles, builtin_vendors,
+    PermissionCeiling, RoleResourceTier, RoleSpec, VendorSkillsMode, VendorSpec, builtin_roles,
+    builtin_vendors,
 };
 use crate::skills::{SkillsConfig, validate_slug};
 use serde::Deserialize;
@@ -490,6 +491,8 @@ pub(crate) mod raw {
         pub worktree: Option<bool>,
         pub can_spawn: Option<bool>,
         pub resource_role: Option<String>,
+        pub permission_ceiling: Option<String>,
+        pub read_only_default: Option<bool>,
         pub skills: Option<Vec<String>>,
         pub prompt: Option<String>,
     }
@@ -709,6 +712,8 @@ pub(crate) struct PartialRole {
     pub worktree: Option<bool>,
     pub can_spawn: Option<bool>,
     pub resource_role: Option<RoleResourceTier>,
+    pub permission_ceiling: Option<PermissionCeiling>,
+    pub read_only_default: Option<bool>,
     pub skills: Option<Vec<String>>,
     pub prompt: Option<String>,
 }
@@ -992,6 +997,17 @@ impl Partial {
                     )
                 })?),
             };
+            let permission_ceiling = match rr.permission_ceiling {
+                None => None,
+                Some(ref s) => Some(PermissionCeiling::parse_str(s).ok_or_else(|| {
+                    err(
+                        Some(&format!("roles.{name}.permission_ceiling")),
+                        format!(
+                            "unknown permission_ceiling {s:?}; expected \"deny\", \"ask\", \"edit\" or \"full\""
+                        ),
+                    )
+                })?),
+            };
             roles.insert(
                 name,
                 PartialRole {
@@ -1002,6 +1018,8 @@ impl Partial {
                     worktree: rr.worktree,
                     can_spawn: rr.can_spawn,
                     resource_role,
+                    permission_ceiling,
+                    read_only_default: rr.read_only_default,
                     skills: rr.skills,
                     prompt: rr.prompt,
                 },
@@ -1189,6 +1207,12 @@ impl Partial {
             if r.resource_role.is_some() {
                 entry.resource_role = r.resource_role;
             }
+            if r.permission_ceiling.is_some() {
+                entry.permission_ceiling = r.permission_ceiling;
+            }
+            if r.read_only_default.is_some() {
+                entry.read_only_default = r.read_only_default;
+            }
             if r.skills.is_some() {
                 entry.skills = r.skills;
             }
@@ -1269,6 +1293,12 @@ impl Partial {
                 if let Some(rr) = pr.resource_role {
                     existing.resource_role = rr;
                 }
+                if let Some(pc) = pr.permission_ceiling {
+                    existing.permission_ceiling = pc;
+                }
+                if let Some(ro) = pr.read_only_default {
+                    existing.read_only_default = ro;
+                }
                 if let Some(sk) = pr.skills {
                     existing.skills = sk;
                 }
@@ -1287,6 +1317,8 @@ impl Partial {
                         worktree: pr.worktree.unwrap_or(false),
                         can_spawn: pr.can_spawn.unwrap_or(false),
                         resource_role: pr.resource_role.unwrap_or(RoleResourceTier::Worker),
+                        permission_ceiling: pr.permission_ceiling.unwrap_or_default(),
+                        read_only_default: pr.read_only_default.unwrap_or(false),
                         skills: pr.skills.unwrap_or_default(),
                         prompt: pr.prompt,
                         builtin: false,

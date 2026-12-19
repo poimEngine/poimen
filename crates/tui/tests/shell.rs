@@ -120,6 +120,7 @@ fn sample_state(ascii_only: bool) -> ViewState {
         overlay_selected: 0,
         role_rows: Vec::new(),
         skill_rows: Vec::new(),
+        read_only_panes: Default::default(),
     }
 }
 

@@ -19,7 +19,7 @@ use crossterm::terminal::{
     EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode,
 };
 use poimen_config::{
-    Config, Current, RoleResourceTier, RoleSpec, config_root, create_skill_file,
+    Config, Current, PermissionCeiling, RoleResourceTier, RoleSpec, config_root, create_skill_file,
     effective_skills_for_role, is_command_on_path, load_skill_catalog, mutate_role_skill_in_toml,
     mutate_skills_list_in_toml, project_skills_dir, resolve_vendor_for_role, upsert_role_in_toml,
     user_file, user_skills_dir, validate_slug, write_session_skills_bundle,
@@ -753,6 +753,7 @@ pub fn run_tui(runtime_dir: &Path, poimen_exe: &Path, ascii_only: bool) -> Resul
         overlay_selected: 0,
         role_rows: Vec::new(),
         skill_rows: Vec::new(),
+        read_only_panes: BTreeSet::new(),
     };
     refresh_roles_and_skills_rows(&mut state, &initial_cfg, cfg_root.as_deref());
 
@@ -1091,6 +1092,10 @@ pub fn run_tui(runtime_dir: &Path, poimen_exe: &Path, ascii_only: bool) -> Resul
                                     needs_draw = true;
                                     None
                                 }
+                                Some(HitAction::ToggleReadOnly) => {
+                                    needs_draw = true;
+                                    Some(Action::ToggleReadOnly)
+                                }
                                 Some(HitAction::ToggleWorkspace(ws)) => {
                                     if !state.collapsed_workspaces.remove(&ws) {
                                         state.collapsed_workspaces.insert(ws);
@@ -1369,6 +1374,16 @@ pub fn run_tui(runtime_dir: &Path, poimen_exe: &Path, ascii_only: bool) -> Resul
                         Ok(PaletteCommand::OpenRolesOverlay) => Action::OpenRolesOverlay,
                         Ok(PaletteCommand::OpenSkillsOverlay) => Action::OpenSkillsOverlay,
                         Ok(PaletteCommand::SendCtrlBackslash) => Action::SendPty(vec![0x1c]),
+                        Ok(PaletteCommand::ToggleReadOnly) => Action::ToggleReadOnly,
+                        Ok(PaletteCommand::Intervene) => {
+                            if let Some(fid) = state.panes.focused() {
+                                state.read_only_panes.remove(&fid);
+                                router.focus = FocusMode::Pty;
+                                state.status_message =
+                                    Some(format!("unlocked {fid} for intervention [RW]"));
+                            }
+                            Action::None
+                        }
                         Ok(PaletteCommand::SpawnRole { role, task }) => {
                             spawn_role_in_tui(
                                 &mut daemon,
@@ -1402,6 +1417,8 @@ pub fn run_tui(runtime_dir: &Path, poimen_exe: &Path, ascii_only: bool) -> Resul
                                     worktree: false,
                                     can_spawn: false,
                                     resource_role: RoleResourceTier::Worker,
+                                    permission_ceiling: PermissionCeiling::Edit,
+                                    read_only_default: false,
                                     skills,
                                     prompt: None,
                                     builtin: false,
@@ -1755,13 +1772,30 @@ pub fn run_tui(runtime_dir: &Path, poimen_exe: &Path, ascii_only: bool) -> Resul
                         }
                     }
                     Action::SendPty(bytes) => {
-                        if let Some(fid) = state.panes.focused()
-                            && let Some(h) = holders.get_mut(&fid)
-                        {
-                            if let Err(e) = h.write_input(bytes) {
-                                state.status_message = Some(e);
+                        if let Some(fid) = state.panes.focused() {
+                            if state.read_only_panes.contains(&fid) {
+                                state.status_message = Some(
+                                    "pane is read-only [RO]; press Ctrl-b l, Space a l, or :intervene to send input"
+                                        .to_string(),
+                                );
+                            } else if let Some(h) = holders.get_mut(&fid) {
+                                if let Err(e) = h.write_input(bytes) {
+                                    state.status_message = Some(e);
+                                } else {
+                                    dirty_panes.insert(fid);
+                                }
+                            }
+                        }
+                    }
+                    Action::ToggleReadOnly => {
+                        if let Some(fid) = state.panes.focused() {
+                            if !state.read_only_panes.remove(&fid) {
+                                state.read_only_panes.insert(fid);
+                                state.status_message =
+                                    Some(format!("locked {fid} in read-only observation [RO]"));
                             } else {
-                                dirty_panes.insert(fid);
+                                state.status_message =
+                                    Some(format!("unlocked {fid} for intervention [RW]"));
                             }
                         }
                     }
@@ -2184,6 +2218,8 @@ fn refresh_roles_and_skills_rows(state: &mut ViewState, cfg: &Config, cfg_root: 
             vendor: r.vendor.clone(),
             worktree: r.worktree,
             resource_role: r.resource_role.as_str().to_string(),
+            permission_ceiling: r.permission_ceiling.as_str().to_string(),
+            read_only_default: r.read_only_default,
             skills: r.skills.clone(),
             builtin: r.builtin,
         })
@@ -2417,6 +2453,9 @@ fn spawn_role_in_tui(
             }
             if let Ok(fresh) = load_sessions(daemon, runtime_dir, &state.sessions) {
                 state.sessions = fresh;
+                if role.read_only_default {
+                    state.read_only_panes.insert(sid);
+                }
                 switch_to_tab(state, tab_layouts, tab, Some(sid));
                 router.focus = FocusMode::Pty;
                 state.status_message = Some(match note {
