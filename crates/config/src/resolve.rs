@@ -19,7 +19,7 @@ pub struct Resolved {
     pub sources: BTreeMap<&'static str, Source>,
 }
 
-const KEYS: [&str; 11] = [
+const KEYS: [&str; 14] = [
     "session.default_shell_profile",
     "session.max_concurrent",
     "agents.default_provider",
@@ -31,6 +31,9 @@ const KEYS: [&str; 11] = [
     "tui",
     "theme",
     "keymap",
+    "vendors",
+    "roles",
+    "skills",
 ];
 
 fn set_keys(p: &Partial) -> Vec<&'static str> {
@@ -46,6 +49,9 @@ fn set_keys(p: &Partial) -> Vec<&'static str> {
         p.tui.is_set(),
         p.theme.is_set(),
         p.keymap.is_set(),
+        !p.vendors.is_empty(),
+        !p.roles.is_empty(),
+        p.skills.is_set(),
     ];
     KEYS.iter()
         .zip(flags)
@@ -110,6 +116,13 @@ pub fn resolve_with_lua(
         };
         if !p.shell_profiles.is_empty() {
             return Err(err("shell_profiles", "project files cannot define shell profiles; executables are trusted at user scope only".into()));
+        }
+        if !p.vendors.is_empty() {
+            return Err(err(
+                "vendors",
+                "project files cannot define vendors; executables are trusted at user scope only"
+                    .into(),
+            ));
         }
         if p.tui.is_set() {
             return Err(err(

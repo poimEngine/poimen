@@ -1,0 +1,564 @@
+//! Built-in and user/project-configured agent Vendors and Roles (Shepherd-inspired, integrated with Poimen `lowmem`).
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs::{self, OpenOptions};
+use std::io::{self, Write};
+use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
+use std::path::Path;
+
+/// How a vendor CLI receives skills prepared by Poimen for a session.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum VendorSkillsMode {
+    /// Vendor supports native skills directories (e.g. Claude).
+    Native,
+    /// Vendor reads developer/system instruction files (e.g. Codex).
+    Instructions,
+    /// Skills are delivered via an initial prompt or `POIMEN_SKILLS_DIR` (e.g. Gemini/agy or custom CLIs).
+    #[default]
+    Prompt,
+}
+
+impl VendorSkillsMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Native => "native",
+            Self::Instructions => "instructions",
+            Self::Prompt => "prompt",
+        }
+    }
+
+    pub fn parse_str(s: &str) -> Option<Self> {
+        match s {
+            "native" => Some(Self::Native),
+            "instructions" => Some(Self::Instructions),
+            "prompt" => Some(Self::Prompt),
+            _ => None,
+        }
+    }
+}
+
+/// Resource priority tier mirroring `poimen_sdk::policy::ResourceRole` so `poimen-lowmem` protects
+/// lead roles (such as `brain` / `architect`) automatically.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum RoleResourceTier {
+    Lead,
+    Active,
+    #[default]
+    Worker,
+    Idle,
+}
+
+impl RoleResourceTier {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Lead => "lead",
+            Self::Active => "active",
+            Self::Worker => "worker",
+            Self::Idle => "idle",
+        }
+    }
+
+    pub fn parse_str(s: &str) -> Option<Self> {
+        match s {
+            "lead" => Some(Self::Lead),
+            "active" => Some(Self::Active),
+            "worker" => Some(Self::Worker),
+            "idle" => Some(Self::Idle),
+            _ => None,
+        }
+    }
+}
+
+/// Definition of an agent CLI vendor (built-in or user-defined).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VendorSpec {
+    pub name: String,
+    pub command: String,
+    pub args: Vec<String>,
+    pub default_model: Option<String>,
+    pub model_flag: Option<String>,
+    pub skills_mode: VendorSkillsMode,
+    pub disabled: bool,
+    pub builtin: bool,
+}
+
+/// Definition of an agent role (built-in or user/project custom).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RoleSpec {
+    pub name: String,
+    pub vendor: String,
+    pub model: Option<String>,
+    pub fallback: Vec<String>,
+    pub must_differ_from: Option<String>,
+    pub worktree: bool,
+    pub can_spawn: bool,
+    pub resource_role: RoleResourceTier,
+    pub skills: Vec<String>,
+    pub prompt: Option<String>,
+    pub builtin: bool,
+}
+
+/// Built-in agent CLI vendors shipped out of the box.
+pub fn builtin_vendors() -> BTreeMap<String, VendorSpec> {
+    let mut map = BTreeMap::new();
+    for v in [
+        VendorSpec {
+            name: "claude".into(),
+            command: "claude".into(),
+            args: Vec::new(),
+            default_model: Some("sonnet".into()),
+            model_flag: Some("--model".into()),
+            skills_mode: VendorSkillsMode::Native,
+            disabled: false,
+            builtin: true,
+        },
+        VendorSpec {
+            name: "codex".into(),
+            command: "codex".into(),
+            args: Vec::new(),
+            default_model: None,
+            model_flag: Some("--model".into()),
+            skills_mode: VendorSkillsMode::Instructions,
+            disabled: false,
+            builtin: true,
+        },
+        VendorSpec {
+            name: "gemini".into(),
+            command: "agy".into(),
+            args: Vec::new(),
+            default_model: None,
+            model_flag: Some("--model".into()),
+            skills_mode: VendorSkillsMode::Prompt,
+            disabled: false,
+            builtin: true,
+        },
+    ] {
+        map.insert(v.name.clone(), v);
+    }
+    map
+}
+
+/// Built-in agent roles shipped out of the box (`brain`, `coder`, `reviewer`, `tester`, `docs`, `architect`).
+pub fn builtin_roles() -> BTreeMap<String, RoleSpec> {
+    let s = |list: &[&str]| list.iter().map(|x| (*x).to_string()).collect::<Vec<_>>();
+    let mut map = BTreeMap::new();
+    for r in [
+        RoleSpec {
+            name: "brain".into(),
+            vendor: "claude".into(),
+            model: Some("opus".into()),
+            fallback: s(&["codex", "gemini"]),
+            must_differ_from: None,
+            worktree: false,
+            can_spawn: true,
+            resource_role: RoleResourceTier::Lead,
+            skills: s(&["plan-tasks", "poimen-orchestrate", "poimen-bus"]),
+            prompt: Some(
+                "Plan work, split independent subtasks with clear acceptance criteria, coordinate workers over the Poimen bus, and aggregate verified outcomes."
+                    .into(),
+            ),
+            builtin: true,
+        },
+        RoleSpec {
+            name: "coder".into(),
+            vendor: "codex".into(),
+            model: None,
+            fallback: s(&["claude", "gemini"]),
+            must_differ_from: None,
+            worktree: true,
+            can_spawn: false,
+            resource_role: RoleResourceTier::Active,
+            skills: s(&["implement-task", "write-tests", "conventional-commits"]),
+            prompt: Some(
+                "Implement focused, well-tested changes inside your isolated worktree and verify all relevant checks before reporting completion."
+                    .into(),
+            ),
+            builtin: true,
+        },
+        RoleSpec {
+            name: "reviewer".into(),
+            vendor: "gemini".into(),
+            model: None,
+            fallback: s(&["claude", "codex"]),
+            must_differ_from: Some("coder".into()),
+            worktree: false,
+            can_spawn: false,
+            resource_role: RoleResourceTier::Worker,
+            skills: s(&["code-review", "security-review"]),
+            prompt: Some(
+                "Perform an independent correctness, regression, and security review. Report concrete defects with file/line evidence before approving."
+                    .into(),
+            ),
+            builtin: true,
+        },
+        RoleSpec {
+            name: "tester".into(),
+            vendor: "claude".into(),
+            model: Some("sonnet".into()),
+            fallback: s(&["codex", "gemini"]),
+            must_differ_from: None,
+            worktree: false,
+            can_spawn: false,
+            resource_role: RoleResourceTier::Worker,
+            skills: s(&["write-tests", "debug"]),
+            prompt: Some(
+                "Design edge-case and regression tests, reproduce failures deterministically, isolate root causes, and verify fixes with real test runs."
+                    .into(),
+            ),
+            builtin: true,
+        },
+        RoleSpec {
+            name: "docs".into(),
+            vendor: "gemini".into(),
+            model: None,
+            fallback: s(&["claude", "codex"]),
+            must_differ_from: None,
+            worktree: false,
+            can_spawn: false,
+            resource_role: RoleResourceTier::Worker,
+            skills: s(&["docs-lookup", "manual-sync"]),
+            prompt: Some(
+                "Keep user manuals, architecture notes, and examples accurate and verified against the current code and CLI flags."
+                    .into(),
+            ),
+            builtin: true,
+        },
+        RoleSpec {
+            name: "architect".into(),
+            vendor: "claude".into(),
+            model: Some("opus".into()),
+            fallback: s(&["gemini", "codex"]),
+            must_differ_from: None,
+            worktree: false,
+            can_spawn: false,
+            resource_role: RoleResourceTier::Lead,
+            skills: s(&["plan-tasks", "security-review", "docs-lookup"]),
+            prompt: Some(
+                "Evaluate architectural boundaries, protocol stability, dependency edges, and trade-offs; produce concise ADRs and design specs."
+                    .into(),
+            ),
+            builtin: true,
+        },
+    ] {
+        map.insert(r.name.clone(), r);
+    }
+    map
+}
+
+/// Check whether `command` is executable on the current `$PATH` (or as an explicit path).
+pub fn is_command_on_path(command: &str) -> bool {
+    if command.is_empty() || command.contains('\0') {
+        return false;
+    }
+    let path = Path::new(command);
+    if command.contains('/') {
+        return is_executable_file(path);
+    }
+    let Some(path_var) = std::env::var_os("PATH") else {
+        return false;
+    };
+    for dir in std::env::split_paths(&path_var) {
+        if is_executable_file(&dir.join(command)) {
+            return true;
+        }
+    }
+    false
+}
+
+fn is_executable_file(path: &Path) -> bool {
+    let Ok(meta) = fs::metadata(path) else {
+        return false;
+    };
+    meta.is_file() && (meta.permissions().mode() & 0o111 != 0)
+}
+
+/// Resolution outcome for picking a vendor/model for `role`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResolvedVendor {
+    pub vendor: VendorSpec,
+    pub model: Option<String>,
+    pub used_fallback: bool,
+    pub cross_review_note: Option<String>,
+}
+
+/// Resolve which vendor and model should execute `role`, honoring explicit overrides, `disabled`,
+/// `$PATH` availability (when `check_path` is true), `fallback`, and `must_differ_from`.
+pub fn resolve_vendor_for_role(
+    role: &RoleSpec,
+    roles: &BTreeMap<String, RoleSpec>,
+    vendors: &BTreeMap<String, VendorSpec>,
+    override_vendor: Option<&str>,
+    override_model: Option<&str>,
+    check_path: bool,
+) -> Result<ResolvedVendor, String> {
+    let is_usable =
+        |v: &VendorSpec| -> bool { !v.disabled && (!check_path || is_command_on_path(&v.command)) };
+
+    if let Some(ov) = override_vendor {
+        let Some(v) = vendors.get(ov) else {
+            return Err(format!("unknown vendor {ov:?}"));
+        };
+        if !is_usable(v) {
+            return Err(format!(
+                "requested vendor {ov:?} (command {:?}) is disabled or not installed on PATH",
+                v.command
+            ));
+        }
+        let model = override_model
+            .map(str::to_owned)
+            .or_else(|| role.model.clone())
+            .or_else(|| v.default_model.clone());
+        return Ok(ResolvedVendor {
+            vendor: v.clone(),
+            model,
+            used_fallback: false,
+            cross_review_note: None,
+        });
+    }
+
+    // Determine vendor to avoid for cross-review (`must_differ_from`), if any.
+    let avoid_vendor: Option<String> = role
+        .must_differ_from
+        .as_deref()
+        .and_then(|other_name| roles.get(other_name))
+        .and_then(|other_role| {
+            let mut chain = vec![other_role.vendor.as_str()];
+            chain.extend(other_role.fallback.iter().map(String::as_str));
+            chain.into_iter().find_map(|vn| {
+                vendors
+                    .get(vn)
+                    .filter(|v| is_usable(v))
+                    .map(|v| v.name.clone())
+            })
+        });
+
+    let mut candidates: Vec<&str> = Vec::with_capacity(1 + role.fallback.len());
+    candidates.push(role.vendor.as_str());
+    for fb in &role.fallback {
+        if !candidates.contains(&fb.as_str()) {
+            candidates.push(fb.as_str());
+        }
+    }
+
+    // First pass: find a usable candidate that also satisfies `must_differ_from`.
+    for (idx, cand) in candidates.iter().enumerate() {
+        let Some(v) = vendors.get(*cand) else {
+            continue;
+        };
+        if !is_usable(v) {
+            continue;
+        }
+        if avoid_vendor.as_deref() == Some(v.name.as_str()) {
+            continue;
+        }
+        let model = override_model
+            .map(str::to_owned)
+            .or_else(|| if idx == 0 { role.model.clone() } else { None })
+            .or_else(|| v.default_model.clone());
+        return Ok(ResolvedVendor {
+            vendor: v.clone(),
+            model,
+            used_fallback: idx > 0,
+            cross_review_note: None,
+        });
+    }
+
+    // Second pass: if `must_differ_from` eliminated the only installed vendor, allow it with an honest note.
+    for (idx, cand) in candidates.iter().enumerate() {
+        let Some(v) = vendors.get(*cand) else {
+            continue;
+        };
+        if !is_usable(v) {
+            continue;
+        }
+        let model = override_model
+            .map(str::to_owned)
+            .or_else(|| if idx == 0 { role.model.clone() } else { None })
+            .or_else(|| v.default_model.clone());
+        let note = role.must_differ_from.as_ref().map(|other| {
+            format!(
+                "only one usable vendor ({}) is installed; could not differ from role {other:?}",
+                v.name
+            )
+        });
+        return Ok(ResolvedVendor {
+            vendor: v.clone(),
+            model,
+            used_fallback: idx > 0,
+            cross_review_note: note,
+        });
+    }
+
+    Err(format!(
+        "no usable vendor installed for role {:?} (tried: {})",
+        role.name,
+        candidates.join(", ")
+    ))
+}
+
+/// Validate cross-references across `roles`, `vendors`, and known `skill_names`.
+pub fn validate_roles_and_vendors(
+    roles: &BTreeMap<String, RoleSpec>,
+    vendors: &BTreeMap<String, VendorSpec>,
+    known_skills: &BTreeSet<String>,
+) -> Result<(), String> {
+    for (name, role) in roles {
+        if !vendors.contains_key(&role.vendor) {
+            return Err(format!(
+                "role {name:?} references unknown vendor {:?}",
+                role.vendor
+            ));
+        }
+        for fb in &role.fallback {
+            if !vendors.contains_key(fb) {
+                return Err(format!(
+                    "role {name:?} references unknown fallback vendor {fb:?}"
+                ));
+            }
+        }
+        if let Some(ref other) = role.must_differ_from {
+            if other == name {
+                return Err(format!(
+                    "role {name:?} cannot set must_differ_from to itself"
+                ));
+            }
+            if !roles.contains_key(other) {
+                return Err(format!(
+                    "role {name:?} sets must_differ_from={other:?}, which does not exist"
+                ));
+            }
+        }
+        for sk in &role.skills {
+            if !known_skills.contains(sk) {
+                return Err(format!("role {name:?} references unknown skill {sk:?}"));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Read or initialize a TOML document at `path` (ensuring `schema_version = 1`).
+pub(crate) fn load_or_init_toml_table(path: &Path) -> io::Result<toml::Table> {
+    if path.exists() {
+        let raw = fs::read_to_string(path)?;
+        let parsed: toml::Table = toml::from_str(&raw)
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))?;
+        Ok(parsed)
+    } else {
+        let mut root = toml::Table::new();
+        root.insert("schema_version".into(), toml::Value::Integer(1));
+        Ok(root)
+    }
+}
+
+/// Atomically persist `table` to `path` with private `0700` parent dir and `0600` file permissions.
+pub(crate) fn save_toml_table_private(path: &Path, table: &toml::Table) -> io::Result<()> {
+    if let Some(parent) = path.parent() {
+        fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(parent)?;
+        fs::set_permissions(parent, fs::Permissions::from_mode(0o700))?;
+    }
+    let rendered = toml::to_string_pretty(table)
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))?;
+    let tmp = path.with_extension("toml.tmp");
+    let mut f = OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .mode(0o600)
+        .open(&tmp)?;
+    fs::set_permissions(&tmp, fs::Permissions::from_mode(0o600))?;
+    f.write_all(rendered.as_bytes())?;
+    f.sync_all()?;
+    drop(f);
+    fs::rename(&tmp, path)?;
+    Ok(())
+}
+
+/// Create or update `[roles.<name>]` in `config.toml` (`0600`) without disturbing other sections.
+pub fn upsert_role_in_toml(path: &Path, role: &RoleSpec) -> io::Result<()> {
+    let mut root = load_or_init_toml_table(path)?;
+    let roles_tbl = root
+        .entry("roles".to_string())
+        .or_insert_with(|| toml::Value::Table(toml::Table::new()))
+        .as_table_mut()
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "[roles] must be a table"))?;
+
+    let mut entry = toml::Table::new();
+    entry.insert("vendor".into(), toml::Value::String(role.vendor.clone()));
+    if let Some(ref model) = role.model {
+        entry.insert("model".into(), toml::Value::String(model.clone()));
+    }
+    if !role.fallback.is_empty() {
+        entry.insert(
+            "fallback".into(),
+            toml::Value::Array(
+                role.fallback
+                    .iter()
+                    .map(|s| toml::Value::String(s.clone()))
+                    .collect(),
+            ),
+        );
+    }
+    if let Some(ref mdf) = role.must_differ_from {
+        entry.insert("must_differ_from".into(), toml::Value::String(mdf.clone()));
+    }
+    entry.insert("worktree".into(), toml::Value::Boolean(role.worktree));
+    entry.insert("can_spawn".into(), toml::Value::Boolean(role.can_spawn));
+    entry.insert(
+        "resource_role".into(),
+        toml::Value::String(role.resource_role.as_str().to_string()),
+    );
+    entry.insert(
+        "skills".into(),
+        toml::Value::Array(
+            role.skills
+                .iter()
+                .map(|s| toml::Value::String(s.clone()))
+                .collect(),
+        ),
+    );
+    if let Some(ref prompt) = role.prompt {
+        entry.insert("prompt".into(), toml::Value::String(prompt.clone()));
+    }
+    roles_tbl.insert(role.name.clone(), toml::Value::Table(entry));
+    save_toml_table_private(path, &root)
+}
+
+/// Remove `[roles.<name>]` from `config.toml`. Returns `true` if removed.
+pub fn delete_role_in_toml(path: &Path, name: &str) -> io::Result<bool> {
+    if !path.exists() {
+        return Ok(false);
+    }
+    let mut root = load_or_init_toml_table(path)?;
+    let removed = root
+        .get_mut("roles")
+        .and_then(toml::Value::as_table_mut)
+        .and_then(|t| t.remove(name))
+        .is_some();
+    if removed {
+        save_toml_table_private(path, &root)?;
+    }
+    Ok(removed)
+}
+
+/// Add or remove one skill on `[roles.<role_name>].skills` in `config.toml` (seeding from `effective_role` if not yet written).
+pub fn mutate_role_skill_in_toml(
+    path: &Path,
+    effective_role: &RoleSpec,
+    skill: &str,
+    add: bool,
+) -> io::Result<Vec<String>> {
+    let mut updated = effective_role.clone();
+    if add {
+        if !updated.skills.iter().any(|s| s == skill) {
+            updated.skills.push(skill.to_string());
+        }
+    } else {
+        updated.skills.retain(|s| s != skill);
+    }
+    upsert_role_in_toml(path, &updated)?;
+    Ok(updated.skills)
+}

@@ -4,7 +4,9 @@ pub mod limits;
 mod load;
 mod lua;
 mod resolve;
+pub mod roles;
 mod schema;
+pub mod skills;
 
 pub use limits::{HistoryRetention, MAX_HISTORY_BYTES, PasteDecision, TerminalLimits, explain_key};
 pub use load::{
@@ -13,7 +15,18 @@ pub use load::{
 };
 pub use lua::default_lua_template;
 pub use resolve::{Resolved, Source, resolve, resolve_with_lua};
+pub use roles::{
+    ResolvedVendor, RoleResourceTier, RoleSpec, VendorSkillsMode, VendorSpec, builtin_roles,
+    builtin_vendors, delete_role_in_toml, is_command_on_path, mutate_role_skill_in_toml,
+    resolve_vendor_for_role, upsert_role_in_toml, validate_roles_and_vendors,
+};
 pub use schema::{
     Agents, BorderStyle, Config, ConfigError, KeymapConfig, RgbColor, SCHEMA_VERSION, Session,
     ShellProfile, Terminal, ThemeConfig, ThemePreset, TuiConfig, default_template,
+};
+pub use skills::{
+    SkillDoc, SkillTier, SkillsConfig, builtin_skills, create_skill_file,
+    detect_repo_language_skills, effective_skills_for_role, load_skill_catalog,
+    mutate_skills_list_in_toml, parse_skill_md, project_skills_dir, reset_or_delete_skill_dir,
+    user_skills_dir, validate_slug, write_session_skills_bundle,
 };

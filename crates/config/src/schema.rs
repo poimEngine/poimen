@@ -1,6 +1,10 @@
 //! Schema version 1. The `raw` module holds the serde shapes; callers only see validated values.
 
 use crate::limits::MAX_HISTORY_BYTES;
+use crate::roles::{
+    RoleResourceTier, RoleSpec, VendorSkillsMode, VendorSpec, builtin_roles, builtin_vendors,
+};
+use crate::skills::{SkillsConfig, validate_slug};
 use serde::Deserialize;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
@@ -22,6 +26,9 @@ pub struct Config {
     pub tui: TuiConfig,
     pub theme: ThemeConfig,
     pub keymap: KeymapConfig,
+    pub vendors: BTreeMap<String, VendorSpec>,
+    pub roles: BTreeMap<String, RoleSpec>,
+    pub skills: SkillsConfig,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -336,6 +343,12 @@ pub(crate) mod raw {
         pub theme: RawTheme,
         #[serde(default)]
         pub keymap: RawKeymap,
+        #[serde(default)]
+        pub vendors: BTreeMap<String, RawVendor>,
+        #[serde(default)]
+        pub roles: BTreeMap<String, RawRole>,
+        #[serde(default)]
+        pub skills: RawSkills,
     }
 
     impl From<Root> for Patch {
@@ -348,6 +361,9 @@ pub(crate) mod raw {
                 tui: r.tui,
                 theme: r.theme,
                 keymap: r.keymap,
+                vendors: r.vendors,
+                roles: r.roles,
+                skills: r.skills,
             }
         }
     }
@@ -370,6 +386,12 @@ pub(crate) mod raw {
         pub theme: RawTheme,
         #[serde(default)]
         pub keymap: RawKeymap,
+        #[serde(default)]
+        pub vendors: BTreeMap<String, RawVendor>,
+        #[serde(default)]
+        pub roles: BTreeMap<String, RawRole>,
+        #[serde(default)]
+        pub skills: RawSkills,
     }
 
     #[derive(Deserialize, Default)]
@@ -446,6 +468,39 @@ pub(crate) mod raw {
         pub next_pane: Option<String>,
         pub zoom_pane: Option<String>,
     }
+
+    #[derive(Deserialize, Default)]
+    #[serde(deny_unknown_fields)]
+    pub struct RawVendor {
+        pub command: Option<String>,
+        pub args: Option<Vec<String>>,
+        pub default_model: Option<String>,
+        pub model_flag: Option<String>,
+        pub skills_mode: Option<String>,
+        pub disabled: Option<bool>,
+    }
+
+    #[derive(Deserialize, Default)]
+    #[serde(deny_unknown_fields)]
+    pub struct RawRole {
+        pub vendor: Option<String>,
+        pub model: Option<String>,
+        pub fallback: Option<Vec<String>>,
+        pub must_differ_from: Option<String>,
+        pub worktree: Option<bool>,
+        pub can_spawn: Option<bool>,
+        pub resource_role: Option<String>,
+        pub skills: Option<Vec<String>>,
+        pub prompt: Option<String>,
+    }
+
+    #[derive(Deserialize, Default)]
+    #[serde(deny_unknown_fields)]
+    pub struct RawSkills {
+        pub global: Option<Vec<String>>,
+        pub disabled: Option<Vec<String>>,
+        pub auto_detect_language: Option<bool>,
+    }
 }
 
 /// Only reads `schema_version`, so an unsupported version gets a clear error instead of unknown-key noise.
@@ -474,6 +529,9 @@ impl Default for Config {
             tui: TuiConfig::default(),
             theme: ThemeConfig::default(),
             keymap: KeymapConfig::default(),
+            vendors: builtin_vendors(),
+            roles: builtin_roles(),
+            skills: SkillsConfig::default(),
         }
     }
 }
@@ -632,6 +690,42 @@ impl PartialKeymap {
     }
 }
 
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub(crate) struct PartialVendor {
+    pub command: Option<String>,
+    pub args: Option<Vec<String>>,
+    pub default_model: Option<String>,
+    pub model_flag: Option<String>,
+    pub skills_mode: Option<VendorSkillsMode>,
+    pub disabled: Option<bool>,
+}
+
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub(crate) struct PartialRole {
+    pub vendor: Option<String>,
+    pub model: Option<String>,
+    pub fallback: Option<Vec<String>>,
+    pub must_differ_from: Option<String>,
+    pub worktree: Option<bool>,
+    pub can_spawn: Option<bool>,
+    pub resource_role: Option<RoleResourceTier>,
+    pub skills: Option<Vec<String>>,
+    pub prompt: Option<String>,
+}
+
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub(crate) struct PartialSkills {
+    pub global: Option<Vec<String>>,
+    pub disabled: Option<Vec<String>>,
+    pub auto_detect_language: Option<bool>,
+}
+
+impl PartialSkills {
+    pub(crate) fn is_set(&self) -> bool {
+        self.global.is_some() || self.disabled.is_some() || self.auto_detect_language.is_some()
+    }
+}
+
 /// The keys one document actually sets, validated on their own. Used to resolve scopes.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub(crate) struct Partial {
@@ -646,6 +740,9 @@ pub(crate) struct Partial {
     pub tui: PartialTui,
     pub theme: PartialTheme,
     pub keymap: PartialKeymap,
+    pub vendors: BTreeMap<String, PartialVendor>,
+    pub roles: BTreeMap<String, PartialRole>,
+    pub skills: PartialSkills,
 }
 
 fn parse_opt_hex(
@@ -846,6 +943,77 @@ impl Partial {
             zoom_pane: norm(root.keymap.zoom_pane),
         };
 
+        let mut vendors = BTreeMap::new();
+        for (name, rv) in root.vendors {
+            validate_slug(&name).map_err(|m| err(Some("vendors"), m))?;
+            if let Some(ref cmd) = rv.command
+                && (cmd.trim().is_empty() || cmd.contains('\0'))
+            {
+                return Err(err(
+                    Some(&format!("vendors.{name}.command")),
+                    "command must be a non-empty string with no NUL bytes".into(),
+                ));
+            }
+            let skills_mode = match rv.skills_mode {
+                None => None,
+                Some(ref s) => Some(VendorSkillsMode::parse_str(s).ok_or_else(|| {
+                    err(
+                        Some(&format!("vendors.{name}.skills_mode")),
+                        format!(
+                            "unknown skills_mode {s:?}; expected \"native\", \"instructions\" or \"prompt\""
+                        ),
+                    )
+                })?),
+            };
+            vendors.insert(
+                name,
+                PartialVendor {
+                    command: rv.command,
+                    args: rv.args,
+                    default_model: rv.default_model,
+                    model_flag: rv.model_flag,
+                    skills_mode,
+                    disabled: rv.disabled,
+                },
+            );
+        }
+
+        let mut roles = BTreeMap::new();
+        for (name, rr) in root.roles {
+            validate_slug(&name).map_err(|m| err(Some("roles"), m))?;
+            let resource_role = match rr.resource_role {
+                None => None,
+                Some(ref s) => Some(RoleResourceTier::parse_str(s).ok_or_else(|| {
+                    err(
+                        Some(&format!("roles.{name}.resource_role")),
+                        format!(
+                            "unknown resource_role {s:?}; expected \"lead\", \"active\", \"worker\" or \"idle\""
+                        ),
+                    )
+                })?),
+            };
+            roles.insert(
+                name,
+                PartialRole {
+                    vendor: rr.vendor,
+                    model: rr.model,
+                    fallback: rr.fallback,
+                    must_differ_from: rr.must_differ_from,
+                    worktree: rr.worktree,
+                    can_spawn: rr.can_spawn,
+                    resource_role,
+                    skills: rr.skills,
+                    prompt: rr.prompt,
+                },
+            );
+        }
+
+        let skills = PartialSkills {
+            global: root.skills.global,
+            disabled: root.skills.disabled,
+            auto_detect_language: root.skills.auto_detect_language,
+        };
+
         Ok(Partial {
             default_shell_profile: root.session.default_shell_profile,
             max_concurrent: root.session.max_concurrent,
@@ -858,6 +1026,9 @@ impl Partial {
             tui,
             theme,
             keymap,
+            vendors,
+            roles,
+            skills,
         })
     }
 
@@ -974,11 +1145,163 @@ impl Partial {
         if other.keymap.zoom_pane.is_some() {
             self.keymap.zoom_pane = other.keymap.zoom_pane;
         }
+        for (k, v) in other.vendors {
+            let entry = self.vendors.entry(k).or_default();
+            if v.command.is_some() {
+                entry.command = v.command;
+            }
+            if v.args.is_some() {
+                entry.args = v.args;
+            }
+            if v.default_model.is_some() {
+                entry.default_model = v.default_model;
+            }
+            if v.model_flag.is_some() {
+                entry.model_flag = v.model_flag;
+            }
+            if v.skills_mode.is_some() {
+                entry.skills_mode = v.skills_mode;
+            }
+            if v.disabled.is_some() {
+                entry.disabled = v.disabled;
+            }
+        }
+        for (k, r) in other.roles {
+            let entry = self.roles.entry(k).or_default();
+            if r.vendor.is_some() {
+                entry.vendor = r.vendor;
+            }
+            if r.model.is_some() {
+                entry.model = r.model;
+            }
+            if r.fallback.is_some() {
+                entry.fallback = r.fallback;
+            }
+            if r.must_differ_from.is_some() {
+                entry.must_differ_from = r.must_differ_from;
+            }
+            if r.worktree.is_some() {
+                entry.worktree = r.worktree;
+            }
+            if r.can_spawn.is_some() {
+                entry.can_spawn = r.can_spawn;
+            }
+            if r.resource_role.is_some() {
+                entry.resource_role = r.resource_role;
+            }
+            if r.skills.is_some() {
+                entry.skills = r.skills;
+            }
+            if r.prompt.is_some() {
+                entry.prompt = r.prompt;
+            }
+        }
+        if other.skills.global.is_some() {
+            self.skills.global = other.skills.global;
+        }
+        if other.skills.disabled.is_some() {
+            self.skills.disabled = other.skills.disabled;
+        }
+        if other.skills.auto_detect_language.is_some() {
+            self.skills.auto_detect_language = other.skills.auto_detect_language;
+        }
         self
     }
 
     /// Overlay the keys this document sets onto `base`.
-    pub(crate) fn apply(self, base: Config) -> Config {
+    pub(crate) fn apply(self, mut base: Config) -> Config {
+        for (name, pv) in self.vendors {
+            if let Some(existing) = base.vendors.get_mut(&name) {
+                if let Some(cmd) = pv.command {
+                    existing.command = cmd;
+                }
+                if let Some(args) = pv.args {
+                    existing.args = args;
+                }
+                if pv.default_model.is_some() {
+                    existing.default_model = pv.default_model;
+                }
+                if pv.model_flag.is_some() {
+                    existing.model_flag = pv.model_flag;
+                }
+                if let Some(mode) = pv.skills_mode {
+                    existing.skills_mode = mode;
+                }
+                if let Some(dis) = pv.disabled {
+                    existing.disabled = dis;
+                }
+            } else {
+                base.vendors.insert(
+                    name.clone(),
+                    VendorSpec {
+                        name: name.clone(),
+                        command: pv.command.unwrap_or(name),
+                        args: pv.args.unwrap_or_default(),
+                        default_model: pv.default_model,
+                        model_flag: pv.model_flag,
+                        skills_mode: pv.skills_mode.unwrap_or_default(),
+                        disabled: pv.disabled.unwrap_or(false),
+                        builtin: false,
+                    },
+                );
+            }
+        }
+        for (name, pr) in self.roles {
+            if let Some(existing) = base.roles.get_mut(&name) {
+                if let Some(v) = pr.vendor {
+                    existing.vendor = v;
+                }
+                if pr.model.is_some() {
+                    existing.model = pr.model;
+                }
+                if let Some(fb) = pr.fallback {
+                    existing.fallback = fb;
+                }
+                if pr.must_differ_from.is_some() {
+                    existing.must_differ_from = pr.must_differ_from;
+                }
+                if let Some(wt) = pr.worktree {
+                    existing.worktree = wt;
+                }
+                if let Some(cs) = pr.can_spawn {
+                    existing.can_spawn = cs;
+                }
+                if let Some(rr) = pr.resource_role {
+                    existing.resource_role = rr;
+                }
+                if let Some(sk) = pr.skills {
+                    existing.skills = sk;
+                }
+                if pr.prompt.is_some() {
+                    existing.prompt = pr.prompt;
+                }
+            } else {
+                base.roles.insert(
+                    name.clone(),
+                    RoleSpec {
+                        name,
+                        vendor: pr.vendor.unwrap_or_else(|| "claude".to_string()),
+                        model: pr.model,
+                        fallback: pr.fallback.unwrap_or_default(),
+                        must_differ_from: pr.must_differ_from,
+                        worktree: pr.worktree.unwrap_or(false),
+                        can_spawn: pr.can_spawn.unwrap_or(false),
+                        resource_role: pr.resource_role.unwrap_or(RoleResourceTier::Worker),
+                        skills: pr.skills.unwrap_or_default(),
+                        prompt: pr.prompt,
+                        builtin: false,
+                    },
+                );
+            }
+        }
+        let skills = SkillsConfig {
+            global: self.skills.global.unwrap_or(base.skills.global),
+            disabled: self.skills.disabled.unwrap_or(base.skills.disabled),
+            auto_detect_language: self
+                .skills
+                .auto_detect_language
+                .unwrap_or(base.skills.auto_detect_language),
+        };
         Config {
             session: Session {
                 default_shell_profile: self
@@ -1053,6 +1376,9 @@ impl Partial {
                 next_pane: self.keymap.next_pane.unwrap_or(base.keymap.next_pane),
                 zoom_pane: self.keymap.zoom_pane.unwrap_or(base.keymap.zoom_pane),
             },
+            vendors: base.vendors,
+            roles: base.roles,
+            skills,
         }
     }
 }
