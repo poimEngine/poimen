@@ -253,6 +253,7 @@ fn reattach_survives_daemon_sigkill_and_cleans_stale_records() {
         workspace: None,
         tab: None,
         request_id: None,
+        extra_env: Default::default(),
     }) {
         ResponseBody::Created { info } => info,
         other => panic!("expected Created, got {other:?}"),
@@ -384,6 +385,7 @@ fn reattach_survives_daemon_sigkill_and_cleans_stale_records() {
         workspace: None,
         tab: None,
         request_id: None,
+        extra_env: Default::default(),
     }) {
         ResponseBody::Created { info } => info,
         other => panic!("expected Created, got {other:?}"),

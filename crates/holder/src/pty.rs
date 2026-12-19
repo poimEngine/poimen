@@ -1,8 +1,9 @@
 //! A child process running on a PTY that this process owns.
 
 use crate::env::apply_pane_context;
-use poimen_domain::topology::PaneContext;
+use poimen_domain::topology::{POIMEN_ENV_VARS, PaneContext};
 use portable_pty::{Child, CommandBuilder, MasterPty, PtySize, native_pty_system};
+use std::collections::BTreeMap;
 use std::io::{self, Read, Write};
 use std::path::Path;
 
@@ -55,6 +56,19 @@ impl Pty {
         size: Size,
         context: Option<&PaneContext>,
     ) -> io::Result<(Pty, Output, Input)> {
+        Self::spawn_with_context_and_env(program, args, cwd, size, context, &BTreeMap::new())
+    }
+
+    /// Start `program` with `args`, optional non-authoritative `extra_env`, and authoritative
+    /// `POIMEN_*` caller context (which always wins over any key in `extra_env`).
+    pub fn spawn_with_context_and_env(
+        program: &str,
+        args: &[String],
+        cwd: Option<&Path>,
+        size: Size,
+        context: Option<&PaneContext>,
+        extra_env: &BTreeMap<String, String>,
+    ) -> io::Result<(Pty, Output, Input)> {
         let pair = native_pty_system()
             .openpty(PtySize {
                 rows: size.rows,
@@ -78,6 +92,13 @@ impl Pty {
         }
         if std::env::var_os("COLORTERM").is_none() {
             cmd.env("COLORTERM", "truecolor");
+        }
+        // Apply caller-supplied metadata env (e.g. POIMEN_ROLE, POIMEN_SKILLS_DIR),
+        // refusing to overwrite authoritative topology variables.
+        for (k, v) in extra_env {
+            if !k.is_empty() && !POIMEN_ENV_VARS.contains(&k.as_str()) {
+                cmd.env(k, v);
+            }
         }
         if let Some(ctx) = context {
             apply_pane_context(&mut cmd, ctx);

@@ -485,6 +485,7 @@ fn create_command_session(
         workspace,
         tab,
         request_id: None,
+        extra_env: Default::default(),
     })? {
         ResponseBody::Created { info } => {
             let (ws, t, p) = match info.topology {
@@ -1200,6 +1201,9 @@ pub fn run_tui(runtime_dir: &Path, poimen_exe: &Path, ascii_only: bool) -> Resul
                                                     workspace: w,
                                                     pane,
                                                     provider: None,
+                                                    role: None,
+                                                    model: None,
+                                                    worktree_path: None,
                                                 });
                                             }
                                             if let Ok(fresh) = load_sessions(

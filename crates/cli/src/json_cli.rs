@@ -46,7 +46,7 @@ fn runtime_err(code: impl Into<String>, msg: impl Into<String>) -> CliError {
     }
 }
 
-fn daemon_err(code: ErrorCode, message: &str) -> CliError {
+pub(crate) fn daemon_err(code: ErrorCode, message: &str) -> CliError {
     let code_str = serde_json::to_value(code)
         .ok()
         .and_then(|v| v.as_str().map(str::to_owned))
@@ -61,11 +61,11 @@ fn print_json(val: &Value) {
     );
 }
 
-fn connect_daemon(runtime_dir: &Path) -> Result<DaemonClient, CliError> {
+pub(crate) fn connect_daemon(runtime_dir: &Path) -> Result<DaemonClient, CliError> {
     DaemonClient::connect(runtime_dir).map_err(|e| runtime_err("daemon_unavailable", e))
 }
 
-fn list_sessions(client: &mut DaemonClient) -> Result<Vec<SessionInfo>, CliError> {
+pub(crate) fn list_sessions(client: &mut DaemonClient) -> Result<Vec<SessionInfo>, CliError> {
     match client
         .call(RequestBody::List)
         .map_err(|e| runtime_err("daemon_error", e))?
@@ -79,7 +79,7 @@ fn list_sessions(client: &mut DaemonClient) -> Result<Vec<SessionInfo>, CliError
     }
 }
 
-fn list_agents(
+pub(crate) fn list_agents(
     client: &mut DaemonClient,
     workspace: Option<WorkspaceId>,
 ) -> Result<Vec<AgentInfo>, CliError> {
@@ -240,7 +240,11 @@ fn holder_snapshot(runtime_dir: &Path, session: SessionId) -> Result<(u64, Vec<u
     }
 }
 
-fn holder_write(runtime_dir: &Path, session: SessionId, data: Vec<u8>) -> Result<u64, CliError> {
+pub(crate) fn holder_write(
+    runtime_dir: &Path,
+    session: SessionId,
+    data: Vec<u8>,
+) -> Result<u64, CliError> {
     let mut stream = connect_holder(runtime_dir, session)?;
     let status = match holder_call(&mut stream, 2, HolderRequestBody::Status)? {
         HolderResponseBody::Status { status } => status,
@@ -709,6 +713,7 @@ fn run_pane_split(runtime_dir: &Path, args: &[String]) -> Result<(), CliError> {
             workspace,
             tab,
             request_id: None,
+            extra_env: Default::default(),
         })
         .map_err(|e| runtime_err("daemon_error", e))?
     {
@@ -1040,6 +1045,7 @@ fn run_agent_start(runtime_dir: &Path, args: &[String]) -> Result<(), CliError> 
             workspace: target_ws,
             tab,
             request_id: None,
+            extra_env: Default::default(),
         })
         .map_err(|e| runtime_err("daemon_error", e))?
     {
@@ -1063,6 +1069,9 @@ fn run_agent_start(runtime_dir: &Path, args: &[String]) -> Result<(), CliError> 
             workspace: topo.workspace,
             pane: topo.pane,
             provider: provider.clone(),
+            role: None,
+            model: None,
+            worktree_path: None,
         })
         .map_err(|e| runtime_err("daemon_error", e))?
     {
@@ -1132,8 +1141,15 @@ fn run_agent_list(runtime_dir: &Path, args: &[String]) -> Result<(), CliError> {
                 "name": a.name,
                 "session": a.session.to_string(),
                 "workspace": a.workspace.to_string(),
+                "tab": session_map
+                    .get(&a.session)
+                    .and_then(|s| s.topology.as_ref())
+                    .map(|t| t.tab.to_string()),
                 "pane": a.pane.to_string(),
                 "provider": a.provider,
+                "role": a.role,
+                "model": a.model,
+                "worktree_path": a.worktree_path,
                 "state": state,
             })
         })

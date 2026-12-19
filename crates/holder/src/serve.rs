@@ -10,6 +10,7 @@ use poimen_protocol::{
     ErrorCode, ExitInfo, FrameError, MAX_FRAME_LEN, negotiate, read_frame, write_frame,
 };
 use poimen_vt::{Color as VtColor, Screen as VtScreen};
+use std::collections::BTreeMap;
 use std::fs::{self, OpenOptions};
 use std::io::{self, Read, Write};
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
@@ -33,6 +34,8 @@ pub struct Config {
     pub linger: Duration,
     /// Authoritative `POIMEN_*` topology context injected into the child PTY and recorded in `meta.json`.
     pub context: Option<PaneContext>,
+    /// Optional non-authoritative environment variables (e.g. `POIMEN_ROLE`, `POIMEN_SKILLS_DIR`).
+    pub extra_env: BTreeMap<String, String>,
 }
 
 #[derive(Debug)]
@@ -164,12 +167,13 @@ pub fn serve(cfg: Config) -> io::Result<()> {
     fs::set_permissions(&sock, fs::Permissions::from_mode(0o600))?;
     listener.set_nonblocking(true)?;
 
-    let (pty, mut reader, input) = match Pty::spawn_with_context(
+    let (pty, mut reader, input) = match Pty::spawn_with_context_and_env(
         &cfg.program,
         &cfg.args,
         cfg.cwd.as_deref(),
         cfg.size,
         cfg.context.as_ref(),
+        &cfg.extra_env,
     ) {
         Ok(spawned) => spawned,
         Err(e) => {

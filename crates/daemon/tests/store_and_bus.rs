@@ -237,6 +237,7 @@ fn idempotent_create_recovery_reconciles_live_or_surfaces_ambiguous_without_dupl
         workspace: None,
         tab: None,
         request_id: Some("req-create-01".into()),
+        extra_env: Default::default(),
     }) {
         ResponseBody::Created { info } => info,
         other => panic!("expected Created, got {other:?}"),
@@ -251,6 +252,7 @@ fn idempotent_create_recovery_reconciles_live_or_surfaces_ambiguous_without_dupl
         workspace: None,
         tab: None,
         request_id: Some("req-create-01".into()),
+        extra_env: Default::default(),
     }) {
         ResponseBody::Created { info } => info,
         other => panic!("expected idempotent Created, got {other:?}"),
@@ -291,6 +293,7 @@ fn idempotent_create_recovery_reconciles_live_or_surfaces_ambiguous_without_dupl
         workspace: None,
         tab: None,
         request_id: Some("req-interrupted-live".into()),
+        extra_env: Default::default(),
     }) {
         ResponseBody::Created { info } => assert_eq!(info.id, SessionId::new(1)),
         other => panic!("expected recovered s1, got {other:?}"),
@@ -304,6 +307,7 @@ fn idempotent_create_recovery_reconciles_live_or_surfaces_ambiguous_without_dupl
         workspace: None,
         tab: None,
         request_id: Some("req-interrupted-lost".into()),
+        extra_env: Default::default(),
     }) {
         ResponseBody::Error { code, .. } => assert_eq!(code, ErrorCode::AmbiguousRecovery),
         other => panic!("expected AmbiguousRecovery, got {other:?}"),

@@ -45,6 +45,7 @@ impl RunningHolder {
             size: SIZE,
             linger,
             context: None,
+            extra_env: Default::default(),
         };
         let handle = thread::spawn(move || serve(cfg));
         let meta = dir.join("meta.json");
@@ -801,6 +802,7 @@ fn spawn_failure_returns_error_and_leaves_no_socket_or_meta() {
         size: SIZE,
         linger: Duration::from_millis(50),
         context: None,
+        extra_env: Default::default(),
     });
     assert!(res.is_err());
     assert!(!dir.join("holder.sock").exists());

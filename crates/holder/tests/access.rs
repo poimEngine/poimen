@@ -122,6 +122,7 @@ fn live_holder_enforces_observer_writer_revocation_and_allows_terminal_replies()
             size: Size { rows: 24, cols: 80 },
             linger: Duration::from_millis(50),
             context: None,
+            extra_env: Default::default(),
         })
     });
 

@@ -109,6 +109,7 @@ impl PoimenClient {
             workspace,
             tab,
             request_id,
+            extra_env: Default::default(),
         })? {
             ResponseBody::Created { info } => Ok(info),
             ResponseBody::Error { code, message } => Err(SdkError::Daemon { code, message }),

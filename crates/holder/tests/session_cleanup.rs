@@ -158,6 +158,7 @@ fn detach_preserves_tree_and_terminate_cleans_only_target_session() {
             size: Size { rows: 24, cols: 80 },
             linger: Duration::from_millis(100),
             context: None,
+            extra_env: Default::default(),
         })
     });
 
@@ -173,6 +174,7 @@ fn detach_preserves_tree_and_terminate_cleans_only_target_session() {
             size: Size { rows: 24, cols: 80 },
             linger: Duration::from_millis(100),
             context: None,
+            extra_env: Default::default(),
         })
     });
 

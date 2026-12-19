@@ -32,6 +32,7 @@ fn requests() -> Vec<(&'static str, Request)> {
                     workspace: None,
                     tab: None,
                     request_id: None,
+                    extra_env: Default::default(),
                 },
             ),
         ),
@@ -177,6 +178,7 @@ fn oversized_frames_are_rejected_before_allocating() {
             workspace: None,
             tab: None,
             request_id: None,
+            extra_env: Default::default(),
         },
     };
     assert!(matches!(
@@ -239,6 +241,7 @@ fn topology_fields_round_trip_and_reject_bad_ids() {
             workspace: Some("w1".parse().unwrap()),
             tab: Some("w1:t2".parse().unwrap()),
             request_id: Some("req-001".into()),
+            extra_env: Default::default(),
         },
     };
     let mut buf = Vec::new();
