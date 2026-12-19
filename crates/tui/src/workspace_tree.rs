@@ -40,6 +40,7 @@ pub enum TreeRow {
 pub struct AgentPanelEntry {
     pub session: SessionId,
     pub display_name: String,
+    pub role: Option<String>,
     pub provider: Option<String>,
     pub workspace: Option<WorkspaceId>,
     pub tab: Option<TabId>,
@@ -224,6 +225,7 @@ pub fn build_agents_panel(
             AgentPanelEntry {
                 session: s.id,
                 display_name,
+                role: s.agent_role.clone(),
                 provider: s.agent_provider.clone(),
                 workspace: s.workspace,
                 tab: s.tab,

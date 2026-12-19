@@ -14,6 +14,29 @@ pub enum PaletteCommand {
         program: Option<String>,
         args: Vec<String>,
     },
+    SpawnRole {
+        role: String,
+        task: Option<String>,
+    },
+    OpenRolesOverlay,
+    CreateRole {
+        name: String,
+        vendor: String,
+        skills: Vec<String>,
+    },
+    RoleAddSkill {
+        role: String,
+        skill: String,
+    },
+    OpenSkillsOverlay,
+    CreateSkill {
+        name: String,
+        description: Option<String>,
+    },
+    ToggleSkillGlobal {
+        skill: String,
+    },
+    SendCtrlBackslash,
     JumpNextAttention,
     ToggleZoom,
     ToggleSidebar,
@@ -65,15 +88,104 @@ pub fn parse_command(raw: &str) -> Result<PaletteCommand, String> {
                 args,
             })
         }
+        "spawn" => {
+            let Some(&role) = parts.get(1) else {
+                return Err("usage: :spawn <role> [task...]".to_string());
+            };
+            let task = if parts.len() > 2 {
+                Some(parts[2..].join(" "))
+            } else {
+                None
+            };
+            Ok(PaletteCommand::SpawnRole {
+                role: role.to_string(),
+                task,
+            })
+        }
+        "role" | "roles" => match parts.get(1).copied() {
+            None | Some("list" | "ls") => Ok(PaletteCommand::OpenRolesOverlay),
+            Some("new" | "create") => {
+                let Some(&name) = parts.get(2) else {
+                    return Err("usage: :role new <name> [vendor] [skills...]".to_string());
+                };
+                let vendor = parts.get(3).copied().unwrap_or("claude").to_string();
+                let skills = if parts.len() > 4 {
+                    parts[4..]
+                        .iter()
+                        .flat_map(|s| s.split(','))
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_owned)
+                        .collect()
+                } else {
+                    Vec::new()
+                };
+                Ok(PaletteCommand::CreateRole {
+                    name: name.to_string(),
+                    vendor,
+                    skills,
+                })
+            }
+            Some("add-skill" | "attach") => {
+                let (Some(&role), Some(&skill)) = (parts.get(2), parts.get(3)) else {
+                    return Err("usage: :role add-skill <role> <skill>".to_string());
+                };
+                Ok(PaletteCommand::RoleAddSkill {
+                    role: role.to_string(),
+                    skill: skill.to_string(),
+                })
+            }
+            Some(other) => Err(format!(
+                "unknown role command {other:?} (try :role list | :role new <name> [vendor] | :role add-skill <role> <skill>)"
+            )),
+        },
+        "skill" | "skills" => match parts.get(1).copied() {
+            None | Some("list" | "ls") => Ok(PaletteCommand::OpenSkillsOverlay),
+            Some("new" | "create") => {
+                let Some(&name) = parts.get(2) else {
+                    return Err("usage: :skill new <name> [description...]".to_string());
+                };
+                let description = if parts.len() > 3 {
+                    Some(parts[3..].join(" "))
+                } else {
+                    None
+                };
+                Ok(PaletteCommand::CreateSkill {
+                    name: name.to_string(),
+                    description,
+                })
+            }
+            Some("add" | "attach") => {
+                let (Some(&skill), Some(&role)) = (parts.get(2), parts.get(3)) else {
+                    return Err("usage: :skill add <skill> <role>".to_string());
+                };
+                Ok(PaletteCommand::RoleAddSkill {
+                    role: role.to_string(),
+                    skill: skill.to_string(),
+                })
+            }
+            Some("global") => {
+                let Some(&skill) = parts.get(2) else {
+                    return Err("usage: :skill global <skill>".to_string());
+                };
+                Ok(PaletteCommand::ToggleSkillGlobal {
+                    skill: skill.to_string(),
+                })
+            }
+            Some(other) => Err(format!(
+                "unknown skill command {other:?} (try :skill list | :skill new <name> | :skill add <skill> <role> | :skill global <skill>)"
+            )),
+        },
+        "send-sigquit" | "sigquit" | "send-ctrl-backslash" => Ok(PaletteCommand::SendCtrlBackslash),
         "nb" | "next-blocked" | "attention" => Ok(PaletteCommand::JumpNextAttention),
         "zoom" | "z" => Ok(PaletteCommand::ToggleZoom),
         "neotree" | "explorer" | "tree" | "sidebar" => Ok(PaletteCommand::ToggleSidebar),
         "reload" | "source" => Ok(PaletteCommand::ReloadConfig),
         "stop" | "bd" | "close" => Ok(PaletteCommand::StopSession),
         "q" | "qa" | "quit" | "detach" => Ok(PaletteCommand::Detach),
-        "help" | "h" => Ok(PaletteCommand::Help),
+        "help" | "h" | "?" => Ok(PaletteCommand::Help),
         other => Err(format!(
-            "unknown command :{other} (try :ws new, :tabnew, :agent <name>, :vs, :sp, :nb, :zoom, :reload, :q)"
+            "unknown command :{other} (try :spawn <role>, :role list, :skill list, :ws new, :tabnew, :send-sigquit, :help)"
         )),
     }
 }

@@ -3,18 +3,27 @@
 use crate::activity::{ActivityTracker, AgentActivity, pane_has_pending_wait};
 use crate::commands::{PaletteCommand, parse_command};
 use crate::focus::{Action, FocusMode, InputRouter};
-use crate::layout::{HitAction, LayoutMetrics, SessionSummary, ViewState, render_with_layout};
+use crate::layout::{
+    HitAction, LayoutMetrics, OverlayMode, RoleOverlayRow, SessionSummary, SkillOverlayRow,
+    ViewState, render_with_layout,
+};
 use crate::mouse::encode_pty_mouse;
 use crate::split::{PaneLayout, SplitAxis};
 use crate::workspace_tree::{TreeRow, build_tab_bar};
 use crossterm::event::{
-    self, DisableMouseCapture, EnableMouseCapture, Event, MouseButton, MouseEventKind,
+    self, DisableMouseCapture, EnableMouseCapture, Event, KeyCode, KeyEventKind, MouseButton,
+    MouseEventKind,
 };
 use crossterm::execute;
 use crossterm::terminal::{
     EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode,
 };
-use poimen_config::{Config, Current, config_root};
+use poimen_config::{
+    Config, Current, RoleResourceTier, RoleSpec, config_root, create_skill_file,
+    effective_skills_for_role, is_command_on_path, load_skill_catalog, mutate_role_skill_in_toml,
+    mutate_skills_list_in_toml, project_skills_dir, resolve_vendor_for_role, upsert_role_in_toml,
+    user_file, user_skills_dir, validate_slug, write_session_skills_bundle,
+};
 use poimen_daemon::{current_uid, read_meta, session_dir, socket_path};
 use poimen_domain::session::SessionId;
 use poimen_domain::topology::{PaneId, TabId, WorkspaceId};
@@ -423,6 +432,7 @@ fn load_sessions(
                     pane_id,
                     memory_bytes,
                     agent_name: agent.map(|a| a.name.clone()),
+                    agent_role: agent.and_then(|a| a.role.clone()),
                     agent_provider: agent.and_then(|a| a.provider.clone()),
                     activity,
                 }
@@ -476,6 +486,17 @@ fn create_command_session(
     workspace: Option<WorkspaceId>,
     tab: Option<TabId>,
 ) -> Result<CreatedSessionTuple, String> {
+    create_command_session_with_env(daemon, program, args, workspace, tab, BTreeMap::new())
+}
+
+fn create_command_session_with_env(
+    daemon: &mut DaemonConn,
+    program: String,
+    args: Vec<String>,
+    workspace: Option<WorkspaceId>,
+    tab: Option<TabId>,
+    extra_env: BTreeMap<String, String>,
+) -> Result<CreatedSessionTuple, String> {
     match daemon.call(RequestBody::Create {
         program,
         args,
@@ -485,7 +506,7 @@ fn create_command_session(
         workspace,
         tab,
         request_id: None,
-        extra_env: Default::default(),
+        extra_env,
     })? {
         ResponseBody::Created { info } => {
             let (ws, t, p) = match info.topology {
@@ -728,7 +749,12 @@ pub fn run_tui(runtime_dir: &Path, poimen_exe: &Path, ascii_only: bool) -> Resul
         leader_seq: String::new(),
         command_input: String::new(),
         filter_input: String::new(),
+        overlay: OverlayMode::None,
+        overlay_selected: 0,
+        role_rows: Vec::new(),
+        skill_rows: Vec::new(),
     };
+    refresh_roles_and_skills_rows(&mut state, &initial_cfg, cfg_root.as_deref());
 
     let mut tab_layouts: BTreeMap<TabId, PaneLayout> = BTreeMap::new();
     let mut holders: BTreeMap<SessionId, ActiveHolder> = BTreeMap::new();
@@ -927,11 +953,122 @@ pub fn run_tui(runtime_dir: &Path, poimen_exe: &Path, ascii_only: bool) -> Resul
                 .map_err(|e| format!("read event: {e}"))?
             {
                 Event::Key(key) => {
-                    if !matches!(router.focus, FocusMode::Command | FocusMode::Filter) {
-                        state.status_message = None;
+                    if key.kind == KeyEventKind::Release {
+                        None
+                    } else if state.overlay != OverlayMode::None {
+                        needs_draw = true;
+                        let active_cfg = current_cfg
+                            .as_ref()
+                            .map(|c| c.get().config.clone())
+                            .unwrap_or_default();
+                        match key.code {
+                            KeyCode::Esc | KeyCode::Char('q') => {
+                                state.overlay = OverlayMode::None;
+                                router.focus = FocusMode::Pty;
+                                None
+                            }
+                            KeyCode::Char('R') => {
+                                state.overlay = OverlayMode::Roles;
+                                state.overlay_selected = 0;
+                                refresh_roles_and_skills_rows(
+                                    &mut state,
+                                    &active_cfg,
+                                    cfg_root.as_deref(),
+                                );
+                                None
+                            }
+                            KeyCode::Char('S') => {
+                                state.overlay = OverlayMode::Skills;
+                                state.overlay_selected = 0;
+                                refresh_roles_and_skills_rows(
+                                    &mut state,
+                                    &active_cfg,
+                                    cfg_root.as_deref(),
+                                );
+                                None
+                            }
+                            KeyCode::Char('?') => {
+                                state.overlay = if state.overlay == OverlayMode::Help {
+                                    OverlayMode::None
+                                } else {
+                                    OverlayMode::Help
+                                };
+                                None
+                            }
+                            KeyCode::Char('j') | KeyCode::Down => {
+                                let len = match state.overlay {
+                                    OverlayMode::Roles => state.role_rows.len(),
+                                    OverlayMode::Skills => state.skill_rows.len(),
+                                    _ => 0,
+                                };
+                                if len > 0 {
+                                    state.overlay_selected = (state.overlay_selected + 1) % len;
+                                }
+                                None
+                            }
+                            KeyCode::Char('k') | KeyCode::Up => {
+                                let len = match state.overlay {
+                                    OverlayMode::Roles => state.role_rows.len(),
+                                    OverlayMode::Skills => state.skill_rows.len(),
+                                    _ => 0,
+                                };
+                                if len > 0 {
+                                    state.overlay_selected = if state.overlay_selected == 0 {
+                                        len - 1
+                                    } else {
+                                        state.overlay_selected - 1
+                                    };
+                                }
+                                None
+                            }
+                            KeyCode::Enter if state.overlay == OverlayMode::Roles => {
+                                if let Some(role_name) = state
+                                    .role_rows
+                                    .get(state.overlay_selected)
+                                    .map(|r| r.name.clone())
+                                {
+                                    state.overlay = OverlayMode::None;
+                                    spawn_role_in_tui(
+                                        &mut daemon,
+                                        &runtime_dir,
+                                        &mut state,
+                                        &mut tab_layouts,
+                                        &mut router,
+                                        &active_cfg,
+                                        cfg_root.as_deref(),
+                                        &role_name,
+                                        None,
+                                    );
+                                }
+                                None
+                            }
+                            KeyCode::Char(' ') | KeyCode::Enter
+                                if state.overlay == OverlayMode::Skills =>
+                            {
+                                if let Some(row) =
+                                    state.skill_rows.get(state.overlay_selected).cloned()
+                                {
+                                    toggle_skill_global_in_tui(
+                                        &mut state,
+                                        &mut current_cfg,
+                                        cfg_root.as_deref(),
+                                        project_cfg.as_deref(),
+                                        euid,
+                                        &row.name,
+                                        !row.is_global,
+                                    );
+                                }
+                                None
+                            }
+                            _ => None,
+                        }
+                    } else {
+                        if !matches!(router.focus, FocusMode::Command | FocusMode::Filter) {
+                            state.status_message = None;
+                        }
+                        needs_draw = true;
+                        Some(router.handle_key(key))
                     }
-                    needs_draw = true;
-                    Some(router.handle_key(key))
                 }
                 Event::Mouse(mouse) if state.tui.mouse => {
                     let col = mouse.column;
@@ -1087,7 +1224,80 @@ pub fn run_tui(runtime_dir: &Path, poimen_exe: &Path, ascii_only: bool) -> Resul
                                     Some(Action::JumpNextAttention)
                                 }
                                 Some(HitAction::OpenCommandPalette) => {
+                                    state.overlay = OverlayMode::None;
                                     router.command_input.clear();
+                                    router.focus = FocusMode::Command;
+                                    needs_draw = true;
+                                    Some(Action::OpenCommandPalette)
+                                }
+                                Some(HitAction::OpenRolesOverlay) => {
+                                    needs_draw = true;
+                                    Some(Action::OpenRolesOverlay)
+                                }
+                                Some(HitAction::OpenSkillsOverlay) => {
+                                    needs_draw = true;
+                                    Some(Action::OpenSkillsOverlay)
+                                }
+                                Some(HitAction::OpenHelpOverlay) => {
+                                    needs_draw = true;
+                                    Some(Action::OpenHelpOverlay)
+                                }
+                                Some(HitAction::CloseOverlay) => {
+                                    state.overlay = OverlayMode::None;
+                                    router.focus = FocusMode::Pty;
+                                    needs_draw = true;
+                                    None
+                                }
+                                Some(HitAction::SpawnRoleIndex(idx)) => {
+                                    let active_cfg = current_cfg
+                                        .as_ref()
+                                        .map(|c| c.get().config.clone())
+                                        .unwrap_or_default();
+                                    if let Some(role_name) =
+                                        state.role_rows.get(idx).map(|r| r.name.clone())
+                                    {
+                                        state.overlay = OverlayMode::None;
+                                        spawn_role_in_tui(
+                                            &mut daemon,
+                                            &runtime_dir,
+                                            &mut state,
+                                            &mut tab_layouts,
+                                            &mut router,
+                                            &active_cfg,
+                                            cfg_root.as_deref(),
+                                            &role_name,
+                                            None,
+                                        );
+                                        needs_draw = true;
+                                    }
+                                    None
+                                }
+                                Some(HitAction::ToggleSkillIndex(idx)) => {
+                                    if let Some(row) = state.skill_rows.get(idx).cloned() {
+                                        state.overlay_selected = idx;
+                                        toggle_skill_global_in_tui(
+                                            &mut state,
+                                            &mut current_cfg,
+                                            cfg_root.as_deref(),
+                                            project_cfg.as_deref(),
+                                            euid,
+                                            &row.name,
+                                            !row.is_global,
+                                        );
+                                        needs_draw = true;
+                                    }
+                                    None
+                                }
+                                Some(HitAction::PrefillRoleNew) => {
+                                    state.overlay = OverlayMode::None;
+                                    router.command_input = "role new ".to_string();
+                                    router.focus = FocusMode::Command;
+                                    needs_draw = true;
+                                    Some(Action::OpenCommandPalette)
+                                }
+                                Some(HitAction::PrefillSkillNew) => {
+                                    state.overlay = OverlayMode::None;
+                                    router.command_input = "skill new ".to_string();
                                     router.focus = FocusMode::Command;
                                     needs_draw = true;
                                     Some(Action::OpenCommandPalette)
@@ -1155,10 +1365,153 @@ pub fn run_tui(runtime_dir: &Path, poimen_exe: &Path, ascii_only: bool) -> Resul
                         Ok(PaletteCommand::ReloadConfig) => Action::ReloadConfig,
                         Ok(PaletteCommand::StopSession) => Action::StopSession,
                         Ok(PaletteCommand::Detach) => Action::QuitDetach,
-                        Ok(PaletteCommand::Help) => {
-                            state.status_message = Some(
-                                ":ws new | :tabnew | :agent <name> [cmd] | :vs | :sp | :nb | :zoom | :reload | :q"
-                                    .to_string(),
+                        Ok(PaletteCommand::Help) => Action::OpenHelpOverlay,
+                        Ok(PaletteCommand::OpenRolesOverlay) => Action::OpenRolesOverlay,
+                        Ok(PaletteCommand::OpenSkillsOverlay) => Action::OpenSkillsOverlay,
+                        Ok(PaletteCommand::SendCtrlBackslash) => Action::SendPty(vec![0x1c]),
+                        Ok(PaletteCommand::SpawnRole { role, task }) => {
+                            spawn_role_in_tui(
+                                &mut daemon,
+                                &runtime_dir,
+                                &mut state,
+                                &mut tab_layouts,
+                                &mut router,
+                                &active_cfg,
+                                cfg_root.as_deref(),
+                                &role,
+                                task.as_deref(),
+                            );
+                            Action::None
+                        }
+                        Ok(PaletteCommand::CreateRole {
+                            name,
+                            vendor,
+                            skills,
+                        }) => {
+                            if let Err(msg) = validate_slug(&name) {
+                                state.status_message = Some(msg);
+                            } else if !active_cfg.vendors.contains_key(&vendor) {
+                                state.status_message = Some(format!("unknown vendor {vendor:?}"));
+                            } else if let Some(ref root_path) = cfg_root {
+                                let spec = RoleSpec {
+                                    name: name.clone(),
+                                    vendor,
+                                    model: None,
+                                    fallback: Vec::new(),
+                                    must_differ_from: None,
+                                    worktree: false,
+                                    can_spawn: false,
+                                    resource_role: RoleResourceTier::Worker,
+                                    skills,
+                                    prompt: None,
+                                    builtin: false,
+                                };
+                                match upsert_role_in_toml(&user_file(root_path), &spec) {
+                                    Ok(()) => {
+                                        reload_config_quiet(
+                                            &mut state,
+                                            &mut current_cfg,
+                                            &mut router,
+                                            &mut guard,
+                                            root_path,
+                                            project_cfg.as_deref(),
+                                            euid,
+                                        );
+                                        state.status_message =
+                                            Some(format!("created role {name:?}"));
+                                    }
+                                    Err(e) => {
+                                        state.status_message =
+                                            Some(format!("failed to save role: {e}"));
+                                    }
+                                }
+                            } else {
+                                state.status_message =
+                                    Some("no config root (HOME/XDG_CONFIG_HOME unset)".into());
+                            }
+                            Action::None
+                        }
+                        Ok(PaletteCommand::RoleAddSkill { role, skill }) => {
+                            if let Some(ref root_path) = cfg_root {
+                                if let Some(spec) = active_cfg.roles.get(&role) {
+                                    match mutate_role_skill_in_toml(
+                                        &user_file(root_path),
+                                        spec,
+                                        &skill,
+                                        true,
+                                    ) {
+                                        Ok(_) => {
+                                            reload_config_quiet(
+                                                &mut state,
+                                                &mut current_cfg,
+                                                &mut router,
+                                                &mut guard,
+                                                root_path,
+                                                project_cfg.as_deref(),
+                                                euid,
+                                            );
+                                            state.status_message = Some(format!(
+                                                "added skill {skill:?} to role {role:?}"
+                                            ));
+                                        }
+                                        Err(e) => {
+                                            state.status_message =
+                                                Some(format!("failed to update role: {e}"));
+                                        }
+                                    }
+                                } else {
+                                    state.status_message = Some(format!("unknown role {role:?}"));
+                                }
+                            }
+                            Action::None
+                        }
+                        Ok(PaletteCommand::CreateSkill { name, description }) => {
+                            if let Some(ref root_path) = cfg_root {
+                                let desc = description.unwrap_or_default();
+                                match create_skill_file(
+                                    &user_skills_dir(root_path),
+                                    &name,
+                                    &desc,
+                                    None,
+                                ) {
+                                    Ok(path) => {
+                                        refresh_roles_and_skills_rows(
+                                            &mut state,
+                                            &active_cfg,
+                                            Some(root_path),
+                                        );
+                                        open_file_in_editor_tab(
+                                            &mut daemon,
+                                            &runtime_dir,
+                                            &mut state,
+                                            &mut tab_layouts,
+                                            &mut router,
+                                            &path,
+                                            &name,
+                                        );
+                                    }
+                                    Err(e) => {
+                                        state.status_message =
+                                            Some(format!("failed to create skill: {e}"));
+                                    }
+                                }
+                            }
+                            Action::None
+                        }
+                        Ok(PaletteCommand::ToggleSkillGlobal { skill }) => {
+                            let currently_global = state
+                                .skill_rows
+                                .iter()
+                                .find(|s| s.name == skill)
+                                .is_some_and(|s| s.is_global);
+                            toggle_skill_global_in_tui(
+                                &mut state,
+                                &mut current_cfg,
+                                cfg_root.as_deref(),
+                                project_cfg.as_deref(),
+                                euid,
+                                &skill,
+                                !currently_global,
                             );
                             Action::None
                         }
@@ -1544,6 +1897,31 @@ pub fn run_tui(runtime_dir: &Path, poimen_exe: &Path, ascii_only: bool) -> Resul
                             state.status_message = Some("no blocked/attention agents".to_string());
                         }
                     }
+                    Action::OpenRolesOverlay => {
+                        refresh_roles_and_skills_rows(&mut state, &active_cfg, cfg_root.as_deref());
+                        state.overlay = if state.overlay == OverlayMode::Roles {
+                            OverlayMode::None
+                        } else {
+                            state.overlay_selected = 0;
+                            OverlayMode::Roles
+                        };
+                    }
+                    Action::OpenSkillsOverlay => {
+                        refresh_roles_and_skills_rows(&mut state, &active_cfg, cfg_root.as_deref());
+                        state.overlay = if state.overlay == OverlayMode::Skills {
+                            OverlayMode::None
+                        } else {
+                            state.overlay_selected = 0;
+                            OverlayMode::Skills
+                        };
+                    }
+                    Action::OpenHelpOverlay => {
+                        state.overlay = if state.overlay == OverlayMode::Help {
+                            OverlayMode::None
+                        } else {
+                            OverlayMode::Help
+                        };
+                    }
                     Action::SplitVertical => {
                         let (ws, tab) = state
                             .active_session()
@@ -1625,6 +2003,11 @@ pub fn run_tui(runtime_dir: &Path, poimen_exe: &Path, ascii_only: bool) -> Resul
                                         state.sidebar_open = c.tui.sidebar_open;
                                         guard.set_mouse_enabled(c.tui.mouse);
                                         router.set_keymap(c.keymap.clone());
+                                        refresh_roles_and_skills_rows(
+                                            &mut state,
+                                            c,
+                                            Some(root_path),
+                                        );
                                         state.status_message = Some("reloaded config".to_string());
                                     }
                                 }
@@ -1790,4 +2173,323 @@ fn forward_mouse_to_pane(
     let local_col = col - inner.x;
     let local_row = row - inner.y;
     encode_pty_mouse(kind, modifiers, local_col, local_row, screen.mouse_sgr)
+}
+
+fn refresh_roles_and_skills_rows(state: &mut ViewState, cfg: &Config, cfg_root: Option<&Path>) {
+    state.role_rows = cfg
+        .roles
+        .values()
+        .map(|r| RoleOverlayRow {
+            name: r.name.clone(),
+            vendor: r.vendor.clone(),
+            worktree: r.worktree,
+            resource_role: r.resource_role.as_str().to_string(),
+            skills: r.skills.clone(),
+            builtin: r.builtin,
+        })
+        .collect();
+
+    let u_dir = cfg_root.map(user_skills_dir);
+    let p_dir = std::env::current_dir().ok().map(|d| project_skills_dir(&d));
+    if let Ok(catalog) = load_skill_catalog(
+        u_dir.as_deref(),
+        p_dir.as_deref().filter(|p| p.is_dir()),
+        &cfg.skills,
+    ) {
+        state.skill_rows = catalog
+            .values()
+            .map(|s| SkillOverlayRow {
+                name: s.name.clone(),
+                description: s.description.clone(),
+                tier: s.tier.as_str().to_string(),
+                is_global: s.is_global,
+                is_disabled: s.is_disabled,
+            })
+            .collect();
+    }
+}
+
+fn reload_config_quiet(
+    state: &mut ViewState,
+    current_cfg: &mut Option<Current>,
+    router: &mut InputRouter,
+    guard: &mut TerminalGuard,
+    root_path: &Path,
+    project_cfg: Option<&Path>,
+    euid: u32,
+) {
+    let res = match current_cfg.as_mut() {
+        Some(cur) => cur.reload(root_path, project_cfg, euid),
+        None => match Current::load(root_path, project_cfg, euid) {
+            Ok(cur) => {
+                *current_cfg = Some(cur);
+                Ok(())
+            }
+            Err(e) => Err(e),
+        },
+    };
+    if res.is_ok()
+        && let Some(ref cur) = *current_cfg
+    {
+        let c = &cur.get().config;
+        state.tui = c.tui.clone();
+        state.theme = c.theme.clone();
+        state.keymap = c.keymap.clone();
+        guard.set_mouse_enabled(c.tui.mouse);
+        router.set_keymap(c.keymap.clone());
+        refresh_roles_and_skills_rows(state, c, Some(root_path));
+    }
+}
+
+fn toggle_skill_global_in_tui(
+    state: &mut ViewState,
+    current_cfg: &mut Option<Current>,
+    cfg_root: Option<&Path>,
+    project_cfg: Option<&Path>,
+    euid: u32,
+    skill: &str,
+    enable: bool,
+) {
+    let Some(root_path) = cfg_root else {
+        state.status_message = Some("no config root (HOME/XDG_CONFIG_HOME unset)".into());
+        return;
+    };
+    match mutate_skills_list_in_toml(&user_file(root_path), "global", skill, enable) {
+        Ok(_) => {
+            if let Some(cur) = current_cfg.as_mut() {
+                let _ = cur.reload(root_path, project_cfg, euid);
+            } else if let Ok(cur) = Current::load(root_path, project_cfg, euid) {
+                *current_cfg = Some(cur);
+            }
+            let c = current_cfg
+                .as_ref()
+                .map(|cur| cur.get().config.clone())
+                .unwrap_or_default();
+            refresh_roles_and_skills_rows(state, &c, Some(root_path));
+            state.status_message = Some(if enable {
+                format!("skill {skill:?} enabled globally")
+            } else {
+                format!("skill {skill:?} removed from global")
+            });
+        }
+        Err(e) => state.status_message = Some(format!("failed to toggle skill: {e}")),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn spawn_role_in_tui(
+    daemon: &mut DaemonConn,
+    runtime_dir: &Path,
+    state: &mut ViewState,
+    tab_layouts: &mut BTreeMap<TabId, PaneLayout>,
+    router: &mut InputRouter,
+    cfg: &Config,
+    cfg_root: Option<&Path>,
+    role_name: &str,
+    task: Option<&str>,
+) {
+    let Some(role) = cfg.roles.get(role_name) else {
+        state.status_message = Some(format!("unknown role {role_name:?} (press R for roles)"));
+        return;
+    };
+    let Some(ws) = state
+        .active_workspace
+        .or_else(|| state.active_session().and_then(|s| s.workspace))
+    else {
+        state.status_message = Some("no active workspace".into());
+        return;
+    };
+
+    let (vendor_name, model, program, prog_args, note) =
+        match resolve_vendor_for_role(role, &cfg.roles, &cfg.vendors, None, None, true) {
+            Ok(res) => {
+                let mut argv = res.vendor.args.clone();
+                if let (Some(flag), Some(mdl)) = (&res.vendor.model_flag, &res.model) {
+                    argv.push(flag.clone());
+                    argv.push(mdl.clone());
+                }
+                (res.vendor.name, res.model, res.vendor.command, argv, None)
+            }
+            Err(_) => (
+                role.vendor.clone(),
+                role.model.clone(),
+                default_shell(),
+                Vec::new(),
+                Some("vendor CLI not on PATH; launched shell with role env & skills".to_string()),
+            ),
+        };
+
+    let tab = match daemon.call(RequestBody::CreateTab { workspace: ws }) {
+        Ok(ResponseBody::TabCreated { tab }) => tab,
+        Ok(ResponseBody::Error { code, message }) => {
+            state.status_message = Some(format!("create tab failed ({code:?}): {message}"));
+            return;
+        }
+        Ok(other) => {
+            state.status_message = Some(format!("unexpected tab reply: {other:?}"));
+            return;
+        }
+        Err(e) => {
+            state.status_message = Some(e);
+            return;
+        }
+    };
+
+    // Pick a unique agent name `<role>-<N>` in this workspace.
+    let existing: Vec<AgentInfo> = match daemon.call(RequestBody::ListAgents {
+        workspace: Some(ws),
+    }) {
+        Ok(ResponseBody::Agents { agents }) => agents,
+        _ => Vec::new(),
+    };
+    let mut n = 1usize;
+    let agent_name = loop {
+        let cand = format!("{role_name}-{n}");
+        if !existing.iter().any(|a| a.name == cand) {
+            break cand;
+        }
+        n += 1;
+    };
+
+    let mut extra_env = BTreeMap::new();
+    extra_env.insert("POIMEN_ROLE".into(), role.name.clone());
+    extra_env.insert("POIMEN_VENDOR".into(), vendor_name.clone());
+    extra_env.insert(
+        "POIMEN_RESOURCE_ROLE".into(),
+        role.resource_role.as_str().to_string(),
+    );
+    if let Some(ref mdl) = model {
+        extra_env.insert("POIMEN_MODEL".into(), mdl.clone());
+    }
+
+    let cwd = std::env::current_dir().ok();
+    let u_dir = cfg_root.map(user_skills_dir);
+    let p_dir = cwd.as_deref().map(project_skills_dir);
+    if let Ok(catalog) = load_skill_catalog(
+        u_dir.as_deref(),
+        p_dir.as_deref().filter(|p| p.is_dir()),
+        &cfg.skills,
+    ) {
+        let eff = effective_skills_for_role(role, &catalog, &cfg.skills, cwd.as_deref());
+        let ts = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis())
+            .unwrap_or(0);
+        let bundle_dir = runtime_dir
+            .join("skills")
+            .join(format!("{agent_name}-{ts}"));
+        if write_session_skills_bundle(&bundle_dir, &eff).is_ok() {
+            extra_env.insert("POIMEN_SKILLS_DIR".into(), bundle_dir.display().to_string());
+        }
+    }
+
+    match create_command_session_with_env(
+        daemon,
+        program,
+        prog_args,
+        Some(ws),
+        Some(tab),
+        extra_env,
+    ) {
+        Ok((sid, _, _, pane_opt)) => {
+            if let Some(pane) = pane_opt {
+                let _ = daemon.call(RequestBody::RegisterAgent {
+                    name: agent_name.clone(),
+                    session: sid,
+                    workspace: ws,
+                    pane,
+                    provider: Some(vendor_name.clone()),
+                    role: Some(role.name.clone()),
+                    model: model.clone(),
+                    worktree_path: None,
+                });
+            }
+            if let Some(prompt_text) = task
+                && !prompt_text.trim().is_empty()
+                && let Ok(mut h) = ActiveHolder::connect(runtime_dir, sid)
+            {
+                thread::sleep(Duration::from_millis(60));
+                let mut payload = Vec::with_capacity(prompt_text.len() + 16);
+                payload.extend_from_slice(b"\x1b[200~");
+                payload.extend_from_slice(prompt_text.as_bytes());
+                payload.extend_from_slice(b"\x1b[201~\r");
+                let _ = h.write_input(payload);
+            }
+            if let Ok(fresh) = load_sessions(daemon, runtime_dir, &state.sessions) {
+                state.sessions = fresh;
+                switch_to_tab(state, tab_layouts, tab, Some(sid));
+                router.focus = FocusMode::Pty;
+                state.status_message = Some(match note {
+                    Some(n) => format!("spawned @{agent_name} [{role_name}] ({n})"),
+                    None => format!("spawned @{agent_name} [{role_name}·{vendor_name}] in {tab}"),
+                });
+            }
+        }
+        Err(e) => state.status_message = Some(e),
+    }
+}
+
+fn open_file_in_editor_tab(
+    daemon: &mut DaemonConn,
+    runtime_dir: &Path,
+    state: &mut ViewState,
+    tab_layouts: &mut BTreeMap<TabId, PaneLayout>,
+    router: &mut InputRouter,
+    file_path: &Path,
+    skill_name: &str,
+) {
+    let editor = std::env::var("EDITOR")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| {
+            ["nvim", "vim", "vi", "nano"]
+                .into_iter()
+                .find(|e| is_command_on_path(e))
+                .map(str::to_owned)
+        });
+    let Some(editor_bin) = editor else {
+        state.status_message = Some(format!(
+            "created skill {skill_name:?} at {}",
+            file_path.display()
+        ));
+        return;
+    };
+    let ws = state
+        .active_workspace
+        .or_else(|| state.active_session().and_then(|s| s.workspace));
+    let tab_opt = ws.and_then(
+        |w| match daemon.call(RequestBody::CreateTab { workspace: w }) {
+            Ok(ResponseBody::TabCreated { tab }) => Some(tab),
+            _ => None,
+        },
+    );
+    match create_command_session(
+        daemon,
+        editor_bin.clone(),
+        vec![file_path.display().to_string()],
+        ws,
+        tab_opt,
+    ) {
+        Ok((sid, _, tab_created, _)) => {
+            if let Ok(fresh) = load_sessions(daemon, runtime_dir, &state.sessions) {
+                state.sessions = fresh;
+                if let Some(tab) = tab_created {
+                    switch_to_tab(state, tab_layouts, tab, Some(sid));
+                } else {
+                    state.panes.focus_session(sid);
+                    sync_selected_to_focused(state);
+                }
+                router.focus = FocusMode::Pty;
+                state.status_message = Some(format!(
+                    "created skill {skill_name:?} and opened in {editor_bin}"
+                ));
+            }
+        }
+        Err(e) => {
+            state.status_message = Some(format!(
+                "created skill at {} (editor launch failed: {e})",
+                file_path.display()
+            ));
+        }
+    }
 }

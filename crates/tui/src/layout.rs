@@ -18,8 +18,39 @@ use ratatui::layout::{Constraint, Direction, Layout, Position, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::symbols::border;
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, Borders, Paragraph};
+use ratatui::widgets::{Block, Borders, Clear, Paragraph};
 use std::collections::{BTreeMap, BTreeSet};
+
+/// Active interactive modal overlay (`R` Roles, `S` Skills, `?` Help/Shortcuts).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum OverlayMode {
+    #[default]
+    None,
+    Roles,
+    Skills,
+    Help,
+}
+
+/// Summary row displayed in the interactive Roles overlay.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RoleOverlayRow {
+    pub name: String,
+    pub vendor: String,
+    pub worktree: bool,
+    pub resource_role: String,
+    pub skills: Vec<String>,
+    pub builtin: bool,
+}
+
+/// Summary row displayed in the interactive Skills overlay.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SkillOverlayRow {
+    pub name: String,
+    pub description: String,
+    pub tier: String,
+    pub is_global: bool,
+    pub is_disabled: bool,
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SessionSummary {
@@ -32,9 +63,11 @@ pub struct SessionSummary {
     pub pane_id: Option<String>,
     /// Live attributed memory (cgroup v2 `memory.current` or summed RSS) in bytes, when reported by the holder.
     pub memory_bytes: Option<u64>,
-    /// Registered agent name (from `poimen agent start` or `:agent <name>`), if any.
+    /// Registered agent name (from `poimen agent start`, `poimen spawn`, or `:agent <name>`), if any.
     pub agent_name: Option<String>,
-    /// Registered agent provider (e.g. `claude`, `codex`), if any.
+    /// Registered agent role (e.g. `coder`, `reviewer`), if any.
+    pub agent_role: Option<String>,
+    /// Registered agent provider (e.g. `claude`, `codex`, `gemini`), if any.
     pub agent_provider: Option<String>,
     /// Live heuristic activity state (`Working`, `Blocked`, `Idle`, `Done`, `Exited`).
     pub activity: AgentActivity,
@@ -64,6 +97,10 @@ pub struct ViewState {
     pub leader_seq: String,
     pub command_input: String,
     pub filter_input: String,
+    pub overlay: OverlayMode,
+    pub overlay_selected: usize,
+    pub role_rows: Vec<RoleOverlayRow>,
+    pub skill_rows: Vec<SkillOverlayRow>,
 }
 
 impl ViewState {
@@ -204,6 +241,14 @@ pub enum HitAction {
     ToggleZoom,
     JumpNextAttention,
     OpenCommandPalette,
+    OpenRolesOverlay,
+    OpenSkillsOverlay,
+    OpenHelpOverlay,
+    CloseOverlay,
+    SpawnRoleIndex(usize),
+    ToggleSkillIndex(usize),
+    PrefillRoleNew,
+    PrefillSkillNew,
     ReloadConfig,
     QuitDetach,
     DismissStatus,
@@ -322,6 +367,9 @@ pub fn render_with_layout(frame: &mut Frame<'_>, state: &ViewState) -> LayoutMet
     metrics.panes = render_panes(frame, pane_area, state, &palette, &mut metrics.regions);
     if state.tui.show_footer {
         render_footer(frame, vertical[3], state, &palette, &mut metrics.regions);
+    }
+    if state.overlay != OverlayMode::None {
+        render_modal_overlay(frame, area, state, &palette, &mut metrics.regions);
     }
     metrics
 }
@@ -565,9 +613,12 @@ fn render_tab_bar(
         cursor_x = cursor_x.saturating_add(1);
     }
 
-    let action_pills: [(&str, HitAction); 2] = [
+    let action_pills: [(&str, HitAction); 5] = [
         ("[+Tab]", HitAction::NewTab),
         ("[+WS]", HitAction::NewWorkspace),
+        ("[Roles]", HitAction::OpenRolesOverlay),
+        ("[Skills]", HitAction::OpenSkillsOverlay),
+        ("[?]", HitAction::OpenHelpOverlay),
     ];
     let pill_style = if ascii {
         Style::default().add_modifier(Modifier::BOLD)
@@ -855,9 +906,15 @@ fn render_agents_panel(
                 (Some(w), Some(t)) => format!(" {w}:t{}", t.number()),
                 _ => String::new(),
             };
+            let identity_tag = match (&entry.role, &entry.provider) {
+                (Some(r), Some(p)) => format!(" [{r}·{p}]"),
+                (Some(r), None) => format!(" [{r}]"),
+                (None, Some(p)) => format!(" [{p}]"),
+                (None, None) => String::new(),
+            };
             let unseen_tag = if entry.unseen { " *" } else { "" };
             let text = format!(
-                "{icon} {} [{}]{loc}{unseen_tag}",
+                "{icon} {}{identity_tag} [{}]{loc}{unseen_tag}",
                 entry.display_name,
                 entry.activity.label()
             );
@@ -1260,6 +1317,9 @@ fn render_footer(
     ];
     if wide {
         buttons.push(("[: cmd]".to_string(), HitAction::OpenCommandPalette));
+        buttons.push(("[R roles]".to_string(), HitAction::OpenRolesOverlay));
+        buttons.push(("[S skills]".to_string(), HitAction::OpenSkillsOverlay));
+        buttons.push(("[? help]".to_string(), HitAction::OpenHelpOverlay));
     }
 
     let btn_style = if ascii {
@@ -1337,6 +1397,236 @@ fn map_color(c: ScreenColor) -> Option<Color> {
         ScreenColor::Indexed { index } => Some(Color::Indexed(index)),
         ScreenColor::Rgb { r, g, b } => Some(Color::Rgb(r, g, b)),
     }
+}
+
+fn render_modal_overlay(
+    frame: &mut Frame<'_>,
+    area: Rect,
+    state: &ViewState,
+    palette: &Palette,
+    regions: &mut Vec<HitRegion>,
+) {
+    let ascii = state.effective_ascii();
+    let border_set = active_border_set(state);
+    let modal_w = area.width.saturating_sub(4).clamp(40, 88).min(area.width);
+    let modal_h = area.height.saturating_sub(4).clamp(12, 24).min(area.height);
+    let modal_x = area
+        .x
+        .saturating_add(area.width.saturating_sub(modal_w) / 2);
+    let modal_y = area
+        .y
+        .saturating_add(area.height.saturating_sub(modal_h) / 2);
+    let rect = Rect::new(modal_x, modal_y, modal_w, modal_h);
+
+    frame.render_widget(Clear, rect);
+
+    let title = match state.overlay {
+        OverlayMode::Roles => format!(
+            " Roles ({}) — Enter/click [Spawn] | Esc close ",
+            state.role_rows.len()
+        ),
+        OverlayMode::Skills => format!(
+            " Skills ({}) — Space/click toggle global | Esc close ",
+            state.skill_rows.len()
+        ),
+        OverlayMode::Help => " Poimen Help & Shortcuts (?) — Esc close ".to_string(),
+        OverlayMode::None => return,
+    };
+    let close_lbl = if ascii { "[x]" } else { "[×]" };
+    let border_style = if ascii {
+        Style::default().add_modifier(Modifier::BOLD)
+    } else {
+        Style::default()
+            .fg(palette.accent_nav)
+            .add_modifier(Modifier::BOLD)
+    };
+    let close_style = if ascii {
+        Style::default().add_modifier(Modifier::BOLD)
+    } else {
+        Style::default().fg(Color::Red).add_modifier(Modifier::BOLD)
+    };
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_set(border_set)
+        .border_style(border_style)
+        .title(title)
+        .title_top(Line::from(Span::styled(close_lbl, close_style)).right_aligned());
+    let inner = block.inner(rect);
+    frame.render_widget(block, rect);
+
+    // Clickable `[×]` close button in top-right border of the modal.
+    let close_w = close_lbl.chars().count() as u16;
+    if rect.width > close_w + 1 {
+        regions.push(HitRegion {
+            rect: Rect::new(rect.x + rect.width - 1 - close_w, rect.y, close_w, 1),
+            action: HitAction::CloseOverlay,
+        });
+    }
+
+    if inner.height < 2 || inner.width < 10 {
+        return;
+    }
+
+    // Header pill bar inside modal: [Roles] [Skills] [? Help] [+New Role] [+New Skill]
+    let mut header_spans = Vec::new();
+    let mut cx = inner.x;
+    let right = inner.x.saturating_add(inner.width);
+    let pills: [(&str, HitAction, bool); 5] = [
+        (
+            "[Roles]",
+            HitAction::OpenRolesOverlay,
+            state.overlay == OverlayMode::Roles,
+        ),
+        (
+            "[Skills]",
+            HitAction::OpenSkillsOverlay,
+            state.overlay == OverlayMode::Skills,
+        ),
+        (
+            "[? Help]",
+            HitAction::OpenHelpOverlay,
+            state.overlay == OverlayMode::Help,
+        ),
+        ("[+New Role]", HitAction::PrefillRoleNew, false),
+        ("[+New Skill]", HitAction::PrefillSkillNew, false),
+    ];
+    for (label, action, active) in pills {
+        let w = label.chars().count() as u16;
+        if cx < right {
+            regions.push(HitRegion {
+                rect: Rect::new(cx, inner.y, w.min(right - cx), 1),
+                action,
+            });
+        }
+        let st = if active {
+            if ascii {
+                Style::default().add_modifier(Modifier::BOLD | Modifier::REVERSED)
+            } else {
+                Style::default()
+                    .bg(palette.selection_bg)
+                    .fg(palette.selection_fg)
+                    .add_modifier(Modifier::BOLD)
+            }
+        } else if ascii {
+            Style::default()
+        } else {
+            Style::default().fg(palette.accent_pty)
+        };
+        header_spans.push(Span::styled(label, st));
+        header_spans.push(Span::raw(" "));
+        cx = cx.saturating_add(w + 1);
+    }
+    frame.render_widget(
+        Paragraph::new(Line::from(header_spans)),
+        Rect::new(inner.x, inner.y, inner.width, 1),
+    );
+
+    let body_area = Rect::new(
+        inner.x,
+        inner.y.saturating_add(2),
+        inner.width,
+        inner.height.saturating_sub(2),
+    );
+    if body_area.height == 0 {
+        return;
+    }
+
+    let mut lines: Vec<Line<'_>> = Vec::new();
+    match state.overlay {
+        OverlayMode::Roles => {
+            for (idx, r) in state.role_rows.iter().enumerate() {
+                if (idx as u16) >= body_area.height {
+                    break;
+                }
+                let selected = idx == state.overlay_selected;
+                let wt = if r.worktree { "wt" } else { "-" };
+                let marker = if selected { ">" } else { " " };
+                let row_text = format!(
+                    "{marker} [Spawn] {:<11} vendor:{:<7} tier:{:<6} {wt:<2} skills:{}",
+                    r.name,
+                    r.vendor,
+                    r.resource_role,
+                    r.skills.len()
+                );
+                let st = if selected {
+                    if ascii {
+                        Style::default().add_modifier(Modifier::BOLD | Modifier::REVERSED)
+                    } else {
+                        Style::default()
+                            .bg(palette.selection_bg)
+                            .fg(palette.selection_fg)
+                            .add_modifier(Modifier::BOLD)
+                    }
+                } else {
+                    Style::default()
+                };
+                regions.push(HitRegion {
+                    rect: Rect::new(body_area.x, body_area.y + idx as u16, body_area.width, 1),
+                    action: HitAction::SpawnRoleIndex(idx),
+                });
+                lines.push(Line::from(Span::styled(row_text, st)));
+            }
+        }
+        OverlayMode::Skills => {
+            for (idx, s) in state.skill_rows.iter().enumerate() {
+                if (idx as u16) >= body_area.height {
+                    break;
+                }
+                let selected = idx == state.overlay_selected;
+                let marker = if selected { ">" } else { " " };
+                let flags = match (s.is_global, s.is_disabled) {
+                    (_, true) => "[off]   ",
+                    (true, false) => "[global]",
+                    (false, false) => "[role]  ",
+                };
+                let row_text = format!(
+                    "{marker} {flags} {:<20} ({:<8}) {}",
+                    s.name, s.tier, s.description
+                );
+                let st = if selected {
+                    if ascii {
+                        Style::default().add_modifier(Modifier::BOLD | Modifier::REVERSED)
+                    } else {
+                        Style::default()
+                            .bg(palette.selection_bg)
+                            .fg(palette.selection_fg)
+                            .add_modifier(Modifier::BOLD)
+                    }
+                } else if s.is_disabled && !ascii {
+                    Style::default().fg(palette.border_inactive)
+                } else {
+                    Style::default()
+                };
+                regions.push(HitRegion {
+                    rect: Rect::new(body_area.x, body_area.y + idx as u16, body_area.width, 1),
+                    action: HitAction::ToggleSkillIndex(idx),
+                });
+                lines.push(Line::from(Span::styled(row_text, st)));
+            }
+        }
+        OverlayMode::Help => {
+            let help_rows = [
+                "PTY Escape Hatch (Contract 10 §3.5):",
+                "  Ctrl-\\               Exit PTY focus to NAV (keeps Esc & Ctrl-C for vim/k9s)",
+                "  :send-sigquit        Send literal Ctrl-\\ (0x1c) to the focused PTY process",
+                "Prefix (Ctrl-b) & Tabs:",
+                "  Ctrl-b W / t / v / s New workspace / tab / vertical split / horizontal split",
+                "  Ctrl-b [ / ] / 1..9  Switch tabs | Ctrl-b ! jump to blocked agent | Ctrl-b :",
+                "NAV & LazyVim <Space> Leader:",
+                "  j/k/h/l/a / filter   Neo-tree explorer | R Roles | S Skills | ? Help",
+                "  Space r s / r n / r l  :spawn / :role new / Roles overlay",
+                "  Space s n / s a / s l  :skill new (opens $EDITOR) / :skill add / Skills",
+                "Command Palette (:):",
+                "  :spawn <role> [task] | :role new <name> [vendor] | :role add-skill <r> <s>",
+                "  :skill new <name> [desc] | :skill add <s> <r> | :skill global <s> | :q",
+            ];
+            for row in help_rows {
+                lines.push(Line::from(row));
+            }
+        }
+        OverlayMode::None => {}
+    }
+    frame.render_widget(Paragraph::new(lines), body_area);
 }
 
 fn short_state(s: &StateInfo) -> String {

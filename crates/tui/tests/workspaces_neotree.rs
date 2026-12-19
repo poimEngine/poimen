@@ -74,6 +74,7 @@ fn multi_workspace_state() -> (ViewState, WorkspaceId, WorkspaceId, TabId, TabId
                 pane_id: Some("w1:p1".to_string()),
                 memory_bytes: Some(16 * 1024 * 1024),
                 agent_name: Some("lead".to_string()),
+                agent_role: Some("brain".to_string()),
                 agent_provider: Some("claude".to_string()),
                 activity: AgentActivity::Working,
             },
@@ -87,6 +88,7 @@ fn multi_workspace_state() -> (ViewState, WorkspaceId, WorkspaceId, TabId, TabId
                 pane_id: Some("w1:p2".to_string()),
                 memory_bytes: Some(24 * 1024 * 1024),
                 agent_name: Some("worker-1".to_string()),
+                agent_role: Some("coder".to_string()),
                 agent_provider: Some("codex".to_string()),
                 activity: AgentActivity::Blocked,
             },
@@ -100,6 +102,7 @@ fn multi_workspace_state() -> (ViewState, WorkspaceId, WorkspaceId, TabId, TabId
                 pane_id: Some("w2:p3".to_string()),
                 memory_bytes: Some(10 * 1024 * 1024),
                 agent_name: Some("reviewer".to_string()),
+                agent_role: Some("reviewer".to_string()),
                 agent_provider: None,
                 activity: AgentActivity::Idle,
             },
@@ -124,6 +127,10 @@ fn multi_workspace_state() -> (ViewState, WorkspaceId, WorkspaceId, TabId, TabId
         leader_seq: String::new(),
         command_input: String::new(),
         filter_input: String::new(),
+        overlay: Default::default(),
+        overlay_selected: 0,
+        role_rows: Vec::new(),
+        skill_rows: Vec::new(),
     };
     (state, w1, w2, t1, t2, t3)
 }
