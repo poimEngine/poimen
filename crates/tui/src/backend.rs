@@ -3,6 +3,10 @@
 use crate::activity::{ActivityTracker, AgentActivity, pane_has_pending_wait};
 use crate::commands::{PaletteCommand, parse_command};
 use crate::focus::{Action, FocusMode, InputRouter};
+use crate::git_changes::{
+    collect_worktree_changes, commit_worktree, flatten_change_items, load_file_diff, stage_file,
+    unstage_file,
+};
 use crate::layout::{
     HitAction, LayoutMetrics, OverlayMode, RoleOverlayRow, SessionSummary, SkillOverlayRow,
     ViewState, render_with_layout,
@@ -754,6 +758,8 @@ pub fn run_tui(runtime_dir: &Path, poimen_exe: &Path, ascii_only: bool) -> Resul
         role_rows: Vec::new(),
         skill_rows: Vec::new(),
         read_only_panes: BTreeSet::new(),
+        change_groups: Vec::new(),
+        selected_diff_lines: Vec::new(),
     };
     refresh_roles_and_skills_rows(&mut state, &initial_cfg, cfg_root.as_deref());
 
@@ -988,6 +994,16 @@ pub fn run_tui(runtime_dir: &Path, poimen_exe: &Path, ascii_only: bool) -> Resul
                                 );
                                 None
                             }
+                            KeyCode::Char('G') => {
+                                refresh_changes_modal(&mut state, true);
+                                state.overlay = OverlayMode::Changes;
+                                None
+                            }
+                            KeyCode::Char('T') => {
+                                state.overlay = OverlayMode::Tasks;
+                                state.overlay_selected = 0;
+                                None
+                            }
                             KeyCode::Char('?') => {
                                 state.overlay = if state.overlay == OverlayMode::Help {
                                     OverlayMode::None
@@ -1000,10 +1016,17 @@ pub fn run_tui(runtime_dir: &Path, poimen_exe: &Path, ascii_only: bool) -> Resul
                                 let len = match state.overlay {
                                     OverlayMode::Roles => state.role_rows.len(),
                                     OverlayMode::Skills => state.skill_rows.len(),
+                                    OverlayMode::Changes => {
+                                        flatten_change_items(&state.change_groups).len()
+                                    }
+                                    OverlayMode::Tasks => state.sessions.len(),
                                     _ => 0,
                                 };
                                 if len > 0 {
                                     state.overlay_selected = (state.overlay_selected + 1) % len;
+                                    if state.overlay == OverlayMode::Changes {
+                                        refresh_selected_diff(&mut state);
+                                    }
                                 }
                                 None
                             }
@@ -1011,6 +1034,10 @@ pub fn run_tui(runtime_dir: &Path, poimen_exe: &Path, ascii_only: bool) -> Resul
                                 let len = match state.overlay {
                                     OverlayMode::Roles => state.role_rows.len(),
                                     OverlayMode::Skills => state.skill_rows.len(),
+                                    OverlayMode::Changes => {
+                                        flatten_change_items(&state.change_groups).len()
+                                    }
+                                    OverlayMode::Tasks => state.sessions.len(),
                                     _ => 0,
                                 };
                                 if len > 0 {
@@ -1019,6 +1046,85 @@ pub fn run_tui(runtime_dir: &Path, poimen_exe: &Path, ascii_only: bool) -> Resul
                                     } else {
                                         state.overlay_selected - 1
                                     };
+                                    if state.overlay == OverlayMode::Changes {
+                                        refresh_selected_diff(&mut state);
+                                    }
+                                }
+                                None
+                            }
+                            KeyCode::Char('s') if state.overlay == OverlayMode::Changes => {
+                                if let Some(item) = flatten_change_items(&state.change_groups)
+                                    .get(state.overlay_selected)
+                                    .copied()
+                                    .cloned()
+                                {
+                                    match stage_file(&item) {
+                                        Ok(()) => {
+                                            refresh_changes_modal(&mut state, false);
+                                            state.status_message =
+                                                Some(format!("staged {}", item.path));
+                                        }
+                                        Err(e) => state.status_message = Some(e),
+                                    }
+                                }
+                                None
+                            }
+                            KeyCode::Char('u') if state.overlay == OverlayMode::Changes => {
+                                if let Some(item) = flatten_change_items(&state.change_groups)
+                                    .get(state.overlay_selected)
+                                    .copied()
+                                    .cloned()
+                                {
+                                    match unstage_file(&item) {
+                                        Ok(()) => {
+                                            refresh_changes_modal(&mut state, false);
+                                            state.status_message =
+                                                Some(format!("unstaged {}", item.path));
+                                        }
+                                        Err(e) => state.status_message = Some(e),
+                                    }
+                                }
+                                None
+                            }
+                            KeyCode::Char('r') if state.overlay == OverlayMode::Changes => {
+                                refresh_changes_modal(&mut state, false);
+                                state.status_message = Some("refreshed git changes".into());
+                                None
+                            }
+                            KeyCode::Enter if state.overlay == OverlayMode::Tasks => {
+                                if let Some(sid) =
+                                    state.sessions.get(state.overlay_selected).map(|s| s.id)
+                                {
+                                    state.overlay = OverlayMode::None;
+                                    focus_session_anywhere(
+                                        &mut state,
+                                        &mut tab_layouts,
+                                        sid,
+                                        &mut tracker,
+                                    );
+                                    router.focus = FocusMode::Pty;
+                                }
+                                None
+                            }
+                            KeyCode::Char('x') if state.overlay == OverlayMode::Tasks => {
+                                if let Some(sid) =
+                                    state.sessions.get(state.overlay_selected).map(|s| s.id)
+                                {
+                                    close_single_session(
+                                        &mut daemon,
+                                        &runtime_dir,
+                                        &mut state,
+                                        &mut tab_layouts,
+                                        &mut holders,
+                                        &mut last_pane_sizes,
+                                        &mut dirty_panes,
+                                        sid,
+                                    );
+                                    if state.overlay_selected >= state.sessions.len()
+                                        && !state.sessions.is_empty()
+                                    {
+                                        state.overlay_selected = state.sessions.len() - 1;
+                                    }
                                 }
                                 None
                             }
@@ -1243,6 +1349,46 @@ pub fn run_tui(runtime_dir: &Path, poimen_exe: &Path, ascii_only: bool) -> Resul
                                     needs_draw = true;
                                     Some(Action::OpenSkillsOverlay)
                                 }
+                                Some(HitAction::OpenChangesOverlay) => {
+                                    needs_draw = true;
+                                    Some(Action::OpenChangesOverlay)
+                                }
+                                Some(HitAction::OpenTasksOverlay) => {
+                                    needs_draw = true;
+                                    Some(Action::OpenTasksOverlay)
+                                }
+                                Some(HitAction::SelectChangeIndex(idx)) => {
+                                    state.overlay_selected = idx;
+                                    refresh_selected_diff(&mut state);
+                                    needs_draw = true;
+                                    None
+                                }
+                                Some(HitAction::FocusTaskSession(sid)) => {
+                                    state.overlay = OverlayMode::None;
+                                    focus_session_anywhere(
+                                        &mut state,
+                                        &mut tab_layouts,
+                                        sid,
+                                        &mut tracker,
+                                    );
+                                    router.focus = FocusMode::Pty;
+                                    needs_draw = true;
+                                    None
+                                }
+                                Some(HitAction::StopTaskSession(sid)) => {
+                                    close_single_session(
+                                        &mut daemon,
+                                        &runtime_dir,
+                                        &mut state,
+                                        &mut tab_layouts,
+                                        &mut holders,
+                                        &mut last_pane_sizes,
+                                        &mut dirty_panes,
+                                        sid,
+                                    );
+                                    needs_draw = true;
+                                    None
+                                }
                                 Some(HitAction::OpenHelpOverlay) => {
                                     needs_draw = true;
                                     Some(Action::OpenHelpOverlay)
@@ -1373,6 +1519,32 @@ pub fn run_tui(runtime_dir: &Path, poimen_exe: &Path, ascii_only: bool) -> Resul
                         Ok(PaletteCommand::Help) => Action::OpenHelpOverlay,
                         Ok(PaletteCommand::OpenRolesOverlay) => Action::OpenRolesOverlay,
                         Ok(PaletteCommand::OpenSkillsOverlay) => Action::OpenSkillsOverlay,
+                        Ok(PaletteCommand::OpenChangesOverlay) => Action::OpenChangesOverlay,
+                        Ok(PaletteCommand::OpenTasksOverlay) => Action::OpenTasksOverlay,
+                        Ok(PaletteCommand::GitCommit { message }) => {
+                            let target_wt = flatten_change_items(&state.change_groups)
+                                .get(state.overlay_selected)
+                                .map(|i| i.worktree_path.clone())
+                                .or_else(|| {
+                                    state.change_groups.first().map(|g| g.worktree_path.clone())
+                                })
+                                .or_else(|| std::env::current_dir().ok());
+                            if let Some(wt) = target_wt {
+                                match commit_worktree(&wt, &message) {
+                                    Ok(summary) => {
+                                        refresh_changes_modal(&mut state, false);
+                                        state.status_message =
+                                            Some(format!("git commit: {summary}"));
+                                    }
+                                    Err(e) => {
+                                        state.status_message = Some(format!("commit failed: {e}"))
+                                    }
+                                }
+                            } else {
+                                state.status_message = Some("no git worktree found".into());
+                            }
+                            Action::None
+                        }
                         Ok(PaletteCommand::SendCtrlBackslash) => Action::SendPty(vec![0x1c]),
                         Ok(PaletteCommand::ToggleReadOnly) => Action::ToggleReadOnly,
                         Ok(PaletteCommand::Intervene) => {
@@ -1949,6 +2121,22 @@ pub fn run_tui(runtime_dir: &Path, poimen_exe: &Path, ascii_only: bool) -> Resul
                             OverlayMode::Skills
                         };
                     }
+                    Action::OpenChangesOverlay => {
+                        if state.overlay == OverlayMode::Changes {
+                            state.overlay = OverlayMode::None;
+                        } else {
+                            refresh_changes_modal(&mut state, true);
+                            state.overlay = OverlayMode::Changes;
+                        }
+                    }
+                    Action::OpenTasksOverlay => {
+                        state.overlay = if state.overlay == OverlayMode::Tasks {
+                            OverlayMode::None
+                        } else {
+                            state.overlay_selected = 0;
+                            OverlayMode::Tasks
+                        };
+                    }
                     Action::OpenHelpOverlay => {
                         state.overlay = if state.overlay == OverlayMode::Help {
                             OverlayMode::None
@@ -2207,6 +2395,27 @@ fn forward_mouse_to_pane(
     let local_col = col - inner.x;
     let local_row = row - inner.y;
     encode_pty_mouse(kind, modifiers, local_col, local_row, screen.mouse_sgr)
+}
+
+fn refresh_changes_modal(state: &mut ViewState, reset_selection: bool) {
+    let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+    state.change_groups = collect_worktree_changes(&cwd);
+    let total = flatten_change_items(&state.change_groups).len();
+    if reset_selection || total == 0 {
+        state.overlay_selected = 0;
+    } else if state.overlay_selected >= total {
+        state.overlay_selected = total - 1;
+    }
+    refresh_selected_diff(state);
+}
+
+fn refresh_selected_diff(state: &mut ViewState) {
+    let items = flatten_change_items(&state.change_groups);
+    if let Some(item) = items.get(state.overlay_selected) {
+        state.selected_diff_lines = load_file_diff(item);
+    } else {
+        state.selected_diff_lines.clear();
+    }
 }
 
 fn refresh_roles_and_skills_rows(state: &mut ViewState, cfg: &Config, cfg_root: Option<&Path>) {

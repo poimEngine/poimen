@@ -44,6 +44,8 @@ pub enum Action {
     ToggleReadOnly,
     OpenRolesOverlay,
     OpenSkillsOverlay,
+    OpenChangesOverlay,
+    OpenTasksOverlay,
     OpenHelpOverlay,
     StopSession,
     SplitVertical,
@@ -262,6 +264,8 @@ impl InputRouter {
             KeyCode::Char('W') => return Action::NewWorkspace,
             KeyCode::Char('R') => return Action::OpenRolesOverlay,
             KeyCode::Char('S') => return Action::OpenSkillsOverlay,
+            KeyCode::Char('G') => return Action::OpenChangesOverlay,
+            KeyCode::Char('T') => return Action::OpenTasksOverlay,
             KeyCode::Char('?') => return Action::OpenHelpOverlay,
             KeyCode::Char('H' | '[') => return Action::PrevTab,
             KeyCode::Char('L' | ']') => return Action::NextTab,
@@ -351,6 +355,18 @@ impl InputRouter {
             (" ", 's') => {
                 self.leader_seq = " s".to_string();
                 Action::LeaderChanged
+            }
+            (" ", 'g') => {
+                self.leader_seq = " g".to_string();
+                Action::LeaderChanged
+            }
+            (" ", 'l') => {
+                self.leader_seq.clear();
+                Action::OpenTasksOverlay
+            }
+            (" g", 'd' | 's') => {
+                self.leader_seq.clear();
+                Action::OpenChangesOverlay
             }
             (" r", 'l') => {
                 self.leader_seq.clear();

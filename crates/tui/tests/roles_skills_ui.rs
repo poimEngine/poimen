@@ -119,6 +119,8 @@ fn sample_overlay_state(overlay: OverlayMode, ascii_only: bool) -> ViewState {
         role_rows,
         skill_rows,
         read_only_panes: BTreeSet::new(),
+        change_groups: Vec::new(),
+        selected_diff_lines: Vec::new(),
     }
 }
 
