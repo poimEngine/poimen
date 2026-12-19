@@ -136,20 +136,43 @@ fn resolve_agent_or_pane(
     client: &mut DaemonClient,
     target: &str,
 ) -> Result<(SessionInfo, PaneId, Option<String>), CliError> {
-    if let Ok(pane) = target.parse::<PaneId>() {
+    let clean = target.strip_prefix('@').unwrap_or(target);
+    if let Ok(pane) = clean.parse::<PaneId>() {
         let info = resolve_pane_session(client, pane)?;
         return Ok((info, pane, None));
     }
     let ws_filter = std::env::var("POIMEN_WORKSPACE_ID")
         .ok()
         .and_then(|s| s.parse::<WorkspaceId>().ok());
-    let agents = list_agents(client, ws_filter)?;
+    let mut agents = list_agents(client, ws_filter)?;
+    if !agents.iter().any(|a| a.name == clean) && ws_filter.is_some() {
+        agents = list_agents(client, None)?;
+    }
     let found = agents
         .into_iter()
-        .find(|a| a.name == target)
+        .find(|a| a.name == clean)
         .ok_or_else(|| runtime_err("unknown_agent", format!("unknown agent or pane {target:?}")))?;
     let info = resolve_pane_session(client, found.pane)?;
     Ok((info, found.pane, Some(found.name)))
+}
+
+fn resolve_pane_ref(client: &mut DaemonClient, raw: &str) -> Result<PaneId, CliError> {
+    let clean = raw.strip_prefix('@').unwrap_or(raw);
+    if let Ok(pane) = clean.parse::<PaneId>() {
+        return Ok(pane);
+    }
+    let ws_filter = std::env::var("POIMEN_WORKSPACE_ID")
+        .ok()
+        .and_then(|s| s.parse::<WorkspaceId>().ok());
+    let mut agents = list_agents(client, ws_filter)?;
+    if !agents.iter().any(|a| a.name == clean) && ws_filter.is_some() {
+        agents = list_agents(client, None)?;
+    }
+    agents
+        .into_iter()
+        .find(|a| a.name == clean)
+        .map(|a| a.pane)
+        .ok_or_else(|| runtime_err("unknown_agent", format!("unknown agent or pane {raw:?}")))
 }
 
 fn connect_holder(runtime_dir: &Path, session: SessionId) -> Result<UnixStream, CliError> {
@@ -930,11 +953,12 @@ fn run_pane_send_keys(runtime_dir: &Path, args: &[String]) -> Result<(), CliErro
 pub fn run_agent(runtime_dir: &Path, args: &[String]) -> Result<(), CliError> {
     let Some(sub) = args.first().map(String::as_str) else {
         return Err(usage(
-            "usage: poimen agent <start|list|prompt|wait|read|send|inbox|ack|register-wait|resolve-wait|cancel-wait|waits> ...",
+            "usage: poimen agent <whoami|start|list|prompt|wait|read|send|inbox|ack|register-wait|resolve-wait|cancel-wait|waits> ...",
         ));
     };
     let rest = &args[1..];
     match sub {
+        "whoami" => run_agent_whoami(runtime_dir, rest),
         "start" => run_agent_start(runtime_dir, rest),
         "list" => run_agent_list(runtime_dir, rest),
         "prompt" => run_agent_prompt(runtime_dir, rest),
@@ -949,6 +973,116 @@ pub fn run_agent(runtime_dir: &Path, args: &[String]) -> Result<(), CliError> {
         "waits" => run_agent_waits(runtime_dir, rest),
         other => Err(usage(format!("unknown agent subcommand {other:?}"))),
     }
+}
+
+fn run_agent_whoami(runtime_dir: &Path, args: &[String]) -> Result<(), CliError> {
+    let mut explicit_target: Option<String> = None;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--pane" | "--agent" => {
+                let v = args
+                    .get(i + 1)
+                    .ok_or_else(|| usage("--pane requires a pane id or agent name"))?;
+                explicit_target = Some(v.clone());
+                i += 2;
+            }
+            "--current" => {
+                explicit_target = None;
+                i += 1;
+            }
+            other => return Err(usage(format!("unknown agent whoami option {other:?}"))),
+        }
+    }
+
+    let mut client = connect_daemon(runtime_dir)?;
+    let pane = match explicit_target {
+        Some(ref raw) => resolve_pane_ref(&mut client, raw)?,
+        None => current_pane_from_env()?,
+    };
+    let sessions = list_sessions(&mut client)?;
+    let session_map: BTreeMap<SessionId, SessionInfo> =
+        sessions.into_iter().map(|s| (s.id, s)).collect();
+    let self_session = session_map
+        .values()
+        .find(|s| s.topology.as_ref().is_some_and(|t| t.pane == pane))
+        .cloned();
+    let workspace = self_session
+        .as_ref()
+        .and_then(|s| s.topology.as_ref().map(|t| t.workspace))
+        .unwrap_or_else(|| pane.workspace());
+    let agents = list_agents(&mut client, Some(workspace))?;
+    let self_agent = agents.iter().find(|a| a.pane == pane).cloned();
+
+    let peers: Vec<Value> = agents
+        .iter()
+        .filter(|a| a.pane != pane)
+        .map(|a| {
+            let s = session_map.get(&a.session);
+            json!({
+                "name": a.name,
+                "role": a.role,
+                "provider": a.provider,
+                "model": a.model,
+                "session": a.session.to_string(),
+                "workspace": a.workspace.to_string(),
+                "tab": s.and_then(|x| x.topology.as_ref()).map(|t| t.tab.to_string()),
+                "pane": a.pane.to_string(),
+                "worktree_path": a.worktree_path,
+                "state": s.map(|x| state_label(&x.state)).unwrap_or("unknown"),
+            })
+        })
+        .collect();
+
+    let unread_messages = match client
+        .call(RequestBody::ReadMessages {
+            workspace,
+            pane,
+            unread_only: true,
+            limit: Some(50),
+        })
+        .map_err(|e| runtime_err("daemon_error", e))?
+    {
+        ResponseBody::Messages { messages } => messages,
+        _ => Vec::new(),
+    };
+
+    let waits = match client
+        .call(RequestBody::ListWaits {
+            workspace,
+            waiter: None,
+        })
+        .map_err(|e| runtime_err("daemon_error", e))?
+    {
+        ResponseBody::Waits { waits } => waits,
+        _ => Vec::new(),
+    };
+
+    let topo = self_session.as_ref().and_then(|s| s.topology.as_ref());
+    print_json(&json!({
+        "ok": true,
+        "self": {
+            "name": self_agent.as_ref().map(|a| a.name.clone()).or_else(|| std::env::var("POIMEN_AGENT_NAME").ok()),
+            "role": self_agent.as_ref().and_then(|a| a.role.clone()).or_else(|| std::env::var("POIMEN_ROLE").ok()),
+            "provider": self_agent.as_ref().and_then(|a| a.provider.clone()).or_else(|| std::env::var("POIMEN_VENDOR").ok()),
+            "model": self_agent.as_ref().and_then(|a| a.model.clone()).or_else(|| std::env::var("POIMEN_MODEL").ok()),
+            "worktree_path": self_agent.as_ref().and_then(|a| a.worktree_path.clone()).or_else(|| std::env::var("POIMEN_WORKTREE").ok()),
+            "session": self_session.as_ref().map(|s| s.id.to_string()),
+            "machine": topo.map(|t| t.machine.to_string()).or_else(|| std::env::var("POIMEN_MACHINE_ID").ok()),
+            "workspace": workspace.to_string(),
+            "tab": topo.map(|t| t.tab.to_string()).or_else(|| std::env::var("POIMEN_TAB_ID").ok()),
+            "pane": pane.to_string(),
+            "socket": std::env::var("POIMEN_SOCKET").ok(),
+            "skills_dir": std::env::var("POIMEN_SKILLS_DIR").ok(),
+            "permission_ceiling": std::env::var("POIMEN_PERMISSION_CEILING").ok(),
+            "read_only": std::env::var("POIMEN_READ_ONLY").ok().as_deref() == Some("1"),
+        },
+        "peers": peers,
+        "unread_count": unread_messages.len(),
+        "unread_messages": unread_messages,
+        "waits": waits,
+    }));
+    Ok(())
 }
 
 fn run_agent_start(runtime_dir: &Path, args: &[String]) -> Result<(), CliError> {
@@ -1422,8 +1556,8 @@ fn run_agent_read(runtime_dir: &Path, args: &[String]) -> Result<(), CliError> {
 }
 
 fn run_agent_send(runtime_dir: &Path, args: &[String]) -> Result<(), CliError> {
-    let mut from: Option<PaneId> = None;
-    let mut to: Option<PaneId> = None;
+    let mut from_raw: Option<String> = None;
+    let mut to_raw: Option<String> = None;
     let mut workspace: Option<WorkspaceId> = None;
     let mut kind = MessageKindInfo::Brief;
     let mut payload: Option<String> = None;
@@ -1433,20 +1567,15 @@ fn run_agent_send(runtime_dir: &Path, args: &[String]) -> Result<(), CliError> {
             "--from" => {
                 let v = args
                     .get(i + 1)
-                    .ok_or_else(|| usage("--from requires a pane id"))?;
-                from = Some(if v == "--current" {
-                    current_pane_from_env()?
-                } else {
-                    v.parse()
-                        .map_err(|e| usage(format!("invalid --from: {e}")))?
-                });
+                    .ok_or_else(|| usage("--from requires a pane id or agent name"))?;
+                from_raw = Some(v.clone());
                 i += 2;
             }
             "--to" => {
                 let v = args
                     .get(i + 1)
-                    .ok_or_else(|| usage("--to requires a pane id"))?;
-                to = Some(v.parse().map_err(|e| usage(format!("invalid --to: {e}")))?);
+                    .ok_or_else(|| usage("--to requires a pane id or agent name"))?;
+                to_raw = Some(v.clone());
                 i += 2;
             }
             "--workspace" => {
@@ -1480,13 +1609,17 @@ fn run_agent_send(runtime_dir: &Path, args: &[String]) -> Result<(), CliError> {
             other => return Err(usage(format!("unexpected argument {other:?}"))),
         }
     }
-    let from = match from {
-        Some(p) => p,
-        None => current_pane_from_env()?,
-    };
-    let workspace = workspace.unwrap_or_else(|| from.workspace());
     let payload = payload.ok_or_else(|| usage("agent send requires <PAYLOAD>"))?;
     let mut client = connect_daemon(runtime_dir)?;
+    let from = match from_raw.as_deref() {
+        Some("--current") | None => current_pane_from_env()?,
+        Some(raw) => resolve_pane_ref(&mut client, raw)?,
+    };
+    let to = match to_raw.as_deref() {
+        Some(raw) => Some(resolve_pane_ref(&mut client, raw)?),
+        None => None,
+    };
+    let workspace = workspace.unwrap_or_else(|| from.workspace());
     match client
         .call(RequestBody::SendMessage {
             workspace,
@@ -1510,25 +1643,22 @@ fn run_agent_send(runtime_dir: &Path, args: &[String]) -> Result<(), CliError> {
 }
 
 fn run_agent_inbox(runtime_dir: &Path, args: &[String]) -> Result<(), CliError> {
-    let mut pane: Option<PaneId> = None;
+    let mut pane_raw: Option<String> = None;
     let mut workspace: Option<WorkspaceId> = None;
     let mut unread_only = false;
     let mut limit: Option<u32> = None;
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
-            "--pane" => {
+            "--pane" | "--agent" => {
                 let v = args
                     .get(i + 1)
-                    .ok_or_else(|| usage("--pane requires a pane id"))?;
-                pane = Some(
-                    v.parse()
-                        .map_err(|e| usage(format!("invalid --pane: {e}")))?,
-                );
+                    .ok_or_else(|| usage("--pane requires a pane id or agent name"))?;
+                pane_raw = Some(v.clone());
                 i += 2;
             }
             "--current" => {
-                pane = Some(current_pane_from_env()?);
+                pane_raw = None;
                 i += 1;
             }
             "--workspace" => {
@@ -1558,12 +1688,12 @@ fn run_agent_inbox(runtime_dir: &Path, args: &[String]) -> Result<(), CliError> 
             other => return Err(usage(format!("unknown agent inbox option {other:?}"))),
         }
     }
-    let pane = match pane {
-        Some(p) => p,
+    let mut client = connect_daemon(runtime_dir)?;
+    let pane = match pane_raw.as_deref() {
+        Some(raw) => resolve_pane_ref(&mut client, raw)?,
         None => current_pane_from_env()?,
     };
     let workspace = workspace.unwrap_or_else(|| pane.workspace());
-    let mut client = connect_daemon(runtime_dir)?;
     match client
         .call(RequestBody::ReadMessages {
             workspace,
@@ -1587,34 +1717,33 @@ fn run_agent_inbox(runtime_dir: &Path, args: &[String]) -> Result<(), CliError> 
 
 fn run_agent_ack(runtime_dir: &Path, args: &[String]) -> Result<(), CliError> {
     let Some(message_id) = args.first() else {
-        return Err(usage("usage: poimen agent ack <MSG_ID> [--pane <PANE>]"));
+        return Err(usage(
+            "usage: poimen agent ack <MSG_ID> [--pane <PANE|AGENT> | --current]",
+        ));
     };
-    let mut pane: Option<PaneId> = None;
+    let mut pane_raw: Option<String> = None;
     let mut i = 1;
     while i < args.len() {
         match args[i].as_str() {
-            "--pane" => {
+            "--pane" | "--agent" => {
                 let v = args
                     .get(i + 1)
-                    .ok_or_else(|| usage("--pane requires a pane id"))?;
-                pane = Some(
-                    v.parse()
-                        .map_err(|e| usage(format!("invalid --pane: {e}")))?,
-                );
+                    .ok_or_else(|| usage("--pane requires a pane id or agent name"))?;
+                pane_raw = Some(v.clone());
                 i += 2;
             }
             "--current" => {
-                pane = Some(current_pane_from_env()?);
+                pane_raw = None;
                 i += 1;
             }
             other => return Err(usage(format!("unknown agent ack option {other:?}"))),
         }
     }
-    let pane = match pane {
-        Some(p) => p,
+    let mut client = connect_daemon(runtime_dir)?;
+    let pane = match pane_raw.as_deref() {
+        Some(raw) => resolve_pane_ref(&mut client, raw)?,
         None => current_pane_from_env()?,
     };
-    let mut client = connect_daemon(runtime_dir)?;
     match client
         .call(RequestBody::AckMessage {
             message_id: message_id.clone(),
@@ -1635,9 +1764,9 @@ fn run_agent_ack(runtime_dir: &Path, args: &[String]) -> Result<(), CliError> {
 }
 
 fn run_agent_register_wait(runtime_dir: &Path, args: &[String]) -> Result<(), CliError> {
-    let mut waiter: Option<PaneId> = None;
+    let mut waiter_raw: Option<String> = None;
     let mut workspace: Option<WorkspaceId> = None;
-    let mut awaited: Vec<String> = Vec::new();
+    let mut awaited_raw: Vec<String> = Vec::new();
     let mut reason: Option<String> = None;
     let mut i = 0;
     while i < args.len() {
@@ -1645,11 +1774,8 @@ fn run_agent_register_wait(runtime_dir: &Path, args: &[String]) -> Result<(), Cl
             "--waiter" => {
                 let v = args
                     .get(i + 1)
-                    .ok_or_else(|| usage("--waiter requires a pane id"))?;
-                waiter = Some(
-                    v.parse()
-                        .map_err(|e| usage(format!("invalid --waiter: {e}")))?,
-                );
+                    .ok_or_else(|| usage("--waiter requires a pane id or agent name"))?;
+                waiter_raw = Some(v.clone());
                 i += 2;
             }
             "--workspace" => {
@@ -1663,10 +1789,10 @@ fn run_agent_register_wait(runtime_dir: &Path, args: &[String]) -> Result<(), Cl
                 i += 2;
             }
             "--await" => {
-                let v = args
-                    .get(i + 1)
-                    .ok_or_else(|| usage("--await requires comma-separated pane ids"))?;
-                awaited.extend(v.split(',').filter(|s| !s.is_empty()).map(str::to_owned));
+                let v = args.get(i + 1).ok_or_else(|| {
+                    usage("--await requires comma-separated pane ids or agent names")
+                })?;
+                awaited_raw.extend(v.split(',').filter(|s| !s.is_empty()).map(str::to_owned));
                 i += 2;
             }
             "--reason" => {
@@ -1679,16 +1805,24 @@ fn run_agent_register_wait(runtime_dir: &Path, args: &[String]) -> Result<(), Cl
             other => return Err(usage(format!("unknown register-wait option {other:?}"))),
         }
     }
-    let waiter = match waiter {
-        Some(p) => p,
+    let reason = reason.ok_or_else(|| usage("register-wait requires --reason <TEXT>"))?;
+    if awaited_raw.is_empty() {
+        return Err(usage("register-wait requires --await <PANE|AGENT>[,...]"));
+    }
+    let mut client = connect_daemon(runtime_dir)?;
+    let waiter = match waiter_raw.as_deref() {
+        Some(raw) => resolve_pane_ref(&mut client, raw)?,
         None => current_pane_from_env()?,
     };
     let workspace = workspace.unwrap_or_else(|| waiter.workspace());
-    let reason = reason.ok_or_else(|| usage("register-wait requires --reason <TEXT>"))?;
-    if awaited.is_empty() {
-        return Err(usage("register-wait requires --await <PANE>[,<PANE>...]"));
-    }
-    let mut client = connect_daemon(runtime_dir)?;
+    let awaited: Vec<String> = awaited_raw
+        .into_iter()
+        .map(|entry| {
+            resolve_pane_ref(&mut client, &entry)
+                .map(|p| p.to_string())
+                .unwrap_or(entry)
+        })
+        .collect();
     match client
         .call(RequestBody::RegisterWait {
             workspace,
@@ -1767,7 +1901,8 @@ fn run_agent_update_wait(
 
 fn run_agent_waits(runtime_dir: &Path, args: &[String]) -> Result<(), CliError> {
     let mut workspace: Option<WorkspaceId> = None;
-    let mut waiter: Option<PaneId> = None;
+    let mut waiter_raw: Option<String> = None;
+    let mut use_current = false;
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
@@ -1784,20 +1919,27 @@ fn run_agent_waits(runtime_dir: &Path, args: &[String]) -> Result<(), CliError> 
             "--waiter" => {
                 let v = args
                     .get(i + 1)
-                    .ok_or_else(|| usage("--waiter requires a pane id"))?;
-                waiter = Some(
-                    v.parse()
-                        .map_err(|e| usage(format!("invalid --waiter: {e}")))?,
-                );
+                    .ok_or_else(|| usage("--waiter requires a pane id or agent name"))?;
+                waiter_raw = Some(v.clone());
+                use_current = false;
                 i += 2;
             }
             "--current" => {
-                waiter = Some(current_pane_from_env()?);
+                use_current = true;
+                waiter_raw = None;
                 i += 1;
             }
             other => return Err(usage(format!("unknown agent waits option {other:?}"))),
         }
     }
+    let mut client = connect_daemon(runtime_dir)?;
+    let waiter = if let Some(ref raw) = waiter_raw {
+        Some(resolve_pane_ref(&mut client, raw)?)
+    } else if use_current {
+        Some(current_pane_from_env()?)
+    } else {
+        None
+    };
     let workspace = match workspace {
         Some(w) => w,
         None => match waiter {
@@ -1805,7 +1947,6 @@ fn run_agent_waits(runtime_dir: &Path, args: &[String]) -> Result<(), CliError> 
             None => current_workspace_from_env()?,
         },
     };
-    let mut client = connect_daemon(runtime_dir)?;
     match client
         .call(RequestBody::ListWaits { workspace, waiter })
         .map_err(|e| runtime_err("daemon_error", e))?

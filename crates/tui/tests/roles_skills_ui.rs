@@ -336,7 +336,8 @@ fn renders_clickable_roles_skills_help_overlays_and_enriched_agents_panel() {
     // 3. Skills overlay: renders clickable skill toggle rows and [+New Skill].
     let st_sk = sample_overlay_state(OverlayMode::Skills, false);
     let (m_sk, out_sk) = render_metrics(&st_sk, 120, 32);
-    assert!(out_sk.contains("Skills (16)"), "rendered:\n{out_sk}");
+    assert!(out_sk.contains("Skills (17)"), "rendered:\n{out_sk}");
+    assert!(out_sk.contains("poimen-comms"), "rendered:\n{out_sk}");
     assert!(out_sk.contains("[global]"), "rendered:\n{out_sk}");
     assert!(
         m_sk.regions

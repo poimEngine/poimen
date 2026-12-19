@@ -286,15 +286,20 @@ poimen pane read --current --mode visible
 ```
 
 ### Comandos de control de agentes (`poimen agent`)
+> **Autodetección del daemon:** cualquier comando `poimen ...` ejecutado **desde dentro de un pane de Poimen** detecta automáticamente el daemon correcto a partir de `$POIMEN_SOCKET` sin tener que pasar `--runtime-dir`.
+
 ```bash
-# Lanzar y listar agentes con nombre único por workspace
+# Conciencia situacional en una sola llamada (identidad, rol, worktree, compañeros, buzón y esperas)
+poimen agent whoami
+
+# Lanzar y listar agentes con nombre único por workspace (muestra rol, vendor, pane y worktree)
 poimen agent start --name worker-1 --workspace w1 --cwd /ruta/repo -- sh
 poimen agent list --workspace w1
 
 # Enviar un prompt (bracketed paste atómico) y esperar respuesta/bloqueo/stall
 poimen agent prompt worker-1 "Ejecuta los tests unitarios" --wait --until "DONE" --timeout-ms 30000 --stall-ms 5000
 
-# Esperar y leer salida de un agente
+# Esperar y leer salida de un agente (acepta nombre, @nombre o ID de pane)
 poimen agent wait worker-1 --until "DONE" --timeout-ms 30000
 poimen agent read worker-1 --mode recent --lines 60
 ```
@@ -303,20 +308,21 @@ poimen agent read worker-1 --mode recent --lines 60
 
 ## 7. Bus durable de mensajes y esperas (`waits`) entre agentes
 
-El daemon mantiene un buffer/bus persistente en SQLite (`state.db`, WAL, `0600`) para coordinar agentes sin perder mensajes si el daemon se reinicia:
+El daemon mantiene un buffer/bus persistente en SQLite (`state.db`, WAL, `0600`) para coordinar agentes sin perder mensajes si el daemon se reinicia. Todos los comandos aceptan **nombre de agente** (`coder-1` o `@coder-1`) o **`PaneId`** (`w1:p2`):
 
 ```bash
-# Enviar mensaje directo o broadcast (omite --to para broadcast a todo el workspace)
+# Enviar mensaje directo (por nombre o pane) o broadcast (omite --to para todo el workspace)
 # Tipos (--kind): brief | update | deliverable | question | system
-poimen agent send --from w1:p1 --to w1:p2 --workspace w1 --kind brief "Revisa crates/holder"
-poimen agent send --from w1:p1 --workspace w1 --kind update "Compilación lista"
+poimen agent send --to coder-1 --kind brief "Revisa crates/holder"
+poimen agent send --kind update "Compilación lista"
 
 # Leer buzón y confirmar lectura (ack)
-poimen agent inbox --pane w1:p2 --workspace w1 --unread --limit 20
-poimen agent ack <MSG_ID> --pane w1:p2
+poimen agent inbox --current --unread --limit 20
+poimen agent inbox --agent coder-1 --unread
+poimen agent ack <MSG_ID> --current
 
-# Registrar, consultar y resolver esperas explícitas entre agentes
-poimen agent register-wait --waiter w1:p1 --workspace w1 --await w1:p2,w1:p3 --reason "Esperando pruebas"
+# Registrar, consultar y resolver esperas explícitas entre agentes (acepta nombres o panes en --await)
+poimen agent register-wait --await coder-1,tester-1 --reason "Esperando pruebas"
 poimen agent waits --workspace w1
 poimen agent resolve-wait <WAIT_ID> --summary "Pruebas en verde"
 poimen agent cancel-wait <WAIT_ID> --reason "Cancelado por el coordinador"
@@ -324,50 +330,61 @@ poimen agent cancel-wait <WAIT_ID> --reason "Cancelado por el coordinador"
 
 ---
 
-## 7b. Vendors, Roles y Skills (inspirado en Shepherd + `lowmem`)
+## 7b. Vendors, Roles, Patrones y Skills (inspirado en Shepherd + `lowmem`)
 
-Poimen incluye de serie **3 vendors**, **6 roles** y **16 skills** integrados y configurables en TOML (`config.toml` / `.poimen/config.toml`) y Lua (`~/.config/poimen/init.lua`):
+Poimen incluye de serie **3 vendors**, **8 roles**, **3 patrones multi-rol** y **17 skills** integrados y configurables en TOML (`config.toml` / `.poimen/config.toml`) y Lua (`~/.config/poimen/init.lua`):
 
 - **Vendors integrados:** `claude` (`native`), `codex` (`instructions`) y `gemini` (`agy`, `prompt`). Puedes declarar vendors propios en `[vendors.<nombre>]` **solo en ámbito de usuario** (el archivo de proyecto `.poimen/config.toml` rechaza `[vendors]` por seguridad).
-- **Roles integrados:**
-  - `brain` (`claude`, `resource_role = "lead"`, `can_spawn = true`, skills: `plan-tasks`, `poimen-orchestrate`, `poimen-bus`)
-  - `coder` (`codex`, `worktree = true`, `resource_role = "active"`, skills: `implement-task`, `write-tests`, `conventional-commits`)
-  - `reviewer` (`gemini`, `must_differ_from = "coder"`, skills: `code-review`, `security-review`)
-  - `tester` (`claude`, skills: `write-tests`, `debug`)
-  - `docs` (`gemini`, skills: `docs-lookup`, `manual-sync`)
-  - `architect` (`claude`, `resource_role = "lead"`, skills: `plan-tasks`, `security-review`, `docs-lookup`)
+- **Roles integrados (8):**
+  - `brain` (`claude`, `resource_role = "lead"`, `permission_ceiling = "full"`, `can_spawn = true`, skills: `plan-tasks`, `poimen-orchestrate`, `poimen-bus`)
+  - `coder` (`codex`, `worktree = true`, `resource_role = "active"`, `permission_ceiling = "edit"`, skills: `implement-task`, `write-tests`, `conventional-commits`)
+  - `reviewer` (`gemini`, `must_differ_from = "coder"`, `permission_ceiling = "ask"`, `read_only_default = true`, skills: `code-review`, `security-review`)
+  - `auditor` (`claude`, `must_differ_from = "coder"`, `permission_ceiling = "ask"`, `read_only_default = true`, skills: `security-review`, `code-review`)
+  - `tester` (`claude`, `permission_ceiling = "edit"`, skills: `write-tests`, `debug`)
+  - `researcher` (`gemini`, `permission_ceiling = "ask"`, `read_only_default = true`, skills: `docs-lookup`, `plan-tasks`)
+  - `docs` (`gemini`, `permission_ceiling = "edit"`, skills: `docs-lookup`, `manual-sync`)
+  - `architect` (`claude`, `resource_role = "lead"`, `permission_ceiling = "ask"`, `read_only_default = true`, skills: `plan-tasks`, `security-review`, `docs-lookup`)
 - **Catálogo de Skills en 3 niveles (`project > user > built-in`):**
-  - 16 skills listos al instante (`plan-tasks`, `implement-task`, `code-review`, `security-review`, `write-tests`, `debug`, `conventional-commits`, `pr-workflow`, `docs-lookup`, `manual-sync`, `lang-rust`, `lang-ts`, `lang-python`, `lang-go`, `poimen-bus`, `poimen-orchestrate`).
+  - **17 skills listos al instante**, incluyendo la skill global por defecto **`poimen-comms`** (inyectada automáticamente en `$POIMEN_SKILLS_DIR/poimen-comms/SKILL.md` para **todos** los agentes lanzados), que enseña a cada agente sus variables `POIMEN_*`, cómo descubrir dónde están los demás agentes (`poimen agent whoami`, `poimen agent list`, `workspace/tab/pane/machine list`), cómo coordinarse sobre el bus durable (`send`/`inbox`/`ack`) y `waits`, cómo leer panes sin interrumpir y cómo respetar techos de permisos y worktrees aislados.
+  - Resto del catálogo built-in: `plan-tasks`, `implement-task`, `code-review`, `security-review`, `write-tests`, `debug`, `conventional-commits`, `pr-workflow`, `docs-lookup`, `manual-sync`, `lang-rust`, `lang-ts`, `lang-python`, `lang-go`, `poimen-bus`, `poimen-orchestrate`.
   - Detección automática de lenguaje del repositorio (`Cargo.toml` → `lang-rust`, `package.json`/`tsconfig.json` → `lang-ts`, `pyproject.toml`/`requirements.txt` → `lang-python`, `go.mod` → `lang-go`).
-  - Directorio `_global/` (en `~/.config/poimen/skills/_global/` o `.poimen/skills/_global/`) o `[skills].global` para aplicar skills a todos los roles, `[skills].disabled` para excluirlos, y `poimen skill reset` para restaurar un built-in sobreescrito.
+  - Directorio `_global/` (en `~/.config/poimen/skills/_global/` o `.poimen/skills/_global/`) o `[skills].global` para aplicar skills a todos los roles, `[skills].disabled` para excluirlos (incluso `poimen-comms` si el usuario desea desactivarla), y `poimen skill reset` para restaurar un built-in sobreescrito.
 
-### Comandos JSON de `vendor`, `role` y `skill`
+### Comandos JSON de `vendor`, `role`, `skill`, `machine` y `pattern`
 ```bash
 # Vendors instalados y detectados en $PATH
 poimen vendor list
 
-# Roles (integrados y personalizados)
+# Roles (integrados y personalizados, incluyendo export/import)
 poimen role list
 poimen role show coder
-poimen role create migrator --vendor claude --worktree --skill implement-task,write-tests
+poimen role create migrator --vendor claude --worktree --permission-ceiling edit --skill implement-task,write-tests
 poimen role add-skill coder security-review
 poimen role remove-skill coder security-review
+poimen role export coder --out coder.role.toml
+poimen role import coder.role.toml
 poimen role delete migrator
 
 # Skills (creación en 0600, adjuntar a roles, globales, desactivar, reset y explicación de precedencia)
 poimen skill list
-poimen skill show code-review
+poimen skill show poimen-comms
 poimen skill create sql-safety --description "Use when writing SQL queries or migrations." --role coder
 poimen skill attach sql-safety --role reviewer
 poimen skill global conventional-commits
 poimen skill disable lang-go
-poimen skill explain code-review
+poimen skill explain poimen-comms
 poimen skill reset code-review
 
-# Validación cruzada (roles, vendors y frontmatter YAML de SKILL.md)
+# Máquinas privadas WireGuard y patrones multi-rol (CLI + broadcast automático del roster al bus)
+poimen machine list
+poimen pattern list
+poimen pattern show feature-flow
+poimen pattern run bugfix-fast "Corrige fallo del parser"
+
+# Validación cruzada (roles, vendors, techos de permisos, máquinas privadas y SKILL.md)
 poimen config check
 
-# Lanzar agentes por rol (resuelve vendor/fallback, crea git worktree si role.worktree=true e inyecta POIMEN_SKILLS_DIR 0700/0600)
+# Lanzar agentes por rol (resuelve vendor/fallback, crea git worktree si role.worktree=true e inyecta POIMEN_SKILLS_DIR 0700/0600 con poimen-comms)
 poimen spawn coder "Implementa el endpoint /health con tests"
 poimen spawn reviewer --workspace w1
 poimen spawn tester --vendor claude --no-worktree --shell-fallback
@@ -420,6 +437,7 @@ chmod 600 ~/.config/poimen/config.toml ~/.config/poimen/init.lua 2>/dev/null || 
 
 | Fecha | Issues / PRs | Cambios reflejados en este manual |
 |---|---|---|
+| 2026-12-19 | Issue #132 (Skill global `poimen-comms`, paridad funcional 100% y suite E2E real) | Nueva skill built-in global **`poimen-comms`** (17 skills built-in) entregada por defecto a todo agente con el protocolo completo de autoidentificación (`POIMEN_*`), descubrimiento de compañeros (`poimen agent whoami`, `agent/workspace/tab/pane/machine list`), bus durable por nombre/`@nombre` o pane y `waits`; autodetección de daemon vía `$POIMEN_SOCKET`; CLI `poimen pattern run` + broadcast automático de equipo al bus; paridad total en TUI (worktrees reales en `:spawn`, RAM real en todas las filas de `Tasks`, atajo `c` en `Git Changes`, `Ctrl+\` `0x1c` en terminales estándar y Kitty) y suite `full_e2e` contra el binario real. |
 | 2026-12-19 | Issue #128 (T3: selector TUI `Remote Machines` WireGuard + `Patterns` multi-rol) | Secciones TOML/Lua `[machines.<name>]` (solo ámbito usuario e IPs privadas WireGuard/VPN, rechazando IPs públicas) y `[patterns.<name>]` (3 patrones built-in `feature-flow`/`bugfix-fast`/`audit-hardening`), CLI `poimen machine list` / `poimen pattern list|show`, modal TUI **Hosts (`M`, `Space m`, `:hosts`)** con `[online]`/`[offline]` y `[Attach]` remoto, y modal **Patterns (`P`, `Space p`, `:pattern run`)** con árbol ASCII (`11 §8` / `12` / `09`). |
 | 2026-12-19 | Issue #127 (T2: modales TUI `Changes / Diff` por worktree y `Tasks / lowmem`) | Nuevo módulo `git_changes` + modal **Git Changes / Diff** (`G`, `Space g d`, `:diff`, `:commit <msg>`) agrupado por repositorio → worktree (`06.1`: `!` conflictos, `U` untracked, `detached HEAD`, binarios, diff ANSI unificado, stage `s` / unstage `u`) y modal **Tasks / `lowmem`** (`T`, `Space l`, `:tasks`, tabla `htop`/`k9s` con PID/RAM/estado/`[RO]`/`[Focus]`/`[Stop]`, `06.7`). |
 | 2026-12-19 | Issue #126 (T1: techos de permisos en roles, `auditor`/`researcher`, export/import y candado `[RO]` TUI) | Campos `permission_ceiling` (`deny`/`ask`/`edit`/`full`) y `read_only_default` (bloqueando elevación desde `.poimen/config.toml` de proyecto, contrato `11 §7`), 8 roles built-in (+`auditor` y `researcher`), `poimen role export|import` y candado de observación `[RO]`/`[RW]` en panes TUI (`Ctrl-b l`, `Space a l`, `:ro`, `:intervene`, clic en `[RO]`/`[RW]`). |

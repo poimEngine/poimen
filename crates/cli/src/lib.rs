@@ -43,7 +43,7 @@ COMMANDS:
   tab <list|new>               Scriptable JSON tab commands
   pane <list|split|run|read|wait-output|send-keys>
                                Scriptable JSON pane commands (0 ok, 1 runtime, 2 usage)
-  agent <start|list|prompt|wait|read|send|inbox|ack|register-wait|resolve-wait|cancel-wait|waits>
+  agent <whoami|start|list|prompt|wait|read|send|inbox|ack|register-wait|resolve-wait|cancel-wait|waits>
                                Scriptable JSON agent control and inter-agent bus commands
   vendor <list>                List built-in and configured agent CLI vendors
   role <list|show|create|add-skill|remove-skill|delete|export|import>
@@ -51,7 +51,7 @@ COMMANDS:
   skill <list|show|create|attach|global|disable|reset|explain>
                                Manage 3-tier agent skills (project > user > built-in)
   machine <list>               List local and configured private WireGuard machines
-  pattern <list|show>          List and inspect built-in and custom multi-role patterns
+  pattern <list|show|run>      List, inspect, and launch multi-role delegation patterns
   spawn <ROLE> [TASK...]       Launch a role-based agent (vendor fallback, worktree & skills bundle)
   config <init|path|show|check|explain>
                                Manage and validate user configuration (~/.config/poimen/config.toml)
@@ -196,7 +196,14 @@ where
         "role" => roles_cli::run_role(&rest),
         "skill" => roles_cli::run_skill(&rest),
         "machine" => roles_cli::run_machine(&rest),
-        "pattern" => roles_cli::run_pattern(&rest),
+        "pattern" => {
+            let (runtime, rest) =
+                extract_runtime_dir(runtime_override, rest).map_err(|m| CliError::Usage {
+                    json: true,
+                    message: m,
+                })?;
+            roles_cli::run_pattern(&runtime, &rest)
+        }
         "spawn" => {
             let (runtime, rest) =
                 extract_runtime_dir(runtime_override, rest).map_err(|m| CliError::Usage {
@@ -258,6 +265,13 @@ fn resolve_runtime_dir(explicit: Option<PathBuf>, args: &[String]) -> Result<Pat
         && !env_dir.is_empty()
     {
         return Ok(PathBuf::from(env_dir));
+    }
+    if let Some(sock_raw) = std::env::var_os("POIMEN_SOCKET")
+        && !sock_raw.is_empty()
+        && let Some(parent) = Path::new(&sock_raw).parent()
+        && !parent.as_os_str().is_empty()
+    {
+        return Ok(parent.to_path_buf());
     }
     default_runtime_dir().map_err(|e| e.to_string())
 }

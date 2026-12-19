@@ -86,10 +86,22 @@ fn builtins_ship_expected_vendors_roles_and_skills() {
     assert!(roles["researcher"].read_only_default);
 
     let skills = builtin_skills();
-    assert_eq!(skills.len(), 16);
+    assert_eq!(skills.len(), 17);
+    assert!(
+        skills["poimen-comms"].is_global,
+        "poimen-comms must be global by default so every spawned agent receives the communication protocol"
+    );
     let skill_names: BTreeSet<String> = skills.keys().cloned().collect();
     validate_roles_and_vendors(&roles, &vendors, &skill_names)
         .expect("built-in roles must only reference built-in vendors and skills");
+    for role in roles.values() {
+        let eff = effective_skills_for_role(role, &skills, &SkillsConfig::default(), None);
+        assert!(
+            eff.iter().any(|s| s.name == "poimen-comms"),
+            "role {} must automatically receive poimen-comms skill",
+            role.name
+        );
+    }
 }
 
 #[test]

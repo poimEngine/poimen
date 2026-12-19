@@ -8,7 +8,7 @@ mod store;
 mod topology_state;
 mod transport;
 
-pub use holder_client::{HolderMeta, probe_holder, read_meta};
+pub use holder_client::{HolderMeta, probe_holder, query_status, read_meta};
 pub use reconcile::{ReconcileReport, reconcile};
 pub use server::{Config, serve, serve_until};
 pub use store::{RequestOutcome, RequestReconcileReport, Store, state_db_path};
