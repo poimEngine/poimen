@@ -121,6 +121,8 @@ fn sample_state(ascii_only: bool) -> ViewState {
         role_rows: Vec::new(),
         skill_rows: Vec::new(),
         read_only_panes: Default::default(),
+        change_groups: Vec::new(),
+        selected_diff_lines: Vec::new(),
     }
 }
 

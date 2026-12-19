@@ -3,6 +3,7 @@
 
 use crate::activity::AgentActivity;
 use crate::focus::FocusMode;
+use crate::git_changes::{WorktreeChangesGroup, flatten_change_items};
 use crate::split::PaneLayout;
 use crate::workspace_tree::{TreeRow, build_agents_panel, build_tab_bar, build_workspace_tree};
 use poimen_config::{BorderStyle, KeymapConfig, RgbColor, ThemeConfig, ThemePreset, TuiConfig};
@@ -21,13 +22,15 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Clear, Paragraph};
 use std::collections::{BTreeMap, BTreeSet};
 
-/// Active interactive modal overlay (`R` Roles, `S` Skills, `?` Help/Shortcuts).
+/// Active interactive modal overlay (`R` Roles, `S` Skills, `G` Changes/Diff, `T` Tasks/lowmem, `?` Help/Shortcuts).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum OverlayMode {
     #[default]
     None,
     Roles,
     Skills,
+    Changes,
+    Tasks,
     Help,
 }
 
@@ -105,6 +108,10 @@ pub struct ViewState {
     pub skill_rows: Vec<SkillOverlayRow>,
     /// Panes currently in read-only observation lock (`[RO]`, contracts `06.8` & `06.10`).
     pub read_only_panes: BTreeSet<SessionId>,
+    /// Git changes grouped by repository -> worktree for `OverlayMode::Changes` (`06.1`).
+    pub change_groups: Vec<WorktreeChangesGroup>,
+    /// Unified diff lines for the currently selected file in `OverlayMode::Changes`.
+    pub selected_diff_lines: Vec<String>,
 }
 
 impl ViewState {
@@ -248,10 +255,15 @@ pub enum HitAction {
     OpenCommandPalette,
     OpenRolesOverlay,
     OpenSkillsOverlay,
+    OpenChangesOverlay,
+    OpenTasksOverlay,
     OpenHelpOverlay,
     CloseOverlay,
     SpawnRoleIndex(usize),
     ToggleSkillIndex(usize),
+    SelectChangeIndex(usize),
+    FocusTaskSession(SessionId),
+    StopTaskSession(SessionId),
     PrefillRoleNew,
     PrefillSkillNew,
     ReloadConfig,
@@ -644,11 +656,13 @@ fn render_tab_bar(
         cursor_x = cursor_x.saturating_add(1);
     }
 
-    let action_pills: [(&str, HitAction); 5] = [
+    let action_pills: [(&str, HitAction); 7] = [
         ("[+Tab]", HitAction::NewTab),
         ("[+WS]", HitAction::NewWorkspace),
         ("[Roles]", HitAction::OpenRolesOverlay),
         ("[Skills]", HitAction::OpenSkillsOverlay),
+        ("[Diff]", HitAction::OpenChangesOverlay),
+        ("[Tasks]", HitAction::OpenTasksOverlay),
         ("[?]", HitAction::OpenHelpOverlay),
     ];
     let pill_style = if ascii {
@@ -1449,8 +1463,8 @@ fn render_modal_overlay(
 ) {
     let ascii = state.effective_ascii();
     let border_set = active_border_set(state);
-    let modal_w = area.width.saturating_sub(4).clamp(40, 88).min(area.width);
-    let modal_h = area.height.saturating_sub(4).clamp(12, 24).min(area.height);
+    let modal_w = area.width.saturating_sub(4).clamp(40, 112).min(area.width);
+    let modal_h = area.height.saturating_sub(4).clamp(14, 30).min(area.height);
     let modal_x = area
         .x
         .saturating_add(area.width.saturating_sub(modal_w) / 2);
@@ -1470,6 +1484,23 @@ fn render_modal_overlay(
             " Skills ({}) — Space/click toggle global | Esc close ",
             state.skill_rows.len()
         ),
+        OverlayMode::Changes => {
+            let count = flatten_change_items(&state.change_groups).len();
+            format!(" Git Changes ({count}) — s stage | u unstage | r refresh | :commit <msg> ")
+        }
+        OverlayMode::Tasks => {
+            let total_mem: u64 = state.sessions.iter().filter_map(|s| s.memory_bytes).sum();
+            let mem_tag = if total_mem > 0 {
+                format!(" | RAM: {}", format_bytes_human(total_mem))
+            } else {
+                String::new()
+            };
+            format!(
+                " Tasks / lowmem ({}){} — Enter Focus | x Stop | Esc close ",
+                state.sessions.len(),
+                mem_tag
+            )
+        }
         OverlayMode::Help => " Poimen Help & Shortcuts (?) — Esc close ".to_string(),
         OverlayMode::None => return,
     };
@@ -1512,7 +1543,7 @@ fn render_modal_overlay(
     let mut header_spans = Vec::new();
     let mut cx = inner.x;
     let right = inner.x.saturating_add(inner.width);
-    let pills: [(&str, HitAction, bool); 5] = [
+    let pills: [(&str, HitAction, bool); 7] = [
         (
             "[Roles]",
             HitAction::OpenRolesOverlay,
@@ -1522,6 +1553,16 @@ fn render_modal_overlay(
             "[Skills]",
             HitAction::OpenSkillsOverlay,
             state.overlay == OverlayMode::Skills,
+        ),
+        (
+            "[Diff]",
+            HitAction::OpenChangesOverlay,
+            state.overlay == OverlayMode::Changes,
+        ),
+        (
+            "[Tasks]",
+            HitAction::OpenTasksOverlay,
+            state.overlay == OverlayMode::Tasks,
         ),
         (
             "[? Help]",
@@ -1646,21 +1687,30 @@ fn render_modal_overlay(
                 lines.push(Line::from(Span::styled(row_text, st)));
             }
         }
+        OverlayMode::Changes => {
+            render_changes_modal_body(frame, body_area, state, palette, ascii, regions);
+            return;
+        }
+        OverlayMode::Tasks => {
+            render_tasks_modal_body(frame, body_area, state, palette, ascii, regions);
+            return;
+        }
         OverlayMode::Help => {
             let help_rows = [
-                "PTY Escape Hatch (Contract 10 §3.5):",
+                "PTY Escape Hatch (Contract 10 §3.5) & Read-Only Lock (06.8/06.10):",
                 "  Ctrl-\\               Exit PTY focus to NAV (keeps Esc & Ctrl-C for vim/k9s)",
                 "  :send-sigquit        Send literal Ctrl-\\ (0x1c) to the focused PTY process",
+                "  Ctrl-b l / Space a l Toggle Read-Only observation lock [RO] (:ro / :intervene)",
                 "Prefix (Ctrl-b) & Tabs:",
                 "  Ctrl-b W / t / v / s New workspace / tab / vertical split / horizontal split",
                 "  Ctrl-b [ / ] / 1..9  Switch tabs | Ctrl-b ! jump to blocked agent | Ctrl-b :",
-                "NAV & LazyVim <Space> Leader:",
-                "  j/k/h/l/a / filter   Neo-tree explorer | R Roles | S Skills | ? Help",
-                "  Space r s / r n / r l  :spawn / :role new / Roles overlay",
-                "  Space s n / s a / s l  :skill new (opens $EDITOR) / :skill add / Skills",
+                "NAV Modals & LazyVim <Space> Leader:",
+                "  R Roles | S Skills | G Git Changes/Diff | T Tasks/lowmem | ? Help",
+                "  Space r s/n/l  :spawn / :role new / Roles | Space s n/a/l  Skills",
+                "  Space g d      Git Changes/Diff (s stage, u unstage, :commit <msg>)",
+                "  Space l        Tasks / lowmem table (PID, RAM, state, [RO], Stop)",
                 "Command Palette (:):",
-                "  :spawn <role> [task] | :role new <name> [vendor] | :role add-skill <r> <s>",
-                "  :skill new <name> [desc] | :skill add <s> <r> | :skill global <s> | :q",
+                "  :spawn <role> | :role new | :skill new | :diff | :commit <msg> | :tasks | :q",
             ];
             for row in help_rows {
                 lines.push(Line::from(row));
@@ -1669,6 +1719,256 @@ fn render_modal_overlay(
         OverlayMode::None => {}
     }
     frame.render_widget(Paragraph::new(lines), body_area);
+}
+
+fn render_changes_modal_body(
+    frame: &mut Frame<'_>,
+    area: Rect,
+    state: &ViewState,
+    palette: &Palette,
+    ascii: bool,
+    regions: &mut Vec<HitRegion>,
+) {
+    let split_horiz = area.width >= 96;
+    let chunks = if split_horiz {
+        Layout::default()
+            .direction(Direction::Horizontal)
+            .constraints([Constraint::Percentage(42), Constraint::Percentage(58)])
+            .split(area)
+    } else {
+        Layout::default()
+            .direction(Direction::Vertical)
+            .constraints([Constraint::Percentage(45), Constraint::Percentage(55)])
+            .split(area)
+    };
+
+    let list_area = chunks[0];
+    let diff_area = chunks[1];
+
+    let mut list_lines: Vec<Line<'_>> = Vec::new();
+    let mut flat_idx: usize = 0;
+    let mut row_y: u16 = 0;
+    if state.change_groups.is_empty() {
+        list_lines.push(Line::from(" (not inside a git repository)"));
+    } else {
+        for grp in &state.change_groups {
+            if row_y >= list_area.height {
+                break;
+            }
+            let detached = if grp.detached_head { " [detached]" } else { "" };
+            let wt_dir = grp
+                .worktree_path
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or(".");
+            let hdr = format!(
+                "{} / {} ({}{detached}) [{}]",
+                grp.repo_name,
+                wt_dir,
+                grp.branch,
+                grp.items.len()
+            );
+            let hdr_style = if ascii {
+                Style::default().add_modifier(Modifier::BOLD)
+            } else {
+                Style::default()
+                    .fg(palette.accent_nav)
+                    .add_modifier(Modifier::BOLD)
+            };
+            list_lines.push(Line::from(Span::styled(hdr, hdr_style)));
+            row_y += 1;
+
+            if grp.items.is_empty() && row_y < list_area.height {
+                list_lines.push(Line::from("   (clean worktree)"));
+                row_y += 1;
+                continue;
+            }
+            for item in &grp.items {
+                if row_y >= list_area.height {
+                    break;
+                }
+                let selected = flat_idx == state.overlay_selected;
+                let marker = if selected { ">" } else { " " };
+                let bin_tag = if item.binary { " [bin]" } else { "" };
+                let row_text = format!(
+                    " {marker}[{}] {:<9} {}{bin_tag}",
+                    item.status_letter,
+                    item.section.short_tag(),
+                    item.path
+                );
+                let st = if selected {
+                    if ascii {
+                        Style::default().add_modifier(Modifier::BOLD | Modifier::REVERSED)
+                    } else {
+                        Style::default()
+                            .bg(palette.selection_bg)
+                            .fg(palette.selection_fg)
+                            .add_modifier(Modifier::BOLD)
+                    }
+                } else if !ascii && item.status_letter == '!' {
+                    Style::default().fg(Color::Red).add_modifier(Modifier::BOLD)
+                } else {
+                    Style::default()
+                };
+                regions.push(HitRegion {
+                    rect: Rect::new(list_area.x, list_area.y + row_y, list_area.width, 1),
+                    action: HitAction::SelectChangeIndex(flat_idx),
+                });
+                list_lines.push(Line::from(Span::styled(row_text, st)));
+                row_y += 1;
+                flat_idx += 1;
+            }
+        }
+    }
+    frame.render_widget(Paragraph::new(list_lines), list_area);
+
+    let mut diff_lines: Vec<Line<'_>> = Vec::new();
+    if state.selected_diff_lines.is_empty() {
+        diff_lines.push(Line::from(" Select a changed file to view unified diff."));
+    } else {
+        for raw in state
+            .selected_diff_lines
+            .iter()
+            .take(diff_area.height as usize)
+        {
+            let st = if ascii {
+                Style::default()
+            } else if raw.starts_with('+') && !raw.starts_with("+++") {
+                Style::default().fg(Color::Green)
+            } else if raw.starts_with('-') && !raw.starts_with("---") {
+                Style::default().fg(Color::Red)
+            } else if raw.starts_with("@@") {
+                Style::default()
+                    .fg(Color::Cyan)
+                    .add_modifier(Modifier::BOLD)
+            } else {
+                Style::default()
+            };
+            diff_lines.push(Line::from(Span::styled(raw.as_str(), st)));
+        }
+    }
+    let diff_block = Block::default()
+        .borders(if split_horiz {
+            Borders::LEFT
+        } else {
+            Borders::TOP
+        })
+        .border_set(active_border_set(state))
+        .title(" Unified Diff ");
+    frame.render_widget(Paragraph::new(diff_lines).block(diff_block), diff_area);
+}
+
+fn render_tasks_modal_body(
+    frame: &mut Frame<'_>,
+    area: Rect,
+    state: &ViewState,
+    palette: &Palette,
+    ascii: bool,
+    regions: &mut Vec<HitRegion>,
+) {
+    let mut lines: Vec<Line<'_>> = Vec::new();
+    let hdr = format!(
+        " {:<3} {:<6} {:<16} {:<6} {:<8} {:<7} {:<2} ACTION",
+        "SID", "PID", "AGENT/ROLE", "LOC", "RAM", "STATE", "LK"
+    );
+    lines.push(Line::from(Span::styled(
+        hdr,
+        Style::default().add_modifier(Modifier::BOLD),
+    )));
+
+    for (idx, s) in state.sessions.iter().enumerate() {
+        let y_off = (idx + 1) as u16;
+        if y_off >= area.height {
+            break;
+        }
+        let selected = idx == state.overlay_selected;
+        let marker = if selected { ">" } else { " " };
+        let pid = s
+            .child_pid
+            .map(|p| p.to_string())
+            .unwrap_or_else(|| "-".to_string());
+        let who = match (&s.agent_name, &s.agent_role) {
+            (Some(a), Some(r)) => format!("@{a}[{r}]"),
+            (Some(a), None) => format!("@{a}"),
+            (None, _) => s.pane_id.clone().unwrap_or_else(|| "shell".to_string()),
+        };
+        let loc = match (s.workspace, s.tab) {
+            (Some(w), Some(t)) => format!("{w}:t{}", t.number()),
+            _ => "-".to_string(),
+        };
+        let ram = s
+            .memory_bytes
+            .map(format_bytes_human)
+            .unwrap_or_else(|| "-".to_string());
+        let lock = if state.read_only_panes.contains(&s.id) {
+            "RO"
+        } else {
+            "RW"
+        };
+        let row_prefix = format!(
+            "{marker}{:<3} {:<6} {:<16} {:<6} {:<8} {:<7} {:<2} ",
+            s.id,
+            truncate_chars(&pid, 6),
+            truncate_chars(&who, 16),
+            truncate_chars(&loc, 6),
+            truncate_chars(&ram, 8),
+            truncate_chars(s.activity.label(), 7),
+            lock
+        );
+        let focus_lbl = "[Focus]";
+        let stop_lbl = " [Stop]";
+        let base_st = if selected {
+            if ascii {
+                Style::default().add_modifier(Modifier::BOLD | Modifier::REVERSED)
+            } else {
+                Style::default()
+                    .bg(palette.selection_bg)
+                    .fg(palette.selection_fg)
+                    .add_modifier(Modifier::BOLD)
+            }
+        } else {
+            Style::default()
+        };
+        let stop_st = if ascii {
+            base_st
+        } else {
+            base_st.fg(Color::Red)
+        };
+
+        let row_y = area.y + y_off;
+        let prefix_w = row_prefix.chars().count() as u16;
+        let focus_w = focus_lbl.chars().count() as u16;
+        let stop_w = stop_lbl.chars().count() as u16;
+        let right = area.x.saturating_add(area.width);
+        let fx = area.x.saturating_add(prefix_w);
+        regions.push(HitRegion {
+            rect: Rect::new(area.x, row_y, (prefix_w + focus_w).min(area.width), 1),
+            action: HitAction::FocusTaskSession(s.id),
+        });
+        let sx = fx.saturating_add(focus_w);
+        if sx < right {
+            regions.push(HitRegion {
+                rect: Rect::new(sx, row_y, stop_w.min(right - sx), 1),
+                action: HitAction::StopTaskSession(s.id),
+            });
+        }
+        lines.push(Line::from(vec![
+            Span::styled(row_prefix, base_st),
+            Span::styled(focus_lbl, base_st),
+            Span::styled(stop_lbl, stop_st),
+        ]));
+    }
+    frame.render_widget(Paragraph::new(lines), area);
+}
+
+fn truncate_chars(s: &str, max: usize) -> String {
+    if s.chars().count() <= max {
+        s.to_string()
+    } else {
+        let mut out: String = s.chars().take(max.saturating_sub(1)).collect();
+        out.push('~');
+        out
+    }
 }
 
 fn short_state(s: &StateInfo) -> String {

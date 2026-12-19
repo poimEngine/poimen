@@ -4,6 +4,7 @@ pub mod activity;
 mod backend;
 pub mod commands;
 pub mod focus;
+pub mod git_changes;
 pub mod layout;
 pub mod mouse;
 pub mod split;

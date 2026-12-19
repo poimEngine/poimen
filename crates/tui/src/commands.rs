@@ -39,6 +39,11 @@ pub enum PaletteCommand {
     SendCtrlBackslash,
     ToggleReadOnly,
     Intervene,
+    OpenChangesOverlay,
+    GitCommit {
+        message: String,
+    },
+    OpenTasksOverlay,
     JumpNextAttention,
     ToggleZoom,
     ToggleSidebar,
@@ -181,6 +186,16 @@ pub fn parse_command(raw: &str) -> Result<PaletteCommand, String> {
         "send-sigquit" | "sigquit" | "send-ctrl-backslash" => Ok(PaletteCommand::SendCtrlBackslash),
         "ro" | "readonly" | "lock" => Ok(PaletteCommand::ToggleReadOnly),
         "intervene" | "rw" | "unlock" => Ok(PaletteCommand::Intervene),
+        "diff" | "changes" | "git" | "gs" => Ok(PaletteCommand::OpenChangesOverlay),
+        "commit" => {
+            if parts.len() < 2 {
+                return Err("usage: :commit <message>".to_string());
+            }
+            Ok(PaletteCommand::GitCommit {
+                message: parts[1..].join(" "),
+            })
+        }
+        "tasks" | "top" | "lowmem" | "ps" => Ok(PaletteCommand::OpenTasksOverlay),
         "nb" | "next-blocked" | "attention" => Ok(PaletteCommand::JumpNextAttention),
         "zoom" | "z" => Ok(PaletteCommand::ToggleZoom),
         "neotree" | "explorer" | "tree" | "sidebar" => Ok(PaletteCommand::ToggleSidebar),
