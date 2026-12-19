@@ -46,10 +46,12 @@ COMMANDS:
   agent <start|list|prompt|wait|read|send|inbox|ack|register-wait|resolve-wait|cancel-wait|waits>
                                Scriptable JSON agent control and inter-agent bus commands
   vendor <list>                List built-in and configured agent CLI vendors
-  role <list|show|create|add-skill|remove-skill|delete>
+  role <list|show|create|add-skill|remove-skill|delete|export|import>
                                Manage built-in and custom agent roles
   skill <list|show|create|attach|global|disable|reset|explain>
                                Manage 3-tier agent skills (project > user > built-in)
+  machine <list>               List local and configured private WireGuard machines
+  pattern <list|show>          List and inspect built-in and custom multi-role patterns
   spawn <ROLE> [TASK...]       Launch a role-based agent (vendor fallback, worktree & skills bundle)
   config <init|path|show|check|explain>
                                Manage and validate user configuration (~/.config/poimen/config.toml)
@@ -193,6 +195,8 @@ where
         "vendor" => roles_cli::run_vendor(&rest),
         "role" => roles_cli::run_role(&rest),
         "skill" => roles_cli::run_skill(&rest),
+        "machine" => roles_cli::run_machine(&rest),
+        "pattern" => roles_cli::run_pattern(&rest),
         "spawn" => {
             let (runtime, rest) =
                 extract_runtime_dir(runtime_override, rest).map_err(|m| CliError::Usage {

@@ -7,9 +7,10 @@ use poimen_config::{
     Config, PermissionCeiling, RoleResourceTier, RoleSpec, SkillDoc, config_root,
     create_skill_file, delete_role_in_toml, effective_skills_for_role, export_role_toml,
     is_command_on_path, load as load_config, load_skill_catalog, mutate_role_skill_in_toml,
-    mutate_skills_list_in_toml, parse_imported_roles_toml, project_skills_dir,
-    reset_or_delete_skill_dir, resolve_vendor_for_role, upsert_role_in_toml, user_file,
-    user_skills_dir, validate_roles_and_vendors, validate_slug, write_session_skills_bundle,
+    mutate_skills_list_in_toml, parse_imported_roles_toml, probe_machine_presence,
+    project_skills_dir, render_pattern_ascii_tree, reset_or_delete_skill_dir,
+    resolve_vendor_for_role, upsert_role_in_toml, user_file, user_skills_dir,
+    validate_roles_and_vendors, validate_slug, write_session_skills_bundle,
 };
 use poimen_daemon::{current_uid, read_meta, session_dir};
 use poimen_domain::topology::WorkspaceId;
@@ -114,6 +115,88 @@ pub fn run_vendor(args: &[String]) -> Result<(), CliError> {
         .collect();
     print_json(&json!({ "ok": true, "vendors": vendors }));
     Ok(())
+}
+
+pub fn run_machine(args: &[String]) -> Result<(), CliError> {
+    let sub = args.first().map(String::as_str).unwrap_or("");
+    if sub != "list" {
+        return Err(usage("usage: poimen machine list"));
+    }
+    let env = load_env()?;
+    let mut machines = vec![json!({
+        "name": "local",
+        "address": "127.0.0.1",
+        "role": "hub",
+        "presence": "[online]",
+        "local": true,
+    })];
+    for m in env.config.machines.values() {
+        let presence = probe_machine_presence(m, 120);
+        machines.push(json!({
+            "name": m.name,
+            "address": m.address,
+            "port": m.port,
+            "role": m.role.as_str(),
+            "user": m.user,
+            "wireguard_iface": m.wireguard_iface,
+            "presence": presence.badge(),
+            "local": false,
+        }));
+    }
+    print_json(&json!({ "ok": true, "machines": machines }));
+    Ok(())
+}
+
+pub fn run_pattern(args: &[String]) -> Result<(), CliError> {
+    let Some(sub) = args.first().map(String::as_str) else {
+        return Err(usage("usage: poimen pattern <list|show> [NAME]"));
+    };
+    let env = load_env()?;
+    match sub {
+        "list" => {
+            let list: Vec<Value> = env
+                .config
+                .patterns
+                .values()
+                .map(|p| {
+                    json!({
+                        "name": p.name,
+                        "description": p.description,
+                        "roles": p.steps.iter().map(|s| s.role.as_str()).collect::<Vec<_>>(),
+                        "builtin": p.builtin,
+                    })
+                })
+                .collect();
+            print_json(&json!({ "ok": true, "patterns": list }));
+            Ok(())
+        }
+        "show" => {
+            let name = args
+                .get(1)
+                .ok_or_else(|| usage("usage: poimen pattern show <NAME>"))?;
+            let Some(p) = env.config.patterns.get(name) else {
+                return Err(runtime_err(
+                    "unknown_pattern",
+                    format!("unknown pattern {name:?}"),
+                ));
+            };
+            print_json(&json!({
+                "ok": true,
+                "pattern": {
+                    "name": p.name,
+                    "description": p.description,
+                    "builtin": p.builtin,
+                    "steps": p.steps.iter().map(|s| json!({
+                        "role": s.role,
+                        "task_hint": s.task_hint,
+                    })).collect::<Vec<_>>(),
+                    "ascii_tree": render_pattern_ascii_tree(p),
+                }
+            }));
+            Ok(())
+        }
+        other => Err(usage(format!("unknown pattern subcommand {other:?}"))),
+    }
 }
 
 pub fn run_role(args: &[String]) -> Result<(), CliError> {

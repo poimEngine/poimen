@@ -254,6 +254,8 @@ fn renders_changes_and_tasks_modals_with_clickable_regions_at_80x24_and_140x40()
             }],
         }],
         selected_diff_lines: vec!["@@ -1,1 +1,2 @@".into(), "+let ok = true;".into()],
+        machine_rows: Vec::new(),
+        pattern_rows: Vec::new(),
     };
 
     for (w, h, ascii) in [(80, 24, true), (140, 40, false)] {

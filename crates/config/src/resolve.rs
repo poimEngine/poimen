@@ -124,6 +124,13 @@ pub fn resolve_with_lua(
                     .into(),
             ));
         }
+        if !p.machines.is_empty() {
+            return Err(err(
+                "machines",
+                "project files cannot define remote machines; WireGuard hosts are trusted at user scope only"
+                    .into(),
+            ));
+        }
         if p.tui.is_set() {
             return Err(err(
                 "tui",

@@ -134,6 +134,8 @@ fn multi_workspace_state() -> (ViewState, WorkspaceId, WorkspaceId, TabId, TabId
         read_only_panes: Default::default(),
         change_groups: Vec::new(),
         selected_diff_lines: Vec::new(),
+        machine_rows: Vec::new(),
+        pattern_rows: Vec::new(),
     };
     (state, w1, w2, t1, t2, t3)
 }

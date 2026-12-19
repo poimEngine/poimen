@@ -44,6 +44,12 @@ pub enum PaletteCommand {
         message: String,
     },
     OpenTasksOverlay,
+    OpenMachinesOverlay,
+    OpenPatternsOverlay,
+    RunPattern {
+        name: String,
+        task: Option<String>,
+    },
     JumpNextAttention,
     ToggleZoom,
     ToggleSidebar,
@@ -196,6 +202,28 @@ pub fn parse_command(raw: &str) -> Result<PaletteCommand, String> {
             })
         }
         "tasks" | "top" | "lowmem" | "ps" => Ok(PaletteCommand::OpenTasksOverlay),
+        "hosts" | "machines" | "wg" => Ok(PaletteCommand::OpenMachinesOverlay),
+        "patterns" => Ok(PaletteCommand::OpenPatternsOverlay),
+        "pattern" => match parts.get(1).copied() {
+            None | Some("list" | "ls") => Ok(PaletteCommand::OpenPatternsOverlay),
+            Some("run" | "start") => {
+                let Some(&name) = parts.get(2) else {
+                    return Err("usage: :pattern run <name> [task...]".to_string());
+                };
+                let task = if parts.len() > 3 {
+                    Some(parts[3..].join(" "))
+                } else {
+                    None
+                };
+                Ok(PaletteCommand::RunPattern {
+                    name: name.to_string(),
+                    task,
+                })
+            }
+            Some(other) => Err(format!(
+                "unknown pattern command {other:?} (try :pattern list | :pattern run <name> [task])"
+            )),
+        },
         "nb" | "next-blocked" | "attention" => Ok(PaletteCommand::JumpNextAttention),
         "zoom" | "z" => Ok(PaletteCommand::ToggleZoom),
         "neotree" | "explorer" | "tree" | "sidebar" => Ok(PaletteCommand::ToggleSidebar),
