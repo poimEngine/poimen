@@ -176,6 +176,7 @@ fn handle_client(shared: Arc<Shared>, mut conn: UnixStream, client_id: ClientId)
                 workspace,
                 tab,
                 request_id,
+                extra_env,
             } => handle_create(
                 &shared,
                 &program,
@@ -184,6 +185,7 @@ fn handle_client(shared: Arc<Shared>, mut conn: UnixStream, client_id: ClientId)
                 workspace,
                 tab,
                 request_id.as_deref(),
+                &extra_env,
             ),
             RequestBody::List => handle_list(&shared),
             RequestBody::Inspect { session } => handle_inspect(&shared, session),
@@ -236,6 +238,9 @@ fn handle_client(shared: Arc<Shared>, mut conn: UnixStream, client_id: ClientId)
                 workspace,
                 pane,
                 provider,
+                role,
+                model,
+                worktree_path,
             } => handle_register_agent(
                 &shared,
                 &name,
@@ -243,6 +248,9 @@ fn handle_client(shared: Arc<Shared>, mut conn: UnixStream, client_id: ClientId)
                 workspace,
                 pane,
                 provider.as_deref(),
+                role.as_deref(),
+                model.as_deref(),
+                worktree_path.as_deref(),
             ),
             RequestBody::ListAgents { workspace } => handle_list_agents(&shared, workspace),
             RequestBody::CreateWorkspace => handle_create_workspace(&shared),
@@ -260,6 +268,7 @@ fn handle_client(shared: Arc<Shared>, mut conn: UnixStream, client_id: ClientId)
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn handle_create(
     shared: &Shared,
     program: &str,
@@ -268,6 +277,7 @@ fn handle_create(
     workspace: Option<WorkspaceId>,
     tab: Option<TabId>,
     request_id: Option<&str>,
+    extra_env: &BTreeMap<String, String>,
 ) -> ResponseBody {
     if program.trim().is_empty() {
         return err(ErrorCode::InvalidRequest, "program must not be empty");
@@ -380,6 +390,7 @@ fn handle_create(
         program,
         args,
         cwd,
+        extra_env,
     ) {
         Ok(meta) => {
             if let Some(rid) = request_id {
@@ -742,6 +753,7 @@ fn handle_list_waits(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn handle_register_agent(
     shared: &Shared,
     name: &str,
@@ -749,6 +761,9 @@ fn handle_register_agent(
     workspace: WorkspaceId,
     pane: PaneId,
     provider: Option<&str>,
+    role: Option<&str>,
+    model: Option<&str>,
+    worktree_path: Option<&str>,
 ) -> ResponseBody {
     let trimmed = name.trim();
     if trimmed.is_empty()
@@ -768,7 +783,16 @@ fn handle_register_agent(
             format!("pane {pane} does not belong to workspace {workspace}"),
         );
     }
-    match lock(&shared.store).register_agent(trimmed, session, workspace, pane, provider) {
+    match lock(&shared.store).register_agent(
+        trimmed,
+        session,
+        workspace,
+        pane,
+        provider,
+        role,
+        model,
+        worktree_path,
+    ) {
         Ok(agent) => ResponseBody::AgentRegistered { agent },
         Err(RegisterAgentError::DuplicateName) => err(
             ErrorCode::InvalidRequest,

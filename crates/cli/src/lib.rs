@@ -50,6 +50,7 @@ COMMANDS:
                                Manage built-in and custom agent roles
   skill <list|show|create|attach|global|disable|reset|explain>
                                Manage 3-tier agent skills (project > user > built-in)
+  spawn <ROLE> [TASK...]       Launch a role-based agent (vendor fallback, worktree & skills bundle)
   config <init|path|show|check|explain>
                                Manage and validate user configuration (~/.config/poimen/config.toml)
   holder --session <ID> --dir <DIR> [--cwd <DIR>] [--rows N] [--cols N] -- <CMD> [ARGS...]
@@ -192,6 +193,14 @@ where
         "vendor" => roles_cli::run_vendor(&rest),
         "role" => roles_cli::run_role(&rest),
         "skill" => roles_cli::run_skill(&rest),
+        "spawn" => {
+            let (runtime, rest) =
+                extract_runtime_dir(runtime_override, rest).map_err(|m| CliError::Usage {
+                    json: true,
+                    message: m,
+                })?;
+            roles_cli::run_spawn(&runtime, &rest)
+        }
         "config" => run_config(&rest).map_err(CliError::Message),
         other => Err(CliError::Usage {
             json: false,
@@ -286,6 +295,8 @@ fn run_holder(args: &[String]) -> Result<(), String> {
     let mut rows: u16 = 24;
     let mut cols: u16 = 80;
     let mut linger_ms: u64 = 2000;
+    let mut extra_env: std::collections::BTreeMap<String, String> =
+        std::collections::BTreeMap::new();
     let mut cmd_slice: &[String] = &[];
 
     let mut i = 0;
@@ -374,6 +385,16 @@ fn run_holder(args: &[String]) -> Result<(), String> {
                     .map_err(|_| format!("invalid --linger-ms value {v:?}"))?;
                 i += 2;
             }
+            "--env" => {
+                let v = args
+                    .get(i + 1)
+                    .ok_or_else(|| "--env requires KEY=VALUE".to_string())?;
+                let (k, val) = v
+                    .split_once('=')
+                    .ok_or_else(|| format!("invalid --env {v:?} (expected KEY=VALUE)"))?;
+                extra_env.insert(k.to_string(), val.to_string());
+                i += 2;
+            }
             "--" => {
                 cmd_slice = &args[i + 1..];
                 break;
@@ -410,6 +431,7 @@ fn run_holder(args: &[String]) -> Result<(), String> {
         size: Size { rows, cols },
         linger: Duration::from_millis(linger_ms),
         context,
+        extra_env,
     })
     .map_err(|e| format!("holder error: {e}"))
 }
@@ -472,6 +494,7 @@ fn run_start(runtime_dir: &Path, args: &[String]) -> Result<(), String> {
         workspace,
         tab,
         request_id: None,
+        extra_env: Default::default(),
     })? {
         ResponseBody::Created { info } => {
             let pid_str = read_meta(&session_dir(runtime_dir, info.id))

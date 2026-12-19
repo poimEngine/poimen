@@ -104,11 +104,18 @@ impl Store {
                  session_id    TEXT NOT NULL,
                  pane_id       TEXT NOT NULL,
                  provider      TEXT,
+                 role          TEXT,
+                 model         TEXT,
+                 worktree_path TEXT,
                  created_at_ms INTEGER NOT NULL,
                  PRIMARY KEY (workspace, name)
              );",
         )
         .map_err(db_err)?;
+        // Idempotent schema migration for pre-existing state.db files.
+        for col in ["role", "model", "worktree_path"] {
+            let _ = conn.execute(&format!("ALTER TABLE agents ADD COLUMN {col} TEXT"), []);
+        }
         Ok(Self { conn })
     }
 
@@ -555,6 +562,7 @@ impl Store {
         Ok(out)
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn register_agent(
         &self,
         name: &str,
@@ -562,17 +570,23 @@ impl Store {
         workspace: WorkspaceId,
         pane: PaneId,
         provider: Option<&str>,
+        role: Option<&str>,
+        model: Option<&str>,
+        worktree_path: Option<&str>,
     ) -> Result<AgentInfo, RegisterAgentError> {
         let ts = now_ms();
         let res = self.conn.execute(
-            "INSERT INTO agents (workspace, name, session_id, pane_id, provider, created_at_ms)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            "INSERT INTO agents (workspace, name, session_id, pane_id, provider, role, model, worktree_path, created_at_ms)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
             params![
                 workspace.to_string(),
                 name,
                 session.to_string(),
                 pane.to_string(),
                 provider,
+                role,
+                model,
+                worktree_path,
                 ts as i64
             ],
         );
@@ -583,6 +597,9 @@ impl Store {
                 workspace,
                 pane,
                 provider: provider.map(str::to_owned),
+                role: role.map(str::to_owned),
+                model: model.map(str::to_owned),
+                worktree_path: worktree_path.map(str::to_owned),
                 created_at_ms: ts,
             }),
             Err(rusqlite::Error::SqliteFailure(err, _))
@@ -596,34 +613,47 @@ impl Store {
 
     pub fn list_agents(&self, workspace: Option<WorkspaceId>) -> io::Result<Vec<AgentInfo>> {
         let mut out = Vec::new();
-        let mut collect =
-            |row: (String, String, String, String, Option<String>, i64)| -> io::Result<()> {
-                let (ws_raw, name, sid_raw, pane_raw, provider, ts) = row;
-                let workspace: WorkspaceId = ws_raw
-                    .parse()
-                    .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, format!("{e}")))?;
-                let session: SessionId = sid_raw
-                    .parse()
-                    .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, format!("{e:?}")))?;
-                let pane: PaneId = pane_raw
-                    .parse()
-                    .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, format!("{e}")))?;
-                out.push(AgentInfo {
-                    name,
-                    session,
-                    workspace,
-                    pane,
-                    provider,
-                    created_at_ms: ts as u64,
-                });
-                Ok(())
-            };
+        type AgentRow = (
+            String,
+            String,
+            String,
+            String,
+            Option<String>,
+            Option<String>,
+            Option<String>,
+            Option<String>,
+            i64,
+        );
+        let mut collect = |row: AgentRow| -> io::Result<()> {
+            let (ws_raw, name, sid_raw, pane_raw, provider, role, model, worktree_path, ts) = row;
+            let workspace: WorkspaceId = ws_raw
+                .parse()
+                .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, format!("{e}")))?;
+            let session: SessionId = sid_raw
+                .parse()
+                .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, format!("{e:?}")))?;
+            let pane: PaneId = pane_raw
+                .parse()
+                .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, format!("{e}")))?;
+            out.push(AgentInfo {
+                name,
+                session,
+                workspace,
+                pane,
+                provider,
+                role,
+                model,
+                worktree_path,
+                created_at_ms: ts as u64,
+            });
+            Ok(())
+        };
 
         if let Some(ws) = workspace {
             let mut stmt = self
                 .conn
                 .prepare(
-                    "SELECT workspace, name, session_id, pane_id, provider, created_at_ms
+                    "SELECT workspace, name, session_id, pane_id, provider, role, model, worktree_path, created_at_ms
                      FROM agents WHERE workspace = ?1 ORDER BY created_at_ms ASC, name ASC",
                 )
                 .map_err(db_err)?;
@@ -636,6 +666,9 @@ impl Store {
                         r.get(3)?,
                         r.get(4)?,
                         r.get(5)?,
+                        r.get(6)?,
+                        r.get(7)?,
+                        r.get(8)?,
                     ))
                 })
                 .map_err(db_err)?;
@@ -646,7 +679,7 @@ impl Store {
             let mut stmt = self
                 .conn
                 .prepare(
-                    "SELECT workspace, name, session_id, pane_id, provider, created_at_ms
+                    "SELECT workspace, name, session_id, pane_id, provider, role, model, worktree_path, created_at_ms
                      FROM agents ORDER BY workspace ASC, created_at_ms ASC, name ASC",
                 )
                 .map_err(db_err)?;
@@ -659,6 +692,9 @@ impl Store {
                         r.get(3)?,
                         r.get(4)?,
                         r.get(5)?,
+                        r.get(6)?,
+                        r.get(7)?,
+                        r.get(8)?,
                     ))
                 })
                 .map_err(db_err)?;

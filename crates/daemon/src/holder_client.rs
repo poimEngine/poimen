@@ -6,6 +6,7 @@ use poimen_protocol::holder::{
     HolderRequest, HolderRequestBody, HolderResponse, HolderResponseBody, HolderRole, HolderStatus,
 };
 use poimen_protocol::{ExitInfo, FrameError, SessionTopology, read_frame, write_frame};
+use std::collections::BTreeMap;
 use std::fs;
 use std::io;
 use std::os::unix::net::UnixStream;
@@ -314,6 +315,7 @@ pub fn spawn_holder(
     program: &str,
     args: &[String],
     cwd: Option<&str>,
+    extra_env: &BTreeMap<String, String>,
 ) -> io::Result<HolderMeta> {
     let mut full_args: Vec<String> = holder_args.to_vec();
     full_args.push("--session".to_string());
@@ -333,6 +335,10 @@ pub fn spawn_holder(
     if let Some(dir) = cwd {
         full_args.push("--cwd".to_string());
         full_args.push(dir.to_string());
+    }
+    for (k, v) in extra_env {
+        full_args.push("--env".to_string());
+        full_args.push(format!("{k}={v}"));
     }
     full_args.push("--".to_string());
     full_args.push(program.to_string());

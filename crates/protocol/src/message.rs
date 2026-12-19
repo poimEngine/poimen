@@ -1,6 +1,7 @@
 use poimen_domain::session::{ExitStatus, SessionId, State};
 use poimen_domain::topology::{MachineId, PaneId, TabId, WorkspaceId};
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 
 mod session_id {
     use super::SessionId;
@@ -95,6 +96,8 @@ pub enum RequestBody {
         tab: Option<TabId>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         request_id: Option<String>,
+        #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+        extra_env: BTreeMap<String, String>,
     },
     List,
     Inspect {
@@ -193,6 +196,12 @@ pub enum RequestBody {
         pane: PaneId,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         provider: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        role: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        model: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        worktree_path: Option<String>,
     },
     /// List registered named agents, optionally filtered by workspace.
     ListAgents {
@@ -352,6 +361,12 @@ pub struct AgentInfo {
     pub pane: PaneId,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub provider: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub role: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worktree_path: Option<String>,
     pub created_at_ms: u64,
 }
 

@@ -352,6 +352,7 @@ fn daemon_serves_local_protocol_v1_with_separate_holder_process() {
         workspace: None,
         tab: None,
         request_id: None,
+        extra_env: Default::default(),
     }) {
         ResponseBody::Created { info } => info,
         other => panic!("expected Created, got {other:?}"),

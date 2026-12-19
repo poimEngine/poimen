@@ -350,6 +350,11 @@ poimen skill reset code-review
 
 # Validación cruzada (roles, vendors y frontmatter YAML de SKILL.md)
 poimen config check
+
+# Lanzar agentes por rol (resuelve vendor/fallback, crea git worktree si role.worktree=true e inyecta POIMEN_SKILLS_DIR 0700/0600)
+poimen spawn coder "Implementa el endpoint /health con tests"
+poimen spawn reviewer --workspace w1
+poimen spawn tester --vendor claude --no-worktree --shell-fallback
 ```
 
 ---
@@ -399,6 +404,7 @@ chmod 600 ~/.config/poimen/config.toml ~/.config/poimen/init.lua 2>/dev/null || 
 
 | Fecha | Issues / PRs | Cambios reflejados en este manual |
 |---|---|---|
+| 2026-12-19 | Issue #121 (`poimen spawn <role> [task]`) | Comando `poimen spawn <ROLE> [TASK...]` con resolución automática de vendor (`fallback` + `must_differ_from`), creación automática de `git worktree` aislado cuando `role.worktree = true`, materialización de skills en directorio privado `0700`/`0600` (`POIMEN_ROLE`, `POIMEN_VENDOR`, `POIMEN_SKILLS_DIR`, `POIMEN_WORKTREE`) y persistencia de `role`/`model`/`worktree_path` en `state.db` y `poimen agent list`. |
 | 2026-12-19 | Issue #120 (Vendors, Roles y Skills core + CLI JSON) | 3 vendors integrados (`claude`/`codex`/`gemini`), 6 roles (`brain`/`coder`/`reviewer`/`tester`/`docs`/`architect` con `fallback`, `must_differ_from`, `worktree` y `resource_role` conectado a `lowmem`), 16 skills integrados en catálogo de 3 niveles (`project > user > built-in`), autodetección de lenguaje, validación en `poimen config check` y comandos CLI `poimen vendor|role|skill`. |
 | 2026-12-19 | Issue #118 (Botón `×` clickeable en tabs y panes) | Botón de cierre clickeable **`×`** (`x` en `--ascii`) en cada tab de la barra superior (`HitAction::CloseTab`) y **`[×]`** en la esquina superior derecha de cada pane (`HitAction::ClosePane`), deteniendo limpiamente solo las sesiones del tab/pane cerrado y reenfocando el siguiente tab/pane vivo. |
 | 2026-12-19 | Issue #116 (Workspaces, Tabs, Neo-tree y LazyVim) | API `CreateWorkspace`/`CreateTab` (`poimen workspace new`, `poimen tab new`), barra superior de Tabs independiente por workspace con layouts por tab, sidebar dividido en explorador Neo-tree (`Workspaces`) + panel en vivo `Agents` estilo Herdr (`working`/`blocked`/`idle`/`done`, badge `!N`), acordes `<Space>` estilo LazyVim, teclas Neo-tree (`j/k/h/l/a/v/s/W/t/H/L/1..9//`) y paleta de comandos `:` (`:ws new`, `:tabnew`, `:agent <name>`, `:vs`, `:sp`, `:nb`, `:zoom`, `:reload`, `:q`). |
