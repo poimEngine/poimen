@@ -1,6 +1,10 @@
 //! Schema version 1. The `raw` module holds the serde shapes; callers only see validated values.
 
 use crate::limits::MAX_HISTORY_BYTES;
+use crate::machines_patterns::{
+    MachineRole, MachineSpec, PatternSpec, PatternStep, builtin_patterns,
+    validate_private_wireguard_address,
+};
 use crate::roles::{
     PermissionCeiling, RoleResourceTier, RoleSpec, VendorSkillsMode, VendorSpec, builtin_roles,
     builtin_vendors,
@@ -30,6 +34,8 @@ pub struct Config {
     pub vendors: BTreeMap<String, VendorSpec>,
     pub roles: BTreeMap<String, RoleSpec>,
     pub skills: SkillsConfig,
+    pub machines: BTreeMap<String, MachineSpec>,
+    pub patterns: BTreeMap<String, PatternSpec>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -350,6 +356,10 @@ pub(crate) mod raw {
         pub roles: BTreeMap<String, RawRole>,
         #[serde(default)]
         pub skills: RawSkills,
+        #[serde(default)]
+        pub machines: BTreeMap<String, RawMachine>,
+        #[serde(default)]
+        pub patterns: BTreeMap<String, RawPattern>,
     }
 
     impl From<Root> for Patch {
@@ -365,6 +375,8 @@ pub(crate) mod raw {
                 vendors: r.vendors,
                 roles: r.roles,
                 skills: r.skills,
+                machines: r.machines,
+                patterns: r.patterns,
             }
         }
     }
@@ -393,6 +405,10 @@ pub(crate) mod raw {
         pub roles: BTreeMap<String, RawRole>,
         #[serde(default)]
         pub skills: RawSkills,
+        #[serde(default)]
+        pub machines: BTreeMap<String, RawMachine>,
+        #[serde(default)]
+        pub patterns: BTreeMap<String, RawPattern>,
     }
 
     #[derive(Deserialize, Default)]
@@ -504,6 +520,31 @@ pub(crate) mod raw {
         pub disabled: Option<Vec<String>>,
         pub auto_detect_language: Option<bool>,
     }
+
+    #[derive(Deserialize, Default)]
+    #[serde(deny_unknown_fields)]
+    pub struct RawMachine {
+        pub address: Option<String>,
+        pub port: Option<u16>,
+        pub role: Option<String>,
+        pub user: Option<String>,
+        pub wireguard_iface: Option<String>,
+        pub remote_poimen_bin: Option<String>,
+    }
+
+    #[derive(Deserialize, Default)]
+    #[serde(deny_unknown_fields)]
+    pub struct RawPatternStep {
+        pub role: String,
+        pub task_hint: Option<String>,
+    }
+
+    #[derive(Deserialize, Default)]
+    #[serde(deny_unknown_fields)]
+    pub struct RawPattern {
+        pub description: Option<String>,
+        pub steps: Option<Vec<RawPatternStep>>,
+    }
 }
 
 /// Only reads `schema_version`, so an unsupported version gets a clear error instead of unknown-key noise.
@@ -535,6 +576,8 @@ impl Default for Config {
             vendors: builtin_vendors(),
             roles: builtin_roles(),
             skills: SkillsConfig::default(),
+            machines: BTreeMap::new(),
+            patterns: builtin_patterns(),
         }
     }
 }
@@ -748,6 +791,8 @@ pub(crate) struct Partial {
     pub vendors: BTreeMap<String, PartialVendor>,
     pub roles: BTreeMap<String, PartialRole>,
     pub skills: PartialSkills,
+    pub machines: BTreeMap<String, MachineSpec>,
+    pub patterns: BTreeMap<String, PatternSpec>,
 }
 
 fn parse_opt_hex(
@@ -1032,6 +1077,76 @@ impl Partial {
             auto_detect_language: root.skills.auto_detect_language,
         };
 
+        let mut machines = BTreeMap::new();
+        for (name, rm) in root.machines {
+            validate_slug(&name).map_err(|m| err(Some("machines"), m))?;
+            let addr = rm.address.ok_or_else(|| {
+                err(
+                    Some(&format!("machines.{name}.address")),
+                    "address is required (private WireGuard IP)".into(),
+                )
+            })?;
+            validate_private_wireguard_address(&addr)
+                .map_err(|m| err(Some(&format!("machines.{name}.address")), m))?;
+            let port = rm.port.unwrap_or(22);
+            if port == 0 {
+                return Err(err(
+                    Some(&format!("machines.{name}.port")),
+                    "port must be in 1..=65535".into(),
+                ));
+            }
+            let role = match rm.role {
+                None => MachineRole::Spoke,
+                Some(ref s) => MachineRole::parse_str(s).ok_or_else(|| {
+                    err(
+                        Some(&format!("machines.{name}.role")),
+                        format!("unknown machine role {s:?}; expected \"hub\" or \"spoke\""),
+                    )
+                })?,
+            };
+            machines.insert(
+                name.clone(),
+                MachineSpec {
+                    name,
+                    address: addr,
+                    port,
+                    role,
+                    user: rm.user,
+                    wireguard_iface: rm.wireguard_iface,
+                    remote_poimen_bin: rm.remote_poimen_bin,
+                },
+            );
+        }
+
+        let mut patterns = BTreeMap::new();
+        for (name, rp) in root.patterns {
+            validate_slug(&name).map_err(|m| err(Some("patterns"), m))?;
+            let steps: Vec<PatternStep> = rp
+                .steps
+                .unwrap_or_default()
+                .into_iter()
+                .map(|s| PatternStep {
+                    role: s.role,
+                    task_hint: s.task_hint,
+                })
+                .collect();
+            if steps.is_empty() {
+                return Err(err(
+                    Some(&format!("patterns.{name}.steps")),
+                    "pattern must declare at least one role step".into(),
+                ));
+            }
+            patterns.insert(
+                name.clone(),
+                PatternSpec {
+                    name,
+                    description: rp.description.unwrap_or_default(),
+                    steps,
+                    builtin: false,
+                },
+            );
+        }
+
         Ok(Partial {
             default_shell_profile: root.session.default_shell_profile,
             max_concurrent: root.session.max_concurrent,
@@ -1047,6 +1162,8 @@ impl Partial {
             vendors,
             roles,
             skills,
+            machines,
+            patterns,
         })
     }
 
@@ -1229,6 +1346,12 @@ impl Partial {
         if other.skills.auto_detect_language.is_some() {
             self.skills.auto_detect_language = other.skills.auto_detect_language;
         }
+        for (k, v) in other.machines {
+            self.machines.insert(k, v);
+        }
+        for (k, v) in other.patterns {
+            self.patterns.insert(k, v);
+        }
         self
     }
 
@@ -1326,6 +1449,12 @@ impl Partial {
                 );
             }
         }
+        for (name, m) in self.machines {
+            base.machines.insert(name, m);
+        }
+        for (name, p) in self.patterns {
+            base.patterns.insert(name, p);
+        }
         let skills = SkillsConfig {
             global: self.skills.global.unwrap_or(base.skills.global),
             disabled: self.skills.disabled.unwrap_or(base.skills.disabled),
@@ -1411,6 +1540,8 @@ impl Partial {
             vendors: base.vendors,
             roles: base.roles,
             skills,
+            machines: base.machines,
+            patterns: base.patterns,
         }
     }
 }

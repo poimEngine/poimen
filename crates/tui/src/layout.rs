@@ -6,7 +6,10 @@ use crate::focus::FocusMode;
 use crate::git_changes::{WorktreeChangesGroup, flatten_change_items};
 use crate::split::PaneLayout;
 use crate::workspace_tree::{TreeRow, build_agents_panel, build_tab_bar, build_workspace_tree};
-use poimen_config::{BorderStyle, KeymapConfig, RgbColor, ThemeConfig, ThemePreset, TuiConfig};
+use poimen_config::{
+    BorderStyle, KeymapConfig, MachinePresence, PatternSpec, RgbColor, ThemeConfig, ThemePreset,
+    TuiConfig, render_pattern_ascii_tree,
+};
 use poimen_domain::session::SessionId;
 use poimen_domain::topology::{TabId, WorkspaceId};
 use poimen_protocol::holder::{
@@ -22,7 +25,8 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Clear, Paragraph};
 use std::collections::{BTreeMap, BTreeSet};
 
-/// Active interactive modal overlay (`R` Roles, `S` Skills, `G` Changes/Diff, `T` Tasks/lowmem, `?` Help/Shortcuts).
+/// Active interactive modal overlay (`R` Roles, `S` Skills, `G` Changes/Diff, `T` Tasks/lowmem,
+/// `M` Remote Machines/WireGuard, `P` Patterns, `?` Help/Shortcuts).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum OverlayMode {
     #[default]
@@ -31,7 +35,23 @@ pub enum OverlayMode {
     Skills,
     Changes,
     Tasks,
+    Machines,
+    Patterns,
     Help,
+}
+
+/// Summary row displayed in the interactive WireGuard Remote Machines overlay (`12`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MachineOverlayRow {
+    pub name: String,
+    pub address: String,
+    pub port: u16,
+    pub role: String,
+    pub user: Option<String>,
+    pub wireguard_iface: Option<String>,
+    pub remote_poimen_bin: String,
+    pub presence: MachinePresence,
+    pub is_local: bool,
 }
 
 /// Summary row displayed in the interactive Roles overlay.
@@ -112,6 +132,10 @@ pub struct ViewState {
     pub change_groups: Vec<WorktreeChangesGroup>,
     /// Unified diff lines for the currently selected file in `OverlayMode::Changes`.
     pub selected_diff_lines: Vec<String>,
+    /// Local + configured private WireGuard machines for `OverlayMode::Machines` (`12`).
+    pub machine_rows: Vec<MachineOverlayRow>,
+    /// Built-in + custom multi-role Patterns for `OverlayMode::Patterns` (`11 §8`).
+    pub pattern_rows: Vec<PatternSpec>,
 }
 
 impl ViewState {
@@ -257,6 +281,8 @@ pub enum HitAction {
     OpenSkillsOverlay,
     OpenChangesOverlay,
     OpenTasksOverlay,
+    OpenMachinesOverlay,
+    OpenPatternsOverlay,
     OpenHelpOverlay,
     CloseOverlay,
     SpawnRoleIndex(usize),
@@ -264,6 +290,8 @@ pub enum HitAction {
     SelectChangeIndex(usize),
     FocusTaskSession(SessionId),
     StopTaskSession(SessionId),
+    AttachMachineIndex(usize),
+    RunPatternIndex(usize),
     PrefillRoleNew,
     PrefillSkillNew,
     ReloadConfig,
@@ -656,13 +684,15 @@ fn render_tab_bar(
         cursor_x = cursor_x.saturating_add(1);
     }
 
-    let action_pills: [(&str, HitAction); 7] = [
+    let action_pills: [(&str, HitAction); 9] = [
         ("[+Tab]", HitAction::NewTab),
         ("[+WS]", HitAction::NewWorkspace),
         ("[Roles]", HitAction::OpenRolesOverlay),
         ("[Skills]", HitAction::OpenSkillsOverlay),
         ("[Diff]", HitAction::OpenChangesOverlay),
         ("[Tasks]", HitAction::OpenTasksOverlay),
+        ("[Hosts]", HitAction::OpenMachinesOverlay),
+        ("[Patterns]", HitAction::OpenPatternsOverlay),
         ("[?]", HitAction::OpenHelpOverlay),
     ];
     let pill_style = if ascii {
@@ -1501,6 +1531,14 @@ fn render_modal_overlay(
                 mem_tag
             )
         }
+        OverlayMode::Machines => format!(
+            " Remote Machines / WireGuard ({}) — Enter/click [Attach] | Esc close ",
+            state.machine_rows.len()
+        ),
+        OverlayMode::Patterns => format!(
+            " Multi-Role Patterns ({}) — Enter/click [Run] | Esc close ",
+            state.pattern_rows.len()
+        ),
         OverlayMode::Help => " Poimen Help & Shortcuts (?) — Esc close ".to_string(),
         OverlayMode::None => return,
     };
@@ -1543,7 +1581,7 @@ fn render_modal_overlay(
     let mut header_spans = Vec::new();
     let mut cx = inner.x;
     let right = inner.x.saturating_add(inner.width);
-    let pills: [(&str, HitAction, bool); 7] = [
+    let pills: [(&str, HitAction, bool); 9] = [
         (
             "[Roles]",
             HitAction::OpenRolesOverlay,
@@ -1565,12 +1603,22 @@ fn render_modal_overlay(
             state.overlay == OverlayMode::Tasks,
         ),
         (
-            "[? Help]",
+            "[Hosts]",
+            HitAction::OpenMachinesOverlay,
+            state.overlay == OverlayMode::Machines,
+        ),
+        (
+            "[Patterns]",
+            HitAction::OpenPatternsOverlay,
+            state.overlay == OverlayMode::Patterns,
+        ),
+        (
+            "[?]",
             HitAction::OpenHelpOverlay,
             state.overlay == OverlayMode::Help,
         ),
-        ("[+New Role]", HitAction::PrefillRoleNew, false),
-        ("[+New Skill]", HitAction::PrefillSkillNew, false),
+        ("[+Role]", HitAction::PrefillRoleNew, false),
+        ("[+Skill]", HitAction::PrefillSkillNew, false),
     ];
     for (label, action, active) in pills {
         let w = label.chars().count() as u16;
@@ -1695,22 +1743,28 @@ fn render_modal_overlay(
             render_tasks_modal_body(frame, body_area, state, palette, ascii, regions);
             return;
         }
+        OverlayMode::Machines => {
+            render_machines_modal_body(frame, body_area, state, palette, ascii, regions);
+            return;
+        }
+        OverlayMode::Patterns => {
+            render_patterns_modal_body(frame, body_area, state, palette, ascii, regions);
+            return;
+        }
         OverlayMode::Help => {
             let help_rows = [
-                "PTY Escape Hatch (Contract 10 §3.5) & Read-Only Lock (06.8/06.10):",
-                "  Ctrl-\\               Exit PTY focus to NAV (keeps Esc & Ctrl-C for vim/k9s)",
-                "  :send-sigquit        Send literal Ctrl-\\ (0x1c) to the focused PTY process",
-                "  Ctrl-b l / Space a l Toggle Read-Only observation lock [RO] (:ro / :intervene)",
-                "Prefix (Ctrl-b) & Tabs:",
-                "  Ctrl-b W / t / v / s New workspace / tab / vertical split / horizontal split",
-                "  Ctrl-b [ / ] / 1..9  Switch tabs | Ctrl-b ! jump to blocked agent | Ctrl-b :",
+                "PTY Escape Hatch (10 §3.5) & Read-Only Lock (06.8/06.10):",
+                "  Ctrl-\\               Exit PTY to NAV (keeps Esc & Ctrl-C for vim/k9s)",
+                "  :send-sigquit        Send literal Ctrl-\\ (0x1c) to focused PTY",
+                "  Ctrl-b l / Space a l Toggle Read-Only lock [RO] (:ro / :intervene)",
                 "NAV Modals & LazyVim <Space> Leader:",
-                "  R Roles | S Skills | G Git Changes/Diff | T Tasks/lowmem | ? Help",
-                "  Space r s/n/l  :spawn / :role new / Roles | Space s n/a/l  Skills",
-                "  Space g d      Git Changes/Diff (s stage, u unstage, :commit <msg>)",
-                "  Space l        Tasks / lowmem table (PID, RAM, state, [RO], Stop)",
+                "  R Roles | S Skills | G Git Diff | T Tasks | M Hosts (WG) | P Patterns | ? Help",
+                "  Space r s/n/l  Roles | Space s n/a/l Skills | Space g d Diff | Space l Tasks",
+                "  Space m        WireGuard Remote Machines (:hosts) — private VPN IPs only",
+                "  Space p        Multi-Role Patterns (:patterns / :pattern run <name> [task])",
                 "Command Palette (:):",
-                "  :spawn <role> | :role new | :skill new | :diff | :commit <msg> | :tasks | :q",
+                "  :spawn <role> | :role new | :skill new | :diff | :commit <msg> | :tasks",
+                "  :hosts | :pattern run feature-flow <task> | :ws new | :tabnew | :q",
             ];
             for row in help_rows {
                 lines.push(Line::from(row));
@@ -1959,6 +2013,136 @@ fn render_tasks_modal_body(
         ]));
     }
     frame.render_widget(Paragraph::new(lines), area);
+}
+
+fn render_machines_modal_body(
+    frame: &mut Frame<'_>,
+    area: Rect,
+    state: &ViewState,
+    palette: &Palette,
+    ascii: bool,
+    regions: &mut Vec<HitRegion>,
+) {
+    let mut lines: Vec<Line<'_>> = vec![Line::from(Span::styled(
+        format!(
+            " {:<12} {:<6} {:<16} {:<6} {:<10} ACTION",
+            "MACHINE", "ROLE", "WG ADDRESS", "IFACE", "PRESENCE"
+        ),
+        Style::default().add_modifier(Modifier::BOLD),
+    ))];
+    for (idx, m) in state.machine_rows.iter().enumerate() {
+        let y_off = (idx + 1) as u16;
+        if y_off >= area.height {
+            break;
+        }
+        let selected = idx == state.overlay_selected;
+        let marker = if selected { ">" } else { " " };
+        let iface = m.wireguard_iface.as_deref().unwrap_or("-");
+        let action_lbl = if m.is_local { "[Local]" } else { "[Attach]" };
+        let row = format!(
+            "{marker}{:<12} {:<6} {:<16} {:<6} {:<10} {action_lbl}",
+            truncate_chars(&m.name, 12),
+            truncate_chars(&m.role, 6),
+            truncate_chars(&m.address, 16),
+            truncate_chars(iface, 6),
+            m.presence.badge(),
+        );
+        let st = if selected {
+            if ascii {
+                Style::default().add_modifier(Modifier::BOLD | Modifier::REVERSED)
+            } else {
+                Style::default()
+                    .bg(palette.selection_bg)
+                    .fg(palette.selection_fg)
+                    .add_modifier(Modifier::BOLD)
+            }
+        } else {
+            Style::default()
+        };
+        regions.push(HitRegion {
+            rect: Rect::new(area.x, area.y + y_off, area.width, 1),
+            action: HitAction::AttachMachineIndex(idx),
+        });
+        lines.push(Line::from(Span::styled(row, st)));
+    }
+    if (state.machine_rows.len() as u16 + 2) < area.height {
+        lines.push(Line::default());
+        lines.push(Line::from(
+            " Configure WireGuard peers under [machines.<name>] in ~/.config/poimen/config.toml (private VPN IPs only).",
+        ));
+    }
+    frame.render_widget(Paragraph::new(lines), area);
+}
+
+fn render_patterns_modal_body(
+    frame: &mut Frame<'_>,
+    area: Rect,
+    state: &ViewState,
+    palette: &Palette,
+    ascii: bool,
+    regions: &mut Vec<HitRegion>,
+) {
+    let split_horiz = area.width >= 96;
+    let chunks = if split_horiz {
+        Layout::default()
+            .direction(Direction::Horizontal)
+            .constraints([Constraint::Percentage(44), Constraint::Percentage(56)])
+            .split(area)
+    } else {
+        Layout::default()
+            .direction(Direction::Vertical)
+            .constraints([Constraint::Percentage(42), Constraint::Percentage(58)])
+            .split(area)
+    };
+    let list_area = chunks[0];
+    let tree_area = chunks[1];
+
+    let mut list_lines: Vec<Line<'_>> = Vec::new();
+    for (idx, p) in state.pattern_rows.iter().enumerate() {
+        if (idx as u16) >= list_area.height {
+            break;
+        }
+        let selected = idx == state.overlay_selected;
+        let marker = if selected { ">" } else { " " };
+        let chain: Vec<&str> = p.steps.iter().map(|s| s.role.as_str()).collect();
+        let row = format!("{marker} [Run] {:<15} {}", p.name, chain.join("->"));
+        let st = if selected {
+            if ascii {
+                Style::default().add_modifier(Modifier::BOLD | Modifier::REVERSED)
+            } else {
+                Style::default()
+                    .bg(palette.selection_bg)
+                    .fg(palette.selection_fg)
+                    .add_modifier(Modifier::BOLD)
+            }
+        } else {
+            Style::default()
+        };
+        regions.push(HitRegion {
+            rect: Rect::new(list_area.x, list_area.y + idx as u16, list_area.width, 1),
+            action: HitAction::RunPatternIndex(idx),
+        });
+        list_lines.push(Line::from(Span::styled(row, st)));
+    }
+    frame.render_widget(Paragraph::new(list_lines), list_area);
+
+    let tree_lines: Vec<Line<'_>> = state
+        .pattern_rows
+        .get(state.overlay_selected)
+        .map(render_pattern_ascii_tree)
+        .unwrap_or_else(|| vec![" (no patterns configured)".to_string()])
+        .into_iter()
+        .map(Line::from)
+        .collect();
+    let tree_block = Block::default()
+        .borders(if split_horiz {
+            Borders::LEFT
+        } else {
+            Borders::TOP
+        })
+        .border_set(active_border_set(state))
+        .title(" Delegation Tree (11 §8) ");
+    frame.render_widget(Paragraph::new(tree_lines).block(tree_block), tree_area);
 }
 
 fn truncate_chars(s: &str, max: usize) -> String {

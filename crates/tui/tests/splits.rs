@@ -177,6 +177,8 @@ fn multi_pane_layout_and_zoom_render_cleanly_at_80x24_and_140x40() {
         read_only_panes: Default::default(),
         change_groups: Vec::new(),
         selected_diff_lines: Vec::new(),
+        machine_rows: Vec::new(),
+        pattern_rows: Vec::new(),
     };
 
     for (w, h) in [(80, 24), (140, 40)] {

@@ -46,6 +46,8 @@ pub enum Action {
     OpenSkillsOverlay,
     OpenChangesOverlay,
     OpenTasksOverlay,
+    OpenMachinesOverlay,
+    OpenPatternsOverlay,
     OpenHelpOverlay,
     StopSession,
     SplitVertical,
@@ -266,6 +268,8 @@ impl InputRouter {
             KeyCode::Char('S') => return Action::OpenSkillsOverlay,
             KeyCode::Char('G') => return Action::OpenChangesOverlay,
             KeyCode::Char('T') => return Action::OpenTasksOverlay,
+            KeyCode::Char('M') => return Action::OpenMachinesOverlay,
+            KeyCode::Char('P') => return Action::OpenPatternsOverlay,
             KeyCode::Char('?') => return Action::OpenHelpOverlay,
             KeyCode::Char('H' | '[') => return Action::PrevTab,
             KeyCode::Char('L' | ']') => return Action::NextTab,
@@ -363,6 +367,14 @@ impl InputRouter {
             (" ", 'l') => {
                 self.leader_seq.clear();
                 Action::OpenTasksOverlay
+            }
+            (" ", 'm') => {
+                self.leader_seq.clear();
+                Action::OpenMachinesOverlay
+            }
+            (" ", 'p') => {
+                self.leader_seq.clear();
+                Action::OpenPatternsOverlay
             }
             (" g", 'd' | 's') => {
                 self.leader_seq.clear();

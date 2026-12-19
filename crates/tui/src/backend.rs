@@ -8,8 +8,8 @@ use crate::git_changes::{
     unstage_file,
 };
 use crate::layout::{
-    HitAction, LayoutMetrics, OverlayMode, RoleOverlayRow, SessionSummary, SkillOverlayRow,
-    ViewState, render_with_layout,
+    HitAction, LayoutMetrics, MachineOverlayRow, OverlayMode, RoleOverlayRow, SessionSummary,
+    SkillOverlayRow, ViewState, render_with_layout,
 };
 use crate::mouse::encode_pty_mouse;
 use crate::split::{PaneLayout, SplitAxis};
@@ -23,10 +23,11 @@ use crossterm::terminal::{
     EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode,
 };
 use poimen_config::{
-    Config, Current, PermissionCeiling, RoleResourceTier, RoleSpec, config_root, create_skill_file,
-    effective_skills_for_role, is_command_on_path, load_skill_catalog, mutate_role_skill_in_toml,
-    mutate_skills_list_in_toml, project_skills_dir, resolve_vendor_for_role, upsert_role_in_toml,
-    user_file, user_skills_dir, validate_slug, write_session_skills_bundle,
+    Config, Current, MachinePresence, PermissionCeiling, RoleResourceTier, RoleSpec, config_root,
+    create_skill_file, effective_skills_for_role, is_command_on_path, load_skill_catalog,
+    mutate_role_skill_in_toml, mutate_skills_list_in_toml, probe_machine_presence,
+    project_skills_dir, resolve_vendor_for_role, upsert_role_in_toml, user_file, user_skills_dir,
+    validate_slug, write_session_skills_bundle,
 };
 use poimen_daemon::{current_uid, read_meta, session_dir, socket_path};
 use poimen_domain::session::SessionId;
@@ -760,6 +761,8 @@ pub fn run_tui(runtime_dir: &Path, poimen_exe: &Path, ascii_only: bool) -> Resul
         read_only_panes: BTreeSet::new(),
         change_groups: Vec::new(),
         selected_diff_lines: Vec::new(),
+        machine_rows: Vec::new(),
+        pattern_rows: Vec::new(),
     };
     refresh_roles_and_skills_rows(&mut state, &initial_cfg, cfg_root.as_deref());
 
@@ -1004,6 +1007,19 @@ pub fn run_tui(runtime_dir: &Path, poimen_exe: &Path, ascii_only: bool) -> Resul
                                 state.overlay_selected = 0;
                                 None
                             }
+                            KeyCode::Char('M') => {
+                                refresh_machines_modal(&mut state, &active_cfg);
+                                state.overlay = OverlayMode::Machines;
+                                state.overlay_selected = 0;
+                                None
+                            }
+                            KeyCode::Char('P') => {
+                                state.pattern_rows =
+                                    active_cfg.patterns.values().cloned().collect();
+                                state.overlay = OverlayMode::Patterns;
+                                state.overlay_selected = 0;
+                                None
+                            }
                             KeyCode::Char('?') => {
                                 state.overlay = if state.overlay == OverlayMode::Help {
                                     OverlayMode::None
@@ -1020,6 +1036,8 @@ pub fn run_tui(runtime_dir: &Path, poimen_exe: &Path, ascii_only: bool) -> Resul
                                         flatten_change_items(&state.change_groups).len()
                                     }
                                     OverlayMode::Tasks => state.sessions.len(),
+                                    OverlayMode::Machines => state.machine_rows.len(),
+                                    OverlayMode::Patterns => state.pattern_rows.len(),
                                     _ => 0,
                                 };
                                 if len > 0 {
@@ -1038,6 +1056,8 @@ pub fn run_tui(runtime_dir: &Path, poimen_exe: &Path, ascii_only: bool) -> Resul
                                         flatten_change_items(&state.change_groups).len()
                                     }
                                     OverlayMode::Tasks => state.sessions.len(),
+                                    OverlayMode::Machines => state.machine_rows.len(),
+                                    OverlayMode::Patterns => state.pattern_rows.len(),
                                     _ => 0,
                                 };
                                 if len > 0 {
@@ -1103,6 +1123,41 @@ pub fn run_tui(runtime_dir: &Path, poimen_exe: &Path, ascii_only: bool) -> Resul
                                         &mut tracker,
                                     );
                                     router.focus = FocusMode::Pty;
+                                }
+                                None
+                            }
+                            KeyCode::Enter if state.overlay == OverlayMode::Machines => {
+                                if let Some(m) =
+                                    state.machine_rows.get(state.overlay_selected).cloned()
+                                {
+                                    state.overlay = OverlayMode::None;
+                                    attach_machine_in_tui(
+                                        &mut daemon,
+                                        &runtime_dir,
+                                        &mut state,
+                                        &mut tab_layouts,
+                                        &mut router,
+                                        &m,
+                                    );
+                                }
+                                None
+                            }
+                            KeyCode::Enter if state.overlay == OverlayMode::Patterns => {
+                                if let Some(p) =
+                                    state.pattern_rows.get(state.overlay_selected).cloned()
+                                {
+                                    state.overlay = OverlayMode::None;
+                                    run_pattern_in_tui(
+                                        &mut daemon,
+                                        &runtime_dir,
+                                        &mut state,
+                                        &mut tab_layouts,
+                                        &mut router,
+                                        &active_cfg,
+                                        cfg_root.as_deref(),
+                                        &p.name,
+                                        None,
+                                    );
                                 }
                                 None
                             }
@@ -1357,6 +1412,51 @@ pub fn run_tui(runtime_dir: &Path, poimen_exe: &Path, ascii_only: bool) -> Resul
                                     needs_draw = true;
                                     Some(Action::OpenTasksOverlay)
                                 }
+                                Some(HitAction::OpenMachinesOverlay) => {
+                                    needs_draw = true;
+                                    Some(Action::OpenMachinesOverlay)
+                                }
+                                Some(HitAction::OpenPatternsOverlay) => {
+                                    needs_draw = true;
+                                    Some(Action::OpenPatternsOverlay)
+                                }
+                                Some(HitAction::AttachMachineIndex(idx)) => {
+                                    if let Some(m) = state.machine_rows.get(idx).cloned() {
+                                        state.overlay = OverlayMode::None;
+                                        attach_machine_in_tui(
+                                            &mut daemon,
+                                            &runtime_dir,
+                                            &mut state,
+                                            &mut tab_layouts,
+                                            &mut router,
+                                            &m,
+                                        );
+                                        needs_draw = true;
+                                    }
+                                    None
+                                }
+                                Some(HitAction::RunPatternIndex(idx)) => {
+                                    let active_cfg = current_cfg
+                                        .as_ref()
+                                        .map(|c| c.get().config.clone())
+                                        .unwrap_or_default();
+                                    if let Some(p) = state.pattern_rows.get(idx).cloned() {
+                                        state.overlay = OverlayMode::None;
+                                        run_pattern_in_tui(
+                                            &mut daemon,
+                                            &runtime_dir,
+                                            &mut state,
+                                            &mut tab_layouts,
+                                            &mut router,
+                                            &active_cfg,
+                                            cfg_root.as_deref(),
+                                            &p.name,
+                                            None,
+                                        );
+                                        needs_draw = true;
+                                    }
+                                    None
+                                }
                                 Some(HitAction::SelectChangeIndex(idx)) => {
                                     state.overlay_selected = idx;
                                     refresh_selected_diff(&mut state);
@@ -1521,6 +1621,22 @@ pub fn run_tui(runtime_dir: &Path, poimen_exe: &Path, ascii_only: bool) -> Resul
                         Ok(PaletteCommand::OpenSkillsOverlay) => Action::OpenSkillsOverlay,
                         Ok(PaletteCommand::OpenChangesOverlay) => Action::OpenChangesOverlay,
                         Ok(PaletteCommand::OpenTasksOverlay) => Action::OpenTasksOverlay,
+                        Ok(PaletteCommand::OpenMachinesOverlay) => Action::OpenMachinesOverlay,
+                        Ok(PaletteCommand::OpenPatternsOverlay) => Action::OpenPatternsOverlay,
+                        Ok(PaletteCommand::RunPattern { name, task }) => {
+                            run_pattern_in_tui(
+                                &mut daemon,
+                                &runtime_dir,
+                                &mut state,
+                                &mut tab_layouts,
+                                &mut router,
+                                &active_cfg,
+                                cfg_root.as_deref(),
+                                &name,
+                                task.as_deref(),
+                            );
+                            Action::None
+                        }
                         Ok(PaletteCommand::GitCommit { message }) => {
                             let target_wt = flatten_change_items(&state.change_groups)
                                 .get(state.overlay_selected)
@@ -2137,6 +2253,24 @@ pub fn run_tui(runtime_dir: &Path, poimen_exe: &Path, ascii_only: bool) -> Resul
                             OverlayMode::Tasks
                         };
                     }
+                    Action::OpenMachinesOverlay => {
+                        if state.overlay == OverlayMode::Machines {
+                            state.overlay = OverlayMode::None;
+                        } else {
+                            refresh_machines_modal(&mut state, &active_cfg);
+                            state.overlay_selected = 0;
+                            state.overlay = OverlayMode::Machines;
+                        }
+                    }
+                    Action::OpenPatternsOverlay => {
+                        if state.overlay == OverlayMode::Patterns {
+                            state.overlay = OverlayMode::None;
+                        } else {
+                            state.pattern_rows = active_cfg.patterns.values().cloned().collect();
+                            state.overlay_selected = 0;
+                            state.overlay = OverlayMode::Patterns;
+                        }
+                    }
                     Action::OpenHelpOverlay => {
                         state.overlay = if state.overlay == OverlayMode::Help {
                             OverlayMode::None
@@ -2395,6 +2529,146 @@ fn forward_mouse_to_pane(
     let local_col = col - inner.x;
     let local_row = row - inner.y;
     encode_pty_mouse(kind, modifiers, local_col, local_row, screen.mouse_sgr)
+}
+
+fn refresh_machines_modal(state: &mut ViewState, cfg: &Config) {
+    let mut rows = vec![MachineOverlayRow {
+        name: "local".to_string(),
+        address: "127.0.0.1".to_string(),
+        port: 0,
+        role: "hub".to_string(),
+        user: None,
+        wireguard_iface: None,
+        remote_poimen_bin: "poimen".to_string(),
+        presence: MachinePresence::Online,
+        is_local: true,
+    }];
+    for m in cfg.machines.values() {
+        rows.push(MachineOverlayRow {
+            name: m.name.clone(),
+            address: m.address.clone(),
+            port: m.port,
+            role: m.role.as_str().to_string(),
+            user: m.user.clone(),
+            wireguard_iface: m.wireguard_iface.clone(),
+            remote_poimen_bin: m
+                .remote_poimen_bin
+                .clone()
+                .unwrap_or_else(|| "poimen".to_string()),
+            presence: probe_machine_presence(m, 120),
+            is_local: false,
+        });
+    }
+    state.machine_rows = rows;
+}
+
+fn attach_machine_in_tui(
+    daemon: &mut DaemonConn,
+    runtime_dir: &Path,
+    state: &mut ViewState,
+    tab_layouts: &mut BTreeMap<TabId, PaneLayout>,
+    router: &mut InputRouter,
+    m: &MachineOverlayRow,
+) {
+    if m.is_local {
+        state.status_message = Some("already connected to local engine".into());
+        return;
+    }
+    let Some(ws) = state
+        .active_workspace
+        .or_else(|| state.active_session().and_then(|s| s.workspace))
+    else {
+        state.status_message = Some("no active workspace".into());
+        return;
+    };
+    let tab = match daemon.call(RequestBody::CreateTab { workspace: ws }) {
+        Ok(ResponseBody::TabCreated { tab }) => tab,
+        Ok(ResponseBody::Error { code, message }) => {
+            state.status_message = Some(format!("create tab failed ({code:?}): {message}"));
+            return;
+        }
+        Ok(other) => {
+            state.status_message = Some(format!("unexpected tab reply: {other:?}"));
+            return;
+        }
+        Err(e) => {
+            state.status_message = Some(e);
+            return;
+        }
+    };
+    let target = match &m.user {
+        Some(u) if !u.is_empty() => format!("{u}@{}", m.address),
+        _ => m.address.clone(),
+    };
+    let mut ssh_args = vec!["-t".to_string()];
+    if m.port != 22 && m.port > 0 {
+        ssh_args.push("-p".to_string());
+        ssh_args.push(m.port.to_string());
+    }
+    ssh_args.push(target);
+    ssh_args.push(m.remote_poimen_bin.clone());
+    ssh_args.push("tui".to_string());
+
+    match create_command_session(daemon, "ssh".to_string(), ssh_args, Some(ws), Some(tab)) {
+        Ok((sid, _, _, _)) => {
+            if let Ok(fresh) = load_sessions(daemon, runtime_dir, &state.sessions) {
+                state.sessions = fresh;
+                switch_to_tab(state, tab_layouts, tab, Some(sid));
+                router.focus = FocusMode::Pty;
+                state.status_message = Some(format!(
+                    "connecting to {} ({}) over WireGuard",
+                    m.name, m.address
+                ));
+            }
+        }
+        Err(e) => state.status_message = Some(format!("remote attach failed: {e}")),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_pattern_in_tui(
+    daemon: &mut DaemonConn,
+    runtime_dir: &Path,
+    state: &mut ViewState,
+    tab_layouts: &mut BTreeMap<TabId, PaneLayout>,
+    router: &mut InputRouter,
+    cfg: &Config,
+    cfg_root: Option<&Path>,
+    pattern_name: &str,
+    task: Option<&str>,
+) {
+    let Some(pattern) = cfg.patterns.get(pattern_name) else {
+        state.status_message = Some(format!(
+            "unknown pattern {pattern_name:?} (press P for patterns)"
+        ));
+        return;
+    };
+    let mut spawned = Vec::new();
+    for step in &pattern.steps {
+        let step_task = match (task, step.task_hint.as_deref()) {
+            (Some(t), Some(h)) => Some(format!("{t} ({h})")),
+            (Some(t), None) => Some(t.to_string()),
+            (None, Some(h)) => Some(h.to_string()),
+            (None, None) => None,
+        };
+        spawn_role_in_tui(
+            daemon,
+            runtime_dir,
+            state,
+            tab_layouts,
+            router,
+            cfg,
+            cfg_root,
+            &step.role,
+            step_task.as_deref(),
+        );
+        spawned.push(step.role.clone());
+    }
+    state.status_message = Some(format!(
+        "launched pattern {:?}: {}",
+        pattern.name,
+        spawned.join(" -> ")
+    ));
 }
 
 fn refresh_changes_modal(state: &mut ViewState, reset_selection: bool) {

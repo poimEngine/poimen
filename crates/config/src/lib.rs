@@ -3,6 +3,7 @@
 pub mod limits;
 mod load;
 mod lua;
+pub mod machines_patterns;
 mod resolve;
 pub mod roles;
 mod schema;
@@ -14,6 +15,11 @@ pub use load::{
     write_default_user_lua,
 };
 pub use lua::default_lua_template;
+pub use machines_patterns::{
+    MachinePresence, MachineRole, MachineSpec, PatternSpec, PatternStep, builtin_patterns,
+    is_private_vpn_ip, probe_machine_presence, render_pattern_ascii_tree,
+    validate_private_wireguard_address,
+};
 pub use resolve::{Resolved, Source, resolve, resolve_with_lua};
 pub use roles::{
     PermissionCeiling, ResolvedVendor, RoleResourceTier, RoleSpec, VendorSkillsMode, VendorSpec,
