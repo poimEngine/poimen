@@ -2577,6 +2577,23 @@ fn refresh_machines_modal(state: &mut ViewState, cfg: &Config) {
     state.machine_rows = rows;
 }
 
+fn machine_ssh_args(m: &MachineOverlayRow) -> Vec<String> {
+    let mut args = vec!["-t".to_string()];
+    if m.port != 22 {
+        args.extend(["-p".into(), m.port.to_string()]);
+    }
+    if let Some(user) = &m.user {
+        args.extend(["-l".into(), user.clone()]);
+    }
+    args.extend([
+        "--".into(),
+        m.address.clone(),
+        m.remote_poimen_bin.clone(),
+        "tui".into(),
+    ]);
+    args
+}
+
 fn attach_machine_in_tui(
     daemon: &mut DaemonConn,
     runtime_dir: &Path,
@@ -2611,19 +2628,7 @@ fn attach_machine_in_tui(
             return;
         }
     };
-    let target = match &m.user {
-        Some(u) if !u.is_empty() => format!("{u}@{}", m.address),
-        _ => m.address.clone(),
-    };
-    let mut ssh_args = vec!["-t".to_string()];
-    if m.port != 22 && m.port > 0 {
-        ssh_args.push("-p".to_string());
-        ssh_args.push(m.port.to_string());
-    }
-    ssh_args.push(target);
-    ssh_args.push(m.remote_poimen_bin.clone());
-    ssh_args.push("tui".to_string());
-
+    let ssh_args = machine_ssh_args(m);
     match create_command_session(daemon, "ssh".to_string(), ssh_args, Some(ws), Some(tab)) {
         Ok((sid, _, _, _)) => {
             if let Ok(fresh) = load_sessions(daemon, runtime_dir, &state.sessions) {
@@ -3168,5 +3173,44 @@ fn open_file_in_editor_tab(
                 file_path.display()
             ));
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn ssh_options_end_before_the_private_address() {
+        let mut m = MachineOverlayRow {
+            name: "dev".into(),
+            address: "fd00::1".into(),
+            port: 2222,
+            role: "spoke".into(),
+            user: Some("ops.user".into()),
+            wireguard_iface: None,
+            remote_poimen_bin: "/opt/bin/poimen".into(),
+            presence: poimen_config::MachinePresence::Unknown,
+            is_local: false,
+        };
+        assert_eq!(
+            machine_ssh_args(&m),
+            [
+                "-t",
+                "-p",
+                "2222",
+                "-l",
+                "ops.user",
+                "--",
+                "fd00::1",
+                "/opt/bin/poimen",
+                "tui"
+            ]
+        );
+        m.port = 22;
+        m.user = None;
+        assert_eq!(
+            machine_ssh_args(&m),
+            ["-t", "--", "fd00::1", "/opt/bin/poimen", "tui"]
+        );
     }
 }
