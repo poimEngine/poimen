@@ -16,3 +16,6 @@ pub use transport::{
     OwnedSocket, current_uid, default_runtime_dir, ensure_owned_dir, session_dir, sessions_dir,
     socket_path,
 };
+
+/// Conditional resource projection failures.
+pub use store::ResourceError;

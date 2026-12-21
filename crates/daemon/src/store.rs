@@ -23,6 +23,9 @@ pub enum RequestOutcome {
     Ambiguous { session: SessionId, message: String },
 }
 
+mod resources;
+pub use resources::ResourceError;
+
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct RequestReconcileReport {
     pub recovered_completed: Vec<String>,
@@ -112,6 +115,8 @@ impl Store {
              );",
         )
         .map_err(db_err)?;
+        conn.execute_batch(include_str!("store/resources.sql"))
+            .map_err(db_err)?;
         // Idempotent schema migration for pre-existing state.db files.
         for col in ["role", "model", "worktree_path"] {
             let _ = conn.execute(&format!("ALTER TABLE agents ADD COLUMN {col} TEXT"), []);

@@ -47,6 +47,8 @@ POIMEN_RUNTIME_DIR=/tmp/poimen-prueba poimen list
 
 ---
 
+Para desarrollar controladores, consulta [cómo versionar recursos y resolver escrituras concurrentes](recursos-versionados.md).
+
 ## 3. Usar la TUI interactiva (`poimen tui`)
 
 ```bash
