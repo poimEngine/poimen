@@ -82,6 +82,7 @@ impl State {
 }
 
 struct Shared {
+    key: poimen_local::ListenerKey,
     state: Mutex<State>,
     pty: Mutex<Pty>,
     input: Mutex<crate::pty::Input>,
@@ -164,6 +165,7 @@ pub fn serve(cfg: Config) -> io::Result<()> {
     let sock = cfg.dir.join("holder.sock");
     let _ = fs::remove_file(&sock);
     let listener = UnixListener::bind(&sock)?;
+    let key = poimen_local::ListenerKey::publish(&sock)?;
     fs::set_permissions(&sock, fs::Permissions::from_mode(0o600))?;
     listener.set_nonblocking(true)?;
 
@@ -191,6 +193,7 @@ pub fn serve(cfg: Config) -> io::Result<()> {
     }
 
     let shared = Arc::new(Shared {
+        key,
         state: Mutex::new(State {
             ring: Vec::new(),
             ring_start: 0,
@@ -288,13 +291,16 @@ fn error(code: ErrorCode, message: impl Into<String>) -> HolderResponseBody {
 }
 
 fn handle(shared: Arc<Shared>, conn: UnixStream) {
+    let Ok(peer_sid) = poimen_local::peer_session(&conn, poimen_local::current_uid()) else {
+        return;
+    };
     let Ok(mut r) = conn.try_clone() else {
         return;
     };
     let w = Arc::new(Mutex::new(conn));
     let mut greeted = false;
     loop {
-        let req: HolderRequest = match read_frame(&mut r) {
+        let envelope: poimen_local::Envelope<HolderRequest> = match read_frame(&mut r) {
             Ok(r) => r,
             Err(FrameError::Json(e)) => {
                 let _ = reply(&w, 0, error(ErrorCode::InvalidRequest, e.to_string()));
@@ -310,6 +316,8 @@ fn handle(shared: Arc<Shared>, conn: UnixStream) {
             }
             Err(_) => return,
         };
+        let authenticated = shared.key.accepts(&envelope);
+        let req = envelope.request;
         let id = req.id;
         let body = match req.body {
             HolderRequestBody::Hello { versions, session } => match negotiate(&versions) {
@@ -321,6 +329,13 @@ fn handle(shared: Arc<Shared>, conn: UnixStream) {
                     ErrorCode::UnknownSession,
                     format!("this holder serves {}, not {session}", shared.session),
                 ),
+                Some(_) if !authenticated => {
+                    greeted = false;
+                    error(
+                        ErrorCode::PermissionDenied,
+                        "missing or invalid holder credential",
+                    )
+                }
                 Some(version) => {
                     greeted = true;
                     HolderResponseBody::HelloOk {
@@ -330,6 +345,17 @@ fn handle(shared: Arc<Shared>, conn: UnixStream) {
                 }
             },
             _ if !greeted => error(ErrorCode::HandshakeRequired, "send hello first"),
+            HolderRequestBody::GrantAccess { .. }
+            | HolderRequestBody::RevokeAccess { .. }
+            | HolderRequestBody::TerminalReply { .. }
+            | HolderRequestBody::Write { grant_id: None, .. }
+                if peer_sid == shared.child_pid =>
+            {
+                error(
+                    ErrorCode::PermissionDenied,
+                    "PTY child cannot act as holder owner",
+                )
+            }
             HolderRequestBody::Status => status(&shared),
             HolderRequestBody::Write {
                 input_seq,
@@ -562,14 +588,18 @@ fn write_input(
     if input_seq == 0 {
         return error(ErrorCode::InvalidRequest, "input_seq must be at least 1");
     }
-    if let Err(rej) = lock(&shared.access).check_write(grant_id) {
+    if grant_id.is_some()
+        && let Err(rej) = lock(&shared.access).check_write(grant_id)
+    {
         return error(ErrorCode::PermissionDenied, rej.to_string());
     }
     // Serialize writers via `input` without holding `state` across the PTY write, so output draining cannot deadlock.
     let mut input = lock(&shared.input);
     // Re-check live grant immediately before committing to the PTY so a revocation while queued
     // cancels uncommitted input cleanly.
-    if let Err(rej) = lock(&shared.access).check_write(grant_id) {
+    if grant_id.is_some()
+        && let Err(rej) = lock(&shared.access).check_write(grant_id)
+    {
         return error(ErrorCode::PermissionDenied, rej.to_string());
     }
     {

@@ -2,9 +2,10 @@
 
 use poimen_domain::session::SessionId;
 use poimen_domain::topology::{PaneId, TabId, WorkspaceId};
+use poimen_local::write_request;
 use poimen_protocol::{
     AgentMessageInfo, ErrorCode, FrameError, MessageKindInfo, Request, RequestBody, Response,
-    ResponseBody, SUPPORTED_VERSIONS, SessionInfo, WaitInfo, read_frame, write_frame,
+    ResponseBody, SUPPORTED_VERSIONS, SessionInfo, WaitInfo, read_frame,
 };
 use std::fmt;
 use std::io;
@@ -74,7 +75,7 @@ impl PoimenClient {
     pub fn call(&mut self, body: RequestBody) -> Result<ResponseBody, SdkError> {
         let id = self.next_id;
         self.next_id += 1;
-        write_frame(&mut self.stream, &Request { id, body }).map_err(SdkError::Frame)?;
+        write_request(&mut self.stream, &Request { id, body }).map_err(SdkError::Frame)?;
         let res: Response = read_frame(&mut self.stream).map_err(SdkError::Frame)?;
         if res.id != id {
             return Err(SdkError::UnexpectedResponse(format!(

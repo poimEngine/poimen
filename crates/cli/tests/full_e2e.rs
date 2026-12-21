@@ -543,6 +543,48 @@ fn e2e_multi_agent_comms_skill_discovery_bus_and_waits() {
     let wait_id = wait_json["wait"]["id"].as_str().unwrap().to_string();
     assert_eq!(wait_json["wait"]["awaited"][0], coder_pane);
 
+    // The daemon derives the caller from the PTY, even if a different
+    // participant was selected on the command line.
+    let denied = root.join("denied.log");
+    let checks = format!(
+        "poimen agent send --from brain-1 --to coder-1 --kind brief test > {0} 2>&1; \\
+         poimen agent resolve-wait {wait_id} --summary test >> {0} 2>&1; \\
+         printf 'CHECKED_%s_OK\\n' SCOPE",
+        denied.display()
+    );
+    assert!(
+        run_poimen(
+            &runtime,
+            &xdg,
+            &repo,
+            &test_path,
+            &["pane", "run", &coder_pane, &checks]
+        )
+        .status
+        .success()
+    );
+    assert!(
+        run_poimen(
+            &runtime,
+            &xdg,
+            &repo,
+            &test_path,
+            &[
+                "pane",
+                "wait-output",
+                &coder_pane,
+                "--match",
+                "CHECKED_SCOPE_OK",
+                "--timeout-ms",
+                "5000"
+            ]
+        )
+        .status
+        .success()
+    );
+    let errors = fs::read_to_string(denied).unwrap();
+    assert_eq!(errors.matches("permission_denied").count(), 2, "{errors}");
+
     // 5. From INSIDE coder-1's live PTY, read unread inbox, ack message, send deliverable to `@brain-1`, and broadcast!
     let coder_inbox_file = root.join("coder_inbox.json");
     let coder_inbox_cmd = format!(

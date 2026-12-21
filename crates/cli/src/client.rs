@@ -1,8 +1,9 @@
 //! Framed client for talking to the per-user daemon over `daemon.sock`.
 
 use poimen_daemon::socket_path;
+use poimen_local::write_request;
 use poimen_protocol::{
-    ErrorCode, FrameError, Request, RequestBody, Response, ResponseBody, read_frame, write_frame,
+    ErrorCode, FrameError, Request, RequestBody, Response, ResponseBody, read_frame,
 };
 use std::io;
 use std::os::unix::net::UnixStream;
@@ -42,7 +43,7 @@ impl DaemonClient {
     pub fn call(&mut self, body: RequestBody) -> Result<ResponseBody, String> {
         let id = self.next_id;
         self.next_id += 1;
-        write_frame(&mut self.stream, &Request { id, body }).map_err(fmt_frame_err)?;
+        write_request(&mut self.stream, &Request { id, body }).map_err(fmt_frame_err)?;
         let res: Response = read_frame(&mut self.stream).map_err(fmt_frame_err)?;
         if res.id != id {
             return Err(format!(

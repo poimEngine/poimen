@@ -92,10 +92,10 @@ impl InputGate {
     }
 
     /// Validate whether `grant_id` is currently authorized to inject PTY input.
-    /// `None` represents the trusted local owner/daemon control path.
+    /// An authenticated owner uses the separate control path in the socket handler.
     pub fn check_write(&self, grant_id: Option<&str>) -> Result<(), AccessRejection> {
         let Some(gid) = grant_id else {
-            return Ok(());
+            return Err(AccessRejection::UnknownGrant);
         };
         let entry = self.grants.get(gid).ok_or(AccessRejection::UnknownGrant)?;
         if entry.revoked {

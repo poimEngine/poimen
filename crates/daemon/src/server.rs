@@ -27,7 +27,7 @@ use std::io;
 use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::thread;
 use std::time::Duration;
 
@@ -71,8 +71,10 @@ struct Registry {
 }
 
 struct Shared {
+    key: poimen_local::ListenerKey,
     cfg: Config,
     registry: Mutex<Registry>,
+    identity_ready: Condvar,
     store: Mutex<Store>,
     next_client: AtomicU64,
 }
@@ -84,13 +86,16 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 /// Bind the user-owned daemon socket and serve local protocol v1 clients until `shutdown` becomes `true`.
 pub fn serve_until(cfg: Config, shutdown: Arc<AtomicBool>) -> io::Result<()> {
     let owned = OwnedSocket::bind(&cfg.runtime_dir, cfg.owner_uid)?;
+    let key = poimen_local::ListenerKey::publish(owned.path())?;
     let (sessions, next_id, topology, report) =
         reconcile_sessions(&cfg.runtime_dir, cfg.owner_uid)?;
     let store = Store::open(&cfg.runtime_dir)?;
     let adopted_set: BTreeSet<SessionId> = report.adopted.iter().copied().collect();
     let _ = store.reconcile_in_flight(&adopted_set)?;
     let shared = Arc::new(Shared {
+        key,
         cfg,
+        identity_ready: Condvar::new(),
         registry: Mutex::new(Registry {
             next_id,
             topology,
@@ -138,9 +143,12 @@ fn err(code: ErrorCode, message: impl Into<String>) -> ResponseBody {
 }
 
 fn handle_client(shared: Arc<Shared>, mut conn: UnixStream, client_id: ClientId) {
+    let Ok(sid) = poimen_local::peer_session(&conn, shared.cfg.owner_uid) else {
+        return;
+    };
     let mut greeted = false;
     loop {
-        let req: Request = match read_frame(&mut conn) {
+        let envelope: poimen_local::Envelope<Request> = match read_frame(&mut conn) {
             Ok(r) => r,
             Err(FrameError::Json(e)) => {
                 let _ = send(&mut conn, 0, err(ErrorCode::InvalidRequest, e.to_string()));
@@ -156,9 +164,18 @@ fn handle_client(shared: Arc<Shared>, mut conn: UnixStream, client_id: ClientId)
             }
             Err(_) => break,
         };
+        let authenticated = shared.key.accepts(&envelope);
+        let req = envelope.request;
         let id = req.id;
         let body = match req.body {
             RequestBody::Hello { versions } => match negotiate(&versions) {
+                Some(_) if !authenticated => {
+                    greeted = false;
+                    err(
+                        ErrorCode::PermissionDenied,
+                        "missing or invalid daemon credential",
+                    )
+                }
                 Some(version) => {
                     greeted = true;
                     ResponseBody::HelloOk { version }
@@ -169,6 +186,10 @@ fn handle_client(shared: Arc<Shared>, mut conn: UnixStream, client_id: ClientId)
                 ),
             },
             _ if !greeted => err(ErrorCode::HandshakeRequired, "send hello first"),
+            ref request if !allowed_for_peer(&shared, sid, request) => err(
+                ErrorCode::PermissionDenied,
+                "request outside the calling pane",
+            ),
             RequestBody::Create {
                 program,
                 args,
@@ -400,6 +421,7 @@ fn handle_create(
             if let Some(entry) = reg.sessions.get_mut(&id) {
                 let _ = entry.session.apply(Event::Started);
                 entry.child_pid = Some(meta.child_pid);
+                shared.identity_ready.notify_all();
                 ResponseBody::Created { info: entry.info() }
             } else {
                 err(ErrorCode::Internal, "session vanished during create")
@@ -415,6 +437,7 @@ fn handle_create(
             reg.topology.close_pane(ctx.pane);
             if let Some(entry) = reg.sessions.get_mut(&id) {
                 let _ = entry.session.apply(Event::StartFailed);
+                shared.identity_ready.notify_all();
             }
             err(ErrorCode::Internal, msg)
         }
@@ -806,5 +829,160 @@ fn handle_list_agents(shared: &Shared, workspace: Option<WorkspaceId>) -> Respon
     match lock(&shared.store).list_agents(workspace) {
         Ok(agents) => ResponseBody::Agents { agents },
         Err(e) => err(ErrorCode::Internal, e.to_string()),
+    }
+}
+
+/// Resolve scope from the kernel session, never from client-provided environment
+/// variables. External clients of the same authenticated owner can manage panes.
+fn allowed_for_peer(shared: &Shared, sid: u32, request: &RequestBody) -> bool {
+    // The PTY may connect just before spawn_holder returns its child PID.
+    // Wait outside the registry lock for publication of the identity. Never
+    // promote an unclassified sender to operator during that window.
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    let mut reg = lock(&shared.registry);
+    let pane = loop {
+        if let Some(entry) = reg
+            .sessions
+            .values()
+            .rev()
+            .find(|e| e.child_pid == Some(sid))
+        {
+            let Some(topo) = entry.topology.as_ref() else {
+                return false;
+            };
+            if entry.session.state().is_final() {
+                return false;
+            }
+            break topo.pane;
+        }
+        let starting = reg
+            .sessions
+            .values()
+            .any(|e| e.child_pid.is_none() && !e.session.state().is_final());
+        if !starting
+            || !matches!(
+                request,
+                RequestBody::SendMessage { .. }
+                    | RequestBody::ReadMessages { .. }
+                    | RequestBody::AckMessage { .. }
+                    | RequestBody::RegisterWait { .. }
+                    | RequestBody::ResolveWait { .. }
+                    | RequestBody::CancelWait { .. }
+                    | RequestBody::ListWaits { .. }
+                    | RequestBody::GrantAccess { .. }
+                    | RequestBody::RevokeAccess { .. }
+                    | RequestBody::RegisterAgent { .. }
+            )
+        {
+            return true;
+        }
+        let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+        if remaining.is_zero() {
+            return false;
+        }
+        (reg, _) = shared
+            .identity_ready
+            .wait_timeout(reg, remaining)
+            .unwrap_or_else(|e| e.into_inner());
+    };
+    drop(reg);
+    allowed_for_pane(pane, request, |id| {
+        lock(&shared.store)
+            .get_wait(id)
+            .ok()
+            .flatten()
+            .map(|wait| wait.waiter)
+    })
+}
+
+fn allowed_for_pane(
+    pane: PaneId,
+    request: &RequestBody,
+    wait_owner: impl FnOnce(WaitId) -> Option<PaneId>,
+) -> bool {
+    let own = |workspace: &WorkspaceId, claimed: &PaneId| {
+        *workspace == pane.workspace() && *claimed == pane
+    };
+    match request {
+        RequestBody::Create { workspace, tab, .. } => {
+            workspace.is_none_or(|w| w == pane.workspace())
+                && tab.is_none_or(|t| t.workspace() == pane.workspace())
+        }
+        RequestBody::CreateTab { workspace } => *workspace == pane.workspace(),
+        RequestBody::ListAgents {
+            workspace: Some(workspace),
+        } => *workspace == pane.workspace(),
+        RequestBody::SendMessage {
+            workspace,
+            from,
+            kind,
+            ..
+        } => own(workspace, from) && *kind != MessageKindInfo::System,
+        RequestBody::ReadMessages {
+            workspace,
+            pane: claimed,
+            ..
+        } => own(workspace, claimed),
+        RequestBody::AckMessage { pane: claimed, .. } => *claimed == pane,
+        RequestBody::RegisterWait {
+            workspace, waiter, ..
+        } => own(workspace, waiter),
+        RequestBody::ListWaits { workspace, waiter } => {
+            *workspace == pane.workspace() && waiter.is_none_or(|w| w == pane)
+        }
+        RequestBody::ResolveWait { wait_id, .. } | RequestBody::CancelWait { wait_id, .. } => {
+            wait_id.parse().ok().and_then(wait_owner) == Some(pane)
+        }
+        RequestBody::GrantAccess { .. } | RequestBody::RevokeAccess { .. } => false,
+        RequestBody::RegisterAgent {
+            workspace,
+            pane: claimed,
+            ..
+        } => own(workspace, claimed),
+        _ => true,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn pane_scope_binds_senders_recipients_and_wait_owners() {
+        let me: PaneId = "w1:p1".parse().unwrap();
+        let other: PaneId = "w1:p2".parse().unwrap();
+        let foreign: PaneId = "w2:p1".parse().unwrap();
+        let send = |from: PaneId| RequestBody::SendMessage {
+            workspace: from.workspace(),
+            from,
+            to: None,
+            kind: MessageKindInfo::Brief,
+            payload: "ok".into(),
+        };
+        assert!(allowed_for_pane(me, &send(me), |_| None));
+        for claimed in [other, foreign] {
+            assert!(!allowed_for_pane(me, &send(claimed), |_| None));
+            assert!(!allowed_for_pane(
+                me,
+                &RequestBody::AckMessage {
+                    message_id: "m1".into(),
+                    pane: claimed
+                },
+                |_| None
+            ));
+        }
+        for request in [
+            RequestBody::ResolveWait {
+                wait_id: "wait1".into(),
+                summary: "done".into(),
+            },
+            RequestBody::CancelWait {
+                wait_id: "wait1".into(),
+                reason: "stop".into(),
+            },
+        ] {
+            assert!(allowed_for_pane(me, &request, |_| Some(me)));
+            assert!(!allowed_for_pane(me, &request, |_| Some(other)));
+            assert!(!allowed_for_pane(me, &request, |_| None));
+        }
     }
 }

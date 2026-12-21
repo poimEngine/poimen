@@ -6,10 +6,11 @@
 use crate::client::{DaemonClient, fmt_daemon_error};
 use poimen_daemon::session_dir;
 use poimen_domain::session::SessionId;
+use poimen_local::write_request;
 use poimen_protocol::holder::{
     HolderRequest, HolderRequestBody, HolderResponse, HolderResponseBody,
 };
-use poimen_protocol::{ExitInfo, FrameError, RequestBody, ResponseBody, read_frame, write_frame};
+use poimen_protocol::{ExitInfo, FrameError, RequestBody, ResponseBody, read_frame};
 use std::io::{self, IsTerminal, Read, Write};
 use std::net::Shutdown;
 use std::os::unix::net::UnixStream;
@@ -89,7 +90,7 @@ fn current_tty_size() -> Option<(u16, u16)> {
 
 fn send_holder(w: &Mutex<UnixStream>, id: u64, body: HolderRequestBody) -> Result<(), FrameError> {
     let mut guard = w.lock().unwrap_or_else(|e| e.into_inner());
-    write_frame(&mut *guard, &HolderRequest { id, body })
+    write_request(&mut guard, &HolderRequest { id, body })
 }
 
 pub fn run_attach(runtime_dir: &Path, session: SessionId) -> Result<(), String> {
@@ -105,7 +106,7 @@ pub fn run_attach(runtime_dir: &Path, session: SessionId) -> Result<(), String> 
         .map_err(|e| format!("cannot connect to holder at {}: {e}", sock_path.display()))?;
 
     // Handshake and fetch last_input_seq so writes after reattach never collide with earlier seqs.
-    write_frame(
+    write_request(
         &mut holder_read,
         &HolderRequest {
             id: 1,
@@ -131,7 +132,7 @@ pub fn run_attach(runtime_dir: &Path, session: SessionId) -> Result<(), String> 
         }
     }
 
-    write_frame(
+    write_request(
         &mut holder_read,
         &HolderRequest {
             id: 2,
@@ -155,7 +156,7 @@ pub fn run_attach(runtime_dir: &Path, session: SessionId) -> Result<(), String> 
     };
 
     if let Some((rows, cols)) = current_tty_size() {
-        let _ = write_frame(
+        let _ = write_request(
             &mut holder_read,
             &HolderRequest {
                 id: 3,
@@ -171,7 +172,7 @@ pub fn run_attach(runtime_dir: &Path, session: SessionId) -> Result<(), String> 
 
     let _raw_guard = RawModeGuard::enter_if_tty();
 
-    write_frame(
+    write_request(
         &mut holder_read,
         &HolderRequest {
             id: 4,

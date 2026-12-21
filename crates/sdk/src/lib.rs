@@ -1,8 +1,7 @@
 //! Public Rust SDK for Poimen clients (CLI, TUI, desktop, external tools) and external resource
 //! governors such as `poimen-lowmem` (#44, #59, #60).
 //!
-//! This crate depends only on `poimen-domain` and `poimen-protocol` — never on private packages,
-//! GUI libraries, or OS/PTY internals.
+//! Local clients use `poimen-local` to authenticate the Unix socket. The SDK has no private, GUI or PTY dependencies.
 
 pub mod client;
 pub mod policy;

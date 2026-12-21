@@ -3,9 +3,8 @@ use poimen_daemon::{
     socket_path,
 };
 use poimen_domain::session::SessionId;
-use poimen_protocol::{
-    Request, RequestBody, Response, ResponseBody, StateInfo, read_frame, write_frame,
-};
+use poimen_local::write_request;
+use poimen_protocol::{Request, RequestBody, Response, ResponseBody, StateInfo, read_frame};
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::{UnixListener, UnixStream};
@@ -54,6 +53,10 @@ if os.path.exists(sock_path):
     os.unlink(sock_path)
 
 srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+auth = os.path.join(session_dir, "holder.auth")
+with open(auth, "wb") as file:
+    file.write(os.urandom(32))
+os.chmod(auth, 0o600)
 srv.bind(sock_path)
 os.chmod(sock_path, 0o600)
 srv.listen(8)
@@ -187,7 +190,7 @@ impl Client {
     fn call(&mut self, body: RequestBody) -> ResponseBody {
         let id = self.next_id;
         self.next_id += 1;
-        write_frame(&mut self.stream, &Request { id, body }).unwrap();
+        write_request(&mut self.stream, &Request { id, body }).unwrap();
         let res: Response = read_frame(&mut self.stream).unwrap();
         assert_eq!(res.id, id);
         res.body
@@ -441,4 +444,23 @@ fn reconcile_ignores_non_session_dirs_and_empty_sessions_root() {
         "unrelated directories must not be deleted by reconciliation"
     );
     let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn live_holder_missing_credentials_is_preserved_during_reconciliation() {
+    let root = unique_dir();
+    let dir = session_dir(&root, SessionId::new(1));
+    fs::create_dir_all(&dir).unwrap();
+    let socket = dir.join("holder.sock");
+    let listener = UnixListener::bind(&socket).unwrap();
+    fs::write(
+        dir.join("meta.json"),
+        r#"{"session":"s1","holder_pid":12,"child_pid":34}"#,
+    )
+    .unwrap();
+    let error = reconcile(&root, current_uid().unwrap()).unwrap_err();
+    assert_eq!(error.kind(), std::io::ErrorKind::PermissionDenied);
+    assert!(socket.exists() && dir.join("meta.json").exists());
+    drop(listener);
+    fs::remove_dir_all(root).unwrap();
 }

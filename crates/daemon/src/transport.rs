@@ -6,18 +6,9 @@ use std::os::unix::fs::{DirBuilderExt, FileTypeExt, MetadataExt, PermissionsExt}
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 
-/// Effective Unix user id of the current process (without an OS crate dependency).
+/// Effective Unix user id of the current process.
 pub fn current_uid() -> io::Result<u32> {
-    if let Ok(status) = fs::read_to_string("/proc/self/status")
-        && let Some(euid) = status
-            .lines()
-            .find(|l| l.starts_with("Uid:"))
-            .and_then(|l| l.split_whitespace().nth(2))
-            .and_then(|s| s.parse::<u32>().ok())
-    {
-        return Ok(euid);
-    }
-    Ok(fs::metadata("/proc/self")?.uid())
+    Ok(poimen_local::current_uid())
 }
 
 /// Default per-user daemon runtime directory (`$XDG_RUNTIME_DIR/poimen`).

@@ -1,5 +1,38 @@
 # Local session control protocol, version 1
 
+## Unix authentication
+
+The CLI, TUI and SDK use `poimen-local` to check that the server UID is
+the caller's effective UID. Daemon and holder check the connecting UID
+before dispatch. Linux uses `SO_PEERCRED`. The macOS implementation uses
+`getpeereid` and `LOCAL_PEERPID`. An unavailable peer identity fails closed.
+
+A listener generates a fresh 32-byte value from the OS at bind time. It
+publishes the binary value in `daemon.auth` or `holder.auth` alongside the
+socket in the private runtime directory. The file is owner-only (`0600`).
+The first `hello` includes a top-level `credential` array of 32 bytes.
+Subsequent frames keep their v1 shape. Never log the handshake or copy
+these files to a project, another host, an incident report or a backup.
+
+A client in a managed PTY is associated with its pane through the Unix
+session ID of the connecting process. The daemon checks the workspace,
+message sender, mailbox, acknowledgements and wait ownership against
+that pane. Changing the CLI flags or `POIMEN_*` variables does not select
+another identity. An external authenticated operator may manage the team.
+
+**Trust boundary.** A local shell with unrestricted access to the owner's
+files has that user's trust. Neither a runtime file nor the Unix session
+ID isolates hostile code running as the same user. Run untrusted agents
+under a different OS identity with a restricted bridge, or decline to run
+them. This release does not provide that bridge.
+
+**Upgrade.** Update local clients, daemon and holder together. Finish
+sessions on legacy holders before switching versions. Old clients lacking
+the credential cannot complete the handshake. If a surviving holder
+cannot authenticate, the daemon preserves the session directory and
+reports the error. Restore the matching build to finish the session.
+
+
 Transport-independent: the same messages run over a Unix socket, an SSH tunnel or a private network. Types live in `crates/protocol`; fixtures for every message are in `tests/fixtures/protocol/`.
 
 ## Framing
