@@ -3,9 +3,6 @@
 //! - Bounded inter-agent communication buffer / mailbox and workspace broadcasts (#107)
 //! - Durable wait registrations between coordinating agents (#107)
 
-mod location;
-pub use location::state_db_path;
-
 use poimen_domain::bus::{MAX_MAILBOX_RETENTION, MessageId, MessageKind, WaitId};
 use poimen_domain::session::SessionId;
 use poimen_domain::topology::{PaneId, WorkspaceId};
@@ -16,6 +13,9 @@ use std::fs;
 use std::io;
 use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
+
+mod location;
+pub use location::state_db_path;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RequestOutcome {
