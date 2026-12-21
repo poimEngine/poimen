@@ -79,6 +79,7 @@ pub fn ensure_owned_dir(dir: &Path, owner_uid: u32) -> io::Result<()> {
 
 /// A bound Unix socket whose cleanup removes ONLY the exact socket inode it created.
 pub struct OwnedSocket {
+    pub(crate) key: std::sync::Arc<poimen_local::ListenerKey>,
     listener: UnixListener,
     path: PathBuf,
     dev: u64,
@@ -136,6 +137,7 @@ impl OwnedSocket {
         listener.set_nonblocking(true)?;
         let meta = fs::symlink_metadata(&path)?;
         Ok(Self {
+            key: std::sync::Arc::new(poimen_local::ListenerKey::publish(&path)?),
             listener,
             path,
             dev: meta.dev(),
