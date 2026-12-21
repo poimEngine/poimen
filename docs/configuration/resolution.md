@@ -33,3 +33,13 @@ The caller passes the current user's effective id; this crate has no operating-s
 
 - Keys that relax a confirmation do not exist in schema version 1, so there is nothing to forbid in project files yet. When one is added it needs a rule here and a test.
 - Profile selection snapshots and provider validation are #19.
+
+### Lua evaluation limits
+
+Each load starts a fresh Lua 5.4 interpreter with an 8 MiB Lua heap,
+a 250,000-instruction budget and up to 64 calls to `poimen.setup`.
+Use a text chunk, configuration tables, `math`, `string`, `table`, `utf8`
+and basic conversions and iteration. File loading, external commands,
+coroutines and protected calls are unavailable. A failed reload leaves
+the previous settings active. These limits apply to the interpreter,
+not to the memory of the entire terminal or the duration of native functions.
