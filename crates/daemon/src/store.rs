@@ -68,14 +68,6 @@ impl Store {
             "PRAGMA journal_mode = WAL;
              PRAGMA synchronous = FULL;
              PRAGMA foreign_keys = ON;
-             CREATE TABLE IF NOT EXISTS access_grants (
-                 id INTEGER PRIMARY KEY AUTOINCREMENT,
-                 session_id TEXT NOT NULL,
-                 actor TEXT NOT NULL,
-                 writer INTEGER NOT NULL CHECK(writer IN (0,1)),
-                 state TEXT NOT NULL CHECK(state IN ('pending','active','revoking','revoked'))
-             );
-             CREATE INDEX IF NOT EXISTS grants_by_session ON access_grants(session_id,id);
              CREATE TABLE IF NOT EXISTS create_requests (
                  request_id    TEXT PRIMARY KEY,
                  status        TEXT NOT NULL,
@@ -107,6 +99,14 @@ impl Store {
              );
              CREATE INDEX IF NOT EXISTS idx_agent_waits_ws_waiter
                  ON agent_waits (workspace, waiter_pane, id);
+             CREATE TABLE IF NOT EXISTS access_grants (
+                 id INTEGER PRIMARY KEY AUTOINCREMENT,
+                 session_id TEXT NOT NULL,
+                 actor TEXT NOT NULL,
+                 writer INTEGER NOT NULL CHECK(writer IN (0,1)),
+                 state TEXT NOT NULL CHECK(state IN ('pending','active','revoking','revoked'))
+             );
+             CREATE INDEX IF NOT EXISTS grants_by_session ON access_grants(session_id,id);
              CREATE TABLE IF NOT EXISTS agents (
                  workspace     TEXT NOT NULL,
                  name          TEXT NOT NULL,
