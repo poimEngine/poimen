@@ -14,3 +14,7 @@
 ## External consumer verification
 
 `tests/fixtures/external-sdk/` is an independent Cargo project outside the workspace that imports only the public `poimen-sdk` API and implements a custom `ResourceGovernor`. It is compiled and tested automatically during `cargo test --workspace`.
+
+## Single-executable composition
+
+Pass a boxed `ResourceGovernor` to `poimen_cli::main_with_governor` at the executable entry point. This keeps argument handling, exit codes and all modes in the same CLI. The daemon owns the injected implementation for its entire lifetime. Existing callers of `run_cli`, `serve` and `serve_until` retain the community default. Use [the v1 policy probe](../protocol/local.md#optional-v1-policy-probe) to check which implementation the daemon is running. Ensure the application and governor resolve one identical `poimen-sdk` package ID in `cargo metadata --locked --format-version 1`.

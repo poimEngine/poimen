@@ -9,5 +9,6 @@ publish.workspace = true
 poimen-domain = { path = "../domain" }
 poimen-protocol = { path = "../protocol" }
 poimen-config = { path = "../config" }
+poimen-sdk = { path = "../sdk" }
 serde_json = "1.0.157"
 rusqlite = { version = "0.32", features = ["bundled"] }

@@ -29,3 +29,17 @@ Errors: `unsupported_version`, `handshake_required`, `invalid_request`, `frame_t
 ## Not covered yet
 
 Authorization of writers and observers (#27), terminal output streaming (#50) and input (#26) are separate. This version defines no message for them.
+
+### Optional v1 policy probe
+
+After `hello`, a client can probe the daemon's governor. The request uses positive `u32` values in MiB. They describe a worker on an empty synthetic host with total and available memory equal to the budget. The daemon calls `ResourceGovernor::admit`. The governor may record the decision in its audit log. The probe creates no queue entries, sessions or reservations.
+
+```json
+{"id":2,"type":"policy_probe","estimate_mib":64,"budget_mib":1024}
+```
+
+```json
+{"id":2,"type":"policy_probe","active":"community","decision":"allow","reason":null}
+```
+
+`decision` is `allow`, `queue` or `deny`. The latter two include a reason string. `compiled` is added by the client when printing JSON. Prior requests and replies are unchanged. Older daemons can reject the unknown request. Treat this as a failed probe, never as permission to launch. Downstream Rust consumers matching either enum exhaustively need a new arm.

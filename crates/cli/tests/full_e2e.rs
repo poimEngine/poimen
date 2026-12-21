@@ -1288,3 +1288,33 @@ wireguard_iface = "wg0"
     kill_daemons_for_runtime(&runtime);
     let _ = fs::remove_dir_all(&root);
 }
+
+#[test]
+fn policy_reports_the_daemon_and_never_starts_a_session() {
+    let runtime = temp_dir("policy");
+    let path = std::env::var("PATH").unwrap();
+    let run = |args: &[&str]| run_poimen(&runtime, &runtime, &runtime, &path, args);
+    for args in [
+        &["policy", "1"][..],
+        &["policy", "0", "16"],
+        &["policy", "1", "4294967296"],
+    ] {
+        assert_eq!(run(args).status.code(), Some(2));
+    }
+    assert_eq!(run(&["policy"]).status.code(), Some(1));
+    let daemon = start_daemon(&runtime, &path);
+    let before = run(&["list"]);
+    assert!(before.status.success());
+    for args in [&["policy"][..], &["policy", "2048", "1024"]] {
+        let out = run(args);
+        assert!(out.status.success());
+        let reply: Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(reply["compiled"], "community");
+        assert_eq!(reply["active"], "community");
+        assert_eq!(reply["probe"]["decision"], "allow");
+        assert_eq!(reply["probe"]["budget_mib"], 1024);
+    }
+    assert_eq!(run(&["list"]).stdout, before.stdout);
+    drop(daemon);
+    fs::remove_dir_all(runtime).unwrap();
+}

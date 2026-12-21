@@ -100,6 +100,11 @@ pub enum RequestBody {
         extra_env: BTreeMap<String, String>,
     },
     List,
+    /// Diagnostic worker admission on an empty synthetic host, in MiB.
+    PolicyProbe {
+        estimate_mib: u32,
+        budget_mib: u32,
+    },
     Inspect {
         #[serde(with = "session_id")]
         session: SessionId,
@@ -221,6 +226,15 @@ pub enum RequestBody {
     },
 }
 
+/// A probe never reserves resources or creates work.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PolicyDecision {
+    Allow,
+    Queue,
+    Deny,
+}
+
 /// Daemon to client.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Response {
@@ -234,6 +248,11 @@ pub struct Response {
 pub enum ResponseBody {
     HelloOk {
         version: u32,
+    },
+    PolicyProbe {
+        active: String,
+        decision: PolicyDecision,
+        reason: Option<String>,
     },
     Created {
         info: SessionInfo,

@@ -829,6 +829,7 @@ dependencies = [
  "poimen-domain",
  "poimen-holder",
  "poimen-protocol",
+ "poimen-sdk",
  "poimen-tui",
  "regex-automata",
  "serde_json",
@@ -851,6 +852,7 @@ dependencies = [
  "poimen-config",
  "poimen-domain",
  "poimen-protocol",
+ "poimen-sdk",
  "rusqlite",
  "serde_json",
 ]

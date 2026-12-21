@@ -448,3 +448,17 @@ chmod 600 ~/.config/poimen/config.toml ~/.config/poimen/init.lua 2>/dev/null || 
 | 2026-12-19 | Issue #116 (Workspaces, Tabs, Neo-tree y LazyVim) | API `CreateWorkspace`/`CreateTab` (`poimen workspace new`, `poimen tab new`), barra superior de Tabs independiente por workspace con layouts por tab, sidebar dividido en explorador Neo-tree (`Workspaces`) + panel en vivo `Agents` estilo Herdr (`working`/`blocked`/`idle`/`done`, badge `!N`), acordes `<Space>` estilo LazyVim, teclas Neo-tree (`j/k/h/l/a/v/s/W/t/H/L/1..9//`) y paleta de comandos `:` (`:ws new`, `:tabnew`, `:agent <name>`, `:vs`, `:sp`, `:nb`, `:zoom`, `:reload`, `:q`). |
 | 2026-12-19 | Issue #114 (TUI clickeable) | Soporte de ratón clickeable en `poimen tui`: selección/rueda en sidebar, foco por clic en panes divididos, barra superior (`PTY`/`NAV`, zoom) y barra inferior de botones (`[+New]`, `[|Split]`, `[-Split]`, `[Pane]`, `[Zoom]`, `[Side]`, `[Reload]`, `[Detach]`), reenvío SGR/X10 a apps internas con reporte de ratón y opción `tui.mouse` en TOML/Lua. |
 | 2026-12-19 | Base completa hasta `b012d8f` (PR #82–#112; `poimen-lowmem` PR #1; `poimen-bench` PR #1) | Primera edición integral del manual vivo: TUI multi-pane + `mem:`, configuración TOML+Lua y `config check`/`explain`, CLI de sesiones, topología `POIMEN_*`, CLI JSON `workspace`/`tab`/`pane`/`agent`, bus durable y `waits`, `lowmem`/cgroup v2/`poimen-bench` y solución de problemas. |
+
+## Consultar la política de recursos
+
+Con un daemon de la misma revisión en ejecución, abre otra terminal con el mismo `POIMEN_RUNTIME_DIR`. Usa `poimen policy` para identificar la política compilada en el cliente (`compiled`) y la que usa el daemon (`active`).
+
+```bash
+poimen policy
+poimen policy 64 1024
+poimen policy 2048 1024
+```
+
+Los dos números representan la estimación de RAM de un worker y el presupuesto, en MiB. Si los omites se utilizan 64 y 1024. El daemon evalúa una máquina vacía simulada con esa memoria total y disponible. `probe.decision` puede ser `allow`, `queue` o `deny`. La compilación comunitaria comprueba la cantidad de sesiones y permite ambos ejemplos en la máquina vacía.
+
+La consulta deja intactas las sesiones y las reservas. La aplicación del presupuesto a todos los lanzamientos se aborda en P04. Si las políticas difieren, comprueba la ruta del ejecutable y el runtime al que apunta el cliente. Un daemon anterior a esta extensión puede rechazar la consulta. La CLI devuelve 1 al fallar la conexión o la consulta y 2 ante argumentos inválidos.
