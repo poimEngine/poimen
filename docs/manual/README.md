@@ -36,6 +36,8 @@ ln -sf /home/apolo/poimEngine/poimen/target/release/poimen ~/.local/bin/poimen
 poimen --help
 ```
 
+Para comprobar el binario en seis sesiones aisladas, sigue la [guía de validación local](validacion-local.md). Incluye reinicio del daemon, memoria, eco del PTY y limpieza de procesos.
+
 ### Directorio de ejecución (`runtime-dir`)
 Por defecto Poimen guarda sus sockets y base de datos en `$XDG_RUNTIME_DIR/poimen` (en Linux típico: `/run/user/1000/poimen`, permisos `0700`/`0600`).
 Puedes aislar un entorno de prueba en cualquier momento con:

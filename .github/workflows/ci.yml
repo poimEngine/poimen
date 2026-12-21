@@ -14,8 +14,6 @@ concurrency:
 
 env:
   CARGO_TERM_COLOR: always
-  # ponytail: provisional pin until the toolchain issue (#3) and the MSRV decision land.
-  RUST_TOOLCHAIN: 1.93.1
 
 jobs:
   checks:
@@ -26,10 +24,8 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - name: Install the pinned Rust toolchain
-        run: |
-          rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal --component rustfmt --component clippy
-          rustup default "$RUST_TOOLCHAIN"
+      - name: Resolve rust-toolchain.toml
+        run: rustup show active-toolchain
       - name: Metadata resolves with the committed lockfile
         run: cargo metadata --locked --format-version 1 > /dev/null
       - name: Dependency layout
@@ -38,8 +34,16 @@ jobs:
         run: cargo fmt --all -- --check
       - name: Lint
         run: cargo clippy --workspace --locked --all-targets -- -D warnings
-      - name: Unit tests
-        run: cargo test --workspace --locked
+      - name: Baseline harness tests
+        run: python3 -B -m unittest discover -s tests -p test_baseline.py
+      - name: Locked workspace tests and isolated PTY baseline
+        run: python3 -B scripts/baseline.py > "$RUNNER_TEMP/baseline.json"
+      - name: Record measurements and untested cases
+        if: always()
+        run: |
+          if [ -s "$RUNNER_TEMP/baseline.json" ]; then
+            sed 's/^/    /' "$RUNNER_TEMP/baseline.json" >> "$GITHUB_STEP_SUMMARY"
+          fi
 
   # Stable aggregate check for branch protection. Runs even when "checks" fails or is skipped.
   required:

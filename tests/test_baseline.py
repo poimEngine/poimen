@@ -1,0 +1,40 @@
+import subprocess
+import unittest
+from unittest.mock import patch
+
+from scripts import baseline as b
+
+
+@unittest.skipUnless(b.sys.platform == "linux" and b.platform.machine() == "x86_64" and
+                     b.platform.libc_ver()[0] == "glibc", "requires native Linux x86-64 glibc")
+class BaselineTests(unittest.TestCase):
+    def test_denied_preflight_is_not_a_pass(self):
+        report = {}
+        with patch.object(b, "preflight", side_effect=PermissionError("blocked")):
+            self.assertEqual(b.run(report, None), 2)
+        self.assertEqual(report["status"], "blocked_permissions")
+
+    def test_permission_error_after_preflight_is_a_failure(self):
+        with patch.object(b, "preflight"), patch.object(b, "test_workspace", side_effect=PermissionError):
+            with self.assertRaises(PermissionError):
+                b.run({}, None)
+
+    def test_ignored_is_incomplete(self):
+        output = "test result: ok. 8 passed; 0 failed; 1 ignored; 0 measured;"
+        report = {}
+        with patch.object(b.sp, "run", return_value=subprocess.CompletedProcess([], 0, output)):
+            with self.assertRaises(RuntimeError):
+                b.test_workspace(report)
+        self.assertEqual(report["workspace"], {"passed": 8, "ignored": 1, "exit": 0})
+
+    def test_broken_ps_cannot_prove_cleanup(self):
+        with patch.object(b.sp, "run", return_value=subprocess.CompletedProcess([], 1, "", "error")):
+            with self.assertRaises(RuntimeError):
+                b.process_rss([42])
+
+    def test_zombies_are_not_live_orphans(self):
+        with patch.object(b.sp, "run", return_value=subprocess.CompletedProcess([], 0, "4 Z 0\n5 S 10\n")):
+            self.assertEqual(b.process_rss([4, 5]), {5: 10240})
+
+    def test_p95_nearest_rank(self):
+        self.assertEqual(b.percentile(list(range(30, 0, -1)), 95), 29)
