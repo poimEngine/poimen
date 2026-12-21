@@ -29,3 +29,17 @@ Errors: `unsupported_version`, `handshake_required`, `invalid_request`, `frame_t
 ## Not covered yet
 
 Authorization of writers and observers (#27), terminal output streaming (#50) and input (#26) are separate. This version defines no message for them.
+
+### Grant recovery
+
+The daemon reserves each grant ID in `state.db` before contacting the
+holder. Only a holder acknowledgement makes the grant active. Revocation
+records the intent first and reports success after the holder confirms.
+After a daemon restart the live holder retains its access table. The
+daemon withdraws interrupted grants and finishes pending revocations for
+adopted sessions before accepting clients. A failed withdrawal remains
+pending. A repeated delivery cannot clear a revocation or change a role.
+
+This covers a daemon restart with the same runtime directory and database.
+Grants from earlier versions that only held them in RAM cannot be recovered.
+End those sessions before upgrading if they have outstanding grants.

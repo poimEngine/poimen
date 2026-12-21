@@ -3,6 +3,7 @@
 //! - Bounded inter-agent communication buffer / mailbox and workspace broadcasts (#107)
 //! - Durable wait registrations between coordinating agents (#107)
 
+use poimen_domain::access::{AccessGrant, AccessRole, ActorId, GrantId};
 use poimen_domain::bus::{MAX_MAILBOX_RETENTION, MessageId, MessageKind, WaitId};
 use poimen_domain::session::SessionId;
 use poimen_domain::topology::{PaneId, WorkspaceId};
@@ -67,6 +68,14 @@ impl Store {
             "PRAGMA journal_mode = WAL;
              PRAGMA synchronous = FULL;
              PRAGMA foreign_keys = ON;
+             CREATE TABLE IF NOT EXISTS access_grants (
+                 id INTEGER PRIMARY KEY AUTOINCREMENT,
+                 session_id TEXT NOT NULL,
+                 actor TEXT NOT NULL,
+                 writer INTEGER NOT NULL CHECK(writer IN (0,1)),
+                 state TEXT NOT NULL CHECK(state IN ('pending','active','revoking','revoked'))
+             );
+             CREATE INDEX IF NOT EXISTS grants_by_session ON access_grants(session_id,id);
              CREATE TABLE IF NOT EXISTS create_requests (
                  request_id    TEXT PRIMARY KEY,
                  status        TEXT NOT NULL,
@@ -117,6 +126,92 @@ impl Store {
             let _ = conn.execute(&format!("ALTER TABLE agents ADD COLUMN {col} TEXT"), []);
         }
         Ok(Self { conn })
+    }
+
+    // Allocate before contacting the holder. A failed or interrupted delivery
+    // consumes the ID too, so no later grant can inherit a live writer.
+    pub(crate) fn reserve_grant(
+        &self,
+        session: SessionId,
+        actor: ActorId,
+        role: AccessRole,
+    ) -> io::Result<AccessGrant> {
+        let n = self.conn.query_row(
+            "INSERT INTO access_grants(session_id,actor,writer,state) VALUES(?1,?2,?3,'pending') RETURNING id",
+            params![session.to_string(),actor.as_str(),role.can_write()], |row| row.get::<_,u64>(0),
+        ).map_err(db_err)?;
+        Ok(AccessGrant {
+            id: GrantId::new(n),
+            session,
+            actor,
+            role,
+            revoked: false,
+        })
+    }
+
+    pub(crate) fn activate_grant(&self, id: GrantId) -> io::Result<()> {
+        let count = self
+            .conn
+            .execute(
+                "UPDATE access_grants SET state='active' WHERE id=?1 AND state='pending'",
+                params![id.number()],
+            )
+            .map_err(db_err)?;
+        if count == 1 {
+            Ok(())
+        } else {
+            Err(io::Error::other("grant no longer pending"))
+        }
+    }
+
+    pub(crate) fn begin_revocation(&self, session: SessionId, id: GrantId) -> io::Result<bool> {
+        self.conn.execute(
+            "UPDATE access_grants SET state='revoking' WHERE session_id=?1 AND id=?2 AND state IN ('active','revoking')",
+            params![session.to_string(),id.number()],
+        ).map(|count| count==1).map_err(db_err)
+    }
+
+    pub(crate) fn finish_revocation(&self, id: GrantId) -> io::Result<()> {
+        self.conn.execute(
+            "UPDATE access_grants SET state='revoked' WHERE id=?1 AND state IN ('pending','revoking')",
+            params![id.number()],
+        ).map(|_| ()).map_err(db_err)
+    }
+
+    pub(crate) fn interrupted_grants(&self, session: SessionId) -> io::Result<Vec<GrantId>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT id FROM access_grants WHERE session_id=?1 AND state IN ('pending','revoking')"
+        ).map_err(db_err)?;
+        stmt.query_map([session.to_string()], |r| Ok(GrantId::new(r.get(0)?)))
+            .map_err(db_err)?
+            .collect::<Result<_, _>>()
+            .map_err(db_err)
+    }
+
+    pub(crate) fn list_grants(&self, session: SessionId) -> io::Result<Vec<AccessGrant>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT id, actor, writer, state FROM access_grants WHERE session_id=?1 AND state!='pending' ORDER BY id"
+        ).map_err(db_err)?;
+        let mut rows = stmt.query([session.to_string()]).map_err(db_err)?;
+        let mut grants = Vec::new();
+        while let Some(row) = rows.next().map_err(db_err)? {
+            let actor: String = row.get(1).map_err(db_err)?;
+            let writer: bool = row.get(2).map_err(db_err)?;
+            let state: String = row.get(3).map_err(db_err)?;
+            grants.push(AccessGrant {
+                session,
+                id: GrantId::new(row.get(0).map_err(db_err)?),
+                actor: ActorId::parse(&actor).map_err(io::Error::other)?,
+                role: if writer {
+                    AccessRole::Writer
+                } else {
+                    AccessRole::Observer
+                },
+                // Never report a confirmed revocation before the holder replies.
+                revoked: state == "revoked",
+            });
+        }
+        Ok(grants)
     }
 
     pub fn lookup_request(&self, request_id: &str) -> io::Result<Option<RequestOutcome>> {

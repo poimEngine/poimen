@@ -1,6 +1,6 @@
 //! Local protocol v1 server for the per-user daemon.
 
-use crate::access::{DaemonAccess, from_role_info, to_grant_info, to_holder_role};
+use crate::access::{from_role_info, to_grant_info, to_holder_role};
 use crate::holder_client::{
     grant_holder_access, query_status, revoke_holder_access, spawn_holder, terminate_holder,
     to_domain_exit,
@@ -66,7 +66,6 @@ impl SessionEntry {
 struct Registry {
     next_id: u64,
     topology: Topology,
-    access: DaemonAccess,
     sessions: BTreeMap<SessionId, SessionEntry>,
 }
 
@@ -89,12 +88,23 @@ pub fn serve_until(cfg: Config, shutdown: Arc<AtomicBool>) -> io::Result<()> {
     let store = Store::open(&cfg.runtime_dir)?;
     let adopted_set: BTreeSet<SessionId> = report.adopted.iter().copied().collect();
     let _ = store.reconcile_in_flight(&adopted_set)?;
+    // An interrupted handoff may have reached the surviving PTY. Withdraw
+    // uncertain grants before accepting clients. Never replay a grant as new.
+    for session in &report.adopted {
+        for id in store.interrupted_grants(*session)? {
+            revoke_holder_access(
+                &session_dir(&cfg.runtime_dir, *session),
+                *session,
+                &id.to_string(),
+            )?;
+            store.finish_revocation(id)?;
+        }
+    }
     let shared = Arc::new(Shared {
         cfg,
         registry: Mutex::new(Registry {
             next_id,
             topology,
-            access: DaemonAccess::default(),
             sessions,
         }),
         store: Mutex::new(store),
@@ -552,7 +562,7 @@ fn handle_grant_access(
         Err(msg) => return err(ErrorCode::InvalidRequest, msg),
     };
     let domain_role = from_role_info(role);
-    let (dir, grant) = {
+    let dir = {
         let mut reg = lock(&shared.registry);
         let Some(entry) = reg.sessions.get_mut(&session) else {
             return err(
@@ -561,22 +571,25 @@ fn handle_grant_access(
             );
         };
         refresh_entry(entry);
-        let dir = entry.dir.clone();
-        let grant = reg.access.grant(session, actor_id, domain_role);
-        (dir, grant)
+        entry.dir.clone()
     };
-    if let Err(e) = grant_holder_access(
+    let grant = match lock(&shared.store).reserve_grant(session, actor_id, domain_role) {
+        Ok(grant) => grant,
+        Err(e) => return err(ErrorCode::Internal, format!("cannot reserve grant: {e}")),
+    };
+    let result = grant_holder_access(
         &dir,
         session,
         &grant.id.to_string(),
         to_holder_role(domain_role),
-    ) {
-        let mut reg = lock(&shared.registry);
-        let _ = reg.access.revoke(session, grant.id);
-        return err(
-            ErrorCode::Internal,
-            format!("failed to register grant on holder: {e}"),
-        );
+    )
+    .and_then(|_| lock(&shared.store).activate_grant(grant.id));
+    if let Err(e) = result {
+        // If either acknowledgement was lost, retry the withdrawal on restart.
+        if revoke_holder_access(&dir, session, &grant.id.to_string()).is_ok() {
+            let _ = lock(&shared.store).finish_revocation(grant.id);
+        }
+        return err(ErrorCode::Internal, format!("cannot activate grant: {e}"));
     }
     ResponseBody::AccessGranted {
         grant: to_grant_info(&grant),
@@ -589,38 +602,52 @@ fn handle_revoke_access(shared: &Shared, session: SessionId, grant_id: &str) -> 
         Err(e) => return err(ErrorCode::InvalidRequest, e.to_string()),
     };
     let dir = {
-        let mut reg = lock(&shared.registry);
+        let reg = lock(&shared.registry);
         let Some(entry) = reg.sessions.get(&session) else {
             return err(
                 ErrorCode::UnknownSession,
                 format!("unknown session {session}"),
             );
         };
-        let dir = entry.dir.clone();
-        if !reg.access.revoke(session, parsed) {
+        entry.dir.clone()
+    };
+    match lock(&shared.store).begin_revocation(session, parsed) {
+        Ok(false) => {
             return err(
                 ErrorCode::InvalidRequest,
                 format!("unknown or already revoked grant {grant_id} on {session}"),
             );
         }
-        dir
-    };
-    let _ = revoke_holder_access(&dir, session, grant_id);
+        Err(e) => {
+            return err(
+                ErrorCode::Internal,
+                format!("cannot record revocation: {e}"),
+            );
+        }
+        Ok(true) => {}
+    }
+    if let Err(e) = revoke_holder_access(&dir, session, grant_id)
+        .and_then(|_| lock(&shared.store).finish_revocation(parsed))
+    {
+        return err(ErrorCode::Internal, format!("revocation pending: {e}"));
+    }
     ResponseBody::AccessRevoked {
         grant_id: grant_id.to_owned(),
     }
 }
 
 fn handle_list_access(shared: &Shared, session: SessionId) -> ResponseBody {
-    let reg = lock(&shared.registry);
-    if !reg.sessions.contains_key(&session) {
+    if !lock(&shared.registry).sessions.contains_key(&session) {
         return err(
             ErrorCode::UnknownSession,
             format!("unknown session {session}"),
         );
     }
-    ResponseBody::AccessList {
-        grants: reg.access.list(session),
+    match lock(&shared.store).list_grants(session) {
+        Ok(grants) => ResponseBody::AccessList {
+            grants: grants.iter().map(to_grant_info).collect(),
+        },
+        Err(e) => err(ErrorCode::Internal, format!("cannot list grants: {e}")),
     }
 }
 

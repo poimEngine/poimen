@@ -233,3 +233,17 @@ fn live_holder_enforces_observer_writer_revocation_and_allows_terminal_replies()
     handle.join().unwrap().unwrap();
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn repeated_grants_do_not_upgrade_roles_or_clear_revocation() {
+    let mut gate = InputGate::new();
+    assert!(gate.grant("g1".into(), HolderRole::Observer));
+    assert!(!gate.grant("g1".into(), HolderRole::Writer));
+    assert_eq!(
+        gate.check_write(Some("g1")),
+        Err(AccessRejection::ObserverCannotWrite)
+    );
+    gate.revoke("g2");
+    assert!(!gate.grant("g2".into(), HolderRole::Writer));
+    assert_eq!(gate.check_write(Some("g2")), Err(AccessRejection::Revoked));
+}

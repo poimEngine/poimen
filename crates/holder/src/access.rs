@@ -60,15 +60,13 @@ impl InputGate {
         Self::default()
     }
 
-    /// Register or update a live grant on this holder.
-    pub fn grant(&mut self, grant_id: String, role: HolderRole) {
-        self.grants.insert(
-            grant_id,
-            GrantEntry {
-                role,
-                revoked: false,
-            },
-        );
+    /// Repeated delivery cannot change a role or clear a revocation.
+    pub fn grant(&mut self, grant_id: String, role: HolderRole) -> bool {
+        let entry = self.grants.entry(grant_id).or_insert(GrantEntry {
+            role,
+            revoked: false,
+        });
+        !entry.revoked && entry.role == role
     }
 
     /// Revoke `grant_id` and immediately cancel every uncommitted pending write queued under it.
