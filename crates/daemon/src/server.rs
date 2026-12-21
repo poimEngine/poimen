@@ -84,9 +84,9 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 /// Bind the user-owned daemon socket and serve local protocol v1 clients until `shutdown` becomes `true`.
 pub fn serve_until(cfg: Config, shutdown: Arc<AtomicBool>) -> io::Result<()> {
     let owned = OwnedSocket::bind(&cfg.runtime_dir, cfg.owner_uid)?;
+    let store = Store::open(&cfg.runtime_dir)?;
     let (sessions, next_id, topology, report) =
         reconcile_sessions(&cfg.runtime_dir, cfg.owner_uid)?;
-    let store = Store::open(&cfg.runtime_dir)?;
     let adopted_set: BTreeSet<SessionId> = report.adopted.iter().copied().collect();
     let _ = store.reconcile_in_flight(&adopted_set)?;
     let shared = Arc::new(Shared {

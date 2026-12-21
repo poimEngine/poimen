@@ -1,4 +1,4 @@
-//! Durable persistence of monotonic daemon topology counters (`<runtime_dir>/topology.json`).
+//! Durable persistence of monotonic daemon topology counters (`<state_dir>/topology.json`).
 
 use poimen_domain::topology::{MachineId, TopologyCounters};
 use std::fs::{self, OpenOptions};
@@ -40,7 +40,7 @@ impl PersistedTopology {
 }
 
 pub(crate) fn topology_path(runtime_dir: &Path) -> PathBuf {
-    runtime_dir.join("topology.json")
+    crate::store::state_db_path(runtime_dir).with_file_name("topology.json")
 }
 
 /// Derive a stable, valid machine identifier for the local host.
@@ -76,12 +76,15 @@ pub(crate) fn load_persisted_topology(
     runtime_dir: &Path,
     owner_uid: u32,
 ) -> Option<PersistedTopology> {
-    let path = topology_path(runtime_dir);
-    let meta = fs::symlink_metadata(&path).ok()?;
+    read_topology(&topology_path(runtime_dir), owner_uid)
+}
+
+pub(crate) fn read_topology(path: &Path, owner_uid: u32) -> Option<PersistedTopology> {
+    let meta = fs::symlink_metadata(path).ok()?;
     if meta.file_type().is_symlink() || !meta.is_file() || meta.uid() != owner_uid {
         return None;
     }
-    let raw = fs::read_to_string(&path).ok()?;
+    let raw = fs::read_to_string(path).ok()?;
     let val: serde_json::Value = serde_json::from_str(&raw).ok()?;
     Some(PersistedTopology {
         machine_id: val.get("machine_id")?.as_str()?.to_string(),
@@ -96,12 +99,17 @@ pub(crate) fn save_persisted_topology(
     runtime_dir: &Path,
     state: &PersistedTopology,
 ) -> io::Result<()> {
-    let tmp = runtime_dir.join("topology.json.tmp");
     let final_path = topology_path(runtime_dir);
+    let tmp = final_path.with_extension("json.tmp");
+    // Only the daemon holding the state writer lock can be publishing counters.
+    match fs::remove_file(&tmp) {
+        Ok(()) => {}
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e),
+    }
     let mut file = OpenOptions::new()
         .write(true)
-        .create(true)
-        .truncate(true)
+        .create_new(true)
         .mode(0o600)
         .open(&tmp)?;
     fs::set_permissions(&tmp, fs::Permissions::from_mode(0o600))?;
@@ -119,5 +127,5 @@ pub(crate) fn save_persisted_topology(
     file.sync_all()?;
     drop(file);
     fs::rename(&tmp, &final_path)?;
-    Ok(())
+    fs::File::open(final_path.parent().unwrap())?.sync_all()
 }
