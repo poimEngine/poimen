@@ -111,8 +111,17 @@ fn kill_daemons_for_runtime(runtime: &Path) {
 }
 
 fn start_daemon(runtime: &Path, path_env: &str) -> DaemonGuard {
+    daemon_with_budget(runtime, path_env, None)
+}
+
+fn daemon_with_budget(runtime: &Path, path_env: &str, budget: Option<u32>) -> DaemonGuard {
     fs::create_dir_all(runtime).unwrap();
-    let child = Command::new(BIN)
+    let mut command = Command::new(BIN);
+    command.env_remove("POIMEN_MEMORY_BUDGET_MIB");
+    if let Some(cap) = budget {
+        command.env("POIMEN_MEMORY_BUDGET_MIB", cap.to_string());
+    }
+    let child = command
         .args(["--runtime-dir", &runtime.display().to_string(), "daemon"])
         .env("PATH", path_env)
         .env_remove("POIMEN_RUNTIME_DIR")
@@ -1353,7 +1362,10 @@ fn policy_reports_the_daemon_and_never_starts_a_session() {
         let reply: Value = serde_json::from_slice(&out.stdout).unwrap();
         assert_eq!(reply["compiled"], "community");
         assert_eq!(reply["active"], "community");
-        assert_eq!(reply["probe"]["decision"], "allow");
+        assert_eq!(
+            reply["probe"]["decision"],
+            if args.len() == 1 { "allow" } else { "queue" }
+        );
         assert_eq!(reply["probe"]["budget_mib"], 1024);
     }
     assert_eq!(run(&["list"]).stdout, before.stdout);
@@ -1462,6 +1474,58 @@ fn daemon_reaps_finished_holders_while_remaining_available() {
         thread::sleep(Duration::from_millis(40));
     }
     assert!(client.list_sessions().is_ok());
+    drop(daemon);
+    fs::remove_dir_all(runtime).unwrap();
+}
+
+#[test]
+#[cfg(target_os = "linux")]
+fn concurrent_creates_reserve_once_wait_and_reuse_released_capacity() {
+    use poimen_protocol::{ErrorCode, RequestBody, ResponseBody};
+    use poimen_sdk::PoimenClient;
+    let runtime = temp_dir("admission");
+    let daemon = daemon_with_budget(&runtime, "/usr/bin:/bin", Some(256));
+    let connect = || PoimenClient::connect(&runtime.join("daemon.sock")).unwrap();
+    let create = || RequestBody::Create {
+        program: "/bin/sleep".into(),
+        args: vec!["30".into()],
+        cwd: None,
+        workspace: None,
+        tab: None,
+        request_id: None,
+        extra_env: Default::default(),
+    };
+    let start = std::sync::Barrier::new(2);
+    let launch = || {
+        let mut client = connect();
+        start.wait();
+        client.call(create()).unwrap()
+    };
+    let replies = thread::scope(|scope| {
+        let first = scope.spawn(launch);
+        [launch(), first.join().unwrap()]
+    });
+    let mut client = connect();
+    let mut winner = None;
+    let mut waiting = 0;
+    for reply in replies {
+        match reply {
+            ResponseBody::Created { info } => assert!(winner.replace(info.id).is_none()),
+            ResponseBody::Error {
+                code: ErrorCode::ResourceCapacity,
+                message,
+            } if message.contains("resource_capacity") => waiting += 1,
+            body => panic!("unexpected admission {body:?}"),
+        }
+    }
+    assert_eq!(waiting, 1);
+    assert_eq!(client.list_sessions().unwrap().len(), 1);
+    client.stop_session(winner.unwrap()).unwrap();
+    let ResponseBody::Created { info } = client.call(create()).unwrap() else {
+        panic!("capacity not released")
+    };
+    assert_eq!(info.id.to_string(), "s2");
+    client.stop_session(info.id).unwrap();
     drop(daemon);
     fs::remove_dir_all(runtime).unwrap();
 }
