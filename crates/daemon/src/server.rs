@@ -136,14 +136,24 @@ pub fn serve_until_with_governor(
     let _ = store.reconcile_in_flight(&adopted_set)?;
     // An interrupted handoff may have reached the surviving PTY. Withdraw
     // uncertain grants before accepting clients. Never replay a grant as new.
+    let mut pending_withdrawals = withdrawals::Pending::default();
     for session in &report.adopted {
         for id in store.interrupted_grants(*session)? {
-            revoke_holder_access(
+            let finished = sessions.get(session).is_some_and(|e| {
+                e.session.state().is_final() && e.holder.as_ref().is_none_or(|h| h.gone())
+            });
+            if finished {
+                store.finish_revocation(id)?;
+                continue;
+            }
+            match revoke_holder_access(
                 &session_dir(&cfg.runtime_dir, *session),
                 *session,
                 &id.to_string(),
-            )?;
-            store.finish_revocation(id)?;
+            ) {
+                Ok(()) => store.finish_revocation(id)?,
+                Err(_) => pending_withdrawals.schedule((*session, id), 0),
+            }
         }
     }
     let registry = Arc::new(Mutex::new(Registry {
@@ -182,7 +192,7 @@ pub fn serve_until_with_governor(
         admission: Mutex::default(),
         roles: Default::default(),
         advanced: Condvar::new(),
-        withdrawals: Mutex::default(),
+        withdrawals: Mutex::new(pending_withdrawals),
         stops: Mutex::default(),
         creates: Mutex::default(),
         governor,
@@ -1107,7 +1117,7 @@ fn handle_revoke_access(shared: &Shared, session: SessionId, grant_id: &str) -> 
         Ok(g) => g,
         Err(e) => return err(ErrorCode::InvalidRequest, e.to_string()),
     };
-    let dir = {
+    let (dir, holder_gone) = {
         let reg = lock(&shared.registry);
         let Some(entry) = reg.sessions.get(&session) else {
             return err(
@@ -1115,7 +1125,9 @@ fn handle_revoke_access(shared: &Shared, session: SessionId, grant_id: &str) -> 
                 format!("unknown session {session}"),
             );
         };
-        entry.dir.clone()
+        let gone =
+            entry.session.state().is_final() && entry.holder.as_ref().is_none_or(|h| h.gone());
+        (entry.dir.clone(), gone)
     };
     match lock(&shared.store).begin_revocation(session, parsed) {
         Ok(false) => {
@@ -1131,6 +1143,17 @@ fn handle_revoke_access(shared: &Shared, session: SessionId, grant_id: &str) -> 
             );
         }
         Ok(true) => {}
+    }
+    if holder_gone {
+        if let Err(e) = lock(&shared.store).finish_revocation(parsed) {
+            return err(
+                ErrorCode::Internal,
+                format!("cannot finish revocation: {e}"),
+            );
+        }
+        return ResponseBody::AccessRevoked {
+            grant_id: grant_id.to_owned(),
+        };
     }
     if let Err(e) = withdrawals::withdraw(shared, &dir, session, parsed) {
         return err(ErrorCode::Internal, format!("revocation pending: {e}"));

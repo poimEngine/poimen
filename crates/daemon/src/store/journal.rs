@@ -10,6 +10,9 @@ const TABLES: &[&str] = &[
     "labels",
     "agent_messages",
     "agent_waits",
+    "agent_policies",
+    "agent_deliveries",
+    "agent_evidence",
     "agents",
     "access_grants",
     "resources",
@@ -98,6 +101,11 @@ impl Table {
         Ok(())
     }
 
+    fn clear(&self, db: &Connection) -> rusqlite::Result<()> {
+        db.execute(&format!("DELETE FROM {}", self.name), [])?;
+        Ok(())
+    }
+
     fn restore(&self, db: &Connection) -> rusqlite::Result<()> {
         let name = self.name;
         let values = self
@@ -106,7 +114,6 @@ impl Table {
             .map(|c| format!("json_extract(e.body,'$.{c}')"))
             .collect::<Vec<_>>()
             .join(",");
-        db.execute(&format!("DELETE FROM {name}"), [])?;
         db.execute(
             &format!(
                 "INSERT INTO {name} ({}) SELECT {values} FROM event_log e
@@ -246,6 +253,7 @@ impl Store {
         let flag = DbConfig::SQLITE_DBCONFIG_ENABLE_TRIGGER;
         tx.set_db_config(flag, false)?;
         let result = (|| {
+            let mut tables = Vec::with_capacity(TABLES.len());
             for name in TABLES {
                 if let Some(table) = Table::load(&tx, name)? {
                     covered += tx.query_row(
@@ -253,10 +261,18 @@ impl Store {
                         [name],
                         |r| r.get::<_, i64>(0),
                     )?;
-                    table.restore(&tx)?;
+                    tables.push(table);
                 }
             }
-            if covered != count {
+            // Clear children before parents so foreign_keys=ON never rejects rebuilds.
+            for table in tables.iter().rev() {
+                table.clear(&tx)?;
+            }
+            for table in &tables {
+                table.restore(&tx)?;
+            }
+            let fk_violation: bool = tx.prepare("PRAGMA foreign_key_check")?.exists([])?;
+            if fk_violation || covered != count {
                 return Err(rusqlite::Error::InvalidQuery);
             }
             Ok(())
@@ -513,5 +529,72 @@ mod tests {
         let before = count(&store);
         compact(&store.conn).unwrap();
         assert_eq!(count(&store), before);
+    }
+
+    #[test]
+    fn rebuild_and_restore_preserve_policies_deliveries_and_evidence_with_foreign_keys() {
+        let mut original = store();
+        original
+            .conn
+            .execute(
+                "INSERT INTO agent_policies(pane,session,attempt,root,depth,cwd,policy)
+                 VALUES('w1:p1','s1','att-1','root-1',0,'/tmp','{\"name\":\"a\"}')",
+                [],
+            )
+            .unwrap();
+        original
+            .conn
+            .execute(
+                "INSERT INTO agent_waits(workspace,waiter_pane,awaited_panes_json,reason,status,created_at_ms)
+                 VALUES('w1','w1:p2','[\"w1:p1\"]','keyed','pending',100)",
+                [],
+            )
+            .unwrap();
+        let wait_id = original.conn.last_insert_rowid();
+        original
+            .conn
+            .execute(
+                "INSERT INTO agent_deliveries(producer,recipient,result_key,wait_id,message_id,payload)
+                 VALUES('w1:p1','w1:p2','k1',?1,'m1','{\"ok\":true}')",
+                [wait_id],
+            )
+            .unwrap();
+        original
+            .conn
+            .execute(
+                "INSERT INTO agent_evidence(producer,recipient,result_key,attempt_uid,input_revision,format,sha256,accepted_at_ms)
+                 VALUES('w1:p1','w1:p2','k1','att-1','rev1','json','abc',200)",
+                [],
+            )
+            .unwrap();
+
+        original.rebuild_projection().unwrap();
+        let mut copy = store();
+        copy.restore_journal(&original).unwrap();
+
+        for db in [&original.conn, &copy.conn] {
+            let policies: i64 = db
+                .query_row(
+                    "SELECT count(*) FROM agent_policies WHERE pane='w1:p1'",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            let deliveries: i64 = db
+                .query_row(
+                    "SELECT count(*) FROM agent_deliveries WHERE result_key='k1' AND wait_id=?1",
+                    [wait_id],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            let evidence: i64 = db
+                .query_row(
+                    "SELECT count(*) FROM agent_evidence WHERE result_key='k1' AND sha256='abc'",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!((policies, deliveries, evidence), (1, 1, 1));
+        }
     }
 }
