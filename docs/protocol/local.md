@@ -42,6 +42,14 @@ Transport-independent: the same messages run over a Unix socket, an SSH tunnel o
 
 A frame is a 4-byte big-endian length followed by that many bytes of UTF-8 JSON. The payload limit is 64 KiB (`MAX_FRAME_LEN`). The length is checked before any buffer is allocated. An oversized incoming length cannot be skipped safely. The receiver replies `frame_too_large` with ID 0, then closes the connection. Malformed JSON returns `invalid_request` with ID 0. If an outgoing response exceeds the frame budget the server substitutes `frame_too_large` with the original request ID and accepts more requests on the same connection. Terminal traffic uses the [holder protocol](holder.md).
 
+## Lookup by pane ID
+
+A successful `hello_ok` may include `capabilities: ["resolve_pane"]`. Missing capabilities mean legacy v1. Older clients ignore this additive field. Capability names are scoped to this authenticated connection. The [extended hello](../../tests/fixtures/protocol/res-hello-capabilities.json) and [old hello](../../tests/fixtures/protocol/res-hello-ok.json) are both supported.
+
+On a capable connection the client sends [`resolve_pane`](../../tests/fixtures/protocol/req-resolve-pane.json). The daemon looks up the pane index, checks the selected holder without the registry lock and rechecks the mapping and running state. The reply is an ordinary `info` or `unknown_session`. The CLI maps the latter to `unknown_pane`. A managed caller can resolve panels in its own workspace. The SDK rejects a mismatched pane or a different workspace in the reply.
+
+This operation is read-only. Only a v1 peer missing the capability takes the paginated `list` path on the same connection. Never issue a broader query after a refusal, a protocol error or a broken connection. The peer may have changed state before a subsequent lookup.
+
 ## Session and mailbox pages
 
 An agent payload is limited to 8,192 UTF-8 bytes before JSON encoding. Even 8,192 escaped control bytes use at most 49,152 bytes for the text. The daemon checks this before writing the message to SQLite. Existing records remain intact.

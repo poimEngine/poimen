@@ -39,6 +39,7 @@ pub struct PoimenClient {
     stream: UnixStream,
     next_id: u64,
     negotiated_version: u32,
+    capabilities: Vec<String>,
 }
 
 impl PoimenClient {
@@ -55,11 +56,12 @@ impl PoimenClient {
             stream,
             next_id: 1,
             negotiated_version: 0,
+            capabilities: vec![],
         };
         match client.call(RequestBody::Hello {
             versions: SUPPORTED_VERSIONS.to_vec(),
         })? {
-            ResponseBody::HelloOk { version } => {
+            ResponseBody::HelloOk { version } if SUPPORTED_VERSIONS.contains(&version) => {
                 client.negotiated_version = version;
                 Ok(client)
             }
@@ -80,8 +82,20 @@ impl PoimenClient {
     pub fn call_page(&mut self, body: RequestBody) -> Result<ResponseBody, SdkError> {
         let id = self.next_id;
         self.next_id += 1;
+        let hello = matches!(body, RequestBody::Hello { .. });
         write_request(&mut self.stream, &Request { id, body }).map_err(SdkError::Frame)?;
-        let res: Response = read_frame(&mut self.stream).map_err(SdkError::Frame)?;
+        let res: Response = if hello {
+            let reply: poimen_protocol::HelloResponse =
+                read_frame(&mut self.stream).map_err(SdkError::Frame)?;
+            if reply.response.id == id
+                && matches!(reply.response.body, ResponseBody::HelloOk { .. })
+            {
+                self.capabilities = reply.capabilities;
+            }
+            reply.response
+        } else {
+            read_frame(&mut self.stream).map_err(SdkError::Frame)?
+        };
         if res.id != id {
             return Err(SdkError::UnexpectedResponse(format!(
                 "response id mismatch: expected {id}, got {}",
@@ -89,6 +103,38 @@ impl PoimenClient {
             )));
         }
         Ok(res.body)
+    }
+
+    pub fn supports(&self, capability: &str) -> bool {
+        self.capabilities.iter().any(|name| name == capability)
+    }
+
+    /// Reuse this connection. Only pre-capability v1 daemons need List.
+    /// A refusal by a capable daemon must never trigger a wider query.
+    pub fn resolve_pane(&mut self, pane: PaneId) -> Result<SessionInfo, SdkError> {
+        let owns = |info: &SessionInfo| {
+            info.topology
+                .as_ref()
+                .is_some_and(|t| t.pane == pane && t.workspace == pane.workspace())
+                && matches!(info.state, poimen_protocol::StateInfo::Running)
+        };
+        if !self.supports(poimen_protocol::RESOLVE_PANE) {
+            return self
+                .list_sessions()?
+                .into_iter()
+                .find(owns)
+                .ok_or_else(|| SdkError::Daemon {
+                    code: ErrorCode::UnknownSession,
+                    message: format!("no live session owns pane {pane}"),
+                });
+        }
+        match self.call(RequestBody::ResolvePane { pane })? {
+            ResponseBody::Info { info } if owns(&info) => Ok(info),
+            ResponseBody::Error { code, message } => Err(SdkError::Daemon { code, message }),
+            _ => Err(SdkError::UnexpectedResponse(
+                "invalid pane resolution".into(),
+            )),
+        }
     }
 
     /// Enumerate workspace roots and tabs, even before the first pane opens.

@@ -332,6 +332,12 @@ Todos los subcomandos bajo `workspace`, `tab`, `pane` y `agent` siguen un contra
 - **Código `1`:** error en tiempo de ejecución, JSON en `stderr`.
 - **Código `2`:** error de uso (flags inválidos, tecla desconocida, argumentos faltantes).
 
+### Identificar la sesión de un panel
+
+Usa `poimen pane resolve w1:p2` para obtener el ID de la sesión en ejecución, su estado y el espacio, pestaña y máquina del panel. Desde una shell administrada puedes usar `poimen pane resolve --current`. Si has cerrado el panel, la orden devuelve `unknown_pane`. Para descubrir los paneles disponibles, usa `poimen pane list`.
+
+La CLI usa `PoimenClient::resolve_pane` del SDK. Con un daemon actualizado consulta directamente el panel por su ID. Si el daemon v1 carece de esa capacidad, conserva la compatibilidad leyendo la lista. Un rechazo de permisos se entrega al llamante sin hacer otra consulta.
+
 ### Comandos de `workspace`, `tab` y `pane`
 ```bash
 # Explorar y crear topología

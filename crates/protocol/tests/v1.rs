@@ -42,6 +42,15 @@ fn requests() -> Vec<(&'static str, Request)> {
         ),
         ("req-list", r(3, RequestBody::List)),
         (
+            "req-resolve-pane",
+            r(
+                12,
+                RequestBody::ResolvePane {
+                    pane: "w1:p2".parse().unwrap(),
+                },
+            ),
+        ),
+        (
             "req-list-after",
             r(
                 9,
@@ -404,5 +413,26 @@ fn topology_fields_round_trip_and_reject_bad_ids() {
     assert_eq!(
         read_frame::<_, Request>(&mut Cursor::new(buf)).unwrap(),
         msg_req
+    );
+}
+
+#[test]
+fn old_and_current_hello_decoders_interoperate() {
+    let old = include_str!("../../../tests/fixtures/protocol/res-hello-ok.json");
+    let new = include_str!("../../../tests/fixtures/protocol/res-hello-capabilities.json");
+    let legacy: Response = serde_json::from_str(old).unwrap();
+    let hello: HelloResponse = serde_json::from_str(new).unwrap();
+    assert_eq!(hello.capabilities, [RESOLVE_PANE]);
+    assert_eq!(hello.response, legacy);
+    assert_eq!(serde_json::from_str::<Response>(new).unwrap(), legacy);
+    assert!(
+        serde_json::from_str::<HelloResponse>(old)
+            .unwrap()
+            .capabilities
+            .is_empty()
+    );
+    assert_eq!(
+        serde_json::to_value(hello).unwrap(),
+        serde_json::from_str::<Value>(new).unwrap()
     );
 }

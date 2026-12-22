@@ -126,11 +126,14 @@ fn current_tab_from_env() -> Option<TabId> {
 }
 
 fn resolve_pane_session(client: &mut DaemonClient, pane: PaneId) -> Result<SessionInfo, CliError> {
-    let sessions = list_sessions(client)?;
-    sessions
-        .into_iter()
-        .find(|s| s.topology.as_ref().is_some_and(|t| t.pane == pane))
-        .ok_or_else(|| runtime_err("unknown_pane", format!("no session owns pane {pane}")))
+    client.0.resolve_pane(pane).map_err(|err| match err {
+        poimen_sdk::SdkError::Daemon {
+            code: ErrorCode::UnknownSession,
+            message,
+        } => runtime_err("unknown_pane", message),
+        poimen_sdk::SdkError::Daemon { code, message } => daemon_err(code, &message),
+        other => runtime_err("daemon_error", other.to_string()),
+    })
 }
 
 fn resolve_agent_or_pane(
@@ -665,12 +668,24 @@ pub fn run_tab(runtime_dir: &Path, args: &[String]) -> Result<(), CliError> {
 pub fn run_pane(runtime_dir: &Path, args: &[String]) -> Result<(), CliError> {
     let Some(sub) = args.first().map(String::as_str) else {
         return Err(usage(
-            "usage: poimen pane <list|split|run|read|wait-output|send-keys> ...",
+            "usage: poimen pane <list|resolve|split|run|read|wait-output|send-keys> ...",
         ));
     };
     let rest = &args[1..];
     match sub {
         "list" => run_pane_list(runtime_dir, rest),
+        "resolve" => {
+            let (pane, extra) = parse_pane_target(rest)?;
+            if !extra.is_empty() {
+                return Err(usage("usage: poimen pane resolve <pane-id>|--current"));
+            }
+            let mut client = connect_daemon(runtime_dir)?;
+            let info = resolve_pane_session(&mut client, pane)?;
+            print_json(
+                &json!({"ok":true,"pane":pane.to_string(),"session":info.id.to_string(),"topology":info.topology,"state":info.state}),
+            );
+            Ok(())
+        }
         "rename" => run_rename(runtime_dir, "pane", rest),
         "split" => run_pane_split(runtime_dir, rest),
         "run" => run_pane_run(runtime_dir, rest),
