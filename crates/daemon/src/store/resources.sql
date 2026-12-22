@@ -59,3 +59,20 @@ CREATE UNIQUE INDEX IF NOT EXISTS one_active_attempt ON resources(
 CREATE UNIQUE INDEX IF NOT EXISTS one_accepted_result ON resources(
     json_extract(spec,'$.run_uid'),json_extract(spec,'$.body.node_uid'))
     WHERE json_extract(spec,'$.poimen_lifecycle')='v1' AND kind='Result';
+
+-- Launch authorization is never derived from a public Task or Run document.
+CREATE TABLE IF NOT EXISTS managed_patterns (
+    run_uid TEXT PRIMARY KEY,
+    profile TEXT NOT NULL CHECK(json_valid(profile))
+) STRICT;
+CREATE TABLE IF NOT EXISTS pattern_outputs (
+    attempt_uid TEXT PRIMARY KEY,
+    run_uid TEXT NOT NULL,
+    format TEXT NOT NULL,
+    input_revision TEXT NOT NULL,
+    payload TEXT NOT NULL,
+    sha256 TEXT NOT NULL
+) STRICT;
+CREATE INDEX IF NOT EXISTS managed_output_run ON pattern_outputs(run_uid);
+CREATE INDEX IF NOT EXISTS active_patterns ON resources(phase,uid)
+    WHERE kind='Run' AND phase IN ('queued','working','waiting','cancel_pending');

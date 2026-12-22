@@ -134,6 +134,66 @@ fn examples() -> Vec<(Operation, Reply)> {
                 machine: "local".into(),
             },
         ),
+        (
+            Operation::PatternStart {
+                workspace: "w1".into(),
+                request_id: run.uid,
+                cwd: "/work/project".into(),
+                flow: poimen_domain::flow::Flow::from_json(include_bytes!(
+                    "../../../tests/fixtures/flows/review.json"
+                ))
+                .unwrap(),
+                input_revision: "abc".into(),
+                goal: "Review changes".into(),
+            },
+            committed(1),
+        ),
+        (
+            Operation::PatternSubmit {
+                attempt_uid: uid(12),
+                input_revision: "abc".into(),
+                format: "json".into(),
+                payload: "{}".into(),
+                sha256: "44136fa355b3678a1146ad16f7e8649e94fb4fc21fe77e8310c060f61caaff8a".into(),
+            },
+            Reply::PatternSubmitted {
+                attempt_uid: uid(12),
+                sha256: "44136fa355b3678a1146ad16f7e8649e94fb4fc21fe77e8310c060f61caaff8a".into(),
+            },
+        ),
+        (
+            Operation::PatternOutput {
+                workspace: "w1".into(),
+                run_uid: run.uid,
+                node: "plan".into(),
+            },
+            Reply::PatternValue {
+                run_uid: run.uid,
+                node: "plan".into(),
+                attempt_uid: uid(12),
+                input_revision: "abc".into(),
+                format: "json".into(),
+                payload: "{}".into(),
+                sha256: "44136fa355b3678a1146ad16f7e8649e94fb4fc21fe77e8310c060f61caaff8a".into(),
+            },
+        ),
+        (
+            Operation::PatternConsult {
+                attempt_uid: uid(12),
+                request_id: uid(9),
+                evidence_ref: "result-1".into(),
+            },
+            committed(4),
+        ),
+        (
+            Operation::PatternResume {
+                workspace: "w1".into(),
+                run_uid: run.uid,
+                request_id: uid(10),
+                expected_version: 5,
+            },
+            committed(6),
+        ),
     ]
 }
 

@@ -17,6 +17,11 @@ pub const CAPABILITIES: &[&str] = &[
     "apply",
     "cancel",
     crate::RESOLVE_PANE,
+    "pattern_start",
+    "pattern_submit",
+    "pattern_output",
+    "pattern_consult",
+    "pattern_resume",
 ];
 pub const MAX_WAIT_MS: u32 = 15_000;
 pub const MAX_DEADLINE_MS: u64 = 60_000;
@@ -81,6 +86,38 @@ pub enum Operation {
         run_uid: Uuid,
         expected_version: u64,
     },
+    /// Only the operator can enable launch. The request UUID is also the Run UID.
+    PatternStart {
+        request_id: Uuid,
+        workspace: String,
+        cwd: String,
+        flow: poimen_domain::flow::Flow,
+        input_revision: String,
+        goal: String,
+    },
+    PatternSubmit {
+        attempt_uid: Uuid,
+        input_revision: String,
+        format: String,
+        payload: String,
+        sha256: String,
+    },
+    PatternOutput {
+        workspace: String,
+        run_uid: Uuid,
+        node: String,
+    },
+    PatternConsult {
+        attempt_uid: Uuid,
+        request_id: Uuid,
+        evidence_ref: String,
+    },
+    PatternResume {
+        workspace: String,
+        run_uid: Uuid,
+        request_id: Uuid,
+        expected_version: u64,
+    },
     ResolvePane {
         pane: String,
     },
@@ -95,6 +132,11 @@ impl Operation {
             Self::CancelWatch { .. } => "cancel_watch",
             Self::Apply { .. } => "apply",
             Self::Cancel { .. } => "cancel",
+            Self::PatternStart { .. } => "pattern_start",
+            Self::PatternSubmit { .. } => "pattern_submit",
+            Self::PatternOutput { .. } => "pattern_output",
+            Self::PatternConsult { .. } => "pattern_consult",
+            Self::PatternResume { .. } => "pattern_resume",
             Self::ResolvePane { .. } => crate::RESOLVE_PANE,
         }
     }
@@ -127,6 +169,19 @@ pub enum Reply {
         uid: Uuid,
         resource_version: u64,
         generation: u64,
+    },
+    PatternSubmitted {
+        attempt_uid: Uuid,
+        sha256: String,
+    },
+    PatternValue {
+        run_uid: Uuid,
+        node: String,
+        attempt_uid: Uuid,
+        input_revision: String,
+        format: String,
+        payload: String,
+        sha256: String,
     },
     Panel {
         pane: String,

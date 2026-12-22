@@ -18,10 +18,19 @@ use uuid::Uuid;
 #[serde(deny_unknown_fields)]
 pub(crate) struct Frozen {
     revision: String,
-    flow: Flow,
+    pub(crate) flow: Flow,
 }
 
 impl Frozen {
+    pub(crate) fn verify(&self) -> Result<(), ResourceError> {
+        let invalid = || ResourceError::Lifecycle(Fault::InvalidGraph);
+        let saved = self.flow.to_json().map_err(|_| invalid())?;
+        if self.revision != format!("sha256:{:x}", Sha256::digest(saved)) {
+            return Err(invalid());
+        }
+        Ok(())
+    }
+
     fn new(mut flow: Flow) -> Result<Self, String> {
         flow.nodes.sort_by(|a, b| a.id.cmp(&b.id));
         for node in &mut flow.nodes {
@@ -47,6 +56,20 @@ impl Frozen {
 pub struct CompiledPattern {
     frozen: Frozen,
     plan: Plan,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) launch: Option<LaunchProfile>,
+}
+
+/// Private operator consent. A library registration or ordinary Apply has no
+/// launch profile and can never be picked up by the process controller.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub(crate) struct LaunchProfile {
+    pub cwd: String,
+    pub fingerprint: String,
+}
+
+pub fn result_hash(payload: &str) -> String {
+    format!("{:x}", Sha256::digest(payload.as_bytes()))
 }
 
 impl CompiledPattern {
@@ -106,7 +129,16 @@ impl CompiledPattern {
             dependencies,
         };
         Execution::create(plan.clone()).map_err(|e| format!("invalid execution plan: {e:?}"))?;
-        Ok(Self { frozen, plan })
+        Ok(Self {
+            frozen,
+            plan,
+            launch: None,
+        })
+    }
+
+    pub(crate) fn enable(&mut self, uid: Uuid, profile: LaunchProfile) {
+        self.plan.run_uid = uid;
+        self.launch = Some(profile);
     }
 
     pub fn revision(&self) -> &str {
@@ -152,10 +184,6 @@ pub fn claim_ready(
 ) -> Result<Decision, ResourceError> {
     let (run, frozen) = store.pattern_state(owner, workspace, run_uid, version)?;
     let invalid = || ResourceError::Lifecycle(Fault::InvalidGraph);
-    let saved = frozen.flow.to_json().map_err(|_| invalid())?;
-    if frozen.revision != format!("sha256:{:x}", Sha256::digest(saved)) {
-        return Err(invalid());
-    }
     let status = run.records.get(&run_uid).ok_or_else(invalid)?;
     if status.phase != Phase::Working {
         return Ok(Decision::Paused {

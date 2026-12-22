@@ -56,9 +56,22 @@ fn fail<T>(code: ErrorCode, message: impl Into<String>) -> Result<T, (ErrorCode,
     Err((code, message.into()))
 }
 
+pub(super) enum Caller<'a> {
+    Client(&'a UnixStream),
+    Pattern(Uuid),
+}
+impl Caller<'_> {
+    fn cancelled(&self, shared: &Shared) -> bool {
+        match self {
+            Self::Client(conn) => poimen_local::disconnected(*conn).unwrap_or(true),
+            Self::Pattern(id) => !lock(&shared.store).pattern_live(*id).unwrap_or(false),
+        }
+    }
+}
+
 pub(super) fn reserve(
     shared: &Shared,
-    requester: &UnixStream,
+    requester: Caller<'_>,
     request_id: Option<&str>,
     digest: &str,
     reservation: AdmissionRequest,
@@ -82,6 +95,17 @@ pub(super) fn reserve(
         }
         Err(e) => return fail(ErrorCode::Internal, e.to_string()),
     };
+    if let Caller::Pattern(id) = requester {
+        // The Run writer already reserved the attempt. This same identity is
+        // unique in the queue, launch journal, policy and verified delivery.
+        slot.uid = id;
+        // A restart can leave the original, still-valid FIFO ticket behind.
+        // Rejoin it by the writer-assigned UID rather than enqueueing twice.
+        slot.queued = lock(&shared.store)
+            .queue_head(id)
+            .map_err(|e| (ErrorCode::Internal, e.to_string()))?
+            .is_some();
+    }
     let uid = slot.uid;
     let mut reason = "queued: resource_capacity (earlier request)".to_string();
     // Establish FIFO order before releasing the lock for potentially slow
@@ -105,7 +129,7 @@ pub(super) fn reserve(
     turn.queued = Some(uid);
     let degraded;
     let mut reg = loop {
-        if poimen_local::disconnected(requester).unwrap_or(true) {
+        if requester.cancelled(shared) {
             report.outcome = "cancelled";
             report.reason = "disconnected";
             return fail(ErrorCode::ResourceCapacity, "queued caller disconnected");
@@ -182,7 +206,7 @@ pub(super) fn reserve(
             .unwrap_or_else(|e| e.into_inner())
             .0;
     };
-    if poimen_local::disconnected(requester).unwrap_or(true) {
+    if requester.cancelled(shared) {
         report.outcome = "cancelled";
         report.reason = "disconnected";
         return fail(ErrorCode::ResourceCapacity, "queued caller disconnected");

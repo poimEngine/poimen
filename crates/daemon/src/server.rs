@@ -7,6 +7,7 @@ use crate::store::coordination::Scope;
 use poimen_protocol::coordination::{COORDINATION, EVIDENCE};
 mod control;
 mod page;
+mod patterns;
 mod pressure;
 use page::Page;
 use poimen_protocol::PageCursor;
@@ -99,6 +100,7 @@ struct Shared {
     result_ready: Condvar,
     delegating: Mutex<()>,
     control: control::Hub,
+    patterns: std::sync::mpsc::SyncSender<()>,
     store: Mutex<Store>,
     children: Mutex<Vec<std::process::Child>>,
     next_client: AtomicU64,
@@ -163,7 +165,9 @@ pub fn serve_until_with_governor(
     })?;
     let governor: Arc<dyn ResourceGovernor> = governor.into();
     pressure::start(Arc::downgrade(&registry), governor.clone(), adopted_set)?;
+    let (patterns, wake) = std::sync::mpsc::sync_channel(1);
     let shared = Arc::new(Shared {
+        patterns,
         key: Arc::clone(&owned.key),
         cfg,
         identity_ready: Condvar::new(),
@@ -185,6 +189,7 @@ pub fn serve_until_with_governor(
     });
 
     recovery::start(Arc::downgrade(&shared))?;
+    patterns::start(Arc::downgrade(&shared), wake)?;
     let mut next_reap = std::time::Instant::now();
     while !shutdown.load(Ordering::SeqCst) {
         // Keep ownership of our child handles. Never wait for external holders
@@ -660,9 +665,9 @@ fn handle_create(
         extra_env.get("POIMEN_ROLE").map(String::as_str),
         trusted_role,
     );
-    let capacity::Launch { uid, id, dir, ctx } = match capacity::reserve(
+    let launch = match capacity::reserve(
         shared,
-        requester,
+        capacity::Caller::Client(requester),
         request_id,
         &digest,
         reservation,
@@ -672,6 +677,21 @@ fn handle_create(
         Ok(launch) => launch,
         Err((code, message)) => return err(code, message),
     };
+    start_reserved(shared, launch, program, args, cwd, extra_env, scope, false)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn start_reserved(
+    shared: &Shared,
+    launch: capacity::Launch,
+    program: &str,
+    args: &[String],
+    cwd: Option<&str>,
+    extra_env: &BTreeMap<String, String>,
+    scope: Option<&Scope>,
+    managed: bool,
+) -> ResponseBody {
+    let capacity::Launch { uid, id, dir, ctx } = launch;
     if let Some(scope) = scope {
         let registration = lock(&shared.store).bind_agent(id, ctx.pane, uid, scope);
         if let Err(failure) = registration {
@@ -693,7 +713,11 @@ fn handle_create(
     let mut bound = None;
     let result = spawn_holder(
         |process| {
-            lock(&shared.store).bind_process(uid, process)?;
+            let store = lock(&shared.store);
+            if managed && !store.pattern_live(uid).unwrap_or(false) {
+                return Err(io::Error::other("pattern no longer active"));
+            }
+            store.bind_process(uid, process)?;
             bound = Some(process.clone());
             Ok(())
         },

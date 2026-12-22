@@ -56,6 +56,9 @@ pub(super) fn verify_output(
 ) -> Result<(), ResourceError> {
     let reject = || ResourceError::Lifecycle(Fault::InvalidEvidence);
     let attempt = output.attempt_uid.to_string();
+    if output.artifact_ref.starts_with("poimen:pattern:") {
+        return super::patterns::verify_result(tx, workspace, output);
+    }
     let Some(reference) = output.artifact_ref.strip_prefix(PREFIX) else {
         // Other trusted producers keep their existing external artifact contract.
         if tx.query_row(
