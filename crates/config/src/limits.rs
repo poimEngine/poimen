@@ -132,6 +132,23 @@ pub fn explain_key<'a>(resolved: &'a Resolved, key: &str) -> Result<(String, &'a
     let c = &resolved.config;
     let src = |k: &str| resolved.sources.get(k).unwrap_or(&Source::Default);
     match key {
+        "validation" | "validation.mode" | "validation.workers" | "validation.max_concurrent" => {
+            use crate::ValidationMode::*;
+            let value = match (c.validation, key) {
+                (Explicit(l), "validation.workers") => l.workers.to_string(),
+                (Explicit(l), "validation.max_concurrent") => l.max_concurrent.to_string(),
+                (Strict, "validation.workers" | "validation.max_concurrent") => "1".into(),
+                (Adaptive, "validation.workers" | "validation.max_concurrent") => "policy".into(),
+                (Explicit(l), "validation") => format!(
+                    "explicit workers={} max_concurrent={}",
+                    l.workers, l.max_concurrent
+                ),
+                (Explicit(_), _) => "explicit".into(),
+                (Adaptive, _) => "adaptive".into(),
+                (Strict, _) => "strict".into(),
+            };
+            Ok((value, src("validation")))
+        }
         "session.default_shell_profile" => Ok((
             c.session
                 .default_shell_profile

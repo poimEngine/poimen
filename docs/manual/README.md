@@ -585,3 +585,22 @@ Usa `poimen inspect s1` para distinguir los resultados.
 Al volver al panel en la TUI o usar `poimen attach s1` se intenta recuperar el historial. Si falla, la sesión sigue abierta. Conserva el archivo `s1.spill` en la carpeta privada `history` de la instancia. Comprueba el espacio disponible, los permisos y el error antes de reconectar. Una copia dañada exige recuperar los datos originales. No cierres la sesión si quieres recuperar su historial. Mientras quede un error de recuperación, las aperturas nuevas pueden devolver `resource_capacity`.
 
 La política comunitaria mantiene la admisión de memoria. El guardado automático requiere una distribución con la política de recuperación habilitada. Tras reiniciar el daemon, las sesiones adoptadas pueden restaurar una copia existente y quedan fuera de nuevos recortes mientras se desconozca su rol original.
+
+### Configurar validaciones finitas
+
+Usa la sección `[validation]` en el archivo de usuario que indica `poimen config path`. Configura los límites de trabajos finitos como una compilación o una prueba. Las sesiones interactivas y los servicios usan su propio límite `session.max_concurrent`.
+
+```toml
+schema_version = 1
+
+[validation]
+mode = "explicit"
+workers = 2
+max_concurrent = 4
+```
+
+El ejemplo permite hasta cuatro trabajos simultáneos con dos trabajadores solicitados por trabajo. Ambos números deben ser enteros de 1 a 65535. Si eliges `mode = "strict"`, omite ambos números. Es el valor predeterminado y permite un trabajo con un trabajador. Con `mode = "adaptive"` también debes omitirlos. La política selecciona los límites, con respaldo estricto en la edición comunitaria.
+
+También puedes usar `poimen.setup({validation = {mode = "adaptive"}})` en el `init.lua` de usuario. Para pasar de valores explícitos a adaptativos elimina la configuración explícita de ambas fuentes. Los proyectos no pueden cambiar estos límites compartidos.
+
+Comprueba la configuración con `poimen config check` y consulta `poimen config explain validation`. También puedes consultar `validation.mode`, `validation.workers` y `validation.max_concurrent`.

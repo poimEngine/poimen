@@ -140,6 +140,7 @@ pub(crate) fn eval_lua(source: &str, file: &str) -> Result<Partial, ConfigError>
 
     let mut merged = Partial::default();
     for p in collected.borrow_mut().drain(..) {
+        p.check_validation(merged.validation, file)?;
         merged = merged.merge(p);
     }
 
@@ -150,6 +151,7 @@ pub(crate) fn eval_lua(source: &str, file: &str) -> Result<Partial, ConfigError>
             message: format!("lua returned invalid config table: {e}"),
         })?;
         let partial = Partial::from_raw_patch(patch, file)?;
+        partial.check_validation(merged.validation, file)?;
         merged = merged.merge(partial);
     }
 

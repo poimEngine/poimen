@@ -19,3 +19,9 @@ pub use policy::{
     AdmissionDecision, AdmissionRequest, CleanupCapability, CleanupReport, CommunityGovernor,
     HostMemorySnapshot, ReclaimAction, ResourceGovernor, ResourceRole, SessionResourceSnapshot,
 };
+pub mod validation;
+pub use validation::{
+    ScheduledWork, ValidationHeadroom, ValidationInput, ValidationJob, ValidationLimits,
+    ValidationMode, ValidationPlan, ValidationProfile, ValidationQueueReason, ValidationReason,
+    ValidationStop, plan_validation,
+};

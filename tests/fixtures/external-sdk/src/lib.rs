@@ -30,6 +30,18 @@ impl ResourceGovernor for BudgetGovernor {
         "external-budget-governor"
     }
 
+    fn adaptive_validation(&self, memory: poimen_sdk::ValidationHeadroom) -> poimen_sdk::ValidationPlan {
+        use poimen_sdk::{ValidationLimits, ValidationPlan, ValidationProfile, ValidationReason};
+        match memory.usable_bytes() {
+            Some(bytes) if bytes >= 512 << 20 => ValidationPlan {
+                limits: ValidationLimits::new(2, 4).unwrap(),
+                profile: ValidationProfile::Balanced,
+                reason: ValidationReason::SufficientHeadroom,
+            },
+            _ => ValidationPlan::strict(ValidationReason::InsufficientHeadroom),
+        }
+    }
+
     fn admit(
         &self,
         req: &AdmissionRequest,
@@ -126,4 +138,24 @@ mod tests {
         gov.record_cleanup(&report);
         assert_eq!(gov.recorded_reports().len(), 1);
     }
+}
+
+
+#[test]
+fn finite_work_can_use_an_external_policy_or_community_fallback() {
+    use poimen_sdk::{
+        CommunityGovernor, ValidationHeadroom, ValidationLimits, ValidationMode, plan_validation,
+    };
+    let m = ValidationHeadroom {
+        host_bytes: Some(1024 << 20),
+        ancestor_bytes: Some(512 << 20),
+        budget_bytes: Some(900 << 20),
+    };
+    let external = BudgetGovernor::default();
+    let advice = plan_validation(&external, ValidationMode::Adaptive, m);
+    assert_eq!(advice.limits, ValidationLimits::new(2, 4).unwrap());
+    let public = plan_validation(&CommunityGovernor::default(), ValidationMode::Adaptive, m);
+    assert_eq!(public.limits, ValidationLimits::STRICT);
+    let explicit = ValidationLimits::new(3, 5).unwrap();
+    assert_eq!(plan_validation(&external, ValidationMode::Explicit(explicit), m).limits, explicit);
 }

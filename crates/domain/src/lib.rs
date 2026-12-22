@@ -5,3 +5,4 @@ pub mod bus;
 pub mod resource;
 pub mod session;
 pub mod topology;
+pub mod validation;

@@ -1,0 +1,6 @@
+schema_version = 1
+
+[validation]
+mode = "adaptive"
+workers = 2
+max_concurrent = 4

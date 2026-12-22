@@ -19,7 +19,8 @@ pub struct Resolved {
     pub sources: BTreeMap<&'static str, Source>,
 }
 
-const KEYS: [&str; 14] = [
+const KEYS: [&str; 15] = [
+    "validation",
     "session.default_shell_profile",
     "session.max_concurrent",
     "agents.default_provider",
@@ -38,6 +39,7 @@ const KEYS: [&str; 14] = [
 
 fn set_keys(p: &Partial) -> Vec<&'static str> {
     let flags = [
+        p.validation.is_some(),
         p.default_shell_profile.is_some(),
         p.max_concurrent.is_some(),
         p.default_provider.is_some(),
@@ -101,6 +103,7 @@ pub fn resolve_with_lua(
 
     if let Some((text, file)) = user_lua {
         let p = eval_lua(text, file)?;
+        p.check_validation(Some(config.validation), file)?;
         for k in set_keys(&p) {
             sources.insert(k, Source::User(file.to_owned()));
         }
@@ -114,6 +117,12 @@ pub fn resolve_with_lua(
             key: Some(key.to_owned()),
             message,
         };
+        if p.validation.is_some() {
+            return Err(err(
+                "validation",
+                "validation limits are shared across projects and set at user scope".into(),
+            ));
+        }
         if p.skills.global.is_some() {
             return Err(err(
                 "skills.global",
