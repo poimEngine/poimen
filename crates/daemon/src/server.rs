@@ -303,6 +303,34 @@ fn handle_client(shared: Arc<Shared>, mut conn: UnixStream, client_id: ClientId)
         let authenticated = shared.key.accepts(&envelope);
         let req = envelope.request;
         let id = req.id;
+        // Resolve once per authenticated request. Scope also travels to the
+        // pagers so a continuation cannot expand the caller's view.
+        let scope = if greeted
+            && !matches!(
+                req.body,
+                RequestBody::Hello { .. } | RequestBody::Coordinate { .. }
+            ) {
+            match authorize_peer(&shared, sid, &req.body) {
+                Ok(scope) => scope,
+                Err(()) => {
+                    if send(
+                        &mut conn,
+                        id,
+                        err(
+                            ErrorCode::PermissionDenied,
+                            "request outside the calling pane",
+                        ),
+                    )
+                    .is_err()
+                    {
+                        break;
+                    }
+                    continue;
+                }
+            }
+        } else {
+            None
+        };
         let body = match req.body {
             RequestBody::Hello { versions } if versions.contains(&2) && authenticated => {
                 control::serve(&shared, &mut conn, sid, id);
@@ -336,10 +364,6 @@ fn handle_client(shared: Arc<Shared>, mut conn: UnixStream, client_id: ClientId)
                 }
             },
             _ if !greeted => err(ErrorCode::HandshakeRequired, "send hello first"),
-            ref request if !allowed_for_peer(&shared, sid, request) => err(
-                ErrorCode::PermissionDenied,
-                "request outside the calling pane",
-            ),
             RequestBody::Coordinate { action } => mcp::handle(&shared, &conn, sid, action),
             RequestBody::CreateAgent {
                 policy,
@@ -350,7 +374,7 @@ fn handle_client(shared: Arc<Shared>, mut conn: UnixStream, client_id: ClientId)
                 tab,
                 extra_env,
             } => {
-                let scope = Scope {
+                let agent = Scope {
                     policy: *policy,
                     root: Uuid::now_v7().to_string(),
                     depth: 0,
@@ -362,11 +386,11 @@ fn handle_client(shared: Arc<Shared>, mut conn: UnixStream, client_id: ClientId)
                     &program,
                     &args,
                     cwd.as_deref(),
-                    workspace,
+                    scope.or(workspace),
                     tab,
                     None,
                     &extra_env,
-                    Some(&scope),
+                    Some(&agent),
                 )
             }
             RequestBody::Create {
@@ -383,14 +407,14 @@ fn handle_client(shared: Arc<Shared>, mut conn: UnixStream, client_id: ClientId)
                 &program,
                 &args,
                 cwd.as_deref(),
-                workspace,
+                scope.or(workspace),
                 tab,
                 request_id.as_deref(),
                 &extra_env,
                 None,
             ),
-            RequestBody::List => handle_list(&shared, None),
-            RequestBody::ListAfter { cursor } => handle_list(&shared, Some(cursor)),
+            RequestBody::List => handle_list(&shared, None, scope),
+            RequestBody::ListAfter { cursor } => handle_list(&shared, Some(cursor), scope),
             RequestBody::PolicyProbe {
                 estimate_mib,
                 budget_mib,
@@ -467,20 +491,24 @@ fn handle_client(shared: Arc<Shared>, mut conn: UnixStream, client_id: ClientId)
                 model.as_deref(),
                 worktree_path.as_deref(),
             ),
-            RequestBody::ListAgents { workspace } => match peer_pane(&shared, sid, true) {
-                Ok(Some(pane)) => handle_list_agents(&shared, Some(pane.workspace())),
-                Ok(None) => handle_list_agents(&shared, workspace),
-                Err(()) => err(ErrorCode::PermissionDenied, "unavailable caller identity"),
-            },
+            RequestBody::ListAgents { workspace } => {
+                handle_list_agents(&shared, scope.or(workspace))
+            }
             RequestBody::ListTopology { cursor } => {
-                page::topology(&lock(&shared.registry).topology, cursor)
+                page::topology(&lock(&shared.registry).topology, cursor, scope)
             }
             RequestBody::CreateWorkspace => handle_create_workspace(&shared),
             RequestBody::SetLabel { target, label } => {
                 handle_set_label(&shared, &target, label.as_deref())
             }
             RequestBody::ListLabels => match lock(&shared.store).list_labels() {
-                Ok(labels) => ResponseBody::Labels { labels },
+                Ok(mut labels) => {
+                    if let Some(ws) = scope {
+                        let prefix = ws.to_string();
+                        labels.retain(|name, _| name.split(':').next() == Some(&prefix));
+                    }
+                    ResponseBody::Labels { labels }
+                }
                 Err(e) => err(ErrorCode::Internal, e.to_string()),
             },
             RequestBody::CreateTab { workspace } => handle_create_tab(&shared, workspace),
@@ -577,6 +605,14 @@ fn handle_create(
                 if let Some(entry) = lock(&shared.registry).sessions.get(&session)
                     && entry.child_pid.is_some()
                 {
+                    if workspace
+                        .is_some_and(|ws| entry.topology.as_ref().is_none_or(|t| t.workspace != ws))
+                    {
+                        return err(
+                            ErrorCode::PermissionDenied,
+                            "create receipt outside the requested workspace",
+                        );
+                    }
                     return ResponseBody::Created { info: entry.info() };
                 }
                 return err(
@@ -666,6 +702,8 @@ fn handle_create(
     };
     if let Some(process) = bound {
         entry.holder = Some(process.clone());
+        // Also wake operator requests on an ambiguous ordinary start.
+        shared.identity_ready.notify_all();
         if let Ok(meta) = result
             && meta
                 .topology
@@ -677,7 +715,6 @@ fn handle_create(
         {
             let _ = entry.session.apply(Event::Started);
             entry.child_pid = Some(meta.child_pid);
-            shared.identity_ready.notify_all();
             return ResponseBody::Created { info: entry.info() };
         }
         // The frame may have arrived. Leave Starting charged until the
@@ -822,8 +859,12 @@ fn handle_set_label(shared: &Shared, target: &str, label: Option<&str>) -> Respo
     }
 }
 
-fn handle_list(shared: &Shared, cursor: Option<PageCursor>) -> ResponseBody {
-    let body = session_page(&lock(&shared.registry).sessions, cursor);
+fn handle_list(
+    shared: &Shared,
+    cursor: Option<PageCursor>,
+    scope: Option<WorkspaceId>,
+) -> ResponseBody {
+    let body = session_page(&lock(&shared.registry).sessions, cursor, scope);
     if cursor.is_none() {
         let _ = shared.refresh.try_send(());
     }
@@ -833,6 +874,7 @@ fn handle_list(shared: &Shared, cursor: Option<PageCursor>) -> ResponseBody {
 fn session_page(
     sessions: &BTreeMap<SessionId, SessionEntry>,
     cursor: Option<PageCursor>,
+    scope: Option<WorkspaceId>,
 ) -> ResponseBody {
     use std::ops::Bound::{Excluded, Included};
     let bounds = match cursor {
@@ -850,6 +892,9 @@ fn session_page(
         Excluded(SessionId::new(bounds.after)),
         Included(SessionId::new(bounds.through)),
     )) {
+        if scope.is_some_and(|ws| entry.topology.as_ref().is_none_or(|t| t.workspace != ws)) {
+            continue;
+        }
         if !page.push(id.number(), entry.info()) {
             break;
         }
@@ -1271,11 +1316,11 @@ fn handle_list_agents(shared: &Shared, workspace: Option<WorkspaceId>) -> Respon
 
 /// Resolve scope from the kernel session, never from client-provided environment
 /// variables. External clients of the same authenticated owner can manage panes.
-fn allowed_for_peer(shared: &Shared, sid: u32, request: &RequestBody) -> bool {
-    // Resolve the authenticated session even during the holder startup window.
-    if matches!(request, RequestBody::Coordinate { .. }) {
-        return true;
-    } // checked in mcp::handle
+fn authorize_peer(
+    shared: &Shared,
+    sid: u32,
+    request: &RequestBody,
+) -> Result<Option<WorkspaceId>, ()> {
     let spawn = matches!(
         request,
         RequestBody::Create { .. }
@@ -1296,38 +1341,45 @@ fn allowed_for_peer(shared: &Shared, sid: u32, request: &RequestBody) -> bool {
             | RequestBody::ListWaits { .. }
             | RequestBody::GrantAccess { .. }
             | RequestBody::RevokeAccess { .. }
+            | RequestBody::ListAgents { .. }
             | RequestBody::ResolvePane { .. }
             | RequestBody::RegisterAgent { .. }
     );
-    let pane = match classify_peer(shared, sid, wait, spawn) {
-        Ok(Some(pane)) => pane,
-        Ok(None) => return true,
-        Err(()) => return false,
+    // A starting agent has its durable scope before the holder reports a PID.
+    let Some(pane) = peer_pane(shared, sid, wait)? else {
+        return Ok(None);
     };
     if spawn && lock(&shared.store).is_agent(pane).unwrap_or(true) {
         let _ = lock(&shared.store).audit_denial(Some(pane), "raw_create");
         eprintln!("poimen denied operation=raw_create actor={pane}");
-        return false;
+        return Err(());
     }
-    allowed_for_pane(pane, request, |id| {
-        lock(&shared.store)
-            .get_wait(id)
-            .ok()
-            .flatten()
-            .map(|wait| wait.waiter)
-    })
+    let allowed = allowed_for_pane(
+        pane,
+        request,
+        |id| {
+            lock(&shared.registry)
+                .sessions
+                .get(&id)?
+                .topology
+                .as_ref()
+                .map(|t| t.pane)
+        },
+        |id| {
+            lock(&shared.store)
+                .get_wait(id)
+                .ok()
+                .flatten()
+                .map(|wait| wait.waiter)
+        },
+    );
+    if !allowed {
+        return Err(());
+    }
+    Ok(Some(pane.workspace()))
 }
 
 fn peer_pane(shared: &Shared, sid: u32, wait_for_identity: bool) -> Result<Option<PaneId>, ()> {
-    classify_peer(shared, sid, wait_for_identity, false)
-}
-
-fn classify_peer(
-    shared: &Shared,
-    sid: u32,
-    wait_for_identity: bool,
-    creating: bool,
-) -> Result<Option<PaneId>, ()> {
     // The PTY may connect just before spawn_holder returns its child PID.
     // Wait outside the registry lock for publication of the identity. Never
     // promote an unclassified sender to operator during that window.
@@ -1354,10 +1406,10 @@ fn classify_peer(
             e.child_pid.is_none()
                 && !e.session.state().is_final()
                 && (wait_for_identity
-                    || (creating
-                        && e.topology
-                            .as_ref()
-                            .is_some_and(|t| lock(&shared.store).is_agent(t.pane).unwrap_or(true))))
+                    || e.holder.is_none()
+                    || e.topology
+                        .as_ref()
+                        .is_some_and(|t| lock(&shared.store).is_agent(t.pane).unwrap_or(true)))
         });
         if !starting {
             return Ok(None);
@@ -1376,6 +1428,7 @@ fn classify_peer(
 fn allowed_for_pane(
     pane: PaneId,
     request: &RequestBody,
+    session_pane: impl FnOnce(SessionId) -> Option<PaneId>,
     wait_owner: impl FnOnce(WaitId) -> Option<PaneId>,
 ) -> bool {
     let own = |workspace: &WorkspaceId, claimed: &PaneId| {
@@ -1389,9 +1442,20 @@ fn allowed_for_pane(
         }
         RequestBody::CreateTab { workspace } => *workspace == pane.workspace(),
         RequestBody::ResolvePane { pane: target } => target.workspace() == pane.workspace(),
-        RequestBody::ListAgents {
-            workspace: Some(workspace),
-        } => *workspace == pane.workspace(),
+        RequestBody::ListAgents { workspace } => workspace.is_none_or(|ws| ws == pane.workspace()),
+        // These views are filtered before serialization, including continuation requests.
+        RequestBody::List | RequestBody::ListAfter { .. } | RequestBody::ListLabels => true,
+        RequestBody::ListTopology { cursor } => {
+            cursor.is_none_or(|c| c.last.workspace == pane.workspace())
+        }
+        RequestBody::Stop { session }
+        | RequestBody::Inspect { session }
+        | RequestBody::Attach { session }
+        | RequestBody::Detach { session }
+        | RequestBody::ListAccess { session } => {
+            session_pane(*session).is_some_and(|target| target.workspace() == pane.workspace())
+        }
+        RequestBody::PolicyProbe { .. } => true,
         RequestBody::SendMessage {
             workspace,
             from,
@@ -1420,13 +1484,16 @@ fn allowed_for_pane(
         }
         RequestBody::GrantAccess { .. }
         | RequestBody::RevokeAccess { .. }
-        | RequestBody::SetLabel { .. } => false,
+        | RequestBody::SetLabel { .. }
+        | RequestBody::CreateWorkspace => false,
+        // Handshake and authenticated coordination have separate checks.
+        RequestBody::Hello { .. } | RequestBody::Coordinate { .. } => false,
         RequestBody::RegisterAgent {
             workspace,
             pane: claimed,
+            session,
             ..
-        } => own(workspace, claimed),
-        _ => true,
+        } => own(workspace, claimed) && session_pane(*session) == Some(pane),
     }
 }
 
@@ -1445,15 +1512,16 @@ mod tests {
             kind: MessageKindInfo::Brief,
             payload: "ok".into(),
         };
-        assert!(allowed_for_pane(me, &send(me), |_| None));
+        assert!(allowed_for_pane(me, &send(me), |_| None, |_| None));
         for claimed in [other, foreign] {
-            assert!(!allowed_for_pane(me, &send(claimed), |_| None));
+            assert!(!allowed_for_pane(me, &send(claimed), |_| None, |_| None));
             assert!(!allowed_for_pane(
                 me,
                 &RequestBody::AckMessage {
                     message_id: "m1".into(),
                     pane: claimed
                 },
+                |_| None,
                 |_| None
             ));
         }
@@ -1467,9 +1535,9 @@ mod tests {
                 reason: "stop".into(),
             },
         ] {
-            assert!(allowed_for_pane(me, &request, |_| Some(me)));
-            assert!(!allowed_for_pane(me, &request, |_| Some(other)));
-            assert!(!allowed_for_pane(me, &request, |_| None));
+            assert!(allowed_for_pane(me, &request, |_| None, |_| Some(me)));
+            assert!(!allowed_for_pane(me, &request, |_| None, |_| Some(other)));
+            assert!(!allowed_for_pane(me, &request, |_| None, |_| None));
         }
     }
 }
