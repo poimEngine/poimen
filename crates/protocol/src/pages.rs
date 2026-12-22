@@ -23,6 +23,35 @@ pub fn collect_pages<E>(
     mut call: impl FnMut(Req) -> Result<Res, E>,
 ) -> Result<Res, E> {
     match request {
+        Req::ListTopology { cursor: None } => {
+            let mut rows = Vec::new();
+            let mut cursor = None;
+            loop {
+                match call(Req::ListTopology { cursor })? {
+                    Res::Topology { entries, next } => {
+                        if let Some(c) = next
+                            && (entries.last() != Some(&c.last)
+                                || cursor.is_some_and(|p| {
+                                    p.last >= c.last
+                                        || p.next_workspace != c.next_workspace
+                                        || p.next_tab != c.next_tab
+                                }))
+                        {
+                            return Ok(invalid());
+                        }
+                        rows.extend(entries);
+                        if next.is_none() {
+                            return Ok(Res::Topology {
+                                entries: rows,
+                                next,
+                            });
+                        }
+                        cursor = next;
+                    }
+                    other => return Ok(other),
+                }
+            }
+        }
         Req::List => {
             let mut rows = Vec::new();
             let mut previous = None;

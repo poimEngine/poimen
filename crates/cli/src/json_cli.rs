@@ -507,6 +507,29 @@ fn run_rename(runtime_dir: &Path, kind: &str, args: &[String]) -> Result<(), Cli
     }
 }
 
+fn topology_entries(
+    client: &mut DaemonClient,
+) -> Result<Vec<poimen_protocol::TopologyEntry>, CliError> {
+    match client
+        .call(RequestBody::ListTopology { cursor: None })
+        .map_err(|e| runtime_err("daemon_error", e))?
+    {
+        ResponseBody::Topology { entries, .. } => Ok(entries),
+        ResponseBody::Error { code, message } => Err(daemon_err(code, &message)),
+        other => Err(runtime_err(
+            "unexpected_response",
+            format!("unexpected topology reply: {other:?}"),
+        )),
+    }
+}
+
+fn live(s: &SessionInfo) -> bool {
+    matches!(
+        s.state,
+        StateInfo::Starting | StateInfo::Running | StateInfo::Stopping
+    )
+}
+
 pub fn run_workspace(runtime_dir: &Path, args: &[String]) -> Result<(), CliError> {
     let sub = args.first().map(String::as_str).unwrap_or("");
     match sub {
@@ -514,23 +537,27 @@ pub fn run_workspace(runtime_dir: &Path, args: &[String]) -> Result<(), CliError
             let mut client = connect_daemon(runtime_dir)?;
             let sessions = list_sessions(&mut client)?;
             let labels = fetch_labels(&mut client);
-            let mut workspaces: BTreeMap<String, (BTreeSet<String>, usize)> = BTreeMap::new();
-            for s in sessions {
-                if let Some(t) = s.topology {
-                    let entry = workspaces.entry(t.workspace.to_string()).or_default();
-                    entry.0.insert(t.tab.to_string());
+            let mut workspaces: BTreeMap<WorkspaceId, (BTreeSet<TabId>, usize)> = BTreeMap::new();
+            for node in topology_entries(&mut client)? {
+                let entry = workspaces.entry(node.workspace).or_default();
+                if let Some(tab) = node.tab {
+                    entry.0.insert(tab);
+                }
+            }
+            for s in sessions.iter().filter(|s| live(s)) {
+                if let Some(t) = &s.topology {
+                    let entry = workspaces.entry(t.workspace).or_default();
+                    entry.0.insert(t.tab);
                     entry.1 += 1;
                 }
             }
             let list: Vec<Value> = workspaces
                 .into_iter()
-                .map(|(id, (tabs, panes))| {
-                    json!({
-                        "id": id,
-                        "name": labels.get(&id),
-                        "tabs": tabs.into_iter().collect::<Vec<_>>(),
-                        "pane_count": panes,
-                    })
+                .map(|(workspace, (tabs, panes))| {
+                    let id = workspace.to_string();
+                    json!({"id":id,"name":labels.get(&id),
+                      "tabs":tabs.iter().map(ToString::to_string).collect::<Vec<_>>(),
+                      "pane_count":panes})
                 })
                 .collect();
             print_json(&json!({ "ok": true, "workspaces": list }));
@@ -612,31 +639,25 @@ pub fn run_tab(runtime_dir: &Path, args: &[String]) -> Result<(), CliError> {
     }
     let sessions = list_sessions(&mut client)?;
     let labels = fetch_labels(&mut client);
-    let mut tabs: BTreeMap<String, (String, Vec<String>)> = BTreeMap::new();
-    for s in sessions {
-        if let Some(t) = s.topology {
-            if let Some(filter) = ws_filter
-                && t.workspace != filter
-            {
-                continue;
-            }
-            let entry = tabs
-                .entry(t.tab.to_string())
-                .or_insert_with(|| (t.workspace.to_string(), Vec::new()));
-            entry.1.push(t.pane.to_string());
+    let mut tabs: BTreeMap<TabId, Vec<String>> = BTreeMap::new();
+    for node in topology_entries(&mut client)? {
+        if let Some(tab) = node.tab
+            && ws_filter.is_none_or(|w| w == node.workspace)
+        {
+            tabs.entry(tab).or_default();
         }
     }
-    let list: Vec<Value> = tabs
-        .into_iter()
-        .map(|(id, (ws, panes))| {
-            json!({
-                "id": id,
-                "name": labels.get(&id),
-                "workspace": ws,
-                "panes": panes,
-            })
-        })
-        .collect();
+    for s in sessions.iter().filter(|s| live(s)) {
+        if let Some(t) = &s.topology
+            && ws_filter.is_none_or(|w| w == t.workspace)
+        {
+            tabs.entry(t.tab).or_default().push(t.pane.to_string());
+        }
+    }
+    let list: Vec<Value> = tabs.into_iter().map(|(tab,panes)| {
+        let id = tab.to_string();
+        json!({"id":id,"name":labels.get(&id),"workspace":tab.workspace().to_string(),"panes":panes})
+    }).collect();
     print_json(&json!({ "ok": true, "tabs": list }));
     Ok(())
 }

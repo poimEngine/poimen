@@ -36,6 +36,10 @@ fn requests() -> Vec<(&'static str, Request)> {
                 },
             ),
         ),
+        (
+            "req-list-topology",
+            r(11, RequestBody::ListTopology { cursor: None }),
+        ),
         ("req-list", r(3, RequestBody::List)),
         (
             "req-list-after",
@@ -78,6 +82,29 @@ fn requests() -> Vec<(&'static str, Request)> {
 fn responses() -> Vec<(&'static str, Response)> {
     let r = |id, body| Response { id, body };
     vec![
+        (
+            "res-topology",
+            r(
+                11,
+                ResponseBody::Topology {
+                    entries: vec![
+                        TopologyEntry {
+                            workspace: "w1".parse().unwrap(),
+                            tab: None,
+                        },
+                        TopologyEntry {
+                            workspace: "w2".parse().unwrap(),
+                            tab: None,
+                        },
+                        TopologyEntry {
+                            workspace: "w2".parse().unwrap(),
+                            tab: Some("w2:t1".parse().unwrap()),
+                        },
+                    ],
+                    next: None,
+                },
+            ),
+        ),
         ("res-hello-ok", r(1, ResponseBody::HelloOk { version: 1 })),
         (
             "res-created",

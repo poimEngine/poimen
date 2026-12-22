@@ -4,6 +4,7 @@ use crate::activity::AgentActivity;
 use crate::layout::SessionSummary;
 use poimen_domain::session::SessionId;
 use poimen_domain::topology::{TabId, WorkspaceId};
+use poimen_protocol::TopologyEntry;
 use std::collections::{BTreeMap, BTreeSet};
 
 /// One visible row in the Neo-tree Workspace explorer.
@@ -74,6 +75,29 @@ pub fn build_workspace_tree(
     collapsed_tabs: &BTreeSet<TabId>,
     filter: &str,
 ) -> Vec<TreeRow> {
+    workspace_tree(
+        sessions,
+        &Directory::new(),
+        active_tab,
+        focused_session,
+        collapsed_workspaces,
+        collapsed_tabs,
+        filter,
+    )
+}
+
+/// Persisted targets and their optional display names, including empty ones.
+pub type Directory = BTreeMap<TopologyEntry, Option<String>>;
+
+pub(crate) fn workspace_tree(
+    sessions: &[SessionSummary],
+    directory: &Directory,
+    active_tab: Option<TabId>,
+    focused_session: Option<SessionId>,
+    collapsed_workspaces: &BTreeSet<WorkspaceId>,
+    collapsed_tabs: &BTreeSet<TabId>,
+    filter: &str,
+) -> Vec<TreeRow> {
     let filter_lc = filter.trim().to_ascii_lowercase();
     let matches_filter = |s: &SessionSummary| -> bool {
         if filter_lc.is_empty() {
@@ -96,6 +120,23 @@ pub fn build_workspace_tree(
     let mut by_ws: BTreeMap<WorkspaceId, BTreeMap<TabId, Vec<&SessionSummary>>> = BTreeMap::new();
     let mut ungrouped: Vec<&SessionSummary> = Vec::new();
 
+    for (node, name) in directory {
+        let id = node
+            .tab
+            .map_or_else(|| node.workspace.to_string(), |tab| tab.to_string());
+        if !filter_lc.is_empty()
+            && !id.contains(&filter_lc)
+            && !name
+                .as_deref()
+                .is_some_and(|s| s.to_ascii_lowercase().contains(&filter_lc))
+        {
+            continue;
+        }
+        let tabs = by_ws.entry(node.workspace).or_default();
+        if let Some(tab) = node.tab {
+            tabs.entry(tab).or_default();
+        }
+    }
     for s in sessions {
         if !matches_filter(s) {
             continue;
@@ -120,7 +161,16 @@ pub fn build_workspace_tree(
             name: tabs
                 .values()
                 .flatten()
-                .find_map(|s| s.names.workspace.clone()),
+                .find_map(|s| s.names.workspace.clone())
+                .or_else(|| {
+                    directory
+                        .get(&TopologyEntry {
+                            workspace: ws,
+                            tab: None,
+                        })
+                        .cloned()
+                        .flatten()
+                }),
             tab_count: tabs.len(),
             pane_count,
             collapsed: ws_collapsed,
@@ -133,7 +183,15 @@ pub fn build_workspace_tree(
             let tab_collapsed = collapsed_tabs.contains(&tab) && filter_lc.is_empty();
             rows.push(TreeRow::Tab {
                 id: tab,
-                name: panes.iter().find_map(|s| s.names.tab.clone()),
+                name: panes.iter().find_map(|s| s.names.tab.clone()).or_else(|| {
+                    directory
+                        .get(&TopologyEntry {
+                            workspace: ws,
+                            tab: Some(tab),
+                        })
+                        .cloned()
+                        .flatten()
+                }),
                 workspace: ws,
                 pane_count: panes.len(),
                 collapsed: tab_collapsed,

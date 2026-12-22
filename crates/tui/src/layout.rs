@@ -5,7 +5,9 @@ use crate::activity::AgentActivity;
 use crate::focus::FocusMode;
 use crate::git_changes::{WorktreeChangesGroup, flatten_change_items};
 use crate::split::PaneLayout;
-use crate::workspace_tree::{TreeRow, build_agents_panel, build_tab_bar, build_workspace_tree};
+use crate::workspace_tree::{
+    Directory, TreeRow, build_agents_panel, build_tab_bar, workspace_tree,
+};
 use poimen_config::{
     BorderStyle, KeymapConfig, MachinePresence, PatternSpec, RgbColor, ThemeConfig, ThemePreset,
     TuiConfig, render_pattern_ascii_tree,
@@ -126,7 +128,10 @@ pub struct ViewState {
     pub keymap: KeymapConfig,
     pub active_workspace: Option<WorkspaceId>,
     pub active_tab: Option<TabId>,
+    pub directory: Directory,
     pub tree_selected: usize,
+    /// Manual mouse-wheel position. Keyboard focus changes restore automatic tracking.
+    pub agent_offset: Option<usize>,
     pub collapsed_workspaces: BTreeSet<WorkspaceId>,
     pub collapsed_tabs: BTreeSet<TabId>,
     pub unseen_attention: BTreeSet<SessionId>,
@@ -149,7 +154,55 @@ pub struct ViewState {
     pub pattern_rows: Vec<PatternSpec>,
 }
 
+const HELP_ROWS: &[&str] = &[
+    "PTY Escape Hatch (10 §3.5) & Read-Only Lock (06.8/06.10):",
+    "  Ctrl-\\               Exit PTY to NAV (keeps Esc & Ctrl-C for vim/k9s)",
+    "  :send-sigquit        Send literal Ctrl-\\ (0x1c) to focused PTY",
+    "  Ctrl-b l / Space a l Toggle Read-Only lock [RO] (:ro / :intervene)",
+    "NAV Modals & LazyVim <Space> Leader:",
+    "  R Roles | S Skills | G Git Diff | T Tasks | M Hosts (WG) | P Patterns | ? Help",
+    "  Space r s/n/l  Roles | Space s n/a/l Skills | Space g d Diff | Space l Tasks",
+    "  Space m        WireGuard Remote Machines (:hosts) — private VPN IPs only",
+    "  Space p        Multi-Role Patterns (:patterns / :pattern run <name> [task])",
+    "Command Palette (:):",
+    "  :spawn <role> | :role new | :skill new | :diff | :commit <msg> | :tasks",
+    "  :hosts | :pattern run feature-flow <task> | :ws new | :tabnew | :rename | :q",
+];
+
+/// Return the absolute index for actions and the viewport-relative row for drawing.
+fn visible_rows<T>(
+    items: &[T],
+    selected: usize,
+    height: u16,
+) -> impl Iterator<Item = (usize, u16, &T)> {
+    let start = window_start(items.len(), selected, height);
+    items
+        .iter()
+        .skip(start)
+        .take(height as usize)
+        .enumerate()
+        .map(move |(row, item)| (start + row, row as u16, item))
+}
+
+fn window_start(len: usize, selected: usize, height: u16) -> usize {
+    let h = height as usize;
+    selected.saturating_sub(h / 2).min(len.saturating_sub(h))
+}
+
 impl ViewState {
+    pub(crate) fn overlay_len(&self) -> usize {
+        match self.overlay {
+            OverlayMode::Roles => self.role_rows.len(),
+            OverlayMode::Skills => self.skill_rows.len(),
+            OverlayMode::Tasks => self.sessions.len(),
+            OverlayMode::Changes => self.change_groups.iter().map(|g| g.items.len()).sum(),
+            OverlayMode::Patterns => self.pattern_rows.len(),
+            OverlayMode::Machines => self.machine_rows.len(),
+            OverlayMode::Help => HELP_ROWS.len(),
+            OverlayMode::None => 0,
+        }
+    }
+
     pub fn active_session(&self) -> Option<&SessionSummary> {
         if let Some(focused) = self.panes.focused()
             && let Some(found) = self.sessions.iter().find(|s| s.id == focused)
@@ -164,14 +217,27 @@ impl ViewState {
     }
 
     pub fn has_topology(&self) -> bool {
-        self.sessions
-            .iter()
-            .any(|s| s.workspace.is_some() && s.tab.is_some())
+        !self.directory.is_empty()
+            || self
+                .sessions
+                .iter()
+                .any(|s| s.workspace.is_some() && s.tab.is_some())
+    }
+
+    pub(crate) fn empty_tree_target(&self) -> bool {
+        match self.tree_rows().get(self.tree_selected) {
+            Some(TreeRow::Workspace { id, .. }) => {
+                !self.sessions.iter().any(|s| s.workspace == Some(*id))
+            }
+            Some(TreeRow::Tab { id, .. }) => !self.sessions.iter().any(|s| s.tab == Some(*id)),
+            _ => false,
+        }
     }
 
     pub fn tree_rows(&self) -> Vec<TreeRow> {
-        build_workspace_tree(
+        workspace_tree(
             &self.sessions,
+            &self.directory,
             self.active_tab,
             self.panes.focused(),
             &self.collapsed_workspaces,
@@ -331,6 +397,8 @@ impl HitRegion {
 pub struct LayoutMetrics {
     pub panes: Vec<(SessionId, Rect)>,
     pub sidebar_rect: Option<Rect>,
+    pub agents_rect: Option<Rect>,
+    pub agent_start: usize,
     pub regions: Vec<HitRegion>,
 }
 
@@ -405,13 +473,7 @@ pub fn render_with_layout(frame: &mut Frame<'_>, state: &ViewState) -> LayoutMet
             .split(vertical[2]);
         metrics.sidebar_rect = Some(horiz[0]);
         if state.has_topology() {
-            render_workspace_and_agents_sidebar(
-                frame,
-                horiz[0],
-                state,
-                &palette,
-                &mut metrics.regions,
-            );
+            render_workspace_and_agents_sidebar(frame, horiz[0], state, &palette, &mut metrics);
         } else {
             render_legacy_sidebar(frame, horiz[0], state, &palette, &mut metrics.regions);
         }
@@ -425,6 +487,13 @@ pub fn render_with_layout(frame: &mut Frame<'_>, state: &ViewState) -> LayoutMet
         render_footer(frame, vertical[3], state, &palette, &mut metrics.regions);
     }
     if state.overlay != OverlayMode::None {
+        // Preserve pane geometry for PTY resizes, but only expose modal actions.
+        frame
+            .buffer_mut()
+            .set_style(area, Style::default().add_modifier(Modifier::DIM));
+        metrics.regions.clear();
+        metrics.sidebar_rect = None;
+        metrics.agents_rect = None;
         render_modal_overlay(frame, area, state, &palette, &mut metrics.regions);
     }
     metrics
@@ -735,15 +804,17 @@ fn render_workspace_and_agents_sidebar(
     area: Rect,
     state: &ViewState,
     palette: &Palette,
-    regions: &mut Vec<HitRegion>,
+    metrics: &mut LayoutMetrics,
 ) {
     let chunks = Layout::default()
         .direction(Direction::Vertical)
         .constraints([Constraint::Percentage(60), Constraint::Percentage(40)])
         .split(area);
 
-    render_workspace_tree_panel(frame, chunks[0], state, palette, regions);
-    render_agents_panel(frame, chunks[1], state, palette, regions);
+    render_workspace_tree_panel(frame, chunks[0], state, palette, &mut metrics.regions);
+    metrics.agents_rect = Some(chunks[1]);
+    metrics.agent_start =
+        render_agents_panel(frame, chunks[1], state, palette, &mut metrics.regions);
 }
 
 fn render_workspace_tree_panel(
@@ -787,16 +858,28 @@ fn render_workspace_tree_panel(
     let inner = block.inner(area);
 
     let rows = state.tree_rows();
-    let selected_idx = state.tree_selected.min(rows.len().saturating_sub(1));
+    let selected_idx = if focused {
+        state.tree_selected
+    } else {
+        rows.iter()
+            .position(|row| {
+                matches!(
+                    row,
+                    TreeRow::Pane {
+                        is_focused: true,
+                        ..
+                    }
+                )
+            })
+            .unwrap_or(state.tree_selected)
+    }
+    .min(rows.len().saturating_sub(1));
     let mut lines = Vec::new();
 
     if rows.is_empty() {
         lines.push(Line::from(" (no matches)"));
     } else {
-        for (idx, row) in rows.iter().enumerate() {
-            if (idx as u16) >= inner.height {
-                break;
-            }
+        for (idx, y, row) in visible_rows(&rows, selected_idx, inner.height) {
             let is_sel = focused && idx == selected_idx;
             let (text, action, base_style) = match row {
                 TreeRow::Workspace {
@@ -904,7 +987,7 @@ fn render_workspace_tree_panel(
             };
             if inner.width > 0 {
                 regions.push(HitRegion {
-                    rect: Rect::new(inner.x, inner.y.saturating_add(idx as u16), inner.width, 1),
+                    rect: Rect::new(inner.x, inner.y.saturating_add(y), inner.width, 1),
                     action,
                 });
             }
@@ -912,7 +995,9 @@ fn render_workspace_tree_panel(
         }
 
         // Clickable "[+Tab]" / "[+WS]" quick row beneath the tree when vertical space allows.
-        let btn_y = rows.len() as u16 + 1;
+        let btn_y = u16::try_from(rows.len())
+            .unwrap_or(u16::MAX)
+            .saturating_add(1);
         if btn_y < inner.height && inner.width >= 12 {
             lines.push(Line::default());
             let btn_style = if ascii {
@@ -954,7 +1039,7 @@ fn render_agents_panel(
     state: &ViewState,
     palette: &Palette,
     regions: &mut Vec<HitRegion>,
-) {
+) -> usize {
     let ascii = state.effective_ascii();
     let border_set = active_border_set(state);
     let entries = build_agents_panel(
@@ -991,14 +1076,24 @@ fn render_agents_panel(
     }
     let inner = block.inner(area);
 
+    let focus = entries
+        .iter()
+        .position(|e| e.is_focused)
+        .unwrap_or_default();
+    let start = state
+        .agent_offset
+        .unwrap_or_else(|| window_start(entries.len(), focus, inner.height))
+        .min(entries.len().saturating_sub(inner.height as usize));
     let mut lines = Vec::new();
     if entries.is_empty() {
         lines.push(Line::from(" (no active agents)"));
     } else {
-        for (idx, entry) in entries.iter().enumerate() {
-            if (idx as u16) >= inner.height {
-                break;
-            }
+        for (y, entry) in entries
+            .iter()
+            .skip(start)
+            .take(inner.height as usize)
+            .enumerate()
+        {
             let icon = entry.activity.icon(ascii);
             let loc = match (entry.workspace, entry.tab) {
                 (Some(w), Some(t)) => format!(" {w}:t{}", t.number()),
@@ -1031,7 +1126,7 @@ fn render_agents_panel(
             };
             if inner.width > 0 {
                 regions.push(HitRegion {
-                    rect: Rect::new(inner.x, inner.y.saturating_add(idx as u16), inner.width, 1),
+                    rect: Rect::new(inner.x, inner.y.saturating_add(y as u16), inner.width, 1),
                     action: HitAction::FocusAgent(entry.session),
                 });
             }
@@ -1039,6 +1134,7 @@ fn render_agents_panel(
         }
     }
     frame.render_widget(Paragraph::new(lines).block(block), area);
+    start
 }
 
 fn activity_style(activity: AgentActivity, ascii: bool, palette: &Palette) -> Style {
@@ -1099,7 +1195,7 @@ fn render_legacy_sidebar(
             });
         }
     } else {
-        for (idx, s) in state.sessions.iter().enumerate() {
+        for (idx, y, s) in visible_rows(&state.sessions, state.selected, inner.height) {
             let marker = if idx == state.selected { ">" } else { " " };
             let pid = s
                 .child_pid
@@ -1119,15 +1215,17 @@ fn render_legacy_sidebar(
             } else {
                 Style::default()
             };
-            if (idx as u16) < inner.height && inner.width > 0 {
+            if inner.width > 0 {
                 regions.push(HitRegion {
-                    rect: Rect::new(inner.x, inner.y.saturating_add(idx as u16), inner.width, 1),
+                    rect: Rect::new(inner.x, inner.y.saturating_add(y), inner.width, 1),
                     action: HitAction::SelectSession(idx),
                 });
             }
             lines.push(Line::from(Span::styled(row, row_style)));
         }
-        let new_row_idx = state.sessions.len() as u16 + 1;
+        let new_row_idx = u16::try_from(state.sessions.len())
+            .unwrap_or(u16::MAX)
+            .saturating_add(1);
         if new_row_idx < inner.height && inner.width > 0 {
             lines.push(Line::default());
             let btn_style = if ascii {
@@ -1681,6 +1779,16 @@ fn render_modal_overlay(
         Rect::new(inner.x, inner.y, inner.width, 1),
     );
 
+    let len = state.overlay_len();
+    if len != 0 && state.overlay != OverlayMode::Help {
+        let hint = format!(" j/k  {}/{} ", (state.overlay_selected + 1).min(len), len);
+        frame.render_widget(
+            Paragraph::new(Line::from(hint).right_aligned())
+                .style(Style::default().add_modifier(Modifier::DIM)),
+            Rect::new(inner.x, inner.y + 1, inner.width, 1),
+        );
+    }
+
     let body_area = Rect::new(
         inner.x,
         inner.y.saturating_add(2),
@@ -1694,10 +1802,9 @@ fn render_modal_overlay(
     let mut lines: Vec<Line<'_>> = Vec::new();
     match state.overlay {
         OverlayMode::Roles => {
-            for (idx, r) in state.role_rows.iter().enumerate() {
-                if (idx as u16) >= body_area.height {
-                    break;
-                }
+            for (idx, y, r) in
+                visible_rows(&state.role_rows, state.overlay_selected, body_area.height)
+            {
                 let selected = idx == state.overlay_selected;
                 let wt = if r.worktree { "wt" } else { "-" };
                 let ro = if r.read_only_default { "RO" } else { "RW" };
@@ -1722,17 +1829,16 @@ fn render_modal_overlay(
                     Style::default()
                 };
                 regions.push(HitRegion {
-                    rect: Rect::new(body_area.x, body_area.y + idx as u16, body_area.width, 1),
+                    rect: Rect::new(body_area.x, body_area.y + y, body_area.width, 1),
                     action: HitAction::SpawnRoleIndex(idx),
                 });
                 lines.push(Line::from(Span::styled(row_text, st)));
             }
         }
         OverlayMode::Skills => {
-            for (idx, s) in state.skill_rows.iter().enumerate() {
-                if (idx as u16) >= body_area.height {
-                    break;
-                }
+            for (idx, y, s) in
+                visible_rows(&state.skill_rows, state.overlay_selected, body_area.height)
+            {
                 let selected = idx == state.overlay_selected;
                 let marker = if selected { ">" } else { " " };
                 let flags = match (s.is_global, s.is_disabled) {
@@ -1759,7 +1865,7 @@ fn render_modal_overlay(
                     Style::default()
                 };
                 regions.push(HitRegion {
-                    rect: Rect::new(body_area.x, body_area.y + idx as u16, body_area.width, 1),
+                    rect: Rect::new(body_area.x, body_area.y + y, body_area.width, 1),
                     action: HitAction::ToggleSkillIndex(idx),
                 });
                 lines.push(Line::from(Span::styled(row_text, st)));
@@ -1782,21 +1888,7 @@ fn render_modal_overlay(
             return;
         }
         OverlayMode::Help => {
-            let help_rows = [
-                "PTY Escape Hatch (10 §3.5) & Read-Only Lock (06.8/06.10):",
-                "  Ctrl-\\               Exit PTY to NAV (keeps Esc & Ctrl-C for vim/k9s)",
-                "  :send-sigquit        Send literal Ctrl-\\ (0x1c) to focused PTY",
-                "  Ctrl-b l / Space a l Toggle Read-Only lock [RO] (:ro / :intervene)",
-                "NAV Modals & LazyVim <Space> Leader:",
-                "  R Roles | S Skills | G Git Diff | T Tasks | M Hosts (WG) | P Patterns | ? Help",
-                "  Space r s/n/l  Roles | Space s n/a/l Skills | Space g d Diff | Space l Tasks",
-                "  Space m        WireGuard Remote Machines (:hosts) — private VPN IPs only",
-                "  Space p        Multi-Role Patterns (:patterns / :pattern run <name> [task])",
-                "Command Palette (:):",
-                "  :spawn <role> | :role new | :skill new | :diff | :commit <msg> | :tasks",
-                "  :hosts | :pattern run feature-flow <task> | :ws new | :tabnew | :rename | :q",
-            ];
-            for row in help_rows {
+            for (_, _, &row) in visible_rows(HELP_ROWS, state.overlay_selected, body_area.height) {
                 lines.push(Line::from(row));
             }
         }
@@ -1831,6 +1923,20 @@ fn render_changes_modal_body(
 
     let mut list_lines: Vec<Line<'_>> = Vec::new();
     let mut flat_idx: usize = 0;
+    // A worktree header and a clean-worktree note consume screen rows,
+    // but neither is a selectable file. Keep their two indices separate.
+    let mut selected_row = 0;
+    let mut total_rows = 0;
+    let mut first_file = 0;
+    for group in &state.change_groups {
+        let end = first_file + group.items.len();
+        if (first_file..end).contains(&state.overlay_selected) {
+            selected_row = total_rows + 1 + state.overlay_selected - first_file;
+        }
+        first_file = end;
+        total_rows += 1 + group.items.len().max(1);
+    }
+    let mut skip = window_start(total_rows, selected_row, list_area.height);
     let mut row_y: u16 = 0;
     if state.change_groups.is_empty() {
         list_lines.push(Line::from(" (not inside a git repository)"));
@@ -1859,15 +1965,28 @@ fn render_changes_modal_body(
                     .fg(palette.accent_nav)
                     .add_modifier(Modifier::BOLD)
             };
-            list_lines.push(Line::from(Span::styled(hdr, hdr_style)));
-            row_y += 1;
+            if skip > 0 {
+                skip -= 1;
+            } else {
+                list_lines.push(Line::from(Span::styled(hdr, hdr_style)));
+                row_y += 1;
+            }
 
             if grp.items.is_empty() && row_y < list_area.height {
+                if skip > 0 {
+                    skip -= 1;
+                    continue;
+                }
                 list_lines.push(Line::from("   (clean worktree)"));
                 row_y += 1;
                 continue;
             }
             for item in &grp.items {
+                if skip > 0 {
+                    skip -= 1;
+                    flat_idx += 1;
+                    continue;
+                }
                 if row_y >= list_area.height {
                     break;
                 }
@@ -1960,11 +2079,12 @@ fn render_tasks_modal_body(
         Style::default().add_modifier(Modifier::BOLD),
     )));
 
-    for (idx, s) in state.sessions.iter().enumerate() {
-        let y_off = (idx + 1) as u16;
-        if y_off >= area.height {
-            break;
-        }
+    for (idx, y, s) in visible_rows(
+        &state.sessions,
+        state.overlay_selected,
+        area.height.saturating_sub(1),
+    ) {
+        let y_off = y + 1;
         let selected = idx == state.overlay_selected;
         let marker = if selected { ">" } else { " " };
         let pid = s
@@ -2060,11 +2180,12 @@ fn render_machines_modal_body(
         ),
         Style::default().add_modifier(Modifier::BOLD),
     ))];
-    for (idx, m) in state.machine_rows.iter().enumerate() {
-        let y_off = (idx + 1) as u16;
-        if y_off >= area.height {
-            break;
-        }
+    for (idx, y, m) in visible_rows(
+        &state.machine_rows,
+        state.overlay_selected,
+        area.height.saturating_sub(1),
+    ) {
+        let y_off = y + 1;
         let selected = idx == state.overlay_selected;
         let marker = if selected { ">" } else { " " };
         let iface = m.wireguard_iface.as_deref().unwrap_or("-");
@@ -2128,10 +2249,11 @@ fn render_patterns_modal_body(
     let tree_area = chunks[1];
 
     let mut list_lines: Vec<Line<'_>> = Vec::new();
-    for (idx, p) in state.pattern_rows.iter().enumerate() {
-        if (idx as u16) >= list_area.height {
-            break;
-        }
+    for (idx, y, p) in visible_rows(
+        &state.pattern_rows,
+        state.overlay_selected,
+        list_area.height,
+    ) {
         let selected = idx == state.overlay_selected;
         let marker = if selected { ">" } else { " " };
         let chain: Vec<&str> = p.steps.iter().map(|s| s.role.as_str()).collect();
@@ -2149,7 +2271,7 @@ fn render_patterns_modal_body(
             Style::default()
         };
         regions.push(HitRegion {
-            rect: Rect::new(list_area.x, list_area.y + idx as u16, list_area.width, 1),
+            rect: Rect::new(list_area.x, list_area.y + y, list_area.width, 1),
             action: HitAction::RunPatternIndex(idx),
         });
         list_lines.push(Line::from(Span::styled(row, st)));

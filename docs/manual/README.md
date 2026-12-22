@@ -292,7 +292,19 @@ Cada pane lanzado por Poimen recibe automáticamente estas 6 variables autoritat
 - `POIMEN_PANE_ID` (ej. `w1:p1`)
 - `POIMEN_SOCKET` (ruta al socket del daemon)
 
-Los IDs son monotónicos y persistidos en `topology.json` (`0600`): nunca se reutilizan aunque cierres un pane o muera el daemon.
+El daemon conserva los espacios y pestañas, incluidos los vacíos, en `topology.json` (`0600`) junto a `state.db`. Los contadores avanzan aunque cierres un panel. Los nombres se guardan en SQLite. Tras reiniciar, `workspace list` muestra los espacios vacíos con `pane_count: 0` y `tab list` identifica sus pestañas vacías con `panes: []`.
+
+### Preparar una pestaña para usarla después
+
+Con el daemon activo, ejecuta `poimen workspace new`. Usa el ID devuelto en `poimen tab new --workspace w2` y guarda el ID de la pestaña. Por ejemplo, si devuelve `w2:t3`, puedes abrir una shell allí cuando quieras con `poimen start --tab w2:t3 -- /bin/sh`.
+
+También puedes usar `Ctrl-\` en la TUI y recorrer el árbol con `j` y `k`. Pulsa Enter sobre la pestaña vacía para abrir su primer panel. Un clic en esa pestaña hace lo mismo. La barra superior muestra las pestañas con sesiones. El árbol lateral incluye las vacías.
+
+### Recorrer listas largas
+
+En Skills, Roles, Tasks, Git Changes, Hosts y Patterns, usa las flechas, `j` y `k` o la rueda. El indicador `17/24` significa que está seleccionada la fila 17 de 24. Los clics solo afectan al modal abierto. Esc o `q` lo cierra. La rueda sobre el explorador desplaza la selección. Sobre Agents desplaza su lista sin cambiar de sesión.
+
+Al actualizar un archivo antiguo que solo contiene contadores, Poimen conserva los IDs siguientes y recupera las relaciones de las terminales identificadas. Los datos antiguos no permiten reconstruir espacios vacíos que nunca se guardaron. Consulta el [formato de almacenamiento](../protocol/local.md#workspace-and-tab-directory) antes de volver a una versión anterior.
 
 ### Contrato de salida de la CLI JSON
 Todos los subcomandos bajo `workspace`, `tab`, `pane` y `agent` siguen un contrato estricto:

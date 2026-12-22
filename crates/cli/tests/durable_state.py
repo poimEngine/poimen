@@ -77,6 +77,66 @@ class Migration(unittest.TestCase):
         finally:
             self.cli("stop", sid)
 
+    def test_empty_topology_survives_kill_and_runtime_loss(self):
+        def query(*args):
+            return json.loads(self.cli(*args))
+        with self.daemon():
+            self.assertEqual(query("workspace", "new")["workspace"], "w1")
+            self.assertEqual(query("workspace", "new")["workspace"], "w2")
+            self.assertEqual(query("tab", "new", "--workspace", "w2")["tab"], "w2:t1")
+            self.cli("workspace", "rename", "w1", "Docs")
+            self.cli("tab", "rename", "w2:t1", "Tests")
+            before = query("workspace", "list")["workspaces"]
+        shutil.rmtree(self.runtime)
+        with self.daemon():
+            after = query("workspace", "list")["workspaces"]
+            self.assertEqual(after, [
+                dict(id="w1", name="Docs", tabs=[], pane_count=0),
+                dict(id="w2", name=None, tabs=["w2:t1"], pane_count=0)])
+            self.assertEqual(before, after)
+            self.assertEqual(query("tab", "list", "--workspace", "w1")["tabs"], [])
+            self.assertEqual(query("tab", "list", "--workspace", "w2")["tabs"],
+                             [dict(id="w2:t1", name="Tests", workspace="w2", panes=[])])
+            self.assertEqual(query("tab", "new", "--workspace", "w1")["tab"], "w1:t2")
+            self.assertEqual(query("workspace", "new")["workspace"], "w3")
+            sid = self.cli("start", "--tab", "w2:t1", "--", "/bin/sleep", "20").split()[0]
+            try:
+                self.assertEqual(query("tab", "list", "--workspace", "w2")["tabs"][0]["panes"], ["w2:p1"])
+            finally:
+                self.cli("stop", sid)
+
+    def test_invalid_directory_is_not_silently_reset(self):
+        with self.daemon():
+            self.cli("workspace", "new")
+            self.cli("workspace", "new")
+            self.cli("tab", "new", "--workspace", "w1")
+        path = self.state / "topology.json"
+        data = json.loads(path.read_text())
+        self.assertEqual(path.stat().st_mode & 0o777, 0o600)
+        for directory in ([dict(id=1, tabs=[1]), dict(id=2, tabs=[1])],
+                          [dict(id=3, tabs=[])], [dict(id=2, tabs=[2])],
+                          [dict(id=0, tabs=[])], [dict(id=1, tabs=[])] * 2):
+            data["workspaces"] = directory
+            original = json.dumps(data)
+            path.write_text(original)
+            self.rejected("invalid durable topology", env=self.env)
+            self.assertEqual(path.read_text(), original)
+
+    def test_failed_directory_write_never_publishes_phantom_targets(self):
+        with self.daemon():
+            self.cli("workspace", "new")
+            fault = self.state / "topology.json.tmp"
+            fault.mkdir()
+            try:
+                for args in [("workspace", "new"), ("tab", "new", "--workspace", "w1")]:
+                    result = sp.run([BINARY, *args], env=self.env, capture_output=True, timeout=5)
+                    self.assertNotEqual(result.returncode, 0)
+                self.assertEqual(json.loads(self.cli("workspace", "list"))["workspaces"],
+                                 [dict(id="w1", name=None, tabs=[], pane_count=0)])
+            finally:
+                fault.rmdir()
+            self.assertEqual(json.loads(self.cli("workspace", "new"))["workspace"], "w3")
+
     def test_existing_wal_is_copied_once_and_runtime_can_disappear(self):
         original = self.seed()
         with self.daemon():

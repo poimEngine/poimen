@@ -118,6 +118,8 @@ fn renders_wireguard_machines_and_patterns_modals_at_80x24_and_140x40() {
         keymap: KeymapConfig::default(),
         active_workspace: Some(w1),
         active_tab: Some(t1),
+        directory: Default::default(),
+        agent_offset: None,
         tree_selected: 0,
         collapsed_workspaces: BTreeSet::new(),
         collapsed_tabs: BTreeSet::new(),

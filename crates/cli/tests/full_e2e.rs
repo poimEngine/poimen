@@ -1673,3 +1673,119 @@ fn cli_and_80_column_tui_control_the_same_pty_across_crashes() {
     drop(first);
     fs::remove_dir_all(root).unwrap();
 }
+
+#[test]
+fn empty_tab_and_modal_mouse_routing_at_80x24() {
+    let root = temp_dir("empty-tab");
+    let runtime = root.join("run");
+    let path = "/usr/bin:/bin";
+    let first = start_daemon(&runtime, path);
+    let cli = |args: &[&str]| {
+        let out = run_poimen(&runtime, &root, &root, path, args);
+        assert!(out.status.success(), "{args:?} {out:?}");
+        String::from_utf8(out.stdout).unwrap()
+    };
+    for _ in 0..2 {
+        cli(&["workspace", "new"]);
+    }
+    cli(&["tab", "new", "--workspace", "w1"]);
+    cli(&["tab", "new", "--workspace", "w2"]);
+    cli(&["tab", "rename", "w2:t2", "Later"]);
+    drop(first);
+    let daemon = start_daemon(&runtime, path);
+    cli(&["start", "--tab", "w1:t1", "--", "/bin/sh"]);
+    write_private(
+        &root.join("poimen/config.toml"),
+        "schema_version = 1\n[tui]\nmouse = true\n",
+    );
+    let args = vec![
+        "-u".into(),
+        "POIMEN_RUNTIME_DIR".into(),
+        "-u".into(),
+        "POIMEN_SOCKET".into(),
+        format!("XDG_CONFIG_HOME={}", root.display()),
+        format!("HOME={}", root.display()),
+        format!("PATH={path}"),
+        "SHELL=/bin/sh".into(),
+        BIN.into(),
+        "--runtime-dir".into(),
+        runtime.display().to_string(),
+        "tui".into(),
+        "--ascii".into(),
+    ];
+    let (mut tui, mut reader, mut writer) = poimen_holder::pty::Pty::spawn(
+        "/usr/bin/env",
+        &args,
+        Some(&root),
+        poimen_holder::pty::Size { rows: 24, cols: 80 },
+    )
+    .unwrap();
+    let (tx, rx) = mpsc::channel();
+    thread::spawn(move || {
+        let mut buf = [0; 4096];
+        while let Ok(n) = reader.read(&mut buf) {
+            if n == 0 || tx.send(buf[..n].to_vec()).is_err() {
+                break;
+            }
+        }
+    });
+    let mut screen = MiniVtScreen::new(24, 80);
+    let mut send = |keys: &[u8]| {
+        writer.write_all(keys).unwrap();
+        writer.flush().unwrap();
+    };
+    wait_screen_contains(&rx, &mut screen, "Later t2 (0)");
+    let new_ws = screen.text().lines().nth(1).unwrap().find("[+WS]").unwrap() + 2;
+    send(b"\x1cS");
+    wait_screen_contains(&rx, &mut screen, "j/k  1/");
+    let count: usize = screen
+        .text()
+        .split("Skills (")
+        .nth(1)
+        .unwrap()
+        .split(')')
+        .next()
+        .unwrap()
+        .parse()
+        .unwrap();
+    assert!(count > 16);
+    // A click on a visible but inactive background button must not create w3.
+    send(format!("\x1b[<0;{new_ws};2M\x1b[<0;{new_ws};2m").as_bytes());
+    send(b"\x1b[<65;10;12M");
+    wait_screen_contains(&rx, &mut screen, "j/k  2/");
+    send(&vec![b'j'; count - 2]);
+    wait_screen_contains(&rx, &mut screen, &format!("{count}/{count}"));
+    let ws: Value = serde_json::from_str(&cli(&["workspace", "list"])).unwrap();
+    assert_eq!(ws["workspaces"].as_array().unwrap().len(), 2);
+    // Select the last visible row by mouse and verify the actual changed
+    // skill, not just its highlight. All configuration is under this test root.
+    let text = screen.text();
+    let (y, line) = text
+        .lines()
+        .enumerate()
+        .find(|(_, l)| l.contains("> ["))
+        .unwrap();
+    let skill = line
+        .split(']')
+        .nth(1)
+        .unwrap()
+        .split_whitespace()
+        .next()
+        .unwrap();
+    send(format!("\x1b[<0;14;{}M", y + 1).as_bytes());
+    wait_screen_contains(&rx, &mut screen, &format!("skill {skill:?}"));
+    send(b"q\x1cjjjj\r");
+    wait_screen_contains(&rx, &mut screen, "w2:t2 s2");
+    let tabs: Value = serde_json::from_str(&cli(&["tab", "list", "--workspace", "w2"])).unwrap();
+    assert_eq!(tabs["tabs"][0]["panes"][0], "w2:p2");
+    send(b"\x02d");
+    let end = Instant::now() + Duration::from_secs(5);
+    while tui.try_wait().unwrap().is_none() {
+        assert!(Instant::now() < end);
+        thread::sleep(Duration::from_millis(20));
+    }
+    cli(&["stop", "s1"]);
+    cli(&["stop", "s2"]);
+    drop(daemon);
+    fs::remove_dir_all(root).unwrap();
+}

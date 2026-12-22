@@ -61,6 +61,9 @@ pub(crate) fn reconcile_sessions(
         .unwrap_or(1);
 
     let mut topology = Topology::new(machine.clone(), initial_counters);
+    if let Some(state) = &persisted {
+        state.restore(&mut topology);
+    }
     let dir = sessions_dir(runtime_dir);
     let mut sessions = BTreeMap::new();
     let mut report = ReconcileReport::default();
@@ -242,7 +245,7 @@ pub(crate) fn reconcile_sessions(
     }
 
     if runtime_dir.is_dir() {
-        let state = PersistedTopology::from_state(&machine, next_session, topology.counters());
+        let state = PersistedTopology::from_state(&topology, next_session);
         save_persisted_topology(runtime_dir, &state)?;
     }
 

@@ -350,6 +350,37 @@ impl Topology {
         self.counters
     }
 
+    /// Targets are independent of their live pane bindings.
+    pub fn workspaces(&self) -> &BTreeMap<WorkspaceId, BTreeSet<TabId>> {
+        &self.workspaces
+    }
+
+    /// Restore a validated directory before adopting any surviving PTYs.
+    pub fn restore_workspace(&mut self, workspace: WorkspaceId, numbers: &[u64]) {
+        self.counters.next_workspace = self
+            .counters
+            .next_workspace
+            .max(workspace.number().saturating_add(1));
+        let tabs = self.workspaces.entry(workspace).or_default();
+        for &number in numbers {
+            let id = TabId::new(workspace, number);
+            self.counters.next_tab = self.counters.next_tab.max(number.saturating_add(1));
+            tabs.insert(id);
+            self.tab_panes.entry(id).or_default();
+        }
+    }
+
+    /// Undo only the empty targets added during the failed save. Keep the
+    /// high watermarks so an ambiguous disk write cannot recycle an ID.
+    pub fn discard_unpublished(&mut self, before: TopologyCounters) {
+        self.tab_panes
+            .retain(|tab, panes| tab.number() < before.next_tab || !panes.is_empty());
+        self.workspaces.retain(|ws, tabs| {
+            tabs.retain(|tab| self.tab_panes.contains_key(tab));
+            ws.number() < before.next_workspace || !tabs.is_empty()
+        });
+    }
+
     pub fn allocate_workspace(&mut self) -> WorkspaceId {
         let id = WorkspaceId::new(self.counters.next_workspace);
         self.counters.next_workspace += 1;

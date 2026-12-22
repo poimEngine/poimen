@@ -13,7 +13,7 @@ use crate::layout::{
 };
 use crate::mouse::encode_pty_mouse;
 use crate::split::{PaneLayout, SplitAxis};
-use crate::workspace_tree::{TreeRow, build_tab_bar};
+use crate::workspace_tree::{Directory, TreeRow, build_tab_bar};
 use crossterm::event::{
     self, DisableMouseCapture, EnableMouseCapture, Event, KeyCode, KeyEventKind, MouseButton,
     MouseEventKind,
@@ -56,6 +56,7 @@ use std::time::{Duration, Instant};
 struct DaemonConn {
     stream: UnixStream,
     next_id: u64,
+    pending_directory: Option<Directory>,
 }
 
 impl DaemonConn {
@@ -86,7 +87,11 @@ impl DaemonConn {
         stream
             .set_write_timeout(Some(Duration::from_secs(5)))
             .map_err(|e| e.to_string())?;
-        let mut conn = Self { stream, next_id: 1 };
+        let mut conn = Self {
+            stream,
+            next_id: 1,
+            pending_directory: None,
+        };
         match conn.call(RequestBody::Hello { versions: vec![1] })? {
             ResponseBody::HelloOk { version: 1 } => Ok(conn),
             other => Err(format!("daemon handshake failed: {other:?}")),
@@ -450,6 +455,21 @@ fn load_sessions(
         _ => BTreeMap::new(),
     };
 
+    if let Ok(ResponseBody::Topology { entries, .. }) =
+        daemon.call(RequestBody::ListTopology { cursor: None })
+    {
+        daemon.pending_directory = Some(
+            entries
+                .into_iter()
+                .map(|node| {
+                    let key = node
+                        .tab
+                        .map_or_else(|| node.workspace.to_string(), |t| t.to_string());
+                    (node, labels.get(&key).cloned())
+                })
+                .collect(),
+        );
+    }
     match daemon.call(RequestBody::List)? {
         ResponseBody::Sessions { sessions } => Ok(sessions
             .into_iter()
@@ -811,6 +831,8 @@ pub fn run_tui(runtime_dir: &Path, poimen_exe: &Path, ascii_only: bool) -> Resul
         keymap: initial_cfg.keymap.clone(),
         active_workspace: initial_ws,
         active_tab: initial_tab,
+        directory: daemon.pending_directory.take().unwrap_or_default(),
+        agent_offset: None,
         tree_selected: 0,
         collapsed_workspaces: BTreeSet::new(),
         collapsed_tabs: BTreeSet::new(),
@@ -1040,6 +1062,12 @@ pub fn run_tui(runtime_dir: &Path, poimen_exe: &Path, ascii_only: bool) -> Resul
             last_meta_refresh = now;
         }
 
+        if let Some(directory) = daemon.pending_directory.take()
+            && state.directory != directory
+        {
+            state.directory = directory;
+            needs_draw = true;
+        }
         state.focus = router.focus;
         state.prefix_armed = router.prefix_armed;
         state.leader_seq = router.leader_seq.clone();
@@ -1047,6 +1075,15 @@ pub fn run_tui(runtime_dir: &Path, poimen_exe: &Path, ascii_only: bool) -> Resul
         state.filter_input = router.filter_input.clone();
 
         if needs_draw {
+            if state.tree_selected > 0 && matches!(router.focus, FocusMode::Nav | FocusMode::Filter)
+            {
+                state.tree_selected = state
+                    .tree_selected
+                    .min(state.tree_rows().len().saturating_sub(1));
+            }
+            state.overlay_selected = state
+                .overlay_selected
+                .min(state.overlay_len().saturating_sub(1));
             let mut layout_metrics = LayoutMetrics::default();
             guard
                 .terminal
@@ -1134,6 +1171,7 @@ pub fn run_tui(runtime_dir: &Path, poimen_exe: &Path, ascii_only: bool) -> Resul
                                 None
                             }
                             KeyCode::Char('?') => {
+                                state.overlay_selected = 0;
                                 state.overlay = if state.overlay == OverlayMode::Help {
                                     OverlayMode::None
                                 } else {
@@ -1141,48 +1179,15 @@ pub fn run_tui(runtime_dir: &Path, poimen_exe: &Path, ascii_only: bool) -> Resul
                                 };
                                 None
                             }
-                            KeyCode::Char('j') | KeyCode::Down => {
-                                let len = match state.overlay {
-                                    OverlayMode::Roles => state.role_rows.len(),
-                                    OverlayMode::Skills => state.skill_rows.len(),
-                                    OverlayMode::Changes => {
-                                        flatten_change_items(&state.change_groups).len()
-                                    }
-                                    OverlayMode::Tasks => state.sessions.len(),
-                                    OverlayMode::Machines => state.machine_rows.len(),
-                                    OverlayMode::Patterns => state.pattern_rows.len(),
-                                    _ => 0,
-                                };
-                                if len > 0 {
-                                    state.overlay_selected = (state.overlay_selected + 1) % len;
-                                    if state.overlay == OverlayMode::Changes {
-                                        refresh_selected_diff(&mut state);
-                                    }
-                                }
-                                None
-                            }
-                            KeyCode::Char('k') | KeyCode::Up => {
-                                let len = match state.overlay {
-                                    OverlayMode::Roles => state.role_rows.len(),
-                                    OverlayMode::Skills => state.skill_rows.len(),
-                                    OverlayMode::Changes => {
-                                        flatten_change_items(&state.change_groups).len()
-                                    }
-                                    OverlayMode::Tasks => state.sessions.len(),
-                                    OverlayMode::Machines => state.machine_rows.len(),
-                                    OverlayMode::Patterns => state.pattern_rows.len(),
-                                    _ => 0,
-                                };
-                                if len > 0 {
-                                    state.overlay_selected = if state.overlay_selected == 0 {
-                                        len - 1
-                                    } else {
-                                        state.overlay_selected - 1
-                                    };
-                                    if state.overlay == OverlayMode::Changes {
-                                        refresh_selected_diff(&mut state);
-                                    }
-                                }
+                            KeyCode::Char('j')
+                            | KeyCode::Down
+                            | KeyCode::Char('k')
+                            | KeyCode::Up => {
+                                move_overlay(
+                                    &mut state,
+                                    matches!(key.code, KeyCode::Down | KeyCode::Char('j')),
+                                    true,
+                                );
                                 None
                             }
                             KeyCode::Char('s') if state.overlay == OverlayMode::Changes => {
@@ -1353,7 +1358,18 @@ pub fn run_tui(runtime_dir: &Path, poimen_exe: &Path, ascii_only: bool) -> Resul
                             state.status_message = None;
                         }
                         needs_draw = true;
-                        Some(router.handle_key(key))
+                        state.agent_offset = None;
+                        let in_tree = router.focus == FocusMode::Nav;
+                        let action = router.handle_key(key);
+                        if in_tree
+                            && key.code == KeyCode::Enter
+                            && action == Action::FocusPty
+                            && state.empty_tree_target()
+                        {
+                            Some(Action::TreeAdd)
+                        } else {
+                            Some(action)
+                        }
                     }
                 }
                 Event::Mouse(mouse) if state.tui.mouse => {
@@ -1388,6 +1404,20 @@ pub fn run_tui(runtime_dir: &Path, poimen_exe: &Path, ascii_only: bool) -> Resul
                                     state.active_workspace = Some(ws);
                                     needs_draw = true;
                                     None
+                                }
+                                Some(HitAction::SelectTab(tab))
+                                    if !state.sessions.iter().any(|s| s.tab == Some(tab)) =>
+                                {
+                                    let rows = state.tree_rows();
+                                    rows.iter()
+                                        .position(
+                                            |row| matches!(row, TreeRow::Tab{id,..} if *id==tab),
+                                        )
+                                        .map(|idx| {
+                                            state.tree_selected = idx;
+                                            needs_draw = true;
+                                            Action::TreeAdd
+                                        })
                                 }
                                 Some(HitAction::SelectTab(tab)) => {
                                     switch_to_tab(&mut state, &mut tab_layouts, tab, None);
@@ -1685,13 +1715,51 @@ pub fn run_tui(runtime_dir: &Path, poimen_exe: &Path, ascii_only: bool) -> Resul
                                 None => None,
                             }
                         }
-                        MouseEventKind::ScrollUp if last_layout.sidebar_contains(col, row) => {
+                        MouseEventKind::ScrollUp | MouseEventKind::ScrollDown
+                            if state.overlay != OverlayMode::None =>
+                        {
+                            move_overlay(
+                                &mut state,
+                                mouse.kind == MouseEventKind::ScrollDown,
+                                false,
+                            );
                             needs_draw = true;
-                            Some(Action::SelectPrev)
+                            None
                         }
-                        MouseEventKind::ScrollDown if last_layout.sidebar_contains(col, row) => {
+                        // A modal owns the complete mouse gesture, including
+                        // button releases, drag events and the wheel.
+                        _ if state.overlay != OverlayMode::None => None,
+                        MouseEventKind::ScrollDown | MouseEventKind::ScrollUp
+                            if last_layout.sidebar_contains(col, row) =>
+                        {
+                            let down = mouse.kind == MouseEventKind::ScrollDown;
                             needs_draw = true;
-                            Some(Action::SelectNext)
+                            if last_layout.agents_rect.is_some_and(|r| {
+                                r.contains(ratatui::layout::Position::new(col, row))
+                            }) {
+                                let start = last_layout.agent_start;
+                                state.agent_offset = Some(if down {
+                                    start.saturating_add(1)
+                                } else {
+                                    start.saturating_sub(1)
+                                });
+                                None
+                            } else if state.has_topology() {
+                                router.focus = FocusMode::Nav;
+                                let last = state.tree_rows().len().saturating_sub(1);
+                                state.tree_selected = if down {
+                                    (state.tree_selected + 1).min(last)
+                                } else {
+                                    state.tree_selected.saturating_sub(1)
+                                };
+                                None
+                            } else {
+                                Some(if down {
+                                    Action::SelectNext
+                                } else {
+                                    Action::SelectPrev
+                                })
+                            }
                         }
                         other => state
                             .panes
@@ -2057,9 +2125,12 @@ pub fn run_tui(runtime_dir: &Path, poimen_exe: &Path, ascii_only: bool) -> Resul
                                             );
                                         }
                                     }
-                                    TreeRow::Tab { id, .. } => {
+                                    TreeRow::Tab { id, .. }
+                                        if state.sessions.iter().any(|s| s.tab == Some(id)) =>
+                                    {
                                         switch_to_tab(&mut state, &mut tab_layouts, id, None);
                                     }
+                                    TreeRow::Tab { .. } => {}
                                     TreeRow::Pane { session, .. } => {
                                         focus_session_anywhere(
                                             &mut state,
@@ -2120,7 +2191,7 @@ pub fn run_tui(runtime_dir: &Path, poimen_exe: &Path, ascii_only: bool) -> Resul
                                 TreeRow::Tab { id, collapsed, .. } => {
                                     if collapsed {
                                         state.collapsed_tabs.remove(&id);
-                                    } else {
+                                    } else if state.sessions.iter().any(|s| s.tab == Some(id)) {
                                         switch_to_tab(&mut state, &mut tab_layouts, id, None);
                                         router.focus = FocusMode::Pty;
                                     }
@@ -2140,26 +2211,46 @@ pub fn run_tui(runtime_dir: &Path, poimen_exe: &Path, ascii_only: bool) -> Resul
                     Action::TreeAdd => {
                         let rows = state.tree_rows();
                         match rows.get(state.tree_selected).cloned() {
-                            Some(TreeRow::Workspace { id, .. }) => {
-                                match create_new_tab_with_shell(&mut daemon, &active_cfg, id) {
+                            Some(target @ (TreeRow::Workspace { .. } | TreeRow::Tab { .. })) => {
+                                let created = match target {
+                                    TreeRow::Workspace { id, .. } => {
+                                        create_new_tab_with_shell(&mut daemon, &active_cfg, id)
+                                    }
+                                    TreeRow::Tab { id, .. } => create_shell_session(
+                                        &mut daemon,
+                                        &active_cfg,
+                                        Some(id.workspace()),
+                                        Some(id),
+                                    )
+                                    .map(|(sid, ..)| (sid, id)),
+                                    _ => unreachable!(),
+                                };
+                                match created {
                                     Ok((sid, tab)) => {
-                                        if let Ok(fresh) = load_sessions(
+                                        match load_sessions(
                                             &mut daemon,
                                             &runtime_dir,
                                             &state.sessions,
                                         ) {
-                                            state.sessions = fresh;
-                                            switch_to_tab(
-                                                &mut state,
-                                                &mut tab_layouts,
-                                                tab,
-                                                Some(sid),
-                                            );
-                                            router.focus = FocusMode::Pty;
-                                            state.status_message = Some(format!("new tab {tab}"));
+                                            Ok(fresh) => {
+                                                state.sessions = fresh;
+                                                switch_to_tab(
+                                                    &mut state,
+                                                    &mut tab_layouts,
+                                                    tab,
+                                                    Some(sid),
+                                                );
+                                                router.focus = FocusMode::Pty;
+                                                state.status_message =
+                                                    Some(format!("opened {sid} in {tab}"));
+                                            }
+                                            Err(e) => state.status_message = Some(e),
                                         }
                                     }
-                                    Err(e) => state.status_message = Some(e),
+                                    Err(e) => {
+                                        router.focus = FocusMode::Nav;
+                                        state.status_message = Some(e);
+                                    }
                                 }
                             }
                             _ => {
@@ -2401,6 +2492,7 @@ pub fn run_tui(runtime_dir: &Path, poimen_exe: &Path, ascii_only: bool) -> Resul
                         }
                     }
                     Action::OpenHelpOverlay => {
+                        state.overlay_selected = 0;
                         state.overlay = if state.overlay == OverlayMode::Help {
                             OverlayMode::None
                         } else {
@@ -2919,6 +3011,23 @@ fn refresh_changes_modal(state: &mut ViewState, reset_selection: bool) {
         state.overlay_selected = total - 1;
     }
     refresh_selected_diff(state);
+}
+
+fn move_overlay(state: &mut ViewState, down: bool, wrap: bool) {
+    let len = state.overlay_len();
+    if len == 0 {
+        return;
+    }
+    let old = state.overlay_selected.min(len - 1);
+    state.overlay_selected = match (down, wrap) {
+        (true, true) => (old + 1) % len,
+        (false, true) if old == 0 => len - 1,
+        (true, false) => (old + 1).min(len - 1),
+        (false, _) => old.saturating_sub(1),
+    };
+    if old != state.overlay_selected && state.overlay == OverlayMode::Changes {
+        refresh_selected_diff(state);
+    }
 }
 
 fn refresh_selected_diff(state: &mut ViewState) {

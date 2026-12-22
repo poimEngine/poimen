@@ -1,0 +1,24 @@
+ poimen | apolo | w1:t1 s1 (pid 4242) [run] |  NAV  [RW] | mem: 12.0 MiB
+ [w1]  1:t1:coder-1* x  [+Tab] [+WS] [Roles] [Skills] [Diff] [Tasks] [Hosts] [Pa
++ + Skills (24) — Space/click toggle global | Esc close ------------------[x]+]+
+|v|[Roles] [Skills] [Diff] [Tasks] [Hosts] [Patterns] [?] [+Role] [+Skill]   | |
+| |                                                               j/k  24/24 | |
+| |  [role]   skill-08             (user    ) Example 08                     | |
+| |  [role]   skill-09             (user    ) Example 09                     | |
+| |  [role]   skill-10             (user    ) Example 10                     | |
+| |  [role]   skill-11             (user    ) Example 11                     | |
+| |  [role]   skill-12             (user    ) Example 12                     | |
+| |  [role]   skill-13             (user    ) Example 13                     | |
+| |  [role]   skill-14             (user    ) Example 14                     | |
+| |  [role]   skill-15             (user    ) Example 15                     | |
+| |  [role]   skill-16             (user    ) Example 16                     | |
++-|  [role]   skill-17             (user    ) Example 17                     | |
++ |  [role]   skill-18             (user    ) Example 18                     | |
+|*|  [role]   skill-19             (user    ) Example 19                     | |
+| |  [role]   skill-20             (user    ) Example 20                     | |
+| |  [role]   skill-21             (user    ) Example 21                     | |
+| |  [role]   skill-22             (user    ) Example 22                     | |
+| |> [role]   skill-23             (user    ) Example 23                     | |
+| +--------------------------------------------------------------------------+ |
++--------------------++--------------------------------------------------------+
+ NAV: [n new] [v|] [s-] [o pane] [z zoom] [b side] [r reload] [d detach]

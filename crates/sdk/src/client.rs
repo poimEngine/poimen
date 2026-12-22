@@ -91,6 +91,18 @@ impl PoimenClient {
         Ok(res.body)
     }
 
+    /// Enumerate workspace roots and tabs, even before the first pane opens.
+    pub fn list_topology(&mut self) -> Result<Vec<poimen_protocol::TopologyEntry>, SdkError> {
+        match self.call(RequestBody::ListTopology { cursor: None })? {
+            ResponseBody::Topology {
+                entries,
+                next: None,
+            } => Ok(entries),
+            ResponseBody::Error { code, message } => Err(SdkError::Daemon { code, message }),
+            other => Err(SdkError::UnexpectedResponse(format!("{other:?}"))),
+        }
+    }
+
     pub fn list_sessions(&mut self) -> Result<Vec<SessionInfo>, SdkError> {
         match self.call(RequestBody::List)? {
             ResponseBody::Sessions { sessions } => Ok(sessions),

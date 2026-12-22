@@ -75,6 +75,23 @@ pub struct PageCursor {
     pub through: u64,
 }
 
+/// A workspace root (no tab) or one of its tabs. A row is independent of panes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct TopologyEntry {
+    #[serde(with = "workspace_id")]
+    pub workspace: WorkspaceId,
+    #[serde(default, skip_serializing_if = "Option::is_none", with = "opt_tab_id")]
+    pub tab: Option<TabId>,
+}
+
+/// Exclusive lower bound plus the allocation limits observed on the first page.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TopologyCursor {
+    pub last: TopologyEntry,
+    pub next_workspace: u64,
+    pub next_tab: u64,
+}
+
 /// Client to daemon. `id` is chosen by the client and echoed in the response.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Request {
@@ -248,6 +265,10 @@ pub enum RequestBody {
         label: Option<String>,
     },
     ListLabels,
+    ListTopology {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        cursor: Option<TopologyCursor>,
+    },
     /// Allocate a brand-new monotonic tab (`w1:t2`, ...) inside an existing workspace.
     CreateTab {
         #[serde(with = "workspace_id")]
@@ -348,6 +369,11 @@ pub enum ResponseBody {
     },
     Labels {
         labels: BTreeMap<String, String>,
+    },
+    Topology {
+        entries: Vec<TopologyEntry>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        next: Option<TopologyCursor>,
     },
     WorkspaceCreated {
         #[serde(with = "workspace_id")]
