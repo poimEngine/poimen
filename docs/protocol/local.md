@@ -101,11 +101,17 @@ This covers a daemon restart with the same runtime directory and database.
 Grants from earlier versions that only held them in RAM cannot be recovered.
 End those sessions before upgrading if they have outstanding grants.
 
+## Deadlines and partial replies
+
+For one operation, pass the same monotonic `Instant` to `PoimenClient::connect_until`, `resolve_pane_until` or `call_until` and the [holder output reader](holder.md#output-revisions). This covers a full listen backlog, both authenticated hellos, all page continuations and partial frame reads and writes. The convenience methods have a ten-second budget per call. `pane wait-output` sets its own end-to-end budget, five seconds by default. Zero requests one snapshot with a one-second transport limit.
+
+The transport retries interrupted system calls and transient unavailability within this budget. A partial exchange closes the stream. Reconnect and negotiate capabilities again. Do not retry a refusal or automatically replay an ambiguous write. If a safe retry is needed, keep the original deadline. A frame ID alone cannot deduplicate a command.
+
 ## Which operations can be retried
 
 | Request | Retry after a lost reply | Why |
 | --- | --- | --- |
-| `hello`, `list`, `inspect` | Yes | Read-only |
+| `hello`, `list`, `inspect`, `resolve_pane` | Yes | Read-only |
 | `attach` | Yes | The daemon answers `invalid_state` if the client is already attached; treat that as success |
 | `detach` | Yes | Detaching an absent client is a no-op |
 | `stop` | Yes | A second stop on a stopping session is accepted |

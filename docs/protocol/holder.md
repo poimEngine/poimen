@@ -38,10 +38,22 @@ The local transport checks Unix peer credentials and `holder.auth`. The private 
 | `resize` | `done` | Terminal size through the master side; the child gets `SIGWINCH` |
 | `terminate` | `done` | Kill every process in the child's session, then exit |
 | `snapshot` | `snapshot` | Recent output with its byte offset |
+| `wait_revision` | `revision` | Compare a holder-local revision and wait for output, resize or exit |
 | `screen` | `screen` | Current rendered VT screen (styled runs, cursor, alt-screen, sequence) |
 | `subscribe` | `snapshot`, then pushed `output` and finally `exited` | Replay from an offset, then follow |
 
 Responses echo the request `id`. Pushed `output` and `exited` messages use id `0`. `exited` is sent after the last `output`, and the holder keeps running briefly afterwards so the daemon can read the exit status.
+
+## Output revisions
+
+On an authenticated holder connection, `hello_ok.capabilities` may contain `wait_revision`. Use a dedicated connection for RPCs so subscription pushes cannot interleave with the replies. The SDK's `OutputReader` keeps this connection open.
+
+1. Send [`wait_revision`](../../tests/fixtures/protocol/holder-req-wait-revision.json) with `after: null` and `timeout_ms: 0`. Save the [revision](../../tests/fixtures/protocol/holder-res-revision.json). It belongs to this holder and is independent of the output byte offset.
+2. Check both `snapshot` and `screen`. A visible match takes priority over an observed exit.
+3. Otherwise pass the saved revision as `after`. The holder compares and sleeps under the same mutex used for output, resize and exit. A change between steps 1 and 3 returns immediately. On exit, check the last output once more. An unchanged revision means the wait slice expired.
+4. Renew waits in slices of at most 30,000 ms under the [original deadline](local.md#deadlines-and-partial-replies). There are at most 64 active revision waits per holder. Excess requests return `resource_capacity`. The holder checks for disconnection every 100 ms while idle.
+
+The holder keeps no additional output queue for a waiter. Fast output can still roll out of both the recent buffer and the screen. A revision indicates change, without guaranteeing delivery of every byte. For byte streaming use `subscribe`. Only a v1 holder lacking the capability uses the 25 ms polling fallback, bounded by the same deadline. A zero-timeout CLI lookup skips revision waits and reads a single pair of snapshots.
 
 ## Terminal geometry
 

@@ -103,6 +103,33 @@ class Pressure(unittest.TestCase):
     def counts(self):
         return tuple(len(list((self.proc / item).iterdir())) for item in ("task", "fd"))
 
+    def test_revision_before_subscribing_resize_and_exit(self):
+        watcher = self.client()
+        initial = watcher.call("wait_revision", after=None, timeout_ms=0)
+        self.assertFalse(initial["exited"])
+        self.assertEqual(self.control.call("resize", rows=31, cols=80)["type"], "done")
+        # A change in the gap between reading and subscribing must return immediately.
+        changed = watcher.call("wait_revision", after=initial["revision"], timeout_ms=10000)
+        self.assertGreater(changed["revision"], initial["revision"])
+        watcher.send("wait_revision", after=changed["revision"], timeout_ms=10000)
+        self.control.call("write", input_seq=1, data=encoded(b"x"))
+        echoed = watcher.recv()
+        self.assertGreater(echoed["revision"], changed["revision"])
+        watcher.send("wait_revision", after=echoed["revision"], timeout_ms=10000)
+        self.control.call("terminate")
+        self.assertTrue(watcher.recv()["exited"])
+        self.process.wait(timeout=4)
+
+    def test_disconnected_waiters_release_their_connections(self):
+        baseline = self.counts()
+        watcher = self.client()
+        initial = watcher.call("wait_revision", after=None, timeout_ms=0)
+        reply = watcher.call("wait_revision", after=initial["revision"], timeout_ms=30001)
+        self.assertEqual(reply["code"], "invalid_request")
+        watcher.send("wait_revision", after=initial["revision"], timeout_ms=30000)
+        watcher.socket.close()
+        self.until(lambda: self.counts() == baseline, timeout=2)
+
     def test_geometry_and_oversized_screen_keep_the_control_socket_usable(self):
         before = self.status()
         for rows, cols in [(0, 80), (24, 0), (257, 1), (1, 513), (129, 256), (65535, 65535)]:

@@ -17,6 +17,16 @@ fn requests() -> Vec<(&'static str, HolderRequest)> {
                 },
             ),
         ),
+        (
+            "holder-req-wait-revision",
+            r(
+                10,
+                HolderRequestBody::WaitRevision {
+                    after: Some(7),
+                    timeout_ms: 250,
+                },
+            ),
+        ),
         ("holder-req-status", r(2, HolderRequestBody::Status)),
         (
             "holder-req-write",
@@ -77,6 +87,16 @@ fn responses() -> Vec<(&'static str, HolderResponse)> {
                 HolderResponseBody::HelloOk {
                     version: 1,
                     child_pid: 4242,
+                },
+            ),
+        ),
+        (
+            "holder-res-revision",
+            r(
+                10,
+                HolderResponseBody::Revision {
+                    revision: 8,
+                    exited: false,
                 },
             ),
         ),

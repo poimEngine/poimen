@@ -982,46 +982,66 @@ fn run_pane_wait_output(runtime_dir: &Path, args: &[String]) -> Result<(), CliEr
         None => None,
     };
 
-    let mut client = connect_daemon(runtime_dir)?;
-    let info = resolve_pane_session(&mut client, pane)?;
-    let deadline = Instant::now() + Duration::from_millis(timeout_ms);
-    loop {
-        let (_, text, offset) = read_pane_text(runtime_dir, info.id, "recent", None)?;
-        let (_, visible_text, _) = read_pane_text(runtime_dir, info.id, "visible", None)?;
-        let combined = format!("{text}\n{visible_text}");
-        if let Some(ref sub) = needle
-            && combined.contains(sub.as_str())
-        {
-            print_json(&json!({
-                "ok": true,
-                "pane": pane.to_string(),
-                "session": info.id.to_string(),
-                "matched": true,
-                "match": sub,
-                "output_offset": offset,
-            }));
-            return Ok(());
+    use poimen_sdk::{OutputMatch, OutputReader, PoimenClient, SdkError};
+    // Zero asks for one snapshot. Bound the transport even for that case.
+    let budget = if timeout_ms == 0 {
+        Duration::from_secs(1)
+    } else {
+        Duration::from_millis(timeout_ms)
+    };
+    let deadline = Instant::now()
+        .checked_add(budget)
+        .ok_or_else(|| usage("timeout out of range"))?;
+    let timeout = || {
+        runtime_err(
+            "timeout",
+            format!("timed out after {timeout_ms}ms waiting for output on {pane}"),
+        )
+    };
+    let map_error = |err: SdkError| match err {
+        e if e.is_timeout() => timeout(),
+        SdkError::Daemon {
+            code: ErrorCode::UnknownSession,
+            message,
+        } => runtime_err("unknown_pane", message),
+        SdkError::Daemon { code, message } => daemon_err(code, &message),
+        other => runtime_err("connection_error", other.to_string()),
+    };
+    let mut client =
+        PoimenClient::connect_until(&poimen_daemon::socket_path(runtime_dir), deadline)
+            .map_err(map_error)?;
+    let info = client
+        .resolve_pane_until(pane, deadline)
+        .map_err(map_error)?;
+    let socket = session_dir(runtime_dir, info.id).join("holder.sock");
+    let mut reader = OutputReader::connect_until(&socket, info.id, deadline).map_err(map_error)?;
+    let outcome = reader
+        .wait_until(deadline, timeout_ms == 0, |combined| {
+            if let Some(sub) = &needle
+                && combined.contains(sub)
+            {
+                return Some(sub.clone());
+            }
+            let m = compiled_re.as_ref()?.find(combined)?;
+            Some(combined[m.start()..m.end()].to_owned())
+        })
+        .map_err(map_error)?;
+    match outcome {
+        OutputMatch::Matched {
+            value,
+            output_offset,
+        } => {
+            print_json(
+                &json!({"ok":true,"pane":pane.to_string(),"session":info.id.to_string(),
+                            "matched":true,"match":value,"output_offset":output_offset}),
+            );
+            Ok(())
         }
-        if let Some(ref re) = compiled_re
-            && let Some(m) = re.find(&combined)
-        {
-            print_json(&json!({
-                "ok": true,
-                "pane": pane.to_string(),
-                "session": info.id.to_string(),
-                "matched": true,
-                "match": &combined[m.start()..m.end()],
-                "output_offset": offset,
-            }));
-            return Ok(());
-        }
-        if Instant::now() >= deadline {
-            return Err(runtime_err(
-                "timeout",
-                format!("timed out after {timeout_ms}ms waiting for output on {pane}"),
-            ));
-        }
-        thread::sleep(Duration::from_millis(25));
+        OutputMatch::NotMatched => Err(timeout()),
+        OutputMatch::Exited => Err(runtime_err(
+            "session_exited",
+            format!("session ended before the requested output on {pane}"),
+        )),
     }
 }
 

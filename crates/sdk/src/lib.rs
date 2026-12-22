@@ -5,7 +5,9 @@
 
 pub use poimen_local::history;
 pub mod client;
+pub mod output;
 pub mod policy;
+pub use output::{OutputMatch, OutputReader};
 pub mod watch;
 
 pub use client::{PoimenClient, SdkError};

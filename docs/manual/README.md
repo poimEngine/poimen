@@ -366,6 +366,20 @@ poimen pane send-keys w1:p2 Ctrl-c Enter
 poimen pane read --current --mode visible
 ```
 
+### Esperar una señal de la terminal
+
+Elige una shell libre y usa una señal distinta en cada ejecución. El siguiente ejemplo divide el texto para que el eco de la orden no produzca una coincidencia prematura.
+
+```sh
+poimen pane run w1:p2 "printf 'LISTO_%s\n' 42"
+poimen pane wait-output w1:p2 --match LISTO_42 --timeout-ms 3000
+poimen pane wait-output w1:p2 --regex 'LISTO_[0-9]+' --timeout-ms 0
+```
+
+La espera comprueba la salida reciente y la pantalla visible, incluso si la señal llegó antes de ejecutar la consulta. Devuelve `matched`, el texto de `match` y la posición `output_offset` en bytes. El plazo predeterminado de cinco segundos incluye conectar, localizar el panel y leer la respuesta. Con `--timeout-ms 0` se consulta una sola vez, con un máximo de un segundo para la comunicación local.
+
+Si recibes `timeout`, revisa el contenido con `poimen pane read w1:p2 --mode recent` antes de decidir si conviene seguir esperando. Si el proceso termina durante la espera sin producir la señal, recibirás `session_exited`. Si el panel ya estaba cerrado, recibirás `unknown_pane`. Repetir la consulta es seguro. Repetir `pane run` volvería a ejecutar la orden.
+
 ### Comandos de control de agentes (`poimen agent`)
 > **Autodetección del daemon:** cualquier comando `poimen ...` ejecutado **desde dentro de un pane de Poimen** detecta automáticamente el daemon correcto a partir de `$POIMEN_SOCKET` sin tener que pasar `--runtime-dir`.
 
