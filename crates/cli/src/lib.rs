@@ -38,7 +38,7 @@ COMMANDS:
   daemon                       Run the per-user daemon
   policy [ESTIMATE_MIB BUDGET_MIB]
                                Probe the daemon's worker policy on an empty synthetic host (JSON)
-  start [--cwd <DIR>] [-- <CMD> [ARGS...]]
+  start [--request-id <ID>] [--cwd <DIR>] [-- <CMD> [ARGS...]]
                                Start a new shell or command session
   list                         List sessions managed by the daemon
   inspect <SESSION>            Show session details and PIDs
@@ -488,6 +488,7 @@ fn run_holder(args: &[String], governor: &dyn ResourceGovernor) -> Result<(), St
 }
 
 fn run_start(runtime_dir: &Path, args: &[String]) -> Result<(), String> {
+    let mut request_id = None;
     let mut cwd: Option<String> = None;
     let mut workspace: Option<WorkspaceId> = None;
     let mut tab: Option<TabId> = None;
@@ -495,6 +496,17 @@ fn run_start(runtime_dir: &Path, args: &[String]) -> Result<(), String> {
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
+            "--request-id" => {
+                if request_id.is_some() {
+                    return Err("duplicate --request-id".into());
+                }
+                request_id = Some(
+                    args.get(i + 1)
+                        .ok_or("--request-id requires a value")?
+                        .clone(),
+                );
+                i += 2;
+            }
             "--cwd" => {
                 let v = args
                     .get(i + 1)
@@ -544,7 +556,7 @@ fn run_start(runtime_dir: &Path, args: &[String]) -> Result<(), String> {
         cwd,
         workspace,
         tab,
-        request_id: None,
+        request_id,
         extra_env: Default::default(),
     })? {
         ResponseBody::Created { info } => {

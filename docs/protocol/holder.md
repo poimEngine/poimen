@@ -18,17 +18,15 @@ Framing, the 64 KiB frame limit and version negotiation are the same as in [loca
 
 Each session has a directory `<runtime>/poimen/sessions/<session id>/` with mode `0700`, where `<runtime>` is `$XDG_RUNTIME_DIR` (a directory only the user can enter). It holds the socket `holder.sock` (mode `0600`) and `meta.json`, written by the holder when it starts, with the session id, the holder's process id and the child's process id.
 
-After a daemon restart the daemon lists `sessions/`, and for each directory:
+Before sending the private environment frame, the daemon commits the attempt UID, session, reservation and holder identity. Without that frame the new holder cannot run the PTY child. The frame uses the existing `--env-stdin` path even for an empty map.
 
-1. Reads `meta.json`. A missing or unreadable file means the record is stale.
-2. Connects to `holder.sock` and sends `hello` with the session id it expects.
-3. Accepts the holder only if it answers `hello_ok` with the same `child_pid` as `meta.json`. A holder that serves another session answers `unknown_session`. A socket nobody answers on, or a `child_pid` that does not match, is a stale record and the daemon removes the directory.
+On restart, the daemon loads outstanding reservations before scanning directories. A missing socket, timeout or inconsistent reply keeps a live attempt in `starting`. A delayed controller retries observation. It never respawns a holder. A verified exit or a different process birth releases the reservation once. An unresolved create receipt still blocks a second launch.
 
-A stale record never causes a second shell to be started: starting a session is a separate request (`create`), and the daemon will not create one for a request id it already recorded (poimen#61).
+The socket peer PID must match `meta.json`. The authenticated `hello_ok` and `status` must identify the expected child and session. A tracked attempt must also match its stored process birth and any previously confirmed child. A live directory survives failed verification. Older sessions without attempt records use the metadata and socket checks. See [create receipts](local.md#create-receipts).
 
 ## Who may connect
 
-Only the owning user: the directory is `0700` and the socket `0600`. The holder does **not** yet check the connecting process's user id. That needs an operating-system call this workspace keeps out of every crate except `holder` (see `docs/architecture/workspace.md`), so it is left for the daemon work and tracked there.
+The local transport checks Unix peer credentials and `holder.auth`. The private directory is `0700` and the socket is `0600`. Before sending `terminate` the daemon checks holder identity and the PTY child on that same connection.
 
 ## Messages
 
@@ -62,7 +60,7 @@ Output is numbered by byte offset from the start of the session. The holder keep
 
 ## Not covered yet
 
-The peer user check above; streaming to several clients with backpressure and a full screen snapshot (#50); input priority for terminal replies (#26); descendants that start their own session escape `terminate` (see EXP-0004 and ADR-0005).
+Descendants that start their own session can escape `terminate` on the process-group fallback. See EXP-0004 and ADR-0005.
 
 ## Session environment at startup
 

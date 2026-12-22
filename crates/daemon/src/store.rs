@@ -26,6 +26,7 @@ pub enum RequestOutcome {
     Ambiguous { session: SessionId, message: String },
 }
 
+pub(crate) mod attempts;
 mod effects;
 pub use effects::{Receipt, ResourceCommand};
 mod journal;
@@ -291,22 +292,6 @@ impl Store {
             "SELECT EXISTS(SELECT 1 FROM create_digests WHERE request_id=?1 AND args_digest<>?2)",
             params![request_id,digest], |row| row.get(0)
         ).map_err(db_err)
-    }
-
-    pub(crate) fn begin_create(
-        &self,
-        request_id: &str,
-        session: SessionId,
-        digest: &str,
-    ) -> io::Result<()> {
-        let tx = self.conn.unchecked_transaction().map_err(db_err)?;
-        self.begin_request(request_id, session)?;
-        tx.execute(
-            "INSERT INTO create_digests(request_id,args_digest) VALUES(?1,?2)",
-            params![request_id, digest],
-        )
-        .map_err(db_err)?;
-        tx.commit().map_err(db_err)
     }
 
     pub fn begin_request(&self, request_id: &str, session: SessionId) -> io::Result<()> {

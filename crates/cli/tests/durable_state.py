@@ -42,7 +42,7 @@ class Migration(unittest.TestCase):
                     self.assertIsNone(daemon.poll())
                     self.assertLess(time.monotonic(), deadline)
                     time.sleep(0.02)
-                yield
+                yield daemon
             finally:
                 daemon.kill()
 
@@ -147,6 +147,186 @@ class Migration(unittest.TestCase):
         with self.daemon():
             self.start_and_stop("s1")
         self.assertEqual(len(list((state / "instances").glob("*/state.db"))), 1)
+
+
+    def eventually(self, condition):
+        until = time.monotonic() + 6
+        while not condition():
+            self.assertLess(time.monotonic(), until, "condition did not converge")
+            time.sleep(.02)
+
+    def sql(self, query):
+        with closing(sqlite3.connect(self.db)) as db:
+            return db.execute(query).fetchall()
+
+    def rejected_cli(self, reason, *args):
+        reply = sp.run([BINARY, *args], env=self.env, text=True, capture_output=True, timeout=6)
+        self.assertNotEqual(reply.returncode, 0)
+        self.assertIn(reason, reply.stderr)
+
+    def gate(self):
+        # Pause between exec of the detached process and holder startup without
+        # introducing a production fault-injection flag or changing its PID.
+        gate = Path(self.env["HOME"]) / "proceed"
+        wrapper = gate.with_name("setsid")
+        wrapper.write_text("""#!/usr/bin/env python3
+import os, sys, time
+from pathlib import Path
+os.setsid()
+gate = Path(__file__).with_name("proceed")
+until = time.monotonic() + 15
+while not gate.exists():
+    if time.monotonic() >= until:
+        sys.exit(1)
+    time.sleep(.01)
+os.execv(sys.argv[1], sys.argv[1:])
+""")
+        wrapper.chmod(0o700)
+        self.env["PATH"] = str(gate.parent) + ":" + os.defpath
+        self.env["POIMEN_MEMORY_BUDGET_MIB"] = "256"
+        return gate
+
+    def request(self):
+        return ["start", "--request-id", "build-1", "--", "/bin/sh", "-c",
+                'echo $$ >> "$HOME/starts"; exec /bin/sleep 20']
+
+    def bound(self):
+        return self.sql("SELECT holder_pid FROM session_attempts WHERE state='spawned'")
+
+    def assert_released_once(self):
+        self.eventually(lambda: self.sql("SELECT state FROM session_attempts") == [("released",)])
+        self.assertEqual(self.sql("""SELECT count(*) FROM event_log WHERE entity='session_attempts'
+                                 AND json_extract(body,'$.state')='released'"""), [(1,)])
+
+    def test_crash_after_pty_before_receipt(self):
+        gate = self.gate()
+        starts = gate.with_name("starts")
+        with self.daemon() as daemon, sp.Popen([BINARY, *self.request()], env=self.env,
+                                               stderr=sp.DEVNULL) as client:
+            self.eventually(self.bound)
+            holder, = self.bound()[0]
+            # Hold the writer across the actual shell start. The daemon cannot
+            # commit the receipt until after the crash.
+            with closing(sqlite3.connect(self.db)) as writer:
+                writer.execute("BEGIN IMMEDIATE")
+                gate.touch()
+                self.eventually(lambda: starts.exists() and starts.read_text().strip())
+                self.assertEqual(self.sql("SELECT status FROM create_requests"), [("in_flight",)])
+                daemon.kill()
+                daemon.wait(timeout=3)
+            self.assertNotEqual(client.wait(timeout=3), 0)
+        child = int(starts.read_text())
+        for _ in range(2):
+            with self.daemon():
+                self.assertIn(f"s1 (pid {child}, state running", self.cli(*self.request()))
+                self.assertEqual(self.sql("SELECT holder_pid,child_pid FROM session_attempts"),
+                                 [(holder, child)])
+                self.rejected_cli("IdempotencyConflict", *self.request()[:-1], "exit 4")
+        self.assertEqual(starts.read_text().split(), [str(child)])
+        with self.daemon():
+            self.cli("stop", "s1")
+            self.assert_released_once()
+        with self.daemon():
+            self.rejected_cli("AmbiguousRecovery", *self.request())
+            self.assert_released_once()
+            self.assertEqual(self.sql("SELECT count(*) FROM event_log WHERE body LIKE '%/starts%'"), [(0,)])
+
+    def test_timeout_preserves_reservation_until_late_hello(self):
+        gate = self.gate()
+        with self.daemon():
+            self.rejected_cli("AmbiguousRecovery", *self.request())
+            self.assertEqual(len(self.bound()), 1)
+            self.assertIn("starting", self.cli("list"))
+        with self.daemon():
+            self.rejected_cli("AmbiguousRecovery", *self.request())
+            self.rejected_cli("ResourceCapacity", "start", "--", "/bin/true")
+            self.rejected_cli("InvalidState", "stop", "s1")
+            gate.touch()
+            self.eventually(lambda: self.sql("SELECT status FROM create_requests") == [("completed",)])
+            self.assertIn("state running", self.cli(*self.request()))
+            self.assertEqual(len(gate.with_name("starts").read_text().split()), 1)
+            self.cli("stop", "s1")
+            self.assert_released_once()
+            self.start_and_stop("s2")
+
+    def test_pending_receipt_preserves_live_directory_until_child_matches(self):
+        gate = self.gate()
+        gate.touch()
+        with self.daemon():
+            self.cli(*self.request())
+        meta = self.runtime / "sessions/s1/meta.json"
+        identity = json.loads(meta.read_text())
+        meta.write_text(json.dumps(dict(identity, child_pid=os.getpid())))
+        with self.daemon():
+            self.assertIn("starting", self.cli("list"))
+            self.assertTrue(meta.is_file())
+            self.rejected_cli("AmbiguousRecovery", *self.request())
+            self.rejected_cli("InvalidState", "stop", "s1")
+            self.assertEqual(self.sql("SELECT state FROM session_attempts"), [("running",)])
+            meta.write_text(json.dumps(identity))
+            self.eventually(lambda: "running" in self.cli("list"))
+            self.assertIn(f"pid {identity['child_pid']},", self.cli(*self.request()))
+            self.cli("stop", "s1")
+            self.assert_released_once()
+
+    def test_pid_reuse_with_valid_socket_is_never_adopted_or_stopped(self):
+        gate = self.gate()
+        gate.touch()
+        with self.daemon():
+            self.cli(*self.request())
+        meta = self.runtime / "sessions/s1/meta.json"
+        identity = json.loads(meta.read_text())
+        # Simulate the same numeric PID pointing to an unrelated generation.
+        # Even a complete, otherwise valid HELLO/Status must not resurrect it.
+        with closing(sqlite3.connect(self.db)) as writer:
+            writer.execute("UPDATE session_attempts SET birth='prior-boot:1'")
+            writer.commit()
+        try:
+            for _ in range(2):
+                with self.daemon():
+                    self.assertNotIn("s1", self.cli("list"))
+                    self.rejected_cli("UnknownSession", "stop", "s1")
+                    self.rejected_cli("AmbiguousRecovery", *self.request())
+                    self.assertEqual(json.loads(meta.read_text()), identity)
+                    self.assert_released_once()
+                    os.kill(identity["child_pid"], 0)
+        finally:
+            # Release our own fixture via the original shell's bounded lifetime.
+            if meta.exists() and json.loads(meta.read_text()) == identity:
+                os.kill(identity["child_pid"], 15)
+
+    def test_disconnected_waiter_and_unobserved_exit(self):
+        self.env["POIMEN_MEMORY_BUDGET_MIB"] = "256"
+        with self.daemon():
+            self.cli("start", "--", "/bin/sleep", "20")
+            with sp.Popen([BINARY, *self.request()], env=self.env, stderr=sp.DEVNULL) as client:
+                self.eventually(lambda: self.sql("SELECT * FROM capacity_queue"))
+                client.kill()
+                client.wait(timeout=3)
+            self.cli("stop", "s1")
+            self.eventually(lambda: not self.sql("SELECT * FROM capacity_queue"))
+            self.assertFalse(self.sql("SELECT * FROM create_requests"))
+            self.assertEqual(self.sql("SELECT count(*) FROM session_attempts"), [(1,)])
+            self.assertIn("s2 ", self.cli("start", "--", "/bin/true"))
+            self.eventually(lambda: self.sql("SELECT count(*) FROM session_attempts WHERE state='released'") == [(2,)])
+
+    def test_recover_capacity_ticket_only_with_same_request(self):
+        self.env["POIMEN_MEMORY_BUDGET_MIB"] = "256"
+        with self.daemon() as daemon:
+            self.cli("start", "--", "/bin/sleep", "20")
+            with sp.Popen([BINARY, *self.request()], env=self.env, stderr=sp.DEVNULL) as client:
+                self.eventually(lambda: self.sql("SELECT * FROM capacity_queue"))
+                ticket = self.sql("SELECT attempt_uid FROM capacity_queue")
+                daemon.kill()
+                daemon.wait(timeout=3)
+                self.assertNotEqual(client.wait(timeout=3), 0)
+        with self.daemon():
+            self.rejected_cli("IdempotencyConflict", *self.request()[:-1], "exit 4")
+            self.cli("stop", "s1")
+            self.assertIn("s2 ", self.cli(*self.request()))
+            self.assertEqual(self.sql("SELECT attempt_uid FROM session_attempts WHERE session_id=2"), ticket)
+            self.assertFalse(self.sql("SELECT * FROM capacity_queue"))
+            self.cli("stop", "s2")
 
 
 if __name__ == "__main__":

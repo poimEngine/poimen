@@ -6,6 +6,8 @@ use rusqlite::{Connection, TransactionBehavior, config::DbConfig, params};
 const TABLES: &[&str] = &[
     "create_requests",
     "create_digests",
+    "capacity_queue",
+    "session_attempts",
     "labels",
     "agent_messages",
     "agent_waits",

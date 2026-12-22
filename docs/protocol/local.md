@@ -90,6 +90,10 @@ and tab IDs as strings, and the environment sorted by key. Only the digest
 is stored for this comparison. Pre-upgrade receipts keep their original
 recovery semantics because their arguments cannot be reconstructed.
 An ambiguous result requires inspection before submitting a fresh ID.
+The CLI forwards `poimen start --request-id ID -- PROGRAM` as the existing
+optional v1 field. A duplicate key never authorizes a second launch.
+A verified late reply can resolve the original receipt. See
+[holder recovery](holder.md#where-a-holder-lives-and-how-it-is-found-again).
 
 
 ## Not covered yet
@@ -129,7 +133,11 @@ All clients use `create`. The daemon checks its live governor before it
 allocates a pane, writes a receipt or starts a process. A successful
 decision installs a reservation under the same admission lock. Capacity
 waits release this lock and the registry. The daemon rechecks for about
-750 ms plus sampling and scheduling time. A `resource_capacity` error
+750 ms plus sampling and scheduling time. A bounded FIFO persists the
+attempt UID, optional key, digest and deadline. A client can reclaim a
+waiting position across a restart within the original deadline by
+resubmitting the same key and payload. The daemon checks capacity again.
+A disconnected waiting client cannot leave an autonomous launch behind. A `resource_capacity` error
 ends the call without scheduling future work. Retry after releasing memory.
 A `resource_denied` error is an explicit refusal. The request shape and
 success reply are unchanged. Clients with exhaustive error enums must

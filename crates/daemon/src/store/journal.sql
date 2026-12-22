@@ -84,3 +84,28 @@ CREATE TABLE IF NOT EXISTS create_digests (
     request_id TEXT PRIMARY KEY,
     args_digest TEXT NOT NULL CHECK(length(args_digest)=64)
 ) STRICT;
+
+-- Only the caller holds the arguments. A queued retry has to supply them again.
+CREATE TABLE IF NOT EXISTS capacity_queue (
+    position INTEGER PRIMARY KEY,
+    attempt_uid TEXT NOT NULL UNIQUE,
+    request_id TEXT UNIQUE,
+    args_digest TEXT NOT NULL CHECK(length(args_digest)=64),
+    deadline_ms INTEGER NOT NULL
+) STRICT;
+CREATE TABLE IF NOT EXISTS session_attempts (
+    attempt_uid TEXT PRIMARY KEY,
+    session_id INTEGER NOT NULL UNIQUE CHECK(session_id>0),
+    request_id TEXT UNIQUE,
+    role TEXT NOT NULL CHECK(role IN ('lead','active','worker','idle')),
+    bytes INTEGER NOT NULL CHECK(bytes>0),
+    topology TEXT NOT NULL CHECK(json_valid(topology)),
+    state TEXT NOT NULL CHECK(state IN ('reserved','spawned','running','released')),
+    holder_pid INTEGER,
+    birth TEXT,
+    child_pid INTEGER,
+    CHECK((holder_pid IS NULL) = (birth IS NULL)),
+    CHECK(state IN ('reserved','released') OR holder_pid>0 AND holder_pid IS NOT NULL),
+    CHECK(state<>'running' OR child_pid IS NOT NULL AND child_pid>0)
+) STRICT;
+CREATE INDEX IF NOT EXISTS pending_attempts ON session_attempts(session_id) WHERE state<>'released';
