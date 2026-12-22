@@ -124,6 +124,35 @@ impl AdmissionRequest {
         }) << 20
     }
 
+    fn ceiling(&self, budget: u64) -> u64 {
+        if self.role == ResourceRole::Lead {
+            budget
+        } else {
+            // Reserve at least 15% for coordination, rounding down to bytes.
+            ((budget as u128 * 85) / 100) as u64
+        }
+    }
+
+    /// Enforce every known constraint even when a first terminal is the only
+    /// permitted operation. Unknown values never become spare bytes.
+    pub fn first_capacity_error(
+        &self,
+        budget: Option<u64>,
+        available: Option<u64>,
+    ) -> Option<&'static str> {
+        if budget.is_some_and(|bytes| self.estimated_bytes > self.ceiling(bytes)) {
+            return Some("budget");
+        }
+        if available.is_some_and(|bytes| {
+            self.estimated_bytes
+                .checked_add(self.headroom_bytes())
+                .is_none_or(|needed| needed > bytes)
+        }) {
+            return Some("host headroom");
+        }
+        None
+    }
+
     /// Available memory is already net of outstanding reservations.
     pub fn capacity_error(
         &self,
@@ -133,18 +162,12 @@ impl AdmissionRequest {
         if host.budget_bytes == 0 || host.total_bytes == 0 {
             return Some("missing budget");
         }
-        let ceiling = if self.role == ResourceRole::Lead {
-            host.budget_bytes
-        } else {
-            // Reserve at least 15% for coordination, rounding down to bytes.
-            ((host.budget_bytes as u128 * 85) / 100) as u64
-        };
         let Some(projected) = sessions.iter().try_fold(self.estimated_bytes, |sum, s| {
             sum.checked_add(s.committed_bytes()?)
         }) else {
             return Some("memory unknown");
         };
-        if projected > ceiling {
+        if projected > self.ceiling(host.budget_bytes) {
             return Some("budget");
         }
         if self
@@ -235,6 +258,20 @@ pub trait ResourceGovernor: Send + Sync {
         None
     }
 
+    /// Optional fallback for the first local terminal only. The daemon
+    /// checks that there are no other reservations and enforces known limits.
+    /// Existing policies opt out until they explicitly accept incomplete data.
+    fn admit_unmeasured(
+        &self,
+        _request: &AdmissionRequest,
+        _budget: Option<u64>,
+        _available: Option<u64>,
+    ) -> AdmissionDecision {
+        AdmissionDecision::Queue {
+            reason: "queued: resource_capacity (memory unknown)".into(),
+        }
+    }
+
     fn admit(
         &self,
         req: &AdmissionRequest,
@@ -269,6 +306,21 @@ impl Default for CommunityGovernor {
 impl ResourceGovernor for CommunityGovernor {
     fn name(&self) -> &'static str {
         "community"
+    }
+
+    fn admit_unmeasured(
+        &self,
+        req: &AdmissionRequest,
+        budget: Option<u64>,
+        available: Option<u64>,
+    ) -> AdmissionDecision {
+        if self.max_concurrent > 0 && req.first_capacity_error(budget, available).is_none() {
+            AdmissionDecision::Allow
+        } else {
+            AdmissionDecision::Queue {
+                reason: "queued: resource_capacity (first terminal)".into(),
+            }
+        }
     }
 
     fn admit(

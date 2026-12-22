@@ -68,6 +68,16 @@ class Admission(unittest.TestCase):
         self.addCleanup(p.communicate, timeout=4)
         return p
 
+    def test_zero_and_malformed_budgets_never_grant_a_first_start(self):
+        for budget in (0, "invalid"):
+            with self.subTest(budget=budget):
+                self.launch(budget)
+                result = self.run_cli("start", *SLEEP)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("resource_capacity", result.stderr)
+                self.assertFalse(self.rows("SELECT 1 FROM session_attempts"))
+                self.assertFalse(self.rows("SELECT 1 FROM capacity_queue"))
+
     def test_role_reservation_depends_on_the_calling_panel(self):
         self.launch()
         home = Path(self.env["HOME"])

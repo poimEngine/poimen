@@ -273,18 +273,11 @@ fn env_disables_cgroup() -> bool {
 }
 
 fn current_cgroup_v2_dir() -> Result<PathBuf, String> {
-    let raw = fs::read_to_string("/proc/self/cgroup")
-        .map_err(|e| format!("cannot read /proc/self/cgroup: {e}"))?;
-    let rel = raw
-        .lines()
-        .find_map(|line| line.strip_prefix("0::"))
-        .ok_or_else(|| "cgroup v2 unified hierarchy (0::) not mounted".to_string())?;
-    let rel_trimmed = rel.trim().trim_start_matches('/');
-    let dir = if rel_trimmed.is_empty() {
-        PathBuf::from("/sys/fs/cgroup")
-    } else {
-        Path::new("/sys/fs/cgroup").join(rel_trimmed)
-    };
+    let dir = poimen_local::cgroup::CgroupV2::current()
+        .map_err(|e| format!("cannot resolve cgroup v2 mount: {e}"))?
+        .ok_or_else(|| "cgroup v2 unified hierarchy not mounted".to_string())?
+        .directory()
+        .to_path_buf();
     if !dir.is_dir() {
         return Err(format!("cgroup directory {} does not exist", dir.display()));
     }

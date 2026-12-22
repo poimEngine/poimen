@@ -103,6 +103,7 @@ pub(super) fn reserve(
         }
     }
     turn.queued = Some(uid);
+    let degraded;
     let mut reg = loop {
         if poimen_local::disconnected(requester).unwrap_or(true) {
             report.outcome = "cancelled";
@@ -140,11 +141,7 @@ pub(super) fn reserve(
             report.reused = 0;
             match measurement {
                 Ok(batch) if batch.oldest.elapsed() < crate::admission::MAX_AGE => {
-                    let floor = reservation.capacity_error(&batch.host, &batch.sessions);
-                    let decision =
-                        shared
-                            .governor
-                            .admit(&reservation, &batch.host, &batch.sessions);
+                    let (floor, decision) = batch.decide(&reservation, shared.governor.as_ref());
                     report.age = Some(batch.oldest.elapsed());
                     report.reused = batch.reused;
                     report.reason = floor.unwrap_or("policy");
@@ -154,6 +151,7 @@ pub(super) fn reserve(
                                 report.reason = "sample expired";
                                 continue;
                             }
+                            degraded = batch.degraded();
                             break reg;
                         }
                         AdmissionDecision::Allow => {}
@@ -260,6 +258,10 @@ pub(super) fn reserve(
 
     turn.queued = None;
     report.outcome = "reserved";
-    report.reason = "capacity";
+    report.reason = if degraded {
+        "unmeasured first terminal"
+    } else {
+        "capacity"
+    };
     Ok(Launch { uid, id, dir, ctx })
 }

@@ -3,7 +3,7 @@
 use super::{Candidate, host};
 use crate::holder_client::probe_with_timeout;
 use poimen_domain::session::{SessionId, State};
-use poimen_sdk::{AdmissionRequest, HostMemorySnapshot, SessionResourceSnapshot};
+use poimen_sdk::{AdmissionDecision, AdmissionRequest, ResourceGovernor, SessionResourceSnapshot};
 use std::collections::BTreeMap;
 use std::io::Write;
 use std::time::{Duration, Instant};
@@ -22,7 +22,7 @@ struct Entry {
 }
 
 pub(crate) struct Batch {
-    pub host: HostMemorySnapshot,
+    host: host::Reading,
     pub sessions: Vec<SessionResourceSnapshot>,
     pub oldest: Instant,
     pub reused: usize,
@@ -34,7 +34,45 @@ impl Batch {
     fn near_limit(&self, req: &AdmissionRequest) -> bool {
         let mut probe = req.clone();
         probe.estimated_bytes = probe.estimated_bytes.saturating_add(MARGIN);
-        probe.capacity_error(&self.host, &self.sessions).is_some()
+        self.host
+            .snapshot()
+            .is_none_or(|host| probe.capacity_error(&host, &self.sessions).is_some())
+    }
+
+    pub(crate) fn degraded(&self) -> bool {
+        self.host.snapshot().is_none()
+    }
+
+    pub(crate) fn decide(
+        &self,
+        req: &AdmissionRequest,
+        governor: &dyn ResourceGovernor,
+    ) -> (Option<&'static str>, AdmissionDecision) {
+        if let Some(host) = self.host.snapshot() {
+            return (
+                req.capacity_error(&host, &self.sessions),
+                governor.admit(req, &host, &self.sessions),
+            );
+        }
+        // Never start a second session from incomplete telemetry. This also
+        // covers reservations whose children have not appeared yet.
+        let error = if self.sessions.is_empty() {
+            req.first_capacity_error(self.host.budget, self.host.available)
+        } else {
+            Some("memory unknown")
+        };
+        match error {
+            Some(reason) => (
+                Some(reason),
+                AdmissionDecision::Queue {
+                    reason: format!("queued: resource_capacity ({reason})"),
+                },
+            ),
+            None => (
+                None,
+                governor.admit_unmeasured(req, self.host.budget, self.host.available),
+            ),
+        }
     }
 }
 
@@ -215,12 +253,14 @@ impl Cache {
         sessions.sort_unstable_by_key(|s| s.session);
         // Host headroom already reflects resident pages. Charge only the
         // outstanding fraction, and charge daemon/holder RSS once to the budget.
-        let mut host = host::measure().ok_or("host memory unknown")?;
-        host.available_bytes = host.available_bytes.saturating_sub(pending);
+        let mut host = host::read()?;
+        host.available = host.available.map(|free| free.saturating_sub(pending));
         for pid in infrastructure {
-            host.budget_bytes = host
-                .budget_bytes
-                .saturating_sub(host::rss(pid).ok_or("infrastructure memory unknown")?);
+            if let Some(rss) = host::rss(pid) {
+                host.budget = host.budget.map(|budget| budget.saturating_sub(rss));
+            } else {
+                host.incomplete = true;
+            }
         }
         // The first holder or child may have disappeared while another replied.
         for entry in self.0.values() {
@@ -362,27 +402,62 @@ mod tests {
     fn refresh_margin_covers_both_budget_and_physical_headroom() {
         let req = estimate(ResourceRole::Active);
         let mut batch = Batch {
-            host: HostMemorySnapshot {
-                total_bytes: 2048 << 20,
-                available_bytes: 1024 << 20,
-                budget_bytes: 1024 << 20,
+            host: host::Reading {
+                total: Some(2048 << 20),
+                available: Some(1024 << 20),
+                budget: Some(1024 << 20),
+                incomplete: false,
             },
             sessions: vec![sample().observation.unwrap().1],
             oldest: Instant::now(),
             reused: 1,
         };
         assert!(!batch.near_limit(&req));
-        batch.host.budget_bytes = 320 << 20;
-        assert!(req.capacity_error(&batch.host, &batch.sessions).is_none());
+        batch.host.budget = Some(320 << 20);
+        assert!(
+            req.capacity_error(&batch.host.snapshot().unwrap(), &batch.sessions)
+                .is_none()
+        );
         assert!(batch.near_limit(&req));
-        batch.host.budget_bytes = 1024 << 20;
-        batch.host.available_bytes = req.estimated_bytes + req.headroom_bytes() + MARGIN - 1;
+        batch.host.budget = Some(1024 << 20);
+        batch.host.available = Some(req.estimated_bytes + req.headroom_bytes() + MARGIN - 1);
         assert!(batch.near_limit(&req));
-        batch.host.available_bytes += 1;
+        *batch.host.available.as_mut().unwrap() += 1;
         assert!(!batch.near_limit(&req));
         let mut entry = sample();
         assert!(entry.observe(true, Instant::now() + MAX_AGE).is_err());
         assert!(entry.observation.is_none());
+    }
+
+    #[test]
+    fn incomplete_telemetry_allows_only_a_first_terminal_within_known_limits() {
+        let req = estimate(ResourceRole::Active);
+        let governor = poimen_sdk::CommunityGovernor::default();
+        let mut batch = Batch {
+            host: host::Reading::default(),
+            oldest: Instant::now(),
+            reused: 0,
+            sessions: vec![],
+        };
+        assert!(batch.degraded());
+        assert_eq!(
+            batch.decide(&req, &governor),
+            (None, AdmissionDecision::Allow)
+        );
+        assert!(matches!(
+            batch
+                .decide(&req, &poimen_sdk::CommunityGovernor { max_concurrent: 0 })
+                .1,
+            AdmissionDecision::Queue { .. }
+        ));
+        batch.host.budget = Some(0);
+        assert_eq!(batch.decide(&req, &governor).0, Some("budget"));
+        batch.host.budget = Some(1024 << 20);
+        batch.host.available = Some(300 << 20);
+        assert_eq!(batch.decide(&req, &governor).0, Some("host headroom"));
+        batch.host.available = Some(512 << 20);
+        batch.sessions.push(sample().observation.unwrap().1);
+        assert_eq!(batch.decide(&req, &governor).0, Some("memory unknown"));
     }
 
     #[test]
