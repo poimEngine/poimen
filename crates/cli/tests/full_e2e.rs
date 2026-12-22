@@ -1410,3 +1410,58 @@ fn private_environment_reaches_the_pty_without_appearing_in_holder_argv() {
     drop(daemon);
     fs::remove_dir_all(runtime).unwrap();
 }
+
+#[test]
+#[cfg(target_os = "linux")]
+fn daemon_reaps_finished_holders_while_remaining_available() {
+    use poimen_sdk::PoimenClient;
+    let runtime = temp_dir("reap");
+    let daemon = start_daemon(&runtime, &std::env::var("PATH").unwrap());
+    let mut client = PoimenClient::connect(&runtime.join("daemon.sock")).unwrap();
+    let mut pids = Vec::new();
+    for _ in 0..4 {
+        let session = client
+            .create_session(
+                "/bin/sh",
+                vec!["-c".into(), "exec sleep 30".into()],
+                None,
+                None,
+                None,
+                None,
+            )
+            .unwrap();
+        pids.push(
+            poimen_daemon::read_meta(&poimen_daemon::session_dir(&runtime, session.id))
+                .unwrap()
+                .holder_pid,
+        );
+        client.stop_session(session.id).unwrap();
+    }
+    let deadline = Instant::now() + Duration::from_secs(4);
+    loop {
+        let states: Vec<_> = pids
+            .iter()
+            .filter_map(|pid| {
+                let stat = fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+                stat.rsplit_once(')')?
+                    .1
+                    .split_whitespace()
+                    .next()?
+                    .chars()
+                    .next()
+            })
+            .collect();
+        if states.is_empty() {
+            break;
+        }
+        let zombies = states.iter().filter(|&&s| s == 'Z').count();
+        assert!(
+            Instant::now() < deadline,
+            "{zombies} unreaped holders out of 4, states {states:?}"
+        );
+        thread::sleep(Duration::from_millis(40));
+    }
+    assert!(client.list_sessions().is_ok());
+    drop(daemon);
+    fs::remove_dir_all(runtime).unwrap();
+}

@@ -10,7 +10,6 @@ use poimen_protocol::holder::HolderCleanupCapability;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
 use std::sync::Mutex;
 use std::thread;
 use std::time::{Duration, Instant};
@@ -27,7 +26,7 @@ pub enum ScopeMode {
 /// Real-time memory and process attribution snapshot for one session.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ScopeTelemetry {
-    pub rss_bytes: u64,
+    pub rss_bytes: Option<u64>,
     pub cgroup_memory_bytes: Option<u64>,
     pub scrollback_bytes: u64,
     pub descendant_count: u32,
@@ -35,8 +34,8 @@ pub struct ScopeTelemetry {
 }
 
 impl ScopeTelemetry {
-    pub fn effective_memory_bytes(&self) -> u64 {
-        self.cgroup_memory_bytes.unwrap_or(self.rss_bytes)
+    pub fn effective_memory_bytes(&self) -> Option<u64> {
+        self.cgroup_memory_bytes.or(self.rss_bytes)
     }
 }
 
@@ -47,7 +46,7 @@ pub struct CleanupOutcome {
     pub capability: HolderCleanupCapability,
     pub reaped_pids: Vec<u32>,
     pub surviving_pids: Vec<u32>,
-    pub reclaimed_bytes: u64,
+    pub reclaimed_bytes: Option<u64>,
     pub note: Option<String>,
 }
 
@@ -133,11 +132,12 @@ impl ProcessScope {
     /// Collect live memory and process-count telemetry for this session.
     pub fn telemetry(&self, scrollback_bytes: u64) -> ScopeTelemetry {
         let pids = self.attributable_pids();
-        let rss_bytes = pids
-            .iter()
-            .copied()
-            .map(read_proc_rss_bytes)
-            .fold(0u64, u64::saturating_add);
+        let rss_bytes = if pids.is_empty() {
+            None
+        } else {
+            pids.iter()
+                .try_fold(0u64, |sum, &pid| sum.checked_add(read_proc_rss_bytes(pid)?))
+        };
         let cgroup_memory_bytes = self
             .cgroup_dir
             .as_deref()
@@ -203,7 +203,9 @@ impl ProcessScope {
             .filter(|pid| !surviving_set.contains(pid))
             .collect();
         let after_mem = self.telemetry(0).effective_memory_bytes();
-        let reclaimed_bytes = before_mem.saturating_sub(after_mem);
+        let reclaimed_bytes = before_mem
+            .zip(after_mem)
+            .map(|(before, after)| before.saturating_sub(after));
 
         if surviving_pids.is_empty() {
             self.remove_empty_cgroup();
@@ -393,19 +395,21 @@ fn proc_attributable_pids(root_pid: u32, self_pid: u32) -> Vec<u32> {
     owned.into_iter().collect()
 }
 
-/// Read `VmRSS` in bytes for `pid` from `/proc/<pid>/status` (0 if exited or unreadable).
-pub fn read_proc_rss_bytes(pid: u32) -> u64 {
-    let Ok(status) = fs::read_to_string(format!("/proc/{pid}/status")) else {
-        return 0;
-    };
-    parse_vm_rss_bytes(&status).unwrap_or(0)
+/// An unavailable or malformed sample is different from a measured zero.
+pub fn read_proc_rss_bytes(pid: u32) -> Option<u64> {
+    let status = fs::read_to_string(format!("/proc/{pid}/status")).ok()?;
+    parse_vm_rss_bytes(&status)
 }
 
 fn parse_vm_rss_bytes(status: &str) -> Option<u64> {
     for line in status.lines() {
         if let Some(rest) = line.strip_prefix("VmRSS:") {
-            let kb = rest.split_whitespace().next()?.parse::<u64>().ok()?;
-            return Some(kb.saturating_mul(1024));
+            let mut fields = rest.split_whitespace();
+            let kb = fields.next()?.parse::<u64>().ok()?;
+            if fields.next() != Some("kB") {
+                return None;
+            }
+            return kb.checked_mul(1024);
         }
     }
     None
@@ -413,18 +417,42 @@ fn parse_vm_rss_bytes(status: &str) -> Option<u64> {
 
 fn kill_pids(pids: &[u32]) {
     for &pid in pids {
-        let _ = Command::new("kill")
-            .args(["-KILL", &pid.to_string()])
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status();
+        let Ok(target) = libc::pid_t::try_from(pid) else {
+            continue;
+        };
+        if target <= 1 || pid == std::process::id() {
+            continue;
+        }
+        // SAFETY: target is one positive PID from the attributed process set.
+        // Cleanup rechecks surviving members after delivery.
+        unsafe {
+            libc::kill(target, libc::SIGKILL);
+        }
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rss_distinguishes_unavailable_from_zero() {
+        assert_eq!(parse_vm_rss_bytes("VmRSS: 0 kB"), Some(0));
+        assert_eq!(parse_vm_rss_bytes("VmRSS: 100 unknown"), None);
+        assert_eq!(parse_vm_rss_bytes("Name: missing"), None);
+        assert_eq!(read_proc_rss_bytes(u32::MAX), None);
+    }
+
+    #[test]
+    fn direct_signal_targets_only_the_selected_child() {
+        use std::os::unix::process::ExitStatusExt;
+        let mut child = std::process::Command::new("/bin/sleep")
+            .arg("3")
+            .spawn()
+            .unwrap();
+        kill_pids(&[child.id()]);
+        assert_eq!(child.wait().unwrap().signal(), Some(libc::SIGKILL));
+    }
 
     #[test]
     fn parses_proc_stat_with_spaces_and_parens_in_comm() {

@@ -71,3 +71,9 @@ The daemon validates the `extra_env` mapping in `Create` before allocating a ses
 For a nonempty mapping, the daemon connects one end of a private Unix socket pair to the new holder's standard input and passes `--env-stdin`. It writes one length-prefixed JSON frame with the usual 64 KiB limit, then closes the sender. The holder reads and validates the mapping before creating the PTY. The child receives the mapping in its environment, with the reserved topology fields supplied by Poimen. The mapping is absent from the startup argument list. Command arguments supplied by the caller are still visible. Keep secrets out of the command itself.
 
 The launcher and holder must come from the same binary revision. This changes their internal startup contract, leaving the v1 socket messages unchanged. Existing running holders do not need another startup frame.
+
+## Process accounting
+
+The daemon retains the child handles of the holders it launches and checks for completion every 250 ms. Surviving holders adopted after a restart belong to a different parent. Cleanup signals individual attributed PIDs directly, without invoking a command from the session's search path.
+
+A missing RSS observation remains absent in `HolderStatus`. A readable `VmRSS: 0 kB` is a measured zero. If any live member lacks a sample, the aggregate RSS is unknown. A delegated cgroup's `memory.current` takes precedence when available. The holder reports reclaimed bytes only if both observations are available.

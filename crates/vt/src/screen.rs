@@ -312,7 +312,22 @@ fn cell_style(fg: VteColor, bg: VteColor, flags: Flags) -> Style {
     if flags.contains(Flags::BOLD) {
         out_flags |= FLAG_BOLD;
     }
-    if flags.contains(Flags::DIM) {
+    if flags.contains(Flags::DIM)
+        || matches!(
+            fg,
+            VteColor::Named(
+                NamedColor::DimBlack
+                    | NamedColor::DimRed
+                    | NamedColor::DimGreen
+                    | NamedColor::DimYellow
+                    | NamedColor::DimBlue
+                    | NamedColor::DimMagenta
+                    | NamedColor::DimCyan
+                    | NamedColor::DimWhite
+                    | NamedColor::DimForeground
+            )
+        )
+    {
         out_flags |= FLAG_DIM;
     }
     if flags.contains(Flags::ITALIC) {
@@ -339,22 +354,22 @@ fn map_color(c: VteColor, is_fg: bool) -> Color {
         VteColor::Spec(rgb) => Color::Rgb(rgb.r, rgb.g, rgb.b),
         VteColor::Indexed(idx) => Color::Indexed(idx),
         VteColor::Named(named) => match named {
-            NamedColor::Black => Color::Indexed(0),
-            NamedColor::Red => Color::Indexed(1),
-            NamedColor::Green => Color::Indexed(2),
-            NamedColor::Yellow => Color::Indexed(3),
-            NamedColor::Blue => Color::Indexed(4),
-            NamedColor::Magenta => Color::Indexed(5),
-            NamedColor::Cyan => Color::Indexed(6),
-            NamedColor::White => Color::Indexed(7),
-            NamedColor::BrightBlack | NamedColor::DimBlack => Color::Indexed(8),
-            NamedColor::BrightRed | NamedColor::DimRed => Color::Indexed(9),
-            NamedColor::BrightGreen | NamedColor::DimGreen => Color::Indexed(10),
-            NamedColor::BrightYellow | NamedColor::DimYellow => Color::Indexed(11),
-            NamedColor::BrightBlue | NamedColor::DimBlue => Color::Indexed(12),
-            NamedColor::BrightMagenta | NamedColor::DimMagenta => Color::Indexed(13),
-            NamedColor::BrightCyan | NamedColor::DimCyan => Color::Indexed(14),
-            NamedColor::BrightWhite | NamedColor::DimWhite => Color::Indexed(15),
+            NamedColor::Black | NamedColor::DimBlack => Color::Indexed(0),
+            NamedColor::Red | NamedColor::DimRed => Color::Indexed(1),
+            NamedColor::Green | NamedColor::DimGreen => Color::Indexed(2),
+            NamedColor::Yellow | NamedColor::DimYellow => Color::Indexed(3),
+            NamedColor::Blue | NamedColor::DimBlue => Color::Indexed(4),
+            NamedColor::Magenta | NamedColor::DimMagenta => Color::Indexed(5),
+            NamedColor::Cyan | NamedColor::DimCyan => Color::Indexed(6),
+            NamedColor::White | NamedColor::DimWhite => Color::Indexed(7),
+            NamedColor::BrightBlack => Color::Indexed(8),
+            NamedColor::BrightRed => Color::Indexed(9),
+            NamedColor::BrightGreen => Color::Indexed(10),
+            NamedColor::BrightYellow => Color::Indexed(11),
+            NamedColor::BrightBlue => Color::Indexed(12),
+            NamedColor::BrightMagenta => Color::Indexed(13),
+            NamedColor::BrightCyan => Color::Indexed(14),
+            NamedColor::BrightWhite => Color::Indexed(15),
             NamedColor::Foreground | NamedColor::BrightForeground | NamedColor::DimForeground
                 if is_fg =>
             {
@@ -363,5 +378,36 @@ fn map_color(c: VteColor, is_fg: bool) -> Color {
             NamedColor::Background if !is_fg => Color::Default,
             _ => Color::Default,
         },
+    }
+}
+
+#[cfg(test)]
+mod palette_tests {
+    use super::*;
+    #[test]
+    fn dim_colors_keep_the_base_palette_and_attenuation() {
+        let dim = [
+            NamedColor::DimBlack,
+            NamedColor::DimRed,
+            NamedColor::DimGreen,
+            NamedColor::DimYellow,
+            NamedColor::DimBlue,
+            NamedColor::DimMagenta,
+            NamedColor::DimCyan,
+            NamedColor::DimWhite,
+        ];
+        for (index, color) in dim.into_iter().enumerate() {
+            let style = cell_style(
+                VteColor::Named(color),
+                VteColor::Named(NamedColor::Background),
+                Flags::empty(),
+            );
+            assert_eq!(style.fg, Color::Indexed(index as u8));
+            assert_ne!(style.flags & FLAG_DIM, 0);
+        }
+        assert_eq!(
+            map_color(VteColor::Named(NamedColor::BrightWhite), true),
+            Color::Indexed(15)
+        );
     }
 }
