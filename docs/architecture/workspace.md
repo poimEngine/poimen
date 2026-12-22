@@ -10,11 +10,11 @@ The core is a Cargo workspace under `crates/`.
 | `providers` | Versioned adapter capabilities, launch arguments and lifecycle | none |
 | `local` | Unix peer credentials, listener keys and authenticated handshakes | `protocol` |
 | `protocol` | Versioned control messages, independent of the transport | `domain` |
-| `config` | Versioned TOML schema and safe resolution | `domain` |
+| `config` | Versioned TOML schema and safe resolution | `domain`, `providers` |
 | `vt` | Renderer-independent terminal state (`alacritty_terminal` + `vte`, ADR-0009) | none |
 | `sdk` | Public Rust client and `ResourceGovernor` policy traits for CLI, TUI, GUI, and `poimen-lowmem` | `domain`, `protocol`, `local` |
 | `holder` | Owns the PTY, VT screen state, and child processes | `domain`, `protocol`, `vt`, `local` |
-| `daemon` | Per-user process that serves clients | `domain`, `protocol`, `config`, `sdk`, `local` |
+| `daemon` | Per-user process that serves clients | `domain`, `protocol`, `config`, `sdk`, `local`, `providers` |
 | `tui` | Interactive keyboard-first TUI workspace (`ratatui` + `crossterm`) | `domain`, `protocol`, `config`, `daemon`, `sdk`, `local` |
 | `cli` | The single `poimen` binary (`daemon`, `holder`, `tui` and CLI client modes) | `domain`, `protocol`, `config`, `daemon`, `holder`, `tui`, `sdk`, `local` |
 

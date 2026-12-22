@@ -6,6 +6,7 @@ license.workspace = true
 publish.workspace = true
 
 [dependencies]
+poimen-providers = { path = "../providers" }
 poimen-local = { path = "../local" }
 poimen-domain = { path = "../domain" }
 uuid = { version = "1", features = ["v7"] }

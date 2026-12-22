@@ -255,3 +255,167 @@ fn spawn_role_creates_worktree_materializes_skills_and_honors_must_differ_from()
     }
     let _ = fs::remove_dir_all(&root);
 }
+
+#[test]
+fn simulator_and_claude_receive_private_guides_and_check_capabilities_before_creation() {
+    let root = temp_dir("delivery");
+    let runtime = root.join("run");
+    let xdg = root.join("config");
+    let fake = root.join("bin");
+    let repo = root.join("with spaces");
+    for dir in [&runtime, &xdg.join("poimen"), &fake, &repo] {
+        fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(dir)
+            .unwrap();
+    }
+    fs::write(repo.join("Cargo.toml"), "").unwrap();
+    let config = xdg.join("poimen/config.toml");
+    fs::write(
+        &config,
+        r#"schema_version = 1
+[roles.coder]
+required_capabilities = ["instructions"]
+prompt = "private role brief"
+[skills]
+global = ["write-tests"]
+disabled = ["implement-task"]
+"#,
+    )
+    .unwrap();
+    fs::set_permissions(&config, fs::Permissions::from_mode(0o600)).unwrap();
+    let recorder = fake.join("claude");
+    fs::write(
+        &recorder,
+        r#"#!/bin/sh
+printf '%s\n' "$@" > "$POIMEN_SKILLS_DIR/received"
+exec sleep 20
+"#,
+    )
+    .unwrap();
+    fs::set_permissions(&recorder, fs::Permissions::from_mode(0o700)).unwrap();
+    let path = format!("{}:/usr/bin:/bin", fake.display());
+    let run = |args: &[&str]| run_poimen(&runtime, &xdg, &repo, &path, args);
+    // Even without a daemon the failure must be capability resolution, never PTY creation.
+    for flags in [["--command", "sh"], ["--vendor", "codex"]] {
+        if flags[1] == "codex" {
+            write_fake_vendor(&fake, "codex");
+        }
+        let err = run(&["spawn", "coder", flags[0], flags[1]]);
+        assert!(!err.status.success());
+        assert!(
+            String::from_utf8_lossy(&err.stderr).contains("missing_capability"),
+            "{err:?}"
+        );
+    }
+    assert!(!runtime.join("skills").exists());
+    let target = root.join("target");
+    fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(target.join(".poimen"))
+        .unwrap();
+    let config = target.join(".poimen/config.toml");
+    fs::write(
+        &config,
+        "schema_version = 1\n[roles.coder]\nrequired_capabilities = ['instructions','mcp']\n",
+    )
+    .unwrap();
+    fs::set_permissions(&config, fs::Permissions::from_mode(0o600)).unwrap();
+    let err = run(&[
+        "spawn",
+        "coder",
+        "--vendor",
+        "simulator",
+        "--cwd",
+        target.to_str().unwrap(),
+    ]);
+    assert!(
+        String::from_utf8_lossy(&err.stderr).contains("missing_capability"),
+        "{err:?}"
+    );
+    let _daemon = start_daemon(&runtime, &path);
+    let spawn = |vendor: &str, name: &str| {
+        let out = run(&[
+            "spawn",
+            "coder",
+            "private objective $(ignored)",
+            "--name",
+            name,
+            "--vendor",
+            vendor,
+            "--no-worktree",
+        ]);
+        assert!(out.status.success(), "{out:?}");
+        parse_json(&out)
+    };
+    let first = spawn("claude", "first");
+    let second = spawn("simulator", "second");
+    let dir = Path::new(first["skills_dir"].as_str().unwrap());
+    assert_ne!(first["skills_dir"], second["skills_dir"]);
+    for file in ["INSTRUCTIONS.md", "delivery.json", "TASK.json"] {
+        assert_eq!(
+            fs::metadata(dir.join(file)).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+    }
+    let deadline = Instant::now() + Duration::from_secs(8);
+    while !fs::read_to_string(dir.join("received")).is_ok_and(|s| s.contains("TASK.json")) {
+        assert!(Instant::now() < deadline, "no provider invocation");
+        thread::sleep(Duration::from_millis(20));
+    }
+    let args = fs::read_to_string(dir.join("received")).unwrap();
+    assert!(args.contains(&format!(
+        "--append-system-prompt-file\n{}\n",
+        dir.join("INSTRUCTIONS.md").display()
+    )));
+    assert!(!args.contains("private objective"));
+    let brief = fs::read_to_string(dir.join("TASK.json")).unwrap();
+    assert!(brief.contains("private objective $(ignored)") && brief.contains("private role brief"));
+    let guide = fs::read_to_string(dir.join("INSTRUCTIONS.md")).unwrap();
+    assert!(guide.contains("poimen agent whoami") && guide.contains("poimen agent send"));
+    assert!(!guide.contains("private role brief"));
+    assert!(!dir.join("implement-task").exists());
+    assert!(!repo.join("INSTRUCTIONS.md").exists());
+    let skills = second["delivery"]["skills"].as_array().unwrap();
+    for (name, expected) in [
+        ("poimen-comms", vec!["global"]),
+        ("write-tests", vec!["global", "role"]),
+        ("lang-rust", vec!["language"]),
+    ] {
+        let entry = skills.iter().find(|e| e["name"] == name).unwrap();
+        assert_eq!(entry["reasons"], serde_json::json!(expected));
+        assert_eq!(entry["sha256"].as_str().unwrap().len(), 64);
+    }
+    let pane = second["pane"].as_str().unwrap();
+    loop {
+        let output = run(&["pane", "read", pane, "--mode", "recent"]);
+        let text = String::from_utf8_lossy(&output.stdout);
+        if text.contains("Simulator ready") {
+            for word in [
+                "first",
+                "second",
+                "poimen-comms",
+                "global",
+                "role",
+                "lang-rust",
+                "language",
+                "private objective",
+            ] {
+                assert!(text.contains(word), "missing {word} in {text}");
+            }
+            break;
+        }
+        assert!(Instant::now() < deadline, "simulator did not start: {text}");
+        thread::sleep(Duration::from_millis(30));
+    }
+    for agent in [first, second] {
+        assert!(
+            run(&["stop", agent["session"].as_str().unwrap()])
+                .status
+                .success()
+        );
+    }
+    fs::remove_dir_all(&root).unwrap();
+}

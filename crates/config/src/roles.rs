@@ -82,6 +82,23 @@ pub struct VendorSpec {
     pub builtin: bool,
 }
 
+impl VendorSpec {
+    pub fn available(&self) -> bool {
+        !self.disabled
+            && (self.adapter() == poimen_providers::Adapter::Simulator
+                || is_command_on_path(&self.command))
+    }
+
+    pub fn adapter(&self) -> poimen_providers::Adapter {
+        use poimen_providers::Adapter;
+        match (self.name.as_str(), self.command.as_str()) {
+            ("simulator", "poimen") => Adapter::Simulator,
+            ("claude", "claude") => Adapter::Claude,
+            _ => Adapter::Generic,
+        }
+    }
+}
+
 /// Maximum tool/write privilege allowed for a role (`11 §7` safety ceiling; project config may only tighten).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Default)]
 pub enum PermissionCeiling {
@@ -126,6 +143,7 @@ pub struct RoleSpec {
     pub resource_role: RoleResourceTier,
     pub permission_ceiling: PermissionCeiling,
     pub read_only_default: bool,
+    pub required_capabilities: Vec<poimen_providers::Capability>,
     pub skills: Vec<String>,
     pub prompt: Option<String>,
     pub builtin: bool,
@@ -135,6 +153,16 @@ pub struct RoleSpec {
 pub fn builtin_vendors() -> BTreeMap<String, VendorSpec> {
     let mut map = BTreeMap::new();
     for v in [
+        VendorSpec {
+            name: "simulator".into(),
+            command: "poimen".into(),
+            args: Vec::new(),
+            default_model: None,
+            model_flag: None,
+            skills_mode: VendorSkillsMode::Instructions,
+            disabled: false,
+            builtin: true,
+        },
         VendorSpec {
             name: "claude".into(),
             command: "claude".into(),
@@ -188,6 +216,7 @@ pub fn builtin_roles() -> BTreeMap<String, RoleSpec> {
             resource_role: RoleResourceTier::Lead,
             permission_ceiling: PermissionCeiling::Full,
             read_only_default: false,
+            required_capabilities: Vec::new(),
             skills: s(&["plan-tasks", "poimen-orchestrate", "poimen-bus"]),
             prompt: Some(
                 "Plan work, split independent subtasks with clear acceptance criteria, coordinate workers over the Poimen bus, and aggregate verified outcomes."
@@ -206,6 +235,7 @@ pub fn builtin_roles() -> BTreeMap<String, RoleSpec> {
             resource_role: RoleResourceTier::Active,
             permission_ceiling: PermissionCeiling::Edit,
             read_only_default: false,
+            required_capabilities: Vec::new(),
             skills: s(&["implement-task", "write-tests", "conventional-commits"]),
             prompt: Some(
                 "Implement focused, well-tested changes inside your isolated worktree and verify all relevant checks before reporting completion."
@@ -224,6 +254,7 @@ pub fn builtin_roles() -> BTreeMap<String, RoleSpec> {
             resource_role: RoleResourceTier::Worker,
             permission_ceiling: PermissionCeiling::Ask,
             read_only_default: true,
+            required_capabilities: Vec::new(),
             skills: s(&["code-review", "security-review"]),
             prompt: Some(
                 "Perform an independent correctness, regression, and security review. Report concrete defects with file/line evidence before approving."
@@ -242,6 +273,7 @@ pub fn builtin_roles() -> BTreeMap<String, RoleSpec> {
             resource_role: RoleResourceTier::Worker,
             permission_ceiling: PermissionCeiling::Ask,
             read_only_default: true,
+            required_capabilities: Vec::new(),
             skills: s(&["security-review", "code-review"]),
             prompt: Some(
                 "Audit security boundaries, permissions, secrets handling, and supply-chain invariants in read-only mode without modifying repository files."
@@ -260,6 +292,7 @@ pub fn builtin_roles() -> BTreeMap<String, RoleSpec> {
             resource_role: RoleResourceTier::Worker,
             permission_ceiling: PermissionCeiling::Edit,
             read_only_default: false,
+            required_capabilities: Vec::new(),
             skills: s(&["write-tests", "debug"]),
             prompt: Some(
                 "Design edge-case and regression tests, reproduce failures deterministically, isolate root causes, and verify fixes with real test runs."
@@ -278,6 +311,7 @@ pub fn builtin_roles() -> BTreeMap<String, RoleSpec> {
             resource_role: RoleResourceTier::Worker,
             permission_ceiling: PermissionCeiling::Ask,
             read_only_default: true,
+            required_capabilities: Vec::new(),
             skills: s(&["docs-lookup", "plan-tasks"]),
             prompt: Some(
                 "Survey codebases, protocols, and documentation in read-only mode and return concise, evidence-backed findings with exact file references."
@@ -296,6 +330,7 @@ pub fn builtin_roles() -> BTreeMap<String, RoleSpec> {
             resource_role: RoleResourceTier::Worker,
             permission_ceiling: PermissionCeiling::Edit,
             read_only_default: false,
+            required_capabilities: Vec::new(),
             skills: s(&["docs-lookup", "manual-sync"]),
             prompt: Some(
                 "Keep user manuals, architecture notes, and examples accurate and verified against the current code and CLI flags."
@@ -314,6 +349,7 @@ pub fn builtin_roles() -> BTreeMap<String, RoleSpec> {
             resource_role: RoleResourceTier::Lead,
             permission_ceiling: PermissionCeiling::Ask,
             read_only_default: true,
+            required_capabilities: Vec::new(),
             skills: s(&["plan-tasks", "security-review", "docs-lookup"]),
             prompt: Some(
                 "Evaluate architectural boundaries, protocol stability, dependency edges, and trade-offs; produce concise ADRs and design specs."
@@ -373,8 +409,13 @@ pub fn resolve_vendor_for_role(
     override_model: Option<&str>,
     check_path: bool,
 ) -> Result<ResolvedVendor, String> {
-    let is_usable =
-        |v: &VendorSpec| -> bool { !v.disabled && (!check_path || is_command_on_path(&v.command)) };
+    let is_usable = |v: &VendorSpec| -> bool {
+        if check_path {
+            v.available()
+        } else {
+            !v.disabled
+        }
+    };
 
     if let Some(ov) = override_vendor {
         let Some(v) = vendors.get(ov) else {
@@ -591,6 +632,13 @@ pub fn upsert_role_in_toml(path: &Path, role: &RoleSpec) -> io::Result<()> {
                 .collect(),
         ),
     );
+    if !role.required_capabilities.is_empty() {
+        entry.insert(
+            "required_capabilities".into(),
+            toml::Value::try_from(&role.required_capabilities)
+                .expect("capability names serialize to strings"),
+        );
+    }
     if let Some(ref prompt) = role.prompt {
         entry.insert("prompt".into(), toml::Value::String(prompt.clone()));
     }
@@ -684,6 +732,13 @@ pub fn export_role_toml(role: &RoleSpec) -> Result<String, String> {
                 .collect(),
         ),
     );
+    if !role.required_capabilities.is_empty() {
+        entry.insert(
+            "required_capabilities".into(),
+            toml::Value::try_from(&role.required_capabilities)
+                .expect("capability names serialize to strings"),
+        );
+    }
     if let Some(ref prompt) = role.prompt {
         entry.insert("prompt".into(), toml::Value::String(prompt.clone()));
     }

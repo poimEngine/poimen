@@ -1142,6 +1142,15 @@ fn e2e_interactive_tui_all_modals_git_diff_commit_ro_lock_and_worktree_spawn() {
         &xdg.join("poimen").join("config.toml"),
         r#"schema_version = 1
 
+[roles.tester]
+vendor = "simulator"
+required_capabilities = ["instructions"]
+worktree = false
+
+[roles.docs]
+vendor = "simulator"
+required_capabilities = ["mcp"]
+
 [machines.wg-dev]
 address = "10.99.0.2"
 port = 22
@@ -1289,6 +1298,28 @@ wireguard_iface = "wg0"
     writer.write_all(b":spawn coder\r").unwrap();
     writer.flush().unwrap();
     wait_screen_contains(&rx, &mut screen, "coder-1");
+
+    // Preflight also runs for palette commands. A rejected role leaves the tab list intact.
+    let tabs = || {
+        parse_json(&run_poimen(
+            &runtime,
+            &xdg,
+            &repo,
+            "/usr/bin:/bin",
+            &["tab", "list"],
+        ))
+    };
+    let before = tabs();
+    writer.write_all(&[0x1c]).unwrap();
+    writer.write_all(b":spawn docs\r").unwrap();
+    writer.flush().unwrap();
+    wait_screen_contains(&rx, &mut screen, "role docs requires");
+    assert_eq!(tabs(), before);
+    writer.write_all(&[0x1c]).unwrap();
+    writer.write_all(b":spawn tester tui-objective\r").unwrap();
+    writer.flush().unwrap();
+    wait_screen_contains(&rx, &mut screen, "Simulator ready");
+    wait_screen_contains(&rx, &mut screen, "tui-objective");
 
     // 6. `:ws new` -> creates workspace w2, then detach cleanly with Ctrl-b d.
     writer.write_all(&[0x1c]).unwrap();

@@ -54,12 +54,12 @@ fn vendor_role_and_skill_cli_end_to_end() {
     fs::create_dir_all(&repo).unwrap();
     fs::write(repo.join("Cargo.toml"), "[package]\nname = \"demo\"\n").unwrap();
 
-    // 1. vendor list -> 3 built-ins
+    // 1. vendor list -> 4 built-ins
     let out = run_poimen(&xdg, &repo, &["vendor", "list"]);
     assert_eq!(out.status.code(), Some(0));
     let v = parse_stdout_json(&out);
     assert_eq!(v["ok"], true);
-    assert_eq!(v["vendors"].as_array().unwrap().len(), 3);
+    assert_eq!(v["vendors"].as_array().unwrap().len(), 4);
 
     // 2. role list -> 8 built-ins including `coder` with auto-detected `lang-rust`
     let out = run_poimen(&xdg, &repo, &["role", "list"]);

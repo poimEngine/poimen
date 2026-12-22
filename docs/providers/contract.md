@@ -46,3 +46,44 @@ follow the chosen scenario over dedicated stdout and stdin.
 * `complete` emits `completed` and exits successfully.
 * `cancel` waits for the line `cancel`, emits `cancelled` and exits successfully.
 * `fail` emits `failed` with message `scripted failure` and exits with an error.
+
+## Role delivery v1
+
+The optional role key `required_capabilities` is an array of the capability
+names above, empty by default. Unknown names fail during configuration.
+The project may add requirements. An explicit executable or a fallback
+shell uses the generic adapter. The provider selection and preflight are
+shared by the CLI and the TUI.
+
+`spawn` and the current agent's `whoami` expose the private `delivery.json`
+snapshot as `delivery`. Older agents or queries about other panes may return
+null. Consumers should tolerate absent or additional fields. No session
+database migration or changes to local request frames are required.
+
+```json
+{
+  "version": 1,
+  "adapter": "simulator",
+  "capabilities": ["launch", "cancel", "instructions"],
+  "required": ["instructions"],
+  "name": "inspector-1",
+  "role": "inspector",
+  "skills": [
+    {"name": "code-review", "source": "built-in", "shadowed": [],
+     "reasons": ["role"], "sha256": "<64 lowercase hexadecimal digits>"}
+  ]
+}
+```
+
+The digest covers the exact rendered `SKILL.md` bytes. The manifest is limited
+to 1 MiB. Role instructions and the objective are separate data in `TASK.json`.
+The appended system guide includes only trusted built-in communication text
+and skill references. Environment variables and bundle files do not authorize
+operations. See [the user guide](../manual/agentes.md) for the delivery modes.
+
+`cargo test --locked -p poimen-cli --test spawn_role` runs offline with a
+recording executable and the built-in simulator. Optionally install Claude
+Code and run `python3 -B tests/fixtures/fake-agent/claude_loopback.py target/release/poimen`
+after a release build. The fixture uses an isolated home, synthetic key,
+disabled tools and a loopback endpoint. It checks the outgoing system guide
+and returns HTTP 400 before any model response.

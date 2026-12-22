@@ -24,10 +24,9 @@ use crossterm::terminal::{
 };
 use poimen_config::{
     Config, Current, MachinePresence, PermissionCeiling, RoleResourceTier, RoleSpec, config_root,
-    create_skill_file, effective_skills_for_role, is_command_on_path, load_skill_catalog,
-    mutate_role_skill_in_toml, mutate_skills_list_in_toml, probe_machine_presence,
-    project_skills_dir, resolve_vendor_for_role, upsert_role_in_toml, user_file, user_skills_dir,
-    validate_slug, write_session_skills_bundle,
+    create_skill_file, is_command_on_path, load_skill_catalog, mutate_role_skill_in_toml,
+    mutate_skills_list_in_toml, probe_machine_presence, project_skills_dir,
+    resolve_vendor_for_role, upsert_role_in_toml, user_file, user_skills_dir, validate_slug,
 };
 use poimen_daemon::{current_uid, query_status, read_meta, session_dir, socket_path};
 use poimen_domain::session::SessionId;
@@ -1894,6 +1893,7 @@ pub fn run_tui(runtime_dir: &Path, poimen_exe: &Path, ascii_only: bool) -> Resul
                                 state.status_message = Some(format!("unknown vendor {vendor:?}"));
                             } else if let Some(ref root_path) = cfg_root {
                                 let spec = RoleSpec {
+                                    required_capabilities: Vec::new(),
                                     name: name.clone(),
                                     vendor,
                                     model: None,
@@ -3282,22 +3282,13 @@ fn spawn_role_in_tui(
             ),
         };
 
-    let tab = match daemon.call(RequestBody::CreateTab { workspace: ws }) {
-        Ok(ResponseBody::TabCreated { tab }) => tab,
-        Ok(ResponseBody::Error { code, message }) => {
-            state.status_message = Some(format!("create tab failed ({code:?}): {message}"));
-            return None;
-        }
-        Ok(other) => {
-            state.status_message = Some(format!("unexpected tab reply: {other:?}"));
-            return None;
-        }
+    let plan = match poimen_daemon::adapters::Plan::check(cfg, role, &vendor_name, note.is_some()) {
+        Ok(plan) => plan,
         Err(e) => {
             state.status_message = Some(e);
             return None;
         }
     };
-
     // Pick a unique agent name `<role>-<N>` in this workspace.
     let existing: Vec<AgentInfo> = match daemon.call(RequestBody::ListAgents {
         workspace: Some(ws),
@@ -3330,62 +3321,47 @@ fn spawn_role_in_tui(
     };
     let effective_cwd = worktree_path.clone().or(base_cwd);
 
-    let mut extra_env = BTreeMap::new();
-    extra_env.insert("POIMEN_AGENT_NAME".into(), agent_name.clone());
-    extra_env.insert("POIMEN_ROLE".into(), role.name.clone());
-    extra_env.insert("POIMEN_VENDOR".into(), vendor_name.clone());
-    extra_env.insert(
-        "POIMEN_RESOURCE_ROLE".into(),
-        role.resource_role.as_str().to_string(),
-    );
-    extra_env.insert(
-        "POIMEN_PERMISSION_CEILING".into(),
-        role.permission_ceiling.as_str().to_string(),
-    );
-    extra_env.insert(
-        "POIMEN_READ_ONLY".into(),
-        if role.read_only_default { "1" } else { "0" }.to_string(),
-    );
-    if let Some(ref mdl) = model {
-        extra_env.insert("POIMEN_MODEL".into(), mdl.clone());
-    }
-    if let Some(ref wt) = worktree_path {
-        extra_env.insert("POIMEN_WORKTREE".into(), wt.display().to_string());
-    }
-
-    let u_dir = cfg_root.map(user_skills_dir);
-    let p_dir = effective_cwd.as_deref().map(project_skills_dir);
-    let catalog = match load_skill_catalog(u_dir.as_deref(), p_dir.as_deref(), &cfg.skills) {
-        Ok(catalog) => catalog,
+    let prepared = match plan.prepare(
+        runtime_dir,
+        cfg_root,
+        effective_cwd.as_deref(),
+        worktree_path.as_deref(),
+        &agent_name,
+        model.as_deref(),
+        program,
+        prog_args,
+        task,
+    ) {
+        Ok(prepared) => prepared,
         Err(e) => {
-            state.status_message = Some(format!("skills: {e}"));
-            return None;
-        }
-    };
-    {
-        let eff = effective_skills_for_role(role, &catalog, &cfg.skills, effective_cwd.as_deref());
-        let ts = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_millis())
-            .unwrap_or(0);
-        let bundle_dir = runtime_dir
-            .join("skills")
-            .join(format!("{agent_name}-{ts}"));
-        if let Err(e) = write_session_skills_bundle(&bundle_dir, &eff) {
             state.status_message = Some(format!("skill bundle: {e}"));
             return None;
         }
-        extra_env.insert("POIMEN_SKILLS_DIR".into(), bundle_dir.display().to_string());
-    }
+    };
+    let tab = match daemon.call(RequestBody::CreateTab { workspace: ws }) {
+        Ok(ResponseBody::TabCreated { tab }) => tab,
+        Ok(ResponseBody::Error { code, message }) => {
+            state.status_message = Some(format!("create tab failed ({code:?}): {message}"));
+            return None;
+        }
+        Ok(other) => {
+            state.status_message = Some(format!("unexpected tab reply: {other:?}"));
+            return None;
+        }
+        Err(e) => {
+            state.status_message = Some(e);
+            return None;
+        }
+    };
 
     match create_command_session_with_env(
         daemon,
-        program,
-        prog_args,
+        prepared.launch.program,
+        prepared.launch.args,
         effective_cwd,
         Some(ws),
         Some(tab),
-        extra_env,
+        prepared.env,
     ) {
         Ok((sid, _, _, pane_opt)) => {
             if let Some(pane) = pane_opt {
@@ -3400,7 +3376,9 @@ fn spawn_role_in_tui(
                     worktree_path: worktree_path.as_ref().map(|p| p.display().to_string()),
                 });
             }
-            if let Some(prompt_text) = task
+            if !plan.injects_instructions()
+                && note.is_none()
+                && let Some(prompt_text) = task
                 && !prompt_text.trim().is_empty()
                 && let Ok(mut h) = ActiveHolder::connect(runtime_dir, sid)
             {

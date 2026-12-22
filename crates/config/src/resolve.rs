@@ -243,6 +243,17 @@ pub fn resolve_with_lua(
                 ));
             }
             if let Some(existing) = config.roles.get(role_name) {
+                if let Some(req) = &pr.required_capabilities
+                    && existing
+                        .required_capabilities
+                        .iter()
+                        .any(|c| !req.contains(c))
+                {
+                    return Err(err(
+                        &format!("roles.{role_name}.required_capabilities"),
+                        "project files cannot remove required capabilities".into(),
+                    ));
+                }
                 if let Some(wanted) = pr.permission_ceiling
                     && wanted > existing.permission_ceiling
                 {
