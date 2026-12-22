@@ -70,6 +70,8 @@ struct Registry {
     sessions: BTreeMap<SessionId, SessionEntry>,
 }
 
+// Lock order when both are needed: registry, then store. Never keep a
+// store guard across a registry lookup (including temporaries in a match).
 struct Shared {
     cfg: Config,
     registry: Mutex<Registry>,
@@ -286,7 +288,8 @@ fn handle_create(
         if let Err(e) = validate_request_id(rid) {
             return err(ErrorCode::InvalidRequest, e.to_string());
         }
-        match lock(&shared.store).lookup_request(rid) {
+        let outcome = lock(&shared.store).lookup_request(rid);
+        match outcome {
             Ok(Some(RequestOutcome::Completed { session })) => {
                 let mut reg = lock(&shared.registry);
                 if let Some(entry) = reg.sessions.get_mut(&session) {
