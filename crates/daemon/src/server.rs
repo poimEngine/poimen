@@ -1,5 +1,6 @@
 //! Local protocol v1 server for the per-user daemon.
 
+mod capacity;
 mod page;
 mod pressure;
 use page::Page;
@@ -14,14 +15,14 @@ use crate::reconcile::reconcile_sessions;
 use crate::store::attempts::Process;
 use crate::store::{AckResult, RegisterAgentError, RequestOutcome, Store, from_kind_info};
 use crate::topology_state::{PersistedTopology, save_persisted_topology};
-use crate::transport::{OwnedSocket, session_dir, socket_path};
+use crate::transport::{OwnedSocket, session_dir};
 use poimen_domain::access::{ActorId, GrantId};
 use poimen_domain::bus::{
     MessageId, WaitId, validate_message_scope, validate_payload, validate_request_id,
     validate_wait_scope,
 };
-use poimen_domain::session::{AttachError, ClientId, Event, ExitStatus, Owner, Session, SessionId};
-use poimen_domain::topology::{PaneContext, PaneId, TabId, Topology, WorkspaceId};
+use poimen_domain::session::{AttachError, ClientId, Event, ExitStatus, Session, SessionId};
+use poimen_domain::topology::{PaneId, TabId, Topology, WorkspaceId};
 use poimen_protocol::{
     AccessRoleInfo, ErrorCode, FrameError, MessageKindInfo, Request, RequestBody, Response,
     ResponseBody, SessionInfo, SessionTopology, StateInfo, WaitStatusInfo, negotiate, read_frame,
@@ -93,7 +94,8 @@ struct Shared {
     store: Mutex<Store>,
     children: Mutex<Vec<std::process::Child>>,
     next_client: AtomicU64,
-    admission: Mutex<()>,
+    admission: Mutex<crate::admission::Cache>,
+    advanced: Condvar,
     creates: Mutex<BTreeMap<String, Weak<Mutex<()>>>>,
     governor: Arc<dyn ResourceGovernor>,
 }
@@ -160,6 +162,7 @@ pub fn serve_until_with_governor(
         children: Mutex::default(),
         next_client: AtomicU64::new(1),
         admission: Mutex::default(),
+        advanced: Condvar::new(),
         creates: Mutex::default(),
         governor,
     });
@@ -528,153 +531,18 @@ fn handle_create(
     }
 
     let reservation = crate::admission::request(extra_env.get("POIMEN_ROLE").map(String::as_str));
-    let deadline = std::time::Instant::now() + Duration::from_millis(750);
-    let mut permit = lock(&shared.admission);
-    let mut slot = match lock(&shared.store).slot(request_id, &digest) {
-        Ok(Some(slot)) => slot,
-        Ok(None) => {
-            return err(
-                ErrorCode::IdempotencyConflict,
-                "queued request_id has different arguments",
-            );
-        }
-        Err(e) => return err(ErrorCode::Internal, e.to_string()),
+    let capacity::Launch { uid, id, dir, ctx } = match capacity::reserve(
+        shared,
+        requester,
+        request_id,
+        &digest,
+        reservation,
+        workspace,
+        tab,
+    ) {
+        Ok(launch) => launch,
+        Err((code, message)) => return err(code, message),
     };
-    let uid = slot.uid;
-    let mut reason = "queued: resource_capacity (earlier request)".to_string();
-    loop {
-        if slot.queued {
-            if poimen_local::disconnected(requester).unwrap_or(true) {
-                let _ = lock(&shared.store).dequeue(uid);
-                return err(ErrorCode::ResourceCapacity, "queued caller disconnected");
-            }
-            slot.first = match lock(&shared.store).queue_head(uid) {
-                Ok(Some(first)) if std::time::Instant::now() < deadline => first,
-                Ok(_) => return err(ErrorCode::ResourceCapacity, reason),
-                Err(e) => return err(ErrorCode::Internal, e.to_string()),
-            };
-        }
-        if slot.first {
-            let candidates = lock(&shared.registry)
-                .sessions
-                .iter()
-                .filter(|(_, e)| !e.session.state().is_final())
-                .map(|(&id, e)| crate::admission::Candidate {
-                    id,
-                    reservation: e.reservation.clone(),
-                    holder: e
-                        .holder
-                        .as_ref()
-                        .map(|p| p.pid)
-                        .zip(e.child_pid)
-                        .map(|(h, c)| (e.dir.clone(), h, c)),
-                })
-                .collect();
-            match crate::admission::decide(shared.governor.as_ref(), &reservation, candidates) {
-                AdmissionDecision::Allow => break,
-                AdmissionDecision::Deny { reason } => {
-                    if slot.queued {
-                        let _ = lock(&shared.store).dequeue(uid);
-                    }
-                    return err(ErrorCode::ResourceDenied, reason);
-                }
-                AdmissionDecision::Queue { reason: why } => reason = why,
-            }
-        }
-        if !slot.queued {
-            let remaining = deadline
-                .saturating_duration_since(std::time::Instant::now())
-                .as_millis() as u64;
-            if remaining == 0 {
-                return err(ErrorCode::ResourceCapacity, reason);
-            }
-            match lock(&shared.store).enqueue(uid, request_id, &digest, remaining) {
-                Ok(true) => slot.queued = true,
-                Ok(false) => return err(ErrorCode::ResourceCapacity, reason),
-                Err(e) => return err(ErrorCode::Internal, e.to_string()),
-            }
-        }
-        drop(permit);
-        let _ = shared.refresh.try_send(());
-        thread::sleep(
-            Duration::from_millis(100)
-                .min(deadline.saturating_duration_since(std::time::Instant::now())),
-        );
-        permit = lock(&shared.admission);
-    }
-    if slot.queued && poimen_local::disconnected(requester).unwrap_or(true) {
-        let _ = lock(&shared.store).dequeue(uid);
-        return err(ErrorCode::ResourceCapacity, "queued caller disconnected");
-    }
-    let (id, dir, ctx) = {
-        let mut reg = lock(&shared.registry);
-        let id = SessionId::new(reg.next_id);
-        let before = reg.topology.counters();
-        let loc = match reg.topology.allocate_pane(workspace, tab, id) {
-            Ok(loc) => loc,
-            Err(e) => return err(ErrorCode::InvalidRequest, e.to_string()),
-        };
-        reg.next_id += 1;
-        let machine = reg.topology.machine().clone();
-        let persisted = PersistedTopology::from_state(&reg.topology, reg.next_id);
-        if let Err(e) = save_persisted_topology(&shared.cfg.runtime_dir, &persisted) {
-            reg.topology.close_pane(loc.pane);
-            reg.topology.discard_unpublished(before);
-            return err(
-                ErrorCode::Internal,
-                format!("failed to persist topology: {e}"),
-            );
-        }
-        let session_topo = SessionTopology {
-            machine: machine.clone(),
-            workspace: loc.workspace,
-            tab: loc.tab,
-            pane: loc.pane,
-        };
-        match lock(&shared.store).reserve(
-            &slot,
-            id,
-            request_id,
-            &digest,
-            &reservation,
-            &session_topo,
-        ) {
-            Ok(true) => {}
-            result => {
-                reg.topology.close_pane(loc.pane);
-                return match result {
-                    Err(e) => err(
-                        ErrorCode::Internal,
-                        format!("failed to reserve session: {e}"),
-                    ),
-                    _ => err(ErrorCode::ResourceCapacity, reason),
-                };
-            }
-        }
-        let ctx = PaneContext::new(
-            machine,
-            loc.workspace,
-            loc.tab,
-            loc.pane,
-            socket_path(&shared.cfg.runtime_dir).display().to_string(),
-        );
-        let dir = session_dir(&shared.cfg.runtime_dir, id);
-        reg.sessions.insert(
-            id,
-            SessionEntry {
-                session: Session::new(id, Owner(shared.cfg.owner_uid)),
-                reservation,
-                dir: dir.clone(),
-                child_pid: None,
-                holder: None,
-                attempt: Some(uid),
-                topology: Some(session_topo),
-            },
-        );
-        (id, dir, ctx)
-    };
-
-    drop(permit);
     let mut bound = None;
     let result = spawn_holder(
         |process| {

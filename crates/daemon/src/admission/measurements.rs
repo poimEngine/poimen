@@ -1,0 +1,407 @@
+//! Only the FIFO head samples. No registry, store or admission guard crosses
+//! holder IPC. A failed refresh never falls back to the previous observation.
+use super::{Candidate, host};
+use crate::holder_client::probe_with_timeout;
+use poimen_domain::session::{SessionId, State};
+use poimen_sdk::{AdmissionRequest, HostMemorySnapshot, SessionResourceSnapshot};
+use std::collections::BTreeMap;
+use std::io::Write;
+use std::time::{Duration, Instant};
+
+pub(crate) const MAX_AGE: Duration = Duration::from_millis(100);
+const MARGIN: u64 = 64 << 20;
+type Failure = &'static str;
+
+#[derive(Default)]
+pub(crate) struct Cache(BTreeMap<SessionId, Entry>);
+
+struct Entry {
+    target: Candidate,
+    child_birth: String,
+    observation: Option<(Instant, SessionResourceSnapshot)>,
+}
+
+pub(crate) struct Batch {
+    pub host: HostMemorySnapshot,
+    pub sessions: Vec<SessionResourceSnapshot>,
+    pub oldest: Instant,
+    pub reused: usize,
+}
+
+impl Batch {
+    // Test both the role's budget and the host/cgroup floor using the same
+    // accounting as admission. The margin triggers a refresh, never a denial.
+    fn near_limit(&self, req: &AdmissionRequest) -> bool {
+        let mut probe = req.clone();
+        probe.estimated_bytes = probe.estimated_bytes.saturating_add(MARGIN);
+        probe.capacity_error(&self.host, &self.sessions).is_some()
+    }
+}
+
+impl Entry {
+    fn verify(&self) -> Result<(), Failure> {
+        let holder = self.target.holder.as_ref().ok_or("missing holder")?;
+        holder
+            .verify(holder.pid)
+            .map_err(|_| "holder identity changed")?;
+        let child = self.target.child.ok_or("missing child")?;
+        if poimen_local::process_birth(child).ok().as_ref() != Some(&self.child_birth) {
+            return Err("child identity changed");
+        }
+        Ok(())
+    }
+
+    fn observe(&mut self, fresh: bool, deadline: Instant) -> Result<Reading, Failure> {
+        if let Err(reason) = self.verify() {
+            self.observation = None;
+            return Err(reason);
+        }
+        if !fresh
+            && let Some((at, obs)) = &self.observation
+            && at.elapsed() < MAX_AGE
+        {
+            return Ok((*at, obs.clone(), true));
+        }
+        self.observation = None;
+        let t = &self.target;
+        let at = Instant::now();
+        let timeout = MAX_AGE.min(deadline.saturating_duration_since(at));
+        if timeout.is_zero() {
+            return Err("deadline");
+        }
+        let (meta, status) =
+            probe_with_timeout(&t.dir, t.id, timeout).map_err(|_| "holder unavailable")?;
+        if Some(meta.holder_pid) != t.holder.as_ref().map(|p| p.pid)
+            || Some(status.child_pid) != t.child
+            || status.exit.is_some()
+        {
+            return Err("holder identity changed");
+        }
+        if status
+            .history
+            .as_ref()
+            .is_some_and(|h| h.last_error.is_some())
+        {
+            return Err("history recovery pending");
+        }
+        let mut obs =
+            SessionResourceSnapshot::from_holder_status(t.id, t.reservation.role, true, 0, &status);
+        obs.effective_memory_bytes().ok_or("memory unknown")?;
+        obs.reservation_bytes = t.reservation.estimated_bytes;
+        self.observation = Some((at, obs.clone()));
+        Ok((at, obs, false))
+    }
+}
+
+type Reading = (Instant, SessionResourceSnapshot, bool);
+
+fn readings(
+    entries: &mut [&mut Entry],
+    fresh: bool,
+    deadline: Instant,
+) -> Result<Vec<Reading>, Failure> {
+    // Limit both thread count and concurrent /proc scans, even when the
+    // directory contains hundreds of sessions. Preserve registry order.
+    const WORKERS: usize = 4;
+    let read = |chunk: &mut [&mut Entry]| {
+        chunk
+            .iter_mut()
+            .map(|entry| entry.observe(fresh, deadline))
+            .collect::<Result<Vec<_>, _>>()
+    };
+    if entries.len() < 2 {
+        return read(entries);
+    }
+    std::thread::scope(|scope| {
+        let mut jobs = Vec::new();
+        let size = entries.len().div_ceil(WORKERS);
+        for chunk in entries.chunks_mut(size) {
+            jobs.push(
+                std::thread::Builder::new()
+                    .spawn_scoped(scope, move || read(chunk))
+                    .map_err(|_| "sampler unavailable")?,
+            );
+        }
+        let mut samples = Vec::new();
+        for job in jobs {
+            samples.extend(job.join().map_err(|_| "sampler unavailable")??);
+        }
+        Ok(samples)
+    })
+}
+
+impl Cache {
+    pub(crate) fn measure(
+        &mut self,
+        req: &AdmissionRequest,
+        candidates: &[Candidate],
+        deadline: Instant,
+    ) -> Result<Batch, Failure> {
+        self.0
+            .retain(|id, _| candidates.binary_search_by_key(id, |c| c.id).is_ok());
+        let first = self.collect(candidates, false, deadline)?;
+        if first.reused != 0 && (first.near_limit(req) || first.oldest.elapsed() >= MAX_AGE) {
+            return self.collect(candidates, true, deadline);
+        }
+        Ok(first)
+    }
+
+    fn collect(
+        &mut self,
+        candidates: &[Candidate],
+        fresh: bool,
+        deadline: Instant,
+    ) -> Result<Batch, Failure> {
+        let mut oldest = Instant::now();
+        let mut reused = 0;
+        let mut pending = 0u64;
+        let mut sessions = Vec::with_capacity(candidates.len());
+        let mut infrastructure = vec![std::process::id()];
+        for target in candidates {
+            let reserved = target.reservation.estimated_bytes;
+            if target.state == State::Starting && target.child.is_none() {
+                if target.holder.is_some() || self.0.contains_key(&target.id) {
+                    return Err("unconfirmed start");
+                }
+                // A launch with no confirmed child still owns its full reservation.
+                pending = pending.saturating_add(reserved);
+                sessions.push(SessionResourceSnapshot {
+                    session: target.id,
+                    role: target.reservation.role,
+                    has_unsaved_work: true,
+                    rss_bytes: None,
+                    reservation_bytes: reserved,
+                    cgroup_memory_bytes: None,
+                    scrollback_bytes: None,
+                    descendant_count: 0,
+                    idle_secs: 0,
+                });
+                continue;
+            }
+            let holder = target.holder.as_ref().ok_or("missing holder")?;
+            let child = target.child.ok_or("missing child")?;
+            let entry = match self.0.entry(target.id) {
+                std::collections::btree_map::Entry::Vacant(slot) => slot.insert(Entry {
+                    child_birth: poimen_local::process_birth(child)
+                        .map_err(|_| "child identity changed")?,
+                    target: target.clone(),
+                    observation: None,
+                }),
+                std::collections::btree_map::Entry::Occupied(slot) => slot.into_mut(),
+            };
+            // Session ids never migrate between process generations. A changed
+            // identity needs reconciliation, not a second chance at this sample.
+            if entry.target.holder != target.holder
+                || entry.target.child != target.child
+                || entry.target.attempt != target.attempt
+            {
+                return Err("holder identity changed");
+            }
+            if &entry.target != target {
+                entry.target = target.clone();
+                entry.observation = None;
+            }
+            infrastructure.push(holder.pid);
+        }
+        let mut entries: Vec<_> = self.0.values_mut().collect();
+        for (at, observed, hit) in readings(&mut entries, fresh, deadline)? {
+            let reserved = observed.reservation_bytes;
+            oldest = oldest.min(at);
+            reused += usize::from(hit);
+            let used = observed.effective_memory_bytes().ok_or("memory unknown")?;
+            pending = pending.saturating_add(reserved.saturating_sub(used));
+            sessions.push(observed);
+        }
+        sessions.sort_unstable_by_key(|s| s.session);
+        // Host headroom already reflects resident pages. Charge only the
+        // outstanding fraction, and charge daemon/holder RSS once to the budget.
+        let mut host = host::measure().ok_or("host memory unknown")?;
+        host.available_bytes = host.available_bytes.saturating_sub(pending);
+        for pid in infrastructure {
+            host.budget_bytes = host
+                .budget_bytes
+                .saturating_sub(host::rss(pid).ok_or("infrastructure memory unknown")?);
+        }
+        // The first holder or child may have disappeared while another replied.
+        for entry in self.0.values() {
+            entry.verify()?;
+        }
+        Ok(Batch {
+            host,
+            sessions,
+            oldest,
+            reused,
+        })
+    }
+}
+
+/// One bounded, optional diagnostic per request. Log only known reason codes,
+/// never command lines, labels, environment, request keys or policy text.
+pub(crate) struct Report {
+    pub start: Instant,
+    pub outcome: &'static str,
+    pub reason: &'static str,
+    pub age: Option<Duration>,
+    pub reused: usize,
+}
+
+impl Report {
+    pub fn new() -> Self {
+        Self {
+            start: Instant::now(),
+            outcome: "queued",
+            reason: "earlier request",
+            age: None,
+            reused: 0,
+        }
+    }
+}
+
+impl Drop for Report {
+    fn drop(&mut self) {
+        if std::env::var_os("POIMEN_ADMISSION_LOG").as_deref() == Some(std::ffi::OsStr::new("1")) {
+            let event = serde_json::json!({
+                "event":"admission","outcome":self.outcome,"reason":self.reason,
+                "sample_age_ms":self.age.map(|d| d.as_millis() as u64),
+                "wait_ms":self.start.elapsed().as_millis() as u64,"reused":self.reused
+            });
+            let _ = writeln!(std::io::stderr().lock(), "{event}");
+        }
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod tests {
+    use super::*;
+    use crate::admission::estimate;
+    use crate::store::attempts::Process;
+    use poimen_sdk::ResourceRole;
+
+    fn sample() -> Entry {
+        let pid = std::process::id();
+        let birth = poimen_local::process_birth(pid).unwrap();
+        let reservation = estimate(ResourceRole::Active);
+        let id = SessionId::new(1);
+        let observation = SessionResourceSnapshot {
+            session: id,
+            role: reservation.role,
+            has_unsaved_work: true,
+            rss_bytes: Some(4096),
+            reservation_bytes: reservation.estimated_bytes,
+            cgroup_memory_bytes: None,
+            scrollback_bytes: None,
+            descendant_count: 0,
+            idle_secs: 0,
+        };
+        Entry {
+            target: Candidate {
+                id,
+                reservation,
+                dir: "/nonexistent/poimen-test".into(),
+                holder: Some(Process {
+                    pid,
+                    birth: birth.clone(),
+                }),
+                child: Some(pid),
+                attempt: None,
+                state: State::Running,
+            },
+            child_birth: birth,
+            observation: Some((Instant::now(), observation)),
+        }
+    }
+
+    #[test]
+    fn only_a_fresh_matching_observation_can_be_reused() {
+        let mut entry = sample();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let (at, _, hit) = entry.observe(false, deadline).unwrap();
+        assert!(hit);
+        entry.observation.as_mut().unwrap().0 = at - MAX_AGE;
+        assert_eq!(
+            entry.observe(false, deadline).unwrap_err(),
+            "holder unavailable"
+        );
+        assert!(entry.observation.is_none());
+
+        let mut entry = sample();
+        entry.child_birth = "earlier child".into();
+        assert_eq!(
+            entry.observe(false, deadline).unwrap_err(),
+            "child identity changed"
+        );
+        assert!(entry.observation.is_none());
+        let mut entry = sample();
+        entry.target.holder.as_mut().unwrap().birth = "earlier holder".into();
+        assert_eq!(
+            entry.observe(false, deadline).unwrap_err(),
+            "holder identity changed"
+        );
+    }
+
+    #[test]
+    fn missing_usage_or_replaced_holder_cannot_fund_another_start() {
+        let mut entry = sample();
+        entry.observation.as_mut().unwrap().1.rss_bytes = None;
+        let mut target = entry.target.clone();
+        let mut cache = Cache(BTreeMap::from([(target.id, entry)]));
+        let req = estimate(ResourceRole::Active);
+        let deadline = Instant::now() + Duration::from_secs(2);
+        assert!(matches!(
+            cache.measure(&req, &[target.clone()], deadline),
+            Err("memory unknown")
+        ));
+        target.holder.as_mut().unwrap().pid += 1;
+        assert!(matches!(
+            cache.measure(&req, &[target], deadline),
+            Err("holder identity changed")
+        ));
+    }
+
+    #[test]
+    fn refresh_margin_covers_both_budget_and_physical_headroom() {
+        let req = estimate(ResourceRole::Active);
+        let mut batch = Batch {
+            host: HostMemorySnapshot {
+                total_bytes: 2048 << 20,
+                available_bytes: 1024 << 20,
+                budget_bytes: 1024 << 20,
+            },
+            sessions: vec![sample().observation.unwrap().1],
+            oldest: Instant::now(),
+            reused: 1,
+        };
+        assert!(!batch.near_limit(&req));
+        batch.host.budget_bytes = 320 << 20;
+        assert!(req.capacity_error(&batch.host, &batch.sessions).is_none());
+        assert!(batch.near_limit(&req));
+        batch.host.budget_bytes = 1024 << 20;
+        batch.host.available_bytes = req.estimated_bytes + req.headroom_bytes() + MARGIN - 1;
+        assert!(batch.near_limit(&req));
+        batch.host.available_bytes += 1;
+        assert!(!batch.near_limit(&req));
+        let mut entry = sample();
+        assert!(entry.observe(true, Instant::now() + MAX_AGE).is_err());
+        assert!(entry.observation.is_none());
+    }
+
+    #[test]
+    fn an_unconfirmed_start_is_never_zero_usage() {
+        let mut target = sample().target;
+        let mut cache = Cache::default();
+        let req = estimate(ResourceRole::Active);
+        let deadline = Instant::now() + Duration::from_secs(2);
+        target.state = State::Starting;
+        target.child = None;
+        assert!(matches!(
+            cache.measure(&req, &[target.clone()], deadline),
+            Err("unconfirmed start")
+        ));
+        target.holder = None;
+        let batch = cache.measure(&req, &[target], deadline).unwrap();
+        assert_eq!(
+            batch.sessions[0].committed_bytes(),
+            Some(req.estimated_bytes)
+        );
+    }
+}

@@ -548,6 +548,20 @@ Poimen reserva un 15 % para coordinación. Estima 256 MiB para Lead, 128 para Ac
 
 Si recibes `queued: resource_capacity`, el daemon ya ha reintentado brevemente y la solicitud terminó sin crear otra terminal. Cierra una sesión que ya no uses o libera memoria y vuelve a intentarlo. El daemon no conserva el comando para ejecutarlo más tarde. `resource_denied` indica una negativa explícita de la política.
 
+### Diagnosticar una espera de memoria
+
+Para observar las decisiones de una instancia nueva, inicia `POIMEN_ADMISSION_LOG=1 poimen daemon`. Desde otra terminal abre sesiones en esa misma instancia. El daemon escribe un objeto JSON en su salida de error por cada intento que entra en admisión. La opción queda desactivada por defecto. El registro omite órdenes, argumentos y claves de solicitud.
+
+| Campo | Interpretación |
+| --- | --- |
+| `outcome` | `reserved` reserva memoria antes de arrancar. `queued` indica que la llamada agotó la espera o la cola. También puede aparecer `cancelled`, `denied` o `failed`. |
+| `reason` | `budget` indica que se superaría el presupuesto. `host headroom` significa que faltaría margen en el sistema. Ante `holder unavailable` comprueba la sesión con `poimen inspect s1` usando su ID. |
+| `wait_ms` | Tiempo en la fase de admisión, incluidas las comprobaciones y la espera en cola. |
+| `sample_age_ms` | Antigüedad de la observación más antigua al evaluar la última decisión. Es `null` si no hubo una lectura válida. |
+| `reused` | Número de lecturas de sesiones reutilizadas en la última evaluación. |
+
+Poimen consulta hasta cuatro terminales a la vez. Puede reutilizar una medición durante menos de 100 ms si la identidad del proceso sigue coincidiendo. Cuando quedan menos de 64 MiB de margen adicional sobre los límites de memoria, vuelve a medir. Si falta información, conserva las sesiones existentes y espera antes de abrir otra.
+
 [Acceso local, propietarios y enlaces simbólicos](acceso-local.md)
 
 ### Alcance de las skills

@@ -1,0 +1,129 @@
+"""Run against either release binary, optionally inside a delegated memory unit."""
+
+from contextlib import closing
+import json
+import os
+from pathlib import Path
+import signal
+import sqlite3
+import subprocess as sp
+import sys
+import tempfile
+import time
+import unittest
+
+BINARY = os.path.abspath(sys.argv.pop())
+SLEEP = ("--", "/bin/sleep", "20")
+
+
+class Admission(unittest.TestCase):
+    def launch(self, budget=2048):
+        tmp = tempfile.TemporaryDirectory(dir="/tmp", prefix="pa-")
+        self.addCleanup(tmp.cleanup)
+        home = Path(tmp.name)
+        self.env = dict(HOME=str(home), PATH=os.defpath, XDG_STATE_HOME=str(home / "data"),
+                        XDG_RUNTIME_DIR=str(home / "run"), XDG_CONFIG_HOME=str(home / "cfg"),
+                        POIMEN_MEMORY_BUDGET_MIB=str(budget), POIMEN_ADMISSION_LOG="1")
+        self.db = home / "data/poimen/state.db"
+        self.log = home / "trace"
+        with self.log.open("wb") as stream:
+            daemon = sp.Popen([BINARY, "daemon"], env=self.env, stderr=stream)
+        self.addCleanup(self.cleanup_daemon, daemon)
+        self.until(lambda: self.run_cli("list").returncode == 0)
+
+    def cleanup_daemon(self, daemon):
+        try:
+            if daemon.poll() is None and self.db.exists():
+                for (n,) in self.rows("SELECT session_id FROM session_attempts WHERE state='running'"):
+                    self.run_cli("stop", f"s{n}")
+        finally:
+            daemon.kill()
+            daemon.wait(timeout=5)
+
+    def run_cli(self, *args):
+        return sp.run([BINARY, *args], env=self.env, capture_output=True, timeout=5, text=True)
+
+    def cli(self, *args):
+        result = self.run_cli(*args)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        return result.stdout
+
+    def rows(self, sql):
+        with closing(sqlite3.connect(self.db, timeout=1)) as db:
+            return db.execute(sql).fetchall()
+
+    def until(self, condition):
+        end = time.monotonic() + 4
+        while not condition():
+            self.assertLess(time.monotonic(), end)
+            time.sleep(.005)
+
+    def events(self):
+        return [json.loads(line) for line in self.log.read_text().splitlines()
+                if line.startswith('{') and '"admission"' in line]
+
+    def start(self, key):
+        p = sp.Popen([BINARY, "start", "--request-id", key, *SLEEP], env=self.env,
+                     stdout=sp.PIPE, stderr=sp.PIPE, text=True)
+        self.addCleanup(p.communicate, timeout=4)
+        return p
+
+    def test_slow_holder_does_not_block_waiter_registration_or_cancellation(self):
+        self.launch()
+        self.cli("start", *SLEEP)
+        holder, = self.rows("SELECT holder_pid FROM session_attempts")[0]
+        os.kill(holder, signal.SIGSTOP)
+        try:
+            started = time.monotonic()
+            first = self.start("first")
+            tickets = lambda: self.rows("SELECT request_id FROM capacity_queue ORDER BY position")
+            self.until(lambda: tickets() == [("first",)])
+            elapsed = (time.monotonic() - started) * 1000
+            second = self.start("second")
+            self.until(lambda: tickets() == [("first",), ("second",)])
+            second.kill()
+            second.wait(timeout=3)
+            self.until(lambda: tickets() == [("first",)])
+            self.assertIn("s1", self.cli("list"))
+            _, error = first.communicate(timeout=3)
+            self.assertIn("resource_capacity", error)
+            self.assertEqual(self.rows("SELECT count(*) FROM session_attempts"), [(1,)])
+            print(f"first ticket visible after {elapsed:.2f} ms", flush=True)
+        finally:
+            os.kill(holder, signal.SIGCONT)
+        self.assertIn("s2 ", self.cli("start", *SLEEP))
+        self.assertFalse(tickets())
+        self.assertTrue(any(event["reason"] == "holder unavailable" for event in self.events()))
+
+    def test_one_slot_failure_exit_and_retry(self):
+        self.launch(256)
+        self.assertNotEqual(self.run_cli("start", "--", "/no/such/program").returncode, 0)
+        self.until(lambda: self.rows("SELECT state FROM session_attempts") == [("released",)])
+        children = [self.start(key) for key in ("first", "second")]
+        results = [child.communicate(timeout=4) for child in children]
+        self.assertEqual(sorted(child.returncode == 0 for child in children), [False, True])
+        self.assertEqual(sum("resource_capacity" in err for _, err in results), 1)
+        winner = next(out.split()[0] for out, _ in results if out)
+        self.cli("stop", winner)
+        self.assertIn("s3 ", self.cli("start", *SLEEP))
+        self.assertFalse(self.rows("SELECT 1 FROM capacity_queue"))
+
+    def test_reuse_expiry_and_near_limit(self):
+        self.launch(520)
+        for _ in range(3):
+            self.cli("start", *SLEEP)
+        self.assertNotEqual(self.run_cli("start", "--", "/bin/echo", "private-arg").returncode, 0)
+        self.assertNotIn("private-arg", self.log.read_text())
+        events = self.events()
+        self.assertTrue(any(e["reason"] == "budget" for e in events), events)
+        for e in events:
+            self.assertIn("wait_ms", e)
+            self.assertIn("sample_age_ms", e)
+            if e["outcome"] == "reserved":
+                self.assertLess(e["sample_age_ms"], 100)
+        self.assertTrue(any(e["wait_ms"] >= 100 for e in events))
+        print("observations", json.dumps(events), flush=True)
+
+
+if __name__ == "__main__":
+    unittest.main()
