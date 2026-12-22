@@ -1,0 +1,16 @@
+{
+  "version": 1,
+  "coordinator": "plan",
+  "nodes": [
+    {"id":"plan","role":"brain","output":"plan/v1","position":{"x":0,"y":1}},
+    {"id":"patch","role":"coder","inputs":[{"name":"spec","format":"plan/v1"}],"output":"patch/v1","position":{"x":2,"y":0}},
+    {"id":"checks","role":"tester","inputs":[{"name":"spec","format":"plan/v1"}],"output":"tests/v1","position":{"x":2,"y":2}},
+    {"id":"review","role":"reviewer","inputs":[{"name":"code","format":"patch/v1"},{"name":"tests","format":"tests/v1"}],"output":"review/v1"}
+  ],
+  "edges": [
+    {"from":"plan","to":"patch","input":"spec"},
+    {"from":"plan","to":"checks","input":"spec"},
+    {"from":"patch","to":"review","input":"code"},
+    {"from":"checks","to":"review","input":"tests"}
+  ]
+}
