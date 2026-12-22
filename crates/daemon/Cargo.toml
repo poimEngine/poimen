@@ -11,6 +11,7 @@ poimen-domain = { path = "../domain" }
 uuid = { version = "1", features = ["v7"] }
 serde = { version = "1", features = ["derive"] }
 sha2 = "0.10"
+hmac = "0.12"
 poimen-protocol = { path = "../protocol" }
 poimen-config = { path = "../config" }
 poimen-sdk = { path = "../sdk" }
