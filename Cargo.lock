@@ -828,6 +828,7 @@ dependencies = [
  "poimen-daemon",
  "poimen-domain",
  "poimen-holder",
+ "poimen-local",
  "poimen-protocol",
  "poimen-tui",
  "regex-automata",
@@ -850,6 +851,7 @@ version = "0.0.0"
 dependencies = [
  "poimen-config",
  "poimen-domain",
+ "poimen-local",
  "poimen-protocol",
  "rusqlite",
  "serde_json",
@@ -864,10 +866,20 @@ name = "poimen-holder"
 version = "0.0.0"
 dependencies = [
  "poimen-domain",
+ "poimen-local",
  "poimen-protocol",
  "poimen-vt",
  "portable-pty",
  "serde_json",
+]
+
+[[package]]
+name = "poimen-local"
+version = "0.0.0"
+dependencies = [
+ "libc",
+ "poimen-protocol",
+ "serde",
 ]
 
 [[package]]
@@ -885,6 +897,7 @@ name = "poimen-sdk"
 version = "0.0.0"
 dependencies = [
  "poimen-domain",
+ "poimen-local",
  "poimen-protocol",
 ]
 
@@ -896,6 +909,7 @@ dependencies = [
  "poimen-config",
  "poimen-daemon",
  "poimen-domain",
+ "poimen-local",
  "poimen-protocol",
  "ratatui",
 ]

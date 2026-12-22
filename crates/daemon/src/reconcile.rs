@@ -85,10 +85,23 @@ pub(crate) fn reconcile_sessions(
 
         let meta_ok = is_owned_regular_or_socket(&path.join("meta.json"), owner_uid);
         let sock_ok = is_owned_regular_or_socket(&path.join("holder.sock"), owner_uid);
-        if meta_ok
-            && sock_ok
-            && let Ok((hmeta, status)) = probe_holder(&path, id)
-        {
+        let verified = if meta_ok && sock_ok {
+            match probe_holder(&path, id) {
+                Ok(pair) => Some(pair),
+                // A live holder from a previous build may not have a key.
+                // Authentication failure is never proof that the PTY is dead.
+                Err(e) if e.kind() == io::ErrorKind::PermissionDenied => {
+                    return Err(io::Error::new(
+                        e.kind(),
+                        format!("cannot authenticate {id}, preserving session directory: {e}"),
+                    ));
+                }
+                Err(_) => None,
+            }
+        } else {
+            None
+        };
+        if let Some((hmeta, status)) = verified {
             let mut session = Session::new(id, Owner(owner_uid));
             let _ = session.apply(Event::Started);
             if let Some(exit) = status.exit {

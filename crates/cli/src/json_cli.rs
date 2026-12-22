@@ -9,13 +9,14 @@ use crate::client::DaemonClient;
 use poimen_daemon::{read_meta, session_dir};
 use poimen_domain::session::SessionId;
 use poimen_domain::topology::{PaneId, TabId, WorkspaceId};
+use poimen_local::write_request;
 use poimen_protocol::holder::{
     HolderRequest, HolderRequestBody, HolderResponse, HolderResponseBody, HolderStatus,
     ScreenSnapshot,
 };
 use poimen_protocol::{
     AgentInfo, ErrorCode, MessageKindInfo, RequestBody, ResponseBody, SessionInfo, StateInfo,
-    read_frame, write_frame,
+    read_frame,
 };
 use regex_automata::meta::Regex;
 use serde_json::{Value, json};
@@ -192,7 +193,7 @@ fn connect_holder(runtime_dir: &Path, session: SessionId) -> Result<UnixStream, 
     stream
         .set_write_timeout(Some(Duration::from_secs(5)))
         .map_err(|e| runtime_err("io_error", e.to_string()))?;
-    write_frame(
+    write_request(
         &mut stream,
         &HolderRequest {
             id: 1,
@@ -220,7 +221,7 @@ fn holder_call(
     id: u64,
     body: HolderRequestBody,
 ) -> Result<HolderResponseBody, CliError> {
-    write_frame(stream, &HolderRequest { id, body })
+    write_request(stream, &HolderRequest { id, body })
         .map_err(|e| runtime_err("holder_error", format!("{e:?}")))?;
     let res: HolderResponse =
         read_frame(stream).map_err(|e| runtime_err("holder_error", format!("{e:?}")))?;

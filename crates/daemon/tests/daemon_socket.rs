@@ -1,8 +1,8 @@
 use poimen_daemon::{Config, OwnedSocket, current_uid, serve_until, sessions_dir, socket_path};
 use poimen_domain::session::SessionId;
+use poimen_local::write_request;
 use poimen_protocol::{
     AccessRoleInfo, ErrorCode, Request, RequestBody, Response, ResponseBody, StateInfo, read_frame,
-    write_frame,
 };
 use std::fs;
 use std::io;
@@ -43,6 +43,10 @@ if os.path.exists(sock_path):
     os.unlink(sock_path)
 
 srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+auth = os.path.join(session_dir, "holder.auth")
+with open(auth, "wb") as file:
+    file.write(os.urandom(32))
+os.chmod(auth, 0o600)
 srv.bind(sock_path)
 os.chmod(sock_path, 0o600)
 srv.listen(8)
@@ -211,7 +215,7 @@ impl Client {
     fn call(&mut self, body: RequestBody) -> ResponseBody {
         let id = self.next_id;
         self.next_id += 1;
-        write_frame(&mut self.stream, &Request { id, body }).unwrap();
+        write_request(&mut self.stream, &Request { id, body }).unwrap();
         let res: Response = read_frame(&mut self.stream).unwrap();
         assert_eq!(res.id, id);
         res.body
@@ -314,6 +318,52 @@ fn stale_socket_is_recovered_but_unrelated_files_are_never_replaced() {
     assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
 
     let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn raw_daemon_client_cannot_manage_access_without_a_credential() {
+    let root = unique_dir();
+    fs::create_dir(&root).unwrap();
+    let daemon = RunningDaemon::start(root.join("run"), write_fake_holder(&root));
+    let mut c = daemon.connect();
+    poimen_protocol::write_frame(
+        &mut c.stream,
+        &Request {
+            id: 1,
+            body: RequestBody::Hello { versions: vec![1] },
+        },
+    )
+    .unwrap();
+    let reply: Response = read_frame(&mut c.stream).unwrap();
+    assert!(matches!(
+        reply.body,
+        ResponseBody::Error {
+            code: ErrorCode::PermissionDenied,
+            ..
+        }
+    ));
+    for body in [
+        RequestBody::GrantAccess {
+            session: SessionId::new(1),
+            actor: "client".into(),
+            role: AccessRoleInfo::Writer,
+        },
+        RequestBody::RevokeAccess {
+            session: SessionId::new(1),
+            grant_id: "g1".into(),
+        },
+    ] {
+        assert!(matches!(
+            c.call(body),
+            ResponseBody::Error {
+                code: ErrorCode::HandshakeRequired,
+                ..
+            }
+        ));
+    }
+    drop(c);
+    daemon.stop().unwrap();
+    fs::remove_dir_all(root).unwrap();
 }
 
 #[test]

@@ -32,12 +32,13 @@ use poimen_config::{
 use poimen_daemon::{current_uid, query_status, read_meta, session_dir, socket_path};
 use poimen_domain::session::SessionId;
 use poimen_domain::topology::{PaneId, TabId, WorkspaceId};
+use poimen_local::write_request;
 use poimen_protocol::holder::{
     HolderRequest, HolderRequestBody, HolderResponse, HolderResponseBody, ScreenSnapshot,
 };
 use poimen_protocol::{
     AgentInfo, FrameError, MessageKindInfo, Request, RequestBody, Response, ResponseBody,
-    StateInfo, WaitInfo, read_frame, write_frame,
+    StateInfo, WaitInfo, read_frame,
 };
 use ratatui::Terminal;
 use ratatui::backend::CrosstermBackend;
@@ -95,7 +96,7 @@ impl DaemonConn {
     fn call(&mut self, body: RequestBody) -> Result<ResponseBody, String> {
         let id = self.next_id;
         self.next_id += 1;
-        write_frame(&mut self.stream, &Request { id, body })
+        write_request(&mut self.stream, &Request { id, body })
             .map_err(|e| format!("daemon write failed: {e:?}"))?;
         let res: Response =
             read_frame(&mut self.stream).map_err(|e| format!("daemon read failed: {e:?}"))?;
@@ -169,7 +170,7 @@ impl ActiveHolder {
         let mut sub_read = UnixStream::connect(&sock_path)
             .map_err(|e| format!("cannot subscribe to holder {session}: {e}"))?;
         holder_hello(&mut sub_read, session)?;
-        write_frame(
+        write_request(
             &mut sub_read,
             &HolderRequest {
                 id: 2,
@@ -307,7 +308,7 @@ fn holder_call(
     id: u64,
     body: HolderRequestBody,
 ) -> Result<HolderResponseBody, String> {
-    write_frame(stream, &HolderRequest { id, body })
+    write_request(stream, &HolderRequest { id, body })
         .map_err(|e| format!("holder write failed: {e:?}"))?;
     match read_frame::<_, HolderResponse>(stream) {
         Ok(res) => Ok(res.body),

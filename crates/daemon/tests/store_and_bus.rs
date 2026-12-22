@@ -3,9 +3,10 @@ use poimen_daemon::{
 };
 use poimen_domain::session::SessionId;
 use poimen_domain::topology::{PaneId, WorkspaceId};
+use poimen_local::write_request;
 use poimen_protocol::{
     ErrorCode, MessageKindInfo, Request, RequestBody, Response, ResponseBody, WaitStatusInfo,
-    read_frame, write_frame,
+    read_frame,
 };
 use std::collections::BTreeSet;
 use std::fs;
@@ -56,6 +57,10 @@ if os.path.exists(sock_path):
     os.unlink(sock_path)
 
 srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+auth = os.path.join(session_dir, "holder.auth")
+with open(auth, "wb") as file:
+    file.write(os.urandom(32))
+os.chmod(auth, 0o600)
 srv.bind(sock_path)
 os.chmod(sock_path, 0o600)
 srv.listen(8)
@@ -212,7 +217,7 @@ impl Client {
     fn call(&mut self, body: RequestBody) -> ResponseBody {
         let id = self.next_id;
         self.next_id += 1;
-        write_frame(&mut self.stream, &Request { id, body }).unwrap();
+        write_request(&mut self.stream, &Request { id, body }).unwrap();
         let res: Response = read_frame(&mut self.stream).unwrap();
         assert_eq!(res.id, id);
         res.body
