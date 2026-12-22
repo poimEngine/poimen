@@ -44,11 +44,15 @@ The local transport checks Unix peer credentials and `holder.auth`. The private 
 | `status` | `status` | pid, size, bytes of output so far, last accepted input, exit |
 | `write` | `done` or `duplicate` | Queue input for the child in arrival order |
 | `resize` | `done` | Terminal size through the master side; the child gets `SIGWINCH` |
-| `terminate` | `done` | Kill every process in the child's session, then exit |
+| `terminate` | `done` or `error` | Confirm the child exit and the end of all observed session processes |
 | `snapshot` | `snapshot` | Recent output with its byte offset |
 | `wait_revision` | `revision` | Compare a holder-local revision and wait for output, resize or exit |
 | `screen` | `screen` | Current rendered VT screen (styled runs, cursor, alt-screen, sequence) |
 | `subscribe` | `snapshot`, then pushed `output` and finally `exited` | Replay from an offset, then follow |
+
+The explicit stop and the normal PTY reaper are serialized. During a partial stop the holder keeps the socket open and withholds the exit notification. A retry observes the same scope without signaling previously recorded PIDs. A complete stop requires a reaped child, no observed survivors and a published receipt. The daemon checks the acknowledgement ID and keeps the reservation while cleanup is incomplete, including across a daemon restart.
+
+The holder replaces `cleanup.json` atomically in its private session directory. This local record carries the session, holder and child identities, observation revision, capability, reaped and surviving PIDs, optional measured memory delta, note and exit. It grants no authority to target processes. The daemon forwards each new observation from its stop request to the governor. An unavailable delta credits zero bytes and is marked in the note. Unchanged retries do not increment the counters. The policy counters are process-local and are not replayed after a daemon crash. Older v1 holders still return `done` without a receipt and supply no cleanup metrics.
 
 Responses echo the request `id`. Pushed `output` and `exited` messages use id `0`. `exited` is sent after the last `output`, and the holder keeps running briefly afterwards so the daemon can read the exit status.
 

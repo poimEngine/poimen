@@ -276,6 +276,18 @@ poimen stop s1
 3. Desde otra terminal, `poimen inspect s1` consulta el estado y `poimen attach s1` recupera la pantalla. `Ctrl-]` sale de la conexión CLI.
 4. Guarda los cambios antes de pulsar `x` en Tasks o ejecutar `poimen stop s1`. Si aparece `stop unconfirmed`, vuelve a consultar el estado antes de dar por terminado el proceso.
 
+### Resolver un cierre incompleto
+
+Si `poimen stop s1` devuelve `cleanup incomplete`, el proceso principal puede haber terminado mientras otros procesos de la sesión siguen vivos. El daemon conserva la reserva y muestra `stopping`. Sustituye `s1` por tu sesión.
+
+1. Ejecuta `poimen inspect s1`. Si el holder responde, `cleanup_status: incomplete` identifica el cierre pendiente y `cleanup_survivors` cuenta los procesos que seguían vivos en la última comprobación. Cero también puede indicar que falta confirmar la salida del proceso principal.
+2. Espera y vuelve a ejecutar `poimen stop s1`. En la TUI abre Tasks con `T` en modo navegación, selecciona la sesión y pulsa `x` de nuevo. El panel se conserva si el cierre no se confirma. El reintento vuelve a observar la sesión sin enviar señales a una lista antigua de PID.
+3. Comprueba el estado con `poimen list` o `poimen inspect s1`. Si sigue pendiente, conserva el directorio privado de la sesión y revisa la disponibilidad del holder y los permisos del directorio. Un `stop unconfirmed` también puede indicar que se perdió la respuesta o que falló la escritura del informe.
+
+El informe `cleanup.json` se guarda en el directorio temporal de la sesión con permisos `0600`. Contiene la última observación de limpieza y puede desaparecer al retirar el directorio. En modo `process_group_limited` un proceso que se independiza puede quedar fuera del seguimiento. Las sesiones abiertas antes de actualizar pueden usar un holder sin informe.
+
+### Mantener la conexión con la terminal
+
 Si la salida supera la velocidad de lectura del cliente, Poimen desconecta ese lector al llenar su cola de 512 KiB. La TUI intenta recuperar la pantalla del panel activo. En la CLI consulta `poimen inspect s1`. Si la sesión sigue en ejecución, vuelve con `poimen attach s1`. El flujo conserva los últimos 64 KiB, por lo que podrías perder salida anterior. Antes de repetir una orden, comprueba si ya se ejecutó.
 
 La TUI y `attach` ajustan el tamaño de la terminal hasta 256 filas, 512 columnas y 32.768 celdas en total. Una pantalla con muchos estilos puede aparecer en texto plano. Si al leerla aparece `FrameTooLarge`, reduce el tamaño del panel y vuelve a entrar.

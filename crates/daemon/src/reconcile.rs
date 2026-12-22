@@ -74,12 +74,14 @@ pub(crate) fn reconcile_sessions(
     for attempt in store.attempts()? {
         let id = attempt.session;
         next_session = next_session.max(id.number().saturating_add(1));
-        let Some(holder) = attempt.holder.filter(|process| !process.gone()) else {
+        let path = dir.join(id.to_string());
+        let Some(holder) = attempt.holder.filter(|process| {
+            !process.gone() || !crate::cleanup::may_retire(&path, id, process.pid, attempt.child)
+        }) else {
             // With no binding the private launch gate was never opened.
             store.release(attempt.uid, None)?;
             continue;
         };
-        let path = dir.join(id.to_string());
         let t = attempt.topology;
         let mut session = Session::new(id, Owner(owner_uid));
         let mut child_pid = None;
@@ -95,11 +97,20 @@ pub(crate) fn reconcile_sessions(
             store.confirm(attempt.uid, &holder, meta.child_pid)?;
             session.apply(Event::Started).expect("starting");
             child_pid = Some(meta.child_pid);
-            if let Some(exit) = status.exit {
+            if crate::cleanup::pending(&path, id, holder.pid, meta.child_pid) {
+                let _ = session.apply(Event::TerminateRequested);
+            } else if let Some(exit) = status.exit {
                 let _ = session.apply(Event::ProcessExited(to_domain_exit(exit)));
                 store.release(attempt.uid, None)?;
             }
             report.adopted.push(id);
+        } else if let Some(child) = attempt.child
+            && holder.gone()
+            && !crate::cleanup::may_retire(&path, id, holder.pid, Some(child))
+        {
+            child_pid = Some(child);
+            let _ = session.apply(Event::Started);
+            let _ = session.apply(Event::TerminateRequested);
         }
         topology.register_adopted(
             PaneLocation {
@@ -190,7 +201,9 @@ pub(crate) fn reconcile_sessions(
         if let Some((hmeta, status)) = verified {
             let mut session = Session::new(id, Owner(owner_uid));
             let _ = session.apply(Event::Started);
-            if let Some(exit) = status.exit {
+            if crate::cleanup::pending(&path, id, hmeta.holder_pid, hmeta.child_pid) {
+                let _ = session.apply(Event::TerminateRequested);
+            } else if let Some(exit) = status.exit {
                 let _ = session.apply(Event::ProcessExited(to_domain_exit(exit)));
             }
             let session_topo = if let Some(t) = hmeta.topology {

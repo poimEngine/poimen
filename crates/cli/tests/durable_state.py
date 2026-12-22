@@ -77,6 +77,47 @@ class Migration(unittest.TestCase):
         finally:
             self.cli("stop", sid)
 
+    def test_explicit_stop_leaves_one_private_cleanup_receipt(self):
+        self.env["POIMEN_DISABLE_CGROUP_SCOPE"] = "1"
+        with self.daemon():
+            self.cli("start", "--", "/bin/sleep", "20")
+            directory = self.runtime / "sessions/s1"
+            meta = json.loads((directory / "meta.json").read_text())
+            self.cli("stop", "s1")
+            path = directory / "cleanup.json"
+            self.assertEqual(path.stat().st_mode & 0o777, 0o600)
+            receipt = json.loads(path.read_text())
+            self.assertEqual(receipt["session"], "s1")
+            self.assertEqual(receipt["holder_pid"], meta["holder_pid"])
+            self.assertEqual(receipt["child_pid"], meta["child_pid"])
+            self.assertEqual(receipt["capability"]["mode"], "process_group_limited")
+            self.assertIn(meta["child_pid"], receipt["reaped_pids"])
+            self.assertEqual(receipt["surviving_pids"], [])
+            self.assertEqual(receipt["revision"], 1)
+            self.assertEqual(receipt["exit"], {"signal": 9})
+            self.rejected_cli("InvalidState", "stop", "s1")
+            self.assertEqual(receipt, json.loads(path.read_text()))
+
+    def test_unpublished_stop_keeps_holder_and_reservation_for_retry(self):
+        with self.daemon():
+            self.cli("start", "--", "/bin/sleep", "20")
+            directory = self.runtime / "sessions/s1"
+            blocked = directory / "cleanup.json.tmp"
+            blocked.mkdir()
+            try:
+                self.rejected_cli("stop unconfirmed", "stop", "s1")
+                # The child has been reaped. The natural exit poll must not
+                # publish that exit or retire the holder during a pending stop.
+                self.assertIn("state: stopping", self.cli("inspect", "s1"))
+                self.assertEqual(self.sql("SELECT state FROM session_attempts"), [("running",)])
+                self.assertTrue((directory / "holder.sock").is_socket())
+                self.assertFalse((directory / "cleanup.json").exists())
+            finally:
+                blocked.rmdir()
+                self.cli("stop", "s1")
+            self.assertEqual(json.loads((directory / "cleanup.json").read_text())["revision"], 1)
+            self.eventually(lambda: self.sql("SELECT state FROM session_attempts") == [("released",)])
+
     def test_empty_topology_survives_kill_and_runtime_loss(self):
         def query(*args):
             return json.loads(self.cli(*args))

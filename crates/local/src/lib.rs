@@ -2,6 +2,7 @@
 //! Local processes with unrestricted access to the owner's files remain trusted.
 
 pub mod cgroup;
+pub mod cleanup;
 pub mod deadline;
 pub mod history;
 mod paste;

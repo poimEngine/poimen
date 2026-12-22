@@ -1,5 +1,6 @@
 //! One holder serves one session over a Unix socket (see `docs/protocol/holder.md`).
 
+mod cleanup;
 mod identity;
 mod input;
 mod subscription;
@@ -97,6 +98,8 @@ struct Shared {
     scope: ProcessScope,
     session: SessionId,
     child_pid: u32,
+    dir: PathBuf,
+    cleanup: Mutex<cleanup::Stop>,
     stop: AtomicBool,
     shutdown: AtomicBool,
 }
@@ -232,6 +235,8 @@ pub fn serve_with_history(
         scope,
         session: cfg.session,
         child_pid,
+        dir: cfg.dir.clone(),
+        cleanup: Mutex::default(),
         stop: AtomicBool::new(false),
         shutdown: AtomicBool::new(false),
     });
@@ -289,6 +294,11 @@ pub fn serve_with_history(
         thread::sleep(Duration::from_millis(25));
         if shared.stop.load(Ordering::SeqCst) {
             break;
+        }
+        // An explicit stop owns the child exit until its whole scope is clear.
+        let cleanup = lock(&shared.cleanup);
+        if cleanup.started() {
+            continue;
         }
         if ended_at.is_none() {
             let status = lock(&shared.pty).try_wait()?;
@@ -489,10 +499,12 @@ fn handle(shared: Arc<Shared>, conn: UnixStream) {
                 }
             }
             HolderRequestBody::Terminate => {
-                terminate_session(&shared);
-                let r = reply(&w, id, HolderResponseBody::Done);
-                // The loop in `serve` sees the child gone and ends after the linger time; stop now instead.
-                shared.stop.store(true, Ordering::SeqCst);
+                let result = cleanup::terminate(&shared);
+                let complete = matches!(result, HolderResponseBody::Done);
+                let r = reply(&w, id, result);
+                if complete {
+                    shared.stop.store(true, Ordering::SeqCst);
+                }
                 if r.is_err() {
                     return;
                 }
@@ -672,13 +684,5 @@ fn status(shared: &Shared) -> HolderResponseBody {
             descendant_count: Some(tel.descendant_count),
             cleanup_capability: Some(tel.capability),
         },
-    }
-}
-
-/// Terminate only the processes attributable to this session's `ProcessScope` and reap the direct child.
-fn terminate_session(shared: &Shared) {
-    let (_outcome, exit) = shared.scope.cleanup(&shared.pty, Duration::from_secs(2));
-    if let Some(e) = exit {
-        record_exit(shared, exit_info(e));
     }
 }

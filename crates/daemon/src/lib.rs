@@ -3,6 +3,7 @@
 mod access;
 pub mod adapters;
 mod admission;
+mod cleanup;
 pub mod controllers;
 mod holder_client;
 mod queue;

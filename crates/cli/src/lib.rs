@@ -685,6 +685,17 @@ fn run_inspect(runtime_dir: &Path, id: SessionId) -> Result<(), String> {
                     None => "unknown",
                 };
                 println!("cleanup_capability: {cleanup}");
+                if let Ok(Some(report)) = poimen_local::cleanup::read(
+                    &session_dir(runtime_dir, info.id),
+                    &info.id.to_string(),
+                    meta.holder_pid,
+                    meta.child_pid,
+                ) && !report.complete()
+                {
+                    println!("cleanup_status: incomplete");
+                    println!("cleanup_survivors: {}", report.surviving_pids.len());
+                    println!("cleanup_retry: poimen stop {}", info.id);
+                }
                 if let Some(h) = status.history {
                     println!("history_lines: {}", h.lines);
                     println!("history_grid_bytes: {}", h.grid_bytes);
