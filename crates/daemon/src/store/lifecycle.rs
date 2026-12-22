@@ -198,6 +198,9 @@ pub(super) fn apply(
                 expected_version,
                 matches!(action, Action::Purge),
             )?;
+            if let Action::Accept(output) = &action {
+                super::evidence::verify_output(tx, workspace, output)?;
+            }
             (run.advance(action).map_err(ResourceError::Lifecycle)?, old)
         }
     };

@@ -1,6 +1,7 @@
 //! Additive, negotiated commands for locally authenticated agents.
 use serde::{Deserialize, Serialize};
 
+pub const EVIDENCE: &str = "agent_evidence_v1";
 pub const COORDINATION: &str = "agent_coordination_v1";
 
 /// Only an operator may supply an initial policy. Children receive the daemon's intersection.
@@ -60,10 +61,36 @@ pub enum Coordination {
         #[serde(default)]
         timeout_ms: u32,
     },
+    /// Submit evidence with SHA-256 of the exact UTF-8 payload (lowercase hex).
+    Submit {
+        target: String,
+        key: String,
+        input_revision: String,
+        /// text, json (object), or table/v1 (timings in ms).
+        format: String,
+        sha256: String,
+        payload: String,
+    },
+    /// Expect verified evidence from one peer and input revision. Wait up to 3000 ms.
+    Expect {
+        target: String,
+        key: String,
+        input_revision: String,
+        /// text, json (object), or table/v1 (timings in ms).
+        format: String,
+        #[serde(default)]
+        timeout_ms: u32,
+    },
     /// Read a result from a specific peer without registering a wait.
     Read { target: String, key: String },
     /// List this agent's dependencies.
     Waits {},
     /// Cancel this agent's pending dependency.
     Cancel { wait_id: String },
+}
+
+impl Coordination {
+    pub fn requires_evidence(&self) -> bool {
+        matches!(self, Self::Submit { .. } | Self::Expect { .. })
+    }
 }

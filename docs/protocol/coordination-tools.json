@@ -1,5 +1,6 @@
 {
   "capability": "agent_coordination_v1",
+  "evidence_capability": "agent_evidence_v1",
   "tools": [
     {
       "description": "Identify the authenticated agent, its workspace and its role.",
@@ -165,6 +166,78 @@
         "type": "object"
       },
       "name": "poimen_wait"
+    },
+    {
+      "description": "Submit evidence with SHA-256 of the exact UTF-8 payload (lowercase hex).",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "format": {
+            "description": "text, json (object), or table/v1 (timings in ms).",
+            "type": "string"
+          },
+          "input_revision": {
+            "type": "string"
+          },
+          "key": {
+            "type": "string"
+          },
+          "payload": {
+            "type": "string"
+          },
+          "sha256": {
+            "type": "string"
+          },
+          "target": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "target",
+          "key",
+          "input_revision",
+          "format",
+          "sha256",
+          "payload"
+        ],
+        "type": "object"
+      },
+      "name": "poimen_submit"
+    },
+    {
+      "description": "Expect verified evidence from one peer and input revision. Wait up to 3000 ms.",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "format": {
+            "description": "text, json (object), or table/v1 (timings in ms).",
+            "type": "string"
+          },
+          "input_revision": {
+            "type": "string"
+          },
+          "key": {
+            "type": "string"
+          },
+          "target": {
+            "type": "string"
+          },
+          "timeout_ms": {
+            "default": 0,
+            "format": "uint32",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "target",
+          "key",
+          "input_revision",
+          "format"
+        ],
+        "type": "object"
+      },
+      "name": "poimen_expect"
     },
     {
       "description": "Read a result from a specific peer without registering a wait.",

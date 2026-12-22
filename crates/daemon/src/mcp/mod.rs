@@ -1,5 +1,7 @@
 //! Shared authenticated coordination service. Only the stdio frontend speaks MCP.
 use super::*;
+use crate::store::evidence::Exchange;
+use poimen_domain::bus::Requirement;
 use poimen_protocol::coordination::Coordination;
 use serde_json::{Value, json};
 use std::time::Instant;
@@ -10,6 +12,7 @@ type Result<T> = std::result::Result<T, ErrorCode>;
 
 fn storage(error: io::Error) -> ErrorCode {
     match error.kind() {
+        io::ErrorKind::InvalidData => ErrorCode::InvalidEvidence,
         io::ErrorKind::AlreadyExists => ErrorCode::IdempotencyConflict,
         io::ErrorKind::InvalidInput => ErrorCode::InvalidRequest,
         _ => ErrorCode::Internal,
@@ -84,7 +87,7 @@ fn execute(
     match action {
         Identity {} => Ok(
             json!({"name":scope.policy.name,"role":scope.policy.role,"workspace":ws.to_string(),
-            "session":session.to_string(),"pane":pane.to_string(),"depth":scope.depth,
+            "session":session.to_string(),"attempt_uid":attempt.to_string(),"pane":pane.to_string(),"depth":scope.depth,
             "can_spawn":scope.policy.can_spawn && scope.depth<MAX_DEPTH,
             "permission_ceiling":scope.policy.permission_ceiling,"read_only":scope.policy.read_only}),
         ),
@@ -182,7 +185,36 @@ fn execute(
             let recipient = peer(&target)?;
             validate_payload(&payload).map_err(|_| ErrorCode::InvalidRequest)?;
             let data = lock(&shared.store)
-                .exchange(pane, recipient, &key, Some(&payload), false)
+                .exchange(pane, recipient, &key, Exchange::Deliver(&payload))
+                .map_err(storage)?;
+            shared.result_ready.notify_all();
+            Ok(data)
+        }
+        Submit {
+            target,
+            key,
+            input_revision,
+            format,
+            sha256,
+            payload,
+        } => {
+            let recipient = peer(&target)?;
+            let spec = Requirement {
+                input_revision: &input_revision,
+                format: &format,
+            };
+            let data = lock(&shared.store)
+                .exchange(
+                    pane,
+                    recipient,
+                    &key,
+                    Exchange::Submit {
+                        spec,
+                        attempt,
+                        payload: &payload,
+                        sha256: &sha256,
+                    },
+                )
                 .map_err(storage)?;
             shared.result_ready.notify_all();
             Ok(data)
@@ -190,40 +222,75 @@ fn execute(
         Read { target, key } => {
             let producer = peer(&target)?;
             lock(&shared.store)
-                .exchange(producer, pane, &key, None, false)
+                .exchange(producer, pane, &key, Exchange::Read)
                 .map_err(storage)
         }
         Wait {
             target,
             key,
             timeout_ms,
+        } => wait(
+            shared,
+            pane,
+            peer(&target)?,
+            &key,
+            timeout_ms,
+            Exchange::Wait,
+        ),
+        Expect {
+            target,
+            key,
+            input_revision,
+            format,
+            timeout_ms,
         } => {
-            if timeout_ms > 3000 {
-                return Err(ErrorCode::InvalidRequest);
-            }
-            let producer = peer(&target)?;
-            let deadline = Instant::now() + Duration::from_millis(timeout_ms.into());
-            let mut store = lock(&shared.store);
-            let mut data = store
-                .exchange(producer, pane, &key, None, true)
-                .map_err(storage)?;
-            while data["wait"]["status"] == "pending" {
-                let left = deadline.saturating_duration_since(Instant::now());
-                if left.is_zero() {
-                    break;
-                }
-                (store, _) = shared
-                    .result_ready
-                    .wait_timeout(store, left)
-                    .unwrap_or_else(|e| e.into_inner());
-                data = store
-                    .exchange(producer, pane, &key, None, false)
-                    .map_err(storage)?;
-            }
-            Ok(data)
+            let spec = Requirement {
+                input_revision: &input_revision,
+                format: &format,
+            };
+            wait(
+                shared,
+                pane,
+                peer(&target)?,
+                &key,
+                timeout_ms,
+                Exchange::Expect(spec),
+            )
         }
         Delegate { name, role, task } => delegate(shared, conn, pane, scope, name, role, task),
     }
+}
+
+fn wait(
+    shared: &Shared,
+    pane: PaneId,
+    producer: PaneId,
+    key: &str,
+    timeout_ms: u32,
+    action: Exchange<'_>,
+) -> Result<Value> {
+    if timeout_ms > 3000 {
+        return Err(ErrorCode::InvalidRequest);
+    }
+    let deadline = Instant::now() + Duration::from_millis(timeout_ms.into());
+    let mut store = lock(&shared.store);
+    let mut data = store
+        .exchange(producer, pane, key, action)
+        .map_err(storage)?;
+    while data["wait"]["status"] == "pending" {
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            break;
+        }
+        (store, _) = shared
+            .result_ready
+            .wait_timeout(store, left)
+            .unwrap_or_else(|e| e.into_inner());
+        data = store
+            .exchange(producer, pane, key, Exchange::Read)
+            .map_err(storage)?;
+    }
+    Ok(data)
 }
 
 fn delegate(

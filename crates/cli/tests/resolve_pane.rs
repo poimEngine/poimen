@@ -59,7 +59,10 @@ fn fixture(
                 &mut stream,
                 &HelloResponse {
                     response,
-                    capabilities: vec![RESOLVE_PANE.into()],
+                    capabilities: vec![
+                        RESOLVE_PANE.into(),
+                        poimen_protocol::coordination::COORDINATION.into(),
+                    ],
                 },
             )
             .unwrap();
@@ -249,6 +252,34 @@ fn legacy_peer_never_receives_unnegotiated_coordination() {
             let mut client = PoimenClient::connect(sock).unwrap();
             let result = client.call(RequestBody::Coordinate {
                 action: poimen_protocol::coordination::Coordination::Identity {},
+            });
+            assert!(matches!(
+                result,
+                Err(SdkError::Daemon {
+                    code: ErrorCode::UnsupportedVersion,
+                    ..
+                })
+            ));
+        },
+        |_| {},
+    );
+}
+
+#[test]
+fn coordination_only_peer_never_receives_evidence_requests() {
+    fixture(
+        true,
+        |sock| {
+            let mut client = PoimenClient::connect(sock).unwrap();
+            assert!(client.supports(poimen_protocol::coordination::COORDINATION));
+            let result = client.call(RequestBody::Coordinate {
+                action: poimen_protocol::coordination::Coordination::Expect {
+                    target: "worker".into(),
+                    key: "test".into(),
+                    input_revision: "r1".into(),
+                    format: "text".into(),
+                    timeout_ms: 0,
+                },
             });
             assert!(matches!(
                 result,

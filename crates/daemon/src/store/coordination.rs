@@ -1,4 +1,5 @@
 //! An agent's scope is published before its holder starts, and survives daemon restart.
+use super::evidence::{Exchange, Route};
 use super::*;
 use poimen_protocol::coordination::AgentPolicy;
 use serde_json::{Value, json};
@@ -132,8 +133,7 @@ impl Store {
         producer: PaneId,
         recipient: PaneId,
         key: &str,
-        publish: Option<&str>,
-        register: bool,
+        action: Exchange<'_>,
     ) -> io::Result<Value> {
         if producer == recipient
             || producer.workspace() != recipient.workspace()
@@ -145,9 +145,20 @@ impl Store {
         let from = producer.to_string();
         let to = recipient.to_string();
         let binding = params![from, to, key];
-        if register || publish.is_some() {
-            tx.execute("INSERT OR IGNORE INTO agent_deliveries(producer,recipient,result_key) VALUES(?1,?2,?3)",binding).map_err(db_err)?;
-        }
+        let register = matches!(action, Exchange::Wait | Exchange::Expect(_));
+        let publish = match &action {
+            Exchange::Deliver(payload) | Exchange::Submit { payload, .. } => Some(*payload),
+            _ => None,
+        };
+        let fresh = (register || publish.is_some())
+            && tx
+                .execute(
+                    "INSERT INTO agent_deliveries(producer,recipient,result_key) VALUES(?1,?2,?3)
+             ON CONFLICT(producer,recipient,result_key) DO NOTHING",
+                    binding,
+                )
+                .map_err(db_err)?
+                == 1;
         let row = tx
             .query_row(
                 "SELECT wait_id,message_id,payload FROM agent_deliveries
@@ -164,6 +175,12 @@ impl Store {
             .optional()
             .map_err(db_err)?;
         let (mut wait_id, mut message_id, mut payload) = row.unwrap_or_default();
+        let route = Route {
+            from: &from,
+            to: &to,
+            key,
+        };
+        let mut evidence = self.check_evidence(&route, &action, fresh, payload.as_deref())?;
         if let Some(text) = publish {
             if let Some(old) = &payload {
                 if old != text {
@@ -188,7 +205,13 @@ impl Store {
             }
         }
         if register && wait_id.is_none() {
-            self.register_wait(recipient.workspace(), recipient, &[producer], key)?;
+            self.insert_wait(
+                recipient.workspace(),
+                recipient,
+                &[producer],
+                key,
+                message_id.is_some(),
+            )?;
             let id = tx.last_insert_rowid() as u64;
             tx.execute(
                 "UPDATE agent_deliveries SET wait_id=?4
@@ -201,6 +224,9 @@ impl Store {
         if let (Some(id), Some(message)) = (wait_id, &message_id)
             && (register || publish.is_some())
         {
+            if let Some(data) = &mut evidence {
+                self.accept_evidence(&route, id, data)?;
+            }
             tx.execute(
                 "UPDATE agent_waits SET status='resolved',outcome=?2
                 WHERE id=?1 AND status='pending'",
@@ -213,8 +239,11 @@ impl Store {
             .transpose()?
             .flatten();
         tx.commit().map_err(db_err)?;
-        Ok(
-            json!({"producer":from,"recipient":to,"key":key,"message_id":message_id,"payload":payload,"wait":wait}),
-        )
+        let mut result = json!({"producer":from,"recipient":to,"key":key,"message_id":message_id,"payload":payload,"wait":wait});
+        if let Some(data) = evidence {
+            result["artifact_ref"] = json!(data.artifact_ref(message_id.as_deref()));
+            result["evidence"] = json!(data);
+        }
+        Ok(result)
     }
 }

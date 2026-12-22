@@ -29,6 +29,7 @@ pub enum RequestOutcome {
 
 pub(crate) mod attempts;
 mod effects;
+pub(crate) mod evidence;
 pub use effects::{Receipt, ResourceCommand};
 mod journal;
 mod lifecycle;
@@ -128,11 +129,38 @@ impl Store {
                  depth INTEGER NOT NULL, cwd TEXT NOT NULL, policy TEXT NOT NULL
              );
              CREATE INDEX IF NOT EXISTS idx_policy_root ON agent_policies(root);
+             CREATE INDEX IF NOT EXISTS idx_policy_attempt ON agent_policies(attempt);
              CREATE TABLE IF NOT EXISTS agent_deliveries (
                  producer TEXT NOT NULL, recipient TEXT NOT NULL, result_key TEXT NOT NULL,
                  wait_id INTEGER UNIQUE REFERENCES agent_waits(id), message_id TEXT, payload TEXT,
                  PRIMARY KEY(producer,recipient,result_key)
              );
+             CREATE UNIQUE INDEX IF NOT EXISTS idx_delivery_message
+                 ON agent_deliveries(message_id) WHERE message_id IS NOT NULL;
+             CREATE TABLE IF NOT EXISTS agent_evidence (
+                 producer TEXT NOT NULL, recipient TEXT NOT NULL, result_key TEXT NOT NULL,
+                 attempt_uid TEXT NOT NULL, input_revision TEXT NOT NULL, format TEXT NOT NULL,
+                 sha256 TEXT, accepted_at_ms INTEGER, acknowledged_at_ms INTEGER,
+                 PRIMARY KEY(producer,recipient,result_key),
+                 FOREIGN KEY(producer,recipient,result_key)
+                     REFERENCES agent_deliveries(producer,recipient,result_key)
+             );
+             -- Older daemons share this database. Never let a plain exchange
+             -- publish unverified bytes or resolve a negotiated dependency.
+             CREATE TRIGGER IF NOT EXISTS guard_evidence_payload
+             BEFORE UPDATE OF payload ON agent_deliveries
+             WHEN EXISTS(SELECT 1 FROM agent_evidence
+                   WHERE producer=OLD.producer AND recipient=OLD.recipient
+                   AND result_key=OLD.result_key AND sha256 IS NULL)
+             BEGIN SELECT RAISE(ABORT,'evidence required'); END;
+             CREATE TRIGGER IF NOT EXISTS guard_evidence_resolution
+             BEFORE UPDATE OF status ON agent_waits WHEN NEW.status='resolved'
+             AND EXISTS(SELECT 1 FROM agent_deliveries d JOIN agent_evidence e
+                   USING(producer,recipient,result_key)
+                   WHERE d.wait_id=NEW.id AND e.accepted_at_ms IS NULL)
+             BEGIN SELECT RAISE(ABORT,'evidence required'); END;
+             CREATE INDEX IF NOT EXISTS idx_pending_waits
+                 ON agent_waits(workspace,waiter_pane) WHERE status='pending';
              CREATE TABLE IF NOT EXISTS agents (
                  workspace     TEXT NOT NULL,
                  name          TEXT NOT NULL,
@@ -562,6 +590,7 @@ impl Store {
 
     /// Record acknowledgement of `message_id` by `pane` (verifying workspace ownership).
     pub fn ack_message(&self, message_id: MessageId, pane: PaneId) -> io::Result<AckResult> {
+        let tx = self.conn.unchecked_transaction().map_err(db_err)?;
         let row: Option<(String, Option<String>, String)> = self
             .conn
             .query_row(
@@ -572,8 +601,24 @@ impl Store {
             .optional()
             .map_err(db_err)?;
 
+        // Keep a receipt even after mailbox retention has evicted this message.
+        let receipt = tx
+            .execute(
+                "UPDATE agent_evidence SET acknowledged_at_ms=COALESCE(acknowledged_at_ms,?1)
+             WHERE (producer,recipient,result_key) IN (
+                SELECT producer,recipient,result_key FROM agent_deliveries
+                WHERE message_id=?2 AND recipient=?3
+             ) AND sha256 IS NOT NULL",
+                params![now_ms() as i64, message_id.to_string(), pane.to_string()],
+            )
+            .map_err(db_err)?;
         let Some((ws_raw, to_raw, acked_json)) = row else {
-            return Ok(AckResult::NotFound);
+            tx.commit().map_err(db_err)?;
+            return Ok(if receipt == 1 {
+                AckResult::Acked
+            } else {
+                AckResult::NotFound
+            });
         };
         let pane_str = pane.to_string();
         if ws_raw != pane.workspace().to_string() {
@@ -597,6 +642,7 @@ impl Store {
                 )
                 .map_err(db_err)?;
         }
+        tx.commit().map_err(db_err)?;
         Ok(AckResult::Acked)
     }
 
@@ -607,10 +653,48 @@ impl Store {
         awaited: &[PaneId],
         reason: &str,
     ) -> io::Result<WaitInfo> {
+        let tx = self.conn.unchecked_transaction().map_err(db_err)?;
+        let wait = self.insert_wait(workspace, waiter, awaited, reason, false)?;
+        tx.commit().map_err(db_err)?;
+        Ok(wait)
+    }
+
+    /// The caller holds the writer transaction. A result already in hand
+    /// resolves in this same transaction and never contributes a blocking edge.
+    fn insert_wait(
+        &self,
+        workspace: WorkspaceId,
+        waiter: PaneId,
+        awaited: &[PaneId],
+        reason: &str,
+        ready: bool,
+    ) -> io::Result<WaitInfo> {
+        poimen_domain::bus::validate_wait_scope(workspace, waiter, awaited)
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
         let ts = now_ms();
         let awaited_strs: Vec<String> = awaited.iter().map(ToString::to_string).collect();
         let awaited_json = serde_json::to_string(&awaited_strs)
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))?;
+        // UNION visits a pane once, including when a legacy database already has a cycle.
+        if !ready
+            && self
+                .conn
+                .query_row(
+                    "WITH RECURSIVE reachable(pane) AS (
+                SELECT value FROM json_each(?1)
+                UNION
+                SELECT edge.value FROM reachable
+                JOIN agent_waits w ON w.workspace=?2 AND w.waiter_pane=reachable.pane
+                JOIN json_each(w.awaited_panes_json) edge
+                WHERE w.status='pending'
+             ) SELECT EXISTS(SELECT 1 FROM reachable WHERE pane=?3)",
+                    params![awaited_json, workspace.to_string(), waiter.to_string()],
+                    |row| row.get::<_, bool>(0),
+                )
+                .map_err(db_err)?
+        {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, "wait cycle"));
+        }
         self.conn
             .execute(
                 "INSERT INTO agent_waits (workspace, waiter_pane, awaited_panes_json, reason, status, outcome, created_at_ms)
