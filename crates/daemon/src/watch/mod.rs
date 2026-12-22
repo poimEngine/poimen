@@ -71,6 +71,8 @@ impl Reader {
             OpenFlags::SQLITE_OPEN_READ_ONLY,
         )
         .map_err(storage)?;
+        db.busy_timeout(crate::store::BUSY_TIMEOUT)
+            .map_err(storage)?;
         db.execute_batch(
             "PRAGMA temp_store=FILE;
             CREATE TEMP TABLE snapshot(uid TEXT PRIMARY KEY,document TEXT NOT NULL) WITHOUT ROWID;

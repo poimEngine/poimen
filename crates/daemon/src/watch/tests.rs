@@ -241,3 +241,18 @@ fn oversized_document_never_advances_the_cursor() {
     assert_eq!(reader.watch(&s, &start).unwrap_err(), Error::TooLarge);
     assert_eq!(reader.list(&s, None).unwrap_err(), Error::TooLarge);
 }
+
+#[test]
+fn each_read_only_watch_connection_uses_the_writer_timeout() {
+    let dir = Fixture::new();
+    let store = dir.open();
+    let timeout = |conn: &Connection| {
+        conn.pragma_query_value(None, "busy_timeout", |row| row.get::<_, u64>(0))
+            .unwrap()
+    };
+    for _ in 0..2 {
+        let reader = store.watch_reader(scope()).unwrap();
+        assert_eq!(timeout(&reader.db), 2500);
+        assert!(reader.db.is_readonly(rusqlite::DatabaseName::Main).unwrap());
+    }
+}

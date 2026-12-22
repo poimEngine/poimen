@@ -1,6 +1,8 @@
 # Lista coherente y seguimiento de recursos
 
-`Store::watch_reader` abre una conexión dedicada al fichero de la instancia. El adaptador debe resolver la identidad autenticada, el origen, el espacio, el selector y la revisión de permisos antes de cada lectura. El [contrato local v2](../protocol/schema/README.md) expone las lecturas mediante `ControlClient` y `poimen control`. Las sesiones y sus terminales conservan v1.
+`Store::watch_reader` abre una conexión de solo lectura al fichero de la instancia. Cada lector y el escritor configuran una espera de 2.500 ms ante bloqueos de SQLite. Esta espera es independiente del plazo de Watch y de la caducidad de la instantánea.
+
+El adaptador debe resolver la identidad autenticada, el origen, el espacio, el selector y la revisión de permisos antes de cada lectura. El [contrato local v2](../protocol/schema/README.md) expone las lecturas mediante `ControlClient` y `poimen control`. Las sesiones y sus terminales conservan v1.
 
 ```mermaid
 sequenceDiagram

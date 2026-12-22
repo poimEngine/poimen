@@ -189,11 +189,11 @@ fn migrate(legacy: &Path, dir: &Path, uid: u32) -> io::Result<()> {
     let flags = OpenFlags::SQLITE_OPEN_NOFOLLOW;
     let guard = Connection::open_with_flags(legacy, flags | OpenFlags::SQLITE_OPEN_READ_WRITE)
         .map_err(db_err)?;
-    guard
-        .execute_batch("PRAGMA busy_timeout=2500; BEGIN IMMEDIATE;")
-        .map_err(db_err)?;
+    guard.busy_timeout(super::BUSY_TIMEOUT).map_err(db_err)?;
+    guard.execute_batch("BEGIN IMMEDIATE;").map_err(db_err)?;
     let source = Connection::open_with_flags(legacy, flags | OpenFlags::SQLITE_OPEN_READ_ONLY)
         .map_err(db_err)?;
+    source.busy_timeout(super::BUSY_TIMEOUT).map_err(db_err)?;
     integrity(&source)?;
     let stage = dir.join("migration");
     ensure_owned_dir(&stage, uid)?;
