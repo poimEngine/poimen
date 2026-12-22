@@ -142,6 +142,7 @@ pub(crate) fn reconcile_sessions(
                 SessionEntry {
                     session,
                     dir: path,
+                    reservation: crate::admission::estimate(poimen_sdk::ResourceRole::Active),
                     child_pid: Some(hmeta.child_pid),
                     holder_pid: Some(hmeta.holder_pid),
                     topology: session_topo,

@@ -46,11 +46,13 @@ pub struct SessionResourceSnapshot {
     pub role: ResourceRole,
     pub has_unsaved_work: bool,
     /// Resident set size summed across attributable processes in this session.
-    pub rss_bytes: u64,
+    pub rss_bytes: Option<u64>,
+    /// Total reservation for this session, including its already observed consumption.
+    pub reservation_bytes: u64,
     /// Authoritative cgroup v2 `memory.current` bytes when delegated cgroups are active.
     pub cgroup_memory_bytes: Option<u64>,
     /// In-memory VT scrollback / ring buffer bytes held by the holder.
-    pub scrollback_bytes: u64,
+    pub scrollback_bytes: Option<u64>,
     /// Number of attributable live descendant processes (including subshells, test runners, etc.).
     pub descendant_count: u32,
     /// Seconds since last input/output activity on this session.
@@ -70,17 +72,28 @@ impl SessionResourceSnapshot {
             session,
             role,
             has_unsaved_work,
-            rss_bytes: status.rss_bytes.unwrap_or(0),
+            rss_bytes: status.rss_bytes,
+            reservation_bytes: 0,
             cgroup_memory_bytes: status.cgroup_memory_bytes,
-            scrollback_bytes: status.scrollback_bytes.unwrap_or(0),
+            scrollback_bytes: status.scrollback_bytes,
             descendant_count: status.descendant_count.unwrap_or(0),
             idle_secs,
         }
     }
 
     /// Effective attributed memory in bytes (preferring authoritative cgroup accounting when available).
-    pub fn effective_memory_bytes(&self) -> u64 {
-        self.cgroup_memory_bytes.unwrap_or(self.rss_bytes)
+    pub fn effective_memory_bytes(&self) -> Option<u64> {
+        self.cgroup_memory_bytes.or(self.rss_bytes)
+    }
+
+    /// Charge the larger of measured usage and the reservation, never both.
+    /// A pending launch can have a reservation before it has any processes.
+    pub fn committed_bytes(&self) -> Option<u64> {
+        match self.effective_memory_bytes() {
+            Some(used) => Some(used.max(self.reservation_bytes)),
+            None if self.reservation_bytes > 0 => Some(self.reservation_bytes),
+            None => None,
+        }
     }
 }
 
@@ -98,6 +111,51 @@ pub struct HostMemorySnapshot {
 pub struct AdmissionRequest {
     pub role: ResourceRole,
     pub estimated_bytes: u64,
+}
+
+impl AdmissionRequest {
+    /// Minimum free memory after the launch. The daemon enforces these floors
+    /// even if a custom governor would otherwise accept the request.
+    pub fn headroom_bytes(&self) -> u64 {
+        (if self.role == ResourceRole::Lead {
+            128
+        } else {
+            256
+        }) << 20
+    }
+
+    /// Available memory is already net of outstanding reservations.
+    pub fn capacity_error(
+        &self,
+        host: &HostMemorySnapshot,
+        sessions: &[SessionResourceSnapshot],
+    ) -> Option<&'static str> {
+        if host.budget_bytes == 0 || host.total_bytes == 0 {
+            return Some("missing budget");
+        }
+        let ceiling = if self.role == ResourceRole::Lead {
+            host.budget_bytes
+        } else {
+            // Reserve at least 15% for coordination, rounding down to bytes.
+            ((host.budget_bytes as u128 * 85) / 100) as u64
+        };
+        let Some(projected) = sessions.iter().try_fold(self.estimated_bytes, |sum, s| {
+            sum.checked_add(s.committed_bytes()?)
+        }) else {
+            return Some("memory unknown");
+        };
+        if projected > ceiling {
+            return Some("budget");
+        }
+        if self
+            .estimated_bytes
+            .checked_add(self.headroom_bytes())
+            .is_none_or(|needed| needed > host.available_bytes)
+        {
+            return Some("host headroom");
+        }
+        None
+    }
 }
 
 /// Decision returned by `ResourceGovernor::admit`.
@@ -164,7 +222,7 @@ pub trait ResourceGovernor: Send + Sync {
 
 /// Default open-source community governor shipped in `poimEngine/poimen`.
 ///
-/// Enforces a simple session count cap without aggressive reclamation; advanced RAM policies live
+/// Enforces a session count cap and minimum memory margins without aggressive reclamation; advanced RAM policies live
 /// in external implementations such as `poimen-lowmem`.
 #[derive(Debug, Clone)]
 pub struct CommunityGovernor {
@@ -184,11 +242,15 @@ impl ResourceGovernor for CommunityGovernor {
 
     fn admit(
         &self,
-        _req: &AdmissionRequest,
-        _host: &HostMemorySnapshot,
+        req: &AdmissionRequest,
+        host: &HostMemorySnapshot,
         sessions: &[SessionResourceSnapshot],
     ) -> AdmissionDecision {
-        if sessions.len() >= self.max_concurrent {
+        if let Some(detail) = req.capacity_error(host, sessions) {
+            AdmissionDecision::Queue {
+                reason: format!("queued: resource_capacity ({detail})"),
+            }
+        } else if sessions.len() >= self.max_concurrent {
             AdmissionDecision::Queue {
                 reason: format!(
                     "queued: resource_capacity (max_concurrent={})",

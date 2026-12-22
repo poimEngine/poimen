@@ -116,7 +116,7 @@ while not stop:
                 rc = proc.poll()
                 ex = None if rc is None else ({"signal": -rc} if rc < 0 else {"code": rc})
                 write_frame(conn, {"id": rid, "type": "status", "status": {
-                    "child_pid": proc.pid, "rows": 24, "cols": 80,
+                    "child_pid": proc.pid, "rows": 24, "cols": 80, "rss_bytes": 1048576,
                     "output_offset": 0, "last_input_seq": 0, "exit": ex,
                 }})
             elif t == "terminate":

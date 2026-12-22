@@ -50,6 +50,7 @@ pub struct Config {
 #[derive(Debug)]
 pub(crate) struct SessionEntry {
     pub(crate) session: Session,
+    pub(crate) reservation: AdmissionRequest,
     pub(crate) dir: PathBuf,
     pub(crate) child_pid: Option<u32>,
     pub(crate) holder_pid: Option<u32>,
@@ -85,6 +86,7 @@ struct Shared {
     store: Mutex<Store>,
     children: Mutex<Vec<std::process::Child>>,
     next_client: AtomicU64,
+    admission: Mutex<()>,
     governor: Box<dyn ResourceGovernor>,
 }
 
@@ -147,6 +149,7 @@ pub fn serve_until_with_governor(
         store: Mutex::new(store),
         children: Mutex::default(),
         next_client: AtomicU64::new(1),
+        admission: Mutex::default(),
         governor,
     });
 
@@ -447,6 +450,38 @@ fn handle_create(
         }
     }
 
+    let reservation = crate::admission::request(extra_env.get("POIMEN_ROLE").map(String::as_str));
+    let deadline = std::time::Instant::now() + Duration::from_millis(750);
+    let permit = loop {
+        // Serialize measurements through reservation insertion. Never retain
+        // the registry over a holder RPC, a capacity wait or process launch.
+        let permit = lock(&shared.admission);
+        let candidates = lock(&shared.registry)
+            .sessions
+            .iter()
+            .filter(|(_, e)| !e.session.state().is_final())
+            .map(|(&id, e)| crate::admission::Candidate {
+                id,
+                reservation: e.reservation.clone(),
+                holder: e
+                    .holder_pid
+                    .zip(e.child_pid)
+                    .map(|(h, c)| (e.dir.clone(), h, c)),
+            })
+            .collect();
+        match crate::admission::decide(shared.governor.as_ref(), &reservation, candidates) {
+            AdmissionDecision::Allow => break permit,
+            AdmissionDecision::Deny { reason } => return err(ErrorCode::ResourceDenied, reason),
+            AdmissionDecision::Queue { reason } => {
+                drop(permit);
+                let _ = shared.refresh.try_send(());
+                if std::time::Instant::now() >= deadline {
+                    return err(ErrorCode::ResourceCapacity, reason);
+                }
+                thread::sleep(Duration::from_millis(100));
+            }
+        }
+    };
     let (id, dir, ctx) = {
         let mut reg = lock(&shared.registry);
         let id = SessionId::new(reg.next_id);
@@ -492,6 +527,7 @@ fn handle_create(
             id,
             SessionEntry {
                 session: Session::new(id, Owner(shared.cfg.owner_uid)),
+                reservation,
                 dir: dir.clone(),
                 child_pid: None,
                 holder_pid: None,
@@ -501,6 +537,7 @@ fn handle_create(
         (id, dir, ctx)
     };
 
+    drop(permit);
     match spawn_holder(
         &shared.children,
         &shared.cfg.holder_program,

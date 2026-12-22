@@ -103,3 +103,15 @@ session. The daemon keeps the previous state until it receives an exit
 status or confirms that the holder process is gone. Loss of the holder
 without a child exit status is reported as `failed`. An unacknowledged
 `stop` reports an error and leaves the session available for reconciliation.
+
+### Capacity when creating a session
+
+All clients use `create`. The daemon checks its live governor before it
+allocates a pane, writes a receipt or starts a process. A successful
+decision installs a reservation under the same admission lock. Capacity
+waits release this lock and the registry. The daemon rechecks for about
+750 ms plus sampling and scheduling time. A `resource_capacity` error
+ends the call without scheduling future work. Retry after releasing memory.
+A `resource_denied` error is an explicit refusal. The request shape and
+success reply are unchanged. Clients with exhaustive error enums must
+update before they can decode these two new v1 errors.

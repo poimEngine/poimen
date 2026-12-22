@@ -477,9 +477,17 @@ poimen policy 64 1024
 poimen policy 2048 1024
 ```
 
-Los dos números representan la estimación de RAM de un worker y el presupuesto, en MiB. Si los omites se utilizan 64 y 1024. El daemon evalúa una máquina vacía simulada con esa memoria total y disponible. `probe.decision` puede ser `allow`, `queue` o `deny`. La compilación comunitaria comprueba la cantidad de sesiones y permite ambos ejemplos en la máquina vacía.
+Los dos números representan la estimación de RAM de un worker y el presupuesto, en MiB. Si los omites se utilizan 64 y 1024. El daemon evalúa una máquina vacía simulada con esa memoria total y disponible. `probe.decision` puede ser `allow`, `queue` o `deny`. El ejemplo de 64 MiB devuelve `allow` y el de 2048 MiB devuelve `queue` en la edición comunitaria.
 
-La consulta deja intactas las sesiones y las reservas. La aplicación del presupuesto a todos los lanzamientos se aborda en P04. Si las políticas difieren, comprueba la ruta del ejecutable y el runtime al que apunta el cliente. Un daemon anterior a esta extensión puede rechazar la consulta. La CLI devuelve 1 al fallar la conexión o la consulta y 2 ante argumentos inválidos.
+La consulta deja intactas las sesiones y las reservas. Si las políticas difieren, comprueba la ruta del ejecutable y el runtime al que apunta el cliente. Un daemon anterior a esta extensión puede rechazar la consulta. La CLI devuelve 1 al fallar la conexión o la consulta y 2 ante argumentos inválidos.
+
+### Presupuesto para abrir terminales
+
+La CLI, la TUI y los agentes piden cada nueva sesión al daemon local. En Linux el daemon calcula un presupuesto del 70 % de la RAM total o del límite de cgroup v2 más bajo, el que sea menor. Puedes reducirlo al iniciar el daemon, por ejemplo con `POIMEN_MEMORY_BUDGET_MIB=2048 poimen daemon`. Un valor inválido, cero o la falta de una medición fiable deja las sesiones actuales disponibles y pausa los nuevos arranques.
+
+Poimen reserva un 15 % para coordinación. Estima 256 MiB para Lead, 128 para Active y Worker y 64 para Idle. Tras el arranque previsto deben quedar disponibles 128 MiB para Lead y 256 MiB para las demás clases. La reserva cuenta solo en la parte que el proceso aún no ha consumido. Este cálculo decide cuándo arrancar, sin imponer un tope de memoria a procesos que ya están en ejecución.
+
+Si recibes `queued: resource_capacity`, el daemon ya ha reintentado brevemente y la solicitud terminó sin crear otra terminal. Cierra una sesión que ya no uses o libera memoria y vuelve a intentarlo. El daemon no conserva el comando para ejecutarlo más tarde. `resource_denied` indica una negativa explícita de la política.
 
 [Acceso local, propietarios y enlaces simbólicos](acceso-local.md)
 

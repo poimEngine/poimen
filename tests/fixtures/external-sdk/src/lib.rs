@@ -36,7 +36,9 @@ impl ResourceGovernor for BudgetGovernor {
         host: &HostMemorySnapshot,
         sessions: &[SessionResourceSnapshot],
     ) -> AdmissionDecision {
-        let used: u64 = sessions.iter().map(|s| s.effective_memory_bytes()).sum();
+        let Some(used) = sessions.iter().try_fold(0u64, |sum, s| sum.checked_add(s.committed_bytes()?)) else {
+            return AdmissionDecision::Queue { reason: "memory unknown".into() };
+        };
         if used.saturating_add(req.estimated_bytes) > host.budget_bytes {
             AdmissionDecision::Queue {
                 reason: "queued: resource_capacity".to_string(),
@@ -51,13 +53,15 @@ impl ResourceGovernor for BudgetGovernor {
         host: &HostMemorySnapshot,
         sessions: &[SessionResourceSnapshot],
     ) -> Vec<ReclaimAction> {
-        let used: u64 = sessions.iter().map(|s| s.effective_memory_bytes()).sum();
+        let Some(used) = sessions.iter().try_fold(0u64, |sum, s| sum.checked_add(s.effective_memory_bytes()?)) else {
+            return Vec::new();
+        };
         if used <= host.budget_bytes {
             return Vec::new();
         }
         sessions
             .iter()
-            .filter(|s| s.role == ResourceRole::Idle && !s.has_unsaved_work && s.scrollback_bytes > 0)
+            .filter(|s| s.role == ResourceRole::Idle && !s.has_unsaved_work && s.scrollback_bytes.is_some_and(|n| n > 0))
             .map(|s| ReclaimAction::SpillScrollbackToDisk {
                 session: s.session,
                 reason: "host over budget".to_string(),
@@ -92,9 +96,10 @@ mod tests {
             session: SessionId::new(1),
             role: ResourceRole::Idle,
             has_unsaved_work: false,
-            rss_bytes: 180 * 1024 * 1024,
+            rss_bytes: Some(180 * 1024 * 1024),
+            reservation_bytes: 0,
             cgroup_memory_bytes: Some(180 * 1024 * 1024),
-            scrollback_bytes: 12 * 1024 * 1024,
+            scrollback_bytes: Some(12 * 1024 * 1024),
             descendant_count: 1,
             idle_secs: 600,
         };

@@ -348,6 +348,10 @@ pub enum ErrorCode {
     InvalidState,
     /// An interrupted create request could not be unambiguously reconciled after a daemon restart.
     AmbiguousRecovery,
+    /// No session was allocated. The client may retry after capacity changes.
+    ResourceCapacity,
+    /// Explicit refusal by the daemon governor.
+    ResourceDenied,
     Internal,
 }
 

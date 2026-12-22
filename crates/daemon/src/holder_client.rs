@@ -97,9 +97,17 @@ fn connect_and_hello(
     session_dir: &Path,
     expected_session: SessionId,
 ) -> io::Result<(UnixStream, u32)> {
+    hello_with_timeout(session_dir, expected_session, Duration::from_secs(5))
+}
+
+fn hello_with_timeout(
+    session_dir: &Path,
+    expected_session: SessionId,
+    timeout: Duration,
+) -> io::Result<(UnixStream, u32)> {
     let mut stream = UnixStream::connect(session_dir.join("holder.sock"))?;
-    stream.set_read_timeout(Some(Duration::from_secs(5)))?;
-    stream.set_write_timeout(Some(Duration::from_secs(5)))?;
+    stream.set_read_timeout(Some(timeout))?;
+    stream.set_write_timeout(Some(timeout))?;
     write_request(
         &mut stream,
         &HolderRequest {
@@ -180,7 +188,22 @@ pub fn probe_holder(
 }
 
 pub fn query_status(session_dir: &Path, session: SessionId) -> io::Result<HolderStatus> {
-    let (mut stream, _) = connect_and_hello(session_dir, session)?;
+    status_with_timeout(session_dir, session, Duration::from_secs(5))
+}
+
+pub(crate) fn query_for_admission(
+    session_dir: &Path,
+    session: SessionId,
+) -> io::Result<HolderStatus> {
+    status_with_timeout(session_dir, session, Duration::from_millis(150))
+}
+
+fn status_with_timeout(
+    session_dir: &Path,
+    session: SessionId,
+    timeout: Duration,
+) -> io::Result<HolderStatus> {
+    let (mut stream, _) = hello_with_timeout(session_dir, session, timeout)?;
     write_request(
         &mut stream,
         &HolderRequest {

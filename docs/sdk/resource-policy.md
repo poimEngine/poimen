@@ -18,3 +18,26 @@
 ## Single-executable composition
 
 Pass a boxed `ResourceGovernor` to `poimen_cli::main_with_governor` at the executable entry point. This keeps argument handling, exit codes and all modes in the same CLI. The daemon owns the injected implementation for its entire lifetime. Existing callers of `run_cli`, `serve` and `serve_until` retain the community default. Use [the v1 policy probe](../protocol/local.md#optional-v1-policy-probe) to check which implementation the daemon is running. Ensure the application and governor resolve one identical `poimen-sdk` package ID in `cargo metadata --locked --format-version 1`.
+
+## Live launch accounting
+
+`SessionResourceSnapshot` exposes `rss_bytes` and `scrollback_bytes` as
+`Option<u64>`. `effective_memory_bytes()` returns the delegated cgroup
+reading or the RSS, preserving missing observations. `reservation_bytes`
+is the total estimate. `committed_bytes()` charges the larger of measured
+and reserved bytes. The daemon requires a reading from running sessions.
+Only starting sessions can be represented by a reservation alone.
+
+For each create the daemon accounts for its own RSS and that of the
+holders separately. It subtracts still unconsumed reservations from
+available RAM. The SDK's `AdmissionRequest::capacity_error` applies the
+minimum margins even when a custom policy would allow the request. A
+policy can add stricter limits. The daemon resolves role names against
+user configuration. Plain shells and adopted sessions use Active,
+unrecognized role names use Worker. The current live sampler requires
+Linux procfs and checks visible cgroup v2 ancestors. If it cannot measure
+capacity, creation waits and returns `resource_capacity`.
+
+The synthetic `policy` probe has no live sessions or infrastructure costs.
+See [the wire contract](../protocol/local.md#capacity-when-creating-a-session)
+for retry and compatibility details.
