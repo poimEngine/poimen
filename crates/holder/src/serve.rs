@@ -208,6 +208,13 @@ fn serve_with_publisher(
     }
     let mut metadata = poimen_local::RuntimeFile::create(cfg.dir.join("meta.json.tmp"))?;
 
+    // Keep double-forked descendants attached to this holder's lineage so
+    // `setsid()` + reparenting cannot escape pane/holder confinement.
+    #[cfg(target_os = "linux")]
+    unsafe {
+        let _ = libc::prctl(libc::PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0);
+    }
+
     let (pty, mut reader, input) = Pty::spawn_with_context_and_env(
         &cfg.program,
         &cfg.args,

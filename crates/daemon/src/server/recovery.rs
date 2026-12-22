@@ -141,6 +141,7 @@ fn reconcile(weak: &Weak<Shared>, id: SessionId, uid: Uuid) -> io::Result<()> {
         lock(&shared.store).confirm(uid, &holder, meta.child_pid)?;
         let _ = entry.session.apply(Event::Started);
         entry.child_pid = Some(meta.child_pid);
+        entry.child_birth = poimen_local::process_birth(meta.child_pid).ok();
         if stopping {
             let _ = entry.session.apply(Event::TerminateRequested);
         } else if let Some(exit) = status.exit {

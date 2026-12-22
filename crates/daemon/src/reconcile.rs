@@ -85,6 +85,7 @@ pub(crate) fn reconcile_sessions(
         let t = attempt.topology;
         let mut session = Session::new(id, Owner(owner_uid));
         let mut child_pid = None;
+        let mut child_birth = None;
         if is_owned_regular_or_socket(&path, owner_uid)
             && is_owned_regular_or_socket(&path.join("meta.json"), owner_uid)
             && is_owned_regular_or_socket(&path.join("holder.sock"), owner_uid)
@@ -97,6 +98,7 @@ pub(crate) fn reconcile_sessions(
             store.confirm(attempt.uid, &holder, meta.child_pid)?;
             session.apply(Event::Started).expect("starting");
             child_pid = Some(meta.child_pid);
+            child_birth = poimen_local::process_birth(meta.child_pid).ok();
             if crate::cleanup::pending(&path, id, holder.pid, meta.child_pid) {
                 let _ = session.apply(Event::TerminateRequested);
             } else if let Some(exit) = status.exit {
@@ -109,6 +111,7 @@ pub(crate) fn reconcile_sessions(
             && !crate::cleanup::may_retire(&path, id, holder.pid, Some(child))
         {
             child_pid = Some(child);
+            child_birth = poimen_local::process_birth(child).ok();
             let _ = session.apply(Event::Started);
             let _ = session.apply(Event::TerminateRequested);
         }
@@ -128,6 +131,7 @@ pub(crate) fn reconcile_sessions(
                 reservation: attempt.reservation,
                 attempt: Some(attempt.uid),
                 child_pid,
+                child_birth,
                 holder: Some(holder),
                 topology: Some(t),
             },
@@ -227,6 +231,7 @@ pub(crate) fn reconcile_sessions(
                     dir: path,
                     reservation: crate::admission::estimate(poimen_sdk::ResourceRole::Active),
                     child_pid: Some(hmeta.child_pid),
+                    child_birth: poimen_local::process_birth(hmeta.child_pid).ok(),
                     attempt: None,
                     holder: Some(Process {
                         pid: hmeta.holder_pid,

@@ -86,12 +86,17 @@ fn resolve(groups: &[u8], mounts: &[u8]) -> io::Result<Option<CgroupV2>> {
         return Ok(None);
     };
     let member = absolute(raw.to_vec())?;
-    let mut result = None;
+    let mut best: Option<(usize, CgroupV2)> = None;
     for line in mounts.split(|b| *b == b'\n') {
-        if !line.windows(11).any(|s| s == b" - cgroup2 ") {
+        let Some(sep) = line.windows(3).position(|s| s == b" - ") else {
+            continue;
+        };
+        let left = &line[..sep];
+        let right = &line[sep + 3..];
+        if right.split(|b| *b == b' ').next() != Some(b"cgroup2") {
             continue;
         }
-        let mut fields = line.split(|b| *b == b' ').skip(3);
+        let mut fields = left.split(|b| *b == b' ').skip(3);
         let root = decode(fields.next().unwrap_or_default())?;
         let Ok(relative) = member.strip_prefix(&root) else {
             continue;
@@ -102,10 +107,15 @@ fn resolve(groups: &[u8], mounts: &[u8]) -> io::Result<Option<CgroupV2>> {
         if root == Path::new("/") {
             return Ok(Some(CgroupV2 { mount, dir }));
         }
-        result = Some(CgroupV2 { mount, dir });
+        let depth = root.components().count();
+        if best
+            .as_ref()
+            .is_none_or(|(best_depth, _)| depth < *best_depth)
+        {
+            best = Some((depth, CgroupV2 { mount, dir }));
+        }
     }
-    result
-        .map(Some)
+    best.map(|(_, cg)| Some(cg))
         .ok_or_else(|| io::Error::other("unified hierarchy is not visible"))
 }
 
@@ -147,5 +157,18 @@ mod tests {
             [Path::new("/run/unified")]
         );
         assert!(resolve(b"0::/missing", b"").is_err());
+    }
+
+    #[test]
+    fn prefers_shallowest_bind_mount_over_later_narrower_mount() {
+        let mounts = b"11 2 0:8 /user.slice /run/broad rw - cgroup2 none rw\n\
+12 2 0:8 /user.slice/user-1000.slice /run/narrow rw - cgroup2 none rw\n";
+        let cg = resolve(b"0::/user.slice/user-1000.slice/session\n", mounts)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            cg.directory(),
+            Path::new("/run/broad/user-1000.slice/session")
+        );
     }
 }
