@@ -1,0 +1,257 @@
+#!/usr/bin/env python3
+"""Exercise the actual daemon, capacity gate, PTYs and v2 client offline."""
+from contextlib import closing
+import json
+import os
+from pathlib import Path
+import sqlite3
+import subprocess as sp
+import sys
+import tempfile
+import time
+import unittest
+
+BINARY = os.path.abspath(sys.argv.pop())
+FLOW = Path(__file__).resolve().parents[1] / "fixtures/flows/review.toml"
+RID = "01990502-0000-7000-8000-000000000033"
+# A process with a real pane, no network and no model. Gate publication and
+# exit separately. The test only reads SQLite, never injects a result there.
+PROVIDER = r"""#!/usr/bin/env python3
+import json, os, subprocess as sp, time
+from pathlib import Path
+home = Path(os.environ["HOME"])
+bundle = Path(os.environ["POIMEN_SKILLS_DIR"])
+job = json.loads((bundle/"FLOW.json").read_text())
+node = job["node"]
+def call(*args, data="", ok=True):
+    result = sp.run([os.environ["TEST_BINARY"],"pattern",*args],input=data,text=True,capture_output=True,timeout=8)
+    if ok != (result.returncode == 0):
+        raise RuntimeError([args,result.stderr,result.stdout])
+    return json.loads(result.stdout if ok else result.stderr)
+def wait(name):
+    for _ in range(1200):
+        if (home/name).exists():
+            return
+        time.sleep(.025)
+    raise RuntimeError(name)
+try:
+    with (home/(node+".pids")).open("a") as out:
+        print(os.getpid(), file=out)
+    (home/(node+".json")).write_text(json.dumps(dict(job,directory=bundle.name)))
+    if (home/"ask").exists():
+        for i in [1,1,2,3]:
+            call("consult","ref-"+str(i),"--request-id",f"01990502-0000-7000-8000-0000000000{i:02}")
+        call("consult","fourth",ok=False)
+        (home/"limited").touch()
+        wait("exit")
+    if (home/"missing").exists():
+        raise SystemExit(0)
+    wait(node+".go")
+    # Data in a different bundle never grants the right to publish as a peer.
+    if node=="checks" and (home/"patch.json").exists():
+        other=json.loads((home/"patch.json").read_text())
+        old=os.environ["POIMEN_SKILLS_DIR"]
+        os.environ["POIMEN_SKILLS_DIR"]=str(bundle.parent/other["directory"])
+        try:
+            denied=call("submit",data="stolen",ok=False)
+            assert denied["error"]["code"]=="stale_attempt", denied
+        finally:
+            os.environ["POIMEN_SKILLS_DIR"]=old
+    call("cancel","w1",job["run_uid"],ok=False)
+    if job["format"]=="json":
+        call("submit",data="not valid",ok=False)
+    value = json.dumps({"node":node,"inputs":sorted(job["inputs"])}) if job["format"]=="json" else "actual patch"
+    first=call("submit",data=value)
+    assert first==call("submit",data=value)
+    call("submit",data="{}",ok=False)
+    (home/(node+".sent")).touch()
+    wait(node+".exit")
+except Exception as e:
+    (home/"failed").write_text(repr(e))
+    raise
+"""
+
+
+class Managed(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory(dir="/tmp", prefix="pm-")
+        self.addCleanup(tmp.cleanup)
+        home = self.home = Path(tmp.name)
+        self.env = dict(HOME=str(home), PATH=str(home)+":"+os.defpath,
+                        XDG_STATE_HOME=str(home/"data"), XDG_RUNTIME_DIR=str(home/"run"),
+                        XDG_CONFIG_HOME=str(home/"config"), TEST_BINARY=BINARY,
+                        POIMEN_MEMORY_BUDGET_MIB="2048", POIMEN_ADMISSION_LOG="1")
+        self.db = home/"data/poimen/state.db"
+        self.cfg = home/"config/poimen/config.toml"
+        self.cfg.parent.mkdir(parents=True, mode=0o700)
+        self.configure("claude")
+        fixture = home/"claude"
+        fixture.write_text(PROVIDER)
+        fixture.chmod(0o700)
+        self.daemon = None
+        self.addCleanup(self.cleanup)
+        self.boot()
+        self.assertEqual(self.cli("workspace","new")["workspace"], "w1")
+
+    def configure(self, provider):
+        self.cfg.write_text("schema_version=1\n"+"".join(
+            f'[roles.{role}]\nvendor="{provider}"\nworktree=false\nfallback=[]\n'
+            for role in ["brain","coder","tester","reviewer"]))
+        self.cfg.chmod(0o600)
+
+    def cli(self, *args, ok=True):
+        p = sp.run([BINARY,*args], cwd=self.home, env=self.env, text=True, capture_output=True, timeout=10)
+        self.assertEqual(p.returncode == 0, ok, (args,p.stdout,p.stderr))
+        return json.loads(p.stdout if ok else p.stderr)
+
+    def rows(self, sql):
+        with closing(sqlite3.connect(self.db,timeout=1)) as db:
+            return db.execute(sql).fetchall()
+
+    def until(self, condition, seconds=24):
+        end = time.monotonic()+seconds
+        while time.monotonic()<end:
+            if (self.home/"failed").exists():
+                self.fail((self.home/"failed").read_text())
+            if condition():
+                return
+            time.sleep(.05)
+        self.fail(((self.home/"daemon.log").read_text()[-900:],
+                   self.rows("SELECT kind,phase,name FROM resources"),
+                   self.rows("SELECT session_id,state FROM session_attempts")))
+
+    def boot(self):
+        if self.daemon is not None:
+            self.daemon.kill()
+            self.daemon.wait(timeout=5)
+        with (self.home/"daemon.log").open("a") as log:
+            self.daemon=sp.Popen([BINARY,"daemon"], cwd=self.home,env=self.env,stdout=log,stderr=log)
+        self.until(lambda: sp.run([BINARY,"list"],env=self.env,capture_output=True,timeout=5).returncode==0)
+
+    def cleanup(self):
+        if self.daemon is None:
+            return
+        try:
+            if self.daemon.poll() is None and self.db.exists():
+                for (n,) in self.rows("SELECT session_id FROM session_attempts WHERE state='running'"):
+                    sp.run([BINARY,"stop",f"s{n}"],env=self.env,capture_output=True,timeout=8)
+        finally:
+            self.daemon.kill()
+            self.daemon.wait(timeout=5)
+
+    def launch(self,goal="Revisar el cambio",ok=True):
+        return self.cli("pattern","start",str(FLOW),"--workspace","w1","--revision","abc",
+                        "--request-id",RID,"--",goal,ok=ok)
+
+    def phase(self):
+        return self.cli("pattern","status","w1",RID)["phase"]
+
+    def touch(self,*names):
+        for name in names:
+            (self.home/name).touch()
+
+    def test_simulator_finishes_without_network(self):
+        self.configure("simulator")
+        self.assertEqual(self.launch()["uid"], RID)
+        self.until(lambda:self.phase()=="done")
+        value=self.cli("pattern","output","w1",RID,"review")
+        self.assertEqual(json.loads(value["payload"])["inputs"],["code","tests"])
+        self.assertEqual(self.rows("SELECT count(*) FROM session_attempts WHERE state='released'"),[(4,)])
+
+    def test_interrupt_first_child_before_it_submits(self):
+        self.launch()
+        # The provider can be visible before the daemon confirms its PID.
+        # Interrupt at that boundary, without waiting for a running receipt.
+        started = self.home/"plan.pids"
+        deadline = time.monotonic()+12
+        while not started.exists():
+            self.assertLess(time.monotonic(),deadline)
+            time.sleep(.002)
+        self.boot()
+        self.until(lambda:self.rows("SELECT state FROM session_attempts")==[("running",)])
+        pid, = started.read_text().splitlines()
+        self.assertEqual(self.rows("SELECT child_pid FROM session_attempts"),[(int(pid),)])
+        self.assertEqual(self.launch()["uid"],RID)
+        self.cli("pattern","cancel","w1",RID)
+        self.until(lambda:self.phase()=="cancelled")
+        self.assertEqual(started.read_text().splitlines(),[pid])
+
+    def test_capacity_restart_and_changed_role(self):
+        self.env["POIMEN_MEMORY_BUDGET_MIB"]="0"
+        self.boot()
+        self.launch()
+        self.until(lambda:self.cli("pattern","status","w1",RID)["reason"]=="capacity")
+        attempts=self.rows("SELECT uid FROM resources WHERE kind='Attempt'")
+        self.assertEqual(len(attempts),1)
+        self.assertFalse(self.rows("SELECT 1 FROM session_attempts"))
+        self.env["POIMEN_MEMORY_BUDGET_MIB"]="2048"
+        self.configure("simulator")
+        self.boot()
+        self.until(lambda:self.cli("pattern","status","w1",RID)["reason"]=="operator")
+        self.assertFalse(self.rows("SELECT 1 FROM session_attempts"))
+        self.configure("claude")
+        self.cli("pattern","resume","w1",RID)
+        self.until(lambda:(self.home/"plan.json").exists())
+        self.assertEqual(self.rows("SELECT attempt_uid FROM session_attempts"),attempts)
+        self.cli("pattern","cancel","w1",RID)
+        self.until(lambda:self.phase()=="cancelled")
+
+    def test_crash_replay_and_join(self):
+        receipt=self.launch()
+        self.assertEqual(receipt["uid"],RID)
+        self.touch("plan.go","plan.exit")
+        self.until(lambda:all((self.home/(n+".json")).exists() for n in ["checks","patch"]))
+        self.until(lambda:self.rows("SELECT count(*) FROM session_attempts WHERE state='running'")==[(2,)])
+        before=self.rows("SELECT attempt_uid,child_pid FROM session_attempts WHERE state='running' ORDER BY 1")
+        self.assertEqual(len(before),2)
+        self.boot()
+        self.assertEqual(self.launch(),receipt)
+        self.assertEqual(self.launch("different",ok=False)["error"]["code"],"idempotency_conflict")
+        self.assertEqual(before,self.rows("SELECT attempt_uid,child_pid FROM session_attempts WHERE state='running' ORDER BY 1"))
+        self.touch("checks.go","patch.go","patch.exit")
+        self.until(lambda:(self.home/"checks.sent").exists() and
+                   self.rows("SELECT count(*) FROM resources WHERE kind='Result'")==[(2,)])
+        self.assertFalse((self.home/"review.json").exists())
+        self.cli("pattern","output","w1",RID,"checks",ok=False)
+        self.boot()
+        self.touch("checks.exit","review.go","review.exit")
+        self.until(lambda:self.phase()=="done")
+        review=json.loads((self.home/"review.json").read_text())
+        self.assertEqual(review["inputs"]["code"]["payload"],"actual patch")
+        self.assertEqual(json.loads(review["inputs"]["tests"]["payload"])["node"],"checks")
+        self.assertEqual(self.rows("SELECT count(*) FROM session_attempts"),[(4,)])
+        for name in ["plan","patch","checks","review"]:
+            self.assertEqual(len((self.home/(name+".pids")).read_text().splitlines()),1)
+        self.assertEqual(self.rows("SELECT count(*) FROM agent_policies p JOIN resources a ON a.uid=p.attempt WHERE a.kind='Attempt' AND a.phase='done'"),[(4,)])
+        self.cli("workspace","new")
+        self.cli("pattern","output","w2",RID,"review",ok=False)
+
+    def test_consultation_limit_and_cancel(self):
+        self.touch("ask")
+        self.launch()
+        self.until(lambda:(self.home/"limited").exists())
+        self.boot()
+        self.assertEqual(self.cli("pattern","status","w1",RID)["reason"],"consultation_limit")
+        self.assertEqual(self.rows("SELECT count(*) FROM resources WHERE kind='Consultation'"),[(3,)])
+        self.cli("pattern","cancel","w1",RID)
+        self.until(lambda:self.phase()=="cancelled")
+        self.assertEqual(self.rows("SELECT state FROM session_attempts"),[("released",)])
+
+    def test_no_evidence_needs_an_explicit_retry(self):
+        self.touch("missing")
+        self.launch()
+        self.until(lambda:self.rows("SELECT phase FROM resources WHERE kind='Attempt'")==[("error",)])
+        self.assertEqual(self.cli("pattern","status","w1",RID)["reason"],"evidence")
+        self.boot()
+        (self.home/"missing").unlink()
+        self.assertEqual(self.phase(),"waiting")
+        self.touch("plan.go","plan.exit")
+        self.cli("pattern","resume","w1",RID)
+        self.until(lambda:(self.home/"checks.json").exists())
+        self.cli("pattern","cancel","w1",RID)
+        self.until(lambda:self.phase()=="cancelled")
+        self.assertEqual(len((self.home/"plan.pids").read_text().splitlines()),2)
+
+
+if __name__=="__main__":
+    unittest.main()

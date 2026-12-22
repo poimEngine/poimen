@@ -1255,6 +1255,9 @@ fn simulate(runtime: &Path, args: &[String]) -> Result<(), CliError> {
         }
         thread::sleep(Duration::from_millis(20));
     };
+    if dir.join("FLOW.json").is_file() {
+        return crate::pattern_control::simulate(runtime);
+    }
     let mut lines = std::io::stdin().lock().lines();
     loop {
         println!(
@@ -2175,7 +2178,7 @@ pub(crate) fn run_policy(runtime: &Path, args: &[String], compiled: &str) -> Res
 /// separate so a pipe does not need to hold the full SQLite view in RAM.
 pub fn run_control(runtime: &Path, args: &[String]) -> Result<(), CliError> {
     use poimen_sdk::{
-        ControlClient, ControlError,
+        ControlClient,
         control::{Next, Operation, Reply, Selector},
     };
     use std::io::Write;
@@ -2213,20 +2216,7 @@ pub fn run_control(runtime: &Path, args: &[String]) -> Result<(), CliError> {
         }),
         _ => return Err(help()),
     };
-    let map_error = |e: ControlError| {
-        let code = match &e {
-            ControlError::Transport(poimen_sdk::SdkError::Daemon { code, message }) => {
-                return daemon_err(*code, message);
-            }
-            ControlError::Transport(_) => "connection_error",
-            ControlError::UnsupportedVersion { .. } => "unsupported_version",
-            ControlError::MissingCapability(_) => "unsupported_capability",
-            ControlError::InvalidReply => "unexpected_response",
-            ControlError::DeadlineExpired => "deadline_expired",
-            ControlError::Rejected { code, message } => return runtime_err(code, message),
-        };
-        runtime_err(code, e.to_string())
-    };
+    let map_error = control_error;
     let deadline = Instant::now() + Duration::from_secs(30);
     let mut client = ControlClient::connect_until(&poimen_daemon::socket_path(runtime), deadline)
         .map_err(map_error)?;
@@ -2253,4 +2243,20 @@ pub fn run_control(runtime: &Path, args: &[String]) -> Result<(), CliError> {
             continuation: Some(token),
         };
     }
+}
+
+pub(crate) fn control_error(e: poimen_sdk::ControlError) -> CliError {
+    use poimen_sdk::ControlError;
+    let code = match &e {
+        ControlError::Transport(poimen_sdk::SdkError::Daemon { code, message }) => {
+            return daemon_err(*code, message);
+        }
+        ControlError::Transport(_) => "connection_error",
+        ControlError::UnsupportedVersion { .. } => "unsupported_version",
+        ControlError::MissingCapability(_) => "unsupported_capability",
+        ControlError::InvalidReply => "unexpected_response",
+        ControlError::DeadlineExpired => "deadline_expired",
+        ControlError::Rejected { code, message } => return runtime_err(code, message),
+    };
+    runtime_err(code, e.to_string())
 }

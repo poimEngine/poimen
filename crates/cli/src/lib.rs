@@ -4,6 +4,7 @@ mod attach;
 mod client;
 mod commands;
 pub mod json_cli;
+mod pattern_control;
 pub mod roles_cli;
 mod validation;
 
@@ -67,6 +68,11 @@ COMMANDS:
                                Manage 3-tier agent skills (project > user > built-in)
   machine <list>               List local and configured private WireGuard machines
   pattern <list|show|plan|run> Inspect flows, preview typed plans, or launch classic patterns
+  pattern start FILE --workspace W --revision REV [--request-id UUIDv7] -- GOAL...
+  pattern <status|cancel|resume> W RUN
+  pattern output W RUN NODE    Read a verified node result
+  pattern submit               Submit this managed attempt's result from stdin
+  pattern consult REF [--request-id UUIDv7]  Record a consultation before asking
   spawn <ROLE> [TASK...] [--vendor <ID>] [--no-worktree] [--no-prompt-paste]
                                Launch a role with private skills. Use --vendor simulator for offline use
   config <init|path|show|check|explain>
@@ -253,7 +259,14 @@ where
                     json: true,
                     message: m,
                 })?;
-            roles_cli::run_pattern(&runtime, &rest)
+            if matches!(
+                rest.first().map(String::as_str),
+                Some("start" | "status" | "output" | "submit" | "consult" | "resume" | "cancel")
+            ) {
+                pattern_control::run(&runtime, &rest)
+            } else {
+                roles_cli::run_pattern(&runtime, &rest)
+            }
         }
         "spawn" => {
             let (runtime, rest) =

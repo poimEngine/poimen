@@ -96,7 +96,41 @@ fn stage(
         return Err(ResourceError::Rejected(Rejection::Invalid));
     }
     let origin = authority.as_str();
-    let mut args = serde_json::to_value(("v2", origin, &command, notify.map(MachineId::as_str)))?;
+    // A retry over the wire recompiles the graph with fresh internal UUIDs.
+    // Bind this receipt to the stable request, graph, inputs and launch profile.
+    let mut args = match &command {
+        ResourceCommand::RegisterPattern {
+            workspace,
+            compiled,
+        } if compiled.launch.is_some() => {
+            let plan = compiled.plan();
+            serde_json::to_value((
+                "pattern-v1",
+                origin,
+                workspace,
+                plan.run_uid,
+                compiled.revision(),
+                &plan.input_revision,
+                &plan.goal,
+                &compiled.launch,
+                notify.map(MachineId::as_str),
+            ))?
+        }
+        // A consultation from a bound pane is conditional on the current
+        // version read by the daemon. Replaying a lost reply uses its receipt.
+        ResourceCommand::Execution {
+            workspace,
+            command:
+                poimen_domain::lifecycle::Command::Advance {
+                    run_uid,
+                    action: action @ poimen_domain::lifecycle::Action::Consult { uid, .. },
+                    ..
+                },
+        } if uid == &request_id && actor.contains("/pane:") => {
+            serde_json::to_value(("pattern-consult-v1", origin, workspace, run_uid, action))?
+        }
+        _ => serde_json::to_value(("v2", origin, &command, notify.map(MachineId::as_str)))?,
+    };
     args.sort_all_objects();
     let digest = format!("{:x}", Sha256::digest(serde_json::to_vec(&args)?));
     let key = request_id.to_string();
@@ -122,6 +156,15 @@ fn stage(
             let workspace = workspace
                 .parse()
                 .map_err(|_| ResourceError::Rejected(Rejection::Invalid))?;
+            if let Some(profile) = &compiled.launch {
+                tx.execute(
+                    "INSERT INTO managed_patterns(run_uid,profile) VALUES(?1,?2)",
+                    params![
+                        compiled.plan().run_uid.to_string(),
+                        serde_json::to_string(profile)?
+                    ],
+                )?;
+            }
             let (plan, frozen) = compiled.into_parts();
             (
                 super::lifecycle::apply(

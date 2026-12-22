@@ -47,19 +47,65 @@ El campo `preview` vale `true` y `ready` contiene `plan`. La vista previa necesi
 
 La vista previa local admite `text`, `json` y `table/v1` como formatos de evidencia. La estructura compilada debe caber en el presupuesto local de 60 KiB y el objetivo codificado en JSON en 30 KiB. La salida contiene el objetivo y referencias a roles. Evita incluir secretos. La revisión estructural no fija las definiciones locales de los proveedores o sus permisos.
 
-`poimen pattern run` sigue usando los nombres de las plantillas clásicas. El archivo compartido se abre con `pattern plan`. La ejecución automática desde archivo sigue pendiente.
+## Ejecutar un flujo local
+
+`pattern plan` es una vista previa. `pattern start` autoriza al daemon a ejecutar el documento en el espacio indicado. `pattern run` conserva las plantillas clásicas. Comprueba los roles, las instrucciones del proyecto y los proveedores antes de iniciar un flujo. El uso de proveedores externos puede consumir cuota.
+
+Para una demostración sin red, usa un entorno de prueba con un directorio de configuración privado (modo 700) y el siguiente `config.toml` de usuario (modo 600). Conserva tu configuración habitual en su sitio. Los cuatro roles utilizan el simulador integrado.
+
+```toml
+schema_version = 1
+[roles.brain]
+vendor = "simulator"
+fallback = []
+[roles.coder]
+vendor = "simulator"
+worktree = false
+fallback = []
+[roles.tester]
+vendor = "simulator"
+fallback = []
+[roles.reviewer]
+vendor = "simulator"
+fallback = []
+```
+
+Con el daemon de ese entorno en marcha, ejecuta `poimen workspace new` y utiliza el espacio devuelto. Este ejemplo presupone `w1` y el directorio raíz del repositorio.
+
+```sh
+poimen pattern start tests/fixtures/flows/review.toml --workspace w1 --revision abc123 -- "Revisar el cambio"
+poimen pattern status w1 "$RUN"
+poimen pattern output w1 "$RUN" review
+```
+
+Asigna a `RUN` el `uid` del recibo antes de consultar el estado. Espera a `done` para leer el informe final. El simulador produce datos sintéticos, incluido `simulated: true` en su salida JSON. Para automatizar un reintento tras perder la conexión, genera un UUIDv7 por ejecución y pásalo desde la primera llamada con `--request-id UUID` antes de `--`. Ese identificador es también el del Run. Conserva el mismo objetivo, entrada, directorio y catálogo al repetir la petición. El operador puede salir después de la confirmación.
+
+El agente recibe `TASK.json`, `FLOW.json` e instrucciones en `$POIMEN_SKILLS_DIR`. `FLOW.json` contiene el nodo, el intento, el formato de salida, la revisión de entrada y las entregas aceptadas por puerto. Los datos se tratan como contenido de trabajo. El proveedor debe poder recibir instrucciones. Actualmente los adaptadores compatibles son `simulator` y `claude`. Un ejecutable genérico sin esa capacidad falla antes del registro. Para usar un proveedor externo, el binario `poimen` debe estar en su PATH.
+
+Dentro del proceso del agente, envía el resultado exacto por entrada estándar con `poimen pattern submit` y termina después de recibir la confirmación. El límite es 8192 bytes UTF-8. El formato `json` requiere un objeto. En `table/v1` declara `reference`, `unit` igual a `ms` y `rows` con nombres y valores no negativos. La primera entrega válida fija los bytes para ese intento. La entrega de un panel ajeno se rechaza incluso si conoce el UID. La validación comprueba identidad, formato, revisión declarada e integridad. La exactitud del trabajo requiere revisión.
+
+| Estado y causa | Qué hacer |
+| --- | --- |
+| `working` | Sigue los cambios con `poimen control list w1` y `poimen control watch w1 CURSOR`. |
+| `waiting / capacity` | El daemon reevalúa la capacidad y conserva el intento. |
+| `waiting / operator` | Revisa el directorio, el catálogo y las capacidades. Restablece las definiciones aprobadas antes de usar `poimen pattern resume w1 "$RUN"`. Si necesitas otras, cancela y crea una ejecución nueva. |
+| `waiting / evidence` | El intento terminó sin una entrega válida. Revisa los efectos externos antes de usar `resume`. El reemplazo tendrá otro UID. |
+| `waiting / consultation_limit` | La tercera consulta requiere intervención. `resume` permite continuar sin conceder una cuarta ronda. |
+| `cancel_pending` | `poimen pattern cancel w1 "$RUN"` solicitó parar los procesos. Espera la confirmación `cancelled`. |
 
 ## Controlador local
 
-El escritor de confianza registra `ResourceCommand::RegisterPattern` con una petición estable, el espacio y el objeto compilado. La transacción inicial persiste el grafo y su revisión en `Run.spec.pattern` junto a la tarea, los nodos, las dependencias y el recibo. Un reintento conserva el objeto compilado y el ID de petición. Cada cambio posterior exige la versión vigente de `Run`. [Protocolo de ejecución](../manual/ejecucion-durable.md)
+El daemon registra en SQLite el plan, el grafo, la huella del catálogo, el directorio y el recibo en una transacción. Solo `pattern_start` crea la autorización local. `apply` y la previsualización mantienen su comportamiento anterior. El controlador relee las ejecuciones activas al arrancar, al recibir avisos y durante la recuperación. Comprueba versión y propietario y confirma `Start` antes de solicitar capacidad. Usa el mismo UID para el intento, la reserva, la identidad de sesión y la evidencia. La cola conserva su posición hasta vencer. El escritor registra el holder antes de abrir la puerta de lanzamiento del proceso.
 
-Después de `Begin`, el integrador debe llamar al controlador con la observación autorizada de List o Watch. `claim_ready` valida la revisión y confirma `Start` antes de devolver un único intento nuevo y las entradas aceptadas por puerto. Tras una interrupción, los intentos activos requieren reconciliación por UID. El inicio de un proceso requiere comprobaciones adicionales de permisos, admisión y registro del agente. La biblioteca todavía no inicia proveedores a partir del flujo.
+Tras reiniciar se comprueba la identidad de cada holder. Una reserva que pudo ejecutar el programa nunca se vuelve a despachar con el mismo UID. Sin reserva, la decisión pendiente puede solicitar capacidad. Los resultados provisionales solo se convierten en `Result` tras confirmar la salida, verificar su huella y cotejar el intento con la tarea. El revisor espera las dos entregas obligatorias. Una cancelación invalida el inicio pendiente y mantiene los finalizadores hasta confirmar cada parada.
 
-`Action::Consult` registra una referencia de evidencia y una ronda por nodo antes de solicitar otra consulta. Una petición repetida conserva su recibo. Al registrar la tercera ronda, `Run` y `Task` quedan en `waiting` con motivo `consultation_limit`. El contador sobrevive a reinicios y sustituciones del intento. Una reanudación explícita permite procesar resultados, pero no concede una cuarta ronda.
+El agente registra una ronda con `poimen pattern consult REF --request-id UUID` antes de enviar una consulta. La referencia identifica la evidencia pendiente. El comando contabiliza la consulta y devuelve un recibo. La comunicación se realiza con el buzón. Repetir el mismo UUID y referencia conserva el recibo. El contador pertenece al nodo y sobrevive a reinicios o sustituciones del intento.
 
-La proyección añade `Consultation` con `node_uid`, `attempt_uid`, `round` y `evidence_ref`. Se conserva hasta purgar la ejecución. El protocolo de control público no añade operaciones. Antes de volver a una versión anterior, termina o cancela las ejecuciones gestionadas, libera los artefactos y purga las ejecuciones con consultas usando el escritor actual. Conserva una copia coherente del estado previo al cambio. Un lector anterior puede desconocer ese tipo de registro.
+## Verificación y retirada
+
+Consulta el [contrato v2](../protocol/schema/README.md) y sus ejemplos. Las tablas `managed_patterns` y `pattern_outputs` participan en el diario. Antes de volver a una versión anterior, termina o cancela los flujos y espera a que se confirmen las paradas. Conserva una copia coherente del estado. Los lectores antiguos pueden desconocer `Consultation` o las tablas del diario. Para restaurar una versión previa usa la copia anterior a la actualización con el cliente y el daemon correspondientes. Conserva por separado los cambios de Git y los resultados nuevos.
 
 ```sh
 cargo test --locked -p poimen-daemon --test patterns
-cargo test --locked -p poimen-cli --test pattern_plan
+cargo test --locked -p poimen-cli --test pattern_plan --test managed_patterns --test control_v2
 ```

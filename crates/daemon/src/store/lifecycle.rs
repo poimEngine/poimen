@@ -214,6 +214,16 @@ pub(super) fn apply(
     };
     let now = now_ms() as i64;
     let purge = run.records.is_empty();
+    if purge {
+        tx.execute(
+            "DELETE FROM pattern_outputs WHERE run_uid=?1",
+            [run.run_uid.to_string()],
+        )?;
+        tx.execute(
+            "DELETE FROM managed_patterns WHERE run_uid=?1",
+            [run.run_uid.to_string()],
+        )?;
+    }
     let ids: Vec<_> = if purge {
         old.keys().copied().collect()
     } else {
@@ -273,7 +283,8 @@ impl Store {
             .get_mut(&run_uid)
             .and_then(|row| row.spec.remove("pattern"))
             .ok_or_else(invalid)?;
-        let frozen = serde_json::from_value(value)?;
+        let frozen: Frozen = serde_json::from_value(value)?;
+        frozen.verify()?;
         tx.commit()?;
         Ok((run, frozen))
     }

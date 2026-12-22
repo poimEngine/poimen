@@ -279,6 +279,69 @@
         },
         {
           "properties": {
+            "attempt_uid": {
+              "format": "uuid",
+              "type": "string"
+            },
+            "sha256": {
+              "type": "string"
+            },
+            "type": {
+              "const": "pattern_submitted",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "attempt_uid",
+            "sha256"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "attempt_uid": {
+              "format": "uuid",
+              "type": "string"
+            },
+            "format": {
+              "type": "string"
+            },
+            "input_revision": {
+              "type": "string"
+            },
+            "node": {
+              "type": "string"
+            },
+            "payload": {
+              "type": "string"
+            },
+            "run_uid": {
+              "format": "uuid",
+              "type": "string"
+            },
+            "sha256": {
+              "type": "string"
+            },
+            "type": {
+              "const": "pattern_value",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "run_uid",
+            "node",
+            "attempt_uid",
+            "input_revision",
+            "format",
+            "payload",
+            "sha256"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
             "machine": {
               "type": "string"
             },

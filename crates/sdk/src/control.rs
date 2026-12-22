@@ -154,6 +154,30 @@ fn matches_request(op: &Operation, reply: &Reply) -> bool {
             }
         }
         (Operation::CancelWatch { .. }, Reply::WatchCancelled { .. }) => true,
+        (Operation::PatternStart { request_id, .. }, Reply::Committed { uid, .. }) => {
+            request_id == uid
+        }
+        (Operation::PatternResume { run_uid, .. }, Reply::Committed { uid, .. }) => run_uid == uid,
+        (Operation::PatternConsult { .. }, Reply::Committed { .. }) => true,
+        (
+            Operation::PatternSubmit {
+                attempt_uid,
+                sha256,
+                ..
+            },
+            Reply::PatternSubmitted {
+                attempt_uid: id,
+                sha256: hash,
+            },
+        ) => attempt_uid == id && sha256 == hash,
+        (
+            Operation::PatternOutput { run_uid, node, .. },
+            Reply::PatternValue {
+                run_uid: id,
+                node: name,
+                ..
+            },
+        ) => run_uid == id && node == name,
         (Operation::Apply { plan, .. }, Reply::Committed { uid, .. }) => plan.run_uid == *uid,
         (Operation::Cancel { run_uid, .. }, Reply::Committed { uid, .. }) => run_uid == uid,
         (

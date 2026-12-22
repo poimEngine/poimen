@@ -252,6 +252,383 @@
       }
     }
   },
+  "pattern_consult": {
+    "invalid_request": {
+      "deadline_ms": 800000,
+      "id": 12,
+      "operation": {
+        "attempt_uid": "01990402-0000-7000-8000-00000000000c",
+        "evidence_ref": "result-1",
+        "method": "pattern_consult",
+        "principal": "untrusted",
+        "request_id": "01990402-0000-7000-8000-000000000009"
+      }
+    },
+    "rejection": {
+      "id": 12,
+      "result": {
+        "code": "invalid_request",
+        "message": "invalid_request",
+        "type": "error"
+      }
+    },
+    "request": {
+      "deadline_ms": 800000,
+      "id": 12,
+      "operation": {
+        "attempt_uid": "01990402-0000-7000-8000-00000000000c",
+        "evidence_ref": "result-1",
+        "method": "pattern_consult",
+        "request_id": "01990402-0000-7000-8000-000000000009"
+      }
+    },
+    "response": {
+      "id": 12,
+      "result": {
+        "generation": 1,
+        "resource_version": 4,
+        "type": "committed",
+        "uid": "01990402-0000-7000-8000-000000000003"
+      }
+    }
+  },
+  "pattern_output": {
+    "invalid_request": {
+      "deadline_ms": 800000,
+      "id": 11,
+      "operation": {
+        "method": "pattern_output",
+        "node": "plan",
+        "principal": "untrusted",
+        "run_uid": "01990402-0000-7000-8000-000000000003",
+        "workspace": "w1"
+      }
+    },
+    "rejection": {
+      "id": 11,
+      "result": {
+        "code": "invalid_request",
+        "message": "invalid_request",
+        "type": "error"
+      }
+    },
+    "request": {
+      "deadline_ms": 800000,
+      "id": 11,
+      "operation": {
+        "method": "pattern_output",
+        "node": "plan",
+        "run_uid": "01990402-0000-7000-8000-000000000003",
+        "workspace": "w1"
+      }
+    },
+    "response": {
+      "id": 11,
+      "result": {
+        "attempt_uid": "01990402-0000-7000-8000-00000000000c",
+        "format": "json",
+        "input_revision": "abc",
+        "node": "plan",
+        "payload": "{}",
+        "run_uid": "01990402-0000-7000-8000-000000000003",
+        "sha256": "44136fa355b3678a1146ad16f7e8649e94fb4fc21fe77e8310c060f61caaff8a",
+        "type": "pattern_value"
+      }
+    }
+  },
+  "pattern_resume": {
+    "invalid_request": {
+      "deadline_ms": 800000,
+      "id": 13,
+      "operation": {
+        "expected_version": 5,
+        "method": "pattern_resume",
+        "principal": "untrusted",
+        "request_id": "01990402-0000-7000-8000-00000000000a",
+        "run_uid": "01990402-0000-7000-8000-000000000003",
+        "workspace": "w1"
+      }
+    },
+    "rejection": {
+      "id": 13,
+      "result": {
+        "code": "invalid_request",
+        "message": "invalid_request",
+        "type": "error"
+      }
+    },
+    "request": {
+      "deadline_ms": 800000,
+      "id": 13,
+      "operation": {
+        "expected_version": 5,
+        "method": "pattern_resume",
+        "request_id": "01990402-0000-7000-8000-00000000000a",
+        "run_uid": "01990402-0000-7000-8000-000000000003",
+        "workspace": "w1"
+      }
+    },
+    "response": {
+      "id": 13,
+      "result": {
+        "generation": 1,
+        "resource_version": 6,
+        "type": "committed",
+        "uid": "01990402-0000-7000-8000-000000000003"
+      }
+    }
+  },
+  "pattern_start": {
+    "invalid_request": {
+      "deadline_ms": 800000,
+      "id": 9,
+      "operation": {
+        "cwd": "/work/project",
+        "flow": {
+          "coordinator": "plan",
+          "edges": [
+            {
+              "from": "plan",
+              "input": "spec",
+              "to": "patch"
+            },
+            {
+              "from": "plan",
+              "input": "spec",
+              "to": "checks"
+            },
+            {
+              "from": "patch",
+              "input": "code",
+              "to": "review"
+            },
+            {
+              "from": "checks",
+              "input": "tests",
+              "to": "review"
+            }
+          ],
+          "nodes": [
+            {
+              "id": "plan",
+              "output": "json",
+              "position": {
+                "x": 0,
+                "y": 1
+              },
+              "role": "brain"
+            },
+            {
+              "id": "patch",
+              "inputs": [
+                {
+                  "format": "json",
+                  "name": "spec"
+                }
+              ],
+              "output": "text",
+              "position": {
+                "x": 2,
+                "y": 0
+              },
+              "role": "coder"
+            },
+            {
+              "id": "checks",
+              "inputs": [
+                {
+                  "format": "json",
+                  "name": "spec"
+                }
+              ],
+              "output": "json",
+              "position": {
+                "x": 2,
+                "y": 2
+              },
+              "role": "tester"
+            },
+            {
+              "id": "review",
+              "inputs": [
+                {
+                  "format": "text",
+                  "name": "code"
+                },
+                {
+                  "format": "json",
+                  "name": "tests"
+                }
+              ],
+              "output": "json",
+              "role": "reviewer"
+            }
+          ],
+          "version": 1
+        },
+        "goal": "Review changes",
+        "input_revision": "abc",
+        "method": "pattern_start",
+        "principal": "untrusted",
+        "request_id": "01990402-0000-7000-8000-000000000003",
+        "workspace": "w1"
+      }
+    },
+    "rejection": {
+      "id": 9,
+      "result": {
+        "code": "invalid_request",
+        "message": "invalid_request",
+        "type": "error"
+      }
+    },
+    "request": {
+      "deadline_ms": 800000,
+      "id": 9,
+      "operation": {
+        "cwd": "/work/project",
+        "flow": {
+          "coordinator": "plan",
+          "edges": [
+            {
+              "from": "plan",
+              "input": "spec",
+              "to": "patch"
+            },
+            {
+              "from": "plan",
+              "input": "spec",
+              "to": "checks"
+            },
+            {
+              "from": "patch",
+              "input": "code",
+              "to": "review"
+            },
+            {
+              "from": "checks",
+              "input": "tests",
+              "to": "review"
+            }
+          ],
+          "nodes": [
+            {
+              "id": "plan",
+              "output": "json",
+              "position": {
+                "x": 0,
+                "y": 1
+              },
+              "role": "brain"
+            },
+            {
+              "id": "patch",
+              "inputs": [
+                {
+                  "format": "json",
+                  "name": "spec"
+                }
+              ],
+              "output": "text",
+              "position": {
+                "x": 2,
+                "y": 0
+              },
+              "role": "coder"
+            },
+            {
+              "id": "checks",
+              "inputs": [
+                {
+                  "format": "json",
+                  "name": "spec"
+                }
+              ],
+              "output": "json",
+              "position": {
+                "x": 2,
+                "y": 2
+              },
+              "role": "tester"
+            },
+            {
+              "id": "review",
+              "inputs": [
+                {
+                  "format": "text",
+                  "name": "code"
+                },
+                {
+                  "format": "json",
+                  "name": "tests"
+                }
+              ],
+              "output": "json",
+              "role": "reviewer"
+            }
+          ],
+          "version": 1
+        },
+        "goal": "Review changes",
+        "input_revision": "abc",
+        "method": "pattern_start",
+        "request_id": "01990402-0000-7000-8000-000000000003",
+        "workspace": "w1"
+      }
+    },
+    "response": {
+      "id": 9,
+      "result": {
+        "generation": 1,
+        "resource_version": 1,
+        "type": "committed",
+        "uid": "01990402-0000-7000-8000-000000000003"
+      }
+    }
+  },
+  "pattern_submit": {
+    "invalid_request": {
+      "deadline_ms": 800000,
+      "id": 10,
+      "operation": {
+        "attempt_uid": "01990402-0000-7000-8000-00000000000c",
+        "format": "json",
+        "input_revision": "abc",
+        "method": "pattern_submit",
+        "payload": "{}",
+        "principal": "untrusted",
+        "sha256": "44136fa355b3678a1146ad16f7e8649e94fb4fc21fe77e8310c060f61caaff8a"
+      }
+    },
+    "rejection": {
+      "id": 10,
+      "result": {
+        "code": "invalid_request",
+        "message": "invalid_request",
+        "type": "error"
+      }
+    },
+    "request": {
+      "deadline_ms": 800000,
+      "id": 10,
+      "operation": {
+        "attempt_uid": "01990402-0000-7000-8000-00000000000c",
+        "format": "json",
+        "input_revision": "abc",
+        "method": "pattern_submit",
+        "payload": "{}",
+        "sha256": "44136fa355b3678a1146ad16f7e8649e94fb4fc21fe77e8310c060f61caaff8a"
+      }
+    },
+    "response": {
+      "id": 10,
+      "result": {
+        "attempt_uid": "01990402-0000-7000-8000-00000000000c",
+        "sha256": "44136fa355b3678a1146ad16f7e8649e94fb4fc21fe77e8310c060f61caaff8a",
+        "type": "pattern_submitted"
+      }
+    }
+  },
   "resolve_pane": {
     "invalid_request": {
       "deadline_ms": 800000,

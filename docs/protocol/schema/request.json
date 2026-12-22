@@ -23,6 +23,74 @@
       ],
       "type": "object"
     },
+    "Edge": {
+      "additionalProperties": false,
+      "properties": {
+        "from": {
+          "type": "string"
+        },
+        "input": {
+          "type": "string"
+        },
+        "to": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "from",
+        "to",
+        "input"
+      ],
+      "type": "object"
+    },
+    "Flow": {
+      "additionalProperties": false,
+      "properties": {
+        "coordinator": {
+          "type": "string"
+        },
+        "edges": {
+          "items": {
+            "$ref": "#/$defs/Edge"
+          },
+          "type": "array"
+        },
+        "nodes": {
+          "items": {
+            "$ref": "#/$defs/Node2"
+          },
+          "type": "array"
+        },
+        "version": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "version",
+        "coordinator",
+        "nodes",
+        "edges"
+      ],
+      "type": "object"
+    },
+    "Input": {
+      "additionalProperties": false,
+      "properties": {
+        "format": {
+          "type": "string"
+        },
+        "name": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "name",
+        "format"
+      ],
+      "type": "object"
+    },
     "Node": {
       "additionalProperties": false,
       "properties": {
@@ -41,6 +109,42 @@
         "uid",
         "name",
         "format"
+      ],
+      "type": "object"
+    },
+    "Node2": {
+      "additionalProperties": false,
+      "properties": {
+        "id": {
+          "type": "string"
+        },
+        "inputs": {
+          "items": {
+            "$ref": "#/$defs/Input"
+          },
+          "type": "array"
+        },
+        "output": {
+          "type": "string"
+        },
+        "position": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Position"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "role": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "id",
+        "role",
+        "output"
       ],
       "type": "object"
     },
@@ -207,6 +311,165 @@
         },
         {
           "additionalProperties": false,
+          "description": "Only the operator can enable launch. The request UUID is also the Run UID.",
+          "properties": {
+            "cwd": {
+              "type": "string"
+            },
+            "flow": {
+              "$ref": "#/$defs/Flow"
+            },
+            "goal": {
+              "type": "string"
+            },
+            "input_revision": {
+              "type": "string"
+            },
+            "method": {
+              "const": "pattern_start",
+              "type": "string"
+            },
+            "request_id": {
+              "format": "uuid",
+              "type": "string"
+            },
+            "workspace": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "method",
+            "request_id",
+            "workspace",
+            "cwd",
+            "flow",
+            "input_revision",
+            "goal"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "attempt_uid": {
+              "format": "uuid",
+              "type": "string"
+            },
+            "format": {
+              "type": "string"
+            },
+            "input_revision": {
+              "type": "string"
+            },
+            "method": {
+              "const": "pattern_submit",
+              "type": "string"
+            },
+            "payload": {
+              "type": "string"
+            },
+            "sha256": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "method",
+            "attempt_uid",
+            "input_revision",
+            "format",
+            "payload",
+            "sha256"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "method": {
+              "const": "pattern_output",
+              "type": "string"
+            },
+            "node": {
+              "type": "string"
+            },
+            "run_uid": {
+              "format": "uuid",
+              "type": "string"
+            },
+            "workspace": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "method",
+            "workspace",
+            "run_uid",
+            "node"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "attempt_uid": {
+              "format": "uuid",
+              "type": "string"
+            },
+            "evidence_ref": {
+              "type": "string"
+            },
+            "method": {
+              "const": "pattern_consult",
+              "type": "string"
+            },
+            "request_id": {
+              "format": "uuid",
+              "type": "string"
+            }
+          },
+          "required": [
+            "method",
+            "attempt_uid",
+            "request_id",
+            "evidence_ref"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "expected_version": {
+              "format": "uint64",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "method": {
+              "const": "pattern_resume",
+              "type": "string"
+            },
+            "request_id": {
+              "format": "uuid",
+              "type": "string"
+            },
+            "run_uid": {
+              "format": "uuid",
+              "type": "string"
+            },
+            "workspace": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "method",
+            "workspace",
+            "run_uid",
+            "request_id",
+            "expected_version"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
           "properties": {
             "method": {
               "const": "resolve_pane",
@@ -261,6 +524,24 @@
         "input_revision",
         "nodes",
         "dependencies"
+      ],
+      "type": "object"
+    },
+    "Position": {
+      "additionalProperties": false,
+      "properties": {
+        "x": {
+          "format": "int32",
+          "type": "integer"
+        },
+        "y": {
+          "format": "int32",
+          "type": "integer"
+        }
+      },
+      "required": [
+        "x",
+        "y"
       ],
       "type": "object"
     },

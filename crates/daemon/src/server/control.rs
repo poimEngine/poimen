@@ -37,7 +37,7 @@ pub(super) struct Hub {
 }
 
 impl Hub {
-    fn signal(&self) {
+    pub(super) fn signal(&self) {
         let mut state = lock(&self.state);
         state.generation = state.generation.wrapping_add(1);
         self.changed.notify_all();
@@ -208,6 +208,7 @@ impl Session<'_> {
             )
             .map_err(|e| e.code())?;
         self.shared.control.signal();
+        let _ = self.shared.patterns.try_send(());
         Ok(Reply::Committed {
             uid: receipt.uid,
             resource_version: receipt.resource_version,
@@ -219,6 +220,165 @@ impl Session<'_> {
         check(deadline)?;
         let shared = self.shared;
         match op {
+            Operation::PatternStart {
+                request_id,
+                workspace,
+                cwd,
+                flow,
+                input_revision,
+                goal,
+            } => {
+                if self.pane.is_some() {
+                    return Err("forbidden");
+                }
+                self.authorize(&workspace)?;
+                let (profile, catalog) = super::patterns::catalog(shared, &cwd, &flow)?;
+                let mut compiled = crate::controllers::patterns::CompiledPattern::compile(
+                    flow,
+                    &catalog.config,
+                    &input_revision,
+                    &goal,
+                )
+                .map_err(|_| "invalid_graph")?;
+                compiled.enable(request_id, profile);
+                self.authorize(&workspace)?;
+                let receipt = lock(&shared.store)
+                    .commit_checked(
+                        &self.principal,
+                        request_id,
+                        &self.machine,
+                        ResourceCommand::RegisterPattern {
+                            workspace,
+                            compiled: Box::new(compiled),
+                        },
+                        None,
+                        || check(deadline).is_ok(),
+                    )
+                    .map_err(|e| e.code())?;
+                shared.control.signal();
+                let _ = shared.patterns.try_send(());
+                Ok(Reply::Committed {
+                    uid: receipt.uid,
+                    resource_version: receipt.resource_version,
+                    generation: receipt.generation,
+                })
+            }
+            Operation::PatternResume {
+                workspace,
+                request_id,
+                run_uid,
+                expected_version,
+            } => {
+                self.authorize(&workspace)?;
+                if lock(&shared.store)
+                    .resource(run_uid)
+                    .map_err(|e| e.code())?
+                    .spec
+                    .get("pattern")
+                    .is_none()
+                {
+                    return Err("invalid_request");
+                }
+                self.commit(
+                    workspace,
+                    request_id,
+                    Command::Advance {
+                        run_uid,
+                        expected_version,
+                        action: Action::Resume,
+                    },
+                    deadline,
+                )
+            }
+            Operation::PatternOutput {
+                workspace,
+                run_uid,
+                node,
+            } => {
+                if self.pane.is_some() {
+                    return Err("forbidden");
+                }
+                self.authorize(&workspace)?;
+                let output = lock(&shared.store)
+                    .accepted_output(
+                        workspace.parse().map_err(|_| "invalid_request")?,
+                        run_uid,
+                        &node,
+                    )
+                    .map_err(|e| e.code())?;
+                Ok(Reply::PatternValue {
+                    run_uid,
+                    node,
+                    attempt_uid: output.attempt_uid,
+                    input_revision: output.input_revision,
+                    format: output.format,
+                    payload: output.payload,
+                    sha256: output.sha256,
+                })
+            }
+            Operation::PatternSubmit {
+                attempt_uid,
+                input_revision,
+                format,
+                payload,
+                sha256,
+            } => {
+                let pane = self.pane.ok_or("forbidden")?;
+                self.authorize(&pane.workspace().to_string())?;
+                let output = crate::store::patterns::Output {
+                    attempt_uid,
+                    input_revision,
+                    format,
+                    payload,
+                    sha256,
+                };
+                let store = lock(&shared.store);
+                check(deadline)?;
+                store.submit_pattern(pane, &output).map_err(|e| e.code())?;
+                Ok(Reply::PatternSubmitted {
+                    attempt_uid,
+                    sha256: output.sha256,
+                })
+            }
+            Operation::PatternConsult {
+                attempt_uid,
+                request_id,
+                evidence_ref,
+            } => {
+                let pane = self.pane.ok_or("forbidden")?;
+                let workspace = pane.workspace().to_string();
+                self.authorize(&workspace)?;
+                let mut store = lock(&shared.store);
+                let (run_uid, expected_version) = store
+                    .pattern_actor(pane, attempt_uid)
+                    .map_err(|e| e.code())?;
+                let command = Command::Advance {
+                    run_uid,
+                    expected_version,
+                    action: Action::Consult {
+                        uid: request_id,
+                        attempt_uid,
+                        evidence_ref,
+                    },
+                };
+                let receipt = store
+                    .commit_checked(
+                        &self.principal,
+                        request_id,
+                        &self.machine,
+                        ResourceCommand::Execution { workspace, command },
+                        None,
+                        || check(deadline).is_ok(),
+                    )
+                    .map_err(|e| e.code())?;
+                drop(store);
+                shared.control.signal();
+                Ok(Reply::Committed {
+                    uid: receipt.uid,
+                    resource_version: receipt.resource_version,
+                    generation: receipt.generation,
+                })
+            }
             Operation::Apply {
                 workspace,
                 request_id,
@@ -352,7 +512,13 @@ pub(super) fn serve(shared: &Shared, conn: &mut UnixStream, lineage: &[u32], id:
     let capabilities: Vec<String> = v2::CAPABILITIES
         .iter()
         .copied()
-        .filter(|m| pane.is_none() || !matches!(*m, "apply" | "cancel"))
+        .filter(|m| {
+            pane.is_none()
+                || !matches!(
+                    *m,
+                    "apply" | "cancel" | "pattern_start" | "pattern_resume" | "pattern_output"
+                )
+        })
         .map(str::to_string)
         .collect();
     if conn

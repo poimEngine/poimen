@@ -424,6 +424,28 @@ fn older_daemon_or_missing_capability_receives_no_incompatible_request() {
         });
         let mut c = ControlClient::connect_until(&path, deadline()).unwrap();
         assert_eq!(c.protocol_version(), version);
+        let start = Operation::PatternStart {
+            request_id: id(7),
+            workspace: "w1".into(),
+            cwd: "/work/project".into(),
+            input_revision: "base".into(),
+            goal: "review".into(),
+            flow: poimen_domain::flow::Flow::from_json(include_bytes!(
+                "../../../tests/fixtures/flows/review.json"
+            ))
+            .unwrap(),
+        };
+        let rejected = c.call_until(start, deadline()).unwrap_err();
+        assert!(matches!(
+            (version, rejected),
+            (
+                1,
+                ControlError::UnsupportedVersion {
+                    method: "pattern_start",
+                    ..
+                }
+            ) | (2, ControlError::MissingCapability("pattern_start"))
+        ));
         let err = c.call_until(apply(), deadline()).unwrap_err();
         if version == 1 {
             assert!(matches!(

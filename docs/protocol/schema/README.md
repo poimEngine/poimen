@@ -8,7 +8,7 @@ Use a dedicated Unix connection and the [authenticated v1 hello](../local.md#uni
 
 `poimen_sdk::ControlClient::connect_until` negotiates once. Pass an `Operation` to `call_until` and match its `Reply`. An older daemon can negotiate v1. Only `resolve_pane` then has a legacy read path. All other resource methods return `ControlError::UnsupportedVersion` before sending a request. Missing v2 capabilities return `MissingCapability`. An unknown or unavailable wire method returns `unsupported_capability`. Do not retry a refusal with another method.
 
-The daemon derives the machine and principal from its own topology and authenticated Unix peer. An operator can create or cancel local graphs in existing workspaces. A managed PTY can only read its own workspace and control its own observations. Its identity comes from the kernel session, even during startup. The local permission epoch is fixed at zero. There is no remote delegation in this contract. The [same-user trust boundary](../local.md#unix-authentication) applies.
+The daemon derives the machine and principal from its own topology and authenticated Unix peer. An operator can create or cancel local graphs in existing workspaces. A managed PTY can read its own workspace and control its own observations. A bound pattern agent can submit its own output and record its own consultations. Its identity comes from the kernel session, even during startup. The local permission epoch is fixed at zero. There is no remote delegation in this contract. The [same-user trust boundary](../local.md#unix-authentication) applies.
 
 ## Operations
 
@@ -23,6 +23,13 @@ Each request has a numeric correlation `id`, an absolute `deadline_ms` and an `o
 | `apply` | Workspace, UUIDv7 `request_id` and immutable task plan with UUIDv7 identifiers. Reject malformed or cyclic graphs. | `committed` with the run UID, generation and resource version |
 | `cancel` | Workspace, fresh UUIDv7 `request_id`, `run_uid` and `expected_version`. | `committed`. A run with active attempts waits for confirmed stops. |
 | `resolve_pane` | The canonical panel ID. Only the matching live session is eligible. | `panel` with panel, session, tab, workspace and machine |
+| `pattern_start` | Operator, existing workspace, UUIDv7 request ID, absolute canonical cwd, v1 flow, goal and input revision. The daemon resolves approved roles and stores a launch profile. The request ID doubles as the Run UID. | `committed` |
+| `pattern_submit` | Bound agent, attempt UID, input revision, format, exact UTF-8 payload (up to 8192 bytes) and lowercase SHA-256. A changed duplicate fails. | `pattern_submitted` with attempt UID and digest |
+| `pattern_output` | Operator, workspace, Run UID, node name. Only retained results are visible. | `pattern_value` with payload, format, revision, attempt UID and SHA-256 |
+| `pattern_consult` | Bound agent, attempt UID, UUIDv7 request ID and evidence reference. A third distinct consultation pauses the run. | `committed` |
+| `pattern_resume` | Operator, workspace, Run UID, UUIDv7 request ID and expected version. | `committed` |
+
+See [managed flows](../../formats/flow.md#ejecutar-un-flujo-local). The capability advertises a method, while each call must also pass the authenticated pane or operator check. Unsupported methods never fall back to a classic launch.
 
 Applying a plan stores a queued execution. The trusted controller owns process startup, status observations and evidence validation. The public methods cannot assert process exit or accept an artifact. See the [execution lifecycle](../../manual/ejecucion-durable.md).
 

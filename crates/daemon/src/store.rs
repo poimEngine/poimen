@@ -35,6 +35,7 @@ pub(crate) mod evidence;
 pub use effects::{Receipt, ResourceCommand};
 mod journal;
 mod lifecycle;
+pub(crate) mod patterns;
 use journal::Journal;
 mod resources;
 pub use resources::ResourceError;
