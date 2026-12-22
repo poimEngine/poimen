@@ -104,9 +104,18 @@ pub(super) fn open(runtime: &Path) -> io::Result<Store> {
         ensure_owned_dir(dir, uid)?;
     }
     let writer = private_file(&dir.join("writer.lock"), uid)?;
-    writer
-        .try_lock()
-        .map_err(|e| io::Error::other(format!("state writer unavailable: {e}")))?;
+    // A previous connection may still be dropping its last writer reference
+    // during an immediate restart. Never proceed until we own this exact lock.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_millis(100);
+    loop {
+        match writer.try_lock() {
+            Ok(()) => break,
+            Err(fs::TryLockError::WouldBlock) if std::time::Instant::now() < deadline => {
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            Err(e) => return Err(io::Error::other(format!("state writer unavailable: {e}"))),
+        }
+    }
     ensure_owned_dir(&dir.join("history"), uid)?;
     check_sidecars(dir, uid)?;
     let topology = dir.join("topology.json");

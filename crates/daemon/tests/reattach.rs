@@ -337,7 +337,7 @@ fn reattach_survives_daemon_sigkill_and_cleans_stale_records() {
     .unwrap();
 
     // 4. Start daemon #2 on the same runtime directory: it must recover daemon.sock,
-    // adopt s1, and remove stale/unverifiable s2, s3, s4 without launching extra shells.
+    // adopt s1, and remove stale s2 and s3, and preserve the live but unverifiable s4.
     let mut daemon2 = spawn_daemon_process(&runtime, &holder);
     let mut c2 = Client::connect(&runtime);
 
@@ -354,7 +354,10 @@ fn reattach_survives_daemon_sigkill_and_cleans_stale_records() {
     assert_eq!(sessions[0].state, StateInfo::Running);
     assert!(!s2_dir.exists(), "stale s2 must be removed");
     assert!(!s3_dir.exists(), "stale s3 must be removed");
-    assert!(!s4_dir.exists(), "unverifiable s4 must be removed");
+    assert!(
+        s4_dir.join("holder.sock").exists(),
+        "preserve a live holder even on mismatch"
+    );
 
     // Verify s1 still points to the exact same holder and shell PID.
     let (meta_after, status_after) = probe_holder(&s1_dir, SessionId::new(1)).unwrap();

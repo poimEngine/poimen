@@ -233,6 +233,8 @@ poimen.setup({
 
 ## 5. Gestión de sesiones desde la línea de comandos
 
+Para poder repetir una solicitud después de perder la respuesta, usa `poimen start --request-id revision-42 -- /bin/sh` desde el primer intento. Consulta [cómo recuperar la sesión](recuperar-sesiones.md) si ves `starting` o `AmbiguousRecovery`.
+
 ```bash
 # Arrancar el daemon manualmente (si no usas `poimen tui`)
 poimen daemon &

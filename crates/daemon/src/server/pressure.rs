@@ -50,7 +50,7 @@ fn tick(
                 id,
                 Target {
                     dir: e.dir.clone(),
-                    holder: e.holder_pid?,
+                    holder: e.holder.as_ref()?.pid,
                     child: e.child_pid?,
                     role: e.reservation.role,
                     attached: e.session.attached().next().is_some()
@@ -116,7 +116,7 @@ fn tick(
     {
         let reg = lock(registry);
         let entry = reg.sessions.get(&id)?;
-        if entry.holder_pid != Some(t.holder)
+        if entry.holder.as_ref().map(|p| p.pid) != Some(t.holder)
             || entry.child_pid != Some(t.child)
             || entry.session.state() != &State::Running
             || entry.reservation.role != t.role

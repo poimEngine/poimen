@@ -1,12 +1,14 @@
 //! Local protocol v1 server for the per-user daemon.
 
 mod pressure;
+mod recovery;
 use crate::access::{from_role_info, to_grant_info, to_holder_role};
 use crate::holder_client::{
     grant_holder_access, query_status, revoke_holder_access, spawn_holder, terminate_holder,
     to_domain_exit,
 };
 use crate::reconcile::reconcile_sessions;
+use crate::store::attempts::Process;
 use crate::store::{AckResult, RegisterAgentError, RequestOutcome, Store, from_kind_info};
 use crate::topology_state::{PersistedTopology, save_persisted_topology};
 use crate::transport::{OwnedSocket, session_dir, socket_path};
@@ -27,7 +29,6 @@ use poimen_sdk::{
     ResourceRole,
 };
 use std::collections::{BTreeMap, BTreeSet};
-use std::fs;
 use std::io;
 use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
@@ -35,6 +36,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, Weak};
 use std::thread;
 use std::time::Duration;
+use uuid::Uuid;
 
 #[derive(Debug, Clone)]
 pub struct Config {
@@ -54,7 +56,8 @@ pub(crate) struct SessionEntry {
     pub(crate) reservation: AdmissionRequest,
     pub(crate) dir: PathBuf,
     pub(crate) child_pid: Option<u32>,
-    pub(crate) holder_pid: Option<u32>,
+    pub(crate) holder: Option<Process>,
+    pub(crate) attempt: Option<Uuid>,
     pub(crate) topology: Option<SessionTopology>,
 }
 
@@ -110,7 +113,7 @@ pub fn serve_until_with_governor(
     let owned = OwnedSocket::bind(&cfg.runtime_dir, cfg.owner_uid)?;
     let store = Store::open(&cfg.runtime_dir)?;
     let (sessions, next_id, topology, report) =
-        reconcile_sessions(&cfg.runtime_dir, cfg.owner_uid)?;
+        reconcile_sessions(&cfg.runtime_dir, cfg.owner_uid, &store)?;
     let adopted_set: BTreeSet<SessionId> = report.adopted.iter().copied().collect();
     let _ = store.reconcile_in_flight(&adopted_set)?;
     // An interrupted handoff may have reached the surviving PTY. Withdraw
@@ -158,6 +161,7 @@ pub fn serve_until_with_governor(
         governor,
     });
 
+    recovery::start(Arc::downgrade(&shared));
     let mut next_reap = std::time::Instant::now();
     while !shutdown.load(Ordering::SeqCst) {
         // Keep ownership of our child handles. Never wait for external holders
@@ -293,6 +297,7 @@ fn handle_client(shared: Arc<Shared>, mut conn: UnixStream, client_id: ClientId)
                 extra_env,
             } => handle_create(
                 &shared,
+                &conn,
                 &program,
                 &args,
                 cwd.as_deref(),
@@ -396,6 +401,7 @@ fn handle_client(shared: Arc<Shared>, mut conn: UnixStream, client_id: ClientId)
 #[allow(clippy::too_many_arguments)]
 fn handle_create(
     shared: &Shared,
+    requester: &UnixStream,
     program: &str,
     args: &[String],
     cwd: Option<&str>,
@@ -427,7 +433,7 @@ fn handle_create(
         serial
     });
     let _guard = serial.as_deref().map(lock);
-    let receipt = request_id.map(|rid| {
+    let digest = {
         use sha2::{Digest, Sha256};
         // A tuple preserves argument boundaries. BTreeMap canonicalizes the environment.
         let bytes = serde_json::to_vec(&(
@@ -440,10 +446,10 @@ fn handle_create(
             extra_env,
         ))
         .expect("strings and ordered string maps are JSON serializable");
-        (rid, format!("{:x}", Sha256::digest(bytes)))
-    });
-    if let Some((rid, ref digest)) = receipt {
-        match lock(&shared.store).conflicting_create(rid, digest) {
+        format!("{:x}", Sha256::digest(bytes))
+    };
+    if let Some(rid) = request_id {
+        match lock(&shared.store).conflicting_create(rid, &digest) {
             Ok(true) => {
                 return err(
                     ErrorCode::IdempotencyConflict,
@@ -461,7 +467,9 @@ fn handle_create(
         let outcome = lock(&shared.store).lookup_request(rid);
         match outcome {
             Ok(Some(RequestOutcome::Completed { session })) => {
-                if let Some(entry) = lock(&shared.registry).sessions.get(&session) {
+                if let Some(entry) = lock(&shared.registry).sessions.get(&session)
+                    && entry.child_pid.is_some()
+                {
                     return ResponseBody::Created { info: entry.info() };
                 }
                 return err(
@@ -498,36 +506,83 @@ fn handle_create(
 
     let reservation = crate::admission::request(extra_env.get("POIMEN_ROLE").map(String::as_str));
     let deadline = std::time::Instant::now() + Duration::from_millis(750);
-    let permit = loop {
-        // Serialize measurements through reservation insertion. Never retain
-        // the registry over a holder RPC, a capacity wait or process launch.
-        let permit = lock(&shared.admission);
-        let candidates = lock(&shared.registry)
-            .sessions
-            .iter()
-            .filter(|(_, e)| !e.session.state().is_final())
-            .map(|(&id, e)| crate::admission::Candidate {
-                id,
-                reservation: e.reservation.clone(),
-                holder: e
-                    .holder_pid
-                    .zip(e.child_pid)
-                    .map(|(h, c)| (e.dir.clone(), h, c)),
-            })
-            .collect();
-        match crate::admission::decide(shared.governor.as_ref(), &reservation, candidates) {
-            AdmissionDecision::Allow => break permit,
-            AdmissionDecision::Deny { reason } => return err(ErrorCode::ResourceDenied, reason),
-            AdmissionDecision::Queue { reason } => {
-                drop(permit);
-                let _ = shared.refresh.try_send(());
-                if std::time::Instant::now() >= deadline {
-                    return err(ErrorCode::ResourceCapacity, reason);
+    let mut permit = lock(&shared.admission);
+    let mut slot = match lock(&shared.store).slot(request_id, &digest) {
+        Ok(Some(slot)) => slot,
+        Ok(None) => {
+            return err(
+                ErrorCode::IdempotencyConflict,
+                "queued request_id has different arguments",
+            );
+        }
+        Err(e) => return err(ErrorCode::Internal, e.to_string()),
+    };
+    let uid = slot.uid;
+    let mut reason = "queued: resource_capacity (earlier request)".to_string();
+    loop {
+        if slot.queued {
+            if poimen_local::disconnected(requester).unwrap_or(true) {
+                let _ = lock(&shared.store).dequeue(uid);
+                return err(ErrorCode::ResourceCapacity, "queued caller disconnected");
+            }
+            slot.first = match lock(&shared.store).queue_head(uid) {
+                Ok(Some(first)) if std::time::Instant::now() < deadline => first,
+                Ok(_) => return err(ErrorCode::ResourceCapacity, reason),
+                Err(e) => return err(ErrorCode::Internal, e.to_string()),
+            };
+        }
+        if slot.first {
+            let candidates = lock(&shared.registry)
+                .sessions
+                .iter()
+                .filter(|(_, e)| !e.session.state().is_final())
+                .map(|(&id, e)| crate::admission::Candidate {
+                    id,
+                    reservation: e.reservation.clone(),
+                    holder: e
+                        .holder
+                        .as_ref()
+                        .map(|p| p.pid)
+                        .zip(e.child_pid)
+                        .map(|(h, c)| (e.dir.clone(), h, c)),
+                })
+                .collect();
+            match crate::admission::decide(shared.governor.as_ref(), &reservation, candidates) {
+                AdmissionDecision::Allow => break,
+                AdmissionDecision::Deny { reason } => {
+                    if slot.queued {
+                        let _ = lock(&shared.store).dequeue(uid);
+                    }
+                    return err(ErrorCode::ResourceDenied, reason);
                 }
-                thread::sleep(Duration::from_millis(100));
+                AdmissionDecision::Queue { reason: why } => reason = why,
             }
         }
-    };
+        if !slot.queued {
+            let remaining = deadline
+                .saturating_duration_since(std::time::Instant::now())
+                .as_millis() as u64;
+            if remaining == 0 {
+                return err(ErrorCode::ResourceCapacity, reason);
+            }
+            match lock(&shared.store).enqueue(uid, request_id, &digest, remaining) {
+                Ok(true) => slot.queued = true,
+                Ok(false) => return err(ErrorCode::ResourceCapacity, reason),
+                Err(e) => return err(ErrorCode::Internal, e.to_string()),
+            }
+        }
+        drop(permit);
+        let _ = shared.refresh.try_send(());
+        thread::sleep(
+            Duration::from_millis(100)
+                .min(deadline.saturating_duration_since(std::time::Instant::now())),
+        );
+        permit = lock(&shared.admission);
+    }
+    if slot.queued && poimen_local::disconnected(requester).unwrap_or(true) {
+        let _ = lock(&shared.store).dequeue(uid);
+        return err(ErrorCode::ResourceCapacity, "queued caller disconnected");
+    }
     let (id, dir, ctx) = {
         let mut reg = lock(&shared.registry);
         let id = SessionId::new(reg.next_id);
@@ -546,21 +601,32 @@ fn handle_create(
                 format!("failed to persist topology counters: {e}"),
             );
         }
-        if let Some((rid, ref digest)) = receipt
-            && let Err(e) = lock(&shared.store).begin_create(rid, id, digest)
-        {
-            reg.topology.close_pane(loc.pane);
-            return err(
-                ErrorCode::Internal,
-                format!("failed to record in-flight request {rid}: {e}"),
-            );
-        }
         let session_topo = SessionTopology {
             machine: machine.clone(),
             workspace: loc.workspace,
             tab: loc.tab,
             pane: loc.pane,
         };
+        match lock(&shared.store).reserve(
+            &slot,
+            id,
+            request_id,
+            &digest,
+            &reservation,
+            &session_topo,
+        ) {
+            Ok(true) => {}
+            result => {
+                reg.topology.close_pane(loc.pane);
+                return match result {
+                    Err(e) => err(
+                        ErrorCode::Internal,
+                        format!("failed to reserve session: {e}"),
+                    ),
+                    _ => err(ErrorCode::ResourceCapacity, reason),
+                };
+            }
+        }
         let ctx = PaneContext::new(
             machine,
             loc.workspace,
@@ -576,7 +642,8 @@ fn handle_create(
                 reservation,
                 dir: dir.clone(),
                 child_pid: None,
-                holder_pid: None,
+                holder: None,
+                attempt: Some(uid),
                 topology: Some(session_topo),
             },
         );
@@ -584,7 +651,13 @@ fn handle_create(
     };
 
     drop(permit);
-    match spawn_holder(
+    let mut bound = None;
+    let result = spawn_holder(
+        |process| {
+            lock(&shared.store).bind_process(uid, process)?;
+            bound = Some(process.clone());
+            Ok(())
+        },
         &shared.children,
         &shared.cfg.holder_program,
         &shared.cfg.holder_args,
@@ -595,41 +668,47 @@ fn handle_create(
         args,
         cwd,
         extra_env,
-    ) {
-        Ok(meta) => {
-            if let Some(rid) = request_id {
-                let _ = lock(&shared.store).complete_request(rid, id);
-            }
-            let mut reg = lock(&shared.registry);
-            if let Some(entry) = reg.sessions.get_mut(&id) {
-                let _ = entry.session.apply(Event::Started);
-                entry.child_pid = Some(meta.child_pid);
-                entry.holder_pid = Some(meta.holder_pid);
-                shared.identity_ready.notify_all();
-                ResponseBody::Created { info: entry.info() }
-            } else {
-                err(ErrorCode::Internal, "session vanished during create")
-            }
+    );
+    let mut reg = lock(&shared.registry);
+    let Some(entry) = reg.sessions.get_mut(&id) else {
+        return err(ErrorCode::Internal, "session vanished during create");
+    };
+    if let Some(process) = bound {
+        entry.holder = Some(process.clone());
+        if let Ok(meta) = result
+            && meta
+                .topology
+                .as_ref()
+                .is_none_or(|t| Some(t) == entry.topology.as_ref())
+            && lock(&shared.store)
+                .confirm(uid, &process, meta.child_pid)
+                .is_ok()
+        {
+            let _ = entry.session.apply(Event::Started);
+            entry.child_pid = Some(meta.child_pid);
+            shared.identity_ready.notify_all();
+            return ResponseBody::Created { info: entry.info() };
         }
-        Err(e) => {
-            let msg = format!("failed to start holder: {e}");
-            if let Some(rid) = request_id {
-                let _ = lock(&shared.store).fail_request(rid, &msg);
-            }
-            let _ = fs::remove_dir_all(&dir);
-            let mut reg = lock(&shared.registry);
-            reg.topology.close_pane(ctx.pane);
-            if let Some(entry) = reg.sessions.get_mut(&id) {
-                let _ = entry.session.apply(Event::StartFailed);
-                shared.identity_ready.notify_all();
-            }
-            err(ErrorCode::Internal, msg)
-        }
+        // The frame may have arrived. Leave Starting charged until the
+        // controller proves death or confirms this very same process.
+        return err(
+            ErrorCode::AmbiguousRecovery,
+            format!("unconfirmed start for {id}; check the session before retrying"),
+        );
     }
+    let msg = format!("failed to start holder: {}", result.unwrap_err());
+    let _ = entry.session.apply(Event::StartFailed);
+    let released = lock(&shared.store).release(uid, Some(&msg));
+    reg.topology.close_pane(ctx.pane);
+    shared.identity_ready.notify_all();
+    err(
+        ErrorCode::Internal,
+        released.err().map(|e| e.to_string()).unwrap_or(msg),
+    )
 }
 
 fn refresh_entry(registry: &Mutex<Registry>, id: SessionId) {
-    let (dir, holder_pid, child_pid) = {
+    let (dir, holder, child_pid) = {
         let reg = lock(registry);
         let Some(entry) = reg.sessions.get(&id) else {
             return;
@@ -637,22 +716,25 @@ fn refresh_entry(registry: &Mutex<Registry>, id: SessionId) {
         if entry.session.state().is_final() {
             return;
         }
-        let (Some(holder), Some(child)) = (entry.holder_pid, entry.child_pid) else {
+        let (Some(holder), Some(child)) = (entry.holder.clone(), entry.child_pid) else {
             return;
         };
         (entry.dir.clone(), holder, child)
     };
-    let event = match query_status(&dir, id) {
-        Ok(st) if st.child_pid == child_pid => {
-            st.exit.map(|e| Event::ProcessExited(to_domain_exit(e)))
+    let event = if holder.gone() {
+        Some(Event::HolderLost)
+    } else {
+        match query_status(&dir, id) {
+            Ok(st) if st.child_pid == child_pid => {
+                st.exit.map(|e| Event::ProcessExited(to_domain_exit(e)))
+            }
+            _ => None,
         }
-        Err(_) if poimen_local::process_gone(holder_pid) => Some(Event::HolderLost),
-        _ => None,
     };
     if let Some(event) = event {
         let mut reg = lock(registry);
         if let Some(entry) = reg.sessions.get_mut(&id)
-            && entry.holder_pid == Some(holder_pid)
+            && entry.holder.as_ref().is_some_and(|p| p.pid == holder.pid)
             && entry.child_pid == Some(child_pid)
             && !entry.session.state().is_final()
         {
@@ -790,7 +872,7 @@ fn handle_detach(shared: &Shared, id: SessionId, client_id: ClientId) -> Respons
 
 fn handle_stop(shared: &Shared, id: SessionId) -> ResponseBody {
     refresh_entry(&shared.registry, id);
-    let (dir, info) = {
+    let (dir, info, holder, child) = {
         let mut reg = lock(&shared.registry);
         let Some(entry) = reg.sessions.get_mut(&id) else {
             return err(ErrorCode::UnknownSession, format!("unknown session {id}"));
@@ -801,10 +883,13 @@ fn handle_stop(shared: &Shared, id: SessionId) -> ResponseBody {
                 format!("cannot stop session {id} from state {:?}", e.from),
             );
         }
-        (entry.dir.clone(), entry.info())
+        let (Some(holder), Some(child)) = (entry.holder.clone(), entry.child_pid) else {
+            return err(ErrorCode::InvalidState, "unconfirmed holder");
+        };
+        (entry.dir.clone(), entry.info(), holder, child)
     };
 
-    match terminate_holder(&dir, id) {
+    match terminate_holder(&dir, id, &holder, child) {
         Ok(()) => {
             // The local v1 holder acknowledges after its explicit SIGKILL cleanup.
             // A timeout, reset or EOF is never an acknowledgement.
@@ -841,6 +926,9 @@ fn handle_grant_access(
                 format!("unknown session {session}"),
             );
         };
+        if entry.child_pid.is_none() || entry.session.state().is_final() {
+            return err(ErrorCode::InvalidState, "holder unavailable");
+        }
         entry.dir.clone()
     };
     let grant = match lock(&shared.store).reserve_grant(session, actor_id, domain_role) {

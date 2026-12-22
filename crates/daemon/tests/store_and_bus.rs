@@ -175,6 +175,9 @@ impl RunningDaemon {
         let sock = socket_path(&runtime_dir);
         let deadline = Instant::now() + Duration::from_secs(5);
         while !sock.exists() {
+            if handle.is_finished() {
+                panic!("daemon exited during startup: {:?}", handle.join());
+            }
             assert!(Instant::now() < deadline, "daemon did not bind socket");
             thread::sleep(Duration::from_millis(10));
         }

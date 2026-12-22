@@ -1,7 +1,10 @@
 //! Reconcile surviving holder processes after a daemon restart (see `docs/protocol/holder.md`).
 
+use crate::Store;
+use crate::holder_client::probe_with_timeout;
 use crate::holder_client::{probe_holder, to_domain_exit};
 use crate::server::SessionEntry;
+use crate::store::attempts::Process;
 use crate::topology_state::{
     PersistedTopology, default_machine_id, load_persisted_topology, save_persisted_topology,
 };
@@ -30,12 +33,13 @@ fn is_owned_regular_or_socket(path: &Path, owner_uid: u32) -> bool {
 
 /// Scan `<runtime_dir>/sessions/` and adopt every verifiable live holder.
 ///
-/// Unverifiable or stale session directories owned by `owner_uid` are removed and never cause
+/// Live but unverifiable attempts keep their directory and reservation. Recovery never causes
 /// a new shell to be started. Returns the reconciled session map, the next unused session number,
 /// the recovered monotonic topology registry, and a summary report.
 pub(crate) fn reconcile_sessions(
     runtime_dir: &Path,
     owner_uid: u32,
+    store: &Store,
 ) -> io::Result<(
     BTreeMap<SessionId, SessionEntry>,
     u64,
@@ -61,16 +65,68 @@ pub(crate) fn reconcile_sessions(
     let mut sessions = BTreeMap::new();
     let mut report = ReconcileReport::default();
 
-    let entries = match fs::read_dir(&dir) {
-        Ok(rd) => rd,
-        Err(e) if e.kind() == io::ErrorKind::NotFound => {
-            return Ok((sessions, next_session, topology, report));
+    store.expire_queue()?;
+    // The durable intent may precede creation of the directory itself.
+    // Always recover these first, even after losing the runtime directory.
+    for attempt in store.attempts()? {
+        let id = attempt.session;
+        next_session = next_session.max(id.number().saturating_add(1));
+        let Some(holder) = attempt.holder.filter(|process| !process.gone()) else {
+            // With no binding the private launch gate was never opened.
+            store.release(attempt.uid, None)?;
+            continue;
+        };
+        let path = dir.join(id.to_string());
+        let t = attempt.topology;
+        let mut session = Session::new(id, Owner(owner_uid));
+        let mut child_pid = None;
+        if is_owned_regular_or_socket(&path, owner_uid)
+            && is_owned_regular_or_socket(&path.join("meta.json"), owner_uid)
+            && is_owned_regular_or_socket(&path.join("holder.sock"), owner_uid)
+            && let Ok((meta, status)) =
+                probe_with_timeout(&path, id, std::time::Duration::from_millis(250))
+            && holder.verify(meta.holder_pid).is_ok()
+            && attempt.child.is_none_or(|pid| pid == meta.child_pid)
+            && meta.topology.as_ref().is_none_or(|reported| reported == &t)
+        {
+            store.confirm(attempt.uid, &holder, meta.child_pid)?;
+            session.apply(Event::Started).expect("starting");
+            child_pid = Some(meta.child_pid);
+            if let Some(exit) = status.exit {
+                let _ = session.apply(Event::ProcessExited(to_domain_exit(exit)));
+                store.release(attempt.uid, None)?;
+            }
+            report.adopted.push(id);
         }
+        topology.register_adopted(
+            PaneLocation {
+                workspace: t.workspace,
+                tab: t.tab,
+                pane: t.pane,
+            },
+            id,
+        );
+        sessions.insert(
+            id,
+            SessionEntry {
+                session,
+                dir: path,
+                reservation: attempt.reservation,
+                attempt: Some(attempt.uid),
+                child_pid,
+                holder: Some(holder),
+                topology: Some(t),
+            },
+        );
+    }
+
+    let entries = match fs::read_dir(&dir) {
+        Ok(rd) => Some(rd),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => None,
         Err(e) => return Err(e),
     };
-
     let mut legacy_adopted: Vec<SessionId> = Vec::new();
-    for entry in entries.flatten() {
+    for entry in entries.into_iter().flatten().flatten() {
         let path = entry.path();
         let Ok(meta) = fs::symlink_metadata(&path) else {
             continue;
@@ -83,6 +139,17 @@ pub(crate) fn reconcile_sessions(
         };
         next_session = next_session.max(id.number().saturating_add(1));
 
+        if sessions.contains_key(&id) {
+            continue;
+        }
+        if store.released(id)? {
+            // A late directory or a reused numeric PID cannot reopen a closed attempt.
+            if safe_to_remove(&path) {
+                fs::remove_dir_all(&path)?;
+                report.removed_stale.push(id);
+            }
+            continue;
+        }
         let meta_ok = is_owned_regular_or_socket(&path.join("meta.json"), owner_uid);
         let sock_ok = is_owned_regular_or_socket(&path.join("holder.sock"), owner_uid);
         let verified = if meta_ok && sock_ok {
@@ -144,12 +211,16 @@ pub(crate) fn reconcile_sessions(
                     dir: path,
                     reservation: crate::admission::estimate(poimen_sdk::ResourceRole::Active),
                     child_pid: Some(hmeta.child_pid),
-                    holder_pid: Some(hmeta.holder_pid),
+                    attempt: None,
+                    holder: Some(Process {
+                        pid: hmeta.holder_pid,
+                        birth: poimen_local::process_birth(hmeta.holder_pid)?,
+                    }),
                     topology: session_topo,
                 },
             );
             report.adopted.push(id);
-        } else {
+        } else if safe_to_remove(&path) {
             let _ = fs::remove_dir_all(&path);
             report.removed_stale.push(id);
         }
@@ -182,8 +253,8 @@ pub(crate) fn reconcile_sessions(
 
 /// Public helper to inspect/run reconciliation directly against a runtime directory.
 pub fn reconcile(runtime_dir: &Path, owner_uid: u32) -> io::Result<ReconcileReport> {
-    let _writer = crate::Store::open(runtime_dir)?;
-    let (_, _, _, report) = reconcile_sessions(runtime_dir, owner_uid)?;
+    let writer = crate::Store::open(runtime_dir)?;
+    let (_, _, _, report) = reconcile_sessions(runtime_dir, owner_uid, &writer)?;
     Ok(report)
 }
 
@@ -198,4 +269,17 @@ fn still_running_after_disconnect(pid: u32) -> bool {
         std::thread::sleep(std::time::Duration::from_millis(20));
     }
     !poimen_local::process_gone(pid)
+}
+
+fn safe_to_remove(path: &Path) -> bool {
+    if crate::read_meta(path).is_ok_and(|m| !poimen_local::process_gone(m.holder_pid)) {
+        return false;
+    }
+    match std::os::unix::net::UnixStream::connect(path.join("holder.sock")) {
+        Err(e) => matches!(
+            e.kind(),
+            io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused
+        ),
+        Ok(_) => false,
+    }
 }

@@ -1,5 +1,6 @@
 //! Client for talking to a holder process over its Unix socket and spawning new holders detached.
 
+use crate::store::attempts::Process;
 use poimen_domain::session::{ExitStatus, SessionId};
 use poimen_domain::topology::{MachineId, PaneContext, PaneId, TabId, WorkspaceId};
 use poimen_local::write_request;
@@ -120,6 +121,9 @@ fn hello_with_timeout(
     )
     .map_err(frame_to_io)?;
     let res: HolderResponse = read_frame(&mut stream).map_err(frame_to_io)?;
+    if res.id != 1 {
+        return Err(io::Error::other("wrong hello response id"));
+    }
     match res.body {
         HolderResponseBody::HelloOk {
             version: 1,
@@ -146,6 +150,14 @@ pub fn probe_holder(
     session_dir: &Path,
     expected_session: SessionId,
 ) -> io::Result<(HolderMeta, HolderStatus)> {
+    probe_with_timeout(session_dir, expected_session, Duration::from_secs(5))
+}
+
+pub(crate) fn probe_with_timeout(
+    session_dir: &Path,
+    expected_session: SessionId,
+    timeout: Duration,
+) -> io::Result<(HolderMeta, HolderStatus)> {
     let meta = read_meta(session_dir)?;
     if meta.session != expected_session {
         return Err(io::Error::new(
@@ -156,7 +168,12 @@ pub fn probe_holder(
             ),
         ));
     }
-    let (mut stream, child_pid) = connect_and_hello(session_dir, expected_session)?;
+    let (mut stream, child_pid) = hello_with_timeout(session_dir, expected_session, timeout)?;
+    if poimen_local::peer_pid(&stream, poimen_local::current_uid())? != meta.holder_pid {
+        return Err(io::Error::other(
+            "holder socket PID does not match metadata",
+        ));
+    }
     if child_pid != meta.child_pid {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
@@ -176,7 +193,9 @@ pub fn probe_holder(
     .map_err(frame_to_io)?;
     let res: HolderResponse = read_frame(&mut stream).map_err(frame_to_io)?;
     match res.body {
-        HolderResponseBody::Status { status } => Ok((meta, status)),
+        HolderResponseBody::Status { status } if res.id == 2 && status.child_pid == child_pid => {
+            Ok((meta, status))
+        }
         HolderResponseBody::Error { code, message } => Err(io::Error::other(format!(
             "holder status error ({code:?}): {message}"
         ))),
@@ -225,8 +244,20 @@ fn status_with_timeout(
     }
 }
 
-pub fn terminate_holder(session_dir: &Path, session: SessionId) -> io::Result<()> {
-    let (mut stream, _) = connect_and_hello(session_dir, session)?;
+pub(crate) fn terminate_holder(
+    session_dir: &Path,
+    session: SessionId,
+    holder: &Process,
+    child: u32,
+) -> io::Result<()> {
+    let (mut stream, pid) = connect_and_hello(session_dir, session)?;
+    holder.verify(poimen_local::peer_pid(
+        &stream,
+        poimen_local::current_uid(),
+    )?)?;
+    if pid != child {
+        return Err(io::Error::other("holder child changed"));
+    }
     write_request(
         &mut stream,
         &HolderRequest {
@@ -334,7 +365,8 @@ pub fn to_domain_exit(e: ExitInfo) -> ExitStatus {
 /// Spawn the holder as a separate detached process (its own session when `setsid` is available,
 /// otherwise its own process group) and wait until it answers `hello_ok`.
 #[allow(clippy::too_many_arguments)]
-pub fn spawn_holder(
+pub(crate) fn spawn_holder(
+    bind: impl FnOnce(&Process) -> io::Result<()>,
     children: &std::sync::Mutex<Vec<std::process::Child>>,
     holder_program: &Path,
     holder_args: &[String],
@@ -367,33 +399,28 @@ pub fn spawn_holder(
     }
     // The program owns the PTY, so the launcher's stdin can carry one
     // length-delimited frame. Neither argv nor the holder environment carries it.
-    let channel = if extra_env.is_empty() {
-        None
-    } else {
-        full_args.push("--env-stdin".into());
-        let (sender, receiver) = UnixStream::pair()?;
-        sender.set_write_timeout(Some(Duration::from_secs(5)))?;
-        Some((sender, receiver))
-    };
+    // Even an empty frame is a launch gate. EOF before the binding
+    // transaction commits prevents the holder from running the program.
+    full_args.push("--env-stdin".into());
+    let (mut sender, receiver) = UnixStream::pair()?;
+    sender.set_write_timeout(Some(Duration::from_secs(5)))?;
     full_args.push("--".to_string());
     full_args.push(program.to_string());
     full_args.extend(args.iter().cloned());
 
-    let mut child = spawn_detached(
-        holder_program,
-        &full_args,
-        channel.as_ref().map(|(_, reader)| reader),
-    )?;
-    if let Some((mut sender, receiver)) = channel {
-        drop(receiver);
-        if poimen_protocol::write_frame(&mut sender, extra_env).is_err() {
-            drop(sender);
-            let _ = child.kill();
-            let _ = child.wait();
-            return Err(io::Error::other("could not deliver session environment"));
-        }
-    }
-    let result = wait_ready(&mut child, session_dir, session);
+    let mut child = spawn_detached(holder_program, &full_args, &receiver)?;
+    drop(receiver);
+    let result = (|| {
+        let pid = child.id();
+        let process = Process {
+            pid,
+            birth: poimen_local::process_birth(pid)?,
+        };
+        bind(&process)?;
+        poimen_protocol::write_frame(&mut sender, extra_env).map_err(frame_to_io)?;
+        drop(sender);
+        wait_ready(&mut child, session_dir, session, &process)
+    })();
     children
         .lock()
         .unwrap_or_else(|e| e.into_inner())
@@ -405,21 +432,23 @@ fn wait_ready(
     child: &mut std::process::Child,
     session_dir: &Path,
     session: SessionId,
+    process: &Process,
 ) -> io::Result<HolderMeta> {
     let meta_path = session_dir.join("meta.json");
     let sock_path = session_dir.join("holder.sock");
     let deadline = Instant::now() + Duration::from_secs(5);
     loop {
-        if let Ok(Some(status)) = child.try_wait()
-            && !status.success()
-        {
+        if let Some(status) = child.try_wait()? {
             return Err(io::Error::other(format!(
                 "holder exited before becoming ready ({status})"
             )));
         }
         if meta_path.exists() && sock_path.exists() {
-            match probe_holder(session_dir, session) {
-                Ok((meta, _)) => return Ok(meta),
+            match probe_with_timeout(session_dir, session, Duration::from_millis(250)) {
+                Ok((meta, _)) => {
+                    process.verify(meta.holder_pid)?;
+                    return Ok(meta);
+                }
                 Err(_) if Instant::now() < deadline => {}
                 Err(e) => return Err(e),
             }
@@ -440,14 +469,9 @@ fn wait_ready(
 fn spawn_detached(
     program: &Path,
     args: &[String],
-    receiver: Option<&UnixStream>,
+    receiver: &UnixStream,
 ) -> io::Result<std::process::Child> {
-    let input = || -> io::Result<Stdio> {
-        match receiver {
-            Some(stream) => Ok(Stdio::from(OwnedFd::from(stream.try_clone()?))),
-            None => Ok(Stdio::null()),
-        }
-    };
+    let input = || -> io::Result<Stdio> { Ok(Stdio::from(OwnedFd::from(receiver.try_clone()?))) };
     let mut setsid = Command::new("setsid");
     setsid
         .arg(program)
