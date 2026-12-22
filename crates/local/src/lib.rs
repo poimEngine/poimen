@@ -3,7 +3,7 @@
 
 pub mod history;
 mod paths;
-pub use paths::{ensure_owned_dir, reject_links};
+pub use paths::{ensure_owned_dir, open_regular_beneath, reject_links};
 mod peer;
 pub use peer::{current_uid, disconnected, peer_pid, peer_session, process_birth, process_gone};
 

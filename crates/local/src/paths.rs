@@ -40,3 +40,75 @@ pub fn reject_links(dir: &Path) -> io::Result<()> {
     }
     Ok(())
 }
+
+/// Open a regular file below a worktree without traversing any symbolic
+/// links. Keep each parent open until its child is acquired so renames do
+/// not redirect a later path lookup through an unchecked ancestor.
+pub fn open_regular_beneath(root: &Path, relative: &Path) -> io::Result<File> {
+    use std::ffi::CString;
+    use std::mem::MaybeUninit;
+    use std::os::fd::{AsRawFd, FromRawFd};
+    use std::os::unix::ffi::OsStrExt;
+    use std::path::Component;
+
+    let invalid = || {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "expected a regular file below the worktree",
+        )
+    };
+    let mut parent = File::options()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_DIRECTORY | libc::O_NONBLOCK)
+        .open(root)?;
+    let mut parts = relative.components().peekable();
+    while let Some(part) = parts.next() {
+        let Component::Normal(name) = part else {
+            return Err(invalid());
+        };
+        let name = CString::new(name.as_bytes()).map_err(|_| invalid())?;
+        let mut flags =
+            libc::O_RDONLY | libc::O_CLOEXEC | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_NOCTTY;
+        let leaf = parts.peek().is_none();
+        if leaf {
+            // Reject devices and FIFOs before opening. Recheck the opened
+            // descriptor below in case the leaf was replaced concurrently.
+            let mut stat = MaybeUninit::<libc::stat>::uninit();
+            // SAFETY: parent and name are live, and stat is writable.
+            if unsafe {
+                libc::fstatat(
+                    parent.as_raw_fd(),
+                    name.as_ptr(),
+                    stat.as_mut_ptr(),
+                    libc::AT_SYMLINK_NOFOLLOW,
+                )
+            } < 0
+            {
+                return Err(io::Error::last_os_error());
+            }
+            // SAFETY: fstatat succeeded and initialized the whole struct.
+            if unsafe { stat.assume_init() }.st_mode & libc::S_IFMT != libc::S_IFREG {
+                return Err(invalid());
+            }
+        } else {
+            flags |= libc::O_DIRECTORY;
+        }
+        // SAFETY: name is a single NUL-terminated component, parent is
+        // live, and flags never request file creation.
+        let fd = unsafe { libc::openat(parent.as_raw_fd(), name.as_ptr(), flags) };
+        if fd < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        // SAFETY: a successful openat returns a new descriptor owned here.
+        let child = unsafe { File::from_raw_fd(fd) };
+        if leaf {
+            return if child.metadata()?.is_file() {
+                Ok(child)
+            } else {
+                Err(invalid())
+            };
+        }
+        parent = child;
+    }
+    Err(invalid())
+}

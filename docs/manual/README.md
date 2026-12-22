@@ -300,11 +300,19 @@ Con el daemon activo, ejecuta `poimen workspace new`. Usa el ID devuelto en `poi
 
 También puedes usar `Ctrl-\` en la TUI y recorrer el árbol con `j` y `k`. Pulsa Enter sobre la pestaña vacía para abrir su primer panel. Un clic en esa pestaña hace lo mismo. La barra superior muestra las pestañas con sesiones. El árbol lateral incluye las vacías.
 
+Al actualizar un archivo antiguo que solo contiene contadores, Poimen conserva los IDs siguientes y recupera las relaciones de las terminales identificadas. Los datos antiguos no permiten reconstruir espacios vacíos que nunca se guardaron. Consulta el [formato de almacenamiento](../protocol/local.md#workspace-and-tab-directory) antes de volver a una versión anterior.
+
 ### Recorrer listas largas
 
 En Skills, Roles, Tasks, Git Changes, Hosts y Patterns, usa las flechas, `j` y `k` o la rueda. El indicador `17/24` significa que está seleccionada la fila 17 de 24. Los clics solo afectan al modal abierto. Esc o `q` lo cierra. La rueda sobre el explorador desplaza la selección. Sobre Agents desplaza su lista sin cambiar de sesión.
 
-Al actualizar un archivo antiguo que solo contiene contadores, Poimen conserva los IDs siguientes y recupera las relaciones de las terminales identificadas. Los datos antiguos no permiten reconstruir espacios vacíos que nunca se guardaron. Consulta el [formato de almacenamiento](../protocol/local.md#workspace-and-tab-directory) antes de volver a una versión anterior.
+### Revisar cambios grandes en Git
+
+Pulsa `Ctrl-\` para entrar en navegación y `G` para abrir Git Changes. Selecciona una ruta con `j` o `k`. Usa `s` para añadirla al índice y `u` para retirarla conservando el archivo, incluso antes del primer commit. Los nombres con espacios, acentos o ` -> ` se tratan como rutas literales.
+
+- `[partial]` indica que la lista superó 4096 filas o 1 MiB de salida de Git en ese worktree. Consulta `git status --short --untracked-files=all` para ver el resto.
+- `[preview truncated]` indica una vista recortada. Poimen muestra hasta 64 KiB de entrada y hasta 180 líneas de archivos nuevos o 200 de un diff. Revisa `git diff` y `git diff --cached` antes de confirmar. El límite de la vista no limita lo que añades al índice con `s`.
+- Para un archivo sin seguimiento, Poimen examina los primeros 4 KiB al detectar binarios. La vista previa solo abre archivos regulares dentro del worktree, sin seguir enlaces simbólicos.
 
 ### Contrato de salida de la CLI JSON
 Todos los subcomandos bajo `workspace`, `tab`, `pane` y `agent` siguen un contrato estricto:

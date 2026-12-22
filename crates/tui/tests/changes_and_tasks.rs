@@ -247,11 +247,13 @@ fn renders_changes_and_tasks_modals_with_clickable_regions_at_80x24_and_140x40()
             worktree_path: PathBuf::from("/tmp/poimen"),
             branch: "main".into(),
             detached_head: false,
+            truncated: false,
             items: vec![poimen_tui::git_changes::GitChangeItem {
                 worktree_path: PathBuf::from("/tmp/poimen"),
                 repo_name: "poimen".into(),
                 branch: "main".into(),
                 path: "src/lib.rs".into(),
+                renamed_from: None,
                 status_letter: 'M',
                 section: ChangeSection::Unstaged,
                 binary: false,
@@ -297,7 +299,7 @@ fn renders_changes_and_tasks_modals_with_clickable_regions_at_80x24_and_140x40()
     state.change_groups[0].items.clear();
     group.items = (0..35)
         .map(|i| poimen_tui::git_changes::GitChangeItem {
-            path: format!("file-{i}"),
+            path: format!("file-{i}").into(),
             ..file.clone()
         })
         .collect();
@@ -331,4 +333,196 @@ fn renders_changes_and_tasks_modals_with_clickable_regions_at_80x24_and_140x40()
             .iter()
             .any(|r| r.action == HitAction::StopTaskSession(s1))
     );
+}
+
+#[test]
+fn literal_names_survive_status_stage_and_unstage_before_the_first_commit() {
+    let dir = temp_dir("literal");
+    git(&dir, &["init", "-b", "main"]);
+    for name in [
+        "informe -> final",
+        " café\tΔ \n ",
+        "a[1].txt",
+        "a1.txt",
+        ":(glob)*",
+        "--ours",
+    ] {
+        fs::write(dir.join(name), "one\n").unwrap();
+    }
+    let groups = collect_worktree_changes(&dir);
+    let entries = flatten_change_items(&groups);
+    for name in [
+        "informe -> final",
+        " café\tΔ \n ",
+        "a[1].txt",
+        ":(glob)*",
+        "--ours",
+    ] {
+        let item = entries
+            .iter()
+            .find(|i| i.path == name)
+            .unwrap_or_else(|| panic!("missing {name:?}"));
+        stage_file(item).unwrap();
+        let cached = Command::new("git")
+            .current_dir(&dir)
+            .args(["ls-files", "-z"])
+            .output()
+            .unwrap();
+        assert_eq!(cached.stdout, format!("{name}\0").as_bytes());
+        unstage_file(item).unwrap();
+        let cached = Command::new("git")
+            .current_dir(&dir)
+            .args(["ls-files", "-z"])
+            .output()
+            .unwrap();
+        assert!(cached.stdout.is_empty());
+        assert_eq!(fs::read_to_string(dir.join(name)).unwrap(), "one\n");
+    }
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn preview_refuses_symlinks_and_replaced_parent_directories() {
+    use std::os::unix::fs::symlink;
+    let root = temp_dir("links");
+    let dir = root.join("repo");
+    fs::create_dir(&dir).unwrap();
+    git(&dir, &["init", "-b", "main"]);
+    fs::write(root.join("private"), "outside-worktree").unwrap();
+    symlink("../private", dir.join("link")).unwrap();
+    fs::create_dir(dir.join("nested")).unwrap();
+    fs::write(dir.join("nested/private"), "inside").unwrap();
+    let groups = collect_worktree_changes(&dir);
+    let entries = flatten_change_items(&groups);
+    let direct = entries.iter().find(|i| i.path == "link").unwrap();
+    assert!(!load_file_diff(direct).join("").contains("outside-worktree"));
+    let nested = entries.iter().find(|i| i.path == "nested/private").unwrap();
+    fs::remove_dir_all(dir.join("nested")).unwrap();
+    symlink("..", dir.join("nested")).unwrap();
+    assert!(!load_file_diff(nested).join("").contains("outside-worktree"));
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn single_long_line_preview_is_bounded_even_without_a_newline() {
+    let dir = temp_dir("one-line");
+    git(&dir, &["init", "-b", "main"]);
+    fs::write(dir.join("huge"), vec![b'q'; 2 * 1024 * 1024]).unwrap();
+    let groups = collect_worktree_changes(&dir);
+    let item = &groups[0].items[0];
+    let diff = load_file_diff(item).join("\n");
+    assert!(diff.len() <= 66 * 1024, "{} bytes", diff.len());
+    assert!(diff.contains("truncated"));
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn rename_fields_keep_both_paths_and_do_not_consume_the_following_record() {
+    let dir = temp_dir("rename");
+    git(&dir, &["init", "-b", "main"]);
+    git(&dir, &["config", "user.email", "test@example.com"]);
+    git(&dir, &["config", "user.name", "Test User"]);
+    git(&dir, &["config", "status.renames", "true"]);
+    let old = "original -> antiguo";
+    let new = "café -> final";
+    fs::write(dir.join(old), "unchanged\n").unwrap();
+    git(&dir, &["add", "--", old]);
+    git(&dir, &["commit", "-m", "original"]);
+    git(&dir, &["mv", "--", old, new]);
+    fs::write(dir.join("z"), "extra").unwrap();
+    let groups = collect_worktree_changes(&dir);
+    let entries = flatten_change_items(&groups);
+    assert_eq!(entries.len(), 2);
+    let renamed = entries.iter().find(|i| i.path == new).unwrap();
+    assert_eq!(renamed.status_letter, 'R');
+    assert_eq!(
+        renamed.renamed_from.as_deref(),
+        Some(std::ffi::OsStr::new(old))
+    );
+    assert!(entries.iter().any(|i| i.path == "z"));
+    unstage_file(renamed).unwrap();
+    git(&dir, &["diff", "--cached", "--quiet"]);
+    assert_eq!(fs::read_to_string(dir.join(new)).unwrap(), "unchanged\n");
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn git_diff_output_is_limited_before_buffering_and_non_utf8_names_stay_distinct() {
+    use std::ffi::OsStr;
+    use std::os::unix::ffi::OsStrExt;
+    let dir = temp_dir("raw");
+    git(&dir, &["init", "-b", "main"]);
+    let bad = OsStr::from_bytes(b"raw-\xff");
+    fs::write(dir.join(bad), vec![b'a'; 512 * 1024]).unwrap();
+    fs::write(dir.join("raw-�"), "different").unwrap();
+    let entries = collect_worktree_changes(&dir);
+    let raw = entries[0].items.iter().find(|i| i.path == bad).unwrap();
+    stage_file(raw).unwrap();
+    let groups = collect_worktree_changes(&dir);
+    let entries = flatten_change_items(&groups);
+    let staged = entries
+        .iter()
+        .find(|i| i.path == bad && i.section == ChangeSection::Staged)
+        .unwrap();
+    assert!(
+        entries
+            .iter()
+            .any(|i| i.path == "raw-�" && i.section == ChangeSection::Untracked)
+    );
+    let diff = load_file_diff(staged).join("\n");
+    assert!(diff.contains("truncated") && diff.len() < 66 * 1024);
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn untracked_prefix_does_not_scan_a_sparse_file_or_a_changed_symlink() {
+    use std::os::unix::fs::symlink;
+    let dir = temp_dir("sparse");
+    git(&dir, &["init", "-b", "main"]);
+    let file = dir.join("huge");
+    fs::write(&file, vec![b'p'; 65536]).unwrap();
+    fs::OpenOptions::new()
+        .write(true)
+        .open(&file)
+        .unwrap()
+        .set_len(4u64 << 30)
+        .unwrap();
+    let groups = collect_worktree_changes(&dir);
+    let item = &groups[0].items[0];
+    assert!(!item.binary);
+    let lines = load_file_diff(item);
+    assert!(lines[0].contains("truncated"));
+    assert_eq!(lines.last().unwrap().len(), 65537);
+    fs::remove_file(&file).unwrap();
+    symlink("/dev/null", &file).unwrap();
+    assert!(load_file_diff(item)[0].contains("cannot read"));
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn preview_requires_a_relative_regular_file() {
+    use poimen_local::open_regular_beneath;
+    use std::os::unix::net::UnixListener;
+    let root = temp_dir("special");
+    let file = root.join("file");
+    fs::write(&file, "text").unwrap();
+    let _socket = UnixListener::bind(root.join("socket")).unwrap();
+    assert!(open_regular_beneath(&root, Path::new("file")).is_ok());
+    assert!(open_regular_beneath(&root, &file).is_err());
+    assert!(open_regular_beneath(&root, Path::new("../file")).is_err());
+    assert!(open_regular_beneath(&root, Path::new("socket")).is_err());
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn long_status_is_marked_partial() {
+    let dir = temp_dir("long-status");
+    git(&dir, &["init", "-b", "main"]);
+    for i in 0..4097 {
+        fs::write(dir.join(i.to_string()), "").unwrap();
+    }
+    let groups = collect_worktree_changes(&dir);
+    assert_eq!(groups[0].items.len(), 4096);
+    assert!(groups[0].truncated);
+    fs::remove_dir_all(dir).unwrap();
 }
