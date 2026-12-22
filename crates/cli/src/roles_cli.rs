@@ -1465,10 +1465,7 @@ fn spawn_role_inner(
         && !opts.no_prompt_paste
     {
         thread::sleep(Duration::from_millis(80));
-        let mut payload = Vec::with_capacity(opts.task.len() + 16);
-        payload.extend_from_slice(b"\x1b[200~");
-        payload.extend_from_slice(opts.task.as_bytes());
-        payload.extend_from_slice(b"\x1b[201~\r");
+        let payload = poimen_local::bracketed_paste(opts.task);
         prompt_sent = holder_write(runtime_dir, created.id, payload).is_ok();
     }
 

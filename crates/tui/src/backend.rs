@@ -3410,10 +3410,7 @@ fn spawn_role_in_tui(
                 && let Ok(mut h) = ActiveHolder::connect(runtime_dir, sid)
             {
                 thread::sleep(Duration::from_millis(60));
-                let mut payload = Vec::with_capacity(prompt_text.len() + 16);
-                payload.extend_from_slice(b"\x1b[200~");
-                payload.extend_from_slice(prompt_text.as_bytes());
-                payload.extend_from_slice(b"\x1b[201~\r");
+                let payload = poimen_local::bracketed_paste(prompt_text);
                 let _ = h.write_input(payload);
             }
             if let Ok(fresh) = load_sessions(daemon, runtime_dir, &state.sessions) {
