@@ -202,3 +202,5 @@ error ends the call without scheduling future work. Retry after releasing memory
 A `resource_denied` error is an explicit refusal. The request shape and
 success reply are unchanged. Clients with exhaustive error enums must
 update before they can decode these two new v1 errors.
+
+See [public beta compatibility](compatibility.md) for the PR checks and the procedure for changing a supported fixture.

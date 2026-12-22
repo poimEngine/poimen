@@ -16,6 +16,26 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
+  compatibility:
+    name: Public compatibility
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Test baseline changes and read-only workflow
+        run: python3 -B -m unittest discover -s tests -p test_compat.py
+      - name: Check public contracts for this exact revision
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: scripts/check/compat --base "$BASE_SHA" --head "$HEAD_SHA"
+
   checks:
     name: checks
     runs-on: ubuntu-latest
@@ -49,10 +69,11 @@ jobs:
   required:
     name: CI / required
     if: always()
-    needs: [checks]
+    needs: [checks, compatibility]
     runs-on: ubuntu-latest
     steps:
       - name: Fail unless every job succeeded
         run: |
+          test "${{ needs.compatibility.result }}" = "success"
           echo "checks: ${{ needs.checks.result }}"
           test "${{ needs.checks.result }}" = "success"

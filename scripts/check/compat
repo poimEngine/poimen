@@ -1,0 +1,99 @@
+#!/usr/bin/env python3
+"""Public beta contracts. Run only against the checkout under test."""
+import argparse
+import json
+import os
+from pathlib import Path
+import re
+import subprocess as sp
+import tempfile
+
+ROOT = Path(__file__).resolve().parents[2]
+FIXTURES = "tests/fixtures"
+CONTRACT = f"{FIXTURES}/compat"
+VERSION = f"{CONTRACT}/version"
+PROTECTED = (CONTRACT, f"{FIXTURES}/config", f"{FIXTURES}/protocol",
+             f"{FIXTURES}/external-sdk/src", f"{FIXTURES}/external-sdk/Cargo.toml")
+
+
+def git(*args):
+    return sp.check_output(["git", *args], text=True).strip()
+
+
+def require(condition, message):
+    if not condition:
+        raise SystemExit(message)
+
+
+def verify_version(base):
+    version = int(Path(VERSION).read_text())
+    require(version > 0, "Invalid compatibility version")
+    if not base:
+        return version
+    require(re.fullmatch("[0-9a-f]{40}", base), "Expected a full base commit SHA")
+    ancestor = git("merge-base", base, "HEAD")
+    previous = git("ls-tree", "--name-only", ancestor, "--", VERSION)
+    old = int(git("show", f"{ancestor}:{VERSION}")) if previous else 0
+    changes = git("diff", "--no-renames", "--name-only", "--diff-filter=MDT",
+                  ancestor, "HEAD", "--", *PROTECTED)
+    if changes or version != old:
+        require(version == old + 1, f"Protected fixtures changed. Bump {VERSION} and document migration.\n{changes}")
+        note = f"docs/protocol/migrations/compat-{version}.md"
+        require(not git("ls-tree", "--name-only", ancestor, "--", note), "Use a new migration note")
+        require(git("ls-tree", "--name-only", "HEAD", "--", note), f"Missing {note}")
+        text = Path(note).read_text()
+        for heading in ("Decision", "Migration", "Rollback"):
+            require(re.search(rf"^## {heading}\n\s*[^#\s]", text, re.M), f"Complete {heading} in {note}")
+    return version
+
+
+def reject_wrong_policy():
+    # Check the diagnostic so a missing dependency cannot count as a rejection.
+    output = sp.check_output(["cargo", "build", "--locked", "-p", "poimen-sdk",
+                              "--message-format=json"], text=True)
+    lib, = (Path(f) for msg in map(json.loads, output.splitlines())
+            if msg["reason"] == "compiler-artifact" and msg["target"]["name"] == "poimen_sdk"
+            for f in msg["filenames"] if f.endswith(".rlib"))
+    with tempfile.TemporaryDirectory() as target:
+        result = sp.run(["rustc", "--edition=2024", "--emit=metadata", "--out-dir", target,
+                         "--error-format=json", "--extern", f"poimen_sdk={lib}",
+                         "-L", f"dependency={lib.parent / 'deps'}", f"{CONTRACT}/wrong-policy.rs"],
+                        stderr=sp.PIPE, text=True)
+    errors = [d["code"]["code"] for d in map(json.loads, result.stderr.splitlines())
+              if d.get("level") == "error" and d.get("code")]
+    require(result.returncode != 0 and errors == ["E0308"], f"Expected policy type mismatch, got {errors}")
+
+
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--base", help="full base SHA of the pull request")
+    parser.add_argument("--head", help="require a clean checkout at this exact SHA")
+    args = parser.parse_args()
+    os.chdir(ROOT)
+    revision = git("rev-parse", "HEAD")
+    if args.head:
+        require(args.head == revision, "Incorrect candidate revision")
+        require(not git("status", "--porcelain"), "Candidate checkout must be clean")
+    version = verify_version(args.base)
+    for targets in [
+        ["-p", "poimen-config", "--test", "schema", "--test", "validation"],
+        ["-p", "poimen-protocol", "--test", "v1", "--test", "holder"],
+        ["-p", "poimen-cli", "--test", "compatibility", "--test", "resolve_pane",
+         "--test", "output_revisions"],
+        ["--manifest-path", f"{FIXTURES}/external-sdk/Cargo.toml"],
+    ]:
+        sp.run(["cargo", "test", "--locked", *targets], check=True)
+    reject_wrong_policy()
+    if args.head:
+        require(not git("status", "--porcelain") and revision == git("rev-parse", "HEAD"),
+                "Candidate checkout changed")
+    result = json.dumps(dict(core=revision, compatibility=version, policy="community",
+                             exact=bool(args.head), result="passed"), sort_keys=True)
+    print(result)
+    if args.head and (summary := os.environ.get("GITHUB_STEP_SUMMARY")):
+        with open(summary, "a") as out:
+            print("    " + result, file=out)
+
+
+if __name__ == "__main__":
+    main()
