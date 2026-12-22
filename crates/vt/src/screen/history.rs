@@ -3,7 +3,10 @@
 use super::Screen;
 use alacritty_terminal::grid::{Dimensions, Grid};
 use alacritty_terminal::index::{Column, Line};
-use alacritty_terminal::term::{TermMode, cell::Cell};
+use alacritty_terminal::term::{
+    TermMode,
+    cell::{Cell, Flags},
+};
 use std::io::{self, Read, Write};
 
 const PLAIN: u32 = 1 << 31;
@@ -109,9 +112,9 @@ impl Screen {
         self.check_dimensions(saved)?;
         let mut header = [0u8; 14];
         input.read_exact(&mut header)?;
-        if &header[..8] != MAGIC
-            || header[8..10] != self.cols.to_le_bytes()
-            || header[10..] != (saved as u32).to_le_bytes()
+        // The saved width may differ from the live one: rows are cut or padded below.
+        let saved_cols = u16::from_le_bytes([header[8], header[9]]) as usize;
+        if &header[..8] != MAGIC || saved_cols == 0 || header[10..] != (saved as u32).to_le_bytes()
         {
             return Err(invalid());
         }
@@ -126,12 +129,12 @@ impl Screen {
         for index in -(saved as i32)..0 {
             let target = index - recent as i32;
             let mut col = 0;
-            while col < self.cols as usize {
+            while col < saved_cols {
                 let mut run = [0u8; 6];
                 input.read_exact(&mut run)?;
                 let count = u16::from_le_bytes([run[0], run[1]]) as usize;
                 let code = u32::from_le_bytes(run[2..].try_into().unwrap());
-                if count == 0 || count > self.cols as usize - col {
+                if count == 0 || count > saved_cols - col {
                     return Err(invalid());
                 }
                 let cell: Cell = if code & PLAIN != 0 {
@@ -149,11 +152,18 @@ impl Screen {
                     serde_json::from_slice(&bytes).map_err(|_| invalid())?
                 };
                 if target >= -(total as i32) {
-                    for c in col..col + count {
+                    for c in col..(col + count).min(self.cols as usize) {
                         grid[Line(target)][Column(c)] = cell.clone();
                     }
                 }
                 col += count;
+            }
+            if saved_cols > self.cols as usize && target >= -(total as i32) {
+                // A wide cell cut at the new edge would leave half a character.
+                let last = &mut grid[Line(target)][Column(self.cols as usize - 1)];
+                if last.flags.contains(Flags::WIDE_CHAR) {
+                    *last = Cell::default();
+                }
             }
         }
         if input.read(&mut [0])? != 0 {
@@ -214,6 +224,59 @@ mod tests {
         let mut s = Screen::new(3, 24, 16);
         s.feed("\u{1b}[1;31mα界e\u{301}\u{1b}[m\r\nsecond\r\nthird\r\nfourth\r\nfifth".as_bytes());
         s
+    }
+    fn width_change(from: u16, to: u16, text: &str) -> (Screen, io::Result<()>, usize) {
+        let mut s = Screen::new(3, from, 16);
+        s.feed(text.as_bytes());
+        let n = s.scrollback_lines();
+        let saved = bytes(&s);
+        s.trim_history(0).unwrap();
+        s.resize(3, to);
+        let result = s
+            .prepare_history(&mut saved.as_slice(), n)
+            .and_then(|ready| s.install_history(ready));
+        (s, result, n)
+    }
+    fn history_text(s: &Screen) -> Vec<String> {
+        (-(s.scrollback_lines() as i32)..0)
+            .map(|i| {
+                let row = &s.term.grid()[Line(i)];
+                (0..s.cols as usize)
+                    .map(|c| row[Column(c)].c)
+                    .collect::<String>()
+                    .trim_end()
+                    .to_string()
+            })
+            .collect()
+    }
+    #[test]
+    fn history_is_padded_when_the_terminal_gets_wider() {
+        let (s, result, n) = width_change(8, 12, "one\r\ntwo\r\nthree\r\nfour\r\nfive\r\nsix");
+        result.unwrap();
+        assert_eq!(s.scrollback_lines(), n);
+        assert_eq!(history_text(&s), ["one", "two", "three"]);
+    }
+    #[test]
+    fn history_is_cut_when_the_terminal_gets_narrower() {
+        let (s, result, _) = width_change(12, 4, "abcdefgh\r\nijklmnop\r\nq\r\nr\r\ns\r\nt");
+        result.unwrap();
+        assert_eq!(history_text(&s), ["abcd", "ijkl", "q"]);
+    }
+    #[test]
+    fn a_wide_cell_cut_at_the_new_edge_is_dropped() {
+        let (s, result, _) = width_change(8, 3, "ab界\r\nx\r\ny\r\nz\r\nw");
+        result.unwrap();
+        assert_eq!(history_text(&s)[0], "ab");
+    }
+    #[test]
+    fn a_header_with_zero_width_is_rejected() {
+        let mut s = terminal();
+        let n = s.scrollback_lines();
+        let mut saved = bytes(&s);
+        saved[8] = 0;
+        saved[9] = 0;
+        s.trim_history(0).unwrap();
+        assert!(s.prepare_history(&mut saved.as_slice(), n).is_err());
     }
     #[test]
     fn history_roundtrip_preserves_grid_and_newer_output() {

@@ -157,3 +157,23 @@ fn mouse_reporting_and_sgr_modes_are_tracked() {
     assert!(!disabled.mouse_reporting);
     assert!(!disabled.mouse_sgr);
 }
+
+/// B10: history written at one width must still be restorable after the terminal is resized.
+#[test]
+fn saved_history_survives_a_width_change() {
+    let mut screen = Screen::new(3, 24, 16);
+    screen.feed(b"one\r\ntwo\r\nthree\r\nfour\r\nfive\r\nsix");
+    let saved_lines = screen.scrollback_lines();
+    assert!(saved_lines > 0);
+    let mut saved = vec![];
+    screen.write_history(&mut saved).unwrap();
+    screen.trim_history(0).unwrap();
+    screen.resize(3, 40);
+    let restored = screen
+        .prepare_history(&mut saved.as_slice(), saved_lines)
+        .and_then(|ready| screen.install_history(ready));
+    assert!(
+        restored.is_ok(),
+        "history saved at 24 columns was lost after resizing to 40: {restored:?}"
+    );
+}
