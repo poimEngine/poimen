@@ -77,6 +77,15 @@ impl OwnedSocket {
     pub fn bind(runtime_dir: &Path, owner_uid: u32) -> io::Result<Self> {
         prepare_runtime(runtime_dir, owner_uid)?;
 
+        // Serialize the incumbent check, key rotation and bind. UnixListener::bind
+        // also starts listening, so a client can send Hello before it returns.
+        let startup = poimen_local::private_lock_file(&runtime_dir.join("daemon.bind"))?;
+        startup.try_lock().map_err(|error| match error {
+            fs::TryLockError::WouldBlock => {
+                io::Error::new(io::ErrorKind::AddrInUse, "daemon is starting")
+            }
+            fs::TryLockError::Error(e) => e,
+        })?;
         let path = socket_path(runtime_dir);
         match fs::symlink_metadata(&path) {
             Ok(meta) => {
@@ -118,12 +127,15 @@ impl OwnedSocket {
             Err(e) => return Err(e),
         }
 
+        // Only rotate after ruling out a live listener. From the first
+        // successful connect, readers must see this generation's key.
+        let key = poimen_local::ListenerKey::publish(&path)?;
         let listener = UnixListener::bind(&path)?;
         fs::set_permissions(&path, fs::Permissions::from_mode(0o600))?;
         listener.set_nonblocking(true)?;
         let meta = fs::symlink_metadata(&path)?;
         Ok(Self {
-            key: std::sync::Arc::new(poimen_local::ListenerKey::publish(&path)?),
+            key: std::sync::Arc::new(key),
             listener,
             path,
             dev: meta.dev(),

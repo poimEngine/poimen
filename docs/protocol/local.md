@@ -10,6 +10,9 @@ before dispatch. Linux uses `SO_PEERCRED`. The macOS implementation uses
 A listener generates a fresh 32-byte value from the OS at bind time. It
 publishes the binary value in `daemon.auth` or `holder.auth` alongside the
 socket in the private runtime directory. The file is owner-only (`0600`).
+A private `daemon.bind` lock serializes daemon startup. The daemon checks
+for a live listener and publishes its new credential before making the
+socket connectable. A competing launcher leaves the running credential intact.
 The first `hello` includes a top-level `credential` array of 32 bytes.
 Subsequent frames keep their v1 shape. Never log the handshake or copy
 these files to a project, another host, an incident report or a backup.

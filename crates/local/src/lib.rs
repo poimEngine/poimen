@@ -28,7 +28,7 @@ pub struct Envelope<T> {
 pub struct ListenerKey([u8; 32]);
 
 impl ListenerKey {
-    /// Call after binding the socket, before accepting any connections.
+    /// The caller must have exclusive ownership of the listener path before rotating its key.
     pub fn publish(socket: &Path) -> io::Result<Self> {
         let mut key = [0; 32];
         File::open("/dev/urandom")?.read_exact(&mut key)?;
