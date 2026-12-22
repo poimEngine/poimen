@@ -13,7 +13,7 @@ pub use poimen_domain::session::SessionId;
 pub use poimen_domain::topology::{MachineId, PaneId, TabId, WorkspaceId};
 pub use poimen_protocol::{
     AgentMessageInfo, ErrorCode, MessageKindInfo, SUPPORTED_VERSIONS, SessionInfo, SessionTopology,
-    StateInfo, WaitInfo, WaitStatusInfo,
+    StateInfo, TopologyEntry, WaitInfo, WaitStatusInfo,
 };
 pub use policy::{
     AdmissionDecision, AdmissionRequest, CleanupCapability, CleanupReport, CommunityGovernor,

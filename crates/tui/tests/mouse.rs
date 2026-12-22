@@ -93,6 +93,8 @@ fn split_state() -> (ViewState, SessionId, SessionId) {
         keymap: KeymapConfig::default(),
         active_workspace: None,
         active_tab: None,
+        directory: Default::default(),
+        agent_offset: None,
         tree_selected: 0,
         collapsed_workspaces: Default::default(),
         collapsed_tabs: Default::default(),

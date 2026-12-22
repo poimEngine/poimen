@@ -1,0 +1,16 @@
+{
+  "entries": [
+    {
+      "workspace": "w1"
+    },
+    {
+      "workspace": "w2"
+    },
+    {
+      "tab": "w2:t1",
+      "workspace": "w2"
+    }
+  ],
+  "id": 11,
+  "type": "topology"
+}

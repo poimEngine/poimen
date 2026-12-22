@@ -56,6 +56,16 @@ Each page counts the JSON encoding of its records and the separating commas. It 
 
 The CLI, TUI and `PoimenClient::call` collect continuations and surface an error if a page fails. Use `PoimenClient::call_page` for a single page. See the [request](../../tests/fixtures/protocol/req-read-messages-after.json) and [response](../../tests/fixtures/protocol/res-messages-page.json) examples. Upgrade clients together for large lists. An older client can still read a single v1 page.
 
+## Workspace and tab directory
+
+Use `list_topology` after the handshake. A `topology` response lists a root for each workspace followed by one entry for each tab, in numeric order. A root has no `tab` field. Join the entries to live sessions by their stable IDs and to `list_labels` for names. An empty workspace or tab is a valid target for `create`. See the [request](../../tests/fixtures/protocol/req-list-topology.json) and [response](../../tests/fixtures/protocol/res-topology.json).
+
+Pages contain up to 512 entries. Only bounded numeric identifiers are serialized. Pass `next` unchanged as `cursor` until it is absent. The cursor holds the last key and both exclusive counter limits captured on the first read. This excludes newly allocated IDs. `PoimenClient::list_topology` assembles the directory. Use `call_page` to consume a page at a time.
+
+The private `topology.json` alongside `state.db` stores each workspace ID and its numeric tab IDs under `workspaces`. Counters stay global and monotonic. The daemon syncs a temporary file, renames it and syncs its directory before reporting success. An allocation that fails to publish is removed from the live directory. The daemon rejects duplicate IDs, zero IDs and entries at or above the corresponding counters. Restore this file and the matching database from a consistent copy if validation fails.
+
+On startup the daemon loads the directory before reconciling live panes. A legacy file without `workspaces` supplies counters only. Surviving sessions can recover their own relationships. Empty targets that were never recorded cannot be inferred. Clients and daemon should be upgraded together. A legacy daemon rewrites only counters. Export the directory and preserve an offline copy before a downgrade. Reconcile any newer allocations before restoring either file.
+
 ## Handshake
 
 The first request on a connection is `hello` with the versions the client speaks. The daemon answers `hello_ok` with the highest version both sides support, or `error` with `unsupported_version`. Any other request before `hello` gets `handshake_required`.

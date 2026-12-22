@@ -1,7 +1,9 @@
 //! Assemble one response page. Include commas and leave room for the largest
 //! request id, response type, array, two u64 cursor fields and length prefix.
 use super::err;
+use poimen_domain::topology::{Topology, WorkspaceId};
 use poimen_protocol::{ErrorCode, MAX_FRAME_LEN, PageCursor, ResponseBody};
+use poimen_protocol::{TopologyCursor, TopologyEntry};
 use serde::Serialize;
 
 const PAGE_BYTES: usize = if MAX_FRAME_LEN < 65_519 - 4 {
@@ -61,6 +63,76 @@ impl<T: Serialize> Page<T> {
         });
         build(self.rows, cursor)
     }
+}
+
+/// Each row contains only two bounded numeric IDs. Even 512 worst-case
+/// rows and their cursor fit one frame. Seek directly into the two maps.
+pub(super) fn topology(topology: &Topology, cursor: Option<TopologyCursor>) -> ResponseBody {
+    use std::ops::Bound::{Excluded, Unbounded};
+    let counters = topology.counters();
+    let (start, next_workspace, next_tab) = match cursor {
+        Some(c) => {
+            if c.last.workspace.number() >= c.next_workspace
+                || c.next_workspace > counters.next_workspace
+                || c.next_tab > counters.next_tab
+                || c.next_tab == 0
+                || c.last
+                    .tab
+                    .is_some_and(|t| t.workspace() != c.last.workspace || t.number() >= c.next_tab)
+            {
+                return err(ErrorCode::InvalidRequest, "invalid topology cursor");
+            }
+            (c.last.workspace, c.next_workspace, c.next_tab)
+        }
+        None => (
+            WorkspaceId::new(1),
+            counters.next_workspace,
+            counters.next_tab,
+        ),
+    };
+    let mut entries = Vec::new();
+    let mut push = |row| {
+        if entries.len() == 512 {
+            return false;
+        }
+        entries.push(row);
+        true
+    };
+    let mut more = false;
+    'outer: for (&workspace, tabs) in topology
+        .workspaces()
+        .range(start..WorkspaceId::new(next_workspace))
+    {
+        let resume = cursor.filter(|c| c.last.workspace == workspace);
+        if resume.is_none()
+            && !push(TopologyEntry {
+                workspace,
+                tab: None,
+            })
+        {
+            more = true;
+            break;
+        }
+        let lower = resume.and_then(|c| c.last.tab).map_or(Unbounded, Excluded);
+        for &tab in tabs
+            .range((lower, Unbounded))
+            .take_while(|t| t.number() < next_tab)
+        {
+            if !push(TopologyEntry {
+                workspace,
+                tab: Some(tab),
+            }) {
+                more = true;
+                break 'outer;
+            }
+        }
+    }
+    let next = more.then(|| TopologyCursor {
+        last: *entries.last().unwrap(),
+        next_workspace,
+        next_tab,
+    });
+    ResponseBody::Topology { entries, next }
 }
 
 #[cfg(test)]
@@ -184,5 +256,58 @@ mod tests {
                 ..
             }
         ));
+    }
+    #[test]
+    fn topology_pages_bound_ids_and_do_not_pick_up_concurrent_allocations() {
+        let mut tree = Topology::new(
+            poimen_domain::topology::MachineId::local(),
+            Default::default(),
+        );
+        let w = tree.allocate_workspace();
+        for _ in 0..1023 {
+            tree.allocate_tab(w).unwrap();
+        }
+        let empty = tree.allocate_workspace();
+        let mut pages = 0;
+        let result = collect_pages(RequestBody::ListTopology { cursor: None }, |request| {
+            let RequestBody::ListTopology { cursor } = request else {
+                panic!()
+            };
+            let body = topology(&tree, cursor);
+            let mut wire = Vec::new();
+            write_frame(
+                &mut wire,
+                &Response {
+                    id: u64::MAX,
+                    body: body.clone(),
+                },
+            )
+            .unwrap();
+            assert!(wire.len() <= 65519);
+            tree.allocate_tab(w).unwrap();
+            tree.allocate_tab(empty).unwrap();
+            tree.allocate_workspace();
+            pages += 1;
+            Ok::<_, ()>(body)
+        })
+        .unwrap();
+        let ResponseBody::Topology {
+            entries,
+            next: None,
+        } = result
+        else {
+            panic!()
+        };
+        assert_eq!(pages, 3);
+        assert_eq!(entries.len(), 1025);
+        assert!(entries.windows(2).all(|pair| pair[0] < pair[1]));
+        assert_eq!(
+            entries.last(),
+            Some(&TopologyEntry {
+                workspace: empty,
+                tab: None
+            })
+        );
+        assert_eq!(entries[1023].tab.unwrap().number(), 1023);
     }
 }

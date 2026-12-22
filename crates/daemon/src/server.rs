@@ -396,6 +396,9 @@ fn handle_client(shared: Arc<Shared>, mut conn: UnixStream, client_id: ClientId)
                 worktree_path.as_deref(),
             ),
             RequestBody::ListAgents { workspace } => handle_list_agents(&shared, workspace),
+            RequestBody::ListTopology { cursor } => {
+                page::topology(&lock(&shared.registry).topology, cursor)
+            }
             RequestBody::CreateWorkspace => handle_create_workspace(&shared),
             RequestBody::SetLabel { target, label } => {
                 handle_set_label(&shared, &target, label.as_deref())
@@ -606,19 +609,20 @@ fn handle_create(
     let (id, dir, ctx) = {
         let mut reg = lock(&shared.registry);
         let id = SessionId::new(reg.next_id);
+        let before = reg.topology.counters();
         let loc = match reg.topology.allocate_pane(workspace, tab, id) {
             Ok(loc) => loc,
             Err(e) => return err(ErrorCode::InvalidRequest, e.to_string()),
         };
         reg.next_id += 1;
         let machine = reg.topology.machine().clone();
-        let persisted =
-            PersistedTopology::from_state(&machine, reg.next_id, reg.topology.counters());
+        let persisted = PersistedTopology::from_state(&reg.topology, reg.next_id);
         if let Err(e) = save_persisted_topology(&shared.cfg.runtime_dir, &persisted) {
             reg.topology.close_pane(loc.pane);
+            reg.topology.discard_unpublished(before);
             return err(
                 ErrorCode::Internal,
-                format!("failed to persist topology counters: {e}"),
+                format!("failed to persist topology: {e}"),
             );
         }
         let session_topo = SessionTopology {
@@ -765,13 +769,14 @@ fn refresh_entry(registry: &Mutex<Registry>, id: SessionId) {
 
 fn handle_create_workspace(shared: &Shared) -> ResponseBody {
     let mut reg = lock(&shared.registry);
+    let before = reg.topology.counters();
     let workspace = reg.topology.allocate_workspace();
-    let persisted =
-        PersistedTopology::from_state(reg.topology.machine(), reg.next_id, reg.topology.counters());
+    let persisted = PersistedTopology::from_state(&reg.topology, reg.next_id);
     if let Err(e) = save_persisted_topology(&shared.cfg.runtime_dir, &persisted) {
+        reg.topology.discard_unpublished(before);
         return err(
             ErrorCode::Internal,
-            format!("failed to persist topology counters: {e}"),
+            format!("failed to persist topology: {e}"),
         );
     }
     ResponseBody::WorkspaceCreated { workspace }
@@ -779,16 +784,17 @@ fn handle_create_workspace(shared: &Shared) -> ResponseBody {
 
 fn handle_create_tab(shared: &Shared, workspace: WorkspaceId) -> ResponseBody {
     let mut reg = lock(&shared.registry);
+    let before = reg.topology.counters();
     let tab = match reg.topology.allocate_tab(workspace) {
         Ok(t) => t,
         Err(e) => return err(ErrorCode::InvalidRequest, e.to_string()),
     };
-    let persisted =
-        PersistedTopology::from_state(reg.topology.machine(), reg.next_id, reg.topology.counters());
+    let persisted = PersistedTopology::from_state(&reg.topology, reg.next_id);
     if let Err(e) = save_persisted_topology(&shared.cfg.runtime_dir, &persisted) {
+        reg.topology.discard_unpublished(before);
         return err(
             ErrorCode::Internal,
-            format!("failed to persist topology counters: {e}"),
+            format!("failed to persist topology: {e}"),
         );
     }
     ResponseBody::TabCreated { tab }
@@ -807,19 +813,26 @@ fn handle_set_label(shared: &Shared, target: &str, label: Option<&str>) -> Respo
             format!("name must be 1-{MAX_LABEL_CHARS} characters without control characters"),
         );
     }
-    let counters = lock(&shared.registry).topology.counters();
+    let registry = lock(&shared.registry);
+    let targets = registry.topology.workspaces();
     // Siblings share a scope: a name is unique among workspaces, or within one workspace's tabs or panes.
     let scope = if let Ok(w) = target.parse::<WorkspaceId>() {
-        w_known(&counters, w).then(|| "ws".to_string())
+        targets.contains_key(&w).then(|| "ws".to_string())
     } else if let Ok(t) = target.parse::<TabId>() {
-        (t.number() < counters.next_tab && w_known(&counters, t.workspace()))
+        targets
+            .get(&t.workspace())
+            .is_some_and(|tabs| tabs.contains(&t))
             .then(|| format!("{}:t", t.workspace()))
     } else if let Ok(p) = target.parse::<PaneId>() {
-        (p.number() < counters.next_pane && w_known(&counters, p.workspace()))
+        registry
+            .topology
+            .session_for_pane(p)
+            .is_some()
             .then(|| format!("{}:p", p.workspace()))
     } else {
         None
     };
+    drop(registry);
     let Some(scope) = scope else {
         return err(
             ErrorCode::InvalidRequest,
@@ -837,10 +850,6 @@ fn handle_set_label(shared: &Shared, target: &str, label: Option<&str>) -> Respo
         ),
         Err(e) => err(ErrorCode::Internal, e.to_string()),
     }
-}
-
-fn w_known(counters: &poimen_domain::topology::TopologyCounters, w: WorkspaceId) -> bool {
-    w.number() < counters.next_workspace
 }
 
 fn handle_list(shared: &Shared, cursor: Option<PageCursor>) -> ResponseBody {

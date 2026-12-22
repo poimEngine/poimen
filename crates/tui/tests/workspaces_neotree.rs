@@ -126,6 +126,8 @@ fn multi_workspace_state() -> (ViewState, WorkspaceId, WorkspaceId, TabId, TabId
         keymap: KeymapConfig::default(),
         active_workspace: Some(w1),
         active_tab: Some(t1),
+        directory: Default::default(),
+        agent_offset: None,
         tree_selected: 0,
         collapsed_workspaces: BTreeSet::new(),
         collapsed_tabs: BTreeSet::new(),
@@ -516,4 +518,79 @@ fn terminals_show_an_ascii_mark_in_the_tree_and_pane_title_at_80x24() {
     for m in marks.iter().take(state.sessions.len().min(3)) {
         assert!(text.contains(&format!("[{m}]")), "missing mark {m}\n{text}");
     }
+}
+
+#[test]
+fn empty_targets_and_scrolled_agent_rows_keep_their_ids_at_80x24() {
+    use poimen_protocol::TopologyEntry;
+    let (mut state, ..) = multi_workspace_state();
+    for i in 3..=30 {
+        let workspace = WorkspaceId::new(i);
+        state.directory.insert(
+            TopologyEntry {
+                workspace,
+                tab: None,
+            },
+            Some(format!("repo-{i}")),
+        );
+        state.directory.insert(
+            TopologyEntry {
+                workspace,
+                tab: Some(TabId::new(workspace, i + 2)),
+            },
+            Some(format!("tab-{i}")),
+        );
+    }
+    let template = state.sessions[0].clone();
+    for n in 10..=40 {
+        state.sessions.push(SessionSummary {
+            id: SessionId::new(n),
+            agent_name: Some(format!("agent-{n}")),
+            activity: AgentActivity::Idle,
+            ..template.clone()
+        });
+    }
+    let last = TabId::new(WorkspaceId::new(30), 32);
+    let rows = state.tree_rows();
+    state.tree_selected = rows
+        .iter()
+        .position(|row| matches!(row,TreeRow::Tab{id,pane_count:0,..} if *id==last))
+        .unwrap();
+    state.agent_offset = Some(999);
+    let (metrics, screen) = render_metrics(&state, 80, 24);
+    assert!(screen.contains("tab-30"), "{screen}");
+    let hit = metrics
+        .regions
+        .iter()
+        .find(|r| r.action == HitAction::SelectTab(last))
+        .unwrap();
+    assert_eq!(metrics.hit_test(hit.rect.x, hit.rect.y), Some(hit.action));
+    let agents = build_agents_panel(
+        &state.sessions,
+        state.panes.focused(),
+        &state.unseen_attention,
+    );
+    assert!(metrics.agent_start > 0);
+    let visible: Vec<_> = metrics
+        .regions
+        .iter()
+        .filter_map(|r| match r.action {
+            HitAction::FocusAgent(id) => Some(id),
+            _ => None,
+        })
+        .collect();
+    assert!(
+        visible
+            .iter()
+            .copied()
+            .eq(agents[metrics.agent_start..].iter().map(|e| e.session))
+    );
+    state.filter_input = "tab-30".into();
+    let (metrics, _) = render_metrics(&state, 80, 24);
+    assert!(
+        metrics
+            .regions
+            .iter()
+            .any(|r| r.action == HitAction::SelectTab(last))
+    );
 }

@@ -113,6 +113,8 @@ fn sample_state(ascii_only: bool) -> ViewState {
         keymap: KeymapConfig::default(),
         active_workspace: None,
         active_tab: None,
+        directory: Default::default(),
+        agent_offset: None,
         tree_selected: 0,
         collapsed_workspaces: Default::default(),
         collapsed_tabs: Default::default(),

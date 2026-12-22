@@ -1,18 +1,30 @@
-//! Durable persistence of monotonic daemon topology counters (`<state_dir>/topology.json`).
+//! Durable persistence of workspace and tab identities plus monotonic counters (`<state_dir>/topology.json`).
 
-use poimen_domain::topology::{MachineId, TopologyCounters};
+use poimen_domain::topology::{MachineId, Topology, TopologyCounters, WorkspaceId};
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeSet;
 use std::fs::{self, OpenOptions};
 use std::io::{self, Write};
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct WorkspaceRecord {
+    id: u64,
+    tabs: Vec<u64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct PersistedTopology {
     pub machine_id: String,
     pub next_session: u64,
     pub next_workspace: u64,
     pub next_tab: u64,
     pub next_pane: u64,
+    // Counter-only files predate the directory. Never guess which tab
+    // belonged to a workspace from a global counter.
+    #[serde(default)]
+    workspaces: Vec<WorkspaceRecord>,
 }
 
 impl PersistedTopology {
@@ -24,18 +36,51 @@ impl PersistedTopology {
         }
     }
 
-    pub(crate) fn from_state(
-        machine: &MachineId,
-        next_session: u64,
-        counters: TopologyCounters,
-    ) -> Self {
+    pub(crate) fn from_state(topology: &Topology, next_session: u64) -> Self {
+        let counters = topology.counters();
         Self {
-            machine_id: machine.to_string(),
+            machine_id: topology.machine().to_string(),
             next_session: next_session.max(1),
-            next_workspace: counters.next_workspace.max(1),
-            next_tab: counters.next_tab.max(1),
-            next_pane: counters.next_pane.max(1),
+            next_workspace: counters.next_workspace,
+            next_tab: counters.next_tab,
+            next_pane: counters.next_pane,
+            workspaces: topology
+                .workspaces()
+                .iter()
+                .map(|(workspace, tabs)| WorkspaceRecord {
+                    id: workspace.number(),
+                    tabs: tabs.iter().map(|tab| tab.number()).collect(),
+                })
+                .collect(),
         }
+    }
+
+    pub(crate) fn restore(&self, topology: &mut Topology) {
+        for ws in &self.workspaces {
+            topology.restore_workspace(WorkspaceId::new(ws.id), &ws.tabs);
+        }
+    }
+
+    fn valid(&self) -> bool {
+        let mut workspaces = BTreeSet::new();
+        let mut tabs = BTreeSet::new();
+        self.machine_id.parse::<MachineId>().is_ok()
+            && [
+                self.next_session,
+                self.next_workspace,
+                self.next_tab,
+                self.next_pane,
+            ]
+            .into_iter()
+            .all(|n| n > 0 && n < u64::MAX)
+            && self.workspaces.iter().all(|ws| {
+                (1..self.next_workspace).contains(&ws.id)
+                    && workspaces.insert(ws.id)
+                    && ws
+                        .tabs
+                        .iter()
+                        .all(|id| (1..self.next_tab).contains(id) && tabs.insert(*id))
+            })
     }
 }
 
@@ -85,20 +130,20 @@ pub(crate) fn read_topology(path: &Path, owner_uid: u32) -> Option<PersistedTopo
         return None;
     }
     let raw = fs::read_to_string(path).ok()?;
-    let val: serde_json::Value = serde_json::from_str(&raw).ok()?;
-    Some(PersistedTopology {
-        machine_id: val.get("machine_id")?.as_str()?.to_string(),
-        next_session: val.get("next_session")?.as_u64()?,
-        next_workspace: val.get("next_workspace")?.as_u64()?,
-        next_tab: val.get("next_tab")?.as_u64()?,
-        next_pane: val.get("next_pane")?.as_u64()?,
-    })
+    let state: PersistedTopology = serde_json::from_str(&raw).ok()?;
+    state.valid().then_some(state)
 }
 
 pub(crate) fn save_persisted_topology(
     runtime_dir: &Path,
     state: &PersistedTopology,
 ) -> io::Result<()> {
+    if !state.valid() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "invalid workspace directory or counters",
+        ));
+    }
     let final_path = topology_path(runtime_dir);
     let tmp = final_path.with_extension("json.tmp");
     // Only the daemon holding the state writer lock can be publishing counters.
@@ -113,16 +158,7 @@ pub(crate) fn save_persisted_topology(
         .mode(0o600)
         .open(&tmp)?;
     fs::set_permissions(&tmp, fs::Permissions::from_mode(0o600))?;
-    let val = serde_json::json!({
-        "machine_id": state.machine_id,
-        "next_session": state.next_session,
-        "next_workspace": state.next_workspace,
-        "next_tab": state.next_tab,
-        "next_pane": state.next_pane,
-    });
-    let body = serde_json::to_string_pretty(&val)
-        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))?;
-    file.write_all(body.as_bytes())?;
+    serde_json::to_writer(&mut file, state).map_err(io::Error::other)?;
     file.write_all(b"\n")?;
     file.sync_all()?;
     drop(file);

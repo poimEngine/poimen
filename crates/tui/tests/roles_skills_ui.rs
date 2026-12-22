@@ -109,6 +109,8 @@ fn sample_overlay_state(overlay: OverlayMode, ascii_only: bool) -> ViewState {
         keymap: KeymapConfig::default(),
         active_workspace: Some(w1),
         active_tab: Some(t1),
+        directory: Default::default(),
+        agent_offset: None,
         tree_selected: 0,
         collapsed_workspaces: BTreeSet::new(),
         collapsed_tabs: BTreeSet::new(),
@@ -363,4 +365,81 @@ fn renders_clickable_roles_skills_help_overlays_and_enriched_agents_panel() {
             .iter()
             .any(|r| r.action == HitAction::CloseOverlay)
     );
+}
+
+#[test]
+fn skills_snapshot_80x24_follows_selection_and_targets_the_visible_row() {
+    let mut state = sample_overlay_state(OverlayMode::Skills, true);
+    let template = state.skill_rows[0].clone();
+    state.skill_rows = (0..24)
+        .map(|n| SkillOverlayRow {
+            name: format!("skill-{n:02}"),
+            description: format!("Example {n:02}"),
+            is_global: false,
+            tier: "user".into(),
+            ..template.clone()
+        })
+        .collect();
+    state.overlay_selected = 23;
+    let (metrics, screen) = render_metrics(&state, 80, 24);
+    let snapshot = screen
+        .lines()
+        .map(str::trim_end)
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert_eq!(
+        format!("{snapshot}\n"),
+        include_str!("snapshots/skills-80x24.txt")
+    );
+    let hit = metrics
+        .regions
+        .iter()
+        .find(|r| r.action == HitAction::ToggleSkillIndex(23))
+        .unwrap();
+    assert_eq!(metrics.hit_test(hit.rect.x, hit.rect.y), Some(hit.action));
+    assert!(
+        !metrics
+            .regions
+            .iter()
+            .any(|r| r.action == HitAction::ToggleSkillIndex(0))
+    );
+}
+
+#[test]
+fn modal_hides_background_actions_while_retaining_terminal_dimensions() {
+    let mut state = sample_overlay_state(OverlayMode::None, true);
+    let (base, _) = render_metrics(&state, 80, 24);
+    let mode = base
+        .regions
+        .iter()
+        .find(|r| r.action == HitAction::ToggleFocusMode)
+        .unwrap();
+    for overlay in [
+        OverlayMode::Roles,
+        OverlayMode::Skills,
+        OverlayMode::Machines,
+        OverlayMode::Tasks,
+        OverlayMode::Help,
+        OverlayMode::Patterns,
+        OverlayMode::Changes,
+    ] {
+        state.overlay = overlay;
+        let (metrics, _) = render_metrics(&state, 80, 24);
+        assert_eq!(metrics.panes, base.panes);
+        assert_eq!(metrics.hit_test(mode.rect.x, mode.rect.y), None);
+        assert!(!metrics.sidebar_contains(2, 5));
+        assert!(
+            metrics
+                .regions
+                .iter()
+                .any(|r| r.action == HitAction::CloseOverlay)
+        );
+        assert!(!metrics.regions.iter().any(|r| matches!(
+            r.action,
+            HitAction::FocusPane(_)
+                | HitAction::ClosePane(_)
+                | HitAction::NewWorkspace
+                | HitAction::CloseTab(_)
+        )));
+    }
 }

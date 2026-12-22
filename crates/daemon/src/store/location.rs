@@ -147,7 +147,10 @@ pub(super) fn open(runtime: &Path) -> io::Result<Store> {
         }
     }
     if !exists(&topology, uid)? {
-        let initial = PersistedTopology::from_state(&default_machine_id(), 1, Default::default());
+        let initial = PersistedTopology::from_state(
+            &poimen_domain::topology::Topology::new(default_machine_id(), Default::default()),
+            1,
+        );
         save_persisted_topology(runtime, &initial)?;
     }
     private_file(&path, uid)?;

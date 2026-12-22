@@ -228,6 +228,8 @@ fn renders_changes_and_tasks_modals_with_clickable_regions_at_80x24_and_140x40()
         keymap: KeymapConfig::default(),
         active_workspace: Some(w1),
         active_tab: Some(t1),
+        directory: Default::default(),
+        agent_offset: None,
         tree_selected: 0,
         collapsed_workspaces: BTreeSet::new(),
         collapsed_tabs: BTreeSet::new(),
@@ -290,4 +292,43 @@ fn renders_changes_and_tasks_modals_with_clickable_regions_at_80x24_and_140x40()
                 .any(|r| r.action == HitAction::SelectChangeIndex(0))
         );
     }
+    let mut group = state.change_groups[0].clone();
+    let file = group.items[0].clone();
+    state.change_groups[0].items.clear();
+    group.items = (0..35)
+        .map(|i| poimen_tui::git_changes::GitChangeItem {
+            path: format!("file-{i}"),
+            ..file.clone()
+        })
+        .collect();
+    state.change_groups.push(group);
+    state.overlay_selected = 34;
+    let (metrics, screen) = render_metrics(&state, 80, 24);
+    assert!(screen.contains("file-34"), "{screen}");
+    assert!(
+        metrics
+            .regions
+            .iter()
+            .any(|r| r.action == HitAction::SelectChangeIndex(34))
+    );
+    state.overlay = OverlayMode::Tasks;
+    for n in 2..=35 {
+        state.sessions.push(SessionSummary {
+            id: SessionId::new(n),
+            ..state.sessions[0].clone()
+        });
+    }
+    let (metrics, _) = render_metrics(&state, 80, 24);
+    assert!(
+        metrics
+            .regions
+            .iter()
+            .any(|r| r.action == HitAction::StopTaskSession(SessionId::new(35)))
+    );
+    assert!(
+        !metrics
+            .regions
+            .iter()
+            .any(|r| r.action == HitAction::StopTaskSession(s1))
+    );
 }
