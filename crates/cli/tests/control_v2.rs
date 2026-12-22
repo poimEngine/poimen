@@ -643,3 +643,198 @@ fn cli_reports_negotiated_methods_and_consumes_every_page_before_watching() {
     assert_eq!(event["frame"]["change"]["op"], "modified");
     assert_ne!(event["frame"]["cursor"], cursor);
 }
+
+#[test]
+fn managed_v1_socket_filters_workspace_and_refuses_foreign_sessions() {
+    use poimen_protocol::{ErrorCode, PageCursor, RequestBody::*};
+    const TEST: &str = "managed_v1_socket_filters_workspace_and_refuses_foreign_sessions";
+    let Some(socket) = std::env::var_os("POIMEN_SCOPE_TEST") else {
+        let d = Daemon::start();
+        d.run(&["workspace", "new"]);
+        d.run(&[
+            "agent",
+            "start",
+            "--workspace",
+            "w2",
+            "--name",
+            "outside",
+            "--",
+            "/bin/sleep",
+            "30",
+        ]);
+        let mut operator = PoimenClient::connect(&d.socket()).unwrap();
+        for ws in ["w1", "w2"] {
+            assert!(matches!(
+                operator
+                    .call(SetLabel {
+                        target: ws.into(),
+                        label: Some(ws.into())
+                    })
+                    .unwrap(),
+                ResponseBody::LabelSet { .. }
+            ));
+        }
+        let scope = format!("POIMEN_SCOPE_TEST={}", d.socket().display());
+        d.run(&[
+            "agent",
+            "start",
+            "--workspace",
+            "w1",
+            "--name",
+            "inside",
+            "--",
+            "/usr/bin/env",
+            &scope,
+            std::env::current_exe().unwrap().to_str().unwrap(),
+            "--exact",
+            TEST,
+            "--nocapture",
+        ]);
+        let end = deadline();
+        while !d.root.join("scoped").exists() {
+            assert!(Instant::now() < end, "panel policy failed");
+            thread::sleep(Duration::from_millis(20));
+        }
+        assert!(
+            matches!(operator.call(Inspect{session:SessionId::new(1)}).unwrap(),
+            ResponseBody::Info{info} if info.state==StateInfo::Running)
+        );
+        assert!(
+            matches!(operator.call(List).unwrap(), ResponseBody::Sessions{sessions} if sessions.len()==2)
+        );
+        return;
+    };
+    let path = Path::new(&socket);
+    let mut client = PoimenClient::connect(path).unwrap();
+    let w1 = "w1".parse().unwrap();
+    let w2 = "w2".parse().unwrap();
+    let foreign = SessionId::new(1);
+    for request in [
+        Stop { session: foreign },
+        Inspect { session: foreign },
+        Attach { session: foreign },
+        Detach { session: foreign },
+        ListAccess { session: foreign },
+        ListAgents {
+            workspace: Some(w2),
+        },
+        CreateWorkspace,
+        CreateTab { workspace: w2 },
+        Create {
+            workspace: Some(w2),
+            tab: None,
+            program: "/bin/true".into(),
+            cwd: None,
+            args: vec![],
+            extra_env: Default::default(),
+            request_id: None,
+        },
+    ] {
+        let reply = client.call(request).unwrap();
+        assert!(
+            matches!(
+                reply,
+                ResponseBody::Error {
+                    code: ErrorCode::PermissionDenied,
+                    ..
+                }
+            ),
+            "{reply:?}"
+        );
+    }
+    for request in [
+        List,
+        ListAfter {
+            cursor: PageCursor {
+                after: 1,
+                through: 2,
+            },
+        },
+    ] {
+        assert!(
+            matches!(client.call(request).unwrap(),ResponseBody::Sessions{sessions}
+            if sessions.len()==1 && sessions[0].topology.as_ref().unwrap().workspace==w1)
+        );
+    }
+    assert!(
+        matches!(client.call(ListTopology{cursor:None}).unwrap(),ResponseBody::Topology{entries,..}
+        if !entries.is_empty() && entries.iter().all(|e|e.workspace==w1))
+    );
+    assert!(
+        matches!(client.call(ListLabels).unwrap(),ResponseBody::Labels{labels}
+        if labels.len()==1 && labels.contains_key("w1"))
+    );
+    assert!(
+        matches!(client.call(ListAgents{workspace:None}).unwrap(),ResponseBody::Agents{agents}
+        if agents.len()==1 && agents[0].name=="inside")
+    );
+    fs::write(
+        path.parent().unwrap().parent().unwrap().join("scoped"),
+        "ok",
+    )
+    .unwrap();
+}
+
+#[test]
+fn ordinary_panel_creates_in_its_own_workspace_by_default() {
+    use poimen_protocol::{ErrorCode, RequestBody::*};
+    const TEST: &str = "ordinary_panel_creates_in_its_own_workspace_by_default";
+    let Some(socket) = std::env::var_os("POIMEN_CREATE_SCOPE_TEST") else {
+        let d = Daemon::start();
+        d.run(&["workspace", "new"]);
+        let scope = format!("POIMEN_CREATE_SCOPE_TEST={}", d.socket().display());
+        d.run(&[
+            "start",
+            "--workspace",
+            "w2",
+            "--",
+            "/usr/bin/env",
+            &scope,
+            std::env::current_exe().unwrap().to_str().unwrap(),
+            "--exact",
+            TEST,
+            "--nocapture",
+        ]);
+        let end = deadline();
+        while !d.root.join("created").exists() {
+            assert!(
+                Instant::now() < end,
+                "implicit creation escaped the workspace"
+            );
+            thread::sleep(Duration::from_millis(20));
+        }
+        return;
+    };
+    let path = Path::new(&socket);
+    let mut client = PoimenClient::connect(path).unwrap();
+    let create = |workspace, tab| Create {
+        workspace,
+        tab,
+        program: "/bin/true".into(),
+        cwd: None,
+        args: vec![],
+        extra_env: Default::default(),
+        request_id: None,
+    };
+    for request in [
+        create(Some("w1".parse().unwrap()), None),
+        create(None, Some("w1:t1".parse().unwrap())),
+    ] {
+        assert!(matches!(
+            client.call(request).unwrap(),
+            ResponseBody::Error {
+                code: ErrorCode::PermissionDenied,
+                ..
+            }
+        ));
+    }
+    assert!(
+        matches!(client.call(create(None,None)).unwrap(),ResponseBody::Created{info}
+        if info.topology.as_ref().unwrap().workspace.to_string()=="w2")
+    );
+    fs::write(
+        path.parent().unwrap().parent().unwrap().join("created"),
+        "ok",
+    )
+    .unwrap();
+}

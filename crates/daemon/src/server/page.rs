@@ -67,7 +67,11 @@ impl<T: Serialize> Page<T> {
 
 /// Each row contains only two bounded numeric IDs. Even 512 worst-case
 /// rows and their cursor fit one frame. Seek directly into the two maps.
-pub(super) fn topology(topology: &Topology, cursor: Option<TopologyCursor>) -> ResponseBody {
+pub(super) fn topology(
+    topology: &Topology,
+    cursor: Option<TopologyCursor>,
+    scope: Option<WorkspaceId>,
+) -> ResponseBody {
     use std::ops::Bound::{Excluded, Unbounded};
     let counters = topology.counters();
     let (start, next_workspace, next_tab) = match cursor {
@@ -103,6 +107,9 @@ pub(super) fn topology(topology: &Topology, cursor: Option<TopologyCursor>) -> R
         .workspaces()
         .range(start..WorkspaceId::new(next_workspace))
     {
+        if scope.is_some_and(|ws| ws != workspace) {
+            continue;
+        }
         let resume = cursor.filter(|c| c.last.workspace == workspace);
         if resume.is_none()
             && !push(TopologyEntry {
@@ -173,7 +180,7 @@ mod tests {
                 RequestBody::ListAfter { cursor } => Some(cursor),
                 other => panic!("unexpected {other:?}"),
             };
-            let body = session_page(&registry, cursor);
+            let body = session_page(&registry, cursor, None);
             let mut wire = Vec::new();
             write_frame(
                 &mut wire,
@@ -200,7 +207,8 @@ mod tests {
                 Some(PageCursor {
                     after: 10,
                     through: 9
-                })
+                }),
+                None
             ),
             ResponseBody::Error {
                 code: ErrorCode::InvalidRequest,
@@ -273,7 +281,7 @@ mod tests {
             let RequestBody::ListTopology { cursor } = request else {
                 panic!()
             };
-            let body = topology(&tree, cursor);
+            let body = topology(&tree, cursor, None);
             let mut wire = Vec::new();
             write_frame(
                 &mut wire,
