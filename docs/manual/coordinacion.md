@@ -46,6 +46,35 @@ plazo, permanece registrada. Consulta `read` de nuevo o cancela con
 `resolved` acredita la recepción de una entrega de ese panel con esa clave.
 Comprueba el trabajo antes de aceptarlo. Elige otra clave para una revisión nueva.
 
+## Verificar un resultado
+
+Usa `expect` y `submit` cuando necesites comprobar quién produjo la respuesta, qué revisión declaró y en qué formato la entregó. Acordad una clave nueva, una revisión de entrada y un formato. En `guia` registra la espera.
+
+```bash
+poimen agent coord expect --target revision --key informe-42 --input-revision r42 --format json
+```
+
+En `revision` prepara el contenido. Este ejemplo para Linux calcula la huella SHA-256 sin añadir un salto de línea. Conserva los espacios, las comillas y los acentos del original.
+
+```bash
+contenido='{"pruebas":18,"fallos":0}'
+huella=$(printf '%s' "$contenido" | sha256sum | cut -d' ' -f1)
+poimen agent coord submit --target guia --key informe-42 --input-revision r42 --format json --sha256 "$huella" --payload "$contenido"
+```
+
+Vuelve a `guia` y consulta la entrega.
+
+```bash
+poimen agent coord read --target revision --key informe-42
+```
+
+Busca `wait.status` igual a `resolved` y guarda `artifact_ref`. El campo `evidence.accepted_at_ms` indica cuándo Poimen comprobó la entrega. Después de revisar el contenido, usa `poimen agent coord ack --message-id m2` con el `message_id` real. El acuse registra el procesamiento en `evidence.acknowledged_at_ms`. La exactitud de los datos sigue requiriendo revisión.
+
+- Si el resultado llega primero, `expect` lo verifica al registrar la espera. Si llega después, `read` permite recuperarlo. Repetir la misma operación conserva el identificador original.
+- Cada entrega admite hasta 8 KiB. Elige `text` para texto, `json` para un objeto JSON o `table/v1` para tiempos en milisegundos. Una tabla válida es `{"reference":"base","unit":"ms","rows":[{"name":"inicio","value":12.5}]}`.
+- Usa otra clave si cambia la revisión o si antes utilizaste `deliver` y `wait`. Si una espera provoca un ciclo, consulta `poimen agent coord waits` y cancela la dependencia innecesaria antes de reintentar.
+- En MCP usa `poimen_expect` y `poimen_submit`. Por ejemplo, pasa `{"target":"revision","key":"informe-42","input_revision":"r42","format":"json"}` a `poimen_expect`.
+
 ## Crear un hijo
 
 Desde `guia`, consulta `poimen agent coord capacity`. Si quedan plazas, ejecuta
@@ -88,6 +117,8 @@ mismos campos que `agent coord` con guiones bajos en las claves JSON.
 | `permission_denied` | Comprueba la identidad, el rol y que el destinatario pertenezca al mismo espacio. |
 | `resource_capacity` | Consulta las plazas disponibles y la presión de memoria antes de volver a intentarlo. |
 | `idempotency_conflict` | Revisa la clave ya entregada o el nombre del hijo existente. |
+| `invalid_evidence` | Comprueba los bytes de la respuesta, la huella, la revisión, el formato y el productor elegido. |
+| `invalid_request` | Comprueba la clave, el plazo máximo de 3000 ms y si hay esperas circulares. |
 | `unsupported_version` | Actualiza el daemon junto con el cliente. Los agentes anteriores necesitan una sesión nueva para utilizar las herramientas. |
 
 [Contrato de coordinación](../protocol/coordinacion.md) · [Instrucciones por rol](agentes.md)

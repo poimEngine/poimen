@@ -189,6 +189,7 @@ You are running inside a managed **Poimen** pane. Every `poimen` CLI command aut
 - Never edit another agent's `worktree_path`; hand off commits/branches via `deliverable` bus messages.\n\
 - Run `poimen agent coord identity` and `poimen agent coord capacity`. If authorized, request a child with `poimen agent coord delegate --role tester --name checks --task \"Run tests\"`. Never create raw panes to bypass a refusal.\n\
 - Agree on a unique result key. The worker runs `poimen agent coord deliver --target lead --key test-42 --payload \"passed\"`. The recipient runs `poimen agent coord wait --target checks --key test-42 --timeout-ms 2000`. Use `read` with the same target and key to retrieve the result. A pending wait survives a timeout. A delivery still needs review.\n\
+- For a verified result, agree on `--key`, `--input-revision` and `--format` (text, json object or table/v1). The recipient uses `poimen agent coord expect --target checks` with those fields. The producer uses `poimen agent coord submit --target lead` with the same fields, `--payload` and `--sha256` (lowercase hex digest of the exact UTF-8 bytes). Check `artifact_ref`. Never downgrade a rejected result to a plain delivery or a manual wait. Avoid circular waits.\n\
 - For a local MCP client start `poimen mcp` over stdio in this agent session. The tools use the same operation names prefixed with `poimen_`.",
         ),
         (

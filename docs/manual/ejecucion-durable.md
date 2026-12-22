@@ -32,6 +32,8 @@ Crea tres nodos para medir antes, medir después y redactar. El tercero depende 
 
 El controlador entrega `Accept` cuando ha confirmado la salida del proceso y validado la evidencia. La transacción comprueba tarea, nodo, intento vigente, revisión de entrada, formato y referencia de artefacto. El primer resultado satisface una dependencia. El segundo deja listo el nodo de informe. Inicia el informe después de reanudar, valida su resultado y aplica `Finish`. La ausencia de una salida devuelve `missing_evidence`.
 
+Para un intento vinculado a un agente local, el controlador usa el mismo UUID del intento que aparece en `poimen agent coord identity`. Toma `artifact_ref` de la [entrega verificada](coordinacion.md#verificar-un-resultado). Al aplicar `Accept` el escritor comprueba en la misma transacción el recibo, el espacio, el intento y la huella del contenido retenido. El acuse del buzón identifica quién procesó el mensaje. La confirmación de salida del proceso sigue a cargo del controlador.
+
 Ante un fallo confirmado usa `AttemptFailed` y vuelve a iniciar el nodo con un UID nuevo. Un resultado del intento anterior recibe `stale_attempt`. Si la parada sigue sin confirmar, conserva el intento activo. `Cancel` bloquea nuevos inicios y resultados. Cada `StopConfirmed` libera solo el proceso correspondiente.
 
 ## Esquema y recuperación

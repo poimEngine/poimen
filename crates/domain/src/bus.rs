@@ -234,3 +234,112 @@ pub fn validate_request_id(id: &str) -> Result<(), BusError> {
     }
     Ok(())
 }
+
+/// Format and input revision agreed by both endpoints, independent of the result key.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Requirement<'a> {
+    pub format: &'a str,
+    pub input_revision: &'a str,
+}
+
+impl Requirement<'_> {
+    pub fn valid(self) -> bool {
+        matches!(self.format, "text" | "json" | "table/v1")
+            && validate_request_id(self.input_revision).is_ok()
+    }
+
+    /// Check the exact UTF-8 bytes that will be hashed and retained. The timing
+    /// table has one unit for all rows, with an explicit reference to the sample.
+    pub fn accepts(self, payload: &str) -> bool {
+        if !self.valid() || validate_payload(payload).is_err() {
+            return false;
+        }
+        match self.format {
+            "text" => !payload.trim().is_empty() && !payload.contains('\0'),
+            "json" => {
+                serde_json::from_str::<serde_json::Value>(payload).is_ok_and(|v| v.is_object())
+            }
+            "table/v1" => serde_json::from_str::<TimingTable>(payload).is_ok_and(|table| {
+                !table.reference.trim().is_empty()
+                    && table.unit == "ms"
+                    && !table.rows.is_empty()
+                    && table.rows.iter().all(|row| {
+                        !row.name.trim().is_empty() && row.value >= 0.0 && row.value.is_finite()
+                    })
+            }),
+            _ => false,
+        }
+    }
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct TimingTable {
+    reference: String,
+    unit: String,
+    rows: Vec<TimingRow>,
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct TimingRow {
+    name: String,
+    value: f64,
+}
+
+#[cfg(test)]
+mod evidence_tests {
+    use super::*;
+
+    #[test]
+    fn timing_tables_need_a_reference_and_millisecond_measurements() {
+        let table = Requirement {
+            format: "table/v1",
+            input_revision: "v9",
+        };
+        let good = r#"{"reference":"before","unit":"ms","rows":[{"name":"build","value":2.5}]}"#;
+        assert!(table.accepts(good));
+        for (old, new) in [
+            ("before", " "),
+            ("ms", "s"),
+            ("2.5", "-1"),
+            ("build", ""),
+            ("reference", "source"),
+        ] {
+            assert!(!table.accepts(&good.replace(old, new)));
+        }
+        assert!(!table.accepts(r#"{"reference":"a","unit":"ms","rows":[]}"#));
+    }
+
+    #[test]
+    fn invalid_formats_revisions_and_payloads_are_rejected() {
+        let spec = Requirement {
+            format: "text",
+            input_revision: "v1",
+        };
+        assert!(
+            !Requirement {
+                input_revision: " ",
+                ..spec
+            }
+            .valid()
+        );
+        assert!(
+            !Requirement {
+                format: "opaque",
+                ..spec
+            }
+            .valid()
+        );
+        for body in ["\0", " \t", &"a".repeat(MAX_MESSAGE_PAYLOAD_BYTES + 1)] {
+            assert!(!spec.accepts(body));
+        }
+        let json = Requirement {
+            format: "json",
+            ..spec
+        };
+        assert!(json.accepts(r#"{"pass":true}"#));
+        assert!(!json.accepts("true"));
+        assert!(!json.accepts("{"));
+    }
+}

@@ -429,6 +429,8 @@ pub enum ErrorCode {
     AmbiguousRecovery,
     /// A create receipt already binds this request_id to different arguments.
     IdempotencyConflict,
+    /// A negotiated evidence request failed its contract or content check.
+    InvalidEvidence,
     /// No session was allocated. The client may retry after capacity changes.
     ResourceCapacity,
     /// Explicit refusal by the daemon governor.

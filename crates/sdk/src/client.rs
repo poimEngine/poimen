@@ -110,6 +110,15 @@ impl PoimenClient {
         body: RequestBody,
         deadline: Instant,
     ) -> Result<ResponseBody, SdkError> {
+        if let RequestBody::Coordinate { action } = &body
+            && action.requires_evidence()
+            && !self.supports(poimen_protocol::coordination::EVIDENCE)
+        {
+            return Err(SdkError::Daemon {
+                code: poimen_protocol::ErrorCode::UnsupportedVersion,
+                message: "agent evidence requires an updated daemon".into(),
+            });
+        }
         if matches!(
             body,
             RequestBody::Coordinate { .. } | RequestBody::CreateAgent { .. }

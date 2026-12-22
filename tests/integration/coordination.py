@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Real managed PTYs, authenticated daemon and an MCP client using stdio."""
 import concurrent.futures
+import hashlib
 import json
 import os
 import sqlite3
@@ -40,7 +41,7 @@ def worker():
         assert "tools" in init["result"]["capabilities"], init
         rpc("notifications/initialized", {}, notify=True)
         tools = rpc("tools/list", {})["result"]["tools"]
-        assert len(tools) == 12 and all(t["name"].startswith("poimen_") for t in tools)
+        assert len(tools) == 14 and all(t["name"].startswith("poimen_") for t in tools)
         (directory / "ready").touch()
         while True:
             if not (directory / "request").exists():
@@ -145,6 +146,14 @@ def check(binary, root):
         call("worker", "mcp", "ack", message_id=msg["message"]["id"])
         assert not call("worker", "cli", "inbox", unread=True)["messages"]
         sent = call("worker", "mcp", "deliver", target="lead", key="early", payload="answer")
+        # Store a complete early result, then restart before the recipient knows it exists.
+        requirements = dict(input_revision="r42", format="json")
+        payload = '{"resultado":"válido"}'
+        digest = hashlib.sha256(payload.encode()).hexdigest()
+        proof = dict(**requirements, payload=payload, sha256=digest)
+        early_proof = call("worker", "mcp", "submit", target="lead", key="before", **proof)
+        assert early_proof["evidence"]["attempt_uid"] == identity["attempt_uid"], early_proof
+        assert early_proof["evidence"]["accepted_at_ms"] is None
         daemon.kill()
         daemon.wait(timeout=5)
         daemon = start()
@@ -169,6 +178,56 @@ def check(binary, root):
             call("worker", "cli", "deliver", target="lead", key="later", payload="final")
             assert future.result()["wait"]["status"] == "resolved"
         assert len(call("lead", "cli", "waits")["waits"]) == 3
+        assert call("worker", "cli", "submit", target="lead", key="before", **proof) == early_proof
+        assert call("lead", "cli", "expect", target="worker", key="early", **requirements)["code"] == "invalid_evidence"
+        assert call("lead", "mcp", "wait", target="worker", key="before")["code"] == "idempotency_conflict"
+        mismatch = dict(requirements, input_revision="r41")
+        assert call("lead", "mcp", "expect", target="worker", key="before", **mismatch)["code"] == "invalid_evidence"
+        assert len(call("lead", "cli", "waits")["waits"]) == 3
+        mid = early_proof["message_id"]
+        assert call("worker", "mcp", "ack", message_id=mid)["code"] == "permission_denied"
+        call("lead", "cli", "ack", message_id=mid)
+        receipt = call("lead", "mcp", "read", target="worker", key="before")
+        assert receipt["evidence"]["acknowledged_at_ms"] and not receipt["evidence"]["accepted_at_ms"]
+        accepted = call("lead", "cli", "expect", target="worker", key="before", **requirements)
+        assert accepted["wait"]["outcome"] == mid and accepted["evidence"]["accepted_at_ms"]
+        assert call("lead", "mcp", "expect", target="worker", key="before", **requirements) == accepted
+        assert call("worker", "cli", "submit", target="lead", key="before", **proof) == accepted
+        assert call("worker", "mcp", "submit", target="lead", key="spoof",
+                    attempt_uid=identity["attempt_uid"], **proof)["rpc_error"] == -32602
+
+        pending = call("lead", "mcp", "expect", target="worker", key="after", **requirements)
+        assert pending["wait"]["status"] == "pending"
+        assert call("worker", "cli", "wait", target="lead", key="cycle")["code"] == "invalid_request"
+        assert call("worker", "mcp", "expect", target="lead", key="cycle", **requirements)["code"] == "invalid_request"
+        assert not call("worker", "cli", "waits")["waits"]
+        assert call("worker", "cli", "deliver", target="lead", key="after", payload=payload)["code"] == "idempotency_conflict"
+        for bad in [dict(sha256="0" * 64), dict(input_revision="r40"), dict(format="text"),
+                    dict(payload="null", sha256=hashlib.sha256(b"null").hexdigest())]:
+            rejected = call("worker", "mcp", "submit", target="lead", key="after", **(proof | bad))
+            assert rejected["code"] == "invalid_evidence", rejected
+        question = call("worker", "cli", "send", target="lead", kind="question", payload="after")
+        call("lead", "cli", "ack", message_id=question["message"]["id"])
+        assert call("lead", "cli", "read", target="worker", key="after") == pending
+        with concurrent.futures.ThreadPoolExecutor() as pool:
+            future = pool.submit(call, "lead", "mcp", "expect", target="worker", key="after",
+                                 timeout_ms=3000, **requirements)
+            time.sleep(.15)
+            late = call("worker", "cli", "submit", target="lead", key="after", **proof)
+            assert late == future.result()
+        assert late["wait"]["id"] == pending["wait"]["id"] and late["wait"]["status"] == "resolved"
+        assert late["artifact_ref"] == f"poimen:message:{late['message_id']}:sha256:{digest}"
+        assert late["evidence"]["sha256"] == digest and late["evidence"]["accepted_at_ms"]
+        assert call("worker", "mcp", "submit", target="lead", key="after", **proof) == late
+        changed = dict(proof, payload="{}", sha256=hashlib.sha256(b"{}").hexdigest())
+        assert call("worker", "cli", "submit", target="lead", key="after", **changed)["code"] == "idempotency_conflict"
+        messages = call("lead", "mcp", "inbox", unread=True)["messages"]
+        assert [m["id"] for m in messages if m["payload"] == payload] == [late["message_id"]]
+        reverse = call("worker", "cli", "expect", target="lead", key="cycle", **requirements)
+        call("worker", "mcp", "cancel", wait_id=reverse["wait"]["id"])
+        canceled = call("lead", "mcp", "submit", target="worker", key="cycle", **proof)
+        assert canceled["wait"]["status"] == "canceled" and not canceled["evidence"]["accepted_at_ms"]
+        assert len(call("lead", "cli", "waits")["waits"]) == 5
         assert call("worker", "mcp", "delegate", role="tester", name="bad", task="no")["code"] == "permission_denied"
         assert call("lead", "cli", "capacity")["slots"] == 3
         for mode, name in (("mcp", "one"), ("cli", "two")):
@@ -184,12 +243,14 @@ def check(binary, root):
         assert len(cli("agent", "list")["agents"]) == 6
         db = next((root / "state").rglob("state.db"))
         with sqlite3.connect(f"file:{db}?mode=ro", uri=True) as conn:
+            assert conn.execute("SELECT COUNT(*) FROM agent_evidence WHERE accepted_at_ms IS NOT NULL").fetchone()[0] == 2
+            assert conn.execute("SELECT COUNT(*) FROM agent_messages WHERE payload=?", (payload,)).fetchone()[0] == 3
             rows = conn.execute("SELECT * FROM coordination_denials").fetchall()
             assert rows and "secret-marker" not in repr(rows)
             assert conn.execute("SELECT count(*) FROM agent_messages WHERE payload='answer'").fetchone()[0] == 1
         audit = (root / "log").read_text()
         assert "denied operation=coordination" in audit and "secret-marker" not in audit
-        print("PASS local agent identity, delegated PTYs, CLI/MCP parity, restart, inbox and results")
+        print("PASS local agent identity, delegated PTYs, CLI/MCP parity, restart, inbox, evidence and cycles")
     except Exception:
         for path in root.glob("*/failure"):
             print(path.read_text(), file=sys.stderr)

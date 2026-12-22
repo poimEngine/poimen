@@ -4,7 +4,7 @@ mod capacity;
 #[path = "mcp/mod.rs"]
 mod mcp;
 use crate::store::coordination::Scope;
-use poimen_protocol::coordination::COORDINATION;
+use poimen_protocol::coordination::{COORDINATION, EVIDENCE};
 mod control;
 mod page;
 mod pressure;
@@ -216,7 +216,11 @@ fn send(conn: &mut UnixStream, id: u64, body: ResponseBody) -> Result<(), FrameE
         return write_frame(
             conn,
             &poimen_protocol::HelloResponse {
-                capabilities: vec![poimen_protocol::RESOLVE_PANE.into(), COORDINATION.into()],
+                capabilities: vec![
+                    poimen_protocol::RESOLVE_PANE.into(),
+                    COORDINATION.into(),
+                    EVIDENCE.into(),
+                ],
                 response: Response { id, body },
             },
         );
@@ -1166,6 +1170,9 @@ fn handle_register_wait(
     }
     match lock(&shared.store).register_wait(workspace, waiter, &awaited, reason) {
         Ok(wait) => ResponseBody::WaitRegistered { wait },
+        Err(e) if e.kind() == io::ErrorKind::InvalidInput => {
+            err(ErrorCode::InvalidRequest, e.to_string())
+        }
         Err(e) => err(ErrorCode::Internal, e.to_string()),
     }
 }

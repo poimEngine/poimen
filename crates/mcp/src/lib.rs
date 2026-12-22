@@ -1,7 +1,7 @@
 //! Local stdio adapter. No shell dispatch and no caller-selected pane identity.
 use poimen_protocol::{
     RequestBody, ResponseBody,
-    coordination::{COORDINATION, Coordination},
+    coordination::{COORDINATION, Coordination, EVIDENCE},
 };
 use poimen_sdk::PoimenClient;
 use rmcp::{
@@ -20,7 +20,8 @@ use tokio::sync::Semaphore;
 pub fn call(socket: &Path, action: Coordination) -> Result<Value, Value> {
     let unavailable = |_| json!({"code":"daemon_unavailable"});
     let mut client = PoimenClient::connect(socket).map_err(unavailable)?;
-    if !client.supports(COORDINATION) {
+    if !client.supports(COORDINATION) || (action.requires_evidence() && !client.supports(EVIDENCE))
+    {
         return Err(json!({"code":"unsupported_version"}));
     }
     match client
@@ -34,7 +35,7 @@ pub fn call(socket: &Path, action: Coordination) -> Result<Value, Value> {
 }
 
 pub fn schema() -> Value {
-    json!({"capability":COORDINATION,"tools":tools()})
+    json!({"capability":COORDINATION,"evidence_capability":EVIDENCE,"tools":tools()})
 }
 
 // One tagged enum is the wire contract and the source of each tool's schema.
@@ -150,7 +151,7 @@ mod tests {
     #[test]
     fn tools_have_a_closed_input_schema_and_no_identity_selector() {
         let tools = tools();
-        assert_eq!(tools.len(), 12);
+        assert_eq!(tools.len(), 14);
         for tool in tools {
             assert_eq!(tool.input_schema["additionalProperties"], false);
             for field in ["op", "workspace", "from", "pane", "program", "can_spawn"] {
