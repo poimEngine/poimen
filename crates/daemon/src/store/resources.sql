@@ -47,3 +47,15 @@ CREATE TRIGGER IF NOT EXISTS resource_retired AFTER DELETE ON resources
 BEGIN
     INSERT INTO retired_resources VALUES(OLD.uid, OLD.owner_machine, OLD.resource_version+1);
 END;
+
+-- Managed runs share the versioned projection and its journal. Historical
+-- attempts remain readable, but only one can hold a node at a time.
+CREATE INDEX IF NOT EXISTS execution_members ON resources(json_extract(spec,'$.run_uid'),kind,phase)
+    WHERE json_extract(spec,'$.poimen_lifecycle')='v1';
+CREATE UNIQUE INDEX IF NOT EXISTS one_active_attempt ON resources(
+    json_extract(spec,'$.run_uid'),json_extract(spec,'$.body.node_uid'))
+    WHERE json_extract(spec,'$.poimen_lifecycle')='v1' AND kind='Attempt'
+    AND phase IN ('working','cancel_pending');
+CREATE UNIQUE INDEX IF NOT EXISTS one_accepted_result ON resources(
+    json_extract(spec,'$.run_uid'),json_extract(spec,'$.body.node_uid'))
+    WHERE json_extract(spec,'$.poimen_lifecycle')='v1' AND kind='Result';

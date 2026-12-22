@@ -56,6 +56,7 @@ El daemon migra la base anterior al primer arranque. Consulta [cómo comprobar y
 ---
 
 Para desarrollar controladores, consulta [cómo versionar recursos y resolver escrituras concurrentes](recursos-versionados.md).
+Para coordinar tareas locales, consulta el [modelo de ejecución durable](ejecucion-durable.md).
 
 ## 3. Usar la TUI interactiva (`poimen tui`)
 
