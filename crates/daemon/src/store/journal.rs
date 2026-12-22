@@ -125,6 +125,45 @@ impl Table {
     }
 }
 
+/// Tables whose live rows are already bounded or discarded by the daemon, so their full history
+/// has no value. Replay keeps only the newest event of each key, which is all it reads.
+const COMPACTABLE: &[&str] = &["agent_messages", "capacity_queue"];
+
+/// Drop superseded events of [`COMPACTABLE`] tables, and the events of rows that no longer exist.
+/// Replay gives the same projection before and after. Two events always survive: the newest of
+/// the whole log, so positions never repeat, and the one holding the highest message id, because
+/// a deleted row still consumes its ID. Returns the number of events removed.
+pub(super) fn compact(conn: &Connection) -> rusqlite::Result<usize> {
+    // A savepoint nests inside the transaction that opens the store and also stands alone.
+    conn.execute_batch("SAVEPOINT journal_compact;")?;
+    let run = || -> rusqlite::Result<usize> {
+        // The log is append-only except for this one statement. DDL is transactional in
+        // SQLite, so a failure restores the guard together with the rows.
+        conn.execute_batch("DROP TRIGGER IF EXISTS log_no_delete;")?;
+        let removed = conn.execute(
+            "DELETE FROM event_log
+             WHERE entity IN (SELECT value FROM json_each(?1))
+               AND position <> (SELECT max(position) FROM event_log)
+               AND position <> coalesce((SELECT position FROM event_log WHERE entity='agent_messages'
+                      ORDER BY json_extract(body,'$.id') DESC, position DESC LIMIT 1), -1)
+               AND (op='remove' OR EXISTS (SELECT 1 FROM event_log newer WHERE newer.entity=event_log.entity
+                      AND newer.row_key=event_log.row_key AND newer.position>event_log.position))",
+            [serde_json::to_string(COMPACTABLE).unwrap_or_default()],
+        )?;
+        conn.execute_batch(include_str!("journal.sql"))?;
+        Ok(removed)
+    };
+    match run() {
+        Ok(removed) => conn
+            .execute_batch("RELEASE journal_compact;")
+            .map(|()| removed),
+        Err(error) => {
+            let _ = conn.execute_batch("ROLLBACK TO journal_compact; RELEASE journal_compact;");
+            Err(error)
+        }
+    }
+}
+
 pub(super) trait Journal {
     fn install_journal(&self) -> rusqlite::Result<()>;
 }
@@ -213,5 +252,139 @@ impl Store {
             [],
         )?;
         tx.commit()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use poimen_domain::bus::MessageKind;
+    use poimen_domain::topology::{PaneId, WorkspaceId};
+
+    fn store() -> Store {
+        let root = std::env::temp_dir().join(format!("poimen-{}", uuid::Uuid::now_v7()));
+        std::fs::create_dir(&root).unwrap();
+        let store = Store::open(&root).unwrap();
+        // Durability is not under test; skipping fsync keeps thousands of inserts fast.
+        store.conn.execute_batch("PRAGMA synchronous=OFF").unwrap();
+        store
+    }
+
+    fn send(store: &Store, n: usize) {
+        let ws: WorkspaceId = "w1".parse().unwrap();
+        let pane: PaneId = "w1:p1".parse().unwrap();
+        for i in 0..n {
+            store
+                .send_message(ws, pane, None, MessageKind::Update, &format!("message {i}"))
+                .unwrap();
+        }
+    }
+
+    fn snapshot(store: &Store) -> (Vec<(i64, String)>, i64) {
+        let mut stmt = store
+            .conn
+            .prepare("SELECT id,payload FROM agent_messages ORDER BY id")
+            .unwrap();
+        let rows = stmt
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        let seq = store
+            .conn
+            .query_row(
+                "SELECT seq FROM sqlite_sequence WHERE name='agent_messages'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        (rows, seq)
+    }
+
+    fn events(store: &Store) -> i64 {
+        store
+            .conn
+            .query_row("SELECT count(*) FROM event_log", [], |r| r.get(0))
+            .unwrap()
+    }
+
+    #[test]
+    fn compaction_bounds_the_log_and_replay_gives_the_same_state() {
+        let mut store = store();
+        send(&store, 3_500);
+        let before = snapshot(&store);
+        // Periodic compaction already ran at 1000, 2000 and 3000 messages.
+        let live = before.0.len() as i64;
+        // Without compaction the log would hold 3 500 puts and 1 500 removes.
+        assert!(events(&store) < 3_400, "{} events", events(&store));
+        compact(&store.conn).unwrap();
+        assert!(events(&store) <= live + 2, "{} events", events(&store));
+        store.rebuild_projection().unwrap();
+        assert_eq!(snapshot(&store), before);
+    }
+
+    #[test]
+    fn a_deleted_newest_row_still_consumes_its_id_after_compaction() {
+        let mut store = store();
+        send(&store, 5);
+        store
+            .conn
+            .execute("DELETE FROM agent_messages WHERE id=5", [])
+            .unwrap();
+        compact(&store.conn).unwrap();
+        store.rebuild_projection().unwrap();
+        send(&store, 1);
+        assert_eq!(snapshot(&store).0.last().unwrap().0, 6);
+    }
+
+    #[test]
+    fn positions_never_repeat_and_the_log_stays_append_only() {
+        let store = store();
+        send(&store, 20);
+        let max = |s: &Store| -> i64 {
+            s.conn
+                .query_row("SELECT max(position) FROM event_log", [], |r| r.get(0))
+                .unwrap()
+        };
+        let top = max(&store);
+        compact(&store.conn).unwrap();
+        assert_eq!(max(&store), top);
+        send(&store, 1);
+        assert!(max(&store) > top);
+        assert!(store.conn.execute("DELETE FROM event_log", []).is_err());
+        assert!(
+            store
+                .conn
+                .execute("UPDATE event_log SET op='put'", [])
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn other_tables_keep_their_full_history() {
+        let store = store();
+        store
+            .conn
+            .execute(
+                "INSERT INTO labels(target,scope,label) VALUES('w1','ws','a')",
+                [],
+            )
+            .unwrap();
+        store
+            .conn
+            .execute("UPDATE labels SET label='b' WHERE target='w1'", [])
+            .unwrap();
+        let count = |s: &Store| -> i64 {
+            s.conn
+                .query_row(
+                    "SELECT count(*) FROM event_log WHERE entity='labels'",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap()
+        };
+        let before = count(&store);
+        compact(&store.conn).unwrap();
+        assert_eq!(count(&store), before);
     }
 }

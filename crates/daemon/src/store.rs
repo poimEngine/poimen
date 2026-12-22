@@ -32,6 +32,9 @@ mod effects;
 pub(crate) mod evidence;
 pub use effects::{Receipt, ResourceCommand};
 mod journal;
+/// Compact the journal after this many messages: often enough to bound its growth, rarely
+/// enough that the scan is negligible.
+const COMPACT_EVERY: u64 = 1000;
 mod lifecycle;
 use journal::Journal;
 mod resources;
@@ -197,6 +200,7 @@ impl Store {
             }
         }
         conn.install_journal().map_err(db_err)?;
+        journal::compact(conn).map_err(db_err)?;
         conn.execute_batch("PRAGMA user_version=1; COMMIT;")
             .map_err(db_err)
     }
@@ -459,6 +463,10 @@ impl Store {
                 params![ws_str, MAX_MAILBOX_RETENTION as i64],
             )
             .map_err(db_err)?;
+
+        if row_id.is_multiple_of(COMPACT_EVERY) {
+            journal::compact(&self.conn).map_err(db_err)?;
+        }
 
         Ok(AgentMessageInfo {
             id: MessageId::new(row_id).to_string(),
