@@ -1,15 +1,15 @@
 //! Runtime backend connecting the interactive TUI to the per-user daemon and active holders.
 
 use crate::activity::{ActivityTracker, AgentActivity, pane_has_pending_wait};
-use crate::commands::{PaletteCommand, parse_command};
+use crate::commands::{PaletteCommand, RenameLevel, parse_command};
 use crate::focus::{Action, FocusMode, InputRouter};
 use crate::git_changes::{
     collect_worktree_changes, commit_worktree, flatten_change_items, load_file_diff, stage_file,
     unstage_file,
 };
 use crate::layout::{
-    HitAction, LayoutMetrics, MachineOverlayRow, OverlayMode, RoleOverlayRow, SessionSummary,
-    SkillOverlayRow, ViewState, render_with_layout,
+    HitAction, LayoutMetrics, MachineOverlayRow, OverlayMode, RoleOverlayRow, SessionNames,
+    SessionSummary, SkillOverlayRow, ViewState, render_with_layout,
 };
 use crate::mouse::encode_pty_mouse;
 use crate::split::{PaneLayout, SplitAxis};
@@ -411,6 +411,12 @@ fn load_sessions(
     let agent_by_session: BTreeMap<SessionId, &AgentInfo> =
         agents.iter().map(|a| (a.session, a)).collect();
 
+    let proc_table = crate::marks::read_proc_table();
+    let labels: BTreeMap<String, String> = match daemon.call(RequestBody::ListLabels) {
+        Ok(ResponseBody::Labels { labels }) => labels,
+        _ => BTreeMap::new(),
+    };
+
     match daemon.call(RequestBody::List)? {
         ResponseBody::Sessions { sessions } => Ok(sessions
             .into_iter()
@@ -428,6 +434,17 @@ fn load_sessions(
                     .copied()
                     .unwrap_or((None, AgentActivity::Idle));
                 let agent = agent_by_session.get(&s.id).copied();
+                let names = SessionNames {
+                    workspace: workspace.and_then(|w| labels.get(&w.to_string()).cloned()),
+                    tab: tab.and_then(|t| labels.get(&t.to_string()).cloned()),
+                    pane: pane_id.as_ref().and_then(|p| labels.get(p).cloned()),
+                };
+                let mark = match agent.and_then(|a| a.provider.as_deref()) {
+                    Some(p) => Some(crate::marks::provider_mark(p)),
+                    None => {
+                        child_pid.and_then(|pid| crate::marks::foreground_mark(pid, &proc_table))
+                    }
+                };
                 SessionSummary {
                     id: s.id,
                     state: s.state,
@@ -441,6 +458,8 @@ fn load_sessions(
                     agent_role: agent.and_then(|a| a.role.clone()),
                     agent_provider: agent.and_then(|a| a.provider.clone()),
                     activity,
+                    names,
+                    mark,
                 }
             })
             .collect()),
@@ -1621,6 +1640,10 @@ pub fn run_tui(runtime_dir: &Path, poimen_exe: &Path, ascii_only: bool) -> Resul
                     Action::SubmitCommand(raw) => match parse_command(&raw) {
                         Ok(PaletteCommand::NewWorkspace) => Action::NewWorkspace,
                         Ok(PaletteCommand::NewTab) => Action::NewTab,
+                        Ok(PaletteCommand::Rename { level, name }) => {
+                            rename_in_tui(&mut daemon, &runtime_dir, &mut state, level, name);
+                            Action::None
+                        }
                         Ok(PaletteCommand::NextTab) => Action::NextTab,
                         Ok(PaletteCommand::PrevTab) => Action::PrevTab,
                         Ok(PaletteCommand::SplitVertical) => Action::SplitVertical,
@@ -2661,6 +2684,44 @@ fn refresh_all_sessions_memory(
 }
 
 #[allow(clippy::too_many_arguments)]
+/// `:rename`: label the focused workspace, tab or terminal through the daemon, then reload the names.
+fn rename_in_tui(
+    daemon: &mut DaemonConn,
+    runtime_dir: &Path,
+    state: &mut ViewState,
+    level: RenameLevel,
+    name: Option<String>,
+) {
+    let target = state.active_session().and_then(|s| match level {
+        RenameLevel::Workspace => s.workspace.map(|w| w.to_string()),
+        RenameLevel::Tab => s.tab.map(|t| t.to_string()),
+        RenameLevel::Pane => s.pane_id.clone(),
+    });
+    let Some(target) = target else {
+        state.status_message = Some("nothing with an id is focused".to_string());
+        return;
+    };
+    state.status_message = Some(
+        match daemon.call(RequestBody::SetLabel {
+            target: target.clone(),
+            label: name,
+        }) {
+            Ok(ResponseBody::LabelSet { label, .. }) => {
+                if let Ok(fresh) = load_sessions(daemon, runtime_dir, &state.sessions) {
+                    state.sessions = fresh;
+                }
+                match label {
+                    Some(l) => format!("{target} is now {l:?}"),
+                    None => format!("{target} name cleared"),
+                }
+            }
+            Ok(ResponseBody::Error { message, .. }) => message,
+            Ok(other) => format!("unexpected rename reply: {other:?}"),
+            Err(e) => e.to_string(),
+        },
+    );
+}
+
 fn run_pattern_in_tui(
     daemon: &mut DaemonConn,
     runtime_dir: &Path,

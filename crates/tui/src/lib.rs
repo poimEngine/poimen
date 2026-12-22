@@ -6,6 +6,7 @@ pub mod commands;
 pub mod focus;
 pub mod git_changes;
 pub mod layout;
+pub mod marks;
 pub mod mouse;
 pub mod split;
 pub mod workspace_tree;

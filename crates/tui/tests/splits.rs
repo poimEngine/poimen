@@ -133,6 +133,8 @@ fn multi_pane_layout_and_zoom_render_cleanly_at_80x24_and_140x40() {
                 agent_name: None,
                 agent_role: None,
                 agent_provider: None,
+                names: Default::default(),
+                mark: None,
                 activity: AgentActivity::Idle,
             },
             SessionSummary {
@@ -147,6 +149,8 @@ fn multi_pane_layout_and_zoom_render_cleanly_at_80x24_and_140x40() {
                 agent_name: None,
                 agent_role: None,
                 agent_provider: None,
+                names: Default::default(),
+                mark: None,
                 activity: AgentActivity::Idle,
             },
         ],

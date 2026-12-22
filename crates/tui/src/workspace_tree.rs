@@ -11,6 +11,7 @@ use std::collections::{BTreeMap, BTreeSet};
 pub enum TreeRow {
     Workspace {
         id: WorkspaceId,
+        name: Option<String>,
         tab_count: usize,
         pane_count: usize,
         collapsed: bool,
@@ -18,6 +19,7 @@ pub enum TreeRow {
     },
     Tab {
         id: TabId,
+        name: Option<String>,
         workspace: WorkspaceId,
         pane_count: usize,
         collapsed: bool,
@@ -32,6 +34,7 @@ pub enum TreeRow {
         activity: AgentActivity,
         memory_bytes: Option<u64>,
         is_focused: bool,
+        mark: Option<&'static str>,
     },
 }
 
@@ -47,6 +50,7 @@ pub struct AgentPanelEntry {
     pub activity: AgentActivity,
     pub unseen: bool,
     pub is_focused: bool,
+    pub mark: Option<&'static str>,
 }
 
 /// Summary of one tab in the active workspace's top Tab bar.
@@ -113,6 +117,10 @@ pub fn build_workspace_tree(
         let ws_collapsed = collapsed_workspaces.contains(&ws) && filter_lc.is_empty();
         rows.push(TreeRow::Workspace {
             id: ws,
+            name: tabs
+                .values()
+                .flatten()
+                .find_map(|s| s.names.workspace.clone()),
             tab_count: tabs.len(),
             pane_count,
             collapsed: ws_collapsed,
@@ -125,6 +133,7 @@ pub fn build_workspace_tree(
             let tab_collapsed = collapsed_tabs.contains(&tab) && filter_lc.is_empty();
             rows.push(TreeRow::Tab {
                 id: tab,
+                name: panes.iter().find_map(|s| s.names.tab.clone()),
                 workspace: ws,
                 pane_count: panes.len(),
                 collapsed: tab_collapsed,
@@ -138,11 +147,17 @@ pub fn build_workspace_tree(
                     session: s.id,
                     workspace: s.workspace,
                     tab: s.tab,
-                    pane_label: s.pane_id.clone().unwrap_or_else(|| s.id.to_string()),
+                    pane_label: s
+                        .names
+                        .pane
+                        .clone()
+                        .or_else(|| s.pane_id.clone())
+                        .unwrap_or_else(|| s.id.to_string()),
                     agent_name: s.agent_name.clone(),
                     activity: s.activity,
                     memory_bytes: s.memory_bytes,
                     is_focused: focused_session == Some(s.id),
+                    mark: s.mark,
                 });
             }
         }
@@ -153,11 +168,17 @@ pub fn build_workspace_tree(
             session: s.id,
             workspace: s.workspace,
             tab: s.tab,
-            pane_label: s.pane_id.clone().unwrap_or_else(|| s.id.to_string()),
+            pane_label: s
+                .names
+                .pane
+                .clone()
+                .or_else(|| s.pane_id.clone())
+                .unwrap_or_else(|| s.id.to_string()),
             agent_name: s.agent_name.clone(),
             activity: s.activity,
             memory_bytes: s.memory_bytes,
             is_focused: focused_session == Some(s.id),
+            mark: s.mark,
         });
     }
 
@@ -189,7 +210,10 @@ pub fn build_tab_bar(
         .map(|(tab, panes)| {
             let first_session = panes[0].id;
             let agent_label = panes.iter().find_map(|s| s.agent_name.as_deref());
-            let short_tab = format!("t{}", tab.number());
+            let short_tab = panes
+                .iter()
+                .find_map(|s| s.names.tab.clone())
+                .unwrap_or_else(|| format!("t{}", tab.number()));
             let label = match agent_label {
                 Some(name) => format!("{short_tab}:{name}"),
                 None => short_tab,
@@ -232,6 +256,7 @@ pub fn build_agents_panel(
                 activity: s.activity,
                 unseen: unseen_attention.contains(&s.id),
                 is_focused: focused_session == Some(s.id),
+                mark: s.mark,
             }
         })
         .collect();

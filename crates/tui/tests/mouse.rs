@@ -59,6 +59,8 @@ fn split_state() -> (ViewState, SessionId, SessionId) {
                 agent_name: None,
                 agent_role: None,
                 agent_provider: None,
+                names: Default::default(),
+                mark: None,
                 activity: AgentActivity::Idle,
             },
             SessionSummary {
@@ -73,6 +75,8 @@ fn split_state() -> (ViewState, SessionId, SessionId) {
                 agent_name: None,
                 agent_role: None,
                 agent_provider: None,
+                names: Default::default(),
+                mark: None,
                 activity: AgentActivity::Idle,
             },
         ],

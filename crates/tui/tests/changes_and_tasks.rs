@@ -211,6 +211,8 @@ fn renders_changes_and_tasks_modals_with_clickable_regions_at_80x24_and_140x40()
             agent_name: Some("coder-1".into()),
             agent_role: Some("coder".into()),
             agent_provider: Some("codex".into()),
+            names: Default::default(),
+            mark: None,
             activity: AgentActivity::Working,
         }],
         selected: 0,
