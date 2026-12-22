@@ -24,6 +24,12 @@ Si aparece un error, identifica primero la instancia y conserva los datos y proc
 
 `poimen config check` comprueba TOML y el entorno limitado de Lua del usuario. `config init` y `config init --lua` crean archivos privados. La opción `--force` también exige un destino regular, sin enlaces y del usuario. El directorio `.poimen` del proyecto debe ser real. El proyecto puede reducir permisos, pero no conceder la capacidad de iniciar otros roles, habilitar la prioridad `lead`, elevar el techo de un rol existente o retirar su protección de lectura.
 
+### Reserva de memoria por rol
+
+Para iniciar `brain` con la reserva definida por el usuario, ejecuta `poimen spawn brain` desde una terminal externa de confianza. Con la configuración incluida, la reserva inicial de `brain` es 256 MiB. Desde una shell administrada, la creación ordinaria recibe 128 MiB aunque el proceso tenga `POIMEN_ROLE=brain`. La reserva sirve para decidir si cabe una sesión y puede diferir de su memoria residente.
+
+El daemon reutiliza los niveles de reserva de los roles del usuario. En la siguiente solicitud de confianza comprueba los directorios, `config.toml` e `init.lua`. Si cambian el archivo, sus permisos o su versión, vuelve a validar la configuración. Si la lectura falla, descarta el nivel anterior y aplica la reserva de trabajador. El proyecto no puede elevar la prioridad.
+
 ## Verificación y retirada
 
 ```bash

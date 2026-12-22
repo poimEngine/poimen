@@ -21,7 +21,7 @@ class Admission(unittest.TestCase):
         tmp = tempfile.TemporaryDirectory(dir="/tmp", prefix="pa-")
         self.addCleanup(tmp.cleanup)
         home = Path(tmp.name)
-        self.env = dict(HOME=str(home), PATH=os.defpath, XDG_STATE_HOME=str(home / "data"),
+        self.env = dict(HOME=str(home), PATH=str(home) + ":" + os.defpath, XDG_STATE_HOME=str(home / "data"),
                         XDG_RUNTIME_DIR=str(home / "run"), XDG_CONFIG_HOME=str(home / "cfg"),
                         POIMEN_MEMORY_BUDGET_MIB=str(budget), POIMEN_ADMISSION_LOG="1")
         self.db = home / "data/poimen/state.db"
@@ -67,6 +67,26 @@ class Admission(unittest.TestCase):
                      stdout=sp.PIPE, stderr=sp.PIPE, text=True)
         self.addCleanup(p.communicate, timeout=4)
         return p
+
+    def test_role_reservation_depends_on_the_calling_panel(self):
+        self.launch()
+        home = Path(self.env["HOME"])
+        vendor = home / "claude"
+        vendor.write_text('#!/bin/sh\nprintf "%s" "$POIMEN_ROLE" > "$HOME/role"\nexec /bin/sleep 20\n')
+        vendor.chmod(0o700)
+        # Both invocations send the built-in brain role. Only the authenticated
+        # operator is entitled to ask for its configured lead reservation.
+        self.cli("start", "--", "/bin/sh", "-c",
+                 'cd "$HOME" && "$1" spawn brain --no-prompt-paste >result 2>&1',
+                 "panel", BINARY)
+        role = home / "role"
+        self.until(lambda: role.exists() and role.read_text() == "brain")
+        reservation = "SELECT role, bytes FROM session_attempts ORDER BY session_id DESC LIMIT 1"
+        self.assertEqual(self.rows(reservation), [("active", 128 << 20)])
+        self.cli("stop", "s2")
+        sp.run([BINARY, "spawn", "brain", "--no-prompt-paste"], env=self.env, cwd=home,
+               check=True, capture_output=True, timeout=5)
+        self.assertEqual(self.rows(reservation), [("lead", 256 << 20)])
 
     def test_slow_holder_does_not_block_waiter_registration_or_cancellation(self):
         self.launch()
