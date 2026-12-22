@@ -103,6 +103,7 @@ struct Shared {
     children: Mutex<Vec<std::process::Child>>,
     next_client: AtomicU64,
     admission: Mutex<crate::admission::Cache>,
+    roles: crate::admission::RoleCache,
     advanced: Condvar,
     creates: Mutex<BTreeMap<String, Weak<Mutex<()>>>>,
     governor: Arc<dyn ResourceGovernor>,
@@ -173,6 +174,7 @@ pub fn serve_until_with_governor(
         children: Mutex::default(),
         next_client: AtomicU64::new(1),
         admission: Mutex::default(),
+        roles: Default::default(),
         advanced: Condvar::new(),
         creates: Mutex::default(),
         governor,
@@ -650,7 +652,7 @@ fn handle_create(
         }
     }
 
-    let reservation = crate::admission::request(
+    let reservation = shared.roles.request(
         extra_env.get("POIMEN_ROLE").map(String::as_str),
         trusted_role,
     );
