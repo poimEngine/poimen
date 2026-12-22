@@ -1,0 +1,50 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Poimen flow v1",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["version", "coordinator", "nodes", "edges"],
+  "properties": {
+    "version": {"const": 1},
+    "coordinator": {"$ref": "#/$defs/name"},
+    "nodes": {"type": "array", "minItems": 1, "items": {"$ref": "#/$defs/node"}},
+    "edges": {"type": "array", "items": {"$ref": "#/$defs/edge"}}
+  },
+  "$defs": {
+    "name": {"type": "string", "pattern": "^[A-Za-z0-9_-]{1,64}$"},
+    "format": {"type": "string", "pattern": "^[A-Za-z0-9_./+-]{1,128}$"},
+    "coordinate": {"type": "integer", "minimum": -2147483648, "maximum": 2147483647},
+    "position": {
+      "type": ["object", "null"],
+      "additionalProperties": false,
+      "required": ["x", "y"],
+      "properties": {"x": {"$ref": "#/$defs/coordinate"}, "y": {"$ref": "#/$defs/coordinate"}}
+    },
+    "node": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["id", "role", "output"],
+      "properties": {
+        "id": {"$ref": "#/$defs/name"},
+        "role": {"$ref": "#/$defs/name"},
+        "output": {"$ref": "#/$defs/format"},
+        "inputs": {"type": "array", "items": {"$ref": "#/$defs/input"}},
+        "position": {"$ref": "#/$defs/position"}
+      }
+    },
+    "input": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["name", "format"],
+      "properties": {"name": {"$ref": "#/$defs/name"}, "format": {"$ref": "#/$defs/format"}}
+    },
+    "edge": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["from", "to", "input"],
+      "properties": {
+        "from": {"$ref": "#/$defs/name"}, "to": {"$ref": "#/$defs/name"}, "input": {"$ref": "#/$defs/name"}
+      }
+    }
+  }
+}
