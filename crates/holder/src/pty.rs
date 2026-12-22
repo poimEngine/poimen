@@ -180,3 +180,45 @@ impl Pty {
         self.child.kill()
     }
 }
+
+/// The portable-pty reader and writer are dup'd from this master. Setting
+/// O_NONBLOCK here changes both, only for the holder's multiplexed path.
+pub(crate) struct Readiness(std::os::fd::OwnedFd);
+
+impl Pty {
+    pub(crate) fn nonblocking(&self) -> io::Result<Readiness> {
+        use std::os::fd::BorrowedFd;
+        let fd = self
+            .master
+            .as_raw_fd()
+            .ok_or_else(|| io::Error::other("missing PTY descriptor"))?;
+        // SAFETY: the live master owns fd throughout the borrow. Duplicate it
+        // so the polling workers cannot observe a recycled descriptor.
+        let owned = unsafe { BorrowedFd::borrow_raw(fd) }.try_clone_to_owned()?;
+        // SAFETY: F_GETFL takes only this live descriptor. F_SETFL takes integer flags.
+        let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+        if flags < 0 || unsafe { libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) } < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(Readiness(owned))
+    }
+}
+
+impl Readiness {
+    pub(crate) fn wait(&self, events: libc::c_short) -> io::Result<()> {
+        use std::os::fd::AsRawFd;
+        let mut poll = libc::pollfd {
+            fd: self.0.as_raw_fd(),
+            events,
+            revents: 0,
+        };
+        // SAFETY: poll points to a single writable record for our owned fd.
+        if unsafe { libc::poll(&mut poll, 1, 250) } < 0 {
+            let e = io::Error::last_os_error();
+            if e.kind() != io::ErrorKind::Interrupted {
+                return Err(e);
+            }
+        }
+        Ok(())
+    }
+}

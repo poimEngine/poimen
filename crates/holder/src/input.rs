@@ -27,11 +27,20 @@ pub enum InputBudgetError {
     },
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Kind {
+    Data,
+    PasteStart,
+    PasteBody,
+    PasteEnd,
+}
+
 #[derive(Debug, Clone)]
 struct PendingChunk {
     bytes: Vec<u8>,
     offset: usize,
-    is_paste: bool,
+    kind: Kind,
+    grant: Option<Box<str>>,
 }
 
 impl PendingChunk {
@@ -80,6 +89,14 @@ impl OrderedInputWriter {
     }
 
     pub fn enqueue_user(&mut self, data: Vec<u8>) -> Result<(), InputBudgetError> {
+        self.enqueue_authorized(data, None)
+    }
+
+    pub(crate) fn enqueue_authorized(
+        &mut self,
+        data: Vec<u8>,
+        grant: Option<String>,
+    ) -> Result<(), InputBudgetError> {
         if data.is_empty() {
             return Ok(());
         }
@@ -94,7 +111,8 @@ impl OrderedInputWriter {
         self.user_queue.push_back(PendingChunk {
             bytes: data,
             offset: 0,
-            is_paste: false,
+            kind: Kind::Data,
+            grant: grant.map(String::into_boxed_str),
         });
         Ok(())
     }
@@ -119,19 +137,22 @@ impl OrderedInputWriter {
         self.user_queue.push_back(PendingChunk {
             bytes: BRACKETED_PASTE_START.to_vec(),
             offset: 0,
-            is_paste: true,
+            kind: Kind::PasteStart,
+            grant: None,
         });
         for slice in payload.chunks(step) {
             self.user_queue.push_back(PendingChunk {
                 bytes: slice.to_vec(),
                 offset: 0,
-                is_paste: true,
+                kind: Kind::PasteBody,
+                grant: None,
             });
         }
         self.user_queue.push_back(PendingChunk {
             bytes: BRACKETED_PASTE_END.to_vec(),
             offset: 0,
-            is_paste: true,
+            kind: Kind::PasteEnd,
+            grant: None,
         });
         Ok(())
     }
@@ -142,28 +163,57 @@ impl OrderedInputWriter {
     /// already sent to the PTY, immediately enqueues `\x1b[201~` ahead of any subsequent keypresses
     /// so the terminal leaves paste mode cleanly.
     pub fn cancel_bracketed_paste(&mut self) {
-        let mut kept = VecDeque::with_capacity(self.user_queue.len());
-        let mut new_bytes = 0usize;
-        while let Some(chunk) = self.user_queue.pop_front() {
-            if chunk.is_paste {
-                continue;
+        let mut partial = None;
+        self.user_queue.retain(|c| {
+            if c.offset > 0 && matches!(c.kind, Kind::PasteStart | Kind::PasteEnd) {
+                partial = Some((c.kind, c.remaining().to_vec()));
             }
-            new_bytes += chunk.remaining_len();
-            kept.push_back(chunk);
-        }
-        if self.paste_active {
-            // Prepend closing delimiter before any subsequent non-paste keypresses.
-            let close = PendingChunk {
-                bytes: BRACKETED_PASTE_END.to_vec(),
+            c.kind == Kind::Data
+        });
+        // Finish a partially sent delimiter. Never copy a partial payload.
+        let tail = match partial {
+            Some((Kind::PasteStart, mut rest)) => {
+                rest.extend_from_slice(BRACKETED_PASTE_END);
+                rest
+            }
+            Some((Kind::PasteEnd, rest)) => rest,
+            _ if self.paste_active => BRACKETED_PASTE_END.to_vec(),
+            _ => Vec::new(),
+        };
+        if !tail.is_empty() {
+            self.user_queue.push_front(PendingChunk {
+                bytes: tail,
                 offset: 0,
-                is_paste: false,
-            };
-            new_bytes += close.remaining_len();
-            kept.push_front(close);
-            self.paste_active = false;
+                kind: Kind::Data,
+                grant: None,
+            });
         }
-        self.user_queue = kept;
-        self.user_queued_bytes = new_bytes;
+        self.paste_active = false;
+        self.user_queued_bytes = self
+            .user_queue
+            .iter()
+            .map(PendingChunk::remaining_len)
+            .sum();
+    }
+
+    /// The caller serializes this with each nonblocking PTY write. Bytes
+    /// already committed to the kernel are outside the revocation boundary.
+    pub(crate) fn cancel_grant(&mut self, id: &str) {
+        self.user_queue
+            .retain(|chunk| chunk.grant.as_deref() != Some(id));
+        self.user_queued_bytes = self
+            .user_queue
+            .iter()
+            .map(PendingChunk::remaining_len)
+            .sum();
+    }
+
+    pub(crate) fn pending_chunks(&self, reply: bool) -> usize {
+        if reply {
+            self.reply_queue.len()
+        } else {
+            self.user_queue.len()
+        }
     }
 
     /// Enqueue a VT protocol reply using the reserved reply budget (independent of user budget).
@@ -182,7 +232,8 @@ impl OrderedInputWriter {
         self.reply_queue.push_back(PendingChunk {
             bytes: data,
             offset: 0,
-            is_paste: false,
+            kind: Kind::Data,
+            grant: None,
         });
         Ok(())
     }
@@ -237,9 +288,9 @@ impl OrderedInputWriter {
                 written_total += n;
                 if front.remaining_len() == 0 {
                     let finished = self.user_queue.pop_front().unwrap();
-                    if finished.bytes == BRACKETED_PASTE_START {
+                    if finished.kind == Kind::PasteStart {
                         self.paste_active = true;
-                    } else if finished.bytes == BRACKETED_PASTE_END {
+                    } else if finished.kind == Kind::PasteEnd {
                         self.paste_active = false;
                     }
                 }

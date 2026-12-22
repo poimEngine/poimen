@@ -100,3 +100,45 @@ fn canceling_bracketed_paste_midstream_emits_closing_delimiter_before_next_keypr
     expected.push(b'q');
     assert_eq!(sink.written, expected);
 }
+
+#[test]
+fn literal_input_and_paste_payload_do_not_change_delimiter_state() {
+    let mut writer = OrderedInputWriter::default();
+    let mut bytes = Vec::new();
+    writer.enqueue_user(BRACKETED_PASTE_START.to_vec()).unwrap();
+    writer.flush_step(&mut bytes, 64).unwrap();
+    assert!(
+        !writer.is_paste_active(),
+        "literal bytes are not a paste command"
+    );
+    writer
+        .enqueue_bracketed_paste(BRACKETED_PASTE_END, 6)
+        .unwrap();
+    writer.flush_step(&mut bytes, 12).unwrap();
+    assert!(
+        writer.is_paste_active(),
+        "payload bytes cannot close the paste"
+    );
+    writer.cancel_bracketed_paste();
+    writer.flush_step(&mut bytes, 64).unwrap();
+    assert_eq!(bytes, b"\x1b[200~\x1b[200~\x1b[201~\x1b[201~");
+}
+
+#[test]
+fn cancellation_finishes_a_partial_delimiter_only_once() {
+    for n in [2, 11] {
+        let mut writer = OrderedInputWriter::default();
+        let mut bytes = Vec::new();
+        writer.enqueue_bracketed_paste(b"abc", 3).unwrap();
+        writer.flush_step(&mut bytes, n).unwrap();
+        writer.cancel_bracketed_paste();
+        writer.cancel_bracketed_paste();
+        writer.enqueue_user(b"q".to_vec()).unwrap();
+        writer.flush_step(&mut bytes, 64).unwrap();
+        let body = if n == 2 { &b""[..] } else { b"abc" };
+        assert_eq!(
+            bytes,
+            [BRACKETED_PASTE_START, body, BRACKETED_PASTE_END, b"q"].concat()
+        );
+    }
+}

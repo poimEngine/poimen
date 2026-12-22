@@ -262,6 +262,10 @@ poimen stop s1
 3. Desde otra terminal, `poimen inspect s1` consulta el estado y `poimen attach s1` recupera la pantalla. `Ctrl-]` sale de la conexión CLI.
 4. Guarda los cambios antes de pulsar `x` en Tasks o ejecutar `poimen stop s1`. Si aparece `stop unconfirmed`, vuelve a consultar el estado antes de dar por terminado el proceso.
 
+Si la salida supera la velocidad de lectura del cliente, Poimen desconecta ese lector al llenar su cola de 512 KiB. La TUI intenta recuperar la pantalla del panel activo. En la CLI consulta `poimen inspect s1`. Si la sesión sigue en ejecución, vuelve con `poimen attach s1`. El flujo conserva los últimos 64 KiB, por lo que podrías perder salida anterior. Antes de repetir una orden, comprueba si ya se ejecutó.
+
+Una aplicación que deja de leer puede llenar el MiB reservado para entrada. Si ves `resource_capacity` al escribir, espera a que vuelva a consumir datos. Las respuestas de terminal disponen de 64 KiB adicionales. Revocar un permiso retira los bytes pendientes de ese escritor, incluidos los que falten de un envío parcial. El programa aún puede leer lo que el sistema operativo ya aceptó.
+
 `inspect` añade los siguientes campos cuando responde el holder de una sesión activa. Los clientes que lean las líneas por nombre pueden ignorar los nuevos campos. El protocolo local sigue en v1.
 
 | Campo | Interpretación |

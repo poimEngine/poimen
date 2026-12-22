@@ -202,7 +202,7 @@ pub struct HolderStatus {
     pub cols: u16,
     /// Bytes of output produced so far; the offset the next byte will have.
     pub output_offset: u64,
-    /// Highest `input_seq` applied so far (0 when none).
+    /// Highest `input_seq` accepted into the PTY queue so far (0 when none).
     pub last_input_seq: u64,
     pub exit: Option<ExitInfo>,
     /// Resident set size summed across live attributable processes in this session.

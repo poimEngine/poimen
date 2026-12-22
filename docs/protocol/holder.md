@@ -33,8 +33,8 @@ The local transport checks Unix peer credentials and `holder.auth`. The private 
 | Request | Reply | Effect |
 | --- | --- | --- |
 | `hello` | `hello_ok` or `error` | Version and session check |
-| `status` | `status` | pid, size, bytes of output so far, last applied input, exit |
-| `write` | `done` or `duplicate` | Input for the child, applied in the order received |
+| `status` | `status` | pid, size, bytes of output so far, last accepted input, exit |
+| `write` | `done` or `duplicate` | Queue input for the child in arrival order |
 | `resize` | `done` | Terminal size through the master side; the child gets `SIGWINCH` |
 | `terminate` | `done` | Kill every process in the child's session, then exit |
 | `snapshot` | `snapshot` | Recent output with its byte offset |
@@ -45,11 +45,21 @@ Responses echo the request `id`. Pushed `output` and `exited` messages use id `0
 
 ## Input ordering
 
-Every `write` carries `input_seq`, which the daemon increases by one per write for the whole session. The holder applies writes in the order received on a connection and remembers the highest `input_seq` applied. A `write` whose number was already applied is answered `duplicate` and not sent to the child again. This makes a retry after a lost reply safe. A number that skips ahead is accepted and the gap is the daemon's to explain; the holder does not reorder.
+`write` uses a positive, session-wide `input_seq`. `done` acknowledges admission into the ordered queue. It does not guarantee delivery to the child. An authorized retry at or below `last_input_seq` receives `duplicate`. Gaps are allowed. A rejected write leaves the sequence unchanged. To retry a full queue, keep the same number and do not send later writes ahead of it.
+
+The holder reserves 1 MiB for user data and 64 KiB for `terminal_reply`. Each queue also has a 4,096-record limit. Saturation returns `resource_capacity`. Grant identifiers are limited to 256 bytes. One writer uses nonblocking PTY writes and waits for readiness outside the admission lock. A partly written chunk finishes before the next reply. Replies take priority over new user chunks. `revoke_access` cancels all remaining bytes for the grant, including the suffix of a partial write. Bytes already accepted by the kernel cannot be recalled.
 
 ## Output offsets
 
 Output is numbered by byte offset from the start of the session. The holder keeps the last `RING_BYTES` (64 KiB) of output. `snapshot` and `subscribe` report the offset of the first byte they return. If it is greater than the requested `from`, older bytes were dropped and the client should repaint from the screen state instead of appending. A slow subscriber never blocks the child: the holder drains the PTY into the ring regardless.
+
+### Subscription lifetime
+
+A holder serves up to 64 concurrent subscriptions. Each has a 512 KiB queue (32 blocks of 16 KiB) beyond the replay and the current frame. The socket write timeout is 500 ms. A second `subscribe` on the same connection cancels and joins its previous sender before the new snapshot. The holder registers the live continuation while capturing the ring to keep offsets contiguous. Socket writes run outside the session lock.
+
+If the queue fills or a socket write fails, the holder closes that connection. Reconnect, authenticate, then subscribe from the next expected byte. Compare the returned offset before appending. An EOF without `exited` calls for a status check. The TUI reads `screen` on reattachment. The CLI reports a lost stream and prints the command to reconnect.
+
+Run `cargo test --locked -p poimen-cli --test holder_pressure` on Linux for stopped-child, saturation, resubscription, descriptor and replay checks against a real PTY.
 
 ## What can be repeated
 

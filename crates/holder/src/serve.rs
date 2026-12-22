@@ -1,6 +1,7 @@
 //! One holder serves one session over a Unix socket (see `docs/protocol/holder.md`).
 
-use crate::access::InputGate;
+mod input;
+mod subscription;
 use crate::process_scope::{ProcessScope, ScopeMode};
 use crate::pty::{Pty, Size};
 use poimen_domain::session::SessionId;
@@ -17,10 +18,11 @@ use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{self, Sender};
+use std::sync::mpsc;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread;
 use std::time::{Duration, Instant};
+use subscription::{Mailbox, Subscription};
 
 pub struct Config {
     pub session: SessionId,
@@ -38,12 +40,6 @@ pub struct Config {
     pub extra_env: BTreeMap<String, String>,
 }
 
-#[derive(Debug)]
-enum Push {
-    Output { offset: u64, data: Vec<u8> },
-    Exited(ExitInfo),
-}
-
 const DEFAULT_SCROLLBACK_LINES: usize = 10_000;
 
 struct State {
@@ -52,9 +48,8 @@ struct State {
     /// Offset of the first byte in `ring`; `ring_start + ring.len()` is the next byte's offset.
     ring_start: u64,
     screen: VtScreen,
-    last_input_seq: u64,
     exit: Option<ExitInfo>,
-    subscribers: Vec<Sender<Push>>,
+    subscribers: Vec<Arc<Mailbox>>,
 }
 
 impl State {
@@ -75,7 +70,6 @@ impl State {
     }
 
     fn append(&mut self, data: &[u8]) {
-        let offset = self.next_offset();
         self.history.touch();
         self.screen.feed(data);
         self.ring.extend_from_slice(data);
@@ -84,13 +78,8 @@ impl State {
             self.ring.drain(..drop);
             self.ring_start += drop as u64;
         }
-        for chunk_start in (0..data.len()).step_by(MAX_CHUNK_BYTES) {
-            let chunk = &data[chunk_start..(chunk_start + MAX_CHUNK_BYTES).min(data.len())];
-            let msg = || Push::Output {
-                offset: offset + chunk_start as u64,
-                data: chunk.to_vec(),
-            };
-            self.subscribers.retain(|s| s.send(msg()).is_ok());
+        for subscriber in &self.subscribers {
+            subscriber.push(data);
         }
     }
 }
@@ -99,8 +88,7 @@ struct Shared {
     key: poimen_local::ListenerKey,
     state: Mutex<State>,
     pty: Mutex<Pty>,
-    input: Mutex<crate::pty::Input>,
-    access: Mutex<InputGate>,
+    input: input::Ingress,
     scope: ProcessScope,
     session: SessionId,
     child_pid: u32,
@@ -125,8 +113,10 @@ fn record_exit(shared: &Shared, exit: ExitInfo) {
         return;
     }
     st.exit = Some(exit);
-    st.subscribers
-        .retain(|s| s.send(Push::Exited(exit)).is_ok());
+    shared.input.close();
+    for subscriber in &st.subscribers {
+        subscriber.exit(exit);
+    }
 }
 
 fn write_meta(
@@ -200,6 +190,7 @@ pub fn serve_with_history(
             return Err(e);
         }
     };
+    let readiness = Arc::new(pty.nonblocking()?);
     let child_pid = pty.pid();
     let scope = ProcessScope::attach(cfg.session, child_pid, ScopeMode::Auto);
     if let Err(e) = write_meta(&cfg.dir, cfg.session, child_pid, cfg.context.as_ref()) {
@@ -215,13 +206,11 @@ pub fn serve_with_history(
             ring: Vec::new(),
             ring_start: 0,
             screen: VtScreen::new(cfg.size.rows, cfg.size.cols, DEFAULT_SCROLLBACK_LINES),
-            last_input_seq: 0,
             exit: None,
             subscribers: Vec::new(),
         }),
         pty: Mutex::new(pty),
-        input: Mutex::new(input),
-        access: Mutex::new(InputGate::new()),
+        input: input::Ingress::default(),
         scope,
         session: cfg.session,
         child_pid,
@@ -229,6 +218,7 @@ pub fn serve_with_history(
         shutdown: AtomicBool::new(false),
     });
 
+    let writer = input::start(shared.clone(), input, readiness.clone());
     // Drain the PTY into the ring no matter who is listening, so a slow client never blocks the child.
     let (eof_tx, eof_rx) = mpsc::channel::<()>();
     let s = shared.clone();
@@ -238,6 +228,11 @@ pub fn serve_with_history(
             match reader.read(&mut buf) {
                 Ok(0) => break,
                 Ok(n) => lock(&s.state).append(&buf[..n]),
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                    if s.shutdown.load(Ordering::Acquire) || readiness.wait(libc::POLLIN).is_err() {
+                        break;
+                    }
+                }
                 Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
                 Err(_) => break,
             }
@@ -286,6 +281,8 @@ pub fn serve_with_history(
     }
 
     shared.shutdown.store(true, Ordering::SeqCst);
+    shared.input.close();
+    let _ = writer.join();
     lock(&shared.state).subscribers.clear();
     lock(&shared.state).history.discard_on_exit();
     let _ = accept_thread.join();
@@ -314,7 +311,14 @@ fn handle(shared: Arc<Shared>, conn: UnixStream) {
     let Ok(mut r) = conn.try_clone() else {
         return;
     };
+    if conn
+        .set_write_timeout(Some(Duration::from_millis(500)))
+        .is_err()
+    {
+        return;
+    }
     let w = Arc::new(Mutex::new(conn));
+    let mut subscription = None;
     let mut greeted = false;
     loop {
         let envelope: poimen_local::Envelope<HolderRequest> = match read_frame(&mut r) {
@@ -392,10 +396,22 @@ fn handle(shared: Arc<Shared>, conn: UnixStream) {
                 input_seq,
                 data,
                 grant_id,
-            } => write_input(&shared, input_seq, &data, grant_id.as_deref()),
-            HolderRequestBody::TerminalReply { data } => write_terminal_reply(&shared, &data),
+            } => {
+                let result = shared.input.submit(Some(input_seq), data, grant_id);
+                if matches!(result, HolderResponseBody::Done) {
+                    lock(&shared.state).history.touch();
+                }
+                result
+            }
+            HolderRequestBody::TerminalReply { data } => shared.input.submit(None, data, None),
+            HolderRequestBody::GrantAccess { ref grant_id, .. }
+            | HolderRequestBody::RevokeAccess { ref grant_id }
+                if grant_id.len() > 256 =>
+            {
+                error(ErrorCode::InvalidRequest, "grant ID exceeds 256 bytes")
+            }
             HolderRequestBody::GrantAccess { grant_id, role } => {
-                if lock(&shared.access).grant(grant_id, role) {
+                if shared.input.grant(grant_id, role) {
                     HolderResponseBody::Done
                 } else {
                     error(
@@ -405,7 +421,7 @@ fn handle(shared: Arc<Shared>, conn: UnixStream) {
                 }
             }
             HolderRequestBody::RevokeAccess { grant_id } => {
-                let _ = lock(&shared.access).revoke(&grant_id);
+                shared.input.revoke(&grant_id);
                 HolderResponseBody::Done
             }
             HolderRequestBody::Resize { rows, cols } => {
@@ -439,71 +455,12 @@ fn handle(shared: Arc<Shared>, conn: UnixStream) {
             }
             HolderRequestBody::Screen => build_screen_response(&shared, id),
             HolderRequestBody::Subscribe { from } => {
-                let (tx, rx) = mpsc::channel();
-                // Replay and registration under one lock: no byte is missed or sent twice.
-                let ((offset, data), exit) = {
-                    let mut st = lock(&shared.state);
-                    // A missing archive must not prevent access to the live shell.
-                    let _ = st.focus();
-                    let replay = match from {
-                        Some(f) => {
-                            let start = f.clamp(st.ring_start, st.next_offset());
-                            (start, st.ring[(start - st.ring_start) as usize..].to_vec())
-                        }
-                        None => (st.next_offset(), Vec::new()),
-                    };
-                    let exit = st.exit;
-                    if exit.is_none() {
-                        st.subscribers.push(tx);
-                    }
-                    (replay, exit)
-                };
-                let first_len = data.len().min(MAX_CHUNK_BYTES);
-                if reply(
-                    &w,
-                    id,
-                    HolderResponseBody::Snapshot {
-                        offset,
-                        data: data[..first_len].to_vec(),
-                    },
-                )
-                .is_err()
-                {
-                    return;
+                // Join the previous stream before a new snapshot can be written.
+                drop(subscription.take());
+                match Subscription::open(&shared, &w, id, from) {
+                    Ok(next) => subscription = next,
+                    Err(_) => return,
                 }
-                for pos in (first_len..data.len()).step_by(MAX_CHUNK_BYTES) {
-                    let end = (pos + MAX_CHUNK_BYTES).min(data.len());
-                    if reply(
-                        &w,
-                        0,
-                        HolderResponseBody::Output {
-                            offset: offset + pos as u64,
-                            data: data[pos..end].to_vec(),
-                        },
-                    )
-                    .is_err()
-                    {
-                        return;
-                    }
-                }
-                if let Some(exit) = exit {
-                    let _ = reply(&w, 0, HolderResponseBody::Exited { exit });
-                    continue;
-                }
-                let w2 = w.clone();
-                thread::spawn(move || {
-                    for push in rx {
-                        let body = match push {
-                            Push::Output { offset, data } => {
-                                HolderResponseBody::Output { offset, data }
-                            }
-                            Push::Exited(exit) => HolderResponseBody::Exited { exit },
-                        };
-                        if reply(&w2, 0, body).is_err() {
-                            return;
-                        }
-                    }
-                });
                 continue;
             }
         };
@@ -595,7 +552,7 @@ fn status(shared: &Shared) -> HolderResponseBody {
         let st = lock(&shared.state);
         (
             st.next_offset(),
-            st.last_input_seq,
+            shared.input.last_seq(),
             st.exit,
             st.screen
                 .estimated_scrollback_bytes()
@@ -619,64 +576,6 @@ fn status(shared: &Shared) -> HolderResponseBody {
             descendant_count: Some(tel.descendant_count),
             cleanup_capability: Some(tel.capability),
         },
-    }
-}
-
-fn write_input(
-    shared: &Shared,
-    input_seq: u64,
-    data: &[u8],
-    grant_id: Option<&str>,
-) -> HolderResponseBody {
-    if input_seq == 0 {
-        return error(ErrorCode::InvalidRequest, "input_seq must be at least 1");
-    }
-    if grant_id.is_some()
-        && let Err(rej) = lock(&shared.access).check_write(grant_id)
-    {
-        return error(ErrorCode::PermissionDenied, rej.to_string());
-    }
-    // Serialize writers via `input` without holding `state` across the PTY write, so output draining cannot deadlock.
-    let mut input = lock(&shared.input);
-    // Re-check live grant immediately before committing to the PTY so a revocation while queued
-    // cancels uncommitted input cleanly.
-    if grant_id.is_some()
-        && let Err(rej) = lock(&shared.access).check_write(grant_id)
-    {
-        return error(ErrorCode::PermissionDenied, rej.to_string());
-    }
-    {
-        let st = lock(&shared.state);
-        if input_seq <= st.last_input_seq {
-            return HolderResponseBody::Duplicate;
-        }
-        if st.exit.is_some() {
-            return error(ErrorCode::InvalidState, "the child has ended");
-        }
-    }
-    match input.write_all(data).and_then(|_| input.flush()) {
-        Ok(()) => {
-            let mut state = lock(&shared.state);
-            state.history.touch();
-            state.last_input_seq = input_seq;
-            HolderResponseBody::Done
-        }
-        Err(e) => error(ErrorCode::Internal, e.to_string()),
-    }
-}
-
-/// Separate internal path for terminal-generated replies (e.g. DSR/DA), never blocked by writer revocation.
-fn write_terminal_reply(shared: &Shared, data: &[u8]) -> HolderResponseBody {
-    if data.is_empty() {
-        return HolderResponseBody::Done;
-    }
-    let mut input = lock(&shared.input);
-    if lock(&shared.state).exit.is_some() {
-        return error(ErrorCode::InvalidState, "the child has ended");
-    }
-    match input.write_all(data).and_then(|_| input.flush()) {
-        Ok(()) => HolderResponseBody::Done,
-        Err(e) => error(ErrorCode::Internal, e.to_string()),
     }
 }
 

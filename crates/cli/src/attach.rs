@@ -288,6 +288,10 @@ pub fn run_attach(runtime_dir: &Path, session: SessionId) -> Result<(), String> 
         if io::stderr().is_terminal() {
             eprintln!("\r\ndetached from {session}");
         }
+    } else if exit_status.is_none() {
+        return Err(format!(
+            "lost session stream for {session}. Check `poimen inspect {session}` and reconnect with `poimen attach {session}`"
+        ));
     } else if let Some(exit) = exit_status
         && io::stderr().is_terminal()
     {
