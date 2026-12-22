@@ -1,0 +1,9 @@
+{
+  "daemon": {"id": 1, "type": "hello_ok", "version": 1},
+  "holder": {"id": 1, "type": "hello_ok", "version": 1, "child_pid": 123, "capabilities": ["wait_revision"]},
+  "lookup": "resolve_pane",
+  "deadline_ms": 30000,
+  "wait": {"id": 2, "type": "wait_revision", "after": 4294967297, "timeout_ms": 30000},
+  "answer": {"id": 2, "type": "revision", "revision": 4294967298, "exited": false},
+  "policy": {"name": "community", "host_bytes": 8589934592, "ancestor_bytes": null, "budget_bytes": 536870912}
+}
