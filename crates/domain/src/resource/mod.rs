@@ -49,7 +49,7 @@ pub struct Resource {
     pub finalizers: BTreeSet<String>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub enum Mutation {
     ReplaceSpec(Spec),
     Observe(Status),

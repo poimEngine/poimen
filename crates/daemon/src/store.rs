@@ -26,6 +26,10 @@ pub enum RequestOutcome {
     Ambiguous { session: SessionId, message: String },
 }
 
+mod effects;
+pub use effects::{Receipt, ResourceCommand};
+mod journal;
+use journal::Journal;
 mod resources;
 pub use resources::ResourceError;
 
@@ -142,6 +146,7 @@ impl Store {
                     .map_err(db_err)?;
             }
         }
+        conn.install_journal().map_err(db_err)?;
         conn.execute_batch("PRAGMA user_version=1; COMMIT;")
             .map_err(db_err)
     }

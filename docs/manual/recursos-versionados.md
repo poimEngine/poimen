@@ -1,6 +1,6 @@
 # Cambios concurrentes de un recurso
 
-Esta guía sirve para implementar controladores y probar la proyección SQLite de P02a. Las operaciones son internas y el protocolo local v1 conserva sus comandos. La publicación y reconstrucción del registro de eventos corresponden a P02b.
+Esta guía sirve para implementar controladores y probar la proyección SQLite de P02a. Las operaciones son internas y el protocolo local v1 conserva sus comandos. Para confirmar operaciones y restaurar el estado, sigue la [guía del registro de eventos](registro-de-eventos.md).
 
 ## Cómo modificar un recurso
 
