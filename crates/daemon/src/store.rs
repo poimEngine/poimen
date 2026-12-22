@@ -132,7 +132,6 @@ impl Store {
         .map_err(db_err)?;
         conn.execute_batch(include_str!("store/resources.sql"))
             .map_err(db_err)?;
-        conn.install_journal().map_err(db_err)?;
         // Idempotent schema migration for pre-existing state.db files.
         for col in ["role", "model", "worktree_path"] {
             let present: bool = conn
@@ -147,6 +146,7 @@ impl Store {
                     .map_err(db_err)?;
             }
         }
+        conn.install_journal().map_err(db_err)?;
         conn.execute_batch("PRAGMA user_version=1; COMMIT;")
             .map_err(db_err)
     }

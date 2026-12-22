@@ -128,18 +128,6 @@ pub(super) trait Journal {
 impl Journal for Connection {
     fn install_journal(&self) -> rusqlite::Result<()> {
         self.execute_batch("SAVEPOINT journal_install;")?;
-        // Some pre-v1 installations still lack the optional agent fields when
-        // the journal is first installed. Include them in the capture triggers.
-        for col in ["role", "model", "worktree_path"] {
-            let present: bool = self.query_row(
-                "SELECT EXISTS(SELECT 1 FROM pragma_table_info('agents') WHERE name=?1)",
-                [col],
-                |r| r.get(0),
-            )?;
-            if !present {
-                self.execute(&format!("ALTER TABLE agents ADD COLUMN {col} TEXT"), [])?;
-            }
-        }
         self.execute_batch(include_str!("journal.sql"))?;
         self.execute_batch(
             "INSERT OR IGNORE INTO stream_head
