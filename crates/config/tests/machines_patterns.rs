@@ -132,3 +132,30 @@ steps = [
 
     let _ = fs::remove_dir_all(&root);
 }
+
+#[test]
+fn machine_ssh_options_are_validated_in_toml_and_lua() {
+    use poimen_config::resolve_with_lua;
+    let prefix = "schema_version = 1\n[machines.dev]\naddress = '10.0.0.1'\n";
+    for (field, value) in [
+        ("user", "-user"),
+        ("user", "two words"),
+        ("wireguard_iface", "-iface"),
+        ("wireguard_iface", "a/b"),
+        ("remote_poimen_bin", "two words"),
+        ("remote_poimen_bin", "poimen;"),
+        ("remote_poimen_bin", "../bin"),
+        ("remote_poimen_bin", ""),
+        ("remote_poimen_bin", "a$b"),
+    ] {
+        let text = format!("{prefix}{field} = '{value}'");
+        let err = resolve_with_lua(Some((&text, "config.toml")), None, None).unwrap_err();
+        assert_eq!(err.key, Some(format!("machines.dev.{field}")));
+    }
+    let valid = format!(
+        "{prefix}user = 'user.name'\nwireguard_iface = 'wg-0'\nremote_poimen_bin = '/usr/local/bin/poimen'"
+    );
+    resolve_with_lua(Some((&valid, "config.toml")), None, None).unwrap();
+    let lua = "return {machines = {dev = {address = '10.0.0.1', user = '-user'}}}";
+    assert!(resolve_with_lua(None, Some((lua, "init.lua")), None).is_err());
+}
