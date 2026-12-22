@@ -454,3 +454,69 @@ fn required_capabilities_survive_export_and_cannot_be_removed_by_project() {
     );
     assert!(resolve(Some((&user.replace("instructions", "typo"), "user")), None).is_err());
 }
+
+#[test]
+fn projects_can_extend_but_not_replace_the_users_team() {
+    let user = r#"schema_version = 1
+[roles.inspector]
+worktree = true
+[patterns.team]
+steps = [{role="inspector"}]
+"#;
+    let lua = r#"return {roles={inspector={prompt="user instructions",must_differ_from="coder"}}}"#;
+    let apply = |body: &str| {
+        let project = format!("schema_version=1\n{body}");
+        poimen_config::resolve_with_lua(
+            Some((user, "user")),
+            Some((lua, "init.lua")),
+            Some((&project, "project")),
+        )
+    };
+    for (section, changes, key) in [
+        ("roles.coder", "worktree=false", "roles.coder.worktree"),
+        (
+            "roles.inspector",
+            "worktree=false",
+            "roles.inspector.worktree",
+        ),
+        (
+            "roles.inspector",
+            "prompt='replacement'",
+            "roles.inspector.prompt",
+        ),
+        (
+            "roles.inspector",
+            "must_differ_from='tester'",
+            "roles.inspector.must_differ_from",
+        ),
+        ("patterns.team", "steps=[{role='tester'}]", "patterns.team"),
+        (
+            "patterns.bugfix-fast",
+            "steps=[{role='tester'}]",
+            "patterns.bugfix-fast",
+        ),
+    ] {
+        let e = apply(&format!("[{section}]\n{changes}")).unwrap_err();
+        assert_eq!(e.file, "project");
+        assert_eq!(e.key.as_deref(), Some(key));
+    }
+    let valid = apply(
+        r#"
+[roles.inspector]
+skills=["debug"]
+worktree=true
+permission_ceiling="ask"
+[roles.local]
+prompt="project instructions"
+vendor="simulator"
+[patterns.local]
+steps=[{role="local"}]
+"#,
+    )
+    .unwrap();
+    let role = &valid.config.roles["inspector"];
+    assert_eq!(role.prompt.as_deref(), Some("user instructions"));
+    assert_eq!(role.skills, ["debug"]);
+    assert_eq!(role.must_differ_from.as_deref(), Some("coder"));
+    assert_eq!(valid.config.patterns["local"].steps[0].role, "local");
+}

@@ -584,12 +584,35 @@ pub(crate) fn save_toml_table_private(path: &Path, table: &toml::Table) -> io::R
 /// Create or update `[roles.<name>]` in `config.toml` (`0600`) without disturbing other sections.
 pub fn upsert_role_in_toml(path: &Path, role: &RoleSpec) -> io::Result<()> {
     let mut root = load_or_init_toml_table(path)?;
-    let roles_tbl = root
-        .entry("roles".to_string())
+    insert_role(&mut root, role)?;
+    save_toml_table_private(path, &root)
+}
+
+/// Check the entire candidate document before publishing any imported project role.
+pub fn upsert_project_roles(user_root: &Path, path: &Path, roles: &[RoleSpec]) -> io::Result<()> {
+    let mut root = load_or_init_toml_table(path)?;
+    for role in roles {
+        insert_role(&mut root, role)?;
+    }
+    let text = toml::to_string_pretty(&root).map_err(io::Error::other)?;
+    crate::load::resolve_project(
+        user_root,
+        crate::load::euid(),
+        Some((&text, &path.display().to_string())),
+    )
+    .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
+    crate::load::write_private(path, text.as_bytes(), true)
+}
+
+fn roles_table(root: &mut toml::Table) -> io::Result<&mut toml::Table> {
+    root.entry("roles".to_string())
         .or_insert_with(|| toml::Value::Table(toml::Table::new()))
         .as_table_mut()
-        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "[roles] must be a table"))?;
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "[roles] must be a table"))
+}
 
+fn insert_role(root: &mut toml::Table, role: &RoleSpec) -> io::Result<()> {
+    let roles_tbl = roles_table(root)?;
     let mut entry = toml::Table::new();
     entry.insert("vendor".into(), toml::Value::String(role.vendor.clone()));
     if let Some(ref model) = role.model {
@@ -643,7 +666,7 @@ pub fn upsert_role_in_toml(path: &Path, role: &RoleSpec) -> io::Result<()> {
         entry.insert("prompt".into(), toml::Value::String(prompt.clone()));
     }
     roles_tbl.insert(role.name.clone(), toml::Value::Table(entry));
-    save_toml_table_private(path, &root)
+    Ok(())
 }
 
 /// Remove `[roles.<name>]` from `config.toml`. Returns `true` if removed.
@@ -670,16 +693,27 @@ pub fn mutate_role_skill_in_toml(
     skill: &str,
     add: bool,
 ) -> io::Result<Vec<String>> {
-    let mut updated = effective_role.clone();
+    let mut skills = effective_role.skills.clone();
     if add {
-        if !updated.skills.iter().any(|s| s == skill) {
-            updated.skills.push(skill.to_string());
+        if !skills.iter().any(|s| s == skill) {
+            skills.push(skill.to_string());
         }
     } else {
-        updated.skills.retain(|s| s != skill);
+        skills.retain(|s| s != skill);
     }
-    upsert_role_in_toml(path, &updated)?;
-    Ok(updated.skills)
+    // A project edit must not persist inherited instructions or vendor settings.
+    let mut root = load_or_init_toml_table(path)?;
+    let entry = roles_table(&mut root)?
+        .entry(effective_role.name.clone())
+        .or_insert_with(|| toml::Value::Table(toml::Table::new()))
+        .as_table_mut()
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "role must be a table"))?;
+    entry.insert(
+        "skills".into(),
+        toml::Value::try_from(&skills).map_err(io::Error::other)?,
+    );
+    save_toml_table_private(path, &root)?;
+    Ok(skills)
 }
 
 /// Serialize one role as a portable TOML document (`schema_version = 1`, `[roles.<name>]`)
@@ -687,63 +721,7 @@ pub fn mutate_role_skill_in_toml(
 pub fn export_role_toml(role: &RoleSpec) -> Result<String, String> {
     let mut root = toml::Table::new();
     root.insert("schema_version".into(), toml::Value::Integer(1));
-    let mut roles_tbl = toml::Table::new();
-    let mut entry = toml::Table::new();
-    entry.insert("vendor".into(), toml::Value::String(role.vendor.clone()));
-    if let Some(ref model) = role.model {
-        entry.insert("model".into(), toml::Value::String(model.clone()));
-    }
-    if !role.fallback.is_empty() {
-        entry.insert(
-            "fallback".into(),
-            toml::Value::Array(
-                role.fallback
-                    .iter()
-                    .cloned()
-                    .map(toml::Value::String)
-                    .collect(),
-            ),
-        );
-    }
-    if let Some(ref mdf) = role.must_differ_from {
-        entry.insert("must_differ_from".into(), toml::Value::String(mdf.clone()));
-    }
-    entry.insert("worktree".into(), toml::Value::Boolean(role.worktree));
-    entry.insert("can_spawn".into(), toml::Value::Boolean(role.can_spawn));
-    entry.insert(
-        "resource_role".into(),
-        toml::Value::String(role.resource_role.as_str().to_string()),
-    );
-    entry.insert(
-        "permission_ceiling".into(),
-        toml::Value::String(role.permission_ceiling.as_str().to_string()),
-    );
-    entry.insert(
-        "read_only_default".into(),
-        toml::Value::Boolean(role.read_only_default),
-    );
-    entry.insert(
-        "skills".into(),
-        toml::Value::Array(
-            role.skills
-                .iter()
-                .cloned()
-                .map(toml::Value::String)
-                .collect(),
-        ),
-    );
-    if !role.required_capabilities.is_empty() {
-        entry.insert(
-            "required_capabilities".into(),
-            toml::Value::try_from(&role.required_capabilities)
-                .expect("capability names serialize to strings"),
-        );
-    }
-    if let Some(ref prompt) = role.prompt {
-        entry.insert("prompt".into(), toml::Value::String(prompt.clone()));
-    }
-    roles_tbl.insert(role.name.clone(), toml::Value::Table(entry));
-    root.insert("roles".into(), toml::Value::Table(roles_tbl));
+    insert_role(&mut root, role).map_err(|e| e.to_string())?;
     toml::to_string_pretty(&root).map_err(|e| e.to_string())
 }
 

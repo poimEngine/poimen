@@ -3,6 +3,7 @@
 use crate::json_cli::{
     CliError, connect_daemon, daemon_err, holder_write, list_agents, list_sessions,
 };
+use poimen_config::roles::upsert_project_roles;
 use poimen_config::{
     Config, PermissionCeiling, RoleResourceTier, RoleSpec, SkillDoc, config_root,
     create_skill_file, delete_role_in_toml, effective_skills_for_role, export_role_toml,
@@ -642,8 +643,12 @@ fn run_role_create(args: &[String]) -> Result<(), CliError> {
     } else {
         user_file(&env.config_root)
     };
-    upsert_role_in_toml(&target_toml, &role)
-        .map_err(|e| runtime_err("write_failed", e.to_string()))?;
+    if project_scope {
+        upsert_project_roles(&env.config_root, &target_toml, std::slice::from_ref(&role))
+    } else {
+        upsert_role_in_toml(&target_toml, &role)
+    }
+    .map_err(|e| runtime_err("write_failed", e.to_string()))?;
 
     print_json(&json!({
         "ok": true,
@@ -775,7 +780,7 @@ fn run_role_import(args: &[String]) -> Result<(), CliError> {
     } else {
         user_file(&env.config_root)
     };
-    for spec in roles {
+    for spec in &roles {
         if !env.config.vendors.contains_key(&spec.vendor) {
             return Err(runtime_err(
                 "unknown_vendor",
@@ -794,9 +799,16 @@ fn run_role_import(args: &[String]) -> Result<(), CliError> {
                 ),
             ));
         }
-        upsert_role_in_toml(&target_toml, &spec)
+        imported_names.push(&spec.name);
+    }
+    if project_scope {
+        upsert_project_roles(&env.config_root, &target_toml, &roles)
             .map_err(|e| runtime_err("write_failed", e.to_string()))?;
-        imported_names.push(spec.name);
+    } else {
+        for spec in &roles {
+            upsert_role_in_toml(&target_toml, spec)
+                .map_err(|e| runtime_err("write_failed", e.to_string()))?;
+        }
     }
     print_json(&json!({
         "ok": true,

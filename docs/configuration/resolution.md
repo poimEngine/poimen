@@ -7,13 +7,19 @@ Poimen loads four layers in order. Built-in defaults come first, followed by use
 | Defaults | built in | everything |
 | User | `$XDG_CONFIG_HOME/poimen/config.toml`, or `~/.config/poimen/config.toml` when `XDG_CONFIG_HOME` is unset or not absolute | everything, including `shell_profiles`, `tui`, `theme` and `keymap` |
 | User Lua | `<root>/poimen/init.lua` | dynamic user-only overrides (`poimen.setup({ ... })` or returned table) on top of `config.toml` |
-| Project | `<workspace>/.poimen/config.toml` | `session.default_shell_profile`, `agents.default_provider`, and lower values for `session.max_concurrent`, `terminal.scrollback_lines`, `terminal.max_paste_bytes` |
+| Project | `<workspace>/.poimen/config.toml` | `session.default_shell_profile`, `agents.default_provider`, lower values for `session.max_concurrent`, `terminal.scrollback_lines` and `terminal.max_paste_bytes`, scoped role and skill settings, and new pattern names |
 
 A project file can tighten a limit but not raise it above the user value (or the built-in default when the user sets none). It cannot define shell profiles, cannot execute Lua, and cannot override `tui`, `theme` or `keymap`: executables, scripts, UI presentation and keybindings are trusted at user scope only, and a project may only select a profile the user already approved. Anything else is rejected with the file, the key and the reason.
 
 `resolve` returns the final values and, for each key, the source that won (`Default`, `User(file)` or `Project(file)`). `shell_profiles` records the last user file that contributed profiles.
 
 Poimen combines shell profiles by name. If `config.toml` defines `plain` and `init.lua` adds `login`, both remain available. If Lua redefines `plain`, the new profile replaces the entire previous entry, including its arguments. A project may select either name as its default but cannot redefine either program.
+
+## Project roles and team patterns
+
+A project may add a new role or a new pattern under its own name. Built-in and user-defined patterns keep their names and steps. For an existing role, a project may add skills, require additional capabilities and tighten permissions. It cannot change the role prompt, switch an existing `must_differ_from` target or turn off an enabled `worktree`. The user can set these fields in personal TOML or Lua.
+
+To migrate a conflicting project file, use the key from `poimen config check`. Move personal overrides to the user file, or give the project role or pattern a distinct name and update its references. Review any existing project copies of personal prompts. Editing skills now updates the skill list alone and leaves previous entries intact. When creating or importing project roles, Poimen resolves the proposed file before saving. A failed import keeps the previous document.
 
 ## File safety
 

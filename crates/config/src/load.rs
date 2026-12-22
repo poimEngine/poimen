@@ -266,12 +266,30 @@ fn read_project(file: &Path) -> Result<Option<(String, String)>, ConfigError> {
 
 /// Read and resolve the user TOML, optional user `init.lua`, and optional project TOML.
 pub fn load(root: &Path, project_file: Option<&Path>, euid: u32) -> Result<Resolved, ConfigError> {
-    let (user_toml, user_lua) = read_user_files(root, euid)?;
     let project = project_file.map(read_project).transpose()?.flatten();
+    resolve_project(
+        root,
+        euid,
+        project.as_ref().map(|(t, f)| (t.as_str(), f.as_str())),
+    )
+}
+
+/// Validate a proposed project edit with the same user files as the next load.
+pub(crate) fn resolve_project(
+    root: &Path,
+    euid: u32,
+    project: Option<(&str, &str)>,
+) -> Result<Resolved, ConfigError> {
+    if let Some((text, file)) = project
+        && text.len() as u64 > MAX_FILE_BYTES
+    {
+        return Err(err(Path::new(file), "project configuration exceeds 64 KiB"));
+    }
+    let (user_toml, user_lua) = read_user_files(root, euid)?;
     resolve_with_lua(
         user_toml.as_ref().map(|(t, f)| (t.as_str(), f.as_str())),
         user_lua.as_ref().map(|(t, f)| (t.as_str(), f.as_str())),
-        project.as_ref().map(|(t, f)| (t.as_str(), f.as_str())),
+        project,
     )
 }
 
