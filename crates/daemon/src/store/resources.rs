@@ -8,9 +8,27 @@ use uuid::Uuid;
 #[derive(Debug)]
 pub enum ResourceError {
     Missing,
+    IdempotencyConflict,
     Rejected(Rejection),
     Database(rusqlite::Error),
     Document(serde_json::Error),
+}
+
+impl ResourceError {
+    pub fn code(&self) -> &'static str {
+        match self {
+            Self::Missing => "not_found",
+            Self::IdempotencyConflict => "idempotency_conflict",
+            Self::Rejected(Rejection::Conflict) => "conflict",
+            Self::Rejected(Rejection::WrongOwner) => "forbidden",
+            Self::Rejected(Rejection::CleanupRequired) => "cleanup_required",
+            Self::Rejected(Rejection::Deleting) => "deleting",
+            Self::Rejected(Rejection::Invalid) => "invalid_request",
+            Self::Rejected(Rejection::VersionExhausted) | Self::Database(_) | Self::Document(_) => {
+                "internal"
+            }
+        }
+    }
 }
 
 impl From<rusqlite::Error> for ResourceError {
@@ -37,7 +55,7 @@ fn read(db: &Connection, uid: Uuid) -> Result<Resource, ResourceError> {
     Ok(serde_json::from_str(&document)?)
 }
 
-fn apply(
+pub(super) fn apply(
     tx: &Transaction<'_>,
     uid: Uuid,
     authority: &MachineId,

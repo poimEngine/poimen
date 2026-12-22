@@ -18,4 +18,4 @@ pub use transport::{
 };
 
 /// Conditional resource projection failures.
-pub use store::ResourceError;
+pub use store::{Receipt, ResourceCommand, ResourceError};
