@@ -31,7 +31,7 @@ use std::io;
 use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, Weak};
 use std::thread;
 use std::time::Duration;
 
@@ -87,6 +87,7 @@ struct Shared {
     children: Mutex<Vec<std::process::Child>>,
     next_client: AtomicU64,
     admission: Mutex<()>,
+    creates: Mutex<BTreeMap<String, Weak<Mutex<()>>>>,
     governor: Box<dyn ResourceGovernor>,
 }
 
@@ -150,6 +151,7 @@ pub fn serve_until_with_governor(
         children: Mutex::default(),
         next_client: AtomicU64::new(1),
         admission: Mutex::default(),
+        creates: Mutex::default(),
         governor,
     });
 
@@ -405,9 +407,53 @@ fn handle_create(
     if program.trim().is_empty() {
         return err(ErrorCode::InvalidRequest, "program must not be empty");
     }
-    if let Some(rid) = request_id {
-        if let Err(e) = validate_request_id(rid) {
-            return err(ErrorCode::InvalidRequest, e.to_string());
+    if let Some(rid) = request_id
+        && let Err(e) = validate_request_id(rid)
+    {
+        return err(ErrorCode::InvalidRequest, e.to_string());
+    }
+
+    // Only identical request IDs wait for one another across process launch.
+    // Drop the map lock before taking the per-request guard or any other lock.
+    let serial = request_id.map(|rid| {
+        let mut locks = lock(&shared.creates);
+        locks.retain(|_, entry| entry.strong_count() > 0);
+        let entry = locks.entry(rid.to_owned()).or_default();
+        let serial = entry.upgrade().unwrap_or_default();
+        *entry = Arc::downgrade(&serial);
+        serial
+    });
+    let _guard = serial.as_deref().map(lock);
+    let receipt = request_id.map(|rid| {
+        use sha2::{Digest, Sha256};
+        // A tuple preserves argument boundaries. BTreeMap canonicalizes the environment.
+        let bytes = serde_json::to_vec(&(
+            "poimen-create-v1",
+            program,
+            args,
+            cwd,
+            workspace.map(|id| id.to_string()),
+            tab.map(|id| id.to_string()),
+            extra_env,
+        ))
+        .expect("strings and ordered string maps are JSON serializable");
+        (rid, format!("{:x}", Sha256::digest(bytes)))
+    });
+    if let Some((rid, ref digest)) = receipt {
+        match lock(&shared.store).conflicting_create(rid, digest) {
+            Ok(true) => {
+                return err(
+                    ErrorCode::IdempotencyConflict,
+                    "request_id already used with different create arguments",
+                );
+            }
+            Err(e) => {
+                return err(
+                    ErrorCode::Internal,
+                    format!("failed to verify create receipt: {e}"),
+                );
+            }
+            Ok(false) => {}
         }
         let outcome = lock(&shared.store).lookup_request(rid);
         match outcome {
@@ -435,10 +481,7 @@ fn handle_create(
                 );
             }
             Ok(Some(RequestOutcome::Failed { message })) => {
-                return err(
-                    ErrorCode::Internal,
-                    format!("previous request {rid} failed: {message}"),
-                );
+                return err(ErrorCode::Internal, message);
             }
             Ok(None) => {}
             Err(e) => {
@@ -500,8 +543,8 @@ fn handle_create(
                 format!("failed to persist topology counters: {e}"),
             );
         }
-        if let Some(rid) = request_id
-            && let Err(e) = lock(&shared.store).begin_request(rid, id)
+        if let Some((rid, ref digest)) = receipt
+            && let Err(e) = lock(&shared.store).begin_create(rid, id, digest)
         {
             reg.topology.close_pane(loc.pane);
             return err(

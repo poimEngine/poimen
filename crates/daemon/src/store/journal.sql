@@ -78,3 +78,9 @@ CREATE TABLE IF NOT EXISTS watch_key (
     secret BLOB NOT NULL CHECK(length(secret)=32)
 ) STRICT;
 INSERT OR IGNORE INTO watch_key VALUES(1,randomblob(32));
+
+-- Old receipts can be recovered without a digest. New creates commit both rows together.
+CREATE TABLE IF NOT EXISTS create_digests (
+    request_id TEXT PRIMARY KEY,
+    args_digest TEXT NOT NULL CHECK(length(args_digest)=64)
+) STRICT;

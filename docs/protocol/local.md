@@ -71,7 +71,26 @@ End those sessions before upgrading if they have outstanding grants.
 | `attach` | Yes | The daemon answers `invalid_state` if the client is already attached; treat that as success |
 | `detach` | Yes | Detaching an absent client is a no-op |
 | `stop` | Yes | A second stop on a stopping session is accepted |
-| `create` | **Only with the same request `id` on the same daemon** | Creating twice starts two processes. Deduplication by request id is specified in poimen#61 and is not implemented yet; until then a client must `list` before retrying |
+| `create` | Reuse the same optional `request_id` and arguments | A durable receipt identifies the session. The frame `id` alone only correlates the reply. |
+
+### Create receipts
+
+Clients retrying after lost replies should supply `request_id` on the first
+request. The daemon serializes concurrent calls sharing this identifier
+through startup. They resolve to the same session and its current status.
+A changed command, argument order, working directory, destination or
+environment returns `idempotency_conflict`. Clients matching v1 errors
+exhaustively need to recognize that code. A capacity wait before allocation
+does not create a durable receipt.
+
+New in-flight receipts and their argument digests are committed in the
+same SQLite transaction. The digest covers the JSON tuple containing
+`poimen-create-v1`, program, arguments, optional cwd, optional workspace
+and tab IDs as strings, and the environment sorted by key. Only the digest
+is stored for this comparison. Pre-upgrade receipts keep their original
+recovery semantics because their arguments cannot be reconstructed.
+An ambiguous result requires inspection before submitting a fresh ID.
+
 
 ## Not covered yet
 

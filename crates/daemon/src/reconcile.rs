@@ -105,7 +105,7 @@ pub(crate) fn reconcile_sessions(
                             | io::ErrorKind::ConnectionRefused
                             | io::ErrorKind::UnexpectedEof
                     ) && crate::read_meta(&path)
-                        .is_ok_and(|m| !poimen_local::process_gone(m.holder_pid)) =>
+                        .is_ok_and(|m| still_running_after_disconnect(m.holder_pid)) =>
                 {
                     return Err(io::Error::new(
                         e.kind(),
@@ -185,4 +185,17 @@ pub fn reconcile(runtime_dir: &Path, owner_uid: u32) -> io::Result<ReconcileRepo
     let _writer = crate::Store::open(runtime_dir)?;
     let (_, _, _, report) = reconcile_sessions(runtime_dir, owner_uid)?;
     Ok(report)
+}
+
+// A freshly stopped holder can close its listener just before it exits.
+// Restarting the daemon in this window must not turn a clean stop into a
+// failed startup. A timeout alone still cannot justify deleting the directory.
+fn still_running_after_disconnect(pid: u32) -> bool {
+    for _ in 0..25 {
+        if poimen_local::process_gone(pid) {
+            return false;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    !poimen_local::process_gone(pid)
 }
