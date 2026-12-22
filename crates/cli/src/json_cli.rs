@@ -1532,10 +1532,7 @@ fn run_agent_prompt(runtime_dir: &Path, args: &[String]) -> Result<(), CliError>
     }
 
     // Atomically send bracketed paste + Enter in a single write.
-    let mut payload = Vec::with_capacity(prompt_text.len() + 16);
-    payload.extend_from_slice(b"\x1b[200~");
-    payload.extend_from_slice(prompt_text.as_bytes());
-    payload.extend_from_slice(b"\x1b[201~\r");
+    let payload = poimen_local::bracketed_paste(&prompt_text);
     let offset_before = holder_write(runtime_dir, info.id, payload)?;
 
     // Verify a turn started (output advanced) within the stall window.
