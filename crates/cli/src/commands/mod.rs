@@ -34,7 +34,10 @@ pub fn coordinate(runtime: &Path, args: &[String]) -> Result<(), CliError> {
         }
         Err(error) => Err(CliError::JsonRuntime {
             code: error["code"].as_str().unwrap_or("internal").into(),
-            message: "coordination request rejected".into(),
+            message: error["message"]
+                .as_str()
+                .unwrap_or("coordination request rejected")
+                .into(),
         }),
     }
 }
