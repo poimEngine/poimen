@@ -368,6 +368,10 @@ fn e2e_multi_agent_comms_skill_discovery_bus_and_waits() {
     fs::create_dir_all(&xdg).unwrap();
     init_git_repo(&repo);
 
+    write_private(
+        &xdg.join("poimen/config.toml"),
+        "schema_version=1\n[skills]\ndisabled=['security-review']\n",
+    );
     // Put the freshly compiled `poimen` binary directory first on PATH so agents inside PTYs can invoke `poimen` directly.
     let bin_dir = Path::new(BIN).parent().unwrap();
     let test_path = format!("{}:/usr/bin:/bin", bin_dir.display());
@@ -398,6 +402,12 @@ fn e2e_multi_agent_comms_skill_discovery_bus_and_waits() {
         &[
             "spawn",
             "coder",
+            "--skill",
+            "debug",
+            "--no-skill",
+            "write-tests",
+            "--skill",
+            "security-review",
             "--command",
             "/bin/sh",
             "--no-prompt-paste",
@@ -405,6 +415,19 @@ fn e2e_multi_agent_comms_skill_discovery_bus_and_waits() {
     ));
     assert_eq!(coder["ok"], true);
     assert_eq!(coder["agent"], "coder-1");
+    let catalog_dir = PathBuf::from(coder["skills_dir"].as_str().unwrap());
+    assert!(catalog_dir.join("debug/SKILL.md").is_file());
+    assert!(!catalog_dir.join("write-tests").exists());
+    assert!(!catalog_dir.join("security-review").exists());
+    let delivery: Value =
+        serde_json::from_slice(&fs::read(catalog_dir.join("delivery.json")).unwrap()).unwrap();
+    assert!(
+        delivery["skills"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|d| d["name"] == "debug" && d["reasons"] == serde_json::json!(["agent"]))
+    );
     let coder_wt = PathBuf::from(coder["worktree"].as_str().expect("coder worktree"));
     assert!(coder_wt.is_dir());
 
@@ -2176,5 +2199,58 @@ fn project_role_edits_preserve_user_instructions_and_reject_partial_imports() {
     ]);
     assert!(out.status.success(), "{out:?}");
     assert!(cli(&["config", "check"]).status.success());
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn catalog_review_in_an_80_column_terminal_never_launches_an_agent() {
+    let root = temp_dir("catalog");
+    let runtime = root.join("run");
+    let path = "/usr/bin:/bin";
+    let daemon = start_daemon(&runtime, path);
+    let (mut tui, rx, mut writer) = ascii_tui(&root, &runtime, path);
+    let mut screen = MiniVtScreen::new(24, 80);
+    wait_screen_contains(&rx, &mut screen, "Workspaces");
+    let mut send = |keys: &[u8]| {
+        writer.write_all(keys).unwrap();
+        writer.flush().unwrap();
+    };
+    let command = b"\x1c:catalog copy pattern tests-first tests-first --project\r";
+    let target = root.join(".poimen/patterns/tests-first.toml");
+    send(command);
+    wait_screen_contains(&rx, &mut screen, "project > built-in");
+    assert!(screen.text().contains("y save"));
+    assert!(!target.exists());
+    send(b"\x1b");
+    wait_screen_contains(&rx, &mut screen, "Workspaces");
+    assert!(!target.exists());
+    send(command);
+    wait_screen_contains(&rx, &mut screen, "Coordinator  plan");
+    send(b"y");
+    wait_screen_contains(&rx, &mut screen, "Catalog saved");
+    assert!(target.is_file());
+    send(b"\x1c:catalog assign tests-first green docs --project\r");
+    wait_screen_contains(&rx, &mut screen, "green  docs");
+    send(b"y");
+    let end = Instant::now() + Duration::from_secs(5);
+    while !fs::read_to_string(&target).unwrap().contains("\"docs\"") {
+        assert!(Instant::now() < end);
+        thread::sleep(Duration::from_millis(20));
+    }
+    let agents = parse_json(&run_poimen(
+        &runtime,
+        &root,
+        &root,
+        path,
+        &["agent", "list"],
+    ));
+    assert!(agents["agents"].as_array().unwrap().is_empty());
+    send(b"\x02d");
+    while tui.try_wait().unwrap().is_none() {
+        assert!(Instant::now() < end);
+        thread::sleep(Duration::from_millis(20));
+    }
+    run_poimen(&runtime, &root, &root, path, &["stop", "s1"]);
+    drop(daemon);
     fs::remove_dir_all(root).unwrap();
 }

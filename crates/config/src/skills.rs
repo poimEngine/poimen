@@ -7,7 +7,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io;
 
-const MAX_SKILL_BYTES: u64 = 64 * 1024;
+pub(crate) const MAX_SKILL_BYTES: u64 = 64 * 1024;
 use std::path::{Path, PathBuf};
 
 /// Priority tier of a skill definition (`Project` overrides `User`, which overrides `Builtin`).
@@ -304,7 +304,7 @@ fn unquote_yaml(s: &str) -> String {
     }
 }
 
-fn check_directory(path: &Path) -> io::Result<bool> {
+pub(crate) fn check_directory(path: &Path) -> io::Result<bool> {
     match fs::symlink_metadata(path) {
         Ok(meta) if meta.is_dir() => Ok(true),
         Ok(_) => Err(io::Error::new(
@@ -318,7 +318,7 @@ fn check_directory(path: &Path) -> io::Result<bool> {
 
 // Inspect each managed ancestor, stopping at the user-selected configuration
 // root or the project root. Do not follow a link at .poimen or skills.
-fn check_root(dir: &Path) -> io::Result<bool> {
+pub(crate) fn check_root(dir: &Path) -> io::Result<bool> {
     if let Some(parent) = dir.parent()
         && matches!(
             parent.file_name().and_then(|n| n.to_str()),
@@ -497,6 +497,11 @@ pub fn create_skill_file(
     body: Option<&str>,
 ) -> io::Result<PathBuf> {
     validate_slug(name).map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
+    if name == "_global" || description.contains(['\n', '\r']) {
+        return Err(io::Error::other(
+            "reserved skill name or multiline description",
+        ));
+    }
     let desc = if description.trim().is_empty() {
         format!("Use when applying {name} conventions.")
     } else {
@@ -532,7 +537,8 @@ pub fn create_skill_file(
             "skill exceeds 64 KiB",
         ));
     }
-    write_private(&skill_path, rendered.as_bytes(), true)?;
+    parse_skill_md(name, &rendered, &skill_path).map_err(io::Error::other)?;
+    write_private(&skill_path, rendered.as_bytes(), false)?;
     Ok(skill_path)
 }
 

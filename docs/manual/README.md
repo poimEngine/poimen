@@ -485,6 +485,10 @@ Poimen incluye de serie **4 proveedores**, **8 roles**, **3 patrones multi-rol**
   - Detección automática de lenguaje del repositorio (`Cargo.toml` → `lang-rust`, `package.json`/`tsconfig.json` → `lang-ts`, `pyproject.toml`/`requirements.txt` → `lang-python`, `go.mod` → `lang-go`).
   - Directorio personal `~/.config/poimen/skills/_global/` o `[skills].global` del usuario para aplicar skills a todos los roles, `[skills].disabled` para excluirlos (incluso `poimen-comms` si el usuario desea desactivarla), y `poimen skill reset` para restaurar un built-in sobreescrito.
 
+### Biblioteca de agentes
+
+Consulta [Catálogos locales](catalogos.md) para copiar plantillas, revisar la precedencia antes de guardar y asignar skills a una sola sesión.
+
 ### Comandos JSON de `vendor`, `role`, `skill`, `machine` y `pattern`
 ```bash
 # Vendors instalados y detectados en $PATH
@@ -497,7 +501,7 @@ poimen role create migrator --vendor claude --worktree --permission-ceiling edit
 poimen role add-skill coder security-review
 poimen role remove-skill coder security-review
 poimen role export coder --out coder.role.toml
-poimen role import coder.role.toml
+poimen role import coder.role.toml --preview
 poimen role delete migrator
 
 # Skills (creación en 0600, adjuntar a roles, globales, desactivar, reset y explicación de precedencia)

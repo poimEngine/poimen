@@ -24,6 +24,7 @@ pub struct Plan<'a> {
     role: &'a RoleSpec,
     vendor: &'a str,
     adapter: Adapter,
+    choices: BTreeMap<String, bool>,
 }
 
 pub struct Prepared {
@@ -62,7 +63,14 @@ impl<'a> Plan<'a> {
             role,
             vendor,
             adapter,
+            choices: BTreeMap::new(),
         })
+    }
+
+    /// Only affects this delivery. A disabled skill cannot be re-enabled by a client.
+    pub fn with_skills(mut self, choices: BTreeMap<String, bool>) -> Self {
+        self.choices = choices;
+        self
     }
 
     pub fn injects_instructions(&self) -> bool {
@@ -89,7 +97,21 @@ impl<'a> Plan<'a> {
         let project = cwd.map(project_skills_dir);
         let catalog = load_skill_catalog(user.as_deref(), project.as_deref(), &self.config.skills)
             .map_err(io::Error::other)?;
-        let selected = explain_skills(role, &catalog, &self.config.skills, cwd);
+        let mut selected = explain_skills(role, &catalog, &self.config.skills, cwd);
+        for (name, enabled) in &self.choices {
+            let doc = catalog
+                .get(name)
+                .ok_or_else(|| io::Error::other(format!("unknown skill {name}")))?;
+            if !enabled || doc.is_disabled {
+                selected.retain(|(skill, _)| skill.name != *name);
+            } else if let Some((_, reasons)) =
+                selected.iter_mut().find(|(skill, _)| skill.name == *name)
+            {
+                reasons.push("agent");
+            } else {
+                selected.push((doc.clone(), vec!["agent"]));
+            }
+        }
         let mut skills = Vec::new();
         let mut docs = Vec::new();
         let mut guide = format!(

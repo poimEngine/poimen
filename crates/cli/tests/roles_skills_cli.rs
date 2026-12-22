@@ -216,3 +216,153 @@ fn vendor_role_and_skill_cli_end_to_end() {
 
     let _ = fs::remove_dir_all(&root);
 }
+
+#[test]
+fn import_reviews_the_whole_batch_against_all_config_layers() {
+    let root = temp_dir("reviews");
+    let cli = |args: &[&str]| run_poimen(&root, &root, args);
+    let path = root.join("poimen/config.toml");
+    let file = root.join("team.toml");
+    let save = |spec: &str| {
+        fs::write(
+            &file,
+            format!("schema_version=1\n[roles.local]\nvendor='simulator'\n[roles.safe]\n{spec}\n"),
+        )
+        .unwrap()
+    };
+    save("permission_ceiling='ask'\nread_only_default=true\nworktree=true");
+    let import = ["role", "import", "team.toml"];
+    assert_eq!(parse_stdout_json(&cli(&import))["status"], "saved");
+    let before = fs::read(&path).unwrap();
+    for spec in [
+        "permission_ceiling='full'",
+        "can_spawn=true",
+        "resource_role='lead'",
+        "worktree=false",
+        "skills=['unknown']",
+        "vendor='ghost'",
+    ] {
+        save(spec);
+        let out = cli(&import);
+        assert_eq!(out.status.code(), Some(1), "{out:?}");
+        assert_eq!(fs::read(&path).unwrap(), before);
+    }
+    save("permission_ceiling='deny'\nread_only_default=true\nworktree=true");
+    let waiting = parse_stdout_json(&cli(&import));
+    assert_eq!(waiting["status"], "waiting");
+    assert!(waiting["lines"].to_string().contains("safe  user -> user"));
+    assert_eq!(fs::read(&path).unwrap(), before);
+    let accept = [
+        "role",
+        "import",
+        "team.toml",
+        "--accept",
+        waiting["receipt"].as_str().unwrap(),
+    ];
+    fs::write(
+        &path,
+        [before.clone(), b"\n# intervening change\n".to_vec()].concat(),
+    )
+    .unwrap();
+    assert_eq!(cli(&accept).status.code(), Some(1));
+    fs::write(&path, &before).unwrap();
+    assert_eq!(parse_stdout_json(&cli(&accept))["status"], "saved");
+    assert_eq!(
+        parse_stdout_json(&cli(&["role", "show", "safe"]))["role"]["permission_ceiling"],
+        "deny"
+    );
+    fs::write(
+        &file,
+        "schema_version=1\n[roles.other]\nvendor='simulator'\n[roles.danger]\ncan_spawn=true\n",
+    )
+    .unwrap();
+    assert_eq!(cli(&import).status.code(), Some(1));
+    assert!(!fs::read_to_string(&path).unwrap().contains("other"));
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn skills_and_typed_patterns_share_explicit_review_without_a_daemon() {
+    let root = temp_dir("catalog");
+    let run = |args: &[&str]| run_poimen(&root, &root, args);
+    let ok = |args: &[&str]| {
+        let out = run(args);
+        assert!(out.status.success(), "{args:?} {out:?}");
+        parse_stdout_json(&out)
+    };
+    let apply = |args: &[&str]| {
+        let preview = ok(args);
+        assert_eq!(preview["status"], "waiting");
+        let mut accept = args.to_vec();
+        accept.extend(["--accept", preview["receipt"].as_str().unwrap()]);
+        assert_eq!(ok(&accept)["status"], "saved");
+        preview["lines"].to_string()
+    };
+    let list = ok(&["catalog", "list"]);
+    assert_eq!(list["lines"].as_array().unwrap().len(), 13);
+    for line in list["lines"].as_array().unwrap() {
+        if let Some(name) = line.as_str().unwrap().strip_prefix('@') {
+            let name = name.split_whitespace().next().unwrap();
+            ok(&[
+                "pattern",
+                "plan",
+                &format!("@{name}"),
+                "--revision",
+                "abc",
+                "--",
+                "Audit",
+            ]);
+        }
+    }
+    ok(&["catalog", "export", "skill", "debug", "example.md"]);
+    let command = ["catalog", "import", "skill", "debug", "example.md"];
+    let receipt = ok(&command);
+    fs::write(
+        root.join("example.md"),
+        "---\nname: debug\ndescription: review\n---\nnew body",
+    )
+    .unwrap();
+    let mut stale = command.to_vec();
+    stale.extend(["--accept", receipt["receipt"].as_str().unwrap()]);
+    assert_eq!(run(&stale).status.code(), Some(1));
+    assert!(!root.join("poimen").exists());
+    assert!(apply(&command).contains("user > built-in"));
+    assert!(
+        apply(&[
+            "catalog",
+            "import",
+            "skill",
+            "debug",
+            "example.md",
+            "--project"
+        ])
+        .contains("project > user > built-in")
+    );
+    assert!(apply(&["catalog", "copy", "role", "tester", "qa"]).contains("qa"));
+    ok(&["skill", "attach", "debug", "--role", "qa"]);
+    apply(&["catalog", "copy", "pattern", "tests-first", "my-test"]);
+    apply(&["catalog", "assign", "my-test", "red", "qa"]);
+    let export = ["catalog", "export", "pattern", "my-test", "team.json"];
+    ok(&export);
+    assert_eq!(run(&export).status.code(), Some(1));
+    let graph = fs::read_to_string(root.join("team.json")).unwrap();
+    assert!(graph.contains("\"role\":\"qa\"") && !graph.contains("prompt"));
+    let import = ["catalog", "import", "pattern", "qa", "team.json"];
+    apply(&import);
+    ok(&["pattern", "plan", "@qa", "--revision", "abc", "--", "Test"]);
+    for bad in [
+        graph.replace("\"qa\"", "\"unknown\""),
+        graph.replacen('{', "{\"can_spawn\":true,", 1),
+    ] {
+        fs::write(root.join("team.json"), bad).unwrap();
+        assert_eq!(run(&import).status.code(), Some(1));
+    }
+    assert_eq!(
+        run(&["catalog", "copy", "pattern", "tests-first", "../other"])
+            .status
+            .code(),
+        Some(1)
+    );
+    assert_eq!(run(&["catalog", "assign"]).status.code(), Some(2));
+    fs::remove_dir_all(root).unwrap();
+}

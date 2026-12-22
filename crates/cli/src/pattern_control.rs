@@ -84,7 +84,7 @@ pub(crate) fn run(runtime: &Path, args: &[String]) -> Result<(), CliError> {
                 request_id: request(&tail[..split])?,
                 workspace: workspace.clone(),
                 cwd,
-                flow: poimen_config::patterns::load(Path::new(file)).map_err(input)?,
+                flow: poimen_config::catalog::load_reference(file).map_err(input)?,
                 input_revision: revision.clone(),
                 goal,
             }

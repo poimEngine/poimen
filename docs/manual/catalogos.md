@@ -1,0 +1,61 @@
+# Catálogos locales
+
+Usa `poimen catalog` en la CLI o `:catalog` en la TUI. Puedes revisar y editar definiciones sin iniciar agentes. El directorio desde el que abres Poimen determina el proyecto. En la paleta usa rutas sin espacios.
+
+## Preparar una plantilla
+
+```sh
+poimen catalog list
+poimen catalog show pattern tests-first
+poimen catalog copy pattern tests-first pruebas --project
+```
+
+El último comando muestra el destino, el orden de precedencia, los roles y las dependencias. Devuelve `status="waiting"`, una lista `lines` y una huella `receipt`. Revisa la propuesta y repite el comando añadiendo `--accept` seguido de la huella devuelta. Si el contenido propuesto, la configuración o el destino cambian, vuelve a revisarlo. Una escritura completada devuelve `status="saved"` y los nombres en `imported`.
+
+En la TUI escribe `:catalog copy pattern tests-first pruebas --project`. Usa `j` y `k` para recorrer la propuesta, `Esc` para descartarla o `y` para guardar. Una vez guardada puedes asignar el nodo `red` con `:catalog assign pruebas red reviewer --project`. Vuelve a confirmar. Para comprobar el plan desde la CLI usa el identificador de tu revisión.
+
+```sh
+poimen catalog show pattern pruebas
+poimen pattern plan @pruebas --revision abc -- "Revisar el módulo de pagos"
+poimen catalog export pattern pruebas pruebas.json
+```
+
+`pattern start @pruebas` requiere espacio de trabajo, revisión y objetivo. Consulta [cómo iniciar un flujo y leer sus resultados](../formats/flow.md). Un intento en marcha conserva su entrega privada. Un cambio de dependencias puede detener el siguiente lanzamiento con motivo `operator`. Restablece la configuración autorizada para reanudar, o cancela y prepara otra ejecución.
+
+## Compartir definiciones
+
+| Operación | Ejemplo en la paleta |
+|---|---|
+| Ver orígenes y restricciones | `:catalog show role reviewer` |
+| Copiar un rol | `:catalog copy role tester qa` |
+| Crear una skill a partir de otra | `:catalog copy skill debug diagnostico` |
+| Adjuntarla al rol ya guardado | `:role add-skill qa diagnostico` |
+| Exportar el rol | `:catalog export role qa qa.toml` |
+| Importar roles | `:catalog import role qa.toml --project` |
+| Importar una skill | `:catalog import skill diagnostico SKILL.md` |
+| Importar un flujo | `:catalog import pattern pruebas pruebas.json --project` |
+
+Las exportaciones crean archivos nuevos privados. Revisa los prompts y cuerpos de skills antes de compartirlos. El [formato de flujo v1](../formats/flow.schema.json) solo transporta la estructura, con referencias a roles locales. Se comprueban los puertos, los ciclos, los roles y los formatos de entrega. Una plantilla no puede definir comandos de proveedor ni conceder permisos. Las copias de roles limitan el techo a `edit`, desactivan la delegación y retiran la prioridad `lead`. La importación de roles valida el lote completo antes de sustituir las entradas indicadas en el TOML.
+
+El ámbito por defecto es `--user`. Los roles se combinan campo a campo en orden de prioridad de proyecto, Lua del usuario, TOML del usuario e integrados. Para skills y flujos gana el primer documento disponible en proyecto, usuario e integrados. Los globales están protegidos frente al proyecto.
+
+| Ámbito | Directorio | Roles | Skills | Flujos |
+|---|---|---|---|---|
+| Usuario | `${XDG_CONFIG_HOME:-$HOME/.config}/poimen` | `config.toml` | `skills/NOMBRE/SKILL.md` | `patterns/NOMBRE.toml` |
+| Proyecto | `.poimen` | `config.toml` | `skills/NOMBRE/SKILL.md` | `patterns/NOMBRE.toml` |
+
+Para retirar una sustitución restaura la copia previa del archivo. Si añadiste una definición nueva, quita únicamente su tabla TOML o su archivo local. Comprueba el resultado con `catalog show`. En la TUI usa `:reload` tras editar archivos por fuera de Poimen.
+
+Para scripts antiguos, `role import ARCHIVO` sigue guardando directamente los lotes de nombres nuevos. Un conflicto devuelve `waiting`. Usa `--preview` para exigir revisión incluso para un lote nuevo. La CLI devuelve 0 para lectura, espera o guardado correctos, 1 para errores de datos o de escritura y 2 para uso incorrecto.
+
+## Elegir skills para una sesión
+
+```sh
+poimen spawn coder --skill debug --no-skill write-tests "Investigar la regresión"
+```
+
+En la paleta usa `:spawn coder --skill debug --no-skill write-tests Investigar la regresión`. Coloca las opciones antes de la tarea. Las demás skills se heredan. Las prohibiciones de configuración prevalecen sobre `--skill`. El agente puede consultar `$POIMEN_SKILLS_DIR/delivery.json` para ver el origen, los motivos y la huella de cada skill entregada.
+
+## Plantillas incluidas
+
+`pattern run` conserva `feature-flow`, `bugfix-fast` y `audit-hardening`. Para `pattern plan` y `pattern start` usa `@` seguido de `coordinator-workers`, `hierarchy`, `blackboard`, `proposal-selection`, `iterative-review`, `tests-first`, `independent-tests`, `mutation-testing`, `module-coverage` o `memory-debugging`. Son grafos de tareas. Las pruebas, mediciones y revisiones corresponden a los agentes y herramientas elegidos.

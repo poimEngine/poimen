@@ -61,6 +61,10 @@ COMMANDS:
                                Scriptable JSON pane commands (0 ok, 1 runtime, 2 usage)
   mcp [--schema]               Run local coordination tools on stdio inside an agent\n  agent coord <OP> [OPTIONS]   Operate as the authenticated agent (JSON)\n  agent <whoami|start|list|prompt|wait|read|send|inbox|ack|register-wait|resolve-wait|cancel-wait|waits>
                                Scriptable JSON agent control and inter-agent bus commands
+  catalog list [role|skill|pattern] | show KIND NAME | export KIND NAME FILE
+  catalog import role FILE | import skill|pattern NAME FILE | copy KIND SOURCE NAME
+  catalog assign PATTERN NODE ROLE
+                               Review edits with [--project] then repeat with --accept RECEIPT
   vendor <list>                List built-in and configured agent CLI vendors
   role <list|show|create|add-skill|remove-skill|delete|export|import>
                                Manage built-in and custom agent roles
@@ -68,12 +72,12 @@ COMMANDS:
                                Manage 3-tier agent skills (project > user > built-in)
   machine <list>               List local and configured private WireGuard machines
   pattern <list|show|plan|run> Inspect flows, preview typed plans, or launch classic patterns
-  pattern start FILE --workspace W --revision REV [--request-id UUIDv7] -- GOAL...
+  pattern start FILE|@NAME --workspace W --revision REV [--request-id UUIDv7] -- GOAL...
   pattern <status|cancel|resume> W RUN
   pattern output W RUN NODE    Read a verified node result
   pattern submit               Submit this managed attempt's result from stdin
   pattern consult REF [--request-id UUIDv7]  Record a consultation before asking
-  spawn <ROLE> [TASK...] [--vendor <ID>] [--no-worktree] [--no-prompt-paste]
+  spawn <ROLE> [--skill NAME|--no-skill NAME]... [TASK...] [--vendor <ID>] [--no-worktree] [--no-prompt-paste]
                                Launch a role with private skills. Use --vendor simulator for offline use
   config <init|path|show|check|explain>
                                Manage and validate user configuration (~/.config/poimen/config.toml)
@@ -246,6 +250,7 @@ where
                 })?;
             json_cli::run_agent(&runtime, &rest)
         }
+        "catalog" => roles_cli::run_catalog(&rest, false),
         "vendor" => roles_cli::run_vendor(&rest),
         "role" => roles_cli::run_role(&rest),
         "skill" => roles_cli::run_skill(&rest),

@@ -8,9 +8,9 @@ use poimen_config::{
     Config, PermissionCeiling, RoleResourceTier, RoleSpec, SkillDoc, config_root,
     create_skill_file, delete_role_in_toml, effective_skills_for_role, export_role_toml,
     load as load_config, load_skill_catalog, mutate_role_skill_in_toml, mutate_skills_list_in_toml,
-    parse_imported_roles_toml, probe_machine_presence, project_skills_dir,
-    render_pattern_ascii_tree, reset_or_delete_skill_dir, resolve_vendor_for_role,
-    upsert_role_in_toml, user_file, user_skills_dir, validate_roles_and_vendors, validate_slug,
+    probe_machine_presence, project_skills_dir, render_pattern_ascii_tree,
+    reset_or_delete_skill_dir, resolve_vendor_for_role, upsert_role_in_toml, user_file,
+    user_skills_dir, validate_roles_and_vendors, validate_slug,
 };
 use poimen_daemon::adapters::maybe_create_git_worktree;
 use poimen_daemon::{current_uid, read_meta, session_dir};
@@ -167,8 +167,8 @@ pub fn plan_pattern(args: &[String]) -> Result<(), CliError> {
     if flag != "--revision" || end != "--" || revision.trim().is_empty() || goal.trim().is_empty() {
         return Err(usage(USAGE));
     }
-    let flow = poimen_config::patterns::load(Path::new(path))
-        .map_err(|e| runtime_err("invalid_flow", e))?;
+    let flow =
+        poimen_config::catalog::load_reference(path).map_err(|e| runtime_err("invalid_flow", e))?;
     let config = load_env()?.config;
     let compiled = poimen_daemon::controllers::patterns::CompiledPattern::compile(
         flow, &config, revision, &goal,
@@ -341,6 +341,7 @@ fn run_pattern_launch(
             runtime_dir,
             env,
             SpawnRoleOpts {
+                choices: BTreeMap::new(),
                 role_name: &step.role,
                 explicit_name: None,
                 vendor_override: None,
@@ -779,8 +780,8 @@ fn run_role_export(args: &[String]) -> Result<(), CliError> {
     };
     let toml_text = export_role_toml(role).map_err(|e| runtime_err("export_failed", e))?;
     if let Some(path) = out_path {
-        std::fs::write(&path, &toml_text)
-            .map_err(|e| runtime_err("write_failed", e.to_string()))?;
+        poimen_config::catalog::export_new(&path, toml_text.as_bytes())
+            .map_err(|e| runtime_err("write_failed", e))?;
         print_json(&json!({
             "ok": true,
             "role": name,
@@ -797,58 +798,44 @@ fn run_role_export(args: &[String]) -> Result<(), CliError> {
 }
 
 fn run_role_import(args: &[String]) -> Result<(), CliError> {
-    let path_raw = args
-        .first()
-        .ok_or_else(|| usage("usage: poimen role import <FILE> [--project|--user]"))?;
-    let project_scope = args.iter().any(|a| a == "--project");
-    let raw = std::fs::read_to_string(path_raw)
-        .map_err(|e| runtime_err("read_failed", format!("cannot read {path_raw}: {e}")))?;
-    let roles = parse_imported_roles_toml(&raw, path_raw)
-        .map_err(|e| runtime_err("invalid_role_file", e))?;
+    let mut command = vec!["import".into(), "role".into()];
+    command.extend_from_slice(args);
+    run_catalog(&command, true)
+}
 
-    let env = load_env()?;
-    let mut imported_names = Vec::new();
-    let target_toml = if project_scope {
-        env.cwd.join(".poimen").join("config.toml")
-    } else {
-        user_file(&env.config_root)
+pub fn run_catalog(args: &[String], legacy: bool) -> Result<(), CliError> {
+    use poimen_config::catalog::{self, Review};
+    let (words, review) = match args {
+        [rest @ .., flag, receipt] if flag == "--accept" => (rest, Review::Accept(receipt)),
+        [rest @ .., flag]
+            if flag == "--preview"
+                && (legacy
+                    || matches!(
+                        rest.first().map(String::as_str),
+                        Some("import" | "copy" | "assign")
+                    )) =>
+        {
+            (rest, Review::Preview)
+        }
+        _ if legacy => (args, Review::NewRolesOnly),
+        _ => (args, Review::Preview),
     };
-    for spec in &roles {
-        if !env.config.vendors.contains_key(&spec.vendor) {
-            return Err(runtime_err(
-                "unknown_vendor",
-                format!(
-                    "imported role {:?} references unknown vendor {:?}",
-                    spec.name, spec.vendor
-                ),
-            ));
+    let root = config_root(
+        std::env::var_os("XDG_CONFIG_HOME").as_deref(),
+        std::env::var_os("HOME").as_deref(),
+    )
+    .map_err(|e| runtime_err("config_root_error", e.to_string()))?;
+    let cwd = std::env::current_dir().map_err(|e| runtime_err("invalid_cwd", e.to_string()))?;
+    let report = catalog::run(&root, &cwd, words, review).map_err(|e| {
+        if e == catalog::USAGE {
+            usage(format!("usage: poimen {e} [--accept RECEIPT]"))
+        } else {
+            runtime_err("catalog_error", e)
         }
-        if project_scope && spec.permission_ceiling > PermissionCeiling::Edit {
-            return Err(runtime_err(
-                "permission_escalation",
-                format!(
-                    "project import cannot grant permission_ceiling = \"full\" on role {:?}",
-                    spec.name
-                ),
-            ));
-        }
-        imported_names.push(&spec.name);
-    }
-    if project_scope {
-        upsert_project_roles(&env.config_root, &target_toml, &roles)
-            .map_err(|e| runtime_err("write_failed", e.to_string()))?;
-    } else {
-        for spec in &roles {
-            upsert_role_in_toml(&target_toml, spec)
-                .map_err(|e| runtime_err("write_failed", e.to_string()))?;
-        }
-    }
-    print_json(&json!({
-        "ok": true,
-        "imported": imported_names,
-        "path": target_toml.display().to_string(),
-        "scope": if project_scope { "project" } else { "user" },
-    }));
+    })?;
+    let mut value = json!(report);
+    value["ok"] = json!(true);
+    print_json(&value);
     Ok(())
 }
 
@@ -984,6 +971,23 @@ fn run_skill_create(args: &[String]) -> Result<(), CliError> {
     } else {
         user_skills_dir(&env.config_root)
     };
+    if let Some(role) = &attach_role
+        && !env.config.roles.contains_key(role)
+    {
+        return Err(runtime_err(
+            "unknown_role",
+            format!("unknown role {role:?}"),
+        ));
+    }
+    if project_scope
+        && (env.catalog.get(&name).is_some_and(|s| s.is_global)
+            || env.config.skills.global.contains(&name))
+    {
+        return Err(runtime_err(
+            "global_skill",
+            "a project cannot replace a global skill",
+        ));
+    }
     if make_global && project_scope {
         return Err(usage("--global requires user scope"));
     }
@@ -997,15 +1001,7 @@ fn run_skill_create(args: &[String]) -> Result<(), CliError> {
 
     let mut attached_to: Option<String> = None;
     if let Some(ref role_name) = attach_role {
-        let Some(role) = env.config.roles.get(role_name) else {
-            return Err(runtime_err(
-                "unknown_role",
-                format!(
-                    "skill created at {}, but unknown role {role_name:?}",
-                    path.display()
-                ),
-            ));
-        };
+        let role = &env.config.roles[role_name];
         let cfg_path = if project_scope {
             env.cwd.join(".poimen").join("config.toml")
         } else {
@@ -1164,7 +1160,7 @@ fn run_skill_explain(args: &[String]) -> Result<(), CliError> {
     Ok(())
 }
 
-/// Launch a role-based agent (`poimen spawn <ROLE> [TASK...]`) with vendor resolution,
+/// Launch a role-based agent (`poimen spawn <ROLE> [--skill NAME|--no-skill NAME]... [TASK...]`) with vendor resolution,
 /// optional isolated git worktree, private `0700`/`0600` skills bundle, and durable registration.
 pub fn run_spawn(runtime_dir: &Path, args: &[String]) -> Result<(), CliError> {
     let Some(role_name) = args.first().filter(|a| !a.starts_with('-')) else {
@@ -1173,6 +1169,7 @@ pub fn run_spawn(runtime_dir: &Path, args: &[String]) -> Result<(), CliError> {
         ));
     };
 
+    let mut choices = BTreeMap::new();
     let mut explicit_name: Option<String> = None;
     let mut vendor_override: Option<String> = None;
     let mut model_override: Option<String> = None;
@@ -1187,6 +1184,14 @@ pub fn run_spawn(runtime_dir: &Path, args: &[String]) -> Result<(), CliError> {
     let mut i = 1;
     while i < args.len() {
         match args[i].as_str() {
+            flag @ ("--skill" | "--no-skill") => {
+                let name = args
+                    .get(i + 1)
+                    .ok_or_else(|| usage(format!("{flag} requires a skill name")))?;
+                validate_slug(name).map_err(usage)?;
+                choices.insert(name.clone(), flag == "--skill");
+                i += 2;
+            }
             "--name" => {
                 let v = args
                     .get(i + 1)
@@ -1262,6 +1267,7 @@ pub fn run_spawn(runtime_dir: &Path, args: &[String]) -> Result<(), CliError> {
         &env,
         SpawnRoleOpts {
             role_name,
+            choices,
             explicit_name: explicit_name.as_deref(),
             vendor_override: vendor_override.as_deref(),
             model_override: model_override.as_deref(),
@@ -1278,6 +1284,7 @@ pub fn run_spawn(runtime_dir: &Path, args: &[String]) -> Result<(), CliError> {
 }
 
 struct SpawnRoleOpts<'a> {
+    choices: BTreeMap<String, bool>,
     role_name: &'a str,
     explicit_name: Option<&'a str>,
     vendor_override: Option<&'a str>,
@@ -1382,7 +1389,8 @@ fn spawn_role_inner(
         &vendor_name,
         used_shell_fallback || opts.command_override.is_some(),
     )
-    .map_err(|e| runtime_err("missing_capability", e))?;
+    .map_err(|e| runtime_err("missing_capability", e))?
+    .with_skills(opts.choices);
     let mut client = connect_daemon(runtime_dir)?;
     let existing_sessions = list_sessions(&mut client)?;
     let target_ws: WorkspaceId = if let Some(ws) = opts.workspace_override {

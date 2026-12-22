@@ -110,6 +110,8 @@ fn split_state() -> (ViewState, SessionId, SessionId) {
         change_groups: Vec::new(),
         selected_diff_lines: Vec::new(),
         machine_rows: Vec::new(),
+        catalog_lines: Vec::new(),
+        catalog_pending: None,
         pattern_rows: Vec::new(),
     };
     (state, s1, s2)

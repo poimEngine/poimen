@@ -22,6 +22,7 @@ pub enum PaletteCommand {
         args: Vec<String>,
     },
     SpawnRole {
+        choices: std::collections::BTreeMap<String, bool>,
         role: String,
         task: Option<String>,
     },
@@ -52,6 +53,7 @@ pub enum PaletteCommand {
     },
     OpenTasksOverlay,
     OpenMachinesOverlay,
+    Catalog(Vec<String>),
     OpenPatternsOverlay,
     RunPattern {
         name: String,
@@ -130,12 +132,19 @@ pub fn parse_command(raw: &str) -> Result<PaletteCommand, String> {
             let Some(&role) = parts.get(1) else {
                 return Err("usage: :spawn <role> [task...]".to_string());
             };
-            let task = if parts.len() > 2 {
-                Some(parts[2..].join(" "))
-            } else {
-                None
-            };
+            let mut rest = &parts[2..];
+            let mut choices = std::collections::BTreeMap::new();
+            while let [flag @ ("--skill" | "--no-skill"), tail @ ..] = rest {
+                let [name, tail @ ..] = tail else {
+                    return Err(format!("{flag} requires a skill name"));
+                };
+                poimen_config::validate_slug(name)?;
+                choices.insert((*name).to_string(), *flag == "--skill");
+                rest = tail;
+            }
+            let task = (!rest.is_empty()).then(|| rest.join(" "));
             Ok(PaletteCommand::SpawnRole {
+                choices,
                 role: role.to_string(),
                 task,
             })
@@ -228,6 +237,9 @@ pub fn parse_command(raw: &str) -> Result<PaletteCommand, String> {
         }
         "tasks" | "top" | "lowmem" | "ps" => Ok(PaletteCommand::OpenTasksOverlay),
         "hosts" | "machines" | "wg" => Ok(PaletteCommand::OpenMachinesOverlay),
+        "catalog" => Ok(PaletteCommand::Catalog(
+            parts[1..].iter().map(|s| s.to_string()).collect(),
+        )),
         "patterns" => Ok(PaletteCommand::OpenPatternsOverlay),
         "pattern" => match parts.get(1).copied() {
             None | Some("list" | "ls") => Ok(PaletteCommand::OpenPatternsOverlay),
