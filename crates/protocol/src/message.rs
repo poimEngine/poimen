@@ -572,11 +572,11 @@ impl From<&State> for StateInfo {
 
 /// Optional v1 hello fields. An older reader can still decode a Response.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct HelloResponse {
+pub struct HelloResponse<T = Response> {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub capabilities: Vec<String>,
     #[serde(flatten)]
-    pub response: Response,
+    pub response: T,
 }
 
 pub const RESOLVE_PANE: &str = "resolve_pane";

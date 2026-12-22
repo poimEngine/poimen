@@ -1,6 +1,7 @@
 //! Unix transport authentication. Tokens belong to one listener, not a user profile.
 //! Local processes with unrestricted access to the owner's files remain trusted.
 
+pub mod deadline;
 pub mod history;
 mod paths;
 pub use paths::{ensure_owned_dir, open_regular_beneath, private_lock_file, reject_links};
@@ -101,6 +102,14 @@ pub fn write_request<T: LocalRequest>(
     stream: &mut UnixStream,
     request: &T,
 ) -> Result<(), FrameError> {
+    write_on(stream, &mut &*stream, request)
+}
+
+fn write_on<T: LocalRequest>(
+    stream: &UnixStream,
+    writer: &mut impl Write,
+    request: &T,
+) -> Result<(), FrameError> {
     if request.is_hello() {
         let credential = Some(read_key(stream).map_err(|e| {
             io::Error::new(
@@ -109,14 +118,14 @@ pub fn write_request<T: LocalRequest>(
             )
         })?);
         write_frame(
-            stream,
+            writer,
             &Envelope {
                 credential,
                 request,
             },
         )
     } else {
-        write_frame(stream, request)
+        write_frame(writer, request)
     }
 }
 

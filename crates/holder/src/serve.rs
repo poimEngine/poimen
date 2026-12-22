@@ -19,7 +19,7 @@ use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::thread;
 use std::time::{Duration, Instant};
 use subscription::{Mailbox, Subscription};
@@ -43,6 +43,8 @@ pub struct Config {
 const DEFAULT_SCROLLBACK_LINES: usize = 10_000;
 
 struct State {
+    output_revision: u64,
+    waiters: usize,
     history: crate::history::History,
     ring: Vec<u8>,
     /// Offset of the first byte in `ring`; `ring_start + ring.len()` is the next byte's offset.
@@ -85,6 +87,7 @@ impl State {
 }
 
 struct Shared {
+    output_changed: Condvar,
     key: poimen_local::ListenerKey,
     state: Mutex<State>,
     pty: Mutex<Pty>,
@@ -113,6 +116,8 @@ fn record_exit(shared: &Shared, exit: ExitInfo) {
         return;
     }
     st.exit = Some(exit);
+    st.output_revision += 1;
+    shared.output_changed.notify_all();
     shared.input.close();
     for subscriber in &st.subscribers {
         subscriber.exit(exit);
@@ -206,8 +211,11 @@ pub fn serve_with_history(
     }
 
     let shared = Arc::new(Shared {
+        output_changed: Condvar::new(),
         key,
         state: Mutex::new(State {
+            output_revision: 0,
+            waiters: 0,
             history,
             ring: Vec::new(),
             ring_start: 0,
@@ -233,7 +241,12 @@ pub fn serve_with_history(
         loop {
             match reader.read(&mut buf) {
                 Ok(0) => break,
-                Ok(n) => lock(&s.state).append(&buf[..n]),
+                Ok(n) => {
+                    let mut state = lock(&s.state);
+                    state.append(&buf[..n]);
+                    state.output_revision += 1;
+                    s.output_changed.notify_all();
+                }
                 Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
                     if s.shutdown.load(Ordering::Acquire) || readiness.wait(libc::POLLIN).is_err() {
                         break;
@@ -301,6 +314,15 @@ pub fn serve_with_history(
 
 fn reply(w: &Mutex<UnixStream>, id: u64, body: HolderResponseBody) -> Result<(), FrameError> {
     let mut socket = lock(w);
+    if matches!(body, HolderResponseBody::HelloOk { .. }) {
+        return write_frame(
+            &mut *socket,
+            &poimen_protocol::HelloResponse {
+                capabilities: vec![WAIT_REVISION.into()],
+                response: HolderResponse { id, body },
+            },
+        );
+    }
     match write_frame(&mut *socket, &HolderResponse { id, body }) {
         Err(FrameError::TooLarge(_)) => write_frame(
             &mut *socket,
@@ -451,6 +473,8 @@ fn handle(shared: Arc<Shared>, conn: UnixStream) {
                 match state.focus().and_then(|_| pty.resize(Size { rows, cols })) {
                     Ok(()) => {
                         state.screen.resize(rows, cols);
+                        state.output_revision += 1;
+                        shared.output_changed.notify_all();
                         HolderResponseBody::Done
                     }
                     Err(e) => error(ErrorCode::Internal, e.to_string()),
@@ -474,6 +498,9 @@ fn handle(shared: Arc<Shared>, conn: UnixStream) {
                     data: st.ring[skip..].to_vec(),
                 }
             }
+            HolderRequestBody::WaitRevision { after, timeout_ms } => {
+                wait_revision(&shared, &r, after, timeout_ms)
+            }
             HolderRequestBody::Screen => build_screen_response(&shared, id),
             HolderRequestBody::Subscribe { from } => {
                 // Join the previous stream before a new snapshot can be written.
@@ -488,6 +515,42 @@ fn handle(shared: Arc<Shared>, conn: UnixStream) {
         if reply(&w, id, body).is_err() {
             return;
         }
+    }
+}
+
+/// The revision and the predicate are protected by the same mutex as
+/// screen and ring updates. No worker, output subscription or frame queue
+/// is allocated for a waiter. A disconnected peer is retired within 100 ms.
+fn wait_revision(
+    shared: &Shared,
+    conn: &UnixStream,
+    after: Option<u64>,
+    timeout_ms: u32,
+) -> HolderResponseBody {
+    if timeout_ms > MAX_REVISION_WAIT_MS {
+        return error(ErrorCode::InvalidRequest, "revision wait too long");
+    }
+    let deadline = Instant::now() + Duration::from_millis(timeout_ms.into());
+    let mut state = lock(&shared.state);
+    if state.waiters >= 64 {
+        return error(ErrorCode::ResourceCapacity, "too many revision waits");
+    }
+    state.waiters += 1;
+    while Some(state.output_revision) == after && state.exit.is_none() {
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() || poimen_local::disconnected(conn).unwrap_or(true) {
+            break;
+        }
+        let (next, _) = shared
+            .output_changed
+            .wait_timeout(state, left.min(Duration::from_millis(100)))
+            .unwrap_or_else(|e| e.into_inner());
+        state = next;
+    }
+    state.waiters -= 1;
+    HolderResponseBody::Revision {
+        revision: state.output_revision,
+        exited: state.exit.is_some(),
     }
 }
 

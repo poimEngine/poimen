@@ -78,6 +78,11 @@ pub enum HolderRequestBody {
         session: SessionId,
     },
     Status,
+    /// Compare and sleep atomically. None reads the current revision immediately.
+    WaitRevision {
+        after: Option<u64>,
+        timeout_ms: u32,
+    },
     /// Compare both the holder incarnation and interaction revision before acting.
     ReclaimHistory {
         generation: u64,
@@ -140,6 +145,10 @@ pub enum HolderResponseBody {
     HelloOk {
         version: u32,
         child_pid: u32,
+    },
+    Revision {
+        revision: u64,
+        exited: bool,
     },
     Status {
         status: HolderStatus,
@@ -304,3 +313,6 @@ pub struct ScreenSnapshot {
     pub mouse_sgr: bool,
     pub lines: Vec<ScreenRow>,
 }
+
+pub const WAIT_REVISION: &str = "wait_revision";
+pub const MAX_REVISION_WAIT_MS: u32 = 30_000;

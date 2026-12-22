@@ -2,16 +2,15 @@
 
 use poimen_domain::session::SessionId;
 use poimen_domain::topology::{PaneId, TabId, WorkspaceId};
-use poimen_local::write_request;
+use poimen_local::deadline::Connection;
 use poimen_protocol::{
     AgentMessageInfo, ErrorCode, FrameError, MessageKindInfo, Request, RequestBody, Response,
-    ResponseBody, SUPPORTED_VERSIONS, SessionInfo, WaitInfo, read_frame,
+    ResponseBody, SUPPORTED_VERSIONS, SessionInfo, WaitInfo,
 };
 use std::fmt;
 use std::io;
-use std::os::unix::net::UnixStream;
 use std::path::Path;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 #[derive(Debug)]
 pub enum SdkError {
@@ -34,9 +33,15 @@ impl fmt::Display for SdkError {
 
 impl std::error::Error for SdkError {}
 
+impl SdkError {
+    pub fn is_timeout(&self) -> bool {
+        matches!(self, Self::Io(e)|Self::Frame(FrameError::Io(e)) if e.kind()==io::ErrorKind::TimedOut)
+    }
+}
+
 /// Authenticated local client for CLI, TUI, desktop apps, and external Rust tools.
 pub struct PoimenClient {
-    stream: UnixStream,
+    stream: Connection,
     next_id: u64,
     negotiated_version: u32,
     capabilities: Vec<String>,
@@ -45,22 +50,23 @@ pub struct PoimenClient {
 impl PoimenClient {
     /// Connect to `daemon_sock` and negotiate local protocol v1.
     pub fn connect(daemon_sock: &Path) -> Result<Self, SdkError> {
-        let stream = UnixStream::connect(daemon_sock).map_err(SdkError::Io)?;
-        stream
-            .set_read_timeout(Some(Duration::from_secs(10)))
-            .map_err(SdkError::Io)?;
-        stream
-            .set_write_timeout(Some(Duration::from_secs(10)))
-            .map_err(SdkError::Io)?;
+        Self::connect_until(daemon_sock, Instant::now() + Duration::from_secs(10))
+    }
+
+    pub fn connect_until(daemon_sock: &Path, deadline: Instant) -> Result<Self, SdkError> {
+        let stream = Connection::connect(daemon_sock, deadline).map_err(SdkError::Io)?;
         let mut client = Self {
             stream,
             next_id: 1,
             negotiated_version: 0,
             capabilities: vec![],
         };
-        match client.call(RequestBody::Hello {
-            versions: SUPPORTED_VERSIONS.to_vec(),
-        })? {
+        match client.call_until(
+            RequestBody::Hello {
+                versions: SUPPORTED_VERSIONS.to_vec(),
+            },
+            deadline,
+        )? {
             ResponseBody::HelloOk { version } if SUPPORTED_VERSIONS.contains(&version) => {
                 client.negotiated_version = version;
                 Ok(client)
@@ -75,18 +81,36 @@ impl PoimenClient {
     }
 
     pub fn call(&mut self, body: RequestBody) -> Result<ResponseBody, SdkError> {
-        poimen_protocol::collect_pages(body, |request| self.call_page(request))
+        self.call_until(body, Instant::now() + Duration::from_secs(10))
+    }
+
+    pub fn call_until(
+        &mut self,
+        body: RequestBody,
+        deadline: Instant,
+    ) -> Result<ResponseBody, SdkError> {
+        poimen_protocol::collect_pages(body, |request| self.page_until(request, deadline))
     }
 
     /// Exchange one frame without automatically following a page cursor.
     pub fn call_page(&mut self, body: RequestBody) -> Result<ResponseBody, SdkError> {
+        self.page_until(body, Instant::now() + Duration::from_secs(10))
+    }
+
+    fn page_until(
+        &mut self,
+        body: RequestBody,
+        deadline: Instant,
+    ) -> Result<ResponseBody, SdkError> {
         let id = self.next_id;
         self.next_id += 1;
         let hello = matches!(body, RequestBody::Hello { .. });
-        write_request(&mut self.stream, &Request { id, body }).map_err(SdkError::Frame)?;
+        let req = Request { id, body };
         let res: Response = if hello {
-            let reply: poimen_protocol::HelloResponse =
-                read_frame(&mut self.stream).map_err(SdkError::Frame)?;
+            let reply: poimen_protocol::HelloResponse = self
+                .stream
+                .exchange(&req, deadline)
+                .map_err(SdkError::Frame)?;
             if reply.response.id == id
                 && matches!(reply.response.body, ResponseBody::HelloOk { .. })
             {
@@ -94,7 +118,9 @@ impl PoimenClient {
             }
             reply.response
         } else {
-            read_frame(&mut self.stream).map_err(SdkError::Frame)?
+            self.stream
+                .exchange(&req, deadline)
+                .map_err(SdkError::Frame)?
         };
         if res.id != id {
             return Err(SdkError::UnexpectedResponse(format!(
@@ -112,6 +138,14 @@ impl PoimenClient {
     /// Reuse this connection. Only pre-capability v1 daemons need List.
     /// A refusal by a capable daemon must never trigger a wider query.
     pub fn resolve_pane(&mut self, pane: PaneId) -> Result<SessionInfo, SdkError> {
+        self.resolve_pane_until(pane, Instant::now() + Duration::from_secs(10))
+    }
+
+    pub fn resolve_pane_until(
+        &mut self,
+        pane: PaneId,
+        deadline: Instant,
+    ) -> Result<SessionInfo, SdkError> {
         let owns = |info: &SessionInfo| {
             info.topology
                 .as_ref()
@@ -120,7 +154,7 @@ impl PoimenClient {
         };
         if !self.supports(poimen_protocol::RESOLVE_PANE) {
             return self
-                .list_sessions()?
+                .list_sessions_until(deadline)?
                 .into_iter()
                 .find(owns)
                 .ok_or_else(|| SdkError::Daemon {
@@ -128,7 +162,7 @@ impl PoimenClient {
                     message: format!("no live session owns pane {pane}"),
                 });
         }
-        match self.call(RequestBody::ResolvePane { pane })? {
+        match self.call_until(RequestBody::ResolvePane { pane }, deadline)? {
             ResponseBody::Info { info } if owns(&info) => Ok(info),
             ResponseBody::Error { code, message } => Err(SdkError::Daemon { code, message }),
             _ => Err(SdkError::UnexpectedResponse(
@@ -150,7 +184,10 @@ impl PoimenClient {
     }
 
     pub fn list_sessions(&mut self) -> Result<Vec<SessionInfo>, SdkError> {
-        match self.call(RequestBody::List)? {
+        self.list_sessions_until(Instant::now() + Duration::from_secs(10))
+    }
+    fn list_sessions_until(&mut self, deadline: Instant) -> Result<Vec<SessionInfo>, SdkError> {
+        match self.call_until(RequestBody::List, deadline)? {
             ResponseBody::Sessions { sessions } => Ok(sessions),
             ResponseBody::Error { code, message } => Err(SdkError::Daemon { code, message }),
             other => Err(SdkError::UnexpectedResponse(format!("{other:?}"))),
