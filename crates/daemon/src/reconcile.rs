@@ -154,7 +154,7 @@ pub(crate) fn reconcile_sessions(
 
     if runtime_dir.is_dir() {
         let state = PersistedTopology::from_state(&machine, next_session, topology.counters());
-        let _ = save_persisted_topology(runtime_dir, &state);
+        save_persisted_topology(runtime_dir, &state)?;
     }
 
     report.adopted.sort();
@@ -164,6 +164,7 @@ pub(crate) fn reconcile_sessions(
 
 /// Public helper to inspect/run reconciliation directly against a runtime directory.
 pub fn reconcile(runtime_dir: &Path, owner_uid: u32) -> io::Result<ReconcileReport> {
+    let _writer = crate::Store::open(runtime_dir)?;
     let (_, _, _, report) = reconcile_sessions(runtime_dir, owner_uid)?;
     Ok(report)
 }

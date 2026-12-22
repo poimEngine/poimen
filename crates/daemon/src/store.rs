@@ -1,4 +1,4 @@
-//! Durable SQLite store (`<runtime_dir>/state.db`, mode `0600`) for:
+//! Durable SQLite store (`<state_dir>/state.db`, mode `0600`) for:
 //! - Idempotent create-request recovery across daemon crashes (#61)
 //! - Bounded inter-agent communication buffer / mailbox and workspace broadcasts (#107)
 //! - Durable wait registrations between coordinating agents (#107)
@@ -12,9 +12,11 @@ use rusqlite::{Connection, OptionalExtension, params};
 use std::collections::BTreeSet;
 use std::fs;
 use std::io;
-use std::os::unix::fs::PermissionsExt;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
+
+mod location;
+pub use location::state_db_path;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RequestOutcome {
@@ -32,6 +34,7 @@ pub struct RequestReconcileReport {
 
 pub struct Store {
     conn: Connection,
+    _writer: fs::File,
 }
 
 fn db_err(e: rusqlite::Error) -> io::Error {
@@ -45,29 +48,28 @@ fn now_ms() -> u64 {
         .unwrap_or(0)
 }
 
-pub fn state_db_path(runtime_dir: &Path) -> PathBuf {
-    runtime_dir.join("state.db")
-}
-
 impl Store {
-    /// Open or create `<runtime_dir>/state.db` with private `0600` permissions and WAL durability.
+    /// Acquire the private writer lock before moving or opening any durable state.
     pub fn open(runtime_dir: &Path) -> io::Result<Self> {
-        let path = state_db_path(runtime_dir);
-        if let Ok(meta) = fs::symlink_metadata(&path)
-            && meta.file_type().is_symlink()
-        {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                format!("refusing to open symlinked state db {}", path.display()),
-            ));
-        }
+        location::open(runtime_dir)
+    }
 
-        let conn = Connection::open(&path).map_err(db_err)?;
-        fs::set_permissions(&path, fs::Permissions::from_mode(0o600))?;
+    fn initialize(conn: &Connection) -> io::Result<()> {
+        let version: u32 = conn
+            .pragma_query_value(None, "user_version", |r| r.get(0))
+            .map_err(db_err)?;
+        if version > 1 {
+            return Err(io::Error::other(format!(
+                "unsupported state schema {version}"
+            )));
+        }
+        conn.busy_timeout(std::time::Duration::from_millis(2500))
+            .map_err(db_err)?;
         conn.execute_batch(
             "PRAGMA journal_mode = WAL;
              PRAGMA synchronous = FULL;
              PRAGMA foreign_keys = ON;
+             BEGIN IMMEDIATE;
              CREATE TABLE IF NOT EXISTS create_requests (
                  request_id    TEXT PRIMARY KEY,
                  status        TEXT NOT NULL,
@@ -123,9 +125,20 @@ impl Store {
         .map_err(db_err)?;
         // Idempotent schema migration for pre-existing state.db files.
         for col in ["role", "model", "worktree_path"] {
-            let _ = conn.execute(&format!("ALTER TABLE agents ADD COLUMN {col} TEXT"), []);
+            let present: bool = conn
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM pragma_table_info('agents') WHERE name=?1)",
+                    [col],
+                    |r| r.get(0),
+                )
+                .map_err(db_err)?;
+            if !present {
+                conn.execute(&format!("ALTER TABLE agents ADD COLUMN {col} TEXT"), [])
+                    .map_err(db_err)?;
+            }
         }
-        Ok(Self { conn })
+        conn.execute_batch("PRAGMA user_version=1; COMMIT;")
+            .map_err(db_err)
     }
 
     // Allocate before contacting the holder. A failed or interrupted delivery

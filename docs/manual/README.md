@@ -39,13 +39,19 @@ poimen --help
 Para comprobar el binario en seis sesiones aisladas, sigue la [guía de validación local](validacion-local.md). Incluye reinicio del daemon, memoria, eco del PTY y limpieza de procesos.
 
 ### Directorio de ejecución (`runtime-dir`)
-Por defecto Poimen guarda sus sockets y base de datos en `$XDG_RUNTIME_DIR/poimen` (en Linux típico: `/run/user/1000/poimen`, permisos `0700`/`0600`).
-Puedes aislar un entorno de prueba en cualquier momento con:
+La instancia habitual usa directorios privados separados. Los sockets y metadatos de procesos viven en `$XDG_RUNTIME_DIR/poimen`. El buzón, los contadores de IDs y el directorio de historial viven en `$XDG_STATE_HOME/poimen` o `~/.local/state/poimen`. Los ajustes siguen bajo `$XDG_CONFIG_HOME/poimen` o `~/.config/poimen`.
+
+Para aislar una prueba en otra shell usa un directorio temporal privado y conserva la ruta mientras trabajes.
+
 ```bash
-poimen --runtime-dir /tmp/poimen-prueba tui
-# o mediante variable de entorno:
-POIMEN_RUNTIME_DIR=/tmp/poimen-prueba poimen list
+prueba=$(mktemp -d)
+export XDG_RUNTIME_DIR="$prueba/run" XDG_STATE_HOME="$prueba/state"
+export XDG_CONFIG_HOME="$prueba/config"
+unset POIMEN_RUNTIME_DIR POIMEN_SOCKET
+poimen tui
 ```
+
+El daemon migra la base anterior al primer arranque. Consulta [cómo comprobar y recuperar el estado](estado-local.md) antes de retirar una instalación previa.
 
 ---
 
