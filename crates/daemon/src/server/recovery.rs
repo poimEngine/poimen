@@ -12,8 +12,8 @@ use std::thread;
 use std::time::{Duration, Instant};
 use uuid::Uuid;
 
-pub(super) fn start(weak: Weak<Shared>) {
-    thread::spawn(move || {
+pub(super) fn start(weak: Weak<Shared>) -> std::io::Result<()> {
+    thread::Builder::new().spawn(move || {
         let mut queue = Queue::default();
         let mut review = Instant::now();
         loop {
@@ -60,7 +60,8 @@ pub(super) fn start(weak: Weak<Shared>) {
             }
             super::withdrawals::retry_one(&weak);
         }
-    });
+    })?;
+    Ok(())
 }
 
 fn reconcile(weak: &Weak<Shared>, id: SessionId, uid: Uuid) -> io::Result<()> {

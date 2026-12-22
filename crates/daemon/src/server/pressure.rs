@@ -23,17 +23,18 @@ pub(super) fn start(
     registry: Weak<Mutex<Registry>>,
     governor: Arc<dyn ResourceGovernor>,
     adopted: BTreeSet<SessionId>,
-) {
+) -> std::io::Result<()> {
     if !governor.live_reclaim() {
-        return;
+        return Ok(());
     }
-    thread::spawn(move || {
+    thread::Builder::new().spawn(move || {
         loop {
             thread::sleep(Duration::from_secs(2));
             let Some(reg) = registry.upgrade() else { break };
             let _ = tick(&reg, governor.as_ref(), &adopted);
         }
-    });
+    })?;
+    Ok(())
 }
 
 fn tick(

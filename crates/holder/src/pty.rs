@@ -109,14 +109,16 @@ impl Pty {
         if let Some(ctx) = context {
             apply_pane_context(&mut cmd, ctx);
         }
-        let child = pair.slave.spawn_command(cmd).map_err(io_err)?;
-        // The holder must not keep the slave side open, or the master never sees EOF.
-        drop(pair.slave);
-        let pid = child
-            .process_id()
-            .ok_or_else(|| io_err("child has no pid"))?;
+        // Acquire both descriptors before running any user code.
         let reader = pair.master.try_clone_reader().map_err(io_err)?;
         let writer = pair.master.take_writer().map_err(io_err)?;
+        let mut child = pair.slave.spawn_command(cmd).map_err(io_err)?;
+        drop(pair.slave);
+        let Some(pid) = child.process_id() else {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(io_err("child has no pid"));
+        };
         Ok((
             Pty {
                 master: pair.master,

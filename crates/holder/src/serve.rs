@@ -14,11 +14,9 @@ use poimen_protocol::{
 };
 use poimen_vt::{Color as VtColor, Screen as VtScreen};
 use std::collections::BTreeMap;
-use std::fs::{self, OpenOptions};
-use std::io::{self, Read, Write};
-use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
-use std::os::unix::net::{UnixListener, UnixStream};
-use std::path::{Path, PathBuf};
+use std::io::{self, Read};
+use std::os::unix::net::UnixStream;
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
@@ -130,17 +128,16 @@ fn record_exit(shared: &Shared, exit: ExitInfo) {
 }
 
 fn write_meta(
-    dir: &Path,
-    session: SessionId,
+    file: &mut poimen_local::RuntimeFile,
+    cfg: &Config,
     child_pid: u32,
-    context: Option<&PaneContext>,
 ) -> io::Result<()> {
     let mut meta = serde_json::json!({
-        "session": session.to_string(),
+        "session": cfg.session.to_string(),
         "holder_pid": std::process::id(),
         "child_pid": child_pid,
     });
-    if let Some(ctx) = context
+    if let Some(ctx) = &cfg.context
         && let Some(obj) = meta.as_object_mut()
     {
         obj.insert("machine".into(), serde_json::json!(ctx.machine.to_string()));
@@ -151,19 +148,24 @@ fn write_meta(
         obj.insert("tab".into(), serde_json::json!(ctx.tab.to_string()));
         obj.insert("pane".into(), serde_json::json!(ctx.pane.to_string()));
     }
-    let tmp = dir.join("meta.json.tmp");
-    let final_path = dir.join("meta.json");
-    let mut file = OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o600)
-        .open(&tmp)?;
-    file.set_permissions(fs::Permissions::from_mode(0o600))?;
-    file.write_all(meta.to_string().as_bytes())?;
-    file.sync_all()?;
-    drop(file);
-    fs::rename(&tmp, &final_path)?;
-    Ok(())
+    file.publish_new(cfg.dir.join("meta.json"), meta.to_string().as_bytes())
+}
+
+fn rollback_start(shared: &Shared, error: io::Error) -> io::Error {
+    shared.shutdown.store(true, Ordering::SeqCst);
+    shared.input.close();
+    let (outcome, exit) = shared.scope.cleanup(&shared.pty, Duration::from_secs(2));
+    if exit.is_none() || !outcome.surviving_pids.is_empty() {
+        return io::Error::new(
+            error.kind(),
+            format!(
+                "{error}; startup cleanup incomplete (survivors={}, child_exit={})",
+                outcome.surviving_pids.len(),
+                exit.is_some()
+            ),
+        );
+    }
+    error
 }
 
 /// Run the holder until the session ends. Returns after the child exited and the linger time passed,
@@ -175,6 +177,14 @@ pub fn serve(cfg: Config) -> io::Result<()> {
 pub fn serve_with_history(
     cfg: Config,
     store: Option<Box<dyn poimen_local::history::HistoryStore>>,
+) -> io::Result<()> {
+    serve_with_publisher(cfg, store, write_meta)
+}
+
+fn serve_with_publisher(
+    cfg: Config,
+    store: Option<Box<dyn poimen_local::history::HistoryStore>>,
+    publish: impl FnOnce(&mut poimen_local::RuntimeFile, &Config, u32) -> io::Result<()>,
 ) -> io::Result<()> {
     if fit_geometry(cfg.size.rows, cfg.size.cols) != (cfg.size.rows, cfg.size.cols) {
         return Err(io::Error::new(
@@ -188,33 +198,26 @@ pub fn serve_with_history(
     let identity = identity::Identity::publish(&cfg.dir)?;
     let sock = cfg.dir.join("holder.sock");
     // Only the daemon may retire stale sessions. Never unlink a live listener.
-    let listener = UnixListener::bind(&sock)?;
-    fs::set_permissions(&sock, fs::Permissions::from_mode(0o600))?;
-    let key = poimen_local::ListenerKey::publish(&sock)?;
-    listener.set_nonblocking(true)?;
+    let (listener, _socket) = poimen_local::SocketPath::bind(sock.clone())?;
+    let (key, _auth) = poimen_local::ListenerKey::publish_scoped(&sock)?;
+    if cfg.dir.join("meta.json").try_exists()? {
+        return Err(io::Error::new(
+            io::ErrorKind::AlreadyExists,
+            "session metadata already exists",
+        ));
+    }
+    let mut metadata = poimen_local::RuntimeFile::create(cfg.dir.join("meta.json.tmp"))?;
 
-    let (pty, mut reader, input) = match Pty::spawn_with_context_and_env(
+    let (pty, mut reader, input) = Pty::spawn_with_context_and_env(
         &cfg.program,
         &cfg.args,
         cfg.cwd.as_deref(),
         cfg.size,
         cfg.context.as_ref(),
         &cfg.extra_env,
-    ) {
-        Ok(spawned) => spawned,
-        Err(e) => {
-            let _ = fs::remove_file(&sock);
-            return Err(e);
-        }
-    };
-    let readiness = Arc::new(pty.nonblocking()?);
+    )?;
     let child_pid = pty.pid();
     let scope = ProcessScope::attach(cfg.session, child_pid, ScopeMode::Auto);
-    if let Err(e) = write_meta(&cfg.dir, cfg.session, child_pid, cfg.context.as_ref()) {
-        scope.remove_empty_cgroup();
-        let _ = fs::remove_file(&sock);
-        return Err(e);
-    }
 
     let shared = Arc::new(Shared {
         output_changed: Condvar::new(),
@@ -241,52 +244,64 @@ pub fn serve_with_history(
         shutdown: AtomicBool::new(false),
     });
 
-    let writer = input::start(shared.clone(), input, readiness.clone());
+    // Until the listener is serving, this function owns rollback of the
+    // freshly attached scope. A late daemon probe timeout is a different case.
+    let abort = |error| rollback_start(&shared, error);
+    let readiness = lock(&shared.pty).nonblocking();
+    let readiness = Arc::new(readiness.map_err(abort)?);
+    let writer = input::start(shared.clone(), input, readiness.clone()).map_err(abort)?;
     // Drain the PTY into the ring no matter who is listening, so a slow client never blocks the child.
     let (eof_tx, eof_rx) = mpsc::channel::<()>();
     let s = shared.clone();
-    thread::spawn(move || {
-        let mut buf = [0u8; 8192];
-        loop {
-            match reader.read(&mut buf) {
-                Ok(0) => break,
-                Ok(n) => {
-                    let mut state = lock(&s.state);
-                    state.append(&buf[..n]);
-                    state.output_revision += 1;
-                    s.output_changed.notify_all();
-                }
-                Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
-                    if s.shutdown.load(Ordering::Acquire) || readiness.wait(libc::POLLIN).is_err() {
-                        break;
+    thread::Builder::new()
+        .spawn(move || {
+            let mut buf = [0u8; 8192];
+            loop {
+                match reader.read(&mut buf) {
+                    Ok(0) => break,
+                    Ok(n) => {
+                        let mut state = lock(&s.state);
+                        state.append(&buf[..n]);
+                        state.output_revision += 1;
+                        s.output_changed.notify_all();
                     }
+                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                        if s.shutdown.load(Ordering::Acquire)
+                            || readiness.wait(libc::POLLIN).is_err()
+                        {
+                            break;
+                        }
+                    }
+                    Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                    Err(_) => break,
                 }
-                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
-                Err(_) => break,
             }
-        }
-        let _ = eof_tx.send(());
-    });
+            let _ = eof_tx.send(());
+        })
+        .map_err(abort)?;
 
+    publish(&mut metadata, &cfg, child_pid).map_err(abort)?;
     let s = shared.clone();
-    let accept_thread = thread::spawn(move || {
-        while !s.shutdown.load(Ordering::SeqCst) {
-            match listener.accept() {
-                Ok((conn, _)) => {
-                    if conn.set_nonblocking(false).is_err() {
-                        continue;
+    let accept_thread = thread::Builder::new()
+        .spawn(move || {
+            while !s.shutdown.load(Ordering::SeqCst) {
+                match listener.accept() {
+                    Ok((conn, _)) => {
+                        if conn.set_nonblocking(false).is_err() {
+                            continue;
+                        }
+                        let s = s.clone();
+                        let _ = thread::Builder::new().spawn(move || handle(s, conn));
                     }
-                    let s = s.clone();
-                    thread::spawn(move || handle(s, conn));
+                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                        thread::sleep(Duration::from_millis(10));
+                    }
+                    Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                    Err(_) => break,
                 }
-                Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
-                    thread::sleep(Duration::from_millis(10));
-                }
-                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
-                Err(_) => break,
             }
-        }
-    });
+        })
+        .map_err(abort)?;
 
     // Wait for the child, then let output finish and tell subscribers.
     let mut ended_at: Option<Instant> = None;
@@ -321,8 +336,6 @@ pub fn serve_with_history(
     let _ = accept_thread.join();
 
     shared.scope.remove_empty_cgroup();
-    let _ = fs::remove_file(&sock);
-    let _ = fs::remove_file(cfg.dir.join("meta.json"));
     Ok(())
 }
 
@@ -685,4 +698,42 @@ fn status(shared: &Shared) -> HolderResponseBody {
             cleanup_capability: Some(tel.capability),
         },
     }
+}
+
+#[cfg(test)]
+#[test]
+fn metadata_collision_after_spawn_reaps_the_child_and_preserves_the_new_file() {
+    use std::fs;
+    let dir = std::env::temp_dir().join(format!("ph-late-{}", std::process::id()));
+    fs::create_dir(&dir).unwrap();
+    let cfg = Config {
+        session: SessionId::new(1),
+        dir: dir.clone(),
+        program: "/bin/sleep".into(),
+        args: vec!["10".into()],
+        cwd: None,
+        size: Size { rows: 24, cols: 80 },
+        linger: Duration::ZERO,
+        context: None,
+        extra_env: Default::default(),
+    };
+    let mut child = None;
+    let path = dir.join("meta.json");
+    let result = serve_with_publisher(cfg, None, |file, cfg, pid| {
+        child = Some(pid);
+        fs::write(&path, "other")?;
+        write_meta(file, cfg, pid)
+    });
+    let pid = child.expect("must reach post-spawn publication");
+    assert_eq!(result.unwrap_err().kind(), io::ErrorKind::AlreadyExists);
+    // SAFETY: waitpid with WNOHANG and no status output probes only this child.
+    let wait = unsafe { libc::waitpid(pid as libc::pid_t, std::ptr::null_mut(), libc::WNOHANG) };
+    assert_eq!(wait, -1);
+    assert_eq!(
+        io::Error::last_os_error().raw_os_error(),
+        Some(libc::ECHILD)
+    );
+    assert_eq!(fs::read(&path).unwrap(), b"other");
+    fs::remove_file(path).unwrap();
+    fs::remove_dir(dir).unwrap();
 }

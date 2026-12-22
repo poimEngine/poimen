@@ -2,7 +2,7 @@
 
 use std::fs;
 use std::io;
-use std::os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt};
+use std::os::unix::fs::{FileTypeExt, MetadataExt};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 
@@ -67,10 +67,9 @@ fn prepare_runtime(root: &Path, uid: u32) -> io::Result<()> {
 /// A bound Unix socket whose cleanup removes ONLY the exact socket inode it created.
 pub struct OwnedSocket {
     pub(crate) key: std::sync::Arc<poimen_local::ListenerKey>,
+    _auth: poimen_local::RuntimeFile,
+    path: poimen_local::SocketPath,
     listener: UnixListener,
-    path: PathBuf,
-    dev: u64,
-    ino: u64,
 }
 
 impl OwnedSocket {
@@ -129,17 +128,13 @@ impl OwnedSocket {
 
         // Only rotate after ruling out a live listener. From the first
         // successful connect, readers must see this generation's key.
-        let key = poimen_local::ListenerKey::publish(&path)?;
-        let listener = UnixListener::bind(&path)?;
-        fs::set_permissions(&path, fs::Permissions::from_mode(0o600))?;
-        listener.set_nonblocking(true)?;
-        let meta = fs::symlink_metadata(&path)?;
+        let (key, auth) = poimen_local::ListenerKey::publish_scoped(&path)?;
+        let (listener, path) = poimen_local::SocketPath::bind(path)?;
         Ok(Self {
             key: std::sync::Arc::new(key),
+            _auth: auth,
             listener,
             path,
-            dev: meta.dev(),
-            ino: meta.ino(),
         })
     }
 
@@ -148,17 +143,6 @@ impl OwnedSocket {
     }
 
     pub fn path(&self) -> &Path {
-        &self.path
-    }
-}
-
-impl Drop for OwnedSocket {
-    fn drop(&mut self) {
-        if let Ok(meta) = fs::symlink_metadata(&self.path)
-            && meta.dev() == self.dev
-            && meta.ino() == self.ino
-        {
-            let _ = fs::remove_file(&self.path);
-        }
+        self.path.path()
     }
 }

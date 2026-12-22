@@ -77,6 +77,37 @@ class Migration(unittest.TestCase):
         finally:
             self.cli("stop", sid)
 
+    def test_daemon_startup_failure_releases_its_endpoint_and_allows_retry(self):
+        self.state.mkdir(parents=True)
+        self.db.mkdir()
+        result = sp.run([BINARY, "daemon"], env=self.env, capture_output=True, text=True, timeout=5)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertNotIn("daemon listening", result.stderr)
+        self.assertTrue(self.db.is_dir())
+        self.assertFalse((self.runtime / "daemon.sock").exists())
+        self.assertFalse((self.runtime / "daemon.auth").exists())
+        self.db.rmdir()
+        with self.daemon():
+            self.start_and_stop("s1")
+
+    def test_failed_holder_start_leaves_no_listener_or_temporary_metadata(self):
+        for name in ("holder.auth", "meta.json.tmp", "meta.json", None):
+            with self.subTest(blocked=name):
+                directory = Path(self.env["HOME"]) / (name or "missing")
+                directory.mkdir(mode=0o700)
+                base = [BINARY, "holder", "--session", "s1", "--dir", directory,
+                        "--linger-ms", "0", "--"]
+                if name:
+                    (directory / name).mkdir()
+                program = "/bin/true" if name else "/missing-poimen-program"
+                result = sp.run([*base, program], env=self.env, capture_output=True, timeout=6)
+                self.assertNotEqual(result.returncode, 0)
+                if name:
+                    (directory / name).rmdir()
+                self.assertEqual(list(directory.iterdir()), [])
+                sp.run([*base, "/bin/true"], env=self.env, check=True, timeout=5)
+                self.assertEqual(list(directory.iterdir()), [])
+
     def test_explicit_stop_leaves_one_private_cleanup_receipt(self):
         self.env["POIMEN_DISABLE_CGROUP_SCOPE"] = "1"
         with self.daemon():
