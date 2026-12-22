@@ -1,0 +1,22 @@
+#!/usr/bin/env python3
+"""Offline conformance peer. Only its dedicated stdio carries control frames."""
+import json
+import sys
+
+
+def emit(event, **fields):
+    print(json.dumps(dict(event=event, **fields)), flush=True)
+
+
+scenario, literal = sys.argv[1:]
+emit("ready")
+emit("output", text=literal)
+if scenario == "complete":
+    emit("completed")
+elif scenario == "cancel" and sys.stdin.readline() == "cancel\n":
+    emit("cancelled")
+elif scenario == "fail":
+    emit("failed", message="scripted failure")
+    sys.exit(7)
+else:
+    sys.exit(2)
