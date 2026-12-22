@@ -247,6 +247,8 @@ poimen.setup({
 
 ## 5. Gestión de sesiones desde la línea de comandos
 
+Para elegir otra instancia, coloca `--runtime-dir` antes de `start` o entre sus opciones, antes del programa. Por ejemplo, `poimen --runtime-dir "$XDG_RUNTIME_DIR/poimen" start -- /bin/sh`. A partir de `--` o del nombre del programa, Poimen entrega todos los argumentos al proceso, incluso si se llaman `--runtime-dir`.
+
 Para poder repetir una solicitud después de perder la respuesta, usa `poimen start --request-id revision-42 -- /bin/sh` desde el primer intento. Consulta [cómo recuperar la sesión](recuperar-sesiones.md) si ves `starting` o `AmbiguousRecovery`.
 
 ```bash
