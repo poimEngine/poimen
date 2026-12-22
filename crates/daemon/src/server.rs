@@ -83,6 +83,7 @@ struct Shared {
     refresh: std::sync::mpsc::SyncSender<()>,
     identity_ready: Condvar,
     store: Mutex<Store>,
+    children: Mutex<Vec<std::process::Child>>,
     next_client: AtomicU64,
     governor: Box<dyn ResourceGovernor>,
 }
@@ -144,11 +145,19 @@ pub fn serve_until_with_governor(
         registry,
         refresh,
         store: Mutex::new(store),
+        children: Mutex::default(),
         next_client: AtomicU64::new(1),
         governor,
     });
 
+    let mut next_reap = std::time::Instant::now();
     while !shutdown.load(Ordering::SeqCst) {
+        // Keep ownership of our child handles. Never wait for external holders
+        // adopted after a restart, or block the listener on a still-live PTY.
+        if std::time::Instant::now() >= next_reap {
+            lock(&shared.children).retain_mut(|child| matches!(child.try_wait(), Ok(None)));
+            next_reap = std::time::Instant::now() + Duration::from_millis(250);
+        }
         match owned.listener().accept() {
             Ok((conn, _)) => {
                 if conn.set_nonblocking(false).is_err() {
@@ -486,6 +495,7 @@ fn handle_create(
     };
 
     match spawn_holder(
+        &shared.children,
         &shared.cfg.holder_program,
         &shared.cfg.holder_args,
         id,

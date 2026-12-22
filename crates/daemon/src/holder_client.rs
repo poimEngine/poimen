@@ -312,6 +312,7 @@ pub fn to_domain_exit(e: ExitInfo) -> ExitStatus {
 /// otherwise its own process group) and wait until it answers `hello_ok`.
 #[allow(clippy::too_many_arguments)]
 pub fn spawn_holder(
+    children: &std::sync::Mutex<Vec<std::process::Child>>,
     holder_program: &Path,
     holder_args: &[String],
     session: SessionId,
@@ -369,6 +370,19 @@ pub fn spawn_holder(
             return Err(io::Error::other("could not deliver session environment"));
         }
     }
+    let result = wait_ready(&mut child, session_dir, session);
+    children
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .push(child);
+    result
+}
+
+fn wait_ready(
+    child: &mut std::process::Child,
+    session_dir: &Path,
+    session: SessionId,
+) -> io::Result<HolderMeta> {
     let meta_path = session_dir.join("meta.json");
     let sock_path = session_dir.join("holder.sock");
     let deadline = Instant::now() + Duration::from_secs(5);
@@ -382,11 +396,7 @@ pub fn spawn_holder(
         }
         if meta_path.exists() && sock_path.exists() {
             match probe_holder(session_dir, session) {
-                Ok((meta, _)) => {
-                    // Reap the short-lived `setsid` wrapper if it already exited.
-                    let _ = child.try_wait();
-                    return Ok(meta);
-                }
+                Ok((meta, _)) => return Ok(meta),
                 Err(_) if Instant::now() < deadline => {}
                 Err(e) => return Err(e),
             }
