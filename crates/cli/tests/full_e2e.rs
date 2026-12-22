@@ -1360,3 +1360,53 @@ fn policy_reports_the_daemon_and_never_starts_a_session() {
     drop(daemon);
     fs::remove_dir_all(runtime).unwrap();
 }
+
+#[test]
+#[cfg(target_os = "linux")]
+fn private_environment_reaches_the_pty_without_appearing_in_holder_argv() {
+    use poimen_protocol::{ErrorCode, RequestBody, ResponseBody};
+    use poimen_sdk::PoimenClient;
+    let runtime = temp_dir("env");
+    let daemon = start_daemon(&runtime, &std::env::var("PATH").unwrap());
+    let mut client = PoimenClient::connect(&runtime.join("daemon.sock")).unwrap();
+    let create = |key: &str, value: &str| RequestBody::Create {
+        program: "/bin/sh".into(),
+        args: vec![
+            "-c".into(),
+            r#"printf %s "$DEMO_KEY" > received; exec sleep 15"#.into(),
+        ],
+        cwd: Some(runtime.display().to_string()),
+        workspace: None,
+        tab: None,
+        request_id: None,
+        extra_env: std::collections::BTreeMap::from([(key.to_owned(), value.to_owned())]),
+    };
+    for (key, value) in [
+        ("", "never-log"),
+        ("bad=key", "never-log"),
+        ("bad\0key", "never-log"),
+        ("DEMO_KEY", "never-log\0"),
+    ] {
+        assert!(
+            matches!(client.call(create(key,value)).unwrap(),ResponseBody::Error{code:ErrorCode::InvalidRequest,message} if !message.contains("never-log"))
+        );
+    }
+    assert!(client.list_sessions().unwrap().is_empty());
+    let marker = format!("private-{}-α=β\n{}", std::process::id(), "x".repeat(24000));
+    let ResponseBody::Created { info } = client.call(create("DEMO_KEY", &marker)).unwrap() else {
+        panic!("creation failed")
+    };
+    let meta = poimen_daemon::read_meta(&poimen_daemon::session_dir(&runtime, info.id)).unwrap();
+    for pid in [meta.holder_pid, meta.child_pid] {
+        let argv = fs::read(format!("/proc/{pid}/cmdline")).unwrap();
+        assert!(!String::from_utf8_lossy(&argv).contains("private-"));
+    }
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while fs::read_to_string(runtime.join("received")).as_deref().ok() != Some(marker.as_str()) {
+        assert!(Instant::now() < deadline, "missing PTY environment");
+        thread::sleep(Duration::from_millis(10));
+    }
+    client.stop_session(info.id).unwrap();
+    drop(daemon);
+    fs::remove_dir_all(runtime).unwrap();
+}

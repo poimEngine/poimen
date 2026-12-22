@@ -1,8 +1,8 @@
 //! Per-user runtime directory and Unix socket ownership for the daemon.
 
-use std::fs::{self, DirBuilder};
+use std::fs;
 use std::io;
-use std::os::unix::fs::{DirBuilderExt, FileTypeExt, MetadataExt, PermissionsExt};
+use std::os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 
@@ -41,39 +41,26 @@ pub fn session_dir(runtime_dir: &Path, session: poimen_domain::session::SessionI
     sessions_dir(runtime_dir).join(session.to_string())
 }
 
-/// Ensure `dir` exists as a real directory owned by `owner_uid` with mode `0700`.
-pub fn ensure_owned_dir(dir: &Path, owner_uid: u32) -> io::Result<()> {
-    match fs::symlink_metadata(dir) {
-        Ok(meta) => {
-            if meta.file_type().is_symlink() {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidInput,
-                    format!("refusing to use symlinked runtime dir {}", dir.display()),
-                ));
-            }
-            if !meta.is_dir() {
-                return Err(io::Error::new(
-                    io::ErrorKind::AlreadyExists,
-                    format!("runtime path {} is not a directory", dir.display()),
-                ));
-            }
-            if meta.uid() != owner_uid {
-                return Err(io::Error::new(
-                    io::ErrorKind::PermissionDenied,
-                    format!(
-                        "runtime dir {} is owned by uid {}, expected {owner_uid}",
-                        dir.display(),
-                        meta.uid()
-                    ),
-                ));
-            }
+pub use poimen_local::ensure_owned_dir;
+
+fn prepare_runtime(root: &Path, uid: u32) -> io::Result<()> {
+    ensure_owned_dir(root, uid)?;
+    poimen_local::reject_links(root)?;
+    let sessions = sessions_dir(root);
+    ensure_owned_dir(&sessions, uid)?;
+    poimen_local::reject_links(&sessions)?;
+    for item in fs::read_dir(sessions)? {
+        let item = item?;
+        if item
+            .file_name()
+            .to_string_lossy()
+            .parse::<poimen_domain::session::SessionId>()
+            .is_ok()
+            && item.file_type()?.is_dir()
+        {
+            poimen_local::reject_links(&item.path())?;
         }
-        Err(e) if e.kind() == io::ErrorKind::NotFound => {
-            DirBuilder::new().recursive(true).mode(0o700).create(dir)?;
-        }
-        Err(e) => return Err(e),
     }
-    fs::set_permissions(dir, fs::Permissions::from_mode(0o700))?;
     Ok(())
 }
 
@@ -88,8 +75,7 @@ pub struct OwnedSocket {
 
 impl OwnedSocket {
     pub fn bind(runtime_dir: &Path, owner_uid: u32) -> io::Result<Self> {
-        ensure_owned_dir(runtime_dir, owner_uid)?;
-        ensure_owned_dir(&sessions_dir(runtime_dir), owner_uid)?;
+        prepare_runtime(runtime_dir, owner_uid)?;
 
         let path = socket_path(runtime_dir);
         match fs::symlink_metadata(&path) {

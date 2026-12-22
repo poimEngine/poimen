@@ -337,8 +337,7 @@ fn run_holder(args: &[String]) -> Result<(), String> {
     let mut rows: u16 = 24;
     let mut cols: u16 = 80;
     let mut linger_ms: u64 = 2000;
-    let mut extra_env: std::collections::BTreeMap<String, String> =
-        std::collections::BTreeMap::new();
+    let mut env_stdin = false;
     let mut cmd_slice: &[String] = &[];
 
     let mut i = 0;
@@ -427,15 +426,9 @@ fn run_holder(args: &[String]) -> Result<(), String> {
                     .map_err(|_| format!("invalid --linger-ms value {v:?}"))?;
                 i += 2;
             }
-            "--env" => {
-                let v = args
-                    .get(i + 1)
-                    .ok_or_else(|| "--env requires KEY=VALUE".to_string())?;
-                let (k, val) = v
-                    .split_once('=')
-                    .ok_or_else(|| format!("invalid --env {v:?} (expected KEY=VALUE)"))?;
-                extra_env.insert(k.to_string(), val.to_string());
-                i += 2;
+            "--env-stdin" if !env_stdin => {
+                env_stdin = true;
+                i += 1;
             }
             "--" => {
                 cmd_slice = &args[i + 1..];
@@ -445,6 +438,15 @@ fn run_holder(args: &[String]) -> Result<(), String> {
         }
     }
 
+    let extra_env = if env_stdin {
+        poimen_protocol::read_frame(&mut std::io::stdin().lock())
+            .map_err(|_| "invalid session environment frame".to_string())?
+    } else {
+        std::collections::BTreeMap::new()
+    };
+    if !poimen_domain::session::valid_environment(&extra_env) {
+        return Err("invalid session environment".into());
+    }
     let session = session.ok_or_else(|| "holder requires --session <id>".to_string())?;
     let dir = dir.ok_or_else(|| "holder requires --dir <path>".to_string())?;
     let (program, prog_args) = cmd_slice

@@ -2839,11 +2839,15 @@ fn refresh_roles_and_skills_rows(state: &mut ViewState, cfg: &Config, cfg_root: 
 
     let u_dir = cfg_root.map(user_skills_dir);
     let p_dir = std::env::current_dir().ok().map(|d| project_skills_dir(&d));
-    if let Ok(catalog) = load_skill_catalog(
-        u_dir.as_deref(),
-        p_dir.as_deref().filter(|p| p.is_dir()),
-        &cfg.skills,
-    ) {
+    let catalog = match load_skill_catalog(u_dir.as_deref(), p_dir.as_deref(), &cfg.skills) {
+        Ok(catalog) => catalog,
+        Err(e) => {
+            state.skill_rows.clear();
+            state.status_message = Some(format!("skills: {e}"));
+            return;
+        }
+    };
+    {
         state.skill_rows = catalog
             .values()
             .map(|s| SkillOverlayRow {
@@ -2902,6 +2906,16 @@ fn toggle_skill_global_in_tui(
         state.status_message = Some("no config root (HOME/XDG_CONFIG_HOME unset)".into());
         return;
     };
+    if enable
+        && state
+            .skill_rows
+            .iter()
+            .any(|row| row.name == skill && row.tier == "project")
+    {
+        state.status_message =
+            Some("Install a reviewed user copy before enabling this skill globally".into());
+        return;
+    }
     match mutate_skills_list_in_toml(&user_file(root_path), "global", skill, enable) {
         Ok(_) => {
             if let Some(cur) = current_cfg.as_mut() {
@@ -3101,11 +3115,14 @@ fn spawn_role_in_tui(
 
     let u_dir = cfg_root.map(user_skills_dir);
     let p_dir = effective_cwd.as_deref().map(project_skills_dir);
-    if let Ok(catalog) = load_skill_catalog(
-        u_dir.as_deref(),
-        p_dir.as_deref().filter(|p| p.is_dir()),
-        &cfg.skills,
-    ) {
+    let catalog = match load_skill_catalog(u_dir.as_deref(), p_dir.as_deref(), &cfg.skills) {
+        Ok(catalog) => catalog,
+        Err(e) => {
+            state.status_message = Some(format!("skills: {e}"));
+            return None;
+        }
+    };
+    {
         let eff = effective_skills_for_role(role, &catalog, &cfg.skills, effective_cwd.as_deref());
         let ts = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -3114,9 +3131,11 @@ fn spawn_role_in_tui(
         let bundle_dir = runtime_dir
             .join("skills")
             .join(format!("{agent_name}-{ts}"));
-        if write_session_skills_bundle(&bundle_dir, &eff).is_ok() {
-            extra_env.insert("POIMEN_SKILLS_DIR".into(), bundle_dir.display().to_string());
+        if let Err(e) = write_session_skills_bundle(&bundle_dir, &eff) {
+            state.status_message = Some(format!("skill bundle: {e}"));
+            return None;
         }
+        extra_env.insert("POIMEN_SKILLS_DIR".into(), bundle_dir.display().to_string());
     }
 
     match create_command_session_with_env(

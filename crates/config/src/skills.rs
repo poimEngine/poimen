@@ -1,11 +1,13 @@
 //! 3-tier Skills catalog (`project > user > built-in`), frontmatter validation, language auto-detection,
 //! and atomic `0600` skill authoring.
 
+use crate::load::{private_directory, read_limited, write_private};
 use crate::roles::{RoleSpec, load_or_init_toml_table, save_toml_table_private};
 use std::collections::{BTreeMap, BTreeSet};
-use std::fs::{self, OpenOptions};
-use std::io::{self, Write};
-use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
+use std::fs;
+use std::io;
+
+const MAX_SKILL_BYTES: u64 = 64 * 1024;
 use std::path::{Path, PathBuf};
 
 /// Priority tier of a skill definition (`Project` overrides `User`, which overrides `Builtin`).
@@ -299,39 +301,84 @@ fn unquote_yaml(s: &str) -> String {
     }
 }
 
+fn check_directory(path: &Path) -> io::Result<bool> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) if meta.is_dir() => Ok(true),
+        Ok(_) => Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("expected real skills directory {}", path.display()),
+        )),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(e),
+    }
+}
+
+// Inspect each managed ancestor, stopping at the user-selected configuration
+// root or the project root. Do not follow a link at .poimen or skills.
+fn check_root(dir: &Path) -> io::Result<bool> {
+    if let Some(parent) = dir.parent()
+        && matches!(
+            parent.file_name().and_then(|n| n.to_str()),
+            Some(".poimen" | "poimen" | "skills")
+        )
+    {
+        check_directory(parent)?;
+    }
+    check_directory(dir)
+}
+
 fn overlay_skills_dir(
     dir: &Path,
     tier: SkillTier,
     force_global: bool,
     catalog: &mut BTreeMap<String, SkillDoc>,
 ) -> Result<(), String> {
-    if !dir.is_dir() {
+    if !check_root(dir).map_err(|e| e.to_string())? {
         return Ok(());
     }
     let entries =
         fs::read_dir(dir).map_err(|e| format!("cannot read skills dir {}: {e}", dir.display()))?;
-    for entry in entries.flatten() {
-        let path = entry.path();
-        if !path.is_dir() {
+    for entry in entries {
+        let path = entry.map_err(|e| e.to_string())?.path();
+        let meta = fs::symlink_metadata(&path).map_err(|e| e.to_string())?;
+        if meta.is_symlink() {
+            return Err(format!("refusing linked skill {}", path.display()));
+        }
+        if !meta.is_dir() {
             continue;
         }
         let Some(folder_name) = path.file_name().and_then(|s| s.to_str()) else {
             continue;
         };
         if folder_name == "_global" && !force_global {
+            if tier == SkillTier::Project {
+                return Err("project skills cannot use _global; review and install global skills under user settings".into());
+            }
             overlay_skills_dir(&path, tier, true, catalog)?;
             continue;
         }
         let skill_file = path.join("SKILL.md");
-        if !skill_file.is_file() {
-            continue;
+        match fs::symlink_metadata(&skill_file) {
+            Ok(m) if m.is_file() => {}
+            Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+            _ => {
+                return Err(format!(
+                    "expected regular skill file {}",
+                    skill_file.display()
+                ));
+            }
         }
-        let raw = fs::read_to_string(&skill_file)
+        let raw = read_limited(&skill_file, MAX_SKILL_BYTES, None)
             .map_err(|e| format!("cannot read {}: {e}", skill_file.display()))?;
         let (name, description, body) = parse_skill_md(folder_name, &raw, &skill_file)?;
         let mut shadowed = Vec::new();
         let mut was_global = force_global;
         if let Some(prev) = catalog.get(&name) {
+            if tier == SkillTier::Project && prev.is_global {
+                return Err(format!(
+                    "project skill {name:?} cannot replace a global skill"
+                ));
+            }
             shadowed = prev.shadowed_tiers.clone();
             shadowed.push(prev.tier);
             was_global = was_global || prev.is_global;
@@ -373,15 +420,16 @@ pub fn load_skill_catalog(
     if let Some(ud) = user_dir {
         overlay_skills_dir(ud, SkillTier::User, false, &mut catalog)?;
     }
+    for name in &skills_cfg.global {
+        if let Some(skill) = catalog.get_mut(name) {
+            skill.is_global = true;
+        }
+    }
     if let Some(pd) = project_dir {
         overlay_skills_dir(pd, SkillTier::Project, false, &mut catalog)?;
     }
-    let global_set: BTreeSet<&str> = skills_cfg.global.iter().map(String::as_str).collect();
     let disabled_set: BTreeSet<&str> = skills_cfg.disabled.iter().map(String::as_str).collect();
     for (name, doc) in &mut catalog {
-        if global_set.contains(name.as_str()) {
-            doc.is_global = true;
-        }
         if disabled_set.contains(name.as_str()) {
             doc.is_disabled = true;
         }
@@ -440,11 +488,8 @@ pub fn create_skill_file(
         description.trim().to_string()
     };
     let skill_dir = base_skills_dir.join(name);
-    fs::DirBuilder::new()
-        .recursive(true)
-        .mode(0o700)
-        .create(&skill_dir)?;
-    fs::set_permissions(&skill_dir, fs::Permissions::from_mode(0o700))?;
+    check_root(base_skills_dir)?;
+    check_directory(&skill_dir)?;
 
     let body_text = body
         .map(str::trim)
@@ -465,27 +510,25 @@ pub fn create_skill_file(
     };
 
     let skill_path = skill_dir.join("SKILL.md");
-    let tmp = skill_dir.join("SKILL.md.tmp");
-    let mut f = OpenOptions::new()
-        .write(true)
-        .create(true)
-        .truncate(true)
-        .mode(0o600)
-        .open(&tmp)?;
-    fs::set_permissions(&tmp, fs::Permissions::from_mode(0o600))?;
-    f.write_all(doc.to_markdown().as_bytes())?;
-    f.sync_all()?;
-    drop(f);
-    fs::rename(&tmp, &skill_path)?;
+    let rendered = doc.to_markdown();
+    if rendered.len() as u64 > MAX_SKILL_BYTES {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "skill exceeds 64 KiB",
+        ));
+    }
+    write_private(&skill_path, rendered.as_bytes(), true)?;
     Ok(skill_path)
 }
 
 /// Remove a user/project skill folder on disk (restoring a built-in if one exists).
 pub fn reset_or_delete_skill_dir(skills_dir: &Path, name: &str) -> io::Result<bool> {
     validate_slug(name).map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
+    check_root(skills_dir)?;
+    check_directory(&skills_dir.join("_global"))?;
     let mut removed = false;
     for candidate in [skills_dir.join(name), skills_dir.join("_global").join(name)] {
-        if candidate.is_dir() {
+        if check_directory(&candidate)? {
             fs::remove_dir_all(&candidate)?;
             removed = true;
         }
@@ -536,30 +579,13 @@ pub fn mutate_skills_list_in_toml(
 
 /// Materialize `skills` into a private `0700` session bundle directory (`<dir>/<name>/SKILL.md` + `INDEX.md`).
 pub fn write_session_skills_bundle(bundle_dir: &Path, skills: &[SkillDoc]) -> io::Result<PathBuf> {
-    fs::DirBuilder::new()
-        .recursive(true)
-        .mode(0o700)
-        .create(bundle_dir)?;
-    fs::set_permissions(bundle_dir, fs::Permissions::from_mode(0o700))?;
-
+    check_root(bundle_dir)?;
+    private_directory(bundle_dir)?;
     let mut index = String::from("# Active Poimen Skills\n\n");
     for sk in skills {
-        let sub = bundle_dir.join(&sk.name);
-        fs::DirBuilder::new()
-            .recursive(true)
-            .mode(0o700)
-            .create(&sub)?;
-        fs::set_permissions(&sub, fs::Permissions::from_mode(0o700))?;
-        let file = sub.join("SKILL.md");
-        let mut f = OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .mode(0o600)
-            .open(&file)?;
-        fs::set_permissions(&file, fs::Permissions::from_mode(0o600))?;
-        f.write_all(sk.to_markdown().as_bytes())?;
-        f.sync_all()?;
+        validate_slug(&sk.name).map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
+        let file = bundle_dir.join(&sk.name).join("SKILL.md");
+        write_private(&file, sk.to_markdown().as_bytes(), true)?;
         index.push_str(&format!(
             "- **{}** ({}): {}\n",
             sk.name,
@@ -569,14 +595,6 @@ pub fn write_session_skills_bundle(bundle_dir: &Path, skills: &[SkillDoc]) -> io
     }
 
     let index_path = bundle_dir.join("INDEX.md");
-    let mut f = OpenOptions::new()
-        .write(true)
-        .create(true)
-        .truncate(true)
-        .mode(0o600)
-        .open(&index_path)?;
-    fs::set_permissions(&index_path, fs::Permissions::from_mode(0o600))?;
-    f.write_all(index.as_bytes())?;
-    f.sync_all()?;
+    write_private(&index_path, index.as_bytes(), true)?;
     Ok(bundle_dir.to_path_buf())
 }

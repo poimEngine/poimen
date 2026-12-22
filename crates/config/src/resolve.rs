@@ -108,12 +108,31 @@ pub fn resolve_with_lua(
     }
 
     if let Some((text, file)) = project {
-        let p = Partial::parse(text, file)?;
+        let mut p = Partial::parse(text, file)?;
         let err = |key: &str, message: String| ConfigError {
             file: file.to_owned(),
             key: Some(key.to_owned()),
             message,
         };
+        if p.skills.global.is_some() {
+            return Err(err(
+                "skills.global",
+                "global skills are configured by the user only".into(),
+            ));
+        }
+        if let Some(disabled) = p.skills.disabled.as_mut() {
+            for name in &config.skills.disabled {
+                if !disabled.contains(name) {
+                    disabled.push(name.clone());
+                }
+            }
+        }
+        if !config.skills.auto_detect_language && p.skills.auto_detect_language == Some(true) {
+            return Err(err(
+                "skills.auto_detect_language",
+                "a project cannot enable automatic skills disabled by the user".into(),
+            ));
+        }
         if !p.shell_profiles.is_empty() {
             return Err(err("shell_profiles", "project files cannot define shell profiles; executables are trusted at user scope only".into()));
         }
@@ -199,6 +218,21 @@ pub fn resolve_with_lua(
         }
         // Contract 11 §7 safety: project files may restrict role permissions, never widen them.
         for (role_name, pr) in &p.roles {
+            let previous = config.roles.get(role_name);
+            if pr.can_spawn == Some(true) && !previous.is_some_and(|r| r.can_spawn) {
+                return Err(err(
+                    &format!("roles.{role_name}.can_spawn"),
+                    "only user settings may grant permission to spawn other roles".into(),
+                ));
+            }
+            if pr.resource_role == Some(crate::RoleResourceTier::Lead)
+                && !previous.is_some_and(|r| r.resource_role == crate::RoleResourceTier::Lead)
+            {
+                return Err(err(
+                    &format!("roles.{role_name}.resource_role"),
+                    "only user settings may assign lead priority".into(),
+                ));
+            }
             if let Some(existing) = config.roles.get(role_name) {
                 if let Some(wanted) = pr.permission_ceiling
                     && wanted > existing.permission_ceiling

@@ -1,9 +1,9 @@
 //! Built-in and user/project-configured agent Vendors and Roles (Shepherd-inspired, integrated with Poimen `lowmem`).
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::fs::{self, OpenOptions};
-use std::io::{self, Write};
-use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
+use std::fs;
+use std::io;
+use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 
 /// How a vendor CLI receives skills prepared by Poimen for a session.
@@ -522,7 +522,7 @@ pub fn validate_roles_and_vendors(
 /// Read or initialize a TOML document at `path` (ensuring `schema_version = 1`).
 pub(crate) fn load_or_init_toml_table(path: &Path) -> io::Result<toml::Table> {
     if path.exists() {
-        let raw = fs::read_to_string(path)?;
+        let raw = crate::load::read_limited(path, 65536, Some(crate::load::euid()))?;
         let parsed: toml::Table = toml::from_str(&raw)
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))?;
         Ok(parsed)
@@ -535,28 +535,9 @@ pub(crate) fn load_or_init_toml_table(path: &Path) -> io::Result<toml::Table> {
 
 /// Atomically persist `table` to `path` with private `0700` parent dir and `0600` file permissions.
 pub(crate) fn save_toml_table_private(path: &Path, table: &toml::Table) -> io::Result<()> {
-    if let Some(parent) = path.parent() {
-        fs::DirBuilder::new()
-            .recursive(true)
-            .mode(0o700)
-            .create(parent)?;
-        fs::set_permissions(parent, fs::Permissions::from_mode(0o700))?;
-    }
     let rendered = toml::to_string_pretty(table)
         .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))?;
-    let tmp = path.with_extension("toml.tmp");
-    let mut f = OpenOptions::new()
-        .write(true)
-        .create(true)
-        .truncate(true)
-        .mode(0o600)
-        .open(&tmp)?;
-    fs::set_permissions(&tmp, fs::Permissions::from_mode(0o600))?;
-    f.write_all(rendered.as_bytes())?;
-    f.sync_all()?;
-    drop(f);
-    fs::rename(&tmp, path)?;
-    Ok(())
+    crate::load::write_private(path, rendered.as_bytes(), true)
 }
 
 /// Create or update `[roles.<name>]` in `config.toml` (`0600`) without disturbing other sections.
