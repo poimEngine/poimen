@@ -69,6 +69,12 @@ impl Pty {
         context: Option<&PaneContext>,
         extra_env: &BTreeMap<String, String>,
     ) -> io::Result<(Pty, Output, Input)> {
+        if !poimen_domain::session::valid_environment(extra_env) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "invalid session environment",
+            ));
+        }
         let pair = native_pty_system()
             .openpty(PtySize {
                 rows: size.rows,

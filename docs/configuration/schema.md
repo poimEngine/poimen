@@ -25,7 +25,7 @@ A TOML document with `schema_version = 1`. The `config` crate parses it and retu
 | `keymap.<action>` | string | single key after prefix (`new_session`, `detach`, `toggle_sidebar`, `focus_nav`, `next_session`, `prev_session`, `stop_session`, `reload_config`, `split_vertical`, `split_horizontal`, `next_pane`, `zoom_pane`); no collisions allowed | `n`, `d`, `b`, `tab`, `j`, `k`, `x`, `r`, `v`, `s`, `o`, `z` |
 | `vendors.<name>` | table (user scope only) | custom agent CLI (`command`, `args`, `default_model`, `model_flag`, `skills_mode`: `"native"`/`"instructions"`/`"prompt"`, `disabled`). Forbidden in project `.poimen/config.toml`. | built-ins: `claude`, `codex`, `gemini` |
 | `roles.<name>` | table | agent role (`vendor`, `model`, `fallback`, `must_differ_from`, `worktree`, `can_spawn`, `resource_role`: `"lead"`/`"active"`/`"worker"`/`"idle"`, `permission_ceiling`: `"deny"`/`"ask"`/`"edit"`/`"full"`, `read_only_default`: bool, `skills`, `prompt`). Project files may only tighten permissions, never widen them. | built-ins: `brain`, `coder`, `reviewer`, `auditor`, `tester`, `researcher`, `docs`, `architect` |
-| `skills.global` | array of strings | skill names attached to every role | `[]` |
+| `skills.global` | array of strings | user settings only, skill names attached to every role | `[]` |
 | `skills.disabled` | array of strings | skill names excluded from every role | `[]` |
 | `skills.auto_detect_language` | bool | auto-attach `lang-rust`/`lang-ts`/`lang-python`/`lang-go` from repo manifests | `true` |
 | `machines.<name>` | table (user scope only) | remote Poimen peer over private WireGuard VPN (`address`: private VPN IP only — public IPs rejected, `port`, `role`: `"hub"`/`"spoke"`, `user`, `wireguard_iface`, `remote_poimen_bin`). Forbidden in `.poimen/config.toml`. | `{}` |
@@ -45,3 +45,9 @@ Use ASCII letters, numbers, underscores, dots or hyphens for `user` and
 path with the same component rules, for example `/opt/bin/poimen`.
 Use a path without spaces or shell expressions. Poimen passes the login
 separately with `-l` and terminates options before the private IP address.
+
+## Skill files and scope
+
+Each `SKILL.md` must be a regular UTF-8 file of at most 64 KiB including frontmatter. Symbolic links are rejected at the managed configuration, skills, skill directory and file levels. A project may override an ordinary skill. A global skill comes from the built-in or user catalog and cannot be replaced by a project.
+
+Use `poimen skill global NAME` for a reviewed user skill. A project's `.poimen/skills/_global` and `[skills].global` are rejected. The project may disable additional skills. It cannot remove a user exclusion or re-enable language detection disabled by the user. Run `poimen config check` in the project directory before starting agents.

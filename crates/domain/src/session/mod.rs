@@ -74,3 +74,9 @@ impl Session {
         self.attached.remove(&client)
     }
 }
+
+/// Check Unix environment syntax without copying keys or values into errors.
+pub fn valid_environment(env: &std::collections::BTreeMap<String, String>) -> bool {
+    env.iter()
+        .all(|(key, value)| !key.is_empty() && !key.contains(['=', '\0']) && !value.contains('\0'))
+}

@@ -380,6 +380,9 @@ fn handle_create(
     request_id: Option<&str>,
     extra_env: &BTreeMap<String, String>,
 ) -> ResponseBody {
+    if !poimen_domain::session::valid_environment(extra_env) {
+        return err(ErrorCode::InvalidRequest, "invalid session environment");
+    }
     if program.trim().is_empty() {
         return err(ErrorCode::InvalidRequest, "program must not be empty");
     }
