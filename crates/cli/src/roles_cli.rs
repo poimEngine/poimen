@@ -67,7 +67,7 @@ fn load_env() -> Result<LoadedEnv, CliError> {
     let p_skills = project_skills_dir(&cwd);
     let catalog = load_skill_catalog(
         Some(&u_skills),
-        p_skills.is_dir().then_some(p_skills.as_path()),
+        Some(p_skills.as_path()),
         &resolved.config.skills,
     )
     .map_err(|e| runtime_err("skills_error", e))?;
@@ -922,6 +922,9 @@ fn run_skill_create(args: &[String]) -> Result<(), CliError> {
     } else {
         user_skills_dir(&env.config_root)
     };
+    if make_global && project_scope {
+        return Err(usage("--global requires user scope"));
+    }
     let target_dir = if make_global {
         base_dir.join("_global")
     } else {
@@ -1012,6 +1015,18 @@ fn run_skill_toggle_list(args: &[String], field: &str) -> Result<(), CliError> {
     let off = args.iter().any(|a| a == "--off");
     let project_scope = args.iter().any(|a| a == "--project");
     let env = load_env()?;
+    if field == "global"
+        && (project_scope
+            || (!off
+                && env
+                    .catalog
+                    .get(skill)
+                    .is_some_and(|s| s.tier == poimen_config::SkillTier::Project)))
+    {
+        return Err(usage(
+            "review and install the skill in user scope before making it global",
+        ));
+    }
     if !off && !env.catalog.contains_key(skill) {
         return Err(runtime_err(
             "unknown_skill",
