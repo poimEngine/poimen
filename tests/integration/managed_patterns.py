@@ -150,6 +150,61 @@ class Managed(unittest.TestCase):
         for name in names:
             (self.home/name).touch()
 
+    def test_operator_disconnect_answer_replay_and_privacy(self):
+        fixture=FLOW.parents[1]/"work"
+        (self.home/"claude").write_bytes((fixture/"operator.py").read_bytes())
+        uid=self.cli("work","submit",str(fixture/"prompt.toml"),"--workspace","w1",
+                     "--revision","abc","--","Compare samples")["uid"]
+        pending=self.cli("work","wait","w1",uid,"--timeout-ms","8000")
+        self.assertEqual(pending["goal"],"Compare samples")
+        self.until(lambda:(self.home/"asked").exists())
+        q=(self.home/"asked").read_text()
+        self.assertEqual(pending["pending"],[q])
+        self.assertFalse(pending["timed_out"])
+        before=self.rows("SELECT attempt_uid,child_pid FROM session_attempts")
+        self.boot()
+        self.until(lambda:self.cli("work","show","w1",uid)["pending"]==[q])
+        waiting=self.cli("work","question","w1",q,"--wait-ms","10")["question"]
+        self.assertEqual((waiting["text"],waiting["phase"]),("Which baseline?","waiting"))
+        peer = """import os,subprocess,sys,json
+from pathlib import Path
+p = subprocess.run([os.environ['TEST_BINARY'],'work','question','w1',sys.argv[1]],capture_output=True)
+Path(os.environ['HOME'],'peer').write_text(json.loads(p.stderr)['error']['code'])
+"""
+        sp.run([BINARY,"start","--workspace","w1","--","/usr/bin/python3","-c",peer,q],
+               cwd=self.home,env=self.env,check=True,capture_output=True,timeout=8)
+        self.until(lambda:(self.home/"peer").exists())
+        self.assertEqual((self.home/"peer").read_text(),"forbidden")
+        self.cli("workspace","new")
+        self.cli("work","question","w2",q,ok=False)
+        self.cli("work","answer","w2",q,"--","other",ok=False)
+        answer=("work","answer","w1",q,"--request-id",RID,"--","private value")
+        self.assertEqual(self.cli(*answer),self.cli(*answer))
+        self.cli("work","answer","w1",q,"--","overwrite",ok=False)
+        self.assertEqual(self.cli("work","wait","w1",uid,"--timeout-ms","8000")["phase"],"done")
+        self.assertEqual(self.cli("work","show","w1",uid)["answered"],[q])
+        result=self.cli("work","result","w1",uid,"decide")
+        self.assertEqual(json.loads(result["payload"]),{"baseline":"private value"})
+        self.assertEqual(self.rows("SELECT attempt_uid,child_pid FROM session_attempts WHERE attempt_uid IN (SELECT attempt_uid FROM pattern_questions)"),before)
+        self.assertFalse(self.rows("SELECT 1 FROM resources WHERE document LIKE '%private value%' OR document LIKE '%Which baseline?%'"))
+        self.assertEqual(self.rows("SELECT COUNT(*) FROM pattern_questions"),[(1,)])
+        self.assertEqual(self.rows("SELECT COUNT(*) FROM event_log WHERE entity='pattern_questions'"),[(2,)])
+        self.boot()
+        self.assertEqual(self.cli("work","result","w1",uid,"decide"),result)
+
+    def test_cancel_pending_question(self):
+        fixture=FLOW.parents[1]/"work"
+        (self.home/"claude").write_bytes((fixture/"operator.py").read_bytes())
+        uid=self.cli("work","submit",str(fixture/"prompt.toml"),"--workspace","w1",
+                     "--revision","abc","--","Compare samples")["uid"]
+        self.until(lambda:(self.home/"asked").exists())
+        q=(self.home/"asked").read_text()
+        self.cli("work","cancel","w1",uid)
+        self.cli("work","answer","w1",q,"--","late",ok=False)
+        self.assertEqual(self.cli("work","question","w1",q)["question"]["phase"],"cancelled")
+        self.assertEqual(self.cli("work","wait","w1",uid,"--timeout-ms","8000")["phase"],"cancelled")
+        self.cli("work","result","w1",uid,"decide",ok=False)
+
     def test_simulator_finishes_without_network(self):
         self.configure("simulator")
         self.assertEqual(self.launch()["uid"], RID)

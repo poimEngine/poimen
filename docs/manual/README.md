@@ -485,6 +485,10 @@ Poimen incluye de serie **4 proveedores**, **8 roles**, **3 patrones multi-rol**
   - Detección automática de lenguaje del repositorio (`Cargo.toml` → `lang-rust`, `package.json`/`tsconfig.json` → `lang-ts`, `pyproject.toml`/`requirements.txt` → `lang-python`, `go.mod` → `lang-go`).
   - Directorio personal `~/.config/poimen/skills/_global/` o `[skills].global` del usuario para aplicar skills a todos los roles, `[skills].disabled` para excluirlos (incluso `poimen-comms` si el usuario desea desactivarla), y `poimen skill reset` para restaurar un built-in sobreescrito.
 
+### Trabajo entre CLI y TUI
+
+Consulta [Trabajo entre CLI y TUI](trabajo.md) para iniciar un objetivo, responder preguntas pendientes, recuperar evidencias y cancelar un flujo desde cualquiera de los dos clientes.
+
 ### Biblioteca de agentes
 
 Consulta [Catálogos locales](catalogos.md) para copiar plantillas, revisar la precedencia antes de guardar y asignar skills a una sola sesión.

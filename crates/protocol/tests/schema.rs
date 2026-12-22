@@ -194,6 +194,41 @@ fn examples() -> Vec<(Operation, Reply)> {
             },
             committed(6),
         ),
+        (
+            Operation::WorkAsk {
+                attempt_uid: uid(12),
+                request_id: uid(13),
+                text: "Which baseline?".into(),
+            },
+            committed(7),
+        ),
+        (
+            Operation::WorkQuestion {
+                workspace: "w1".into(),
+                question_uid: uid(13),
+            },
+            Reply::Question {
+                question: v2::Question {
+                    uid: uid(13),
+                    workspace: "w1".into(),
+                    run_uid: run.uid,
+                    attempt_uid: uid(12),
+                    node: "plan".into(),
+                    phase: "waiting".into(),
+                    text: "Which baseline?".into(),
+                    answer: None,
+                },
+            },
+        ),
+        (
+            Operation::WorkAnswer {
+                workspace: "w1".into(),
+                question_uid: uid(13),
+                request_id: uid(14),
+                text: "Use release A".into(),
+            },
+            committed(8),
+        ),
     ]
 }
 

@@ -894,6 +894,7 @@ pub fn run_tui(runtime_dir: &Path, poimen_exe: &Path, ascii_only: bool) -> Resul
         change_groups: Vec::new(),
         selected_diff_lines: Vec::new(),
         machine_rows: Vec::new(),
+        work: Default::default(),
         catalog_lines: Vec::new(),
         catalog_pending: None,
         pattern_rows: Vec::new(),
@@ -908,6 +909,7 @@ pub fn run_tui(runtime_dir: &Path, poimen_exe: &Path, ascii_only: bool) -> Resul
     let mut last_layout = LayoutMetrics::default();
     let mut guard = TerminalGuard::enter(initial_cfg.tui.mouse)?;
 
+    let mut work: Option<crate::work::Console> = None;
     let mut needs_draw = true;
     let mut last_refresh = Instant::now() - Duration::from_secs(1);
     let mut last_meta_refresh = Instant::now();
@@ -1116,6 +1118,13 @@ pub fn run_tui(runtime_dir: &Path, poimen_exe: &Path, ascii_only: bool) -> Resul
             state.directory = directory;
             needs_draw = true;
         }
+        if state.overlay != OverlayMode::Work {
+            if work.take().is_some() {
+                state.work = Default::default();
+            }
+        } else if let Some(console) = &mut work {
+            needs_draw |= console.tick(&mut state.work, &mut state.overlay_selected);
+        }
         state.focus = router.focus;
         state.prefix_armed = router.prefix_armed;
         state.leader_seq = router.leader_seq.clone();
@@ -1161,6 +1170,15 @@ pub fn run_tui(runtime_dir: &Path, poimen_exe: &Path, ascii_only: bool) -> Resul
             {
                 Event::Key(key) => {
                     if key.kind == KeyEventKind::Release {
+                        None
+                    } else if state.overlay == OverlayMode::Work {
+                        needs_draw = true;
+                        if work.as_mut().is_none_or(|console| {
+                            console.key(key, &mut state.work, &mut state.overlay_selected)
+                        }) {
+                            state.overlay = OverlayMode::None;
+                            router.focus = FocusMode::Pty;
+                        }
                         None
                     } else if state.overlay != OverlayMode::None {
                         needs_draw = true;
@@ -1906,6 +1924,23 @@ pub fn run_tui(runtime_dir: &Path, poimen_exe: &Path, ascii_only: bool) -> Resul
                         Ok(PaletteCommand::OpenChangesOverlay) => Action::OpenChangesOverlay,
                         Ok(PaletteCommand::OpenTasksOverlay) => Action::OpenTasksOverlay,
                         Ok(PaletteCommand::OpenMachinesOverlay) => Action::OpenMachinesOverlay,
+                        Ok(PaletteCommand::Work(args)) => {
+                            match crate::work::Console::open(
+                                &runtime_dir,
+                                state.active_workspace,
+                                &active_cfg,
+                                &args,
+                                &mut state.work,
+                            ) {
+                                Ok(console) => {
+                                    work = Some(console);
+                                    state.overlay = OverlayMode::Work;
+                                    state.overlay_selected = 0;
+                                }
+                                Err(e) => state.status_message = Some(e),
+                            }
+                            Action::None
+                        }
                         Ok(PaletteCommand::Catalog(args)) => {
                             state.catalog_pending = None;
                             state.overlay = OverlayMode::Catalog;

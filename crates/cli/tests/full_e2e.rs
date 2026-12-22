@@ -2254,3 +2254,134 @@ fn catalog_review_in_an_80_column_terminal_never_launches_an_agent() {
     drop(daemon);
     fs::remove_dir_all(root).unwrap();
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+fn work_survives_detach_and_answers_on_an_80_column_terminal() {
+    let root = temp_dir("op");
+    let runtime = root.join("run");
+    let path = format!("{}:/usr/bin:/bin", root.display());
+    let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/work");
+    fs::copy(fixture.join("operator.py"), root.join("claude")).unwrap();
+    fs::set_permissions(root.join("claude"), fs::Permissions::from_mode(0o700)).unwrap();
+    fs::copy(fixture.join("prompt.toml"), root.join("prompt.toml")).unwrap();
+    write_private(
+        &root.join("poimen/config.toml"),
+        "schema_version=1\n[roles.brain]\nvendor='claude'\nfallback=[]\n",
+    );
+    let child = Command::new(BIN)
+        .args(["--runtime-dir", runtime.to_str().unwrap(), "daemon"])
+        .env_clear()
+        .env("TEST_BINARY", BIN)
+        .env("PATH", &path)
+        .env("HOME", &root)
+        .env("XDG_CONFIG_HOME", &root)
+        .env("XDG_STATE_HOME", root.join("state"))
+        .env("POIMEN_MEMORY_BUDGET_MIB", "2048")
+        .spawn()
+        .unwrap();
+    let daemon = DaemonGuard {
+        child,
+        runtime: runtime.clone(),
+    };
+    let deadline = Instant::now() + Duration::from_secs(8);
+    while UnixStream::connect(runtime.join("daemon.sock")).is_err() {
+        assert!(Instant::now() < deadline);
+        thread::sleep(Duration::from_millis(20));
+    }
+    let cli = |args: &[&str]| {
+        let out = run_poimen(&runtime, &root, &root, &path, args);
+        assert!(out.status.success(), "{args:?} {out:?}");
+        parse_json(&out)
+    };
+    cli(&["workspace", "new"]);
+    let shell = run_poimen(
+        &runtime,
+        &root,
+        &root,
+        &path,
+        &["start", "--workspace", "w1", "--", "/bin/sh"],
+    );
+    assert!(shell.status.success(), "{shell:?}");
+    let id = cli(&[
+        "work",
+        "submit",
+        "prompt.toml",
+        "--workspace",
+        "w1",
+        "--revision",
+        "abc",
+        "--",
+        "Compare times",
+    ]);
+    let uid = id["uid"].as_str().unwrap();
+    let pending = cli(&["work", "wait", "w1", uid, "--timeout-ms", "8000"]);
+    assert_eq!(
+        pending["pending"].as_array().unwrap().len(),
+        1,
+        "{pending:?}"
+    );
+    let question = &pending["pending"][0];
+    for respond in [false, true] {
+        let (mut tui, rx, mut writer) = ascii_tui(&root, &runtime, &path);
+        let mut screen = MiniVtScreen::new(24, 80);
+        let mut send = |keys: &[u8]| {
+            writer.write_all(keys).unwrap();
+            writer.flush().unwrap();
+        };
+        wait_screen_contains(&rx, &mut screen, "Workspaces");
+        send(b"\x1c:work w1\r");
+        wait_screen_contains(&rx, &mut screen, "Which baseline?");
+        assert!(screen.text().contains("Compare times"));
+        assert_eq!(&cli(&["work", "show", "w1", uid])["pending"][0], question);
+        if respond {
+            send(b"a");
+            wait_screen_contains(&rx, &mut screen, "Answer >");
+            send(b"Series A\r");
+            wait_screen_contains(&rx, &mut screen, "Answer saved");
+            wait_screen_contains(&rx, &mut screen, "done  completed");
+            send(b"jjj\r");
+            wait_screen_contains(&rx, &mut screen, "Series A");
+            wait_screen_contains(&rx, &mut screen, "SHA-256");
+            send(b"\x1b");
+            wait_screen_contains(&rx, &mut screen, "done  completed");
+            send(b"q\x1c:work submit prompt.toml abc Another comparison\r");
+            wait_screen_contains(&rx, &mut screen, "Start flow?");
+            assert_eq!(
+                cli(&["work", "list", "w1"])["runs"]
+                    .as_array()
+                    .unwrap()
+                    .len(),
+                1
+            );
+            send(b"y");
+            wait_screen_contains(&rx, &mut screen, "Which baseline?");
+            let list = cli(&["work", "list", "w1"]);
+            assert_eq!(list["runs"][0]["goal"], "Another comparison");
+            send(b"x");
+            wait_screen_contains(&rx, &mut screen, "y confirm");
+            send(b"y");
+            wait_screen_contains(&rx, &mut screen, "cancelled  cancelled");
+        }
+        send(b"q\x02d");
+        let until = Instant::now() + Duration::from_secs(5);
+        while tui.try_wait().unwrap().is_none() {
+            assert!(Instant::now() < until);
+            thread::sleep(Duration::from_millis(20));
+        }
+    }
+    let output = cli(&["work", "result", "w1", uid, "decide"]);
+    let value: Value = serde_json::from_str(output["payload"].as_str().unwrap()).unwrap();
+    assert_eq!(value["baseline"], "Series A");
+    assert_eq!(cli(&["pattern", "output", "w1", uid, "decide"]), output);
+    assert_eq!(
+        cli(&["work", "list", "w1"])["runs"]
+            .as_array()
+            .unwrap()
+            .len(),
+        2
+    );
+    run_poimen(&runtime, &root, &root, &path, &["stop", "s1"]);
+    drop(daemon);
+    fs::remove_dir_all(root).unwrap();
+}

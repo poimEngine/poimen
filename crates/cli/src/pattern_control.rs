@@ -21,7 +21,7 @@ fn input(message: impl ToString) -> CliError {
         message: message.to_string(),
     }
 }
-fn request(args: &[String]) -> Result<Uuid, CliError> {
+pub(crate) fn request(args: &[String]) -> Result<Uuid, CliError> {
     match args {
         [] => Ok(Uuid::now_v7()),
         [flag, id] if flag == "--request-id" => Uuid::parse_str(id)
@@ -31,7 +31,7 @@ fn request(args: &[String]) -> Result<Uuid, CliError> {
         _ => Err(usage()),
     }
 }
-fn assignment(runtime: &Path) -> Result<Value, CliError> {
+pub(crate) fn assignment(runtime: &Path) -> Result<Value, CliError> {
     let dir =
         std::env::var_os("POIMEN_SKILLS_DIR").ok_or_else(|| input("requires a managed agent"))?;
     let data = read_bundle(runtime, Path::new(&dir), "FLOW.json").map_err(input)?;
@@ -159,14 +159,14 @@ pub(crate) fn run(runtime: &Path, args: &[String]) -> Result<(), CliError> {
     };
     send(runtime, op)
 }
-fn call(runtime: &Path, op: Operation) -> Result<Reply, CliError> {
+pub(crate) fn call(runtime: &Path, op: Operation) -> Result<Reply, CliError> {
     let deadline = Instant::now() + Duration::from_secs(30);
     ControlClient::connect_until(&poimen_daemon::socket_path(runtime), deadline)
         .map_err(control_error)?
         .call_until(op, deadline)
         .map_err(control_error)
 }
-fn send(runtime: &Path, op: Operation) -> Result<(), CliError> {
+pub(crate) fn send(runtime: &Path, op: Operation) -> Result<(), CliError> {
     let reply = call(runtime, op)?;
     println!("{}", serde_json::to_string(&reply).map_err(input)?);
     Ok(())

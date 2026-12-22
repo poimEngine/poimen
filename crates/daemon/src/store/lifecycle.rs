@@ -209,12 +209,56 @@ pub(super) fn apply(
             if let Action::Accept(output) = &action {
                 super::evidence::verify_output(tx, workspace, output)?;
             }
-            (run.advance(action).map_err(ResourceError::Lifecycle)?, old)
+            let next = run
+                .advance(action.clone())
+                .map_err(ResourceError::Lifecycle)?;
+            match action {
+                Action::Ask {
+                    uid,
+                    attempt_uid,
+                    text,
+                } => {
+                    let staged: bool = tx.query_row(
+                        "SELECT EXISTS(SELECT 1 FROM pattern_outputs WHERE attempt_uid=?1)",
+                        [attempt_uid.to_string()],
+                        |r| r.get(0),
+                    )?;
+                    if staged {
+                        return Err(ResourceError::Lifecycle(Fault::InvalidTransition));
+                    }
+                    tx.execute(
+                        "INSERT INTO pattern_questions(uid,run_uid,attempt_uid,prompt)
+                         VALUES(?1,?2,?3,?4)",
+                        params![
+                            uid.to_string(),
+                            run_uid.to_string(),
+                            attempt_uid.to_string(),
+                            text
+                        ],
+                    )?;
+                }
+                Action::Answer { question_uid, text } => {
+                    let changed = tx.execute(
+                        "UPDATE pattern_questions SET answer=?1
+                         WHERE uid=?2 AND run_uid=?3 AND answer IS NULL",
+                        params![text, question_uid.to_string(), run_uid.to_string()],
+                    )?;
+                    if changed != 1 {
+                        return Err(ResourceError::Lifecycle(Fault::InvalidTransition));
+                    }
+                }
+                _ => {}
+            }
+            (next, old)
         }
     };
     let now = now_ms() as i64;
     let purge = run.records.is_empty();
     if purge {
+        tx.execute(
+            "DELETE FROM pattern_questions WHERE run_uid=?1",
+            [run.run_uid.to_string()],
+        )?;
         tx.execute(
             "DELETE FROM pattern_outputs WHERE run_uid=?1",
             [run.run_uid.to_string()],

@@ -73,6 +73,16 @@ CREATE TABLE IF NOT EXISTS pattern_outputs (
     payload TEXT NOT NULL,
     sha256 TEXT NOT NULL
 ) STRICT;
+-- Text stays out of the workspace-wide resources and List/Watch frames.
+CREATE TABLE IF NOT EXISTS pattern_questions (
+    uid TEXT PRIMARY KEY,
+    run_uid TEXT NOT NULL,
+    attempt_uid TEXT NOT NULL,
+    prompt TEXT NOT NULL,
+    answer TEXT
+) STRICT;
+CREATE INDEX IF NOT EXISTS questions_run ON pattern_questions(run_uid);
+CREATE UNIQUE INDEX IF NOT EXISTS pending_question ON pattern_questions(attempt_uid) WHERE answer IS NULL;
 CREATE INDEX IF NOT EXISTS managed_output_run ON pattern_outputs(run_uid);
 CREATE INDEX IF NOT EXISTS active_patterns ON resources(phase,uid)
     WHERE kind='Run' AND phase IN ('queued','working','waiting','cancel_pending');

@@ -129,6 +129,22 @@ fn stage(
         } if uid == &request_id && actor.contains("/pane:") => {
             serde_json::to_value(("pattern-consult-v1", origin, workspace, run_uid, action))?
         }
+        // The daemon observes the latest aggregate version while holding the
+        // writer. The question ID is stable across concurrent sibling progress.
+        ResourceCommand::Execution {
+            workspace,
+            command:
+                poimen_domain::lifecycle::Command::Advance {
+                    run_uid, action, ..
+                },
+        } if matches!(
+            action,
+            poimen_domain::lifecycle::Action::Ask { .. }
+                | poimen_domain::lifecycle::Action::Answer { .. }
+        ) =>
+        {
+            serde_json::to_value(("work-question-v1", origin, workspace, run_uid, action))?
+        }
         _ => serde_json::to_value(("v2", origin, &command, notify.map(MachineId::as_str)))?,
     };
     args.sort_all_objects();

@@ -499,3 +499,60 @@ fn watch_publishes_the_run_after_its_members_and_replay_is_silent() {
     assert_eq!(send(&mut f.db, id, begin).unwrap(), receipt);
     assert!(reader.watch(&scope, &cursor).unwrap().is_none());
 }
+
+#[test]
+fn operator_text_replays_privately_and_shares_the_consultation_budget() {
+    let mut f = Fixture::new();
+    f.create();
+    f.apply(Action::Begin);
+    let attempt_uid = f.start(0);
+    let ask = |uid, text: &str| Action::Ask {
+        attempt_uid,
+        uid,
+        text: text.into(),
+    };
+    let uid = Uuid::now_v7();
+    for invalid in ["  ", "line\nbreak", &"x".repeat(8193)] {
+        f.reject(ask(uid, invalid), "invalid_evidence");
+    }
+    f.apply(ask(uid, "Private prompt"));
+    assert_eq!(f.phase(uid), "waiting");
+    f.reject(ask(Uuid::now_v7(), "Second question"), "invalid_transition");
+    f.apply(Action::Answer {
+        question_uid: uid,
+        text: "Private answer".into(),
+    });
+    f.reject(
+        Action::Answer {
+            question_uid: uid,
+            text: "Replacement".into(),
+        },
+        "invalid_transition",
+    );
+    f.db.rebuild_projection().unwrap();
+    assert_eq!(f.phase(uid), "satisfied");
+    let db = Connection::open(state_db_path(&f.path.0)).unwrap();
+    let pair: (String, String) = db
+        .query_row("SELECT prompt,answer FROM pattern_questions", [], |row| {
+            Ok((row.get(0)?, row.get(1)?))
+        })
+        .unwrap();
+    assert_eq!(pair, ("Private prompt".into(), "Private answer".into()));
+    assert_eq!(db.query_row("SELECT COUNT(*) FROM event_log WHERE entity <> 'pattern_questions' AND body LIKE '%Private%'",[],|r|r.get::<_,u32>(0)).unwrap(),0);
+    f.apply(Action::Consult {
+        uid: Uuid::now_v7(),
+        attempt_uid,
+        evidence_ref: "v9".into(),
+    });
+    f.apply(ask(Uuid::now_v7(), "Last question"));
+    assert_eq!(f.phase(f.plan.run_uid), "waiting");
+    f.apply(Action::Cancel);
+    f.apply(Action::StopConfirmed { attempt_uid });
+    f.apply(Action::Purge);
+    assert_eq!(
+        db.query_row("SELECT COUNT(*) FROM pattern_questions", [], |r| r
+            .get::<_, u32>(0))
+            .unwrap(),
+        0
+    );
+}

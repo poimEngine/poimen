@@ -435,6 +435,23 @@ fn older_daemon_or_missing_capability_receives_no_incompatible_request() {
             ))
             .unwrap(),
         };
+        let answer = Operation::WorkAnswer {
+            workspace: "w1".into(),
+            request_id: id(89),
+            question_uid: id(90),
+            text: "private".into(),
+        };
+        let denied = c.call_until(answer, deadline()).unwrap_err();
+        assert!(matches!(
+            (version, denied),
+            (
+                1,
+                ControlError::UnsupportedVersion {
+                    method: "work_answer",
+                    ..
+                }
+            ) | (2, ControlError::MissingCapability("work_answer"))
+        ));
         let rejected = c.call_until(start, deadline()).unwrap_err();
         assert!(matches!(
             (version, rejected),

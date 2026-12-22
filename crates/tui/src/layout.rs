@@ -40,6 +40,7 @@ pub enum OverlayMode {
     Machines,
     Patterns,
     Catalog,
+    Work,
     Help,
 }
 
@@ -153,6 +154,7 @@ pub struct ViewState {
     pub machine_rows: Vec<MachineOverlayRow>,
     /// Built-in + custom multi-role Patterns for `OverlayMode::Patterns` (`11 §8`).
     pub pattern_rows: Vec<PatternSpec>,
+    pub work: crate::work::Display,
     pub catalog_lines: Vec<String>,
     pub catalog_pending: Option<(Vec<String>, String)>,
 }
@@ -168,6 +170,7 @@ const HELP_ROWS: &[&str] = &[
     "  Space r s/n/l  Roles | Space s n/a/l Skills | Space g d Diff | Space l Tasks",
     "  Space m        WireGuard Remote Machines (:hosts) — private VPN IPs only",
     "  Space p        Multi-Role Patterns (:patterns / :pattern run <name> [task])",
+    "  :work [workspace] | :work submit FILE REV GOAL  Follow runs and answer",
     "  :catalog list | show KIND NAME | import | copy | assign | export",
     "Command Palette (:):",
     "  :spawn <role> | :role new | :skill new | :diff | :commit <msg> | :tasks",
@@ -202,6 +205,7 @@ impl ViewState {
             OverlayMode::Tasks => self.sessions.len(),
             OverlayMode::Changes => self.change_groups.iter().map(|g| g.items.len()).sum(),
             OverlayMode::Patterns => self.pattern_rows.len(),
+            OverlayMode::Work => self.work.lines.len(),
             OverlayMode::Catalog => self.catalog_lines.len(),
             OverlayMode::Machines => self.machine_rows.len(),
             OverlayMode::Help => HELP_ROWS.len(),
@@ -1684,6 +1688,7 @@ fn render_modal_overlay(
             " Multi-Role Patterns ({}) — Enter/click [Run] | Esc close ",
             state.pattern_rows.len()
         ),
+        OverlayMode::Work => format!(" Work {} | {} ", state.work.workspace, state.work.title),
         OverlayMode::Catalog if state.catalog_pending.is_some() => {
             " Catalog review | y save | Esc cancel ".into()
         }
@@ -1723,6 +1728,32 @@ fn render_modal_overlay(
     }
 
     if inner.height < 2 || inner.width < 10 {
+        return;
+    }
+
+    if state.overlay == OverlayMode::Work {
+        let prompt = Line::from(state.work.prompt.as_str()).style(border_style);
+        frame.render_widget(
+            Paragraph::new(prompt),
+            Rect::new(inner.x, inner.y, inner.width, 1),
+        );
+        let body = Rect::new(
+            inner.x,
+            inner.y + 1,
+            inner.width,
+            inner.height.saturating_sub(1),
+        );
+        let lines: Vec<_> = visible_rows(&state.work.lines, state.overlay_selected, body.height)
+            .map(|(i, _, line)| {
+                if i == state.overlay_selected {
+                    Line::from(format!("> {line}"))
+                        .style(border_style.add_modifier(Modifier::REVERSED))
+                } else {
+                    Line::from(format!("  {line}"))
+                }
+            })
+            .collect();
+        frame.render_widget(Paragraph::new(lines), body);
         return;
     }
 
@@ -1908,6 +1939,7 @@ fn render_modal_overlay(
             render_patterns_modal_body(frame, body_area, state, palette, ascii, regions);
             return;
         }
+        OverlayMode::Work => unreachable!(),
         OverlayMode::Catalog => {
             for (_, _, row) in visible_rows(
                 &state.catalog_lines,

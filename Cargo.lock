@@ -1155,6 +1155,7 @@ dependencies = [
  "poimen-domain",
  "poimen-local",
  "poimen-protocol",
+ "poimen-sdk",
  "ratatui",
 ]
 

@@ -1,0 +1,8 @@
+version = 1
+coordinator = "decide"
+edges = []
+
+[[nodes]]
+id = "decide"
+role = "brain"
+output = "json"

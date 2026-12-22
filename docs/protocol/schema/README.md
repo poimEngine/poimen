@@ -28,6 +28,11 @@ Each request has a numeric correlation `id`, an absolute `deadline_ms` and an `o
 | `pattern_output` | Operator, workspace, Run UID, node name. Only retained results are visible. | `pattern_value` with payload, format, revision, attempt UID and SHA-256 |
 | `pattern_consult` | Bound agent, attempt UID, UUIDv7 request ID and evidence reference. A third distinct consultation pauses the run. | `committed` |
 | `pattern_resume` | Operator, workspace, Run UID, UUIDv7 request ID and expected version. | `committed` |
+| `work_ask` | Active managed attempt, UUIDv7 request ID and one line of text. The request ID is also the question UID. | `committed` for the Run |
+| `work_question` | Workspace and question UID. Operator or the bound active attempt only. | `question` with node, phase, text and optional answer |
+| `work_answer` | Operator, workspace, question UID, UUIDv7 request ID and one line of text. Only a pending question accepts an answer. | `committed` for the Run |
+
+Questions and answers have a limit of 8192 UTF-8 bytes each. The private payload and the public `Consultation` status share a single SQLite transaction. Workspace List and Watch expose a reference and the phase (`waiting`, `satisfied` or `cancelled`). The bound agent retrieves the private text separately. An unanswered question blocks that attempt's result. It consumes one of the node's three consultation rounds. A replay with the same principal, request ID and arguments reuses the original receipt.
 
 See [managed flows](../../formats/flow.md#ejecutar-un-flujo-local). The capability advertises a method, while each call must also pass the authenticated pane or operator check. Unsupported methods never fall back to a classic launch.
 

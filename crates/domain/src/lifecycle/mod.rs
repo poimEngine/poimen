@@ -73,6 +73,16 @@ pub enum Action {
         attempt_uid: Uuid,
         evidence_ref: String,
     },
+    /// Text is persisted privately, only the reference enters the projection.
+    Ask {
+        uid: Uuid,
+        attempt_uid: Uuid,
+        text: String,
+    },
+    Answer {
+        question_uid: Uuid,
+        text: String,
+    },
     /// The attempt exited unsuccessfully. A retry requires a fresh UID.
     AttemptFailed {
         attempt_uid: Uuid,
@@ -197,6 +207,16 @@ pub struct Execution {
     pub run_uid: Uuid,
     pub task_uid: Uuid,
     pub records: BTreeMap<Uuid, Record>,
+}
+
+fn validate_text(text: &str) -> Outcome<()> {
+    if text.trim().is_empty()
+        || text.chars().any(|c| c.is_control())
+        || crate::bus::validate_payload(text).is_err()
+    {
+        return Err(Fault::InvalidEvidence);
+    }
+    Ok(())
 }
 
 fn valid_uid(id: Uuid) -> bool {
@@ -371,6 +391,24 @@ impl Execution {
             })
     }
 
+    fn close_questions(&mut self, attempt: Option<Uuid>, reason: &str) {
+        for row in self.records.values_mut() {
+            if row.phase == Phase::Waiting
+                && matches!(row.body,Body::Consultation{attempt_uid,..} if attempt.is_none_or(|id|id==attempt_uid))
+            {
+                row.phase = Phase::Cancelled;
+                row.reason = reason.into();
+            }
+        }
+    }
+
+    fn has_question(&self, attempt: Uuid) -> bool {
+        self.records.values().any(|r| {
+            r.phase == Phase::Waiting
+                && matches!(r.body,Body::Consultation{attempt_uid,..} if attempt_uid==attempt)
+        })
+    }
+
     fn end_unfinished(&mut self, phase: Phase, reason: &str) {
         for row in self.records.values_mut() {
             if matches!(
@@ -425,6 +463,38 @@ impl Execution {
                 self.set(node_uid, Working, "started")?;
                 None
             }
+            Action::Ask {
+                uid,
+                attempt_uid,
+                text,
+            } if phase == Working => {
+                if self.has_question(attempt_uid) {
+                    return Err(Fault::InvalidTransition);
+                }
+                validate_text(&text)?;
+                // Both APIs spend the same three-round budget for the logical node.
+                let mut next = self.advance(Action::Consult {
+                    uid,
+                    attempt_uid,
+                    evidence_ref: format!("question:{uid}"),
+                })?;
+                next.set(uid, Waiting, "operator_question")?;
+                return Ok(next);
+            }
+            Action::Answer { question_uid, text } if live => {
+                validate_text(&text)?;
+                let Some(Record {
+                    body: Body::Consultation { attempt_uid, .. },
+                    phase: Waiting,
+                    ..
+                }) = self.records.get(&question_uid)
+                else {
+                    return Err(Fault::InvalidTransition);
+                };
+                self.attempt(*attempt_uid, Working)?;
+                self.set(question_uid, Satisfied, "operator_answer")?;
+                None
+            }
             Action::Consult {
                 uid,
                 attempt_uid,
@@ -464,11 +534,15 @@ impl Execution {
             }
             Action::AttemptFailed { attempt_uid } if live => {
                 let node = self.attempt(attempt_uid, Working)?;
+                self.close_questions(Some(attempt_uid), "attempt_failed");
                 self.set(attempt_uid, Error, "attempt_failed")?;
                 self.set(node, Ready, "retry_available")?;
                 None
             }
             Action::Accept(output) if live => {
+                if self.has_question(output.attempt_uid) {
+                    return Err(Fault::MissingEvidence);
+                }
                 self.accept(output)?;
                 None
             }
@@ -483,6 +557,7 @@ impl Execution {
                 Some((Error, "run_failed"))
             }
             Action::Cancel if live || phase == Queued => {
+                self.close_questions(None, "run_cancelled");
                 if self.has_live_attempts() {
                     for row in self.records.values_mut() {
                         if row.phase == Working
