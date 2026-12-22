@@ -341,3 +341,48 @@ pub fn maybe_create_git_worktree(
     }
     Ok(Some((wt_path, branch)))
 }
+
+/// Undo `maybe_create_git_worktree` after a later launch step failed. Git itself refuses to
+/// remove a worktree with changes and to delete a branch with commits that are not on `HEAD`,
+/// so nothing the agent wrote is lost. On refusal the error says what was kept.
+pub fn discard_unused_worktree(path: &Path, branch: &str) -> Result<(), String> {
+    let git = |args: &[&str], dir: &Path| {
+        Command::new("git")
+            .arg("-C")
+            .arg(dir)
+            .args(args)
+            .output()
+            .map_err(|e| format!("failed to run git: {e}"))
+    };
+    let common = git(
+        &["rev-parse", "--path-format=absolute", "--git-common-dir"],
+        path,
+    )?;
+    if !common.status.success() {
+        return Err(format!("kept {}: not a Git worktree", path.display()));
+    }
+    let common = PathBuf::from(String::from_utf8_lossy(&common.stdout).trim_end());
+    let repo = common.parent().unwrap_or(&common);
+    let removed = Command::new("git")
+        .arg("-C")
+        .arg(repo)
+        .args(["worktree", "remove", "--"])
+        .arg(path)
+        .output()
+        .map_err(|e| format!("failed to run git: {e}"))?;
+    if !removed.status.success() {
+        return Err(format!(
+            "kept worktree {}: {}",
+            path.display(),
+            String::from_utf8_lossy(&removed.stderr).trim()
+        ));
+    }
+    let deleted = git(&["branch", "-d", "--", branch], repo)?;
+    if !deleted.status.success() {
+        return Err(format!(
+            "kept branch {branch}: {}",
+            String::from_utf8_lossy(&deleted.stderr).trim()
+        ));
+    }
+    Ok(())
+}

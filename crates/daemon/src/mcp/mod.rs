@@ -375,24 +375,34 @@ fn delegate(
     let worktree = if role.worktree {
         crate::adapters::maybe_create_git_worktree(&cwd, &name)
             .map_err(|_| ErrorCode::InvalidState)?
-            .map(|(p, _)| p)
     } else {
         None
     };
-    let cwd = worktree.as_ref().unwrap_or(&cwd);
+    // A launch that fails after creating the worktree must not leave it behind. Git keeps
+    // any worktree or branch that holds work.
+    let abandon = || {
+        if let Some((path, branch)) = &worktree {
+            let _ = crate::adapters::discard_unused_worktree(path, branch);
+        }
+    };
+    let worktree_dir = worktree.as_ref().map(|(path, _)| path.clone());
+    let cwd = worktree_dir.as_ref().unwrap_or(&cwd);
     let prepared = plan
         .prepare(
             &shared.cfg.runtime_dir,
             Some(&root),
             Some(cwd),
-            worktree.as_deref(),
+            worktree_dir.as_deref(),
             &name,
             model.as_deref(),
             vendor.command.clone(),
             args,
             Some(&task),
         )
-        .map_err(|_| ErrorCode::InvalidState)?;
+        .map_err(|_| {
+            abandon();
+            ErrorCode::InvalidState
+        })?;
     let scope = Scope {
         policy: prepared.policy,
         root: parent.root,
@@ -417,7 +427,13 @@ fn delegate(
             "pane":info.topology.map(|t|t.pane.to_string()),"depth":scope.depth,"can_spawn":scope.policy.can_spawn,
             "permission_ceiling":role.permission_ceiling.as_str()}),
         ),
-        ResponseBody::Error { code, .. } => Err(code),
-        _ => Err(ErrorCode::Internal),
+        ResponseBody::Error { code, .. } => {
+            abandon();
+            Err(code)
+        }
+        _ => {
+            abandon();
+            Err(ErrorCode::Internal)
+        }
     }
 }

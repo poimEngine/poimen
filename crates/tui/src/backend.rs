@@ -3438,9 +3438,9 @@ fn spawn_role_in_tui(
             return None;
         }
     };
-    let worktree_path = if role.worktree {
+    let worktree = if role.worktree {
         match poimen_daemon::adapters::maybe_create_git_worktree(&base_cwd, &agent_name) {
-            Ok(worktree) => worktree.map(|(path, _)| path),
+            Ok(worktree) => worktree,
             Err(e) => {
                 state.status_message = Some(format!("worktree failed: {e}"));
                 return None;
@@ -3449,7 +3449,18 @@ fn spawn_role_in_tui(
     } else {
         None
     };
-    let effective_cwd = worktree_path.clone().unwrap_or(base_cwd);
+    let effective_cwd = worktree.as_ref().map_or(base_cwd, |(path, _)| path.clone());
+    let worktree_path = worktree.as_ref().map(|(path, _)| path.clone());
+    // A failed launch must not leave a worktree behind. Git keeps any worktree with work in it.
+    let undo = |state: &mut ViewState, message: String| {
+        let kept = worktree.as_ref().and_then(|(path, branch)| {
+            poimen_daemon::adapters::discard_unused_worktree(path, branch).err()
+        });
+        state.status_message = Some(match kept {
+            Some(kept) => format!("{message}; {kept}"),
+            None => message,
+        });
+    };
 
     let prepared = match plan.prepare(
         runtime_dir,
@@ -3464,22 +3475,22 @@ fn spawn_role_in_tui(
     ) {
         Ok(prepared) => prepared,
         Err(e) => {
-            state.status_message = Some(format!("skill bundle: {e}"));
+            undo(state, format!("skill bundle: {e}"));
             return None;
         }
     };
     let tab = match daemon.call(RequestBody::CreateTab { workspace: ws }) {
         Ok(ResponseBody::TabCreated { tab }) => tab,
         Ok(ResponseBody::Error { code, message }) => {
-            state.status_message = Some(format!("create tab failed ({code:?}): {message}"));
+            undo(state, format!("create tab failed ({code:?}): {message}"));
             return None;
         }
         Ok(other) => {
-            state.status_message = Some(format!("unexpected tab reply: {other:?}"));
+            undo(state, format!("unexpected tab reply: {other:?}"));
             return None;
         }
         Err(e) => {
-            state.status_message = Some(e);
+            undo(state, e);
             return None;
         }
     };
@@ -3520,7 +3531,7 @@ fn spawn_role_in_tui(
             pane_opt.map(|p| (agent_name, role.name.clone(), ws, p, worktree_path))
         }
         Err(e) => {
-            state.status_message = Some(e);
+            undo(state, e);
             None
         }
     }

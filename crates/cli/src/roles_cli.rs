@@ -36,6 +36,24 @@ fn runtime_err(code: impl Into<String>, msg: impl Into<String>) -> CliError {
     }
 }
 
+/// A launch that failed after creating a worktree must not leave it behind. Git keeps any
+/// worktree or branch that holds work, and the error then says what was kept.
+fn abandon(path: &Option<PathBuf>, branch: &Option<String>, error: CliError) -> CliError {
+    let (Some(path), Some(branch)) = (path, branch) else {
+        return error;
+    };
+    match (
+        poimen_daemon::adapters::discard_unused_worktree(path, branch),
+        error,
+    ) {
+        (Err(kept), CliError::JsonRuntime { code, message }) => CliError::JsonRuntime {
+            code,
+            message: format!("{message}; {kept}"),
+        },
+        (_, error) => error,
+    }
+}
+
 fn print_json(v: &Value) {
     println!(
         "{}",
@@ -1464,7 +1482,13 @@ fn spawn_role_inner(
             prog_args,
             (!opts.no_prompt_paste).then_some(opts.task),
         )
-        .map_err(|e| runtime_err("skills_bundle_failed", e.to_string()))?;
+        .map_err(|e| {
+            abandon(
+                &worktree_path,
+                &worktree_branch,
+                runtime_err("skills_bundle_failed", e.to_string()),
+            )
+        })?;
     let bundle_dir = prepared.directory;
 
     // Allocate a dedicated tab in the target workspace for the spawned role agent.
@@ -1472,14 +1496,29 @@ fn spawn_role_inner(
         .call(RequestBody::CreateTab {
             workspace: target_ws,
         })
-        .map_err(|e| runtime_err("daemon_error", e))?
-    {
+        .map_err(|e| {
+            abandon(
+                &worktree_path,
+                &worktree_branch,
+                runtime_err("daemon_error", e),
+            )
+        })? {
         ResponseBody::TabCreated { tab } => tab,
-        ResponseBody::Error { code, message } => return Err(daemon_err(code, &message)),
+        ResponseBody::Error { code, message } => {
+            return Err(abandon(
+                &worktree_path,
+                &worktree_branch,
+                daemon_err(code, &message),
+            ));
+        }
         other => {
-            return Err(runtime_err(
-                "unexpected_response",
-                format!("unexpected create_tab reply: {other:?}"),
+            return Err(abandon(
+                &worktree_path,
+                &worktree_branch,
+                runtime_err(
+                    "unexpected_response",
+                    format!("unexpected create_tab reply: {other:?}"),
+                ),
             ));
         }
     };
@@ -1494,14 +1533,29 @@ fn spawn_role_inner(
             tab: Some(target_tab),
             extra_env: prepared.env,
         })
-        .map_err(|e| runtime_err("daemon_error", e))?
-    {
+        .map_err(|e| {
+            abandon(
+                &worktree_path,
+                &worktree_branch,
+                runtime_err("daemon_error", e),
+            )
+        })? {
         ResponseBody::Created { info } => info,
-        ResponseBody::Error { code, message } => return Err(daemon_err(code, &message)),
+        ResponseBody::Error { code, message } => {
+            return Err(abandon(
+                &worktree_path,
+                &worktree_branch,
+                daemon_err(code, &message),
+            ));
+        }
         other => {
-            return Err(runtime_err(
-                "unexpected_response",
-                format!("unexpected create reply: {other:?}"),
+            return Err(abandon(
+                &worktree_path,
+                &worktree_branch,
+                runtime_err(
+                    "unexpected_response",
+                    format!("unexpected create reply: {other:?}"),
+                ),
             ));
         }
     };
