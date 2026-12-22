@@ -8,7 +8,9 @@ mod paths;
 pub use paste::bracketed_paste;
 pub use paths::{ensure_owned_dir, open_regular_beneath, private_lock_file, reject_links};
 mod peer;
-pub use peer::{current_uid, disconnected, peer_pid, peer_session, process_birth, process_gone};
+pub use peer::{
+    current_uid, disconnected, peer_lineage, peer_pid, peer_session, process_birth, process_gone,
+};
 
 use poimen_protocol::holder::{HolderRequest, HolderRequestBody};
 use poimen_protocol::{FrameError, Request, RequestBody, write_frame};

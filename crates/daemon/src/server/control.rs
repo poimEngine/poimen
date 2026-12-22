@@ -135,7 +135,7 @@ fn check(deadline: u64) -> Outcome<()> {
 
 struct Session<'a> {
     shared: &'a Shared,
-    sid: u32,
+    lineage: &'a [u32],
     pane: Option<PaneId>,
     principal: String,
     machine: MachineId,
@@ -151,7 +151,7 @@ impl Session<'_> {
             return Err("invalid_request");
         }
         if self.pane.is_some_and(|p| p.workspace() != id)
-            || peer_pane(self.shared, self.sid, true) != Ok(self.pane)
+            || peer_pane(self.shared, self.lineage, true) != Ok(self.pane)
         {
             return Err("forbidden");
         }
@@ -271,12 +271,12 @@ impl Session<'_> {
                 let until = Instant::now()
                     + Duration::from_millis((wait_ms as u64).min(deadline.saturating_sub(now()?)));
                 let key = (self.principal.clone(), selector.workspace.clone(), watch_id);
-                let sid = self.sid;
+                let lineage = self.lineage;
                 let pane = self.pane;
                 let (scope, reader) = self.select(selector)?;
                 shared.control.wait(conn, key, until, || {
                     check(deadline)?;
-                    if peer_pane(shared, sid, true) != Ok(pane) {
+                    if peer_pane(shared, lineage, true) != Ok(pane) {
                         return Err("forbidden");
                     }
                     reader.watch(scope, &cursor).map_err(map_read)
@@ -340,8 +340,8 @@ struct Envelope {
     operation: serde_json::Value,
 }
 
-pub(super) fn serve(shared: &Shared, conn: &mut UnixStream, sid: u32, id: u64) {
-    let Ok(pane) = peer_pane(shared, sid, true) else {
+pub(super) fn serve(shared: &Shared, conn: &mut UnixStream, lineage: &[u32], id: u64) {
+    let Ok(pane) = peer_pane(shared, lineage, true) else {
         let _ = super::send(
             conn,
             id,
@@ -377,7 +377,7 @@ pub(super) fn serve(shared: &Shared, conn: &mut UnixStream, sid: u32, id: u64) {
     };
     let mut session = Session {
         shared,
-        sid,
+        lineage,
         pane,
         principal,
         machine: lock(&shared.registry).topology.machine().clone(),

@@ -8,7 +8,7 @@ Una terminal externa autenticada permite administrar todos los espacios del usua
 
 En una shell ordinaria, las sesiones que se crean sin especificar espacio heredan el del panel. Un agente registrado solicita hijos mediante `poimen agent coord delegate`. Para crear otro espacio o modificar las concesiones de acceso utiliza una terminal externa de confianza.
 
-Este control se aplica a las operaciones del daemon según la sesión Unix que reconoce. La cuenta y los procesos que puedan acceder a sus archivos siguen siendo de confianza. Utiliza cuentas separadas para cargas que necesiten aislamiento del sistema operativo.
+Este control se aplica a las operaciones del daemon según la sesión Unix que reconoce y, si un proceso ejecuta `setsid`, según los procesos padre que lo unen a la terminal. Un proceso que se separa por completo de su terminal, por ejemplo con una doble bifurcación, queda huérfano y el daemon lo trata como cliente externo. La cuenta y los procesos que puedan acceder a sus archivos siguen siendo de confianza. Utiliza cuentas separadas para cargas que necesiten aislamiento del sistema operativo.
 
 ## Si Poimen rechaza el arranque
 

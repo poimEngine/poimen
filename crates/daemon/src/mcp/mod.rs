@@ -22,10 +22,10 @@ fn storage(error: io::Error) -> ErrorCode {
 pub(super) fn handle(
     shared: &Shared,
     conn: &UnixStream,
-    sid: u32,
+    lineage: &[u32],
     action: Coordination,
 ) -> ResponseBody {
-    let actor = peer_pane(shared, sid, true).ok().flatten();
+    let actor = peer_pane(shared, lineage, true).ok().flatten();
     let result = actor
         .ok_or(ErrorCode::PermissionDenied)
         .and_then(|pane| execute(shared, conn, pane, action));
