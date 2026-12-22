@@ -870,6 +870,7 @@ fn setsid_inside_a_panel_does_not_make_the_client_an_operator() {
         }
         let verdict = fs::read_to_string(d.root.join("confined")).unwrap();
         assert_eq!(verdict, "ok", "setsid client was not confined");
+        d.run(&["stop", "s1"]);
         return;
     };
     let path = Path::new(&socket);
@@ -887,6 +888,55 @@ fn setsid_inside_a_panel_does_not_make_the_client_an_operator() {
             ..
         }
     );
+    if confined {
+        let run = path.parent().unwrap();
+        // Both the caller's own holder and its sibling must keep the owner
+        // controls private. Exercise the real credential and wire format.
+        for n in [1, 2] {
+            use poimen_protocol::holder::{
+                HolderRequest, HolderRequestBody as H, HolderResponse, HolderResponseBody as R,
+            };
+            let mut socket =
+                UnixStream::connect(run.join(format!("sessions/s{n}/holder.sock"))).unwrap();
+            socket
+                .set_read_timeout(Some(Duration::from_secs(2)))
+                .unwrap();
+            let mut id = 0;
+            let mut call = |body| {
+                id += 1;
+                write_request(&mut socket, &HolderRequest { id, body }).unwrap();
+                let response: HolderResponse = read_frame(&mut socket).unwrap();
+                assert_eq!(response.id, id);
+                response.body
+            };
+            assert!(matches!(
+                call(H::Hello {
+                    versions: vec![1],
+                    session: SessionId::new(n)
+                }),
+                R::HelloOk { .. }
+            ));
+            for op in [
+                H::Resize { rows: 25, cols: 81 },
+                H::Write {
+                    input_seq: 1,
+                    data: vec![b'x'],
+                    grant_id: None,
+                },
+                H::RestoreHistory,
+                H::Terminate,
+            ] {
+                assert!(matches!(
+                    call(op),
+                    R::Error {
+                        code: ErrorCode::PermissionDenied,
+                        ..
+                    }
+                ));
+            }
+            assert!(matches!(call(H::Status), R::Status { .. }));
+        }
+    }
     let verdict = if confined {
         "ok".into()
     } else {
@@ -897,4 +947,47 @@ fn setsid_inside_a_panel_does_not_make_the_client_an_operator() {
         verdict,
     )
     .unwrap();
+}
+
+#[test]
+fn operator_must_register_the_actual_session_of_a_live_pane() {
+    use poimen_protocol::ErrorCode;
+    let d = Daemon::start();
+    for _ in 0..2 {
+        d.run(&["start", "--workspace", "w1", "--", "/bin/sleep", "15"]);
+    }
+    let mut operator = PoimenClient::connect(&d.socket()).unwrap();
+    let ResponseBody::Info { info } = operator
+        .call(RequestBody::Inspect {
+            session: SessionId::new(1),
+        })
+        .unwrap()
+    else {
+        panic!("missing session")
+    };
+    let topo = info.topology.unwrap();
+    let register = |n| RequestBody::RegisterAgent {
+        name: "worker".into(),
+        session: SessionId::new(n),
+        workspace: topo.workspace,
+        pane: topo.pane,
+        provider: None,
+        role: None,
+        model: None,
+        worktree_path: None,
+    };
+    for n in [2, 99] {
+        assert!(matches!(
+            operator.call(register(n)).unwrap(),
+            ResponseBody::Error {
+                code: ErrorCode::PermissionDenied,
+                ..
+            }
+        ));
+    }
+    assert!(matches!(
+        operator.call(register(1)).unwrap(),
+        ResponseBody::AgentRegistered { .. }
+    ));
+    d.run(&["stop", "s2"]);
 }

@@ -151,7 +151,7 @@ impl Session<'_> {
             return Err("invalid_request");
         }
         if self.pane.is_some_and(|p| p.workspace() != id)
-            || peer_pane(self.shared, self.lineage, true) != Ok(self.pane)
+            || peer_pane(self.shared, self.lineage) != Ok(self.pane)
         {
             return Err("forbidden");
         }
@@ -276,7 +276,7 @@ impl Session<'_> {
                 let (scope, reader) = self.select(selector)?;
                 shared.control.wait(conn, key, until, || {
                     check(deadline)?;
-                    if peer_pane(shared, lineage, true) != Ok(pane) {
+                    if peer_pane(shared, lineage) != Ok(pane) {
                         return Err("forbidden");
                     }
                     reader.watch(scope, &cursor).map_err(map_read)
@@ -341,7 +341,7 @@ struct Envelope {
 }
 
 pub(super) fn serve(shared: &Shared, conn: &mut UnixStream, lineage: &[u32], id: u64) {
-    let Ok(pane) = peer_pane(shared, lineage, true) else {
+    let Ok(pane) = peer_pane(shared, lineage) else {
         let _ = super::send(
             conn,
             id,

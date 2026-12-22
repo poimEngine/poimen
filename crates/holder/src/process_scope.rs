@@ -492,24 +492,26 @@ mod tests {
 
     #[test]
     fn a_live_process_with_non_utf8_comm_is_found() {
-        use std::os::unix::ffi::OsStrExt;
-        // The kernel takes comm from the executable's file name.
-        let dir = std::env::temp_dir().join(format!("poimen-comm-{}", std::process::id()));
-        fs::create_dir_all(&dir).unwrap();
-        let exe = dir.join(std::ffi::OsStr::from_bytes(b"pm\xffsleep"));
-        fs::copy("/bin/sh", &exe).unwrap();
-        let mut child = std::process::Command::new(&exe)
-            .args(["-c", "while :; do sleep 1; done"])
+        use std::io::Read;
+        use std::process::{Command, Stdio};
+        // Synchronize with the shell after it has set its own comm. Copying an
+        // executable can race a parallel fork and fail at exec with ETXTBSY.
+        let mut child = Command::new("/bin/sh")
+            .args([
+                "-c",
+                r"printf 'pm\377sleep' > /proc/self/comm && printf x && read -r line",
+            ])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
             .spawn()
             .unwrap();
-        thread::sleep(Duration::from_millis(100));
+        child.stdout.take().unwrap().read_exact(&mut [0]).unwrap();
         let comm = fs::read(format!("/proc/{}/comm", child.id())).unwrap();
         assert!(std::str::from_utf8(&comm).is_err(), "comm must be non-UTF8");
         assert!(is_live_non_zombie(child.id()));
         assert!(proc_attributable_pids(child.id(), std::process::id()).contains(&child.id()));
         child.kill().unwrap();
         child.wait().unwrap();
-        let _ = fs::remove_dir_all(dir);
     }
 
     #[test]

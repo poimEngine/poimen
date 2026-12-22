@@ -136,7 +136,7 @@ pub fn process_birth(pid: u32) -> io::Result<String> {
 }
 
 #[cfg(target_os = "macos")]
-pub fn process_birth(pid: u32) -> io::Result<String> {
+fn process_info(pid: u32) -> io::Result<libc::proc_bsdinfo> {
     let mut info = std::mem::MaybeUninit::<libc::proc_bsdinfo>::uninit();
     let size = size_of::<libc::proc_bsdinfo>() as i32;
     // SAFETY: proc_pidinfo gets a writable buffer of the advertised size.
@@ -153,7 +153,12 @@ pub fn process_birth(pid: u32) -> io::Result<String> {
         return Err(io::Error::last_os_error());
     }
     // SAFETY: the complete record was returned.
-    let info = unsafe { info.assume_init() };
+    Ok(unsafe { info.assume_init() })
+}
+
+#[cfg(target_os = "macos")]
+pub fn process_birth(pid: u32) -> io::Result<String> {
+    let info = process_info(pid)?;
     Ok(format!(
         "{}:{}",
         info.pbi_start_tvsec, info.pbi_start_tvusec
@@ -183,46 +188,68 @@ pub fn peer_session(stream: &UnixStream, owner: u32) -> io::Result<u32> {
 /// Identities that may place the peer inside a managed PTY, closest first: its own kernel
 /// session, then its own PID and the PID of each ancestor. A process that runs `setsid` leaves
 /// the PTY session but still descends from the PTY's shell, so the ancestors keep it attributable.
-/// Only Linux can read the parent chain; elsewhere the list holds the session alone.
+/// An incomplete walk cannot establish that the caller is an external operator.
 pub fn peer_lineage(stream: &UnixStream, owner: u32) -> io::Result<Vec<u32>> {
     let sid = peer_session(stream, owner)?;
+    let pid = peer_pid(stream, owner)?;
+    walk_lineage(sid, pid, parent_pid)
+}
+
+fn walk_lineage(
+    sid: u32,
+    mut pid: u32,
+    parent: impl Fn(u32) -> io::Result<u32>,
+) -> io::Result<Vec<u32>> {
     let mut lineage = vec![sid];
-    #[cfg(target_os = "linux")]
-    {
-        let mut pid = peer_pid(stream, owner)?;
-        // A bounded walk: PIDs can be reused, and a cycle must never hang the daemon.
-        for _ in 0..64 {
-            if pid <= 1 {
-                break;
-            }
-            lineage.push(pid);
-            let Some(parent) = parent_pid(pid) else { break };
-            pid = parent;
+    while pid > 1 {
+        if lineage.len() > 64 {
+            return Err(io::Error::other("incomplete peer ancestry"));
         }
+        lineage.push(pid);
+        pid = parent(pid)?;
     }
     Ok(lineage)
 }
 
 #[cfg(target_os = "linux")]
-fn parent_pid(pid: u32) -> Option<u32> {
-    let stat = std::fs::read(format!("/proc/{pid}/stat")).ok()?;
-    let close = stat.iter().rposition(|b| *b == b')')?;
-    let tail = std::str::from_utf8(&stat[close + 1..]).ok()?;
-    tail.split_ascii_whitespace().nth(1)?.parse().ok()
+fn parent_pid(pid: u32) -> io::Result<u32> {
+    let stat = std::fs::read(format!("/proc/{pid}/stat"))?;
+    stat.iter()
+        .rposition(|b| *b == b')')
+        .and_then(|close| std::str::from_utf8(&stat[close + 1..]).ok())
+        .and_then(|tail| tail.split_ascii_whitespace().nth(1)?.parse().ok())
+        .ok_or_else(|| io::Error::other("missing parent PID"))
+}
+
+#[cfg(target_os = "macos")]
+fn parent_pid(pid: u32) -> io::Result<u32> {
+    Ok(process_info(pid)?.pbi_ppid)
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+fn parent_pid(_: u32) -> io::Result<u32> {
+    Err(io::Error::other("peer ancestry unavailable"))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     #[test]
+    fn incomplete_ancestry_is_not_an_external_peer() {
+        assert!(walk_lineage(7, 42, |pid| Ok(pid + 1)).is_err());
+        assert!(walk_lineage(7, 42, |_| Err(io::ErrorKind::NotFound.into())).is_err());
+        assert_eq!(walk_lineage(7, 42, |_| Ok(1)).unwrap(), [7, 42]);
+    }
+
+    #[test]
     fn lineage_starts_with_the_session_and_follows_the_parents() {
         let (a, _b) = UnixStream::pair().unwrap();
         let lineage = peer_lineage(&a, current_uid()).unwrap();
         assert_eq!(lineage[0], peer_session(&a, current_uid()).unwrap());
-        #[cfg(target_os = "linux")]
-        {
-            assert_eq!(lineage[1], std::process::id());
-            assert_eq!(lineage[2], std::os::unix::process::parent_id());
+        assert_eq!(lineage[1], std::process::id());
+        let parent = std::os::unix::process::parent_id();
+        if parent > 1 {
+            assert_eq!(lineage[2], parent);
         }
     }
 

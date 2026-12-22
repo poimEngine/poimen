@@ -8,7 +8,11 @@ Una terminal externa autenticada permite administrar todos los espacios del usua
 
 En una shell ordinaria, las sesiones que se crean sin especificar espacio heredan el del panel. Un agente registrado solicita hijos mediante `poimen agent coord delegate`. Para crear otro espacio o modificar las concesiones de acceso utiliza una terminal externa de confianza. Una sesión creada desde un panel no elige su nivel de reserva con `POIMEN_ROLE`: obtiene la reserva ordinaria. Solo una terminal externa, o un rol delegado con `poimen agent coord delegate`, usa el nivel que fija la configuración.
 
-Este control se aplica a las operaciones del daemon según la sesión Unix que reconoce y, si un proceso ejecuta `setsid`, según los procesos padre que lo unen a la terminal. Un proceso que se separa por completo de su terminal, por ejemplo con una doble bifurcación, queda huérfano y el daemon lo trata como cliente externo. La cuenta y los procesos que puedan acceder a sus archivos siguen siendo de confianza. Utiliza cuentas separadas para cargas que necesiten aislamiento del sistema operativo.
+El daemon identifica el panel por la sesión Unix y por la cadena de procesos padre. Cambiar de sesión con `setsid` conserva los límites del panel mientras se pueda seguir esa cadena. Durante el arranque o la recuperación, incluso `poimen list` desde el panel espera hasta cinco segundos a que se confirme su proceso. Desde una terminal externa puedes consultar una sesión que sigue en `starting` una vez identificado su holder. Si la identidad del panel sigue pendiente, repite la operación cuando pase a `running`.
+
+Cada holder mantiene viva una terminal. Desde el panel puedes consultar su salida. Para redimensionar, escribir como propietario o administrar el historial de otra terminal, usa la TUI o la CLI desde una terminal externa. Las escrituras con una concesión necesitan un permiso de escritura vigente. El registro de un agente requiere la sesión activa de su panel y su espacio.
+
+Al actualizar, las sesiones existentes conservan el proceso que las inició. Guarda tu trabajo y vuelve a abrirlas con la versión nueva para aplicar los controles entre holders de la misma instancia. La cuenta local sigue siendo de confianza. Si se pierden tanto la sesión original como los ancestros, un proceso huérfano puede parecer un cliente externo. Utiliza cuentas separadas para cargas que necesiten aislamiento del sistema operativo.
 
 ## Si Poimen rechaza el arranque
 
