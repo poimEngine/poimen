@@ -543,3 +543,67 @@ fn completed_retry_and_fresh_create_finish_on_separate_connections() {
     d.stop();
     fs::remove_dir_all(root).unwrap();
 }
+
+#[test]
+fn concurrent_create_receipts_survive_replay_and_reject_changed_arguments() {
+    let root = unique_dir();
+    let runtime = root.join("run");
+    fs::create_dir_all(&root).unwrap();
+    let holder = write_fake_holder(&root);
+    let daemon = RunningDaemon::start(runtime.clone(), holder.clone());
+    let request = |arg: &str, value: &str| RequestBody::Create {
+        program: "sleep".into(),
+        args: vec![arg.into()],
+        cwd: None,
+        workspace: None,
+        tab: None,
+        request_id: Some("same-create".into()),
+        extra_env: std::collections::BTreeMap::from([("TEST".into(), value.into())]),
+    };
+    let start = std::sync::Barrier::new(2);
+    let create = || {
+        let mut client = Client::connect(&runtime);
+        start.wait();
+        match client.call(request("30", "sentinel-env")) {
+            ResponseBody::Created { info } => info,
+            reply => panic!("concurrent retry failed: {reply:?}"),
+        }
+    };
+    let (a, b) = thread::scope(|s| {
+        let first = s.spawn(create);
+        (create(), first.join().unwrap())
+    });
+    assert_eq!(a, b);
+    daemon.stop();
+    {
+        let mut store = Store::open(&runtime).unwrap();
+        assert!(
+            store
+                .set_label("w1", "workspaces", Some("Proyecto"))
+                .unwrap()
+        );
+        store.rebuild_projection().unwrap();
+        assert_eq!(store.list_labels().unwrap()["w1"], "Proyecto");
+    }
+    let daemon = RunningDaemon::start(runtime.clone(), holder);
+    let mut client = Client::connect(&runtime);
+    for changed in [
+        request("31", "sentinel-env"),
+        request("30", "secret-change"),
+    ] {
+        assert!(
+            matches!(client.call(changed),ResponseBody::Error{code:ErrorCode::IdempotencyConflict,message}
+            if !message.contains("secret-change") && !message.contains("sentinel-env"))
+        );
+    }
+    assert!(
+        matches!(client.call(request("30","sentinel-env")),ResponseBody::Created{info} if info.id==a.id)
+    );
+    assert!(
+        matches!(client.call(RequestBody::List),ResponseBody::Sessions{sessions} if sessions.len()==1)
+    );
+    client.call(RequestBody::Stop { session: a.id });
+    drop(client);
+    daemon.stop();
+    fs::remove_dir_all(root).unwrap();
+}

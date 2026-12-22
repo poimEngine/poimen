@@ -348,6 +348,8 @@ pub enum ErrorCode {
     InvalidState,
     /// An interrupted create request could not be unambiguously reconciled after a daemon restart.
     AmbiguousRecovery,
+    /// A create receipt already binds this request_id to different arguments.
+    IdempotencyConflict,
     /// No session was allocated. The client may retry after capacity changes.
     ResourceCapacity,
     /// Explicit refusal by the daemon governor.
