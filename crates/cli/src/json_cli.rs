@@ -1963,3 +1963,39 @@ fn run_agent_waits(runtime_dir: &Path, args: &[String]) -> Result<(), CliError> 
         )),
     }
 }
+
+pub(crate) fn run_policy(runtime: &Path, args: &[String], compiled: &str) -> Result<(), CliError> {
+    let invalid =
+        || usage("policy [ESTIMATE_MIB BUDGET_MIB] requires two positive 32-bit integers");
+    let positive = |s: &str| s.parse::<u32>().ok().filter(|n| *n > 0).ok_or_else(invalid);
+    let (estimate_mib, budget_mib) = match args {
+        [] => (64, 1024),
+        [estimate, budget] => (positive(estimate)?, positive(budget)?),
+        _ => return Err(invalid()),
+    };
+    match connect_daemon(runtime)?
+        .call(RequestBody::PolicyProbe {
+            estimate_mib,
+            budget_mib,
+        })
+        .map_err(|e| runtime_err("daemon_error", e))?
+    {
+        ResponseBody::PolicyProbe {
+            active,
+            decision,
+            reason,
+        } => {
+            print_json(&json!({
+                "ok": true, "compiled": compiled, "active": active,
+                "probe": {"role":"worker", "estimate_mib":estimate_mib, "budget_mib":budget_mib,
+                          "decision":decision, "reason":reason}
+            }));
+            Ok(())
+        }
+        ResponseBody::Error { code, message } => Err(daemon_err(code, &message)),
+        other => Err(runtime_err(
+            "unexpected_response",
+            format!("unexpected policy reply: {other:?}"),
+        )),
+    }
+}

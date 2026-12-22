@@ -13,7 +13,7 @@ use poimen_config::{
     write_default_user_config, write_default_user_lua,
 };
 use poimen_daemon::{
-    Config as DaemonConfig, current_uid, default_runtime_dir, read_meta, serve as serve_daemon,
+    Config as DaemonConfig, current_uid, default_runtime_dir, read_meta, serve_until_with_governor,
     session_dir, socket_path,
 };
 use poimen_domain::session::SessionId;
@@ -21,7 +21,10 @@ use poimen_domain::topology::{MachineId, PaneContext, PaneId, TabId, WorkspaceId
 use poimen_holder::pty::Size;
 use poimen_holder::{Config as HolderConfig, serve as serve_holder};
 use poimen_protocol::{ExitInfo, RequestBody, ResponseBody, StateInfo};
+use poimen_sdk::{CommunityGovernor, ResourceGovernor};
 use std::path::{Path, PathBuf};
+use std::process::ExitCode;
+use std::sync::{Arc, atomic::AtomicBool};
 use std::time::Duration;
 
 const USAGE: &str = "\
@@ -33,6 +36,8 @@ USAGE:
 COMMANDS:
   tui [--ascii]                Open the interactive workspace TUI (auto-starts daemon)
   daemon                       Run the per-user daemon
+  policy [ESTIMATE_MIB BUDGET_MIB]
+                               Probe the daemon's worker policy on an empty synthetic host (JSON)
   start [--cwd <DIR>] [-- <CMD> [ARGS...]]
                                Start a new shell or command session
   list                         List sessions managed by the daemon
@@ -75,6 +80,13 @@ where
 }
 
 pub fn run_cli<I>(args: I) -> Result<(), CliError>
+where
+    I: IntoIterator<Item = String>,
+{
+    dispatch(args, Box::<CommunityGovernor>::default())
+}
+
+fn dispatch<I>(args: I, governor: Box<dyn ResourceGovernor>) -> Result<(), CliError>
 where
     I: IntoIterator<Item = String>,
 {
@@ -130,7 +142,15 @@ where
         "daemon" => {
             let runtime =
                 resolve_runtime_dir(runtime_override, &rest).map_err(CliError::Message)?;
-            run_daemon(&runtime).map_err(CliError::Message)
+            run_daemon(&runtime, governor).map_err(CliError::Message)
+        }
+        "policy" => {
+            let (runtime, rest) =
+                extract_runtime_dir(runtime_override, rest).map_err(|message| CliError::Usage {
+                    json: true,
+                    message,
+                })?;
+            json_cli::run_policy(&runtime, &rest, governor.name())
         }
         "start" => {
             let (runtime, rest) =
@@ -284,7 +304,7 @@ fn parse_session_arg(args: &[String], cmd: &str) -> Result<SessionId, String> {
         .map_err(|_| format!("invalid session id {raw:?} (expected e.g. s1)"))
 }
 
-fn run_daemon(runtime_dir: &Path) -> Result<(), String> {
+fn run_daemon(runtime_dir: &Path, governor: Box<dyn ResourceGovernor>) -> Result<(), String> {
     let exe = std::env::current_exe().map_err(|e| format!("cannot locate poimen binary: {e}"))?;
     let owner_uid = current_uid().map_err(|e| format!("cannot determine uid: {e}"))?;
     eprintln!(
@@ -292,12 +312,16 @@ fn run_daemon(runtime_dir: &Path) -> Result<(), String> {
         socket_path(runtime_dir).display(),
         std::process::id()
     );
-    serve_daemon(DaemonConfig {
-        runtime_dir: runtime_dir.to_path_buf(),
-        holder_program: exe,
-        holder_args: vec!["holder".to_string()],
-        owner_uid,
-    })
+    serve_until_with_governor(
+        DaemonConfig {
+            runtime_dir: runtime_dir.to_path_buf(),
+            holder_program: exe,
+            holder_args: vec!["holder".to_string()],
+            owner_uid,
+        },
+        Arc::new(AtomicBool::new(false)),
+        governor,
+    )
     .map_err(|e| format!("daemon exited with error: {e}"))
 }
 
@@ -741,5 +765,42 @@ fn fmt_state(s: &StateInfo) -> String {
             status: ExitInfo::Signal(sig),
         } => format!("terminated(sig {sig})"),
         StateInfo::Failed => "failed".to_string(),
+    }
+}
+
+/// Run all executable modes with one compiled governor, preserving the CLI exit contract.
+pub fn main_with_governor(governor: Box<dyn ResourceGovernor>) -> ExitCode {
+    match dispatch(std::env::args().skip(1), governor) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(CliError::Message(msg)) => {
+            eprintln!("error: {msg}");
+            ExitCode::from(1)
+        }
+        Err(CliError::JsonRuntime { code, message }) => {
+            let err = serde_json::json!({
+                "ok": false,
+                "error": { "code": code, "message": message },
+            });
+            eprintln!("{err}");
+            ExitCode::from(1)
+        }
+        Err(CliError::Usage {
+            json: true,
+            message,
+        }) => {
+            let err = serde_json::json!({
+                "ok": false,
+                "error": { "code": "usage_error", "message": message },
+            });
+            eprintln!("{err}");
+            ExitCode::from(2)
+        }
+        Err(CliError::Usage {
+            json: false,
+            message,
+        }) => {
+            eprintln!("usage: {message}");
+            ExitCode::from(2)
+        }
     }
 }

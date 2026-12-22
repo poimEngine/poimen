@@ -21,6 +21,10 @@ use poimen_protocol::{
     ResponseBody, SessionInfo, SessionTopology, StateInfo, WaitStatusInfo, negotiate, read_frame,
     write_frame,
 };
+use poimen_sdk::{
+    AdmissionDecision, AdmissionRequest, CommunityGovernor, HostMemorySnapshot, ResourceGovernor,
+    ResourceRole,
+};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io;
@@ -78,6 +82,7 @@ struct Shared {
     identity_ready: Condvar,
     store: Mutex<Store>,
     next_client: AtomicU64,
+    governor: Box<dyn ResourceGovernor>,
 }
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -86,6 +91,15 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 
 /// Bind the user-owned daemon socket and serve local protocol v1 clients until `shutdown` becomes `true`.
 pub fn serve_until(cfg: Config, shutdown: Arc<AtomicBool>) -> io::Result<()> {
+    serve_until_with_governor(cfg, shutdown, Box::<CommunityGovernor>::default())
+}
+
+/// Supply the governor at the binary composition root. It lives with the daemon.
+pub fn serve_until_with_governor(
+    cfg: Config,
+    shutdown: Arc<AtomicBool>,
+    governor: Box<dyn ResourceGovernor>,
+) -> io::Result<()> {
     let owned = OwnedSocket::bind(&cfg.runtime_dir, cfg.owner_uid)?;
     let (sessions, next_id, topology, report) =
         reconcile_sessions(&cfg.runtime_dir, cfg.owner_uid)?;
@@ -115,6 +129,7 @@ pub fn serve_until(cfg: Config, shutdown: Arc<AtomicBool>) -> io::Result<()> {
         }),
         store: Mutex::new(store),
         next_client: AtomicU64::new(1),
+        governor,
     });
 
     while !shutdown.load(Ordering::SeqCst) {
@@ -150,6 +165,40 @@ fn err(code: ErrorCode, message: impl Into<String>) -> ResponseBody {
     ResponseBody::Error {
         code,
         message: message.into(),
+    }
+}
+
+fn policy_probe(
+    governor: &dyn ResourceGovernor,
+    estimate_mib: u32,
+    budget_mib: u32,
+) -> ResponseBody {
+    use poimen_protocol::PolicyDecision;
+    if estimate_mib == 0 || budget_mib == 0 {
+        return err(
+            ErrorCode::InvalidRequest,
+            "estimate and budget must be positive",
+        );
+    }
+    let bytes = u64::from(budget_mib) << 20;
+    let host = HostMemorySnapshot {
+        total_bytes: bytes,
+        available_bytes: bytes,
+        budget_bytes: bytes,
+    };
+    let request = AdmissionRequest {
+        role: ResourceRole::Worker,
+        estimated_bytes: u64::from(estimate_mib) << 20,
+    };
+    let (decision, reason) = match governor.admit(&request, &host, &[]) {
+        AdmissionDecision::Allow => (PolicyDecision::Allow, None),
+        AdmissionDecision::Queue { reason } => (PolicyDecision::Queue, Some(reason)),
+        AdmissionDecision::Deny { reason } => (PolicyDecision::Deny, Some(reason)),
+    };
+    ResponseBody::PolicyProbe {
+        active: governor.name().into(),
+        decision,
+        reason,
     }
 }
 
@@ -220,6 +269,10 @@ fn handle_client(shared: Arc<Shared>, mut conn: UnixStream, client_id: ClientId)
                 &extra_env,
             ),
             RequestBody::List => handle_list(&shared),
+            RequestBody::PolicyProbe {
+                estimate_mib,
+                budget_mib,
+            } => policy_probe(shared.governor.as_ref(), estimate_mib, budget_mib),
             RequestBody::Inspect { session } => handle_inspect(&shared, session),
             RequestBody::Attach { session } => handle_attach(&shared, session, client_id),
             RequestBody::Detach { session } => handle_detach(&shared, session, client_id),
