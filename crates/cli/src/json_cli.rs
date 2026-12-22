@@ -701,6 +701,7 @@ fn run_pane_list(runtime_dir: &Path, args: &[String]) -> Result<(), CliError> {
     }
     let mut client = connect_daemon(runtime_dir)?;
     let sessions = list_sessions(&mut client)?;
+    let labels = fetch_labels(&mut client);
     let panes: Vec<Value> = sessions
         .into_iter()
         .filter_map(|s| {
@@ -714,6 +715,7 @@ fn run_pane_list(runtime_dir: &Path, args: &[String]) -> Result<(), CliError> {
                 .ok()
                 .map(|m| m.child_pid);
             Some(json!({
+                "name": labels.get(&t.pane.to_string()),
                 "pane": t.pane.to_string(),
                 "session": s.id.to_string(),
                 "workspace": t.workspace.to_string(),

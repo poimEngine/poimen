@@ -161,6 +161,7 @@ const HELP_ROWS: &[&str] = &[
     "  Ctrl-b l / Space a l Toggle Read-Only lock [RO] (:ro / :intervene)",
     "NAV Modals & LazyVim <Space> Leader:",
     "  R Roles | S Skills | G Git Diff | T Tasks | M Hosts (WG) | P Patterns | ? Help",
+    "  F2 / Space r r Rename selected item | Ctrl-u clear | Enter save | Esc cancel",
     "  Space r s/n/l  Roles | Space s n/a/l Skills | Space g d Diff | Space l Tasks",
     "  Space m        WireGuard Remote Machines (:hosts) — private VPN IPs only",
     "  Space p        Multi-Role Patterns (:patterns / :pattern run <name> [task])",
@@ -222,6 +223,20 @@ impl ViewState {
                 .sessions
                 .iter()
                 .any(|s| s.workspace.is_some() && s.tab.is_some())
+    }
+
+    pub(crate) fn selected_label(&self) -> Option<(String, Option<String>)> {
+        if !self.sidebar_open {
+            return None;
+        }
+        match self.tree_rows().get(self.tree_selected)? {
+            TreeRow::Workspace { id, name, .. } => Some((id.to_string(), name.clone())),
+            TreeRow::Tab { id, name, .. } => Some((id.to_string(), name.clone())),
+            TreeRow::Pane { session, .. } => {
+                let pane = self.session_by_id(*session)?;
+                Some((pane.pane_id.clone()?, pane.names.pane.clone()))
+            }
+        }
     }
 
     pub(crate) fn empty_tree_target(&self) -> bool {
@@ -945,7 +960,6 @@ fn render_workspace_tree_panel(
                 TreeRow::Pane {
                     session,
                     pane_label,
-                    agent_name,
                     activity,
                     is_focused,
                     mark,
@@ -954,10 +968,7 @@ fn render_workspace_tree_panel(
                     let icon = activity.icon(ascii);
                     let marker = if *is_focused { ">" } else { " " };
                     let mark = mark.map(|m| format!("[{m}] ")).unwrap_or_default();
-                    let label = match agent_name {
-                        Some(name) => format!("   {marker}{icon} {mark}{name} ({session})"),
-                        None => format!("   {marker}{icon} {mark}{pane_label} ({session})"),
-                    };
+                    let label = format!("   {marker}{icon} {mark}{pane_label} ({session})");
                     let style = if *is_focused {
                         if ascii {
                             Style::default().add_modifier(Modifier::BOLD)
@@ -1468,6 +1479,7 @@ fn render_footer(
     if !state.leader_seq.is_empty() {
         let hint = match state.leader_seq.as_str() {
             " " => " <Space>: e explorer | w window/ws | t tab | a agent | c config",
+            " r" => " <Space>r: r rename | l roles | n new-role | s spawn",
             " w" => " <Space>w: v vsplit | s hsplit | w next-pane | z zoom | n new-ws | q stop",
             " t" => " <Space>t: n new-tab | l next-tab | h prev-tab",
             " a" => " <Space>a: n next-blocked-agent",

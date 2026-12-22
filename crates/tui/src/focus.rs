@@ -33,6 +33,8 @@ pub enum Action {
     TreeCollapse,
     TreeExpandOrFocus,
     TreeAdd,
+    RenameSelected,
+    ApplyRename { target: String, name: String },
     ToggleSidebar,
     NewSession,
     NewWorkspace,
@@ -68,6 +70,8 @@ pub struct InputRouter {
     pub command_input: String,
     /// Current `/` filter buffer when `focus == FocusMode::Filter` (persisted until cleared).
     pub filter_input: String,
+    // Bound once when the editor opens. A refresh can move the selected row.
+    rename_target: Option<String>,
     keymap: KeymapConfig,
 }
 
@@ -85,7 +89,25 @@ impl InputRouter {
             leader_seq: String::new(),
             command_input: String::new(),
             filter_input: String::new(),
+            rename_target: None,
             keymap,
+        }
+    }
+
+    pub(crate) fn edit_label(&mut self, target: String, label: Option<String>) {
+        self.rename_target = Some(target);
+        self.command_input = label.unwrap_or_default();
+        self.focus = FocusMode::Command;
+    }
+
+    pub(crate) fn editing_label(&self) -> bool {
+        self.rename_target.is_some()
+    }
+
+    pub(crate) fn command_line(&self) -> String {
+        match &self.rename_target {
+            Some(id) => format!("rename {id} {}", self.command_input),
+            None => self.command_input.clone(),
         }
     }
 
@@ -282,6 +304,7 @@ impl InputRouter {
             }
             KeyCode::Char('h') | KeyCode::Left => return Action::TreeCollapse,
             KeyCode::Char('a') => return Action::TreeAdd,
+            KeyCode::F(2) => return Action::RenameSelected,
             KeyCode::Char('t') => return Action::NewTab,
             _ => {}
         }
@@ -383,6 +406,10 @@ impl InputRouter {
                 self.leader_seq.clear();
                 Action::OpenChangesOverlay
             }
+            (" r", 'r') => {
+                self.leader_seq.clear();
+                Action::RenameSelected
+            }
             (" r", 'l') => {
                 self.leader_seq.clear();
                 Action::OpenRolesOverlay
@@ -475,25 +502,33 @@ impl InputRouter {
     }
 
     fn handle_command_key(&mut self, key: KeyEvent) -> Action {
+        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+        if key.code == KeyCode::Esc || (ctrl && key.code == KeyCode::Char('c')) {
+            self.command_input.clear();
+            self.focus = if self.rename_target.take().is_some() {
+                FocusMode::Nav
+            } else {
+                FocusMode::Pty
+            };
+            return Action::CancelCommand;
+        }
         match key.code {
-            KeyCode::Esc => {
-                self.command_input.clear();
-                self.focus = FocusMode::Pty;
-                Action::CancelCommand
-            }
             KeyCode::Enter => {
                 let cmd = std::mem::take(&mut self.command_input);
+                if let Some(target) = self.rename_target.take() {
+                    self.focus = FocusMode::Nav;
+                    return Action::ApplyRename { target, name: cmd };
+                }
                 self.focus = FocusMode::Pty;
                 Action::SubmitCommand(cmd)
+            }
+            KeyCode::Char('u') if ctrl && self.editing_label() => {
+                self.command_input.clear();
+                Action::None
             }
             KeyCode::Backspace => {
                 self.command_input.pop();
                 Action::None
-            }
-            KeyCode::Char('c') if key.modifiers.contains(KeyModifiers::CONTROL) => {
-                self.command_input.clear();
-                self.focus = FocusMode::Pty;
-                Action::CancelCommand
             }
             KeyCode::Char(ch) if !key.modifiers.contains(KeyModifiers::CONTROL) => {
                 self.command_input.push(ch);
@@ -622,5 +657,42 @@ fn ctrl_byte(c: char) -> Option<u8> {
         '_' => Some(0x1f),
         '?' => Some(0x7f),
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn label_editing_keeps_the_target_and_cancel_restores_navigation() {
+        let mut router = InputRouter::default();
+        let key = |code| KeyEvent::new(code, KeyModifiers::NONE);
+        router.edit_label("w1:t2".into(), Some("old".into()));
+        assert_eq!(router.command_line(), "rename w1:t2 old");
+        assert_eq!(router.handle_key(key(KeyCode::Esc)), Action::CancelCommand);
+        assert_eq!(router.focus, FocusMode::Nav);
+        assert!(!router.editing_label());
+        assert_eq!(
+            router.handle_key(key(KeyCode::Char(':'))),
+            Action::OpenCommandPalette
+        );
+        assert_eq!(
+            router.handle_key(key(KeyCode::Enter)),
+            Action::SubmitCommand(String::new())
+        );
+        router.edit_label("w2:p5".into(), None);
+        router.handle_key(key(KeyCode::Backspace));
+        for ch in "tab build".chars() {
+            router.handle_key(key(KeyCode::Char(ch)));
+        }
+        assert_eq!(
+            router.handle_key(key(KeyCode::Enter)),
+            Action::ApplyRename {
+                target: "w2:p5".into(),
+                name: "tab build".into()
+            }
+        );
+        assert_eq!(router.focus, FocusMode::Nav);
     }
 }

@@ -90,6 +90,16 @@ Cuando hay sesiones con topología (`w1`/`w2`, `t1`/`t2`), la TUI muestra:
   - **Patterns multi-rol (`P` / `Space p` / `:patterns` / `:pattern run <nombre> [tarea]`):** 3 patrones integrados (`feature-flow`, `bugfix-fast`, `audit-hardening`) + patrones propios en TOML/Lua, vista previa en árbol ASCII (`11 §8` / `09 §3`) y lanzamiento `[Run]` de todo el equipo en tabs dedicados.
   - **Ayuda (`?`):** chuleta contextual K9s/Vim con `Ctrl+\`, `[RO]`, prefijo `Ctrl-b`, acordes `<Space>` y paleta `:`.
 
+### Renombrar una fila del explorador
+
+1. Pulsa `Ctrl-b e` para entrar al explorador. Selecciona un espacio, una pestaña o un panel con `j` y `k`. El filtro `/` admite nombres, identificadores y nombres de agente.
+2. Pulsa `F2` o la secuencia `Espacio r r`. Se abre `:rename` con el ID fijo y el nombre actual de esa fila. El panel activo mantiene el foco de la sesión mientras editas.
+3. Escribe el nombre o pulsa `Ctrl-u` para vaciar el campo antes de sustituirlo. Enter guarda y Esc cancela. Para quitar la etiqueta, guarda el campo vacío. Vuelves al explorador.
+
+El árbol y la lista Agents muestran primero la etiqueta manual, después el nombre del agente y por último el ID del panel o de la sesión. Si renombras el panel de `@dev` como `Revisión`, sigue recibiendo mensajes en `@dev`. Su nombre registrado se mantiene en el encabezado del panel y en `poimen agent list`. La CLI devuelve la etiqueta en `name` de `poimen pane list` o `null` si no tiene una.
+
+La orden `:rename pane Revisión` escrita directamente en la paleta se aplica al panel enfocado. Los atajos del explorador permiten elegir otro destino sin cambiar de sesión.
+
 ### Marcas ASCII de agente y proceso
 Cada terminal muestra una marca corta entre corchetes en el borde del pane, en el explorador y en el panel `Agents`. Si hay un agente registrado, es la de su proveedor: `[Cl]` claude, `[Cx]` codex, `[Gm]` gemini, `[AI]` otro. Si no, es la del proceso en primer plano (Linux): `[Go]`, `[Rs]` (cargo, rustc), `[Py]`, `[Js]` (node, npm, deno, bun), `[vi]`, `[git]`, `[ssh]`, `[dk]`, `[mk]`, y `[sh]` para una shell en reposo. Un proceso desconocido no muestra marca. Son solo ASCII, así que funcionan con `--ascii` y a 80x24.
 
@@ -105,6 +115,7 @@ Cada terminal muestra una marca corta entre corchetes en el borde del pane, en e
   - `H` / `L` (o `[` / `]`): tab anterior / siguiente · `1`..`9`: ir directo al tab `1..9` · `!`: saltar al siguiente agente bloqueado.
 - **Acordes `<Space>` estilo LazyVim (en modo `NAV`):**
   - `Space e` → alternar explorador lateral
+  - `F2` o `Space r r` → renombrar la fila seleccionada en el explorador
   - `Space r s` / `Space r n` / `Space r l` → prellenar `:spawn `, prellenar `:role new `, abrir modal de **Roles**
   - `Space s n` / `Space s a` / `Space s l` → prellenar `:skill new ` (crea `SKILL.md` y lo abre en `$EDITOR`), prellenar `:skill add `, abrir modal de **Skills**
   - `Space w v` / `Space w s` / `Space w w` / `Space w z` / `Space w n` → split vertical, horizontal, siguiente pane, zoom, nuevo workspace
