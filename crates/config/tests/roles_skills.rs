@@ -440,3 +440,64 @@ fn toml_role_and_skill_mutations_preserve_other_sections_and_0600_mode() {
 
     let _ = fs::remove_dir_all(&root);
 }
+
+#[test]
+fn catalog_refuses_linked_paths_special_files_and_oversized_skills() {
+    use std::os::unix::fs::symlink;
+    use std::os::unix::net::UnixListener;
+    let root = temp_dir("limits");
+    let config = root.join(".poimen");
+    let skills = config.join("skills");
+    let path = skills.join("demo");
+    let file = path.join("SKILL.md");
+    let outside = root.join("outside");
+    create_skill_file(&outside, "demo", "safe", Some("untouched")).unwrap();
+    let load = || load_skill_catalog(None, Some(&skills), &SkillsConfig::default());
+    for (link, target) in [
+        (&config, &outside),
+        (&skills, &outside),
+        (&path, &outside.join("demo")),
+        (&file, &outside.join("demo/SKILL.md")),
+    ] {
+        fs::create_dir_all(link.parent().unwrap()).unwrap();
+        symlink(target, link).unwrap();
+        assert!(load().is_err(), "{}", link.display());
+        fs::remove_file(link).unwrap();
+    }
+    let socket = UnixListener::bind(&file).unwrap();
+    assert!(load().is_err());
+    drop(socket);
+    fs::remove_file(&file).unwrap();
+    let f = fs::File::create(&file).unwrap();
+    f.set_len(1024 * 1024 * 1024).unwrap();
+    assert!(load().unwrap_err().contains("byte limit"));
+    assert!(create_skill_file(&skills, "demo", "long", Some(&"x".repeat(65536))).is_err());
+    assert_eq!(fs::metadata(&file).unwrap().len(), 1024 * 1024 * 1024);
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn project_cannot_publish_or_shadow_global_skills_or_undo_a_user_disable() {
+    let root = temp_dir("global");
+    let skills = root.join(".poimen/skills");
+    let user = root.join("user");
+    let cfg = SkillsConfig::default();
+    let load = || load_skill_catalog(Some(&user), Some(&skills), &cfg);
+    create_skill_file(&skills.join("_global"), "demo", "test", None).unwrap();
+    assert!(load().unwrap_err().contains("_global"));
+    fs::remove_dir_all(skills.join("_global")).unwrap();
+    create_skill_file(&skills, "poimen-comms", "test", None).unwrap();
+    assert!(load().unwrap_err().contains("cannot replace"));
+    fs::remove_dir_all(skills.join("poimen-comms")).unwrap();
+    create_skill_file(&user.join("_global"), "private", "personal", None).unwrap();
+    create_skill_file(&skills, "private", "project", None).unwrap();
+    assert!(load().is_err());
+    let user_config = "schema_version=1\n[skills]\ndisabled=['x']\nauto_detect_language=false\n";
+    let resolve =
+        |prj: &str| poimen_config::resolve(Some((user_config, "user")), Some((prj, "project")));
+    assert!(resolve("schema_version=1\n[skills]\nglobal=['demo']").is_err());
+    assert!(resolve("schema_version=1\n[skills]\nauto_detect_language=true").is_err());
+    let resolved = resolve("schema_version=1\n[skills]\ndisabled=['y']").unwrap();
+    assert_eq!(resolved.config.skills.disabled, vec!["y", "x"]);
+    fs::remove_dir_all(root).unwrap();
+}

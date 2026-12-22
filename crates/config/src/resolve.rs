@@ -108,12 +108,31 @@ pub fn resolve_with_lua(
     }
 
     if let Some((text, file)) = project {
-        let p = Partial::parse(text, file)?;
+        let mut p = Partial::parse(text, file)?;
         let err = |key: &str, message: String| ConfigError {
             file: file.to_owned(),
             key: Some(key.to_owned()),
             message,
         };
+        if p.skills.global.is_some() {
+            return Err(err(
+                "skills.global",
+                "global skills are configured by the user only".into(),
+            ));
+        }
+        if let Some(disabled) = p.skills.disabled.as_mut() {
+            for name in &config.skills.disabled {
+                if !disabled.contains(name) {
+                    disabled.push(name.clone());
+                }
+            }
+        }
+        if !config.skills.auto_detect_language && p.skills.auto_detect_language == Some(true) {
+            return Err(err(
+                "skills.auto_detect_language",
+                "a project cannot enable automatic skills disabled by the user".into(),
+            ));
+        }
         if !p.shell_profiles.is_empty() {
             return Err(err("shell_profiles", "project files cannot define shell profiles; executables are trusted at user scope only".into()));
         }
