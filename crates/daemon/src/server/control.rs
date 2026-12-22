@@ -216,6 +216,61 @@ impl Session<'_> {
         })
     }
 
+    fn consult(
+        &self,
+        attempt_uid: Uuid,
+        request_id: Uuid,
+        action: Action,
+        deadline: u64,
+    ) -> Outcome<Reply> {
+        let pane = self.pane.ok_or("forbidden")?;
+        let workspace = pane.workspace().to_string();
+        self.authorize(&workspace)?;
+        let store = lock(&self.shared.store);
+        let (run_uid, expected_version) = store
+            .pattern_actor(pane, attempt_uid)
+            .map_err(|e| e.code())?;
+        self.advance_work(
+            store,
+            workspace,
+            request_id,
+            Command::Advance {
+                run_uid,
+                expected_version,
+                action,
+            },
+            deadline,
+        )
+    }
+
+    fn advance_work(
+        &self,
+        mut store: std::sync::MutexGuard<'_, crate::Store>,
+        workspace: String,
+        request_id: Uuid,
+        command: Command,
+        deadline: u64,
+    ) -> Outcome<Reply> {
+        let receipt = store
+            .commit_checked(
+                &self.principal,
+                request_id,
+                &self.machine,
+                ResourceCommand::Execution { workspace, command },
+                None,
+                || check(deadline).is_ok(),
+            )
+            .map_err(|e| e.code())?;
+        drop(store);
+        self.shared.control.signal();
+        let _ = self.shared.patterns.try_send(());
+        Ok(Reply::Committed {
+            uid: receipt.uid,
+            resource_version: receipt.resource_version,
+            generation: receipt.generation,
+        })
+    }
+
     fn dispatch(&mut self, conn: &UnixStream, deadline: u64, op: Operation) -> Outcome<Reply> {
         check(deadline)?;
         let shared = self.shared;
@@ -340,45 +395,72 @@ impl Session<'_> {
                     sha256: output.sha256,
                 })
             }
+            Operation::WorkQuestion {
+                workspace,
+                question_uid,
+            } => {
+                self.authorize(&workspace)?;
+                let store = lock(&shared.store);
+                let question = store
+                    .question(&workspace, question_uid)
+                    .map_err(|e| e.code())?;
+                if let Some(pane) = self.pane {
+                    store
+                        .pattern_actor(pane, question.attempt_uid)
+                        .map_err(|_| "forbidden")?;
+                }
+                Ok(Reply::Question { question })
+            }
+            Operation::WorkAnswer {
+                workspace,
+                question_uid,
+                request_id,
+                text,
+            } => {
+                if self.pane.is_some() {
+                    return Err("forbidden");
+                }
+                self.authorize(&workspace)?;
+                let store = lock(&shared.store);
+                let question = store
+                    .question(&workspace, question_uid)
+                    .map_err(|e| e.code())?;
+                let run = store.resource(question.run_uid).map_err(|e| e.code())?;
+                let command = Command::Advance {
+                    run_uid: run.uid,
+                    expected_version: run.resource_version,
+                    action: Action::Answer { question_uid, text },
+                };
+                self.advance_work(store, workspace, request_id, command, deadline)
+            }
+            Operation::WorkAsk {
+                attempt_uid,
+                request_id,
+                text,
+            } => self.consult(
+                attempt_uid,
+                request_id,
+                Action::Ask {
+                    uid: request_id,
+                    attempt_uid,
+                    text,
+                },
+                deadline,
+            ),
             Operation::PatternConsult {
                 attempt_uid,
                 request_id,
                 evidence_ref,
-            } => {
-                let pane = self.pane.ok_or("forbidden")?;
-                let workspace = pane.workspace().to_string();
-                self.authorize(&workspace)?;
-                let mut store = lock(&shared.store);
-                let (run_uid, expected_version) = store
-                    .pattern_actor(pane, attempt_uid)
-                    .map_err(|e| e.code())?;
-                let command = Command::Advance {
-                    run_uid,
-                    expected_version,
-                    action: Action::Consult {
-                        uid: request_id,
-                        attempt_uid,
-                        evidence_ref,
-                    },
-                };
-                let receipt = store
-                    .commit_checked(
-                        &self.principal,
-                        request_id,
-                        &self.machine,
-                        ResourceCommand::Execution { workspace, command },
-                        None,
-                        || check(deadline).is_ok(),
-                    )
-                    .map_err(|e| e.code())?;
-                drop(store);
-                shared.control.signal();
-                Ok(Reply::Committed {
-                    uid: receipt.uid,
-                    resource_version: receipt.resource_version,
-                    generation: receipt.generation,
-                })
-            }
+            } => self.consult(
+                attempt_uid,
+                request_id,
+                Action::Consult {
+                    uid: request_id,
+                    attempt_uid,
+                    evidence_ref,
+                },
+                deadline,
+            ),
             Operation::Apply {
                 workspace,
                 request_id,
@@ -516,7 +598,12 @@ pub(super) fn serve(shared: &Shared, conn: &mut UnixStream, lineage: &[u32], id:
             pane.is_none()
                 || !matches!(
                     *m,
-                    "apply" | "cancel" | "pattern_start" | "pattern_resume" | "pattern_output"
+                    "apply"
+                        | "cancel"
+                        | "pattern_start"
+                        | "pattern_resume"
+                        | "pattern_output"
+                        | "work_answer"
                 )
         })
         .map(str::to_string)

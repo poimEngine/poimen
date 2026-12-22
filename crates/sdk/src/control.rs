@@ -158,7 +158,19 @@ fn matches_request(op: &Operation, reply: &Reply) -> bool {
             request_id == uid
         }
         (Operation::PatternResume { run_uid, .. }, Reply::Committed { uid, .. }) => run_uid == uid,
-        (Operation::PatternConsult { .. }, Reply::Committed { .. }) => true,
+        (
+            Operation::PatternConsult { .. }
+            | Operation::WorkAsk { .. }
+            | Operation::WorkAnswer { .. },
+            Reply::Committed { .. },
+        ) => true,
+        (
+            Operation::WorkQuestion {
+                workspace,
+                question_uid,
+            },
+            Reply::Question { question },
+        ) => workspace == &question.workspace && question_uid == &question.uid,
         (
             Operation::PatternSubmit {
                 attempt_uid,

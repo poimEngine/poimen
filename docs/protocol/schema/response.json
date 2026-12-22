@@ -176,6 +176,50 @@
       ],
       "type": "object"
     },
+    "Question": {
+      "properties": {
+        "answer": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "attempt_uid": {
+          "format": "uuid",
+          "type": "string"
+        },
+        "node": {
+          "type": "string"
+        },
+        "phase": {
+          "type": "string"
+        },
+        "run_uid": {
+          "format": "uuid",
+          "type": "string"
+        },
+        "text": {
+          "type": "string"
+        },
+        "uid": {
+          "format": "uuid",
+          "type": "string"
+        },
+        "workspace": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "uid",
+        "workspace",
+        "run_uid",
+        "attempt_uid",
+        "node",
+        "phase",
+        "text"
+      ],
+      "type": "object"
+    },
     "Reply": {
       "oneOf": [
         {
@@ -337,6 +381,22 @@
             "format",
             "payload",
             "sha256"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "question": {
+              "$ref": "#/$defs/Question"
+            },
+            "type": {
+              "const": "question",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "question"
           ],
           "type": "object"
         },

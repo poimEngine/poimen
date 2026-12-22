@@ -471,6 +471,86 @@
         {
           "additionalProperties": false,
           "properties": {
+            "attempt_uid": {
+              "format": "uuid",
+              "type": "string"
+            },
+            "method": {
+              "const": "work_ask",
+              "type": "string"
+            },
+            "request_id": {
+              "format": "uuid",
+              "type": "string"
+            },
+            "text": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "method",
+            "attempt_uid",
+            "request_id",
+            "text"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "method": {
+              "const": "work_question",
+              "type": "string"
+            },
+            "question_uid": {
+              "format": "uuid",
+              "type": "string"
+            },
+            "workspace": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "method",
+            "workspace",
+            "question_uid"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "method": {
+              "const": "work_answer",
+              "type": "string"
+            },
+            "question_uid": {
+              "format": "uuid",
+              "type": "string"
+            },
+            "request_id": {
+              "format": "uuid",
+              "type": "string"
+            },
+            "text": {
+              "type": "string"
+            },
+            "workspace": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "method",
+            "workspace",
+            "question_uid",
+            "request_id",
+            "text"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
             "method": {
               "const": "resolve_pane",
               "type": "string"

@@ -164,9 +164,55 @@ impl Store {
         Ok((run.parse().map_err(|_| stale())?, version))
     }
 
+    pub(crate) fn question(
+        &self,
+        workspace: &str,
+        uid: Uuid,
+    ) -> Result<poimen_protocol::v2::Question> {
+        let row = self
+            .conn
+            .query_row(
+                "SELECT q.run_uid,q.attempt_uid,q.prompt,q.answer,r.phase,n.name
+             FROM pattern_questions q JOIN resources r ON r.uid=q.uid
+             JOIN resources n ON n.uid=json_extract(r.spec,'$.body.node_uid')
+             WHERE q.uid=?1 AND r.workspace=?2 AND r.kind='Consultation'",
+                params![uid.to_string(), workspace],
+                |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get(2)?,
+                        r.get(3)?,
+                        r.get(4)?,
+                        r.get(5)?,
+                    ))
+                },
+            )
+            .optional()?
+            .ok_or(ResourceError::Missing)?;
+        Ok(poimen_protocol::v2::Question {
+            uid,
+            workspace: workspace.into(),
+            run_uid: row.0.parse().map_err(|_| stale())?,
+            attempt_uid: row.1.parse().map_err(|_| stale())?,
+            text: row.2,
+            answer: row.3,
+            phase: row.4,
+            node: row.5,
+        })
+    }
+
     pub(crate) fn submit_pattern(&self, pane: PaneId, output: &Output) -> Result<()> {
         output.validate()?;
         let (run, _) = self.pattern_actor(pane, output.attempt_uid)?;
+        let pending:bool=self.conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM pattern_questions WHERE attempt_uid=?1 AND answer IS NULL)",
+            [output.attempt_uid.to_string()],
+            |r|r.get(0),
+        )?;
+        if pending {
+            return Err(ResourceError::Lifecycle(Fault::InvalidTransition));
+        }
         let attempt = self.resource(output.attempt_uid)?;
         let task = self.resource(serde_json::from_value(attempt.spec["task_uid"].clone())?)?;
         let node = self.resource(serde_json::from_value(

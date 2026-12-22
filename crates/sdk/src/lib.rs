@@ -11,6 +11,7 @@ pub mod output;
 pub mod policy;
 pub use output::{OutputMatch, OutputReader};
 pub mod watch;
+pub mod work;
 
 pub use client::{PoimenClient, SdkError};
 pub use poimen_domain::session::SessionId;

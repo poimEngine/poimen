@@ -22,6 +22,9 @@ pub const CAPABILITIES: &[&str] = &[
     "pattern_output",
     "pattern_consult",
     "pattern_resume",
+    "work_ask",
+    "work_question",
+    "work_answer",
 ];
 pub const MAX_WAIT_MS: u32 = 15_000;
 pub const MAX_DEADLINE_MS: u64 = 60_000;
@@ -118,6 +121,21 @@ pub enum Operation {
         request_id: Uuid,
         expected_version: u64,
     },
+    WorkAsk {
+        attempt_uid: Uuid,
+        request_id: Uuid,
+        text: String,
+    },
+    WorkQuestion {
+        workspace: String,
+        question_uid: Uuid,
+    },
+    WorkAnswer {
+        workspace: String,
+        question_uid: Uuid,
+        request_id: Uuid,
+        text: String,
+    },
     ResolvePane {
         pane: String,
     },
@@ -137,6 +155,9 @@ impl Operation {
             Self::PatternOutput { .. } => "pattern_output",
             Self::PatternConsult { .. } => "pattern_consult",
             Self::PatternResume { .. } => "pattern_resume",
+            Self::WorkAsk { .. } => "work_ask",
+            Self::WorkQuestion { .. } => "work_question",
+            Self::WorkAnswer { .. } => "work_answer",
             Self::ResolvePane { .. } => crate::RESOLVE_PANE,
         }
     }
@@ -183,6 +204,9 @@ pub enum Reply {
         payload: String,
         sha256: String,
     },
+    Question {
+        question: Question,
+    },
     Panel {
         pane: String,
         session: String,
@@ -194,6 +218,19 @@ pub enum Reply {
         code: String,
         message: String,
     },
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct Question {
+    pub uid: Uuid,
+    pub workspace: String,
+    pub run_uid: Uuid,
+    pub attempt_uid: Uuid,
+    pub node: String,
+    pub phase: String,
+    pub text: String,
+    pub answer: Option<String>,
 }
 
 impl Selector {

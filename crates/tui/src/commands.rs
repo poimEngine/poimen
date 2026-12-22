@@ -53,6 +53,7 @@ pub enum PaletteCommand {
     },
     OpenTasksOverlay,
     OpenMachinesOverlay,
+    Work(Vec<String>),
     Catalog(Vec<String>),
     OpenPatternsOverlay,
     RunPattern {
@@ -237,6 +238,9 @@ pub fn parse_command(raw: &str) -> Result<PaletteCommand, String> {
         }
         "tasks" | "top" | "lowmem" | "ps" => Ok(PaletteCommand::OpenTasksOverlay),
         "hosts" | "machines" | "wg" => Ok(PaletteCommand::OpenMachinesOverlay),
+        "work" => Ok(PaletteCommand::Work(
+            parts[1..].iter().map(|s| s.to_string()).collect(),
+        )),
         "catalog" => Ok(PaletteCommand::Catalog(
             parts[1..].iter().map(|s| s.to_string()).collect(),
         )),

@@ -6,6 +6,7 @@ license.workspace = true
 publish.workspace = true
 
 [dependencies]
+poimen-sdk = { path = "../sdk" }
 poimen-local = { path = "../local" }
 crossterm = "0.29.0"
 poimen-config = { path = "../config" }

@@ -746,5 +746,132 @@
         "type": "watched"
       }
     }
+  },
+  "work_answer": {
+    "invalid_request": {
+      "deadline_ms": 800000,
+      "id": 16,
+      "operation": {
+        "method": "work_answer",
+        "principal": "untrusted",
+        "question_uid": "01990402-0000-7000-8000-00000000000d",
+        "request_id": "01990402-0000-7000-8000-00000000000e",
+        "text": "Use release A",
+        "workspace": "w1"
+      }
+    },
+    "rejection": {
+      "id": 16,
+      "result": {
+        "code": "invalid_request",
+        "message": "invalid_request",
+        "type": "error"
+      }
+    },
+    "request": {
+      "deadline_ms": 800000,
+      "id": 16,
+      "operation": {
+        "method": "work_answer",
+        "question_uid": "01990402-0000-7000-8000-00000000000d",
+        "request_id": "01990402-0000-7000-8000-00000000000e",
+        "text": "Use release A",
+        "workspace": "w1"
+      }
+    },
+    "response": {
+      "id": 16,
+      "result": {
+        "generation": 1,
+        "resource_version": 8,
+        "type": "committed",
+        "uid": "01990402-0000-7000-8000-000000000003"
+      }
+    }
+  },
+  "work_ask": {
+    "invalid_request": {
+      "deadline_ms": 800000,
+      "id": 14,
+      "operation": {
+        "attempt_uid": "01990402-0000-7000-8000-00000000000c",
+        "method": "work_ask",
+        "principal": "untrusted",
+        "request_id": "01990402-0000-7000-8000-00000000000d",
+        "text": "Which baseline?"
+      }
+    },
+    "rejection": {
+      "id": 14,
+      "result": {
+        "code": "invalid_request",
+        "message": "invalid_request",
+        "type": "error"
+      }
+    },
+    "request": {
+      "deadline_ms": 800000,
+      "id": 14,
+      "operation": {
+        "attempt_uid": "01990402-0000-7000-8000-00000000000c",
+        "method": "work_ask",
+        "request_id": "01990402-0000-7000-8000-00000000000d",
+        "text": "Which baseline?"
+      }
+    },
+    "response": {
+      "id": 14,
+      "result": {
+        "generation": 1,
+        "resource_version": 7,
+        "type": "committed",
+        "uid": "01990402-0000-7000-8000-000000000003"
+      }
+    }
+  },
+  "work_question": {
+    "invalid_request": {
+      "deadline_ms": 800000,
+      "id": 15,
+      "operation": {
+        "method": "work_question",
+        "principal": "untrusted",
+        "question_uid": "01990402-0000-7000-8000-00000000000d",
+        "workspace": "w1"
+      }
+    },
+    "rejection": {
+      "id": 15,
+      "result": {
+        "code": "invalid_request",
+        "message": "invalid_request",
+        "type": "error"
+      }
+    },
+    "request": {
+      "deadline_ms": 800000,
+      "id": 15,
+      "operation": {
+        "method": "work_question",
+        "question_uid": "01990402-0000-7000-8000-00000000000d",
+        "workspace": "w1"
+      }
+    },
+    "response": {
+      "id": 15,
+      "result": {
+        "question": {
+          "answer": null,
+          "attempt_uid": "01990402-0000-7000-8000-00000000000c",
+          "node": "plan",
+          "phase": "waiting",
+          "run_uid": "01990402-0000-7000-8000-000000000003",
+          "text": "Which baseline?",
+          "uid": "01990402-0000-7000-8000-00000000000d",
+          "workspace": "w1"
+        },
+        "type": "question"
+      }
+    }
   }
 }

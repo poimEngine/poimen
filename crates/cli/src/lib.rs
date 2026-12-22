@@ -7,6 +7,7 @@ pub mod json_cli;
 mod pattern_control;
 pub mod roles_cli;
 mod validation;
+mod work;
 
 use crate::attach::run_attach;
 use crate::client::{DaemonClient, fmt_daemon_error};
@@ -71,6 +72,10 @@ COMMANDS:
   skill <list|show|create|attach|global|disable|reset|explain>
                                Manage 3-tier agent skills (project > user > built-in)
   machine <list>               List local and configured private WireGuard machines
+  work submit FILE|@NAME --workspace W --revision REV [--request-id UUIDv7] -- GOAL...
+  work list W | show/cancel/resume W RUN | wait W RUN [--timeout-ms N]
+  work ask [--request-id UUIDv7] -- QUESTION... | question W UID [--wait-ms N]
+  work answer W UID [--request-id UUIDv7] -- TEXT... | result W RUN NODE
   pattern <list|show|plan|run> Inspect flows, preview typed plans, or launch classic patterns
   pattern start FILE|@NAME --workspace W --revision REV [--request-id UUIDv7] -- GOAL...
   pattern <status|cancel|resume> W RUN
@@ -255,6 +260,14 @@ where
         "role" => roles_cli::run_role(&rest),
         "skill" => roles_cli::run_skill(&rest),
         "machine" => roles_cli::run_machine(&rest),
+        "work" => {
+            let (runtime, rest) =
+                extract_runtime_dir(runtime_override, rest).map_err(|message| CliError::Usage {
+                    json: true,
+                    message,
+                })?;
+            work::run(&runtime, &rest)
+        }
         "pattern" if rest.first().is_some_and(|s| s == "plan") => {
             roles_cli::plan_pattern(&rest[1..])
         }
