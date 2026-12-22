@@ -1,6 +1,6 @@
 # Manual de uso de Poimen (`poimEngine`)
 
-> **Documento vivo:** este manual describe cómo compilar, configurar y usar **Poimen** (motor persistente de terminal + TUI + CLI JSON para agentes de código). Se mantiene sincronizado en **GitHub** (`poimEngine/poimen/docs/manual/README.md`) y en **Obsidian** (`poimen-vault/wiki/concepts/Manual de uso de Poimen.md`) y se actualiza con cada nuevo issue o funcionalidad mergeada.
+> Para empezar, abre la [Wiki de Poimen](https://github.com/poimEngine/poimen/wiki). Encontrarás una [primera sesión guiada](https://github.com/poimEngine/poimen/wiki/Primera-sesion), los [atajos de la TUI](https://github.com/poimEngine/poimen/wiki/Atajos) y [ejemplos de la CLI](https://github.com/poimEngine/poimen/wiki/Comandos). Este manual incluye además las comprobaciones técnicas del motor local.
 
 ---
 
