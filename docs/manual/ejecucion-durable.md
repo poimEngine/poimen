@@ -2,6 +2,7 @@
 
 El escritor del daemon ofrece `ResourceCommand::Execution` para controladores de confianza. El [SDK de control v2](../protocol/schema/README.md) permite al operador local registrar un plan y solicitar una cancelación. Las sesiones de la CLI y la TUI conservan sus comandos v1. El modelo registra decisiones y referencias de salida. El controlador que inicia procesos y el que comprueba el contenido de cada artefacto son responsabilidades separadas.
 
+Para convertir un flujo JSON o TOML en un plan, consulta la [previsualización y el controlador de patrones](../formats/flow.md#previsualizar-con-la-cli). La previsualización deja intacto el estado del daemon.\n
 ## Crear y seguir una ejecución
 
 1. Genera UUIDv7 para la petición, la tarea, la ejecución, cada nodo y cada dependencia. Conserva todos los identificadores al reintentar. Define el objetivo, la revisión de entrada y el formato de salida de cada nodo. Una dependencia une `node_uid` con el productor obligatorio `requires`. Se rechazan nodos ausentes, aristas repetidas y ciclos.

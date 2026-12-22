@@ -1,6 +1,7 @@
 //! Materialize a local execution inside the same transaction as the caller's
 //! durable receipt. The Run is the concurrency boundary and is written last.
-use super::{ResourceError, now_ms, resources};
+use super::{ResourceError, Store, now_ms, resources};
+use crate::controllers::patterns::Frozen;
 use poimen_domain::{
     lifecycle::{Action, Body, Command, Execution, Fault, Record},
     resource::{Mutation, Rejection, Resource, Spec, Status, Transition},
@@ -111,6 +112,7 @@ fn project(
     workspace: WorkspaceId,
     prior: Option<&Resource>,
     now: i64,
+    pattern: Option<&Frozen>,
 ) -> Outcome<Resource> {
     let record = run.records.get(&uid).ok_or_else(invalid)?;
     let mut row = if let Some(row) = prior {
@@ -122,7 +124,12 @@ fn project(
             task_uid: run.task_uid,
             body: record.body.clone(),
         };
-        let spec = serde_json::from_value(serde_json::to_value(&member)?)?;
+        let mut spec: Spec = serde_json::from_value(serde_json::to_value(&member)?)?;
+        if uid == run.run_uid
+            && let Some(pattern) = pattern
+        {
+            spec.insert("pattern".to_owned(), serde_json::to_value(pattern)?);
+        }
         let name = match &record.body {
             Body::Task { goal, .. } => goal.as_str(),
             Body::Node(node) => node.name.as_str(),
@@ -179,6 +186,7 @@ pub(super) fn apply(
     owner: &MachineId,
     workspace: WorkspaceId,
     command: Command,
+    pattern: Option<&Frozen>,
 ) -> Outcome<Resource> {
     let (run, old) = match command {
         Command::Create(plan) => (
@@ -234,7 +242,7 @@ pub(super) fn apply(
             deleted
         } else {
             let prior = old.get(&uid);
-            let row = project(&run, uid, owner, workspace, prior, now)?;
+            let row = project(&run, uid, owner, workspace, prior, now, pattern)?;
             match prior {
                 Some(previous) if previous.resource_version != row.resource_version => {
                     resources::write(tx, &row, previous.resource_version, Transition::Modified)?
@@ -249,4 +257,24 @@ pub(super) fn apply(
         }
     }
     Err(invalid())
+}
+
+impl Store {
+    pub(crate) fn pattern_state(
+        &mut self,
+        owner: &MachineId,
+        workspace: WorkspaceId,
+        run_uid: Uuid,
+        version: u64,
+    ) -> Outcome<(Execution, Frozen)> {
+        let tx = self.conn.transaction()?;
+        let (run, mut rows) = read_run(&tx, owner, workspace, run_uid, version, false)?;
+        let value = rows
+            .get_mut(&run_uid)
+            .and_then(|row| row.spec.remove("pattern"))
+            .ok_or_else(invalid)?;
+        let frozen = serde_json::from_value(value)?;
+        tx.commit()?;
+        Ok((run, frozen))
+    }
 }

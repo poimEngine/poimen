@@ -43,9 +43,9 @@ fn every_input_needs_one_distinct_compatible_producer() {
     a.edges.push(last);
     assert!(a.validate().unwrap_err().contains("already connected"));
     a.edges.pop();
-    a.nodes[2].output = "patch/v1".into();
+    a.nodes[2].output = "text".into();
     assert!(a.validate().unwrap_err().contains("incompatible"));
-    a.nodes[3].inputs[1].format = "patch/v1".into();
+    a.nodes[3].inputs[1].format = "text".into();
     a.edges[3].from = "patch".into();
     assert!(a.validate().unwrap_err().contains("duplicate dependency"));
 }
@@ -55,7 +55,7 @@ fn cycles_unsupported_versions_oversized_and_executable_fields_are_refused() {
     let mut a = review();
     a.nodes[0].inputs.push(Input {
         name: "back".into(),
-        format: "review/v1".into(),
+        format: "json".into(),
     });
     a.edges.push(Edge {
         from: "review".into(),

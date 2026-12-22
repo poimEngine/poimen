@@ -158,10 +158,43 @@ pub fn run_machine(args: &[String]) -> Result<(), CliError> {
     Ok(())
 }
 
+pub fn plan_pattern(args: &[String]) -> Result<(), CliError> {
+    const USAGE: &str = "usage: poimen pattern plan FILE --revision REV -- GOAL...";
+    let [path, flag, revision, end, words @ ..] = args else {
+        return Err(usage(USAGE));
+    };
+    let goal = words.join(" ");
+    if flag != "--revision" || end != "--" || revision.trim().is_empty() || goal.trim().is_empty() {
+        return Err(usage(USAGE));
+    }
+    let flow = poimen_config::patterns::load(Path::new(path))
+        .map_err(|e| runtime_err("invalid_flow", e))?;
+    let config = load_env()?.config;
+    let compiled = poimen_daemon::controllers::patterns::CompiledPattern::compile(
+        flow, &config, revision, &goal,
+    )
+    .map_err(|e| runtime_err("invalid_pattern", e))?;
+    let blocked: BTreeSet<_> = compiled
+        .plan()
+        .dependencies
+        .iter()
+        .map(|d| d.node_uid)
+        .collect();
+    let ready: Vec<_> = compiled
+        .plan()
+        .nodes
+        .iter()
+        .filter(|n| !blocked.contains(&n.uid))
+        .map(|n| n.name.as_str())
+        .collect();
+    print_json(&json!({"ok":true,"preview":true,"ready":ready,"compiled":compiled}));
+    Ok(())
+}
+
 pub fn run_pattern(runtime_dir: &Path, args: &[String]) -> Result<(), CliError> {
     let Some(sub) = args.first().map(String::as_str) else {
         return Err(usage(
-            "usage: poimen pattern <list|show|run> [NAME] [TASK...]",
+            "usage: poimen pattern <list|show|plan|run> [NAME] [TASK...]",
         ));
     };
     let env = load_env()?;

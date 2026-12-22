@@ -9,6 +9,10 @@ use uuid::{Uuid, Variant};
 
 #[derive(Debug, Clone, Serialize)]
 pub enum ResourceCommand {
+    RegisterPattern {
+        workspace: String,
+        compiled: Box<crate::controllers::patterns::CompiledPattern>,
+    },
     Execution {
         workspace: String,
         command: poimen_domain::lifecycle::Command,
@@ -111,12 +115,31 @@ fn stage(
     }
 
     let (row, changed) = match command {
+        ResourceCommand::RegisterPattern {
+            workspace,
+            compiled,
+        } => {
+            let workspace = workspace
+                .parse()
+                .map_err(|_| ResourceError::Rejected(Rejection::Invalid))?;
+            let (plan, frozen) = compiled.into_parts();
+            (
+                super::lifecycle::apply(
+                    tx,
+                    authority,
+                    workspace,
+                    poimen_domain::lifecycle::Command::Create(plan),
+                    Some(&frozen),
+                )?,
+                true,
+            )
+        }
         ResourceCommand::Execution { workspace, command } => {
             let workspace = workspace
                 .parse()
                 .map_err(|_| ResourceError::Rejected(Rejection::Invalid))?;
             (
-                super::lifecycle::apply(tx, authority, workspace, command)?,
+                super::lifecycle::apply(tx, authority, workspace, command, None)?,
                 true,
             )
         }

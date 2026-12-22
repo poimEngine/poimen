@@ -66,6 +66,13 @@ pub enum Action {
         node_uid: Uuid,
         attempt_uid: Uuid,
     },
+    /// Reserve a follow-up question before dispatch. The caller supplies
+    /// a reference to the unresolved evidence, never its raw contents.
+    Consult {
+        uid: Uuid,
+        attempt_uid: Uuid,
+        evidence_ref: String,
+    },
     /// The attempt exited unsuccessfully. A retry requires a fresh UID.
     AttemptFailed {
         attempt_uid: Uuid,
@@ -120,6 +127,12 @@ pub enum Body {
     Attempt {
         node_uid: Uuid,
     },
+    Consultation {
+        node_uid: Uuid,
+        attempt_uid: Uuid,
+        round: u8,
+        evidence_ref: String,
+    },
     Result(Evidence),
 }
 
@@ -132,6 +145,7 @@ impl Body {
             Self::Dependency(_) => "Dependency",
             Self::Attempt { .. } => "Attempt",
             Self::Result(_) => "Result",
+            Self::Consultation { .. } => "Consultation",
         }
     }
 }
@@ -410,6 +424,43 @@ impl Execution {
                 self.insert(attempt_uid, Body::Attempt { node_uid }, Working, "started")?;
                 self.set(node_uid, Working, "started")?;
                 None
+            }
+            Action::Consult {
+                uid,
+                attempt_uid,
+                evidence_ref,
+            } if phase == Working => {
+                let node_uid = self.attempt(attempt_uid, Working)?;
+                if crate::bus::validate_request_id(&evidence_ref).is_err() {
+                    return Err(Fault::InvalidEvidence);
+                }
+                // Follow the logical node across restarts and replacement
+                // attempts. An ordinary process retry consumes no round.
+                let used = self
+                    .records
+                    .values()
+                    .filter(|r| {
+                        matches!(
+                            r.body, Body::Consultation {node_uid:id,..} if id==node_uid
+                        )
+                    })
+                    .count();
+                if used >= 3 {
+                    return Err(Fault::InvalidTransition);
+                }
+                let round = used as u8 + 1;
+                self.insert(
+                    uid,
+                    Body::Consultation {
+                        node_uid,
+                        attempt_uid,
+                        round,
+                        evidence_ref,
+                    },
+                    Retained,
+                    "consultation_requested",
+                )?;
+                (round == 3).then_some((Waiting, "consultation_limit"))
             }
             Action::AttemptFailed { attempt_uid } if live => {
                 let node = self.attempt(attempt_uid, Working)?;
