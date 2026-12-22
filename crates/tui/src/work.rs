@@ -73,12 +73,21 @@ fn clean(text: &str) -> String {
         .collect()
 }
 fn wrapped(text: &str) -> Vec<String> {
-    clean(text)
-        .chars()
-        .collect::<Vec<_>>()
-        .chunks(60)
-        .map(|part| part.iter().collect())
-        .collect()
+    let mut out = Vec::new();
+    for line in text.split('\n') {
+        let safe: Vec<char> = clean(line.trim_end_matches('\r')).chars().collect();
+        if safe.is_empty() {
+            out.push(String::new());
+            continue;
+        }
+        for part in safe.chunks(60) {
+            out.push(part.iter().collect());
+        }
+    }
+    if out.is_empty() {
+        out.push(String::new());
+    }
+    out
 }
 
 fn rows(
@@ -105,7 +114,13 @@ fn rows(
         );
         add(Item::Run, format!("Goal [{}]  {}", run.revision, run.goal));
         for &id in &run.pending {
-            let q = question(client, ws, id, until)?;
+            let q = match question(client, ws, id, until) {
+                Ok(q) => q,
+                Err(poimen_sdk::ControlError::Rejected { code, .. }) if code == "not_found" => {
+                    continue;
+                }
+                Err(e) => return Err(e),
+            };
             if q.phase == "waiting" {
                 add(Item::Question(id), format!("? {}  {}", q.node, q.text));
             }
@@ -135,7 +150,7 @@ fn rows(
     Ok(rows)
 }
 
-fn send(client: &mut ControlClient, op: Operation) -> Update {
+fn send(client: &mut ControlClient, op: Operation) -> (Update, bool) {
     let label = match &op {
         Operation::WorkAnswer { .. } => "Answer saved",
         Operation::Cancel { .. } => "Cancellation requested",
@@ -143,7 +158,7 @@ fn send(client: &mut ControlClient, op: Operation) -> Update {
         _ => "Started",
     };
     match client.call_until(op, deadline()) {
-        Ok(Reply::Committed { uid, .. }) => Update::Notice(format!("{label}  {uid}")),
+        Ok(Reply::Committed { uid, .. }) => (Update::Notice(format!("{label}  {uid}")), false),
         Ok(Reply::PatternValue {
             node,
             format,
@@ -154,7 +169,7 @@ fn send(client: &mut ControlClient, op: Operation) -> Update {
             let mut lines = wrapped(&format!("Result  {node}  {format}"));
             lines.extend(wrapped(&payload));
             lines.extend(wrapped(&format!("SHA-256  {sha256}")));
-            Update::Detail(lines)
+            (Update::Detail(lines), false)
         }
         Ok(Reply::Question { question: q }) => {
             let mut lines = wrapped(&format!("{}  {}", q.node, q.text));
@@ -162,10 +177,13 @@ fn send(client: &mut ControlClient, op: Operation) -> Update {
                 "Answer  {}",
                 q.answer.unwrap_or_default()
             )));
-            Update::Detail(lines)
+            (Update::Detail(lines), false)
         }
-        Ok(_) => Update::Notice("Unexpected reply".into()),
-        Err(e) => Update::Notice(format!("Operation failed  {e}")),
+        Ok(_) => (Update::Notice("Unexpected reply".into()), false),
+        Err(e) => {
+            let reconnect = !matches!(e, poimen_sdk::ControlError::Rejected { .. });
+            (Update::Notice(format!("Operation failed  {e}")), reconnect)
+        }
     }
 }
 
@@ -176,27 +194,61 @@ fn follow(
     updates: &SyncSender<Update>,
 ) -> Result<(), poimen_sdk::ControlError> {
     let mut client = ControlClient::connect_until(&socket, deadline())?;
+    let mut failures: u8 = 0;
     loop {
-        let mut snapshot = Snapshot::list(&mut client, ws, None, deadline())?;
-        if updates
-            .send(Update::Rows(rows(&mut client, ws, &snapshot)?))
-            .is_err()
-        {
+        let mut snapshot = match Snapshot::list(&mut client, ws, None, deadline()) {
+            Ok(s) => s,
+            Err(e) if !matches!(e, poimen_sdk::ControlError::Rejected { .. }) && failures < 3 => {
+                failures += 1;
+                std::thread::sleep(Duration::from_millis(150 * u64::from(failures)));
+                client = ControlClient::connect_until(&socket, deadline())?;
+                continue;
+            }
+            Err(e) => return Err(e),
+        };
+        let list = match rows(&mut client, ws, &snapshot) {
+            Ok(r) => {
+                failures = 0;
+                r
+            }
+            Err(e) if !matches!(e, poimen_sdk::ControlError::Rejected { .. }) && failures < 3 => {
+                failures += 1;
+                std::thread::sleep(Duration::from_millis(150 * u64::from(failures)));
+                client = ControlClient::connect_until(&socket, deadline())?;
+                continue;
+            }
+            Err(e) => return Err(e),
+        };
+        if updates.send(Update::Rows(list)).is_err() {
             return Ok(());
         }
         loop {
             match requests.try_recv() {
                 Ok(operation) => {
-                    if updates.send(send(&mut client, operation)).is_err() {
+                    let (update, reconnect) = send(&mut client, operation);
+                    if updates.send(update).is_err() {
                         return Ok(());
+                    }
+                    if reconnect {
+                        client = ControlClient::connect_until(&socket, deadline())?;
                     }
                     break;
                 }
                 Err(TryRecvError::Disconnected) => return Ok(()),
                 Err(TryRecvError::Empty) => {}
             }
-            if snapshot.changed(&mut client, None, Uuid::now_v7(), 180)? {
-                break;
+            match snapshot.changed(&mut client, None, Uuid::now_v7(), 180) {
+                Ok(true) => break,
+                Ok(false) => {}
+                Err(e)
+                    if !matches!(e, poimen_sdk::ControlError::Rejected { .. }) && failures < 3 =>
+                {
+                    failures += 1;
+                    std::thread::sleep(Duration::from_millis(150 * u64::from(failures)));
+                    client = ControlClient::connect_until(&socket, deadline())?;
+                    break;
+                }
+                Err(e) => return Err(e),
             }
         }
     }
@@ -206,6 +258,7 @@ impl Console {
     pub(crate) fn open(
         runtime: &Path,
         active: Option<WorkspaceId>,
+        active_cwd: Option<PathBuf>,
         config: &poimen_config::Config,
         args: &[String],
         view: &mut Display,
@@ -227,8 +280,13 @@ impl Console {
             [cmd, file, rev, words @ ..] if cmd == "submit" && !words.is_empty() => {
                 let flow = poimen_config::catalog::load_reference(file)?;
                 let goal = words.join(" ");
-                let cwd = std::env::current_dir()
-                    .map_err(|e| e.to_string())?
+                let base_dir = match active_cwd {
+                    Some(dir) if dir.is_dir() => dir,
+                    _ => std::env::current_dir().map_err(|e| e.to_string())?,
+                };
+                let cwd = base_dir
+                    .canonicalize()
+                    .unwrap_or(base_dir)
                     .into_os_string()
                     .into_string()
                     .map_err(|_| "invalid directory")?;
@@ -326,9 +384,13 @@ impl Console {
                         let old = self.rows.get(*selected).filter(|_| !new_question);
                         *selected = old
                             .and_then(|r| {
-                                rows.iter().position(|v| {
-                                    v.uid == r.uid && v.item == r.item && v.text == r.text
-                                })
+                                rows.iter()
+                                    .position(|v| {
+                                        v.uid == r.uid && v.item == r.item && v.text == r.text
+                                    })
+                                    .or_else(|| {
+                                        rows.iter().position(|v| v.uid == r.uid && v.item == r.item)
+                                    })
                             })
                             .or_else(|| {
                                 rows.iter()
@@ -378,10 +440,13 @@ impl Console {
     /// Returns true only when the operator closes the whole view.
     pub(crate) fn key(&mut self, key: KeyEvent, view: &mut Display, index: &mut usize) -> bool {
         let code = key.code;
+        if matches!(self.mode, Mode::Sending) {
+            return false;
+        }
         if code == KeyCode::Esc {
             if matches!(
                 self.mode,
-                Mode::Browse | Mode::Sending | Mode::Confirm(Operation::PatternStart { .. })
+                Mode::Browse | Mode::Confirm(Operation::PatternStart { .. })
             ) {
                 return true;
             }
@@ -392,6 +457,12 @@ impl Console {
         }
         if let Mode::Compose(uid, text) = &mut self.mode {
             match code {
+                KeyCode::Char('c') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                    self.mode = Mode::Browse;
+                    self.browse(view);
+                    *index = 0;
+                    return false;
+                }
                 KeyCode::Enter if !text.trim().is_empty() => {
                     let op = Operation::WorkAnswer {
                         workspace: view.workspace.clone(),
@@ -406,7 +477,13 @@ impl Console {
                     text.pop();
                 }
                 KeyCode::Char('u') if key.modifiers.contains(KeyModifiers::CONTROL) => text.clear(),
-                KeyCode::Char(c) if !c.is_control() && text.len() + c.len_utf8() <= 8192 => {
+                KeyCode::Char(c)
+                    if !key
+                        .modifiers
+                        .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
+                        && !c.is_control()
+                        && text.len() + c.len_utf8() <= 8192 =>
+                {
                     text.push(c)
                 }
                 _ => {}
@@ -425,7 +502,25 @@ impl Console {
                     self.submit(view, op);
                 }
             }
-            KeyCode::Char('q') => return true,
+            KeyCode::Char('n') if matches!(self.mode, Mode::Confirm(_)) => {
+                if matches!(self.mode, Mode::Confirm(Operation::PatternStart { .. })) {
+                    return true;
+                }
+                self.mode = Mode::Browse;
+                self.browse(view);
+                *index = 0;
+            }
+            KeyCode::Char('q') => {
+                if matches!(
+                    self.mode,
+                    Mode::Browse | Mode::Confirm(Operation::PatternStart { .. })
+                ) {
+                    return true;
+                }
+                self.mode = Mode::Browse;
+                self.browse(view);
+                *index = 0;
+            }
             _ if !matches!(self.mode, Mode::Browse) => {}
             _ => {
                 let Some(row) = self.rows.get(*index) else {
@@ -482,5 +577,81 @@ impl Console {
             }
         }
         false
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn test_console(mode: Mode) -> Console {
+        let (queue, _rx) = mpsc::sync_channel(1);
+        let (_tx, updates) = mpsc::sync_channel(1);
+        Console {
+            queue,
+            updates,
+            rows: Vec::new(),
+            mode,
+            note: String::new(),
+        }
+    }
+
+    #[test]
+    fn wrapped_preserves_newlines_empty_lines_and_strips_bidi() {
+        assert_eq!(wrapped("a\n\nb\u{202e}c"), vec!["a", "", "b c"]);
+        assert_eq!(wrapped(""), vec![""]);
+    }
+
+    #[test]
+    fn composer_ignores_ctrl_alt_chars_and_cancels_on_ctrl_c() {
+        let mut c = test_console(Mode::Compose(Uuid::now_v7(), "hi".into()));
+        let mut view = Display::default();
+        let mut idx = 0;
+        assert!(!c.key(
+            KeyEvent::new(KeyCode::Char('a'), KeyModifiers::CONTROL),
+            &mut view,
+            &mut idx
+        ));
+        assert!(matches!(&c.mode, Mode::Compose(_, t) if t == "hi"));
+        assert!(!c.key(
+            KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL),
+            &mut view,
+            &mut idx
+        ));
+        assert!(matches!(c.mode, Mode::Browse));
+    }
+
+    #[test]
+    fn detail_q_returns_to_browse_and_sending_blocks_esc() {
+        let mut view = Display::default();
+        let mut idx = 0;
+        let mut detail = test_console(Mode::Detail);
+        assert!(!detail.key(
+            KeyEvent::new(KeyCode::Char('q'), KeyModifiers::NONE),
+            &mut view,
+            &mut idx
+        ));
+        assert!(matches!(detail.mode, Mode::Browse));
+
+        let mut sending = test_console(Mode::Sending);
+        assert!(!sending.key(
+            KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE),
+            &mut view,
+            &mut idx
+        ));
+        assert!(matches!(sending.mode, Mode::Sending));
+
+        let mut confirm = test_console(Mode::Confirm(Operation::Cancel {
+            workspace: "w1".into(),
+            run_uid: Uuid::now_v7(),
+            request_id: Uuid::now_v7(),
+            expected_version: 1,
+        }));
+        assert!(!confirm.key(
+            KeyEvent::new(KeyCode::Char('n'), KeyModifiers::NONE),
+            &mut view,
+            &mut idx
+        ));
+        assert!(matches!(confirm.mode, Mode::Browse));
     }
 }

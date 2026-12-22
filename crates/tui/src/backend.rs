@@ -771,6 +771,55 @@ fn focus_session_anywhere(
     }
 }
 
+fn active_workspace_cwd(state: &ViewState) -> Option<PathBuf> {
+    #[cfg(target_os = "linux")]
+    {
+        let focused = state.panes.focused();
+        let pid = focused
+            .and_then(|sid| state.sessions.iter().find(|s| s.id == sid))
+            .and_then(|s| s.child_pid)
+            .or_else(|| {
+                state
+                    .sessions
+                    .iter()
+                    .find(|s| s.workspace == state.active_workspace && s.child_pid.is_some())
+                    .and_then(|s| s.child_pid)
+            })?;
+        std::fs::read_link(format!("/proc/{pid}/cwd"))
+            .ok()
+            .filter(|p| p.is_dir())
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = state;
+        None
+    }
+}
+
+fn format_catalog_lines(rows: &[String]) -> Vec<String> {
+    let mut out = Vec::new();
+    for row in rows {
+        for line in row.split('\n') {
+            let safe: Vec<char> = line
+                .trim_end_matches('\r')
+                .chars()
+                .filter(|c| {
+                    !c.is_control()
+                        && !matches!(*c, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
+                })
+                .collect();
+            if safe.is_empty() {
+                out.push(String::new());
+                continue;
+            }
+            for part in safe.chunks(54) {
+                out.push(part.iter().collect());
+            }
+        }
+    }
+    out
+}
+
 fn catalog_command(
     root: &Path,
     args: &[String],
@@ -1215,7 +1264,7 @@ pub fn run_tui(runtime_dir: &Path, poimen_exe: &Path, ascii_only: bool) -> Resul
                                             router.focus = FocusMode::Pty;
                                         }
                                         Err(e) => {
-                                            state.catalog_lines = vec![e];
+                                            state.catalog_lines = format_catalog_lines(&[e]);
                                             state.overlay_selected = 0;
                                         }
                                     }
@@ -1925,9 +1974,11 @@ pub fn run_tui(runtime_dir: &Path, poimen_exe: &Path, ascii_only: bool) -> Resul
                         Ok(PaletteCommand::OpenTasksOverlay) => Action::OpenTasksOverlay,
                         Ok(PaletteCommand::OpenMachinesOverlay) => Action::OpenMachinesOverlay,
                         Ok(PaletteCommand::Work(args)) => {
+                            let active_cwd = active_workspace_cwd(&state);
                             match crate::work::Console::open(
                                 &runtime_dir,
                                 state.active_workspace,
+                                active_cwd,
                                 &active_cfg,
                                 &args,
                                 &mut state.work,
@@ -1963,17 +2014,7 @@ pub fn run_tui(runtime_dir: &Path, poimen_exe: &Path, ascii_only: bool) -> Resul
                                 }
                                 Err(e) => vec![e],
                             };
-                            state.catalog_lines = rows
-                                .iter()
-                                .flat_map(|row| row.lines())
-                                .flat_map(|line| {
-                                    let safe: Vec<_> =
-                                        line.chars().filter(|c| !c.is_control()).collect();
-                                    safe.chunks(54)
-                                        .map(|part| part.iter().collect::<String>())
-                                        .collect::<Vec<_>>()
-                                })
-                                .collect();
+                            state.catalog_lines = format_catalog_lines(&rows);
                             Action::None
                         }
                         Ok(PaletteCommand::OpenPatternsOverlay) => Action::OpenPatternsOverlay,

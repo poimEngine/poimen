@@ -13,7 +13,7 @@ use std::{
 use uuid::Uuid;
 
 fn usage() -> CliError {
-    CliError::Usage{json:true,message:"usage: poimen pattern start FILE --workspace W --revision REV [--request-id UUIDv7] -- GOAL... | status/cancel/resume W RUN | output W RUN NODE | submit | consult REF [--request-id UUIDv7]".into()}
+    CliError::Usage{json:true,message:"usage: poimen pattern start FILE --workspace W --revision REV [--request-id UUIDv7] -- GOAL... | status W RUN | cancel/resume W RUN [--request-id UUIDv7] | output W RUN NODE | submit | consult REF [--request-id UUIDv7]".into()}
 }
 fn input(message: impl ToString) -> CliError {
     CliError::JsonRuntime {
@@ -67,38 +67,75 @@ pub(crate) fn simulate(runtime: &Path) -> Result<(), CliError> {
 
 pub(crate) fn run(runtime: &Path, args: &[String]) -> Result<(), CliError> {
     let op = match args {
-        [cmd, file, w, workspace, r, revision, tail @ ..]
-            if cmd == "start" && w == "--workspace" && r == "--revision" =>
-        {
-            let split = tail.iter().position(|v| v == "--").ok_or_else(usage)?;
-            let goal = tail[split + 1..].join(" ");
+        [cmd, file, rest @ ..] if cmd == "start" => {
+            let split = rest.iter().position(|v| v == "--").ok_or_else(usage)?;
+            let goal = rest[split + 1..].join(" ");
             if goal.trim().is_empty() {
                 return Err(usage());
             }
+            let flags = &rest[..split];
+            let mut workspace: Option<String> = None;
+            let mut revision: Option<String> = None;
+            let mut req_args: Vec<String> = Vec::new();
+            let mut idx = 0;
+            while idx < flags.len() {
+                let flag = flags[idx].as_str();
+                if idx + 1 >= flags.len() {
+                    return Err(usage());
+                }
+                let val = &flags[idx + 1];
+                match flag {
+                    "--workspace" if workspace.is_none() => workspace = Some(val.clone()),
+                    "--revision" if revision.is_none() => revision = Some(val.clone()),
+                    "--request-id" if req_args.is_empty() => {
+                        req_args.push(flags[idx].clone());
+                        req_args.push(val.clone());
+                    }
+                    _ => return Err(usage()),
+                }
+                idx += 2;
+            }
+            let (Some(workspace), Some(revision)) = (workspace, revision) else {
+                return Err(usage());
+            };
             let cwd = std::env::current_dir()
                 .map_err(input)?
                 .into_os_string()
                 .into_string()
                 .map_err(|_| input("invalid cwd"))?;
             Operation::PatternStart {
-                request_id: request(&tail[..split])?,
-                workspace: workspace.clone(),
+                request_id: request(&req_args)?,
+                workspace,
                 cwd,
                 flow: poimen_config::catalog::load_reference(file).map_err(input)?,
-                input_revision: revision.clone(),
+                input_revision: revision,
                 goal,
             }
         }
-        [cmd, workspace, uid] if matches!(cmd.as_str(), "status" | "cancel" | "resume") => {
+        [cmd, workspace, uid, rest @ ..]
+            if (cmd == "status" && rest.is_empty())
+                || matches!(cmd.as_str(), "cancel" | "resume") =>
+        {
             let run_uid = uid.parse().map_err(|_| usage())?;
+            let request_id = if cmd == "status" {
+                Uuid::now_v7()
+            } else {
+                request(rest)?
+            };
             let workspace = workspace.clone();
-            let reply = call(
-                runtime,
-                Operation::GetResource {
-                    workspace: workspace.clone(),
-                    uid: run_uid,
-                },
-            )?;
+            let deadline = Instant::now() + Duration::from_secs(30);
+            let mut client =
+                ControlClient::connect_until(&poimen_daemon::socket_path(runtime), deadline)
+                    .map_err(control_error)?;
+            let reply = client
+                .call_until(
+                    Operation::GetResource {
+                        workspace: workspace.clone(),
+                        uid: run_uid,
+                    },
+                    deadline,
+                )
+                .map_err(control_error)?;
             let Reply::Resource { resource } = reply else {
                 return Err(usage());
             };
@@ -114,21 +151,24 @@ pub(crate) fn run(runtime: &Path, args: &[String]) -> Result<(), CliError> {
                 );
                 return Ok(());
             }
-            if cmd == "cancel" {
+            let op = if cmd == "cancel" {
                 Operation::Cancel {
                     workspace,
                     run_uid,
-                    request_id: Uuid::now_v7(),
+                    request_id,
                     expected_version,
                 }
             } else {
                 Operation::PatternResume {
                     workspace,
                     run_uid,
-                    request_id: Uuid::now_v7(),
+                    request_id,
                     expected_version,
                 }
-            }
+            };
+            let reply = client.call_until(op, deadline).map_err(control_error)?;
+            println!("{}", serde_json::to_string(&reply).map_err(input)?);
+            return Ok(());
         }
         [cmd, workspace, id, node] if cmd == "output" => Operation::PatternOutput {
             workspace: workspace.clone(),
