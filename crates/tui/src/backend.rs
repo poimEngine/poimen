@@ -136,6 +136,7 @@ fn spawn_daemon_detached(poimen_exe: &Path, runtime_dir: &Path) -> Result<(), St
 
 enum HolderSignal {
     Dirty,
+    Disconnected,
     Exited,
 }
 
@@ -170,21 +171,26 @@ impl ActiveHolder {
 
         let mut sub_read = UnixStream::connect(&sock_path)
             .map_err(|e| format!("cannot subscribe to holder {session}: {e}"))?;
+        sub_read
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .map_err(|e| e.to_string())?;
         holder_hello(&mut sub_read, session)?;
-        write_request(
+        match holder_call(
             &mut sub_read,
-            &HolderRequest {
-                id: 2,
-                body: HolderRequestBody::Subscribe { from: None },
-            },
-        )
-        .map_err(|e| format!("subscribe write failed: {e:?}"))?;
-        let _ = read_frame::<_, HolderResponse>(&mut sub_read);
+            2,
+            HolderRequestBody::Subscribe { from: None },
+        )? {
+            HolderResponseBody::Snapshot { .. } => {}
+            HolderResponseBody::Error { message, .. } => return Err(message),
+            _ => return Err("missing initial holder snapshot".to_string()),
+        }
+        sub_read.set_read_timeout(None).map_err(|e| e.to_string())?;
 
         let sub_socket = sub_read
             .try_clone()
             .map_err(|e| format!("clone subscribe socket: {e}"))?;
-        let (tx, rx) = mpsc::channel();
+        // One pending repaint covers every output chunk up to the next Screen.
+        let (tx, rx) = mpsc::sync_channel(1);
         thread::spawn(move || {
             loop {
                 match read_frame::<_, HolderResponse>(&mut sub_read) {
@@ -192,7 +198,9 @@ impl ActiveHolder {
                         body: HolderResponseBody::Output { .. },
                         ..
                     }) => {
-                        if tx.send(HolderSignal::Dirty).is_err() {
+                        if let Err(mpsc::TrySendError::Disconnected(_)) =
+                            tx.try_send(HolderSignal::Dirty)
+                        {
                             break;
                         }
                     }
@@ -205,7 +213,7 @@ impl ActiveHolder {
                     }
                     Ok(_) => {}
                     Err(_) => {
-                        let _ = tx.send(HolderSignal::Exited);
+                        let _ = tx.send(HolderSignal::Disconnected);
                         break;
                     }
                 }
@@ -896,17 +904,36 @@ pub fn run_tui(runtime_dir: &Path, poimen_exe: &Path, ascii_only: bool) -> Resul
 
         // Drain holder dirty/exit signals across ALL visible panes so unfocused splits stay live.
         let mut exited_sessions = Vec::new();
-        for (&sid, h) in &holders {
-            while let Ok(sig) = h.signals.try_recv() {
+        let mut reconnect = Vec::new();
+        for (&sid, h) in &mut holders {
+            if let Ok(sig) = h.signals.try_recv() {
                 match sig {
                     HolderSignal::Dirty => {
                         dirty_panes.insert(sid);
+                    }
+                    HolderSignal::Disconnected => {
+                        let id = h.next_req_id;
+                        h.next_req_id += 1;
+                        // A slow output stream can be closed while the child is
+                        // still running. Reattach on the next loop and redraw.
+                        match holder_call(&mut h.ctrl, id, HolderRequestBody::Status) {
+                            Ok(HolderResponseBody::Status { status }) if status.exit.is_none() => {
+                                reconnect.push(sid)
+                            }
+                            _ => exited_sessions.push(sid),
+                        }
                     }
                     HolderSignal::Exited => {
                         exited_sessions.push(sid);
                     }
                 }
             }
+        }
+        for sid in reconnect {
+            holders.remove(&sid);
+            dirty_panes.remove(&sid);
+            let _ = daemon.call(RequestBody::Detach { session: sid });
+            needs_draw = true;
         }
         if !exited_sessions.is_empty() {
             for sid in exited_sessions {

@@ -58,6 +58,29 @@ impl BoundedOutputQueue {
         }
     }
 
+    /// Stream consumers need a contiguous offset range. Pack small reads
+    /// into the last block and refuse overflow without discarding a prefix.
+    pub(crate) fn try_append(&mut self, data: &[u8]) -> bool {
+        let room = self.blocks.back().map_or(0, |b| self.block_bytes - b.len());
+        let tail = room.min(data.len());
+        let needed = (data.len() - tail).div_ceil(self.block_bytes);
+        if needed > self.max_blocks - self.blocks.len() {
+            return false;
+        }
+        if let Some(last) = self.blocks.back_mut() {
+            if last.len() + tail > last.capacity() {
+                let target = (last.capacity() * 2)
+                    .max(last.len() + tail)
+                    .min(self.block_bytes);
+                last.reserve_exact(target - last.len());
+            }
+            last.extend_from_slice(&data[..tail]);
+            self.queued_bytes += tail;
+        }
+        self.push(&data[tail..]);
+        true
+    }
+
     pub fn pop_block(&mut self) -> Option<Vec<u8>> {
         let block = self.blocks.pop_front()?;
         self.queued_bytes = self.queued_bytes.saturating_sub(block.len());
@@ -167,4 +190,39 @@ impl<K: Ord + Copy> FairOutputDrainer<K> {
         }
         drained
     }
+}
+
+#[test]
+fn contiguous_backlog_never_evicts_or_exceeds_its_budget() {
+    let mut q = BoundedOutputQueue::new(2, 4);
+    for b in 0..8 {
+        assert!(q.try_append(&[b]));
+    }
+    assert!(!q.try_append(&[9]));
+    assert_eq!(
+        (q.queued_bytes(), q.block_len(), q.dropped_bytes()),
+        (8, 2, 0)
+    );
+    assert_eq!(q.pop_block().unwrap(), [0, 1, 2, 3]);
+    assert!(q.try_append(&[8, 9]));
+    assert_eq!(q.pop_block().unwrap(), [4, 5, 6, 7]);
+    assert_eq!(q.pop_block().unwrap(), [8, 9]);
+}
+
+#[test]
+fn subscriber_backlog_stays_bounded_under_sustained_pressure() {
+    let mut q = BoundedOutputQueue::default();
+    for _ in 0..MAX_QUEUED_BLOCKS {
+        assert!(q.try_append(&[0; 12000]));
+        assert!(q.try_append(&[0; OUTPUT_BLOCK_BYTES - 12000]));
+    }
+    for _ in 0..1024 {
+        assert!(!q.try_append(&[0; OUTPUT_BLOCK_BYTES]));
+    }
+    assert_eq!(q.queued_bytes(), 512 * 1024);
+    assert_eq!(
+        q.blocks.iter().map(Vec::capacity).sum::<usize>(),
+        512 * 1024
+    );
+    assert_eq!(q.dropped_bytes(), 0);
 }
