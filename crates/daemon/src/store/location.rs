@@ -166,6 +166,7 @@ pub(super) fn open(runtime: &Path) -> io::Result<Store> {
     }
     Ok(Store {
         conn,
+        mailbox_writes: Default::default(),
         _writer: writer,
     })
 }

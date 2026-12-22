@@ -1,4 +1,4 @@
-//! Append-only row events and reconstruction of the local SQLite projection.
+//! Durable row events and reconstruction of the local SQLite projection.
 //! A Watch window can expire without removing the events needed by recovery.
 use super::Store;
 use rusqlite::{Connection, TransactionBehavior, config::DbConfig, params};
@@ -6,7 +6,6 @@ use rusqlite::{Connection, TransactionBehavior, config::DbConfig, params};
 const TABLES: &[&str] = &[
     "create_requests",
     "create_digests",
-    "capacity_queue",
     "session_attempts",
     "labels",
     "agent_messages",
@@ -125,43 +124,46 @@ impl Table {
     }
 }
 
-/// Tables whose live rows are already bounded or discarded by the daemon, so their full history
-/// has no value. Replay keeps only the newest event of each key, which is all it reads.
-const COMPACTABLE: &[&str] = &["agent_messages", "capacity_queue"];
+// A send may already be part of a larger delivery transaction. Savepoints
+// nest, and rolling back only our own work keeps the caller's transaction open.
+pub(super) fn atomic<T>(
+    conn: &Connection,
+    op: impl FnOnce() -> rusqlite::Result<T>,
+) -> rusqlite::Result<T> {
+    conn.execute_batch("SAVEPOINT journal_write;")?;
+    let result = op().and_then(|value| {
+        conn.execute_batch("RELEASE journal_write;")?;
+        Ok(value)
+    });
+    if result.is_err() && !conn.is_autocommit() {
+        conn.execute_batch("ROLLBACK TO journal_write; RELEASE journal_write;")?;
+    }
+    result
+}
 
-/// Drop superseded events of [`COMPACTABLE`] tables, and the events of rows that no longer exist.
-/// Replay gives the same projection before and after. Two events always survive: the newest of
-/// the whole log, so positions never repeat, and the one holding the highest message id, because
-/// a deleted row still consumes its ID. Returns the number of events removed.
+/// Keep the latest live version of each message and two high-water marks.
+/// A deleted message still consumes its ID. The highest log position must
+/// never be reused, even if it is a legacy queue event. Durable resource
+/// transitions, Watch, effect receipts and pending deliveries stay intact.
 pub(super) fn compact(conn: &Connection) -> rusqlite::Result<usize> {
-    // A savepoint nests inside the transaction that opens the store and also stands alone.
-    conn.execute_batch("SAVEPOINT journal_compact;")?;
-    let run = || -> rusqlite::Result<usize> {
-        // The log is append-only except for this one statement. DDL is transactional in
-        // SQLite, so a failure restores the guard together with the rows.
-        conn.execute_batch("DROP TRIGGER IF EXISTS log_no_delete;")?;
-        let removed = conn.execute(
+    atomic(conn, || {
+        // Restrict the exception to the one private writer. Other connections
+        // always see the append-only guards, including during maintenance.
+        let flag = DbConfig::SQLITE_DBCONFIG_ENABLE_TRIGGER;
+        let enabled = conn.db_config(flag)?;
+        conn.set_db_config(flag, false)?;
+        let result = conn.execute(
             "DELETE FROM event_log
-             WHERE entity IN (SELECT value FROM json_each(?1))
+             WHERE entity IN ('agent_messages','capacity_queue')
                AND position <> (SELECT max(position) FROM event_log)
                AND position <> coalesce((SELECT position FROM event_log WHERE entity='agent_messages'
                       ORDER BY json_extract(body,'$.id') DESC, position DESC LIMIT 1), -1)
-               AND (op='remove' OR EXISTS (SELECT 1 FROM event_log newer WHERE newer.entity=event_log.entity
-                      AND newer.row_key=event_log.row_key AND newer.position>event_log.position))",
-            [serde_json::to_string(COMPACTABLE).unwrap_or_default()],
-        )?;
-        conn.execute_batch(include_str!("journal.sql"))?;
-        Ok(removed)
-    };
-    match run() {
-        Ok(removed) => conn
-            .execute_batch("RELEASE journal_compact;")
-            .map(|()| removed),
-        Err(error) => {
-            let _ = conn.execute_batch("ROLLBACK TO journal_compact; RELEASE journal_compact;");
-            Err(error)
-        }
-    }
+               AND (entity='capacity_queue' OR op='remove' OR position NOT IN (
+                     SELECT max(position) FROM event_log WHERE entity='agent_messages' GROUP BY row_key
+               ))", []);
+        conn.set_db_config(flag, enabled)?;
+        result
+    })
 }
 
 pub(super) trait Journal {
@@ -170,24 +172,31 @@ pub(super) trait Journal {
 
 impl Journal for Connection {
     fn install_journal(&self) -> rusqlite::Result<()> {
-        self.execute_batch("SAVEPOINT journal_install;")?;
-        self.execute_batch(include_str!("journal.sql"))?;
-        self.execute_batch(
-            "INSERT OR IGNORE INTO stream_head
-             SELECT DISTINCT owner_machine,lower(hex(randomblob(16))),0,0 FROM resources
-             WHERE owner_machine NOT IN (SELECT origin FROM stream_head) GROUP BY owner_machine;",
-        )?;
-        for name in TABLES {
-            if let Some(table) = Table::load(self, name)? {
-                table.track(self)?;
+        atomic(self, || {
+            self.execute_batch(include_str!("journal.sql"))?;
+            // These short-lived tickets survive a normal daemon restart in
+            // their own table. Restoring a journal must never revive a caller.
+            self.execute_batch(
+                "DROP TRIGGER IF EXISTS log_capacity_queue_insert;
+                 DROP TRIGGER IF EXISTS log_capacity_queue_update;
+                 DROP TRIGGER IF EXISTS log_capacity_queue_delete;
+                 INSERT OR IGNORE INTO stream_head
+                 SELECT DISTINCT owner_machine,lower(hex(randomblob(16))),0,0 FROM resources
+                 WHERE owner_machine NOT IN (SELECT origin FROM stream_head) GROUP BY owner_machine;",
+            )?;
+            for name in TABLES {
+                if let Some(table) = Table::load(self, name)? {
+                    table.track(self)?;
+                }
             }
-        }
-        self.execute_batch("RELEASE journal_install;")
+            compact(self)?;
+            Ok(())
+        })
     }
 }
 
 impl Store {
-    /// Reconstruct derived data from this database's immutable journal. No runtime callbacks.
+    /// Reconstruct derived data from this database's retained journal. No runtime callbacks.
     pub fn rebuild_projection(&mut self) -> rusqlite::Result<()> {
         self.replay(None)
     }
@@ -223,7 +232,12 @@ impl Store {
             }
         }
         let count: i64 = tx.query_row("SELECT count(*) FROM event_log", [], |r| r.get(0))?;
-        let mut covered = 0i64;
+        // Older databases may retain a queue event as their last position.
+        let mut covered: i64 = tx.query_row(
+            "SELECT count(*) FROM event_log WHERE entity='capacity_queue'",
+            [],
+            |r| r.get(0),
+        )?;
         // Suppress recursive log entries, resource lifecycle triggers and Watch notifications
         // only on this private writer while materializing final rows.
         let flag = DbConfig::SQLITE_DBCONFIG_ENABLE_TRIGGER;
@@ -262,12 +276,13 @@ mod tests {
     use poimen_domain::topology::{PaneId, WorkspaceId};
 
     fn store() -> Store {
-        let root = std::env::temp_dir().join(format!("poimen-{}", uuid::Uuid::now_v7()));
-        std::fs::create_dir(&root).unwrap();
-        let store = Store::open(&root).unwrap();
-        // Durability is not under test; skipping fsync keeps thousands of inserts fast.
-        store.conn.execute_batch("PRAGMA synchronous=OFF").unwrap();
-        store
+        let conn = Connection::open_in_memory().unwrap();
+        Store::initialize(&conn).unwrap();
+        Store {
+            conn,
+            mailbox_writes: Default::default(),
+            _writer: std::fs::File::open(".").unwrap(),
+        }
     }
 
     fn send(store: &Store, n: usize) {
@@ -358,6 +373,115 @@ mod tests {
                 .execute("UPDATE event_log SET op='put'", [])
                 .is_err()
         );
+    }
+
+    #[test]
+    fn install_failure_rolls_back_ddl_and_preserves_outer_transaction() {
+        let conn = Connection::open_in_memory().unwrap();
+        // An incompatible pre-existing table makes installation fail midway.
+        conn.execute_batch("BEGIN; CREATE TABLE resources(uid TEXT);")
+            .unwrap();
+        assert!(conn.install_journal().is_err());
+        assert!(!conn.is_autocommit());
+        assert!(conn.prepare("SELECT position FROM event_log").is_err());
+        conn.execute_batch("INSERT INTO resources VALUES('kept'); COMMIT;")
+            .unwrap();
+        assert_eq!(
+            conn.query_row("SELECT uid FROM resources", [], |r| r.get::<_, String>(0))
+                .unwrap(),
+            "kept"
+        );
+    }
+
+    #[test]
+    fn old_queue_triggers_are_retired_without_reviving_or_losing_live_tickets() {
+        let source = store();
+        let db = &source.conn;
+        Table::load(db, "capacity_queue")
+            .unwrap()
+            .unwrap()
+            .track(db)
+            .unwrap();
+        let first = uuid::Uuid::now_v7();
+        let enqueue = |id| source.enqueue(id, None, &"a".repeat(64), 750).unwrap();
+        assert!(enqueue(first));
+        db.install_journal().unwrap();
+        assert_eq!(events(&source), 1); // retained log position, not a restorable ticket
+        assert!(enqueue(uuid::Uuid::now_v7()));
+        assert_eq!(events(&source), 1);
+        let mut copy = store();
+        copy.restore_journal(&source).unwrap();
+        let queued = |s: &Store| {
+            s.conn
+                .query_row("SELECT count(*) FROM capacity_queue", [], |r| {
+                    r.get::<_, i64>(0)
+                })
+                .unwrap()
+        };
+        assert_eq!(queued(&source), 2);
+        assert_eq!(queued(&copy), 0);
+        send(&source, 1);
+        compact(db).unwrap();
+        assert_eq!(events(&source), 1);
+    }
+
+    #[test]
+    fn a_failed_prune_cannot_commit_a_message_or_its_log_entry() {
+        let store = store();
+        send(&store, 2_000);
+        let before = snapshot(&store);
+        let count = events(&store);
+        store
+            .conn
+            .execute_batch(
+                "CREATE TRIGGER stop_prune BEFORE DELETE ON agent_messages
+            BEGIN SELECT RAISE(FAIL,'prune failed'); END;",
+            )
+            .unwrap();
+        assert!(
+            store
+                .send_message(
+                    "w1".parse().unwrap(),
+                    "w1:p1".parse().unwrap(),
+                    None,
+                    MessageKind::Update,
+                    "undelivered"
+                )
+                .is_err()
+        );
+        assert_eq!(snapshot(&store), before);
+        assert_eq!(events(&store), count);
+        assert!(store.conn.is_autocommit());
+    }
+
+    #[test]
+    fn acknowledgements_and_workspace_boundaries_survive_restore() {
+        let original = store();
+        let pane = "w2:p1".parse().unwrap();
+        original
+            .send_message(
+                "w2".parse().unwrap(),
+                pane,
+                None,
+                MessageKind::Brief,
+                "keep",
+            )
+            .unwrap();
+        send(&original, 2001);
+        original
+            .ack_message(poimen_domain::bus::MessageId::new(1), pane)
+            .unwrap();
+        compact(&original.conn).unwrap();
+        let mut copy = store();
+        copy.restore_journal(&original).unwrap();
+        assert_eq!(snapshot(&copy), snapshot(&original));
+        let kept = copy
+            .read_messages("w2".parse().unwrap(), pane, false, None)
+            .unwrap();
+        assert_eq!(kept.len(), 1);
+        assert!(kept[0].acked);
+        assert_eq!(kept[0].payload, "keep");
+        assert_eq!(events(&copy), 2001);
     }
 
     #[test]
