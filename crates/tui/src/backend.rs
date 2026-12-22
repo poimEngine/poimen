@@ -949,10 +949,12 @@ pub fn run_tui(runtime_dir: &Path, poimen_exe: &Path, ascii_only: bool) -> Resul
             }
             if let Ok(fresh) = load_sessions(&mut daemon, &runtime_dir, &state.sessions)
                 && (fresh.len() != state.sessions.len()
-                    || fresh
-                        .iter()
-                        .zip(&state.sessions)
-                        .any(|(a, b)| a.id != b.id || a.agent_name != b.agent_name))
+                    || fresh.iter().zip(&state.sessions).any(|(a, b)| {
+                        a.id != b.id
+                            || a.agent_name != b.agent_name
+                            || a.mark != b.mark
+                            || a.names != b.names
+                    }))
             {
                 state.sessions = fresh;
                 needs_draw = true;
