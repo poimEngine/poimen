@@ -88,12 +88,12 @@ fn execute(
         Identity {} => Ok(
             json!({"name":scope.policy.name,"role":scope.policy.role,"workspace":ws.to_string(),
             "session":session.to_string(),"attempt_uid":attempt.to_string(),"pane":pane.to_string(),"depth":scope.depth,
-            "can_spawn":scope.policy.can_spawn && scope.depth<MAX_DEPTH,
+            "can_spawn":scope.policy.can_spawn && !scope.policy.read_only && scope.depth<MAX_DEPTH,
             "permission_ceiling":scope.policy.permission_ceiling,"read_only":scope.policy.read_only}),
         ),
         Capacity {} => Ok(
             json!({"max_depth":MAX_DEPTH,"max_active":MAX_ACTIVE,"depth":scope.depth,
-            "slots":if scope.policy.can_spawn && scope.depth<MAX_DEPTH {slots(shared,&scope)?} else {0},
+            "slots":if scope.policy.can_spawn && !scope.policy.read_only && scope.depth<MAX_DEPTH {slots(shared,&scope)?} else {0},
             "policy":shared.governor.name()}),
         ),
         List {} => {
@@ -231,6 +231,7 @@ fn execute(
             timeout_ms,
         } => wait(
             shared,
+            conn,
             pane,
             peer(&target)?,
             &key,
@@ -250,6 +251,7 @@ fn execute(
             };
             wait(
                 shared,
+                conn,
                 pane,
                 peer(&target)?,
                 &key,
@@ -263,6 +265,7 @@ fn execute(
 
 fn wait(
     shared: &Shared,
+    conn: &UnixStream,
     pane: PaneId,
     producer: PaneId,
     key: &str,
@@ -278,19 +281,34 @@ fn wait(
         .exchange(producer, pane, key, action)
         .map_err(storage)?;
     while data["wait"]["status"] == "pending" {
+        if poimen_local::disconnected(conn).unwrap_or(true) {
+            break;
+        }
         let left = deadline.saturating_duration_since(Instant::now());
         if left.is_zero() {
             break;
         }
+        let slice = left.min(Duration::from_millis(100));
         (store, _) = shared
             .result_ready
-            .wait_timeout(store, left)
+            .wait_timeout(store, slice)
             .unwrap_or_else(|e| e.into_inner());
         data = store
             .exchange(producer, pane, key, Exchange::Read)
             .map_err(storage)?;
     }
     Ok(data)
+}
+
+fn family_gate(shared: &Shared, root: &str) -> Arc<Mutex<()>> {
+    let mut gates = lock(&shared.delegating);
+    gates.retain(|_, weak| weak.strong_count() > 0);
+    if let Some(gate) = gates.get(root).and_then(Weak::upgrade) {
+        return gate;
+    }
+    let gate = Arc::new(Mutex::new(()));
+    gates.insert(root.to_owned(), Arc::downgrade(&gate));
+    gate
 }
 
 fn delegate(
@@ -308,10 +326,8 @@ fn delegate(
     }
     validate_slug(&name).map_err(|_| ErrorCode::InvalidRequest)?;
     validate_payload(&task).map_err(|_| ErrorCode::InvalidRequest)?;
-    let _gate = shared
-        .delegating
-        .try_lock()
-        .map_err(|_| ErrorCode::ResourceCapacity)?;
+    let gate = family_gate(shared, &parent.root);
+    let _gate = gate.try_lock().map_err(|_| ErrorCode::ResourceCapacity)?;
     if slots(shared, &parent)? == 0 {
         return Err(ErrorCode::ResourceCapacity);
     }
@@ -385,14 +401,14 @@ fn delegate(
             let _ = crate::adapters::discard_unused_worktree(path, branch);
         }
     };
-    let worktree_dir = worktree.as_ref().map(|(path, _)| path.clone());
-    let cwd = worktree_dir.as_ref().unwrap_or(&cwd);
+    let worktree_dir = worktree.as_ref().map(|(path, _)| path.as_path());
+    let effective_cwd = worktree_dir.unwrap_or(&cwd);
     let prepared = plan
         .prepare(
             &shared.cfg.runtime_dir,
             Some(&root),
-            Some(cwd),
-            worktree_dir.as_deref(),
+            Some(effective_cwd),
+            worktree_dir,
             &name,
             model.as_deref(),
             vendor.command.clone(),
@@ -407,7 +423,7 @@ fn delegate(
         policy: prepared.policy,
         root: parent.root,
         depth: parent.depth + 1,
-        cwd: cwd.display().to_string(),
+        cwd: effective_cwd.display().to_string(),
     };
     match handle_create(
         shared,
@@ -428,10 +444,14 @@ fn delegate(
             "permission_ceiling":role.permission_ceiling.as_str()}),
         ),
         ResponseBody::Error { code, .. } => {
-            abandon();
+            if code != ErrorCode::AmbiguousRecovery {
+                let _ = std::fs::remove_dir_all(&prepared.directory);
+                abandon();
+            }
             Err(code)
         }
         _ => {
+            let _ = std::fs::remove_dir_all(&prepared.directory);
             abandon();
             Err(ErrorCode::Internal)
         }

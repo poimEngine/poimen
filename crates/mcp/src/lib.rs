@@ -1,9 +1,9 @@
 //! Local stdio adapter. No shell dispatch and no caller-selected pane identity.
 use poimen_protocol::{
-    RequestBody, ResponseBody,
+    FrameError, RequestBody, ResponseBody,
     coordination::{COORDINATION, Coordination, EVIDENCE},
 };
-use poimen_sdk::PoimenClient;
+use poimen_sdk::{PoimenClient, SdkError};
 use rmcp::{
     ErrorData, RoleServer, ServerHandler, ServiceExt,
     model::{
@@ -15,22 +15,48 @@ use rmcp::{
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 use tokio::sync::Semaphore;
 
+const CALL_TIMEOUT: Duration = Duration::from_secs(10);
+
+fn map_sdk_error(error: SdkError) -> Value {
+    match error {
+        SdkError::Frame(FrameError::TooLarge(_)) => json!({
+            "code": "frame_too_large",
+            "message": "coordination payload exceeds frame limit",
+        }),
+        SdkError::Daemon { code, message } => json!({
+            "code": code,
+            "message": message,
+        }),
+        other if other.is_timeout() => json!({
+            "code": "daemon_timeout",
+            "message": other.to_string(),
+        }),
+        other => json!({
+            "code": "daemon_unavailable",
+            "message": other.to_string(),
+        }),
+    }
+}
+
 pub fn call(socket: &Path, action: Coordination) -> Result<Value, Value> {
-    let unavailable = |_| json!({"code":"daemon_unavailable"});
-    let mut client = PoimenClient::connect(socket).map_err(unavailable)?;
+    let deadline = Instant::now() + CALL_TIMEOUT;
+    let mut client = PoimenClient::connect_until(socket, deadline).map_err(map_sdk_error)?;
     if !client.supports(COORDINATION) || (action.requires_evidence() && !client.supports(EVIDENCE))
     {
-        return Err(json!({"code":"unsupported_version"}));
+        return Err(
+            json!({"code":"unsupported_version","message":"daemon does not support required coordination capability"}),
+        );
     }
     match client
-        .call(RequestBody::Coordinate { action })
-        .map_err(unavailable)?
+        .call_until(RequestBody::Coordinate { action }, deadline)
+        .map_err(map_sdk_error)?
     {
         ResponseBody::Coordination { data } => Ok(data),
-        ResponseBody::Error { code, .. } => Err(json!({"code":code})),
-        _ => Err(json!({"code":"unexpected_response"})),
+        ResponseBody::Error { code, message } => Err(json!({"code":code,"message":message})),
+        _ => Err(json!({"code":"unexpected_response","message":"unexpected daemon response"})),
     }
 }
 
@@ -158,6 +184,25 @@ mod tests {
                 assert!(tool.input_schema["properties"].get(field).is_none());
             }
         }
+    }
+
+    #[test]
+    fn sdk_errors_preserve_frame_daemon_and_timeout_categories() {
+        let too_large = map_sdk_error(SdkError::Frame(FrameError::TooLarge(999_999)));
+        assert_eq!(too_large["code"], "frame_too_large");
+
+        let daemon = map_sdk_error(SdkError::Daemon {
+            code: poimen_protocol::ErrorCode::PermissionDenied,
+            message: "denied by scope".into(),
+        });
+        assert_eq!(daemon["code"], "permission_denied");
+        assert_eq!(daemon["message"], "denied by scope");
+
+        let timed_out = map_sdk_error(SdkError::Io(std::io::Error::new(
+            std::io::ErrorKind::TimedOut,
+            "deadline expired",
+        )));
+        assert_eq!(timed_out["code"], "daemon_timeout");
     }
 }
 
