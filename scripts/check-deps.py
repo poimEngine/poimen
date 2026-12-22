@@ -14,7 +14,7 @@ ALLOWED = {  # crate -> workspace crates it may depend on
     "tui": {"local", "domain", "protocol", "config", "daemon", "sdk"},
     "cli": {"local", "domain", "protocol", "config", "daemon", "holder", "tui", "sdk"},
 }
-PTY_CRATES = {"portable-pty", "nix", "libc", "rustix"}  # local may also use libc for peer credentials
+PTY_CRATES = {"portable-pty", "nix", "libc", "rustix"}  # libc supplies local credentials and configuration file flags
 PTY_OWNER = "holder"
 
 meta = json.loads(subprocess.check_output(["cargo", "metadata", "--locked", "--format-version", "1"]))
@@ -30,7 +30,7 @@ for p in meta["packages"]:
         dep = d["name"].removeprefix("poimen-")
         if d["name"].startswith("poimen-") and dep not in ALLOWED[name]:
             errors.append(f"{p['name']} -> {d['name']}: edge not allowed")
-        if d["name"] in PTY_CRATES and name != PTY_OWNER and (name, d["name"]) != ("local", "libc"):
+        if d["name"] in PTY_CRATES and name != PTY_OWNER and (name, d["name"]) not in {("local", "libc"), ("config", "libc")}:
             errors.append(f"{p['name']} -> {d['name']}: only poimen-{PTY_OWNER} may depend on PTY or OS process crates")
 print("\n".join(errors) or "dependency layout ok")
 sys.exit(1 if errors else 0)

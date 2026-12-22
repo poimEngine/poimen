@@ -385,3 +385,53 @@ fn write_default_user_config_creates_private_loadable_file() {
     assert_eq!(resolved.config, poimen_config::Config::default());
     assert!(poimen_config::write_default_user_config(&t.0, true).is_ok());
 }
+
+#[test]
+fn projects_cannot_elevate_a_role_or_enable_delegation() {
+    for assignment in [
+        "reviewer.can_spawn=true",
+        "custom.can_spawn=true",
+        "reviewer.permission_ceiling='full'",
+        "reviewer.read_only_default=false",
+        "coder.resource_role='lead'",
+    ] {
+        let project = format!("schema_version=1\n[roles]\n{assignment}\n");
+        assert!(
+            resolve(None, Some((&project, "project"))).is_err(),
+            "{assignment}"
+        );
+    }
+    let restricted = "schema_version=1\n[roles.brain]\ncan_spawn=false\npermission_ceiling='ask'\n";
+    assert!(
+        !resolve(None, Some((restricted, "project")))
+            .unwrap()
+            .config
+            .roles["brain"]
+            .can_spawn
+    );
+}
+
+#[test]
+fn config_initialization_and_reload_leave_links_untouched() {
+    let t = Tmp::new();
+    let dir = t.0.join("poimen");
+    fs::create_dir(&dir).unwrap();
+    let target = t.0.join("preserve");
+    fs::write(&target, b"original").unwrap();
+    for name in ["config.toml", "init.lua"] {
+        let path = dir.join(name);
+        symlink(&target, &path).unwrap();
+        let result = if name == "init.lua" {
+            poimen_config::write_default_user_lua(&t.0, true)
+        } else {
+            poimen_config::write_default_user_config(&t.0, true)
+        };
+        assert!(result.is_err());
+        assert!(load(&t.0, None, t.euid()).is_err());
+        assert_eq!(fs::read(&target).unwrap(), b"original");
+        fs::remove_file(path).unwrap();
+    }
+    let alias = t.0.join(".poimen");
+    symlink(&dir, &alias).unwrap();
+    assert!(load(&t.0, Some(&alias.join("config.toml")), t.euid()).is_err());
+}

@@ -928,3 +928,33 @@ fn screen_preserves_vt_state_colors_and_alt_screen_across_reconnects() {
     );
     h.join().unwrap();
 }
+
+#[test]
+fn holder_rejects_links_before_it_launches_the_child() {
+    let root = unique_dir();
+    let dir = root.join("session");
+    fs::create_dir_all(&dir).unwrap();
+    let sentinel = root.join("untouched");
+    fs::write(&sentinel, b"keep").unwrap();
+    for name in ["meta.json.tmp", "holder.sock", "holder.auth"] {
+        let path = dir.join(name);
+        std::os::unix::fs::symlink(&sentinel, &path).unwrap();
+        let err = serve(Config {
+            session: SessionId::new(1),
+            dir: dir.clone(),
+            program: "/bin/true".into(),
+            args: vec![],
+            cwd: None,
+            size: SIZE,
+            linger: Duration::ZERO,
+            context: None,
+            extra_env: Default::default(),
+        })
+        .unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::AlreadyExists);
+        assert_eq!(fs::read(&sentinel).unwrap(), b"keep");
+        assert_eq!(fs::read_link(&path).unwrap(), sentinel);
+        fs::remove_file(path).unwrap();
+    }
+    fs::remove_dir_all(root).unwrap();
+}

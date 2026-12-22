@@ -5,7 +5,7 @@ use crate::resolve::{Resolved, resolve_with_lua};
 use crate::schema::{ConfigError, default_template};
 use std::ffi::OsStr;
 use std::fs::{self, DirBuilder, OpenOptions};
-use std::io::{ErrorKind, Write};
+use std::io::{self, ErrorKind, Read, Write};
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
@@ -46,64 +46,78 @@ pub fn user_lua_file(root: &Path) -> PathBuf {
     root.join("poimen").join("init.lua")
 }
 
-/// Write the starter `config.toml` under `<root>/poimen/config.toml` with private `0700`/`0600` modes.
-pub fn write_default_user_config(root: &Path, force: bool) -> Result<PathBuf, ConfigError> {
-    let dir = root.join("poimen");
-    DirBuilder::new()
-        .recursive(true)
-        .mode(0o700)
-        .create(&dir)
-        .map_err(|e| err(&dir, e.to_string()))?;
-    fs::set_permissions(&dir, fs::Permissions::from_mode(0o700))
-        .map_err(|e| err(&dir, e.to_string()))?;
+pub(crate) fn euid() -> u32 {
+    // SAFETY: geteuid has no preconditions and cannot fail.
+    unsafe { libc::geteuid() }
+}
 
-    let path = user_file(root);
-    if path.exists() && !force {
-        return Err(err(&path, "already exists; pass --force to overwrite it"));
+pub(crate) fn private_directory(dir: &Path) -> io::Result<()> {
+    DirBuilder::new().recursive(true).mode(0o700).create(dir)?;
+    let handle = fs::File::options()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_DIRECTORY | libc::O_NONBLOCK)
+        .open(dir)?;
+    if handle.metadata()?.uid() != euid() {
+        return Err(io::Error::new(
+            ErrorKind::PermissionDenied,
+            "unexpected directory owner",
+        ));
     }
+    handle.set_permissions(fs::Permissions::from_mode(0o700))
+}
+
+/// Publish private files without truncating links, special files or an existing file on failure.
+pub(crate) fn write_private(path: &Path, content: &[u8], force: bool) -> io::Result<()> {
+    let dir = path.parent().ok_or(ErrorKind::InvalidInput)?;
+    private_directory(dir)?;
+    match fs::symlink_metadata(path) {
+        Ok(m) if !m.is_file() || m.uid() != euid() || m.nlink() != 1 => {
+            return Err(io::Error::new(
+                ErrorKind::PermissionDenied,
+                "expected an owned regular file without links",
+            ));
+        }
+        Ok(_) if !force => {
+            return Err(io::Error::new(
+                ErrorKind::AlreadyExists,
+                "already exists; pass --force to overwrite it",
+            ));
+        }
+        Err(e) if e.kind() != ErrorKind::NotFound => return Err(e),
+        _ => {}
+    }
+    let tmp = path.with_extension(format!("tmp.{}", std::process::id()));
     let mut f = OpenOptions::new()
         .write(true)
-        .create(true)
-        .truncate(true)
+        .create_new(true)
         .mode(0o600)
-        .open(&path)
-        .map_err(|e| err(&path, e.to_string()))?;
-    fs::set_permissions(&path, fs::Permissions::from_mode(0o600))
-        .map_err(|e| err(&path, e.to_string()))?;
-    f.write_all(default_template().as_bytes())
-        .map_err(|e| err(&path, e.to_string()))?;
-    f.sync_all().map_err(|e| err(&path, e.to_string()))?;
+        .open(&tmp)?;
+    let result = (|| {
+        f.write_all(content)?;
+        f.sync_all()?;
+        if force {
+            fs::rename(&tmp, path)
+        } else {
+            fs::hard_link(&tmp, path)
+        }
+    })();
+    if result.is_err() || !force {
+        let _ = fs::remove_file(tmp);
+    }
+    result
+}
+
+fn write_template(path: PathBuf, content: &str, force: bool) -> Result<PathBuf, ConfigError> {
+    write_private(&path, content.as_bytes(), force).map_err(|e| err(&path, e.to_string()))?;
     Ok(path)
 }
 
-/// Write the starter `init.lua` under `<root>/poimen/init.lua` with private `0700`/`0600` modes.
-pub fn write_default_user_lua(root: &Path, force: bool) -> Result<PathBuf, ConfigError> {
-    let dir = root.join("poimen");
-    DirBuilder::new()
-        .recursive(true)
-        .mode(0o700)
-        .create(&dir)
-        .map_err(|e| err(&dir, e.to_string()))?;
-    fs::set_permissions(&dir, fs::Permissions::from_mode(0o700))
-        .map_err(|e| err(&dir, e.to_string()))?;
+pub fn write_default_user_config(root: &Path, force: bool) -> Result<PathBuf, ConfigError> {
+    write_template(user_file(root), default_template(), force)
+}
 
-    let path = user_lua_file(root);
-    if path.exists() && !force {
-        return Err(err(&path, "already exists; pass --force to overwrite it"));
-    }
-    let mut f = OpenOptions::new()
-        .write(true)
-        .create(true)
-        .truncate(true)
-        .mode(0o600)
-        .open(&path)
-        .map_err(|e| err(&path, e.to_string()))?;
-    fs::set_permissions(&path, fs::Permissions::from_mode(0o600))
-        .map_err(|e| err(&path, e.to_string()))?;
-    f.write_all(default_lua_template().as_bytes())
-        .map_err(|e| err(&path, e.to_string()))?;
-    f.sync_all().map_err(|e| err(&path, e.to_string()))?;
-    Ok(path)
+pub fn write_default_user_lua(root: &Path, force: bool) -> Result<PathBuf, ConfigError> {
+    write_template(user_lua_file(root), default_lua_template(), force)
 }
 
 fn not_found(e: &std::io::Error) -> bool {
@@ -142,7 +156,10 @@ fn read_user_files(
     let toml = match fs::symlink_metadata(&toml_file) {
         Ok(m) => {
             check_private(&toml_file, &m, false, euid)?;
-            Some((read_text(&toml_file)?, toml_file.display().to_string()))
+            Some((
+                read_text(&toml_file, Some(euid))?,
+                toml_file.display().to_string(),
+            ))
         }
         Err(e) if not_found(&e) => None,
         Err(e) => return Err(err(&toml_file, e.to_string())),
@@ -152,7 +169,10 @@ fn read_user_files(
     let lua = match fs::symlink_metadata(&lua_file) {
         Ok(m) => {
             check_private(&lua_file, &m, false, euid)?;
-            Some((read_text(&lua_file)?, lua_file.display().to_string()))
+            Some((
+                read_text(&lua_file, Some(euid))?,
+                lua_file.display().to_string(),
+            ))
         }
         Err(e) if not_found(&e) => None,
         Err(e) => return Err(err(&lua_file, e.to_string())),
@@ -185,27 +205,60 @@ fn check_private(path: &Path, m: &fs::Metadata, dir: bool, euid: u32) -> Result<
     Ok(())
 }
 
-fn read_text(path: &Path) -> Result<String, ConfigError> {
-    let len = fs::metadata(path)
-        .map_err(|e| err(path, e.to_string()))?
-        .len();
-    if len > MAX_FILE_BYTES {
-        return Err(err(
-            path,
-            format!("{len} bytes is over the {MAX_FILE_BYTES} byte limit"),
+/// Bound the actual read even if the file grows between stat and read.
+pub(crate) fn read_limited(path: &Path, limit: u64, owner: Option<u32>) -> io::Result<String> {
+    let file = fs::File::options()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)?;
+    let meta = file.metadata()?;
+    if !meta.is_file()
+        || owner
+            .is_some_and(|uid| meta.uid() != uid || meta.mode() & 0o022 != 0 || meta.nlink() != 1)
+    {
+        return Err(io::Error::new(
+            ErrorKind::PermissionDenied,
+            "expected a regular file with safe permissions",
         ));
     }
-    fs::read_to_string(path).map_err(|e| err(path, e.to_string()))
+    let too_large = || {
+        io::Error::new(
+            ErrorKind::InvalidData,
+            format!("over the {limit} byte limit"),
+        )
+    };
+    if meta.len() > limit {
+        return Err(too_large());
+    }
+    let mut text = String::new();
+    file.take(limit + 1).read_to_string(&mut text)?;
+    if text.len() as u64 > limit {
+        return Err(too_large());
+    }
+    Ok(text)
+}
+
+fn read_text(path: &Path, owner: Option<u32>) -> Result<String, ConfigError> {
+    read_limited(path, MAX_FILE_BYTES, owner).map_err(|e| err(path, e.to_string()))
 }
 
 /// The project file may be changed by anyone who can edit the repository, so it can only tighten limits.
 /// It must be a regular file, not a link, and small.
 fn read_project(file: &Path) -> Result<Option<(String, String)>, ConfigError> {
+    if let Some(dir) = file.parent()
+        && dir.file_name() == Some(OsStr::new(".poimen"))
+        && fs::symlink_metadata(dir).is_ok_and(|m| m.is_symlink())
+    {
+        return Err(err(
+            dir,
+            "project configuration must be a directory, not a link",
+        ));
+    }
     match fs::symlink_metadata(file) {
         Ok(m) if m.file_type().is_symlink() || !m.is_file() => {
             Err(err(file, "must be a regular file, not a link"))
         }
-        Ok(_) => read_text(file).map(|t| Some((t, file.display().to_string()))),
+        Ok(_) => read_text(file, None).map(|t| Some((t, file.display().to_string()))),
         Err(e) if not_found(&e) => Ok(None),
         Err(e) => Err(err(file, e.to_string())),
     }

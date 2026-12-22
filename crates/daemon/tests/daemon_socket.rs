@@ -626,3 +626,36 @@ fn interrupted_grant_and_revocation_are_withdrawn_before_clients_reconnect() {
     daemon.stop().unwrap();
     fs::remove_dir_all(root).unwrap();
 }
+
+#[test]
+fn runtime_rejects_links_before_credentials_and_reconciliation() {
+    let root = unique_dir();
+    let runtime = root.join("runtime");
+    let session = runtime.join("sessions/s1");
+    fs::create_dir_all(&session).unwrap();
+    let target = root.join("keep");
+    fs::write(&target, b"unchanged").unwrap();
+    for relative in [
+        "unrelated",
+        "daemon.auth",
+        "sessions/s2",
+        "sessions/s1/meta.json",
+        "sessions/s1/holder.auth",
+        "sessions/s1/holder.sock",
+    ] {
+        let path = runtime.join(relative);
+        symlink(&target, &path).unwrap();
+        assert!(
+            OwnedSocket::bind(&runtime, current_uid().unwrap()).is_err(),
+            "{relative}"
+        );
+        assert!(!socket_path(&runtime).exists());
+        assert_eq!(fs::read_link(&path).unwrap(), target);
+        assert_eq!(fs::read(&target).unwrap(), b"unchanged");
+        fs::remove_file(&path).unwrap();
+    }
+    let alias = root.join("alias");
+    symlink(&runtime, &alias).unwrap();
+    assert!(OwnedSocket::bind(&alias, current_uid().unwrap()).is_err());
+    fs::remove_dir_all(root).unwrap();
+}

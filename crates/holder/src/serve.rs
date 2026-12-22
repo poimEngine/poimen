@@ -13,7 +13,7 @@ use poimen_vt::{Color as VtColor, Screen as VtScreen};
 use std::collections::BTreeMap;
 use std::fs::{self, OpenOptions};
 use std::io::{self, Read, Write};
-use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -141,11 +141,10 @@ fn write_meta(
     let final_path = dir.join("meta.json");
     let mut file = OpenOptions::new()
         .write(true)
-        .create(true)
-        .truncate(true)
+        .create_new(true)
         .mode(0o600)
         .open(&tmp)?;
-    fs::set_permissions(&tmp, fs::Permissions::from_mode(0o600))?;
+    file.set_permissions(fs::Permissions::from_mode(0o600))?;
     file.write_all(meta.to_string().as_bytes())?;
     file.sync_all()?;
     drop(file);
@@ -156,17 +155,13 @@ fn write_meta(
 /// Run the holder until the session ends. Returns after the child exited and the linger time passed,
 /// or after a `terminate` request.
 pub fn serve(cfg: Config) -> io::Result<()> {
-    fs::DirBuilder::new()
-        .recursive(true)
-        .mode(0o700)
-        .create(&cfg.dir)?;
-    fs::set_permissions(&cfg.dir, fs::Permissions::from_mode(0o700))?;
-
+    poimen_local::ensure_owned_dir(&cfg.dir, poimen_local::current_uid())?;
+    poimen_local::reject_links(&cfg.dir)?;
     let sock = cfg.dir.join("holder.sock");
-    let _ = fs::remove_file(&sock);
+    // Only the daemon may retire stale sessions. Never unlink a live listener.
     let listener = UnixListener::bind(&sock)?;
-    let key = poimen_local::ListenerKey::publish(&sock)?;
     fs::set_permissions(&sock, fs::Permissions::from_mode(0o600))?;
+    let key = poimen_local::ListenerKey::publish(&sock)?;
     listener.set_nonblocking(true)?;
 
     let (pty, mut reader, input) = match Pty::spawn_with_context_and_env(
@@ -188,7 +183,6 @@ pub fn serve(cfg: Config) -> io::Result<()> {
     if let Err(e) = write_meta(&cfg.dir, cfg.session, child_pid, cfg.context.as_ref()) {
         scope.remove_empty_cgroup();
         let _ = fs::remove_file(&sock);
-        let _ = fs::remove_file(cfg.dir.join("meta.json.tmp"));
         return Err(e);
     }
 
@@ -275,7 +269,6 @@ pub fn serve(cfg: Config) -> io::Result<()> {
     shared.scope.remove_empty_cgroup();
     let _ = fs::remove_file(&sock);
     let _ = fs::remove_file(cfg.dir.join("meta.json"));
-    let _ = fs::remove_file(cfg.dir.join("meta.json.tmp"));
     Ok(())
 }
 
