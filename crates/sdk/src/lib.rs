@@ -5,6 +5,8 @@
 
 pub use poimen_local::history;
 pub mod client;
+pub mod control;
+pub use control::{ControlClient, ControlError};
 pub mod output;
 pub mod policy;
 pub use output::{OutputMatch, OutputReader};

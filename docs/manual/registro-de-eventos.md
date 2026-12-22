@@ -1,6 +1,6 @@
 # Registro de eventos y recuperación · P02b
 
-La API interna del escritor confirma un cambio de recurso, su secuencia, el recibo y la referencia de salida en una transacción SQLite. La CLI y la TUI conservan el protocolo v1. El método `Store::commit_resource` recibe la identidad del actor y el propietario de un contexto de confianza. El cliente conserva un `request_id` UUIDv7 por intención.
+La API interna del escritor confirma un cambio de recurso, su secuencia, el recibo y la referencia de salida en una transacción SQLite. El control de recursos usa [v2](../protocol/schema/README.md) y el de sesiones conserva v1. El método `Store::commit_resource` recibe la identidad del actor y el propietario de un contexto de confianza. El cliente conserva un `request_id` UUIDv7 por intención.
 
 ```mermaid
 sequenceDiagram

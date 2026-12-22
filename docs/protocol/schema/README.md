@@ -1,0 +1,50 @@
+# Local control v2
+
+The public Rust types in [protocol/v2](../../../crates/protocol/src/v2/mod.rs) define the [request](request.json), [response](response.json) and [positive and negative examples for each method](examples.json). The examples use illustrative local clock values and cursor placeholders. A real request needs a fresh deadline and the exact cursor returned to the caller. The wire encoding is a four-byte big-endian length and at most 65,536 bytes of UTF-8 JSON. The decoder rejects a larger length before allocating the body.
+
+## Negotiation
+
+Use a dedicated Unix connection and the [authenticated v1 hello](../local.md#unix-authentication) with `versions: [2, 1]`. Check the returned version and `capabilities` on this connection. The daemon selects v2 for resource control and still selects v1 for a client offering only v1. Existing session and holder APIs keep using v1 on their own sockets. The holder's numeric output revision and the resource stream's opaque cursor belong to different protocols.
+
+`poimen_sdk::ControlClient::connect_until` negotiates once. Pass an `Operation` to `call_until` and match its `Reply`. An older daemon can negotiate v1. Only `resolve_pane` then has a legacy read path. All other resource methods return `ControlError::UnsupportedVersion` before sending a request. Missing v2 capabilities return `MissingCapability`. An unknown or unavailable wire method returns `unsupported_capability`. Do not retry a refusal with another method.
+
+The daemon derives the machine and principal from its own topology and authenticated Unix peer. An operator can create or cancel local graphs in existing workspaces. A managed PTY can only read its own workspace and control its own observations. Its identity comes from the kernel session, even during startup. The local permission epoch is fixed at zero. There is no remote delegation in this contract. The [same-user trust boundary](../local.md#unix-authentication) applies.
+
+## Operations
+
+Each request has a numeric correlation `id`, an absolute `deadline_ms` and an `operation` containing `method`. A response contains the same `id` and a typed `result`. Invalid envelopes or oversized incoming frames use ID zero. An oversized input closes the stream.
+
+| Method | Input and behavior | Success |
+| --- | --- | --- |
+| `list_resources` | Selector with `workspace` and optional `kind`, `phase`, `target`. Keep the connection and selector for continuations. | `resources` with a page and either `next.continue` or `next.watch` |
+| `get_resource` | Workspace and resource UID. A different scope cannot return that document. | `resource` with the current owner projection |
+| `watch` | Same selector, opaque cursor, distinct `watch_id` and `wait_ms` from 0 to 15,000. | `watched` with at most one frame, or `frame: null` at the end of a quiet slice |
+| `cancel_watch` | Same principal and workspace, watching request's `watch_id`, separate connection. | `watch_cancelled` with `found`. The interrupted observer receives an error with code `watch_cancelled`. |
+| `apply` | Workspace, UUIDv7 `request_id` and immutable task plan with UUIDv7 identifiers. Reject malformed or cyclic graphs. | `committed` with the run UID, generation and resource version |
+| `cancel` | Workspace, fresh UUIDv7 `request_id`, `run_uid` and `expected_version`. | `committed`. A run with active attempts waits for confirmed stops. |
+| `resolve_pane` | The canonical panel ID. Only the matching live session is eligible. | `panel` with panel, session, tab, workspace and machine |
+
+Applying a plan stores a queued execution. The trusted controller owns process startup, status observations and evidence validation. The public methods cannot assert process exit or accept an artifact. See the [execution lifecycle](../../manual/ejecucion-durable.md).
+
+## Pull and replay
+
+1. List on a dedicated connection. Keep partial pages private until the final cursor arrives. The daemon keeps one snapshot per connection, for up to 30 seconds from the first page. A different selector replaces that snapshot. Each page contains at most 100 resources and reserves space for its enclosing response.
+2. Watch from the final cursor. The reader checks the durable change log, then waits for a writer notification when caught up. A generation counter closes the gap between the read and the wait. Up to 64 watches can be active per daemon. The handler also checks disconnection while waiting. A slow observer holds no writer lock.
+3. Save the updated projection and its cursor together. A frame's `change.op` is `added`, `modified`, `deleted`, `bookmark` or `heartbeat`. A bookmark can advance past filtered events. A heartbeat or empty slice requires no change to the view. Repeat with the returned cursor and a fresh wait ID. A reconnect can replay the last frame. Consumers must tolerate duplicates.
+4. On `cursor_expired`, discard the partial view and relist. On `forbidden` discard the unauthorized projection. `cancel_watch` only stops observation. It never requests work cancellation.
+
+## Deadlines and retries
+
+Local processes use the host's `CLOCK_MONOTONIC` in milliseconds. Use a single absolute `Instant` in the SDK for the operation, including connection, authentication and continuations. Individual exchanges are capped at 60 seconds. Never forward a local clock value between machines. Use a separate budget for the next independent watch.
+
+A request whose deadline expired is rejected. The writer checks again after obtaining SQLite's write transaction and immediately before commit. Expiration before that check rolls back both effects and receipts. A connection can still fail after commit. Reconnect and use the exact same actor, `request_id` and payload to recover the receipt. Reusing the key with other arguments yields `idempotency_conflict`. On `conflict`, reread the resource before making a new decision. An expired deadline, malformed frame or partial write must never cause an automatic mutation replay.
+
+## Regeneration and rollback
+
+```sh
+POIMEN_UPDATE_SCHEMA=1 cargo test --locked -p poimen-protocol --features schema --test schema
+scripts/check/compat
+cargo test --locked -p poimen-cli --test control_v2
+```
+
+Schemars is an optional dependency used during generation. The compatibility job checks all committed examples without rewriting them. For rollback, stop new producers, close observation connections and reconcile outstanding work. Keep a consistent copy of the complete SQLite store. Restore the earlier client and daemon together. Session v1 continues to work. An older daemon cannot serve the v2 control methods. The holder format and database version are unchanged.

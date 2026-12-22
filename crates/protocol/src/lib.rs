@@ -8,6 +8,7 @@ pub mod holder;
 mod message;
 mod pages;
 pub use pages::collect_pages;
+pub mod v2;
 pub mod watch;
 
 pub use frame::{FrameError, MAX_FRAME_LEN, read_frame, write_frame};

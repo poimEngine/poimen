@@ -40,6 +40,11 @@ COMMANDS:
   validate --input FILE [--timeout-ms N] [--exclusive] [--strict|--adaptive|
            --workers N --max-concurrent N] -- CMD [ARGS...]
                                Run a finite job under shared per-user limits (JSON)
+  control capabilities        Show the negotiated resource protocol and allowed methods
+  control list <WORKSPACE>      Print resource pages, one JSON object per line
+  control get <WORKSPACE> <UID>
+  control watch <WORKSPACE> <CURSOR>
+                               Read one resource or wait for one change (JSON)
   policy [ESTIMATE_MIB BUDGET_MIB]
                                Probe the daemon's worker policy on an empty synthetic host (JSON)
   start [--request-id <ID>] [--cwd <DIR>] [-- <CMD> [ARGS...]]
@@ -148,6 +153,14 @@ where
             let runtime =
                 resolve_runtime_dir(runtime_override, &rest).map_err(CliError::Message)?;
             run_daemon(&runtime, governor).map_err(CliError::Message)
+        }
+        "control" => {
+            let (runtime, rest) =
+                extract_runtime_dir(runtime_override, rest).map_err(|message| CliError::Usage {
+                    json: true,
+                    message,
+                })?;
+            json_cli::run_control(&runtime, &rest)
         }
         "policy" => {
             let (runtime, rest) =

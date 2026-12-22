@@ -1,0 +1,192 @@
+//! Generate public contract artifacts without linking schema generation into Poimen.
+#![cfg(feature = "schema")]
+
+use poimen_domain::resource::{Spec, Status};
+use poimen_protocol::{
+    v2::{self, Node, Operation, Plan, Reply, Request, Resource, Response, Selector, Uuid},
+    watch::{Change, Frame, Next, Page},
+};
+use serde_json::{Value, json};
+use std::path::PathBuf;
+
+fn uid(n: u128) -> Uuid {
+    Uuid::from_u128(0x0199_0402_0000_7000_8000_0000_0000_0000 + n)
+}
+
+fn examples() -> Vec<(Operation, Reply)> {
+    let selector = Selector {
+        workspace: "w1".into(),
+        kind: Some("Run".into()),
+        ..Default::default()
+    };
+    let run = Resource {
+        api_version: "v2".into(),
+        kind: "Run".into(),
+        uid: uid(3),
+        owner_machine: "local".into(),
+        workspace: "w1".into(),
+        name: "Run".into(),
+        spec: Spec::from_iter([
+            ("poimen_lifecycle".into(), json!("v1")),
+            ("task_uid".into(), json!(uid(2))),
+            ("run_uid".into(), json!(uid(3))),
+            ("body".into(), json!({"object":"Run"})),
+        ]),
+        status: Status {
+            phase: "queued".into(),
+            observed_generation: 1,
+            conditions: vec![],
+            reason: "submitted".into(),
+            updated_at: 1_800_000_000_000,
+        },
+        generation: 1,
+        resource_version: 1,
+        deletion_timestamp: None,
+        finalizers: ["poimen/execution".into()].into(),
+    };
+    let committed = |version| Reply::Committed {
+        uid: run.uid,
+        generation: 1,
+        resource_version: version,
+    };
+    vec![
+        (
+            Operation::ListResources {
+                selector: selector.clone(),
+                continuation: None,
+            },
+            Reply::Resources {
+                page: Page {
+                    items: vec![],
+                    next: Next::Watch("opaque-cursor-A".into()),
+                },
+            },
+        ),
+        (
+            Operation::GetResource {
+                workspace: "w1".into(),
+                uid: run.uid,
+            },
+            Reply::Resource {
+                resource: run.clone(),
+            },
+        ),
+        (
+            Operation::Watch {
+                selector,
+                cursor: "opaque-cursor-A".into(),
+                watch_id: uid(6),
+                wait_ms: 250,
+            },
+            Reply::Watched {
+                frame: Some(Frame {
+                    cursor: "opaque-cursor-B".into(),
+                    change: Change::Added {
+                        resource: run.clone(),
+                    },
+                }),
+            },
+        ),
+        (
+            Operation::CancelWatch {
+                workspace: "w1".into(),
+                watch_id: uid(6),
+            },
+            Reply::WatchCancelled { found: true },
+        ),
+        (
+            Operation::Apply {
+                workspace: "w1".into(),
+                request_id: uid(1),
+                plan: Plan {
+                    run_uid: run.uid,
+                    task_uid: uid(2),
+                    goal: "Measure the local build".into(),
+                    input_revision: "abc".into(),
+                    nodes: vec![Node {
+                        uid: uid(4),
+                        name: "measure".into(),
+                        format: "json".into(),
+                    }],
+                    dependencies: vec![],
+                },
+            },
+            committed(1),
+        ),
+        (
+            Operation::Cancel {
+                workspace: "w1".into(),
+                request_id: uid(5),
+                run_uid: run.uid,
+                expected_version: 1,
+            },
+            committed(2),
+        ),
+        (
+            Operation::ResolvePane {
+                pane: "w1:p1".into(),
+            },
+            Reply::Panel {
+                pane: "w1:p1".into(),
+                session: "s1".into(),
+                workspace: "w1".into(),
+                tab: "w1:t1".into(),
+                machine: "local".into(),
+            },
+        ),
+    ]
+}
+
+fn check(name: &str, value: Value) {
+    let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../docs/protocol/schema")
+        .join(name);
+    let bytes = serde_json::to_string_pretty(&value).unwrap() + "\n";
+    if std::env::var("POIMEN_UPDATE_SCHEMA").as_deref() == Ok("1") {
+        std::fs::write(&path, &bytes).unwrap();
+    }
+    assert_eq!(
+        std::fs::read_to_string(&path).unwrap(),
+        bytes,
+        "{name} drifted"
+    );
+}
+
+#[test]
+fn public_schemas_and_examples_follow_rust_types() {
+    check("request.json", json!(schemars::schema_for!(Request)));
+    check("response.json", json!(schemars::schema_for!(Response)));
+    let mut cases = serde_json::Map::new();
+    for (i, (operation, result)) in examples().into_iter().enumerate() {
+        let method = operation.capability();
+        let id = i as u64 + 2;
+        let request = json!(Request {
+            id,
+            deadline_ms: 800_000,
+            operation
+        });
+        let response = json!(Response { id, result });
+        assert_eq!(
+            json!(serde_json::from_value::<Request>(request.clone()).unwrap()),
+            request
+        );
+        assert_eq!(
+            json!(serde_json::from_value::<Response>(response.clone()).unwrap()),
+            response
+        );
+        let mut invalid = request.clone();
+        invalid["operation"]["principal"] = json!("untrusted");
+        assert!(serde_json::from_value::<Request>(invalid.clone()).is_err());
+        let rejection = Response {
+            id,
+            result: Reply::Error {
+                code: "invalid_request".into(),
+                message: "invalid_request".into(),
+            },
+        };
+        assert!(cases.insert(method.into(),json!({"request":request,"response":response,"invalid_request":invalid,"rejection":rejection})).is_none());
+    }
+    assert_eq!(cases.len(), v2::CAPABILITIES.len());
+    assert!(v2::CAPABILITIES.iter().all(|m| cases.contains_key(*m)));
+    check("examples.json", Value::Object(cases));
+}

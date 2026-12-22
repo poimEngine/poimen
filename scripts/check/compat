@@ -70,6 +70,7 @@ def main():
     parser.add_argument("--head", help="require a clean checkout at this exact SHA")
     args = parser.parse_args()
     os.chdir(ROOT)
+    os.environ.pop("POIMEN_UPDATE_SCHEMA", None)
     revision = git("rev-parse", "HEAD")
     if args.head:
         require(args.head == revision, "Incorrect candidate revision")
@@ -78,7 +79,8 @@ def main():
     for targets in [
         ["-p", "poimen-config", "--test", "schema", "--test", "validation"],
         ["-p", "poimen-protocol", "--test", "v1", "--test", "holder"],
-        ["-p", "poimen-cli", "--test", "compatibility", "--test", "resolve_pane",
+        ["-p", "poimen-protocol", "--features", "schema", "--test", "schema"],
+        ["-p", "poimen-cli", "--test", "control_v2", "--test", "compatibility", "--test", "resolve_pane",
          "--test", "output_revisions"],
         ["--manifest-path", f"{FIXTURES}/external-sdk/Cargo.toml"],
     ]:

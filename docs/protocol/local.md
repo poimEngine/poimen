@@ -79,6 +79,8 @@ On startup the daemon loads the directory before reconciling live panes. A legac
 
 ## Handshake
 
+The [local resource contract](schema/README.md) negotiates v2 on a dedicated connection. Session clients and holders continue to offer only v1.
+
 The first request on a connection is `hello` with the versions the client speaks. The daemon answers `hello_ok` with the highest version both sides support, or `error` with `unsupported_version`. Any other request before `hello` gets `handshake_required`.
 
 ## Requests and responses

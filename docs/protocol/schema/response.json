@@ -1,0 +1,453 @@
+{
+  "$defs": {
+    "Change": {
+      "oneOf": [
+        {
+          "properties": {
+            "op": {
+              "const": "added",
+              "type": "string"
+            },
+            "resource": {
+              "$ref": "#/$defs/Resource"
+            }
+          },
+          "required": [
+            "op",
+            "resource"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "op": {
+              "const": "modified",
+              "type": "string"
+            },
+            "resource": {
+              "$ref": "#/$defs/Resource"
+            }
+          },
+          "required": [
+            "op",
+            "resource"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "op": {
+              "const": "deleted",
+              "type": "string"
+            },
+            "resource_version": {
+              "format": "uint64",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "uid": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "op",
+            "uid",
+            "resource_version"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "op": {
+              "const": "bookmark",
+              "type": "string"
+            }
+          },
+          "required": [
+            "op"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "op": {
+              "const": "heartbeat",
+              "type": "string"
+            }
+          },
+          "required": [
+            "op"
+          ],
+          "type": "object"
+        }
+      ]
+    },
+    "Condition": {
+      "properties": {
+        "last_transition_at": {
+          "format": "int64",
+          "type": "integer"
+        },
+        "reason": {
+          "type": "string"
+        },
+        "type": {
+          "type": "string"
+        },
+        "value": {
+          "$ref": "#/$defs/ConditionValue"
+        }
+      },
+      "required": [
+        "type",
+        "value",
+        "reason",
+        "last_transition_at"
+      ],
+      "type": "object"
+    },
+    "ConditionValue": {
+      "enum": [
+        "true",
+        "false",
+        "unknown"
+      ],
+      "type": "string"
+    },
+    "Frame": {
+      "properties": {
+        "change": {
+          "$ref": "#/$defs/Change"
+        },
+        "cursor": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "cursor",
+        "change"
+      ],
+      "type": "object"
+    },
+    "Next": {
+      "oneOf": [
+        {
+          "additionalProperties": false,
+          "properties": {
+            "continue": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "continue"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "watch": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "watch"
+          ],
+          "type": "object"
+        }
+      ]
+    },
+    "Page": {
+      "description": "A continuation is only valid on the current reader. Only the last page\nsupplies a resumable cursor.",
+      "properties": {
+        "items": {
+          "items": {
+            "$ref": "#/$defs/Resource"
+          },
+          "type": "array"
+        },
+        "next": {
+          "$ref": "#/$defs/Next"
+        }
+      },
+      "required": [
+        "items",
+        "next"
+      ],
+      "type": "object"
+    },
+    "Reply": {
+      "oneOf": [
+        {
+          "properties": {
+            "page": {
+              "$ref": "#/$defs/Page"
+            },
+            "type": {
+              "const": "resources",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "page"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "resource": {
+              "$ref": "#/$defs/Resource"
+            },
+            "type": {
+              "const": "resource",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "resource"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "frame": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/Frame"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "type": {
+              "const": "watched",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "found": {
+              "type": "boolean"
+            },
+            "type": {
+              "const": "watch_cancelled",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "found"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "generation": {
+              "format": "uint64",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "resource_version": {
+              "format": "uint64",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "type": {
+              "const": "committed",
+              "type": "string"
+            },
+            "uid": {
+              "format": "uuid",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "uid",
+            "resource_version",
+            "generation"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "machine": {
+              "type": "string"
+            },
+            "pane": {
+              "type": "string"
+            },
+            "session": {
+              "type": "string"
+            },
+            "tab": {
+              "type": "string"
+            },
+            "type": {
+              "const": "panel",
+              "type": "string"
+            },
+            "workspace": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "pane",
+            "session",
+            "tab",
+            "workspace",
+            "machine"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "code": {
+              "type": "string"
+            },
+            "message": {
+              "type": "string"
+            },
+            "type": {
+              "const": "error",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "code",
+            "message"
+          ],
+          "type": "object"
+        }
+      ]
+    },
+    "Resource": {
+      "properties": {
+        "api_version": {
+          "type": "string"
+        },
+        "deletion_timestamp": {
+          "format": "int64",
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "finalizers": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array",
+          "uniqueItems": true
+        },
+        "generation": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "kind": {
+          "type": "string"
+        },
+        "name": {
+          "type": "string"
+        },
+        "owner_machine": {
+          "type": "string"
+        },
+        "resource_version": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "spec": {
+          "additionalProperties": true,
+          "type": "object"
+        },
+        "status": {
+          "$ref": "#/$defs/Status"
+        },
+        "uid": {
+          "format": "uuid",
+          "type": "string"
+        },
+        "workspace": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "api_version",
+        "kind",
+        "uid",
+        "owner_machine",
+        "workspace",
+        "name",
+        "spec",
+        "status",
+        "generation",
+        "resource_version",
+        "finalizers"
+      ],
+      "type": "object"
+    },
+    "Status": {
+      "properties": {
+        "conditions": {
+          "items": {
+            "$ref": "#/$defs/Condition"
+          },
+          "type": "array"
+        },
+        "observed_generation": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "phase": {
+          "type": "string"
+        },
+        "reason": {
+          "type": "string"
+        },
+        "updated_at": {
+          "format": "int64",
+          "type": "integer"
+        }
+      },
+      "required": [
+        "phase",
+        "observed_generation",
+        "conditions",
+        "reason",
+        "updated_at"
+      ],
+      "type": "object"
+    }
+  },
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "properties": {
+    "id": {
+      "format": "uint64",
+      "minimum": 0,
+      "type": "integer"
+    },
+    "result": {
+      "$ref": "#/$defs/Reply"
+    }
+  },
+  "required": [
+    "id",
+    "result"
+  ],
+  "title": "Response",
+  "type": "object"
+}

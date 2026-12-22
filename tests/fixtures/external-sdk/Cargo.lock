@@ -59,6 +59,7 @@ dependencies = [
  "poimen-domain",
  "serde",
  "serde_json",
+ "uuid",
 ]
 
 [[package]]

@@ -4,7 +4,7 @@ mod cursor;
 
 use cursor::Signer;
 use poimen_domain::resource::Resource;
-use poimen_protocol::MAX_FRAME_LEN;
+use poimen_protocol::{MAX_FRAME_LEN, v2::ENVELOPE_BUDGET};
 pub use poimen_sdk::watch::{Change, Error, Frame, Next, Page, Scope, Source};
 use rusqlite::{Connection, OpenFlags, params};
 use std::time::{Duration, Instant};
@@ -145,7 +145,7 @@ impl Reader {
                 .map_err(|_| Error::InvalidDocument)?
                 .len();
             bytes += size + usize::from(!page.items.is_empty());
-            if page.items.len() == PAGE || bytes > MAX_FRAME_LEN {
+            if page.items.len() == PAGE || bytes > MAX_FRAME_LEN - ENVELOPE_BUDGET {
                 if page.items.is_empty() {
                     return Err(Error::TooLarge);
                 }
@@ -218,7 +218,7 @@ impl Reader {
         if serde_json::to_vec(&frame)
             .map_err(|_| Error::InvalidDocument)?
             .len()
-            > MAX_FRAME_LEN
+            > MAX_FRAME_LEN - ENVELOPE_BUDGET
         {
             return Err(Error::TooLarge);
         }

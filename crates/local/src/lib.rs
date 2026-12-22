@@ -129,6 +129,12 @@ fn write_on<T: LocalRequest>(
     }
 }
 
+impl LocalRequest for poimen_protocol::v2::Request {
+    fn is_hello(&self) -> bool {
+        false
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

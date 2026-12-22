@@ -167,3 +167,16 @@ impl Connection {
         result
     }
 }
+
+/// Unix clients and the local daemon share this clock even when wall time changes.
+pub fn monotonic_ms() -> io::Result<u64> {
+    let mut time = libc::timespec {
+        tv_sec: 0,
+        tv_nsec: 0,
+    };
+    // SAFETY: time is a writable timespec for the duration of this call.
+    if unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut time) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(time.tv_sec as u64 * 1_000 + time.tv_nsec as u64 / 1_000_000)
+}
