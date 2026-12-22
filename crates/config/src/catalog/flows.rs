@@ -69,6 +69,7 @@ impl Catalog<'_> {
 
     pub(super) fn pattern_list(&self) -> Result<Vec<String>, String> {
         let mut names: BTreeSet<_> = starters().keys().map(|s| s.to_string()).collect();
+        let mut invalid = Vec::new();
         for (_, dir) in self.pattern_dirs() {
             if check_root(&dir).map_err(error)? {
                 for file in std::fs::read_dir(dir).map_err(error)? {
@@ -76,7 +77,11 @@ impl Catalog<'_> {
                     if path.extension().is_some_and(|ext| ext == "toml")
                         && let Some(n) = path.file_stem().and_then(|n| n.to_str())
                     {
-                        names.insert(n.to_string());
+                        if validate_slug(n).is_ok() {
+                            names.insert(n.to_string());
+                        } else {
+                            invalid.push(n.to_string());
+                        }
                     }
                 }
             }
@@ -89,6 +94,11 @@ impl Catalog<'_> {
             .collect();
         for n in names {
             lines.push(format!("@{n}  {}", self.layers(&n)?.join(" > ")));
+        }
+        invalid.sort();
+        invalid.dedup();
+        for n in invalid {
+            lines.push(format!("! ignored non-slug pattern file {n}.toml"));
         }
         Ok(lines)
     }

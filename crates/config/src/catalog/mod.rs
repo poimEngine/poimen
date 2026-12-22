@@ -224,8 +224,13 @@ impl<'a> Catalog<'a> {
                 skill.name = name.to_string();
                 self.skill_edit(name, skill.to_markdown())
             }
-            ["copy", "pattern", from, name] => self.flow_edit(name, self.flow(from)?.0),
+            ["copy", "pattern", from, name] => {
+                let from = from.strip_prefix('@').unwrap_or(from);
+                let name = name.strip_prefix('@').unwrap_or(name);
+                self.flow_edit(name, self.flow(from)?.0)
+            }
             ["assign", name, node, role] => {
+                let name = name.strip_prefix('@').unwrap_or(name);
                 let mut graph = self.flow(name)?.0;
                 let step = graph
                     .nodes
@@ -269,6 +274,7 @@ impl<'a> Catalog<'a> {
                 ])
             }
             ["show", "pattern", name] => {
+                let name = name.strip_prefix('@').unwrap_or(name);
                 let (graph, tiers) = self.flow(name)?;
                 let mut lines = vec![format!("@{name}  {}", tiers.join(" > "))];
                 lines.extend(self.describe(&graph)?);
@@ -283,6 +289,7 @@ impl<'a> Catalog<'a> {
             "role" => export_role_toml(self.role(name)?)?.into_bytes(),
             "skill" => self.skill(name)?.to_markdown().into_bytes(),
             "pattern" => {
+                let name = name.strip_prefix('@').unwrap_or(name);
                 let (graph, _) = self.flow(name)?;
                 match path.extension().and_then(|e| e.to_str()) {
                     Some("json") => graph.to_json()?,
@@ -383,14 +390,25 @@ fn skill_layers(s: &SkillDoc) -> Vec<&'static str> {
 }
 
 pub fn run(root: &Path, cwd: &Path, args: &[String], review: Review<'_>) -> Result<Report, String> {
-    let mut words: Vec<_> = args.iter().map(String::as_str).collect();
-    let project = matches!(words.last(), Some(&"--project"));
-    if project || matches!(words.last(), Some(&"--user")) {
-        words.pop();
+    let mut words = Vec::with_capacity(args.len());
+    let mut scope: Option<bool> = None;
+    for arg in args {
+        match arg.as_str() {
+            "--project" => {
+                if scope.replace(true).is_some() {
+                    return Err(USAGE.into());
+                }
+            }
+            "--user" => {
+                if scope.replace(false).is_some() {
+                    return Err(USAGE.into());
+                }
+            }
+            other if other.starts_with("--") => return Err(USAGE.into()),
+            other => words.push(other),
+        }
     }
-    if words.iter().any(|w| w.starts_with("--")) {
-        return Err(USAGE.into());
-    }
+    let project = scope.unwrap_or(false);
     let catalog = Catalog::open(root, cwd, project)?;
     let mut report = Report {
         status: "ok",

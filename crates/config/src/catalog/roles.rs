@@ -6,8 +6,29 @@ use crate::{
 use std::collections::BTreeSet;
 
 pub(super) fn summary(role: &RoleSpec) -> String {
+    let model = role.model.as_deref().unwrap_or("default");
+    let fallback = if role.fallback.is_empty() {
+        "none".to_string()
+    } else {
+        role.fallback.join(", ")
+    };
+    let differ = role.must_differ_from.as_deref().unwrap_or("none");
+    let caps = if role.required_capabilities.is_empty() {
+        "none".to_string()
+    } else {
+        role.required_capabilities
+            .iter()
+            .map(|c| format!("{c:?}").to_lowercase())
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+    let prompt = if role.prompt.as_deref().is_some_and(|p| !p.trim().is_empty()) {
+        "set"
+    } else {
+        "none"
+    };
     format!(
-        "{}  {}  spawn={}  read-only={}  worktree={}\n  priority={}  skills={}",
+        "{}  model={model}  {}  spawn={}  read-only={}  worktree={}\n  priority={}  fallback={fallback}  must-differ={differ}\n  capabilities={caps}  prompt={prompt}  skills={}",
         role.vendor,
         role.permission_ceiling.as_str(),
         role.can_spawn,
@@ -100,8 +121,12 @@ impl Catalog<'_> {
             .or_insert_with(|| toml::Value::Table(toml::Table::new()))
             .as_table_mut()
             .ok_or("expected roles table")?;
+        let mut replaced_in_file = Vec::new();
         for name in &names {
             crate::validate_slug(name)?;
+            if roles.contains_key(name) {
+                replaced_in_file.push(name.clone());
+            }
             roles.insert(name.clone(), incoming["roles"][name].clone());
         }
         let content = toml::to_string_pretty(&table).map_err(error)?;
@@ -143,7 +168,14 @@ impl Catalog<'_> {
                 check(&old, &new, skills.keys().cloned().collect())?;
             }
         }
-        let mut lines = vec!["Roles merge by field".into()];
+        let mut lines = vec!["Roles merge by field across layers".into()];
+        if !replaced_in_file.is_empty() {
+            lines.push(format!(
+                "Note: replaces existing [roles.<name>] table in target {} config: {}",
+                self.scope(),
+                replaced_in_file.join(", ")
+            ));
+        }
         let mut repeats = false;
         let mut existing = self.role_layers()?;
         for n in &names {

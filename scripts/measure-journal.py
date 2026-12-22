@@ -71,10 +71,11 @@ def sample(path, sent):
             raise RuntimeError("retention mismatch")
         pages = scalar("PRAGMA page_count")
         free = scalar("PRAGMA freelist_count")
+        wal = Path(str(path) + "-wal")
         return dict(sent=sent, live=live, first=first, last=last,
                     events=scalar("SELECT count(*) FROM event_log WHERE entity='agent_messages'"),
                     used_bytes=(pages-free)*scalar("PRAGMA page_size"),
-                    db_bytes=path.stat().st_size, wal_bytes=Path(str(path)+"-wal").stat().st_size)
+                    db_bytes=path.stat().st_size, wal_bytes=wal.stat().st_size if wal.exists() else 0)
 
 
 if __name__ == "__main__":

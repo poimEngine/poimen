@@ -805,20 +805,55 @@ fn run_role_import(args: &[String]) -> Result<(), CliError> {
 
 pub fn run_catalog(args: &[String], legacy: bool) -> Result<(), CliError> {
     use poimen_config::catalog::{self, Review};
-    let (words, review) = match args {
-        [rest @ .., flag, receipt] if flag == "--accept" => (rest, Review::Accept(receipt)),
-        [rest @ .., flag]
-            if flag == "--preview"
-                && (legacy
-                    || matches!(
-                        rest.first().map(String::as_str),
-                        Some("import" | "copy" | "assign")
-                    )) =>
-        {
-            (rest, Review::Preview)
+    let mut words = Vec::with_capacity(args.len());
+    let mut accept: Option<&str> = None;
+    let mut saw_preview = false;
+    let mut idx = 0;
+    while idx < args.len() {
+        match args[idx].as_str() {
+            "--accept" => {
+                if accept.is_some() || saw_preview || idx + 1 >= args.len() {
+                    return Err(usage(format!(
+                        "usage: poimen {} [--accept RECEIPT]",
+                        catalog::USAGE
+                    )));
+                }
+                accept = Some(args[idx + 1].as_str());
+                idx += 2;
+            }
+            "--preview" => {
+                if accept.is_some() || saw_preview {
+                    return Err(usage(format!(
+                        "usage: poimen {} [--accept RECEIPT]",
+                        catalog::USAGE
+                    )));
+                }
+                saw_preview = true;
+                idx += 1;
+            }
+            _ => {
+                words.push(args[idx].clone());
+                idx += 1;
+            }
         }
-        _ if legacy => (args, Review::NewRolesOnly),
-        _ => (args, Review::Preview),
+    }
+    if saw_preview
+        && !legacy
+        && !matches!(
+            words.first().map(String::as_str),
+            Some("import" | "copy" | "assign")
+        )
+    {
+        return Err(usage(format!(
+            "usage: poimen {} [--accept RECEIPT]",
+            catalog::USAGE
+        )));
+    }
+    let review = match (accept, saw_preview, legacy) {
+        (Some(receipt), _, _) => Review::Accept(receipt),
+        (None, true, _) => Review::Preview,
+        (None, false, true) => Review::NewRolesOnly,
+        (None, false, false) => Review::Preview,
     };
     let root = config_root(
         std::env::var_os("XDG_CONFIG_HOME").as_deref(),
@@ -826,7 +861,7 @@ pub fn run_catalog(args: &[String], legacy: bool) -> Result<(), CliError> {
     )
     .map_err(|e| runtime_err("config_root_error", e.to_string()))?;
     let cwd = std::env::current_dir().map_err(|e| runtime_err("invalid_cwd", e.to_string()))?;
-    let report = catalog::run(&root, &cwd, words, review).map_err(|e| {
+    let report = catalog::run(&root, &cwd, &words, review).map_err(|e| {
         if e == catalog::USAGE {
             usage(format!("usage: poimen {e} [--accept RECEIPT]"))
         } else {
