@@ -4,9 +4,11 @@ Persistent Rust runtime for coding agents and shells: daemon, per-PTY holders, V
 
 > `poimEngine/poimen` is strictly the terminal engine/runtime (no GUI; the separate GUI lives in `poimEngine/poimen-app`).
 
-## User Manual (living guide)
+## Guías de uso
 
-- **[Manual de uso de Poimen (`docs/manual/README.md`)](docs/manual/README.md)** — Complete step-by-step guide to build, configure (TOML + Lua), use the interactive TUI (splits, zoom, live memory telemetry), control panes/agents via JSON CLI, use the durable inter-agent message bus & waits, and run `lowmem` benchmarks. Updated alongside new issues and features.
+- **[Wiki de Poimen](https://github.com/poimEngine/poimen/wiki)** · [Instalar](https://github.com/poimEngine/poimen/wiki/Instalar-Poimen) · [Primera sesión](https://github.com/poimEngine/poimen/wiki/Primera-sesion) · [Atajos](https://github.com/poimEngine/poimen/wiki/Atajos)
+- [Iniciar un agente](https://github.com/poimEngine/poimen/wiki/Agentes) · [Coordinar agentes](https://github.com/poimEngine/poimen/wiki/Mensajes) · [Automatizar con la CLI](https://github.com/poimEngine/poimen/wiki/Comandos)
+- [Manual técnico](docs/manual/README.md) · Compilación, configuración, persistencia y mediciones locales.
 
 ## Quick Start
 
