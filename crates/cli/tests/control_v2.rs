@@ -838,3 +838,63 @@ fn ordinary_panel_creates_in_its_own_workspace_by_default() {
     )
     .unwrap();
 }
+
+#[test]
+fn setsid_inside_a_panel_does_not_make_the_client_an_operator() {
+    use poimen_protocol::{ErrorCode, RequestBody::*};
+    const TEST: &str = "setsid_inside_a_panel_does_not_make_the_client_an_operator";
+    let Some(socket) = std::env::var_os("POIMEN_SETSID_TEST") else {
+        let d = Daemon::start();
+        d.run(&["workspace", "new"]);
+        d.run(&["start", "--workspace", "w2", "--", "/bin/sleep", "30"]);
+        let scope = format!("POIMEN_SETSID_TEST={}", d.socket().display());
+        // `setsid -w` leaves the PTY's session but stays a child of its shell.
+        d.run(&[
+            "start",
+            "--workspace",
+            "w1",
+            "--",
+            "/usr/bin/env",
+            &scope,
+            "/usr/bin/setsid",
+            "-w",
+            std::env::current_exe().unwrap().to_str().unwrap(),
+            "--exact",
+            TEST,
+            "--nocapture",
+        ]);
+        let end = deadline();
+        while !d.root.join("confined").exists() {
+            assert!(Instant::now() < end, "client never ran");
+            thread::sleep(Duration::from_millis(20));
+        }
+        let verdict = fs::read_to_string(d.root.join("confined")).unwrap();
+        assert_eq!(verdict, "ok", "setsid client was not confined");
+        return;
+    };
+    let path = Path::new(&socket);
+    let mut client = PoimenClient::connect(path).unwrap();
+    // An operator would stop the session in w2; a confined client is refused.
+    let reply = client
+        .call(Stop {
+            session: SessionId::new(1),
+        })
+        .unwrap();
+    let confined = matches!(
+        reply,
+        ResponseBody::Error {
+            code: ErrorCode::PermissionDenied,
+            ..
+        }
+    );
+    let verdict = if confined {
+        "ok".into()
+    } else {
+        format!("{reply:?}")
+    };
+    fs::write(
+        path.parent().unwrap().parent().unwrap().join("confined"),
+        verdict,
+    )
+    .unwrap();
+}

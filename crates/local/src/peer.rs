@@ -176,9 +176,52 @@ pub fn peer_session(stream: &UnixStream, owner: u32) -> io::Result<u32> {
     Ok(sid as u32)
 }
 
+/// Identities that may place the peer inside a managed PTY, closest first: its own kernel
+/// session, then its own PID and the PID of each ancestor. A process that runs `setsid` leaves
+/// the PTY session but still descends from the PTY's shell, so the ancestors keep it attributable.
+/// Only Linux can read the parent chain; elsewhere the list holds the session alone.
+pub fn peer_lineage(stream: &UnixStream, owner: u32) -> io::Result<Vec<u32>> {
+    let sid = peer_session(stream, owner)?;
+    let mut lineage = vec![sid];
+    #[cfg(target_os = "linux")]
+    {
+        let mut pid = peer_pid(stream, owner)?;
+        // A bounded walk: PIDs can be reused, and a cycle must never hang the daemon.
+        for _ in 0..64 {
+            if pid <= 1 {
+                break;
+            }
+            lineage.push(pid);
+            let Some(parent) = parent_pid(pid) else { break };
+            pid = parent;
+        }
+    }
+    Ok(lineage)
+}
+
+#[cfg(target_os = "linux")]
+fn parent_pid(pid: u32) -> Option<u32> {
+    let stat = std::fs::read(format!("/proc/{pid}/stat")).ok()?;
+    let close = stat.iter().rposition(|b| *b == b')')?;
+    let tail = std::str::from_utf8(&stat[close + 1..]).ok()?;
+    tail.split_ascii_whitespace().nth(1)?.parse().ok()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn lineage_starts_with_the_session_and_follows_the_parents() {
+        let (a, _b) = UnixStream::pair().unwrap();
+        let lineage = peer_lineage(&a, current_uid()).unwrap();
+        assert_eq!(lineage[0], peer_session(&a, current_uid()).unwrap());
+        #[cfg(target_os = "linux")]
+        {
+            assert_eq!(lineage[1], std::process::id());
+            assert_eq!(lineage[2], std::os::unix::process::parent_id());
+        }
+    }
+
     #[test]
     fn only_the_owner_passes_the_unix_credential_check() {
         let (a, _b) = UnixStream::pair().unwrap();

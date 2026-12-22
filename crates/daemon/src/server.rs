@@ -279,7 +279,7 @@ fn policy_probe(
 }
 
 fn handle_client(shared: Arc<Shared>, mut conn: UnixStream, client_id: ClientId) {
-    let Ok(sid) = poimen_local::peer_session(&conn, shared.cfg.owner_uid) else {
+    let Ok(lineage) = poimen_local::peer_lineage(&conn, shared.cfg.owner_uid) else {
         return;
     };
     let mut greeted = false;
@@ -310,7 +310,7 @@ fn handle_client(shared: Arc<Shared>, mut conn: UnixStream, client_id: ClientId)
                 req.body,
                 RequestBody::Hello { .. } | RequestBody::Coordinate { .. }
             ) {
-            match authorize_peer(&shared, sid, &req.body) {
+            match authorize_peer(&shared, &lineage, &req.body) {
                 Ok(scope) => scope,
                 Err(()) => {
                     if send(
@@ -333,7 +333,7 @@ fn handle_client(shared: Arc<Shared>, mut conn: UnixStream, client_id: ClientId)
         };
         let body = match req.body {
             RequestBody::Hello { versions } if versions.contains(&2) && authenticated => {
-                control::serve(&shared, &mut conn, sid, id);
+                control::serve(&shared, &mut conn, &lineage, id);
                 break;
             }
             RequestBody::Hello { versions } if versions.contains(&2) => {
@@ -364,7 +364,7 @@ fn handle_client(shared: Arc<Shared>, mut conn: UnixStream, client_id: ClientId)
                 }
             },
             _ if !greeted => err(ErrorCode::HandshakeRequired, "send hello first"),
-            RequestBody::Coordinate { action } => mcp::handle(&shared, &conn, sid, action),
+            RequestBody::Coordinate { action } => mcp::handle(&shared, &conn, &lineage, action),
             RequestBody::CreateAgent {
                 policy,
                 program,
@@ -1318,7 +1318,7 @@ fn handle_list_agents(shared: &Shared, workspace: Option<WorkspaceId>) -> Respon
 /// variables. External clients of the same authenticated owner can manage panes.
 fn authorize_peer(
     shared: &Shared,
-    sid: u32,
+    lineage: &[u32],
     request: &RequestBody,
 ) -> Result<Option<WorkspaceId>, ()> {
     let spawn = matches!(
@@ -1346,7 +1346,7 @@ fn authorize_peer(
             | RequestBody::RegisterAgent { .. }
     );
     // A starting agent has its durable scope before the holder reports a PID.
-    let Some(pane) = peer_pane(shared, sid, wait)? else {
+    let Some(pane) = peer_pane(shared, lineage, wait)? else {
         return Ok(None);
     };
     if spawn && lock(&shared.store).is_agent(pane).unwrap_or(true) {
@@ -1379,19 +1379,26 @@ fn authorize_peer(
     Ok(Some(pane.workspace()))
 }
 
-fn peer_pane(shared: &Shared, sid: u32, wait_for_identity: bool) -> Result<Option<PaneId>, ()> {
+/// `lineage` is the client's session id followed by its own and its ancestors' PIDs. `setsid`
+/// moves a process out of its PTY's session but not out of the shell's process tree, so any
+/// element may name the PTY child. With no match the client is an external operator.
+fn peer_pane(
+    shared: &Shared,
+    lineage: &[u32],
+    wait_for_identity: bool,
+) -> Result<Option<PaneId>, ()> {
     // The PTY may connect just before spawn_holder returns its child PID.
     // Wait outside the registry lock for publication of the identity. Never
     // promote an unclassified sender to operator during that window.
     let deadline = std::time::Instant::now() + Duration::from_secs(5);
     let mut reg = lock(&shared.registry);
     loop {
-        if let Some(entry) = reg
-            .sessions
-            .values()
-            .rev()
-            .find(|e| e.child_pid == Some(sid))
-        {
+        if let Some(entry) = lineage.iter().find_map(|id| {
+            reg.sessions
+                .values()
+                .rev()
+                .find(|e| e.child_pid == Some(*id))
+        }) {
             let Some(topo) = entry.topology.as_ref() else {
                 return Err(());
             };
