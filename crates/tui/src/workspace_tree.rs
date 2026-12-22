@@ -66,6 +66,17 @@ pub struct TabBarItem {
     pub first_session: SessionId,
 }
 
+/// A display label never changes the name used to address the registered agent.
+fn display_name(s: &SessionSummary) -> String {
+    s.names
+        .pane
+        .as_ref()
+        .or(s.agent_name.as_ref())
+        .or(s.pane_id.as_ref())
+        .cloned()
+        .unwrap_or_else(|| s.id.to_string())
+}
+
 /// Build the flattened visible rows of the Neo-tree Workspace -> Tab -> Pane explorer.
 pub fn build_workspace_tree(
     sessions: &[SessionSummary],
@@ -107,6 +118,10 @@ pub(crate) fn workspace_tree(
             || s.pane_id
                 .as_deref()
                 .is_some_and(|p| p.to_ascii_lowercase().contains(&filter_lc))
+            || [&s.names.workspace, &s.names.tab, &s.names.pane]
+                .into_iter()
+                .flatten()
+                .any(|label| label.to_ascii_lowercase().contains(&filter_lc))
             || s.agent_name
                 .as_deref()
                 .is_some_and(|n| n.to_ascii_lowercase().contains(&filter_lc))
@@ -205,12 +220,7 @@ pub(crate) fn workspace_tree(
                     session: s.id,
                     workspace: s.workspace,
                     tab: s.tab,
-                    pane_label: s
-                        .names
-                        .pane
-                        .clone()
-                        .or_else(|| s.pane_id.clone())
-                        .unwrap_or_else(|| s.id.to_string()),
+                    pane_label: display_name(s),
                     agent_name: s.agent_name.clone(),
                     activity: s.activity,
                     memory_bytes: s.memory_bytes,
@@ -226,12 +236,7 @@ pub(crate) fn workspace_tree(
             session: s.id,
             workspace: s.workspace,
             tab: s.tab,
-            pane_label: s
-                .names
-                .pane
-                .clone()
-                .or_else(|| s.pane_id.clone())
-                .unwrap_or_else(|| s.id.to_string()),
+            pane_label: display_name(s),
             agent_name: s.agent_name.clone(),
             activity: s.activity,
             memory_bytes: s.memory_bytes,
@@ -298,24 +303,17 @@ pub fn build_agents_panel(
 ) -> Vec<AgentPanelEntry> {
     let mut entries: Vec<AgentPanelEntry> = sessions
         .iter()
-        .map(|s| {
-            let display_name = s
-                .agent_name
-                .clone()
-                .or_else(|| s.pane_id.clone())
-                .unwrap_or_else(|| s.id.to_string());
-            AgentPanelEntry {
-                session: s.id,
-                display_name,
-                role: s.agent_role.clone(),
-                provider: s.agent_provider.clone(),
-                workspace: s.workspace,
-                tab: s.tab,
-                activity: s.activity,
-                unseen: unseen_attention.contains(&s.id),
-                is_focused: focused_session == Some(s.id),
-                mark: s.mark,
-            }
+        .map(|s| AgentPanelEntry {
+            session: s.id,
+            display_name: display_name(s),
+            role: s.agent_role.clone(),
+            provider: s.agent_provider.clone(),
+            workspace: s.workspace,
+            tab: s.tab,
+            activity: s.activity,
+            unseen: unseen_attention.contains(&s.id),
+            is_focused: focused_session == Some(s.id),
+            mark: s.mark,
         })
         .collect();
 

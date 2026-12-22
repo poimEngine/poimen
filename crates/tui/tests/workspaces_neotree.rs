@@ -594,3 +594,27 @@ fn empty_targets_and_scrolled_agent_rows_keep_their_ids_at_80x24() {
             .any(|r| r.action == HitAction::SelectTab(last))
     );
 }
+
+#[test]
+fn label_precedes_agent_in_both_lists_and_both_names_remain_searchable() {
+    let (mut state, ..) = multi_workspace_state();
+    let id = state.sessions[0].id;
+    state.sessions[0].names.pane = Some("Release".into());
+    let panel = build_agents_panel(&state.sessions, Some(id), &state.unseen_attention);
+    assert_eq!(
+        panel.iter().find(|e| e.session == id).unwrap().display_name,
+        "Release"
+    );
+    let (_, text) = render_metrics(&state, 80, 24);
+    assert!(text.contains("@lead"), "{text}");
+    for filter in ["lead", "release", "w1:p1"] {
+        state.filter_input = filter.into();
+        assert!(state.tree_rows().iter().any(|r| matches!(r, TreeRow::Pane {session, pane_label, agent_name:Some(agent), ..} if *session==id && pane_label=="Release" && agent=="lead")));
+    }
+    state.sessions[0].names.pane = None;
+    let panel = build_agents_panel(&state.sessions, Some(id), &state.unseen_attention);
+    assert_eq!(
+        panel.iter().find(|e| e.session == id).unwrap().display_name,
+        "lead"
+    );
+}

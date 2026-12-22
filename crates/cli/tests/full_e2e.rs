@@ -1674,6 +1674,49 @@ fn cli_and_80_column_tui_control_the_same_pty_across_crashes() {
     fs::remove_dir_all(root).unwrap();
 }
 
+fn ascii_tui(
+    root: &Path,
+    runtime: &Path,
+    path: &str,
+) -> (
+    poimen_holder::pty::Pty,
+    mpsc::Receiver<Vec<u8>>,
+    poimen_holder::pty::Input,
+) {
+    let args = vec![
+        "-u".into(),
+        "POIMEN_RUNTIME_DIR".into(),
+        "-u".into(),
+        "POIMEN_SOCKET".into(),
+        format!("XDG_CONFIG_HOME={}", root.display()),
+        format!("HOME={}", root.display()),
+        format!("PATH={path}"),
+        "SHELL=/bin/sh".into(),
+        BIN.into(),
+        "--runtime-dir".into(),
+        runtime.display().to_string(),
+        "tui".into(),
+        "--ascii".into(),
+    ];
+    let (tui, mut reader, writer) = poimen_holder::pty::Pty::spawn(
+        "/usr/bin/env",
+        &args,
+        Some(root),
+        poimen_holder::pty::Size { rows: 24, cols: 80 },
+    )
+    .unwrap();
+    let (tx, rx) = mpsc::channel();
+    thread::spawn(move || {
+        let mut buf = [0; 4096];
+        while let Ok(n) = reader.read(&mut buf) {
+            if n == 0 || tx.send(buf[..n].to_vec()).is_err() {
+                break;
+            }
+        }
+    });
+    (tui, rx, writer)
+}
+
 #[test]
 fn empty_tab_and_modal_mouse_routing_at_80x24() {
     let root = temp_dir("empty-tab");
@@ -1698,37 +1741,7 @@ fn empty_tab_and_modal_mouse_routing_at_80x24() {
         &root.join("poimen/config.toml"),
         "schema_version = 1\n[tui]\nmouse = true\n",
     );
-    let args = vec![
-        "-u".into(),
-        "POIMEN_RUNTIME_DIR".into(),
-        "-u".into(),
-        "POIMEN_SOCKET".into(),
-        format!("XDG_CONFIG_HOME={}", root.display()),
-        format!("HOME={}", root.display()),
-        format!("PATH={path}"),
-        "SHELL=/bin/sh".into(),
-        BIN.into(),
-        "--runtime-dir".into(),
-        runtime.display().to_string(),
-        "tui".into(),
-        "--ascii".into(),
-    ];
-    let (mut tui, mut reader, mut writer) = poimen_holder::pty::Pty::spawn(
-        "/usr/bin/env",
-        &args,
-        Some(&root),
-        poimen_holder::pty::Size { rows: 24, cols: 80 },
-    )
-    .unwrap();
-    let (tx, rx) = mpsc::channel();
-    thread::spawn(move || {
-        let mut buf = [0; 4096];
-        while let Ok(n) = reader.read(&mut buf) {
-            if n == 0 || tx.send(buf[..n].to_vec()).is_err() {
-                break;
-            }
-        }
-    });
+    let (mut tui, rx, mut writer) = ascii_tui(&root, &runtime, path);
     let mut screen = MiniVtScreen::new(24, 80);
     let mut send = |keys: &[u8]| {
         writer.write_all(keys).unwrap();
@@ -1786,6 +1799,138 @@ fn empty_tab_and_modal_mouse_routing_at_80x24() {
     }
     cli(&["stop", "s1"]);
     cli(&["stop", "s2"]);
+    drop(daemon);
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+#[cfg(target_os = "linux")]
+fn rename_selection_and_live_process_marks_at_80x24() {
+    let root = temp_dir("rename");
+    let runtime = root.join("run");
+    let path = "/usr/bin:/bin";
+    let daemon = start_daemon(&runtime, path);
+    let cli = |args: &[&str]| {
+        let out = run_poimen(&runtime, &root, &root, path, args);
+        assert!(out.status.success(), "{args:?} {out:?}");
+        String::from_utf8(out.stdout).unwrap()
+    };
+    cli(&["workspace", "new"]);
+    for _ in 0..3 {
+        cli(&["tab", "new", "--workspace", "w1"]);
+    }
+    cli(&[
+        "start",
+        "--tab",
+        "w1:t1",
+        "--",
+        "/usr/bin/python3",
+        "-I",
+        "-c",
+        "import time; time.sleep(120)",
+    ]);
+    cli(&[
+        "agent",
+        "start",
+        "--name",
+        "dev",
+        "--workspace",
+        "w1",
+        "--tab",
+        "w1:t2",
+        "--provider",
+        "codex",
+        "--",
+        "/bin/sh",
+    ]);
+    let (mut tui, rx, mut writer) = ascii_tui(&root, &runtime, path);
+    let mut screen = MiniVtScreen::new(24, 80);
+    let mut send = |keys: &[u8]| {
+        writer.write_all(keys).unwrap();
+        writer.flush().unwrap();
+    };
+    wait_screen_contains(&rx, &mut screen, "[Py] s1");
+    wait_screen_contains(&rx, &mut screen, "[Cx] dev");
+    // F2 on a different pane must leave the live Python terminal focused.
+    send(b"\x1cjjjj\x1bOQ");
+    wait_screen_contains(&rx, &mut screen, ":rename w1:p2 ");
+    send(b"Review\r");
+    wait_screen_contains(&rx, &mut screen, "[Cx] Review");
+    assert!(screen.text().contains("[Py] s1"));
+    let panes: Value = serde_json::from_str(&cli(&["pane", "list"])).unwrap();
+    let name = |id: &str| {
+        panes["panes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|p| p["pane"] == id)
+            .unwrap()["name"]
+            .clone()
+    };
+    assert_eq!(name("w1:p2"), "Review");
+    assert!(name("w1:p1").is_null());
+    let agents: Value = serde_json::from_str(&cli(&["agent", "list"])).unwrap();
+    assert_eq!(agents["agents"][0]["name"], "dev");
+    send(b" rr");
+    wait_screen_contains(&rx, &mut screen, ":rename w1:p2 Review");
+    send(b"\x15\r");
+    wait_screen_contains(&rx, &mut screen, "[Cx] dev");
+    send(b"j rr");
+    wait_screen_contains(&rx, &mut screen, ":rename w1:t3 ");
+    send(b"Later\r");
+    wait_screen_contains(&rx, &mut screen, "Later t3 (0)");
+    send(b"j\x1bOQ");
+    wait_screen_contains(&rx, &mut screen, ":rename w1 ");
+    send(b"Product\r");
+    wait_screen_contains(&rx, &mut screen, "Product w1");
+    send(b"q");
+    let end = Instant::now() + Duration::from_secs(5);
+    while tui.try_wait().unwrap().is_none() {
+        assert!(Instant::now() < end);
+        thread::sleep(Duration::from_millis(20));
+    }
+    cli(&["stop", "s1"]);
+    cli(&["stop", "s2"]);
+    drop(daemon);
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn process_names_from_live_ptys_reach_the_explorer() {
+    let root = temp_dir("marks");
+    let runtime = root.join("run");
+    let path = "/usr/bin:/bin";
+    let daemon = start_daemon(&runtime, path);
+    let cli = |args: &[&str]| {
+        let out = run_poimen(&runtime, &root, &root, path, args);
+        assert!(out.status.success(), "{args:?} {out:?}");
+    };
+    cli(&["workspace", "new"]);
+    cli(&["tab", "new", "--workspace", "w1"]);
+    // Linux sets comm from the executable name. Use three local processes so
+    // this exercises /proc discovery without requiring any provider account.
+    for name in ["claude", "cargo", "go"] {
+        let exe = root.join(name);
+        write_private(&exe, "#!/bin/sh\nread -r line\n");
+        fs::set_permissions(&exe, fs::Permissions::from_mode(0o700)).unwrap();
+        cli(&["start", "--tab", "w1:t1", "--", exe.to_str().unwrap()]);
+    }
+    let (mut tui, rx, mut writer) = ascii_tui(&root, &runtime, path);
+    let mut screen = MiniVtScreen::new(24, 80);
+    for marker in ["[Cl] w1:p1", "[Rs] w1:p2", "[Go] w1:p3"] {
+        wait_screen_contains(&rx, &mut screen, marker);
+    }
+    writer.write_all(b"\x02d").unwrap();
+    writer.flush().unwrap();
+    let end = Instant::now() + Duration::from_secs(5);
+    while tui.try_wait().unwrap().is_none() {
+        assert!(Instant::now() < end);
+        thread::sleep(Duration::from_millis(20));
+    }
+    for id in ["s1", "s2", "s3"] {
+        cli(&["stop", id]);
+    }
     drop(daemon);
     fs::remove_dir_all(root).unwrap();
 }

@@ -1071,7 +1071,7 @@ pub fn run_tui(runtime_dir: &Path, poimen_exe: &Path, ascii_only: bool) -> Resul
         state.focus = router.focus;
         state.prefix_armed = router.prefix_armed;
         state.leader_seq = router.leader_seq.clone();
-        state.command_input = router.command_input.clone();
+        state.command_input = router.command_line();
         state.filter_input = router.filter_input.clone();
 
         if needs_draw {
@@ -1372,6 +1372,7 @@ pub fn run_tui(runtime_dir: &Path, poimen_exe: &Path, ascii_only: bool) -> Resul
                         }
                     }
                 }
+                Event::Mouse(_) if router.editing_label() => None,
                 Event::Mouse(mouse) if state.tui.mouse => {
                     let col = mouse.column;
                     let row = mouse.row;
@@ -2208,6 +2209,17 @@ pub fn run_tui(runtime_dir: &Path, poimen_exe: &Path, ascii_only: bool) -> Resul
                             }
                         }
                     }
+                    Action::RenameSelected => {
+                        if let Some((id, label)) = state.selected_label() {
+                            router.edit_label(id, label);
+                        } else {
+                            state.status_message =
+                                Some("select an item in the explorer first".into());
+                        }
+                    }
+                    Action::ApplyRename { target, name } => {
+                        set_label(&mut daemon, &runtime_dir, &mut state, target, Some(name));
+                    }
                     Action::TreeAdd => {
                         let rows = state.tree_rows();
                         match rows.get(state.tree_selected).cloned() {
@@ -2901,6 +2913,16 @@ fn rename_in_tui(
         state.status_message = Some("nothing with an id is focused".to_string());
         return;
     };
+    set_label(daemon, runtime_dir, state, target, name);
+}
+
+fn set_label(
+    daemon: &mut DaemonConn,
+    runtime_dir: &Path,
+    state: &mut ViewState,
+    target: String,
+    name: Option<String>,
+) {
     state.status_message = Some(
         match daemon.call(RequestBody::SetLabel {
             target: target.clone(),
