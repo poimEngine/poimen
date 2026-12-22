@@ -1,0 +1,216 @@
+{
+  "capability": "agent_coordination_v1",
+  "tools": [
+    {
+      "description": "Identify the authenticated agent, its workspace and its role.",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {},
+        "required": [],
+        "type": "object"
+      },
+      "name": "poimen_identity"
+    },
+    {
+      "description": "List agents and their process states in this workspace.",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {},
+        "required": [],
+        "type": "object"
+      },
+      "name": "poimen_list"
+    },
+    {
+      "description": "Inspect local delegation limits and remaining slots.",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {},
+        "required": [],
+        "type": "object"
+      },
+      "name": "poimen_capacity"
+    },
+    {
+      "description": "Send a direct brief, question or update to a workspace peer.",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "kind": {
+            "type": "string"
+          },
+          "payload": {
+            "type": "string"
+          },
+          "target": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "target",
+          "kind",
+          "payload"
+        ],
+        "type": "object"
+      },
+      "name": "poimen_send"
+    },
+    {
+      "description": "Read one page of messages. Continue with the returned cursor.",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "cursor": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "unread": {
+            "default": false,
+            "type": "boolean"
+          }
+        },
+        "required": [],
+        "type": "object"
+      },
+      "name": "poimen_inbox"
+    },
+    {
+      "description": "Acknowledge one processed inbox message.",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "message_id": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "message_id"
+        ],
+        "type": "object"
+      },
+      "name": "poimen_ack"
+    },
+    {
+      "description": "Ask the daemon to start a named child with a configured role.",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "name": {
+            "type": "string"
+          },
+          "role": {
+            "type": "string"
+          },
+          "task": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "name",
+          "role",
+          "task"
+        ],
+        "type": "object"
+      },
+      "name": "poimen_delegate"
+    },
+    {
+      "description": "Publish a result under a unique key for one recipient.",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "key": {
+            "type": "string"
+          },
+          "payload": {
+            "type": "string"
+          },
+          "target": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "target",
+          "key",
+          "payload"
+        ],
+        "type": "object"
+      },
+      "name": "poimen_deliver"
+    },
+    {
+      "description": "Register a result dependency and wait up to 3000 ms for delivery.",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "key": {
+            "type": "string"
+          },
+          "target": {
+            "type": "string"
+          },
+          "timeout_ms": {
+            "default": 0,
+            "format": "uint32",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "target",
+          "key"
+        ],
+        "type": "object"
+      },
+      "name": "poimen_wait"
+    },
+    {
+      "description": "Read a result from a specific peer without registering a wait.",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "key": {
+            "type": "string"
+          },
+          "target": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "target",
+          "key"
+        ],
+        "type": "object"
+      },
+      "name": "poimen_read"
+    },
+    {
+      "description": "List this agent's dependencies.",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {},
+        "required": [],
+        "type": "object"
+      },
+      "name": "poimen_waits"
+    },
+    {
+      "description": "Cancel this agent's pending dependency.",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "wait_id": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "wait_id"
+        ],
+        "type": "object"
+      },
+      "name": "poimen_cancel"
+    }
+  ]
+}

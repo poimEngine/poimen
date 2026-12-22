@@ -3,6 +3,7 @@
 //! Wire format: a 4-byte big-endian length followed by that many bytes of UTF-8 JSON.
 //! See `docs/protocol/local.md`.
 
+pub mod coordination;
 mod frame;
 pub mod holder;
 mod message;

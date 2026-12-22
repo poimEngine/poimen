@@ -56,6 +56,7 @@ struct DaemonConn {
     stream: UnixStream,
     next_id: u64,
     pending_directory: Option<Directory>,
+    coordination: bool,
 }
 
 impl DaemonConn {
@@ -90,6 +91,7 @@ impl DaemonConn {
             stream,
             next_id: 1,
             pending_directory: None,
+            coordination: false,
         };
         match conn.call(RequestBody::Hello { versions: vec![1] })? {
             ResponseBody::HelloOk { version: 1 } => Ok(conn),
@@ -104,10 +106,23 @@ impl DaemonConn {
     fn call_page(&mut self, body: RequestBody) -> Result<ResponseBody, String> {
         let id = self.next_id;
         self.next_id += 1;
+        let hello = matches!(body, RequestBody::Hello { .. });
+        if matches!(body, RequestBody::CreateAgent { .. }) && !self.coordination {
+            return Err("agent coordination requires an updated daemon".into());
+        }
         write_request(&mut self.stream, &Request { id, body })
             .map_err(|e| format!("daemon write failed: {e:?}"))?;
-        let res: Response =
-            read_frame(&mut self.stream).map_err(|e| format!("daemon read failed: {e:?}"))?;
+        let res: Response = if hello {
+            let greeting: poimen_protocol::HelloResponse =
+                read_frame(&mut self.stream).map_err(|e| format!("daemon read failed: {e:?}"))?;
+            self.coordination = greeting
+                .capabilities
+                .iter()
+                .any(|c| c == poimen_protocol::coordination::COORDINATION);
+            greeting.response
+        } else {
+            read_frame(&mut self.stream).map_err(|e| format!("daemon read failed: {e:?}"))?
+        };
         if res.id != id {
             return Err("daemon response id mismatch".into());
         }
@@ -572,9 +587,19 @@ fn create_command_session(
     workspace: Option<WorkspaceId>,
     tab: Option<TabId>,
 ) -> Result<CreatedSessionTuple, String> {
-    create_command_session_with_env(daemon, program, args, None, workspace, tab, BTreeMap::new())
+    create_command_session_with_env(
+        daemon,
+        program,
+        args,
+        None,
+        workspace,
+        tab,
+        BTreeMap::new(),
+        None,
+    )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn create_command_session_with_env(
     daemon: &mut DaemonConn,
     program: String,
@@ -583,19 +608,32 @@ fn create_command_session_with_env(
     workspace: Option<WorkspaceId>,
     tab: Option<TabId>,
     extra_env: BTreeMap<String, String>,
+    policy: Option<poimen_protocol::coordination::AgentPolicy>,
 ) -> Result<CreatedSessionTuple, String> {
     let cwd = cwd_override
         .or_else(|| std::env::current_dir().ok())
         .map(|p| p.display().to_string());
-    match daemon.call(RequestBody::Create {
-        program,
-        args,
-        cwd,
-        workspace,
-        tab,
-        request_id: None,
-        extra_env,
-    })? {
+    let request = match policy {
+        Some(policy) => RequestBody::CreateAgent {
+            policy: Box::new(policy),
+            program,
+            args,
+            cwd,
+            workspace,
+            tab,
+            extra_env,
+        },
+        None => RequestBody::Create {
+            program,
+            args,
+            cwd,
+            workspace,
+            tab,
+            request_id: None,
+            extra_env,
+        },
+    };
+    match daemon.call(request)? {
         ResponseBody::Created { info } => {
             let (ws, t, p) = match info.topology {
                 Some(topo) => (Some(topo.workspace), Some(topo.tab), Some(topo.pane)),
@@ -2041,26 +2079,26 @@ pub fn run_tui(runtime_dir: &Path, poimen_exe: &Path, ascii_only: bool) -> Resul
                             match target_tab_res {
                                 Ok((w, tab)) => {
                                     let prog = program.unwrap_or_else(default_shell);
-                                    match create_command_session(
+                                    match create_command_session_with_env(
                                         &mut daemon,
                                         prog,
                                         args,
+                                        None,
                                         Some(w),
                                         Some(tab),
+                                        BTreeMap::new(),
+                                        Some(poimen_protocol::coordination::AgentPolicy {
+                                            name: name.clone(),
+                                            role: None,
+                                            provider: None,
+                                            model: None,
+                                            worktree_path: None,
+                                            can_spawn: false,
+                                            read_only: false,
+                                            permission_ceiling: "deny".into(),
+                                        }),
                                     ) {
-                                        Ok((sid, _, _, pane_opt)) => {
-                                            if let Some(pane) = pane_opt {
-                                                let _ = daemon.call(RequestBody::RegisterAgent {
-                                                    name: name.clone(),
-                                                    session: sid,
-                                                    workspace: w,
-                                                    pane,
-                                                    provider: None,
-                                                    role: None,
-                                                    model: None,
-                                                    worktree_path: None,
-                                                });
-                                            }
+                                        Ok((sid, _, _, _)) => {
                                             if let Ok(fresh) = load_sessions(
                                                 &mut daemon,
                                                 &runtime_dir,
@@ -3362,20 +3400,9 @@ fn spawn_role_in_tui(
         Some(ws),
         Some(tab),
         prepared.env,
+        Some(prepared.policy),
     ) {
         Ok((sid, _, _, pane_opt)) => {
-            if let Some(pane) = pane_opt {
-                let _ = daemon.call(RequestBody::RegisterAgent {
-                    name: agent_name.clone(),
-                    session: sid,
-                    workspace: ws,
-                    pane,
-                    provider: Some(vendor_name.clone()),
-                    role: Some(role.name.clone()),
-                    model: model.clone(),
-                    worktree_path: worktree_path.as_ref().map(|p| p.display().to_string()),
-                });
-            }
             if !plan.injects_instructions()
                 && note.is_none()
                 && let Some(prompt_text) = task

@@ -110,6 +110,16 @@ impl PoimenClient {
         body: RequestBody,
         deadline: Instant,
     ) -> Result<ResponseBody, SdkError> {
+        if matches!(
+            body,
+            RequestBody::Coordinate { .. } | RequestBody::CreateAgent { .. }
+        ) && !self.supports(poimen_protocol::coordination::COORDINATION)
+        {
+            return Err(SdkError::Daemon {
+                code: poimen_protocol::ErrorCode::UnsupportedVersion,
+                message: "agent coordination requires an updated daemon".into(),
+            });
+        }
         let id = self.next_id;
         self.next_id += 1;
         let hello = matches!(body, RequestBody::Hello { .. });

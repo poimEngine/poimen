@@ -240,3 +240,24 @@ fn mismatched_panel_reply_is_never_used() {
         },
     )
 }
+
+#[test]
+fn legacy_peer_never_receives_unnegotiated_coordination() {
+    fixture(
+        false,
+        |sock| {
+            let mut client = PoimenClient::connect(sock).unwrap();
+            let result = client.call(RequestBody::Coordinate {
+                action: poimen_protocol::coordination::Coordination::Identity {},
+            });
+            assert!(matches!(
+                result,
+                Err(SdkError::Daemon {
+                    code: ErrorCode::UnsupportedVersion,
+                    ..
+                })
+            ));
+        },
+        |_| {},
+    );
+}

@@ -63,4 +63,4 @@ efectivos dependen del proceso y de los controles del proveedor.
 `--no-prompt-paste` omite el objetivo. La presencia de una guía en disco
 no acredita que el modelo la haya leído. Comprueba el resultado en el panel.
 
-[Contrato de los adaptadores](../providers/contract.md) · [Volver al manual](README.md)
+[Coordinar agentes](coordinacion.md) · [Contrato de los adaptadores](../providers/contract.md) · [Volver al manual](README.md)

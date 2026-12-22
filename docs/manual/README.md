@@ -4,6 +4,8 @@
 
 ---
 
+[Coordinar agentes con la CLI y MCP](coordinacion.md)
+
 ## 1. Qué es Poimen
 
 **Poimen** es un runtime persistente en Rust para shells y agentes de código (estilo `tmux` diseñado desde cero para agentes):

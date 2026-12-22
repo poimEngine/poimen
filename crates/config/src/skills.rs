@@ -187,7 +187,9 @@ You are running inside a managed **Poimen** pane. Every `poimen` CLI command aut
 ## 5. Coordination & Safety Boundaries\n\
 - Honor `POIMEN_PERMISSION_CEILING` (`deny|ask|edit|full`) and `POIMEN_READ_ONLY` (`1` = strictly read-only, never mutate repo files).\n\
 - Never edit another agent's `worktree_path`; hand off commits/branches via `deliverable` bus messages.\n\
-- Only lead roles (`can_spawn = true`, e.g. `brain`) should spawn workers with `poimen spawn <role> \"<task>\"` or `poimen pattern run <pattern> \"<task>\"`.",
+- Run `poimen agent coord identity` and `poimen agent coord capacity`. If authorized, request a child with `poimen agent coord delegate --role tester --name checks --task \"Run tests\"`. Never create raw panes to bypass a refusal.\n\
+- Agree on a unique result key. The worker runs `poimen agent coord deliver --target lead --key test-42 --payload \"passed\"`. The recipient runs `poimen agent coord wait --target checks --key test-42 --timeout-ms 2000`. Use `read` with the same target and key to retrieve the result. A pending wait survives a timeout. A delivery still needs review.\n\
+- For a local MCP client start `poimen mcp` over stdio in this agent session. The tools use the same operation names prefixed with `poimen_`.",
         ),
         (
             "poimen-bus",
@@ -197,7 +199,7 @@ You are running inside a managed **Poimen** pane. Every `poimen` CLI command aut
         (
             "poimen-orchestrate",
             "Use when spawning, inspecting, or coordinating panes and agents via the Poimen JSON CLI.",
-            "# Poimen Orchestration\n\n- Inspect topology and peers via `poimen agent whoami`, `poimen agent list`, `poimen workspace list`, `poimen tab list`, and `poimen pane list`.\n- Launch single role agents with `poimen spawn <role> \"<task>\"`, multi-role teams with `poimen pattern run <pattern> \"<task>\"`, or raw panes via `poimen pane split --no-focus`.\n- Check exit codes strictly: `0` ok JSON stdout, `1` runtime error JSON stderr, `2` usage error.",
+            "# Poimen Orchestration\n\n- Inspect topology and peers via `poimen agent whoami`, `poimen agent list`, `poimen workspace list`, `poimen tab list`, and `poimen pane list`.\n- Check `poimen agent coord capacity`. Use `poimen agent coord delegate --role tester --name checks --task \"Test the patch\"` only if authorized.\n- Check exit codes strictly: `0` ok JSON stdout, `1` runtime error JSON stderr, `2` usage error.",
         ),
     ];
 
