@@ -472,3 +472,5 @@ poimen policy 2048 1024
 Los dos números representan la estimación de RAM de un worker y el presupuesto, en MiB. Si los omites se utilizan 64 y 1024. El daemon evalúa una máquina vacía simulada con esa memoria total y disponible. `probe.decision` puede ser `allow`, `queue` o `deny`. La compilación comunitaria comprueba la cantidad de sesiones y permite ambos ejemplos en la máquina vacía.
 
 La consulta deja intactas las sesiones y las reservas. La aplicación del presupuesto a todos los lanzamientos se aborda en P04. Si las políticas difieren, comprueba la ruta del ejecutable y el runtime al que apunta el cliente. Un daemon anterior a esta extensión puede rechazar la consulta. La CLI devuelve 1 al fallar la conexión o la consulta y 2 ante argumentos inválidos.
+
+[Acceso local, propietarios y enlaces simbólicos](acceso-local.md)

@@ -1,6 +1,8 @@
 //! Unix transport authentication. Tokens belong to one listener, not a user profile.
 //! Local processes with unrestricted access to the owner's files remain trusted.
 
+mod paths;
+pub use paths::{ensure_owned_dir, reject_links};
 mod peer;
 pub use peer::{current_uid, peer_session};
 
@@ -62,7 +64,12 @@ fn read_key(stream: &UnixStream) -> io::Result<[u8; 32]> {
         .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
         .open(socket.with_extension("auth"))?;
     let meta = file.metadata()?;
-    if !meta.is_file() || meta.uid() != owner || meta.mode() & 0o077 != 0 || meta.len() != 32 {
+    if !meta.is_file()
+        || meta.uid() != owner
+        || meta.nlink() != 1
+        || meta.mode() & 0o077 != 0
+        || meta.len() != 32
+    {
         return Err(io::Error::new(
             io::ErrorKind::PermissionDenied,
             "invalid local credential file",

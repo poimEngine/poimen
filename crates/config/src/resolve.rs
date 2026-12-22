@@ -199,6 +199,21 @@ pub fn resolve_with_lua(
         }
         // Contract 11 §7 safety: project files may restrict role permissions, never widen them.
         for (role_name, pr) in &p.roles {
+            let previous = config.roles.get(role_name);
+            if pr.can_spawn == Some(true) && !previous.is_some_and(|r| r.can_spawn) {
+                return Err(err(
+                    &format!("roles.{role_name}.can_spawn"),
+                    "only user settings may grant permission to spawn other roles".into(),
+                ));
+            }
+            if pr.resource_role == Some(crate::RoleResourceTier::Lead)
+                && !previous.is_some_and(|r| r.resource_role == crate::RoleResourceTier::Lead)
+            {
+                return Err(err(
+                    &format!("roles.{role_name}.resource_role"),
+                    "only user settings may assign lead priority".into(),
+                ));
+            }
             if let Some(existing) = config.roles.get(role_name) {
                 if let Some(wanted) = pr.permission_ceiling
                     && wanted > existing.permission_ceiling
