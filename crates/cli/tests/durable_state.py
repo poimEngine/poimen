@@ -219,6 +219,15 @@ os.execv(sys.argv[1], sys.argv[1:])
         child = int(starts.read_text())
         for _ in range(2):
             with self.daemon():
+                # The shell can write the marker before its holder publishes
+                # metadata. An early retry may be ambiguous, never a new launch.
+                retry = sp.run([BINARY, *self.request()], env=self.env, text=True,
+                               capture_output=True, timeout=5)
+                if retry.returncode:
+                    self.assertIn("AmbiguousRecovery", retry.stderr)
+                    self.eventually(lambda: self.sql("SELECT status FROM create_requests") == [("completed",)])
+                else:
+                    self.assertIn(f"s1 (pid {child}, state running", retry.stdout)
                 self.assertIn(f"s1 (pid {child}, state running", self.cli(*self.request()))
                 self.assertEqual(self.sql("SELECT holder_pid,child_pid FROM session_attempts"),
                                  [(holder, child)])
