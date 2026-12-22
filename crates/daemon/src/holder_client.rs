@@ -469,3 +469,35 @@ fn spawn_detached(
         Err(e) => Err(e),
     }
 }
+
+pub(crate) fn reclaim_history(
+    dir: &Path,
+    session: SessionId,
+    child: u32,
+    generation: u64,
+    revision: u64,
+    action: poimen_protocol::holder::HistoryAction,
+) -> io::Result<()> {
+    let (mut stream, pid) = connect_and_hello(dir, session)?;
+    if pid != child {
+        return Err(io::Error::other("stale PTY generation"));
+    }
+    write_request(
+        &mut stream,
+        &HolderRequest {
+            id: 2,
+            body: HolderRequestBody::ReclaimHistory {
+                generation,
+                revision,
+                action,
+            },
+        },
+    )
+    .map_err(frame_to_io)?;
+    let reply: HolderResponse = read_frame(&mut stream).map_err(frame_to_io)?;
+    match reply.body {
+        HolderResponseBody::Done if reply.id == 2 => Ok(()),
+        HolderResponseBody::Error { message, .. } => Err(io::Error::other(message)),
+        _ => Err(io::Error::other("unexpected history reply")),
+    }
+}

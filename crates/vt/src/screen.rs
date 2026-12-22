@@ -1,5 +1,8 @@
 //! Renderer-independent terminal screen model backed by `alacritty_terminal` and `vte`.
 
+mod history;
+pub use history::PreparedHistory;
+
 use alacritty_terminal::Term;
 use alacritty_terminal::event::VoidListener;
 use alacritty_terminal::grid::Dimensions;
@@ -111,6 +114,7 @@ pub struct Screen {
     rows: u16,
     cols: u16,
     seq: u64,
+    history_limit: usize,
 }
 
 impl Screen {
@@ -134,6 +138,7 @@ impl Screen {
             rows,
             cols,
             seq: 0,
+            history_limit: scrollback,
         }
     }
 

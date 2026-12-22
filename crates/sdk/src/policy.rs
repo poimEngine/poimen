@@ -204,6 +204,31 @@ pub struct CleanupReport {
 pub trait ResourceGovernor: Send + Sync {
     fn name(&self) -> &'static str;
 
+    /// Opt in to the daemon's periodic, one-action pressure controller.
+    fn live_reclaim(&self) -> bool {
+        false
+    }
+
+    /// Only measured usage, including the daemon and holders, drives recovery.
+    fn plan_live_reclaim(
+        &self,
+        _host: &HostMemorySnapshot,
+        _sessions: &[SessionResourceSnapshot],
+        _infrastructure_bytes: u64,
+    ) -> Option<ReclaimAction> {
+        None
+    }
+
+    /// The composed holder uses the same governor factory as the daemon.
+    /// Create files lazily so an unavailable disk cannot prevent PTY startup.
+    fn history_store(
+        &self,
+        _root: &std::path::Path,
+        _session: SessionId,
+    ) -> Option<Box<dyn crate::history::HistoryStore>> {
+        None
+    }
+
     fn admit(
         &self,
         req: &AdmissionRequest,

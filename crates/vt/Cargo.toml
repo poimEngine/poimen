@@ -7,3 +7,4 @@ publish.workspace = true
 
 [dependencies]
 alacritty_terminal = "0.26.0"
+serde_json = "1.0.157"

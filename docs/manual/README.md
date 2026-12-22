@@ -494,3 +494,21 @@ Si recibes `queued: resource_capacity`, el daemon ya ha reintentado brevemente y
 ### Alcance de las skills
 
 Cada `SKILL.md` admite hasta 64 KiB de texto UTF-8, incluidos los metadatos. Usa archivos y directorios reales. El proyecto puede aportar guías por rol y desactivar guías adicionales. Las guías globales se definen en la configuración de usuario o vienen integradas. Si un proyecto contiene `.poimen/skills/_global`, revisa las guías y pásalas a la configuración personal o asígnalas a roles concretos. Comprueba el catálogo con `poimen config check` y `poimen skill explain NOMBRE`.
+
+### Historial bajo presión de memoria
+
+Con la política de recuperación activa, el daemon comprueba el consumo cada dos segundos. Selecciona una sola terminal sin clientes conectados, con al menos 30 segundos sin actividad y 256 KiB de historial. Al alcanzar un 75 % del presupuesto puede conservar solo las últimas líneas que caben en 64 KiB. Al alcanzar el 85 % prefiere guardar en disco el historial de Worker o Idle. La pantalla visible y la salida reciente siguen en la terminal. La recuperación automática nunca termina una sesión.
+
+Usa `poimen inspect s1` para distinguir los resultados.
+
+| Campo | Qué representa |
+| --- | --- |
+| `history_lines` y `history_grid_bytes` | Líneas antiguas en memoria y tamaño estimado de sus celdas. |
+| `history_saved_lines` y `history_disk_bytes` | Líneas guardadas y bytes del contenido en disco. |
+| `history_trimmed_lines` | Líneas antiguas eliminadas al compactar. El recorte es permanente. |
+| `history_rss_reclaimed_bytes` | Disminución observada en la memoria residente del proceso de terminal durante la última acción. Puede valer cero o `unknown`. |
+| `history_error` | Motivo por el que quedó pendiente una operación. |
+
+Al volver al panel en la TUI o usar `poimen attach s1` se intenta recuperar el historial. Si falla, la sesión sigue abierta. Conserva el archivo `s1.spill` en la carpeta privada `history` de la instancia. Comprueba el espacio disponible, los permisos y el error antes de reconectar. Una copia dañada exige recuperar los datos originales. No cierres la sesión si quieres recuperar su historial. Mientras quede un error de recuperación, las aperturas nuevas pueden devolver `resource_capacity`.
+
+La política comunitaria mantiene la admisión de memoria. El guardado automático requiere una distribución con la política de recuperación habilitada. Tras reiniciar el daemon, las sesiones adoptadas pueden restaurar una copia existente y quedan fuera de nuevos recortes mientras se desconozca su rol original.

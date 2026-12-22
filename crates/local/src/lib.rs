@@ -1,6 +1,7 @@
 //! Unix transport authentication. Tokens belong to one listener, not a user profile.
 //! Local processes with unrestricted access to the owner's files remain trusted.
 
+pub mod history;
 mod paths;
 pub use paths::{ensure_owned_dir, reject_links};
 mod peer;

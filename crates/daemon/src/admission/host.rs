@@ -15,14 +15,14 @@ fn kib(text: &str, name: &str) -> Option<u64> {
     value.checked_mul(1024)
 }
 
-pub(super) fn rss(pid: u32) -> Option<u64> {
+pub(crate) fn rss(pid: u32) -> Option<u64> {
     kib(
         &fs::read_to_string(format!("/proc/{pid}/status")).ok()?,
         "VmRSS:",
     )
 }
 
-pub(super) fn measure() -> Option<HostMemorySnapshot> {
+pub(crate) fn measure() -> Option<HostMemorySnapshot> {
     let mem = fs::read_to_string("/proc/meminfo").ok()?;
     let groups = fs::read_to_string("/proc/self/cgroup").ok()?;
     let cap = match std::env::var("POIMEN_MEMORY_BUDGET_MIB") {

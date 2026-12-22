@@ -41,3 +41,9 @@ capacity, creation waits and returns `resource_capacity`.
 The synthetic `policy` probe has no live sessions or infrastructure costs.
 See [the wire contract](../protocol/local.md#capacity-when-creating-a-session)
 for retry and compatibility details.
+
+## Reclaiming a live terminal
+
+`ResourceGovernor` opts in through `live_reclaim`, `plan_live_reclaim` and `history_store`. The defaults disable reclamation. The daemon passes measured session usage and separate daemon and holder RSS. Reservations influence admission only. A missing measurement skips the sample. The returned action is revalidated by the daemon and the target holder. Re-evaluation uses fresh readings after each action.
+
+The holder obtains a session-scoped `poimen_sdk::history::HistoryStore` from the same executable. Implement `save` with bounded writes, durable publication and read-back verification. `load` decodes directly into a staged grid and must report incomplete reads, changed file identity or checksum errors. `retire` is called after successful installation or when a session ends. The receipt is held by the live holder. Storage failures are reported through [holder status](../protocol/holder.md#optional-pressure-controller). The last observed RSS delta can be absent, zero or positive. The number of bytes written to disk is a separate measurement.

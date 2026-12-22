@@ -56,6 +56,7 @@ fn requests() -> Vec<(&'static str, HolderRequest)> {
 fn responses() -> Vec<(&'static str, HolderResponse)> {
     let r = |id, body| HolderResponse { id, body };
     let status = HolderStatus {
+        history: None,
         child_pid: 4242,
         rows: 24,
         cols: 80,
@@ -268,6 +269,7 @@ fn malformed_holder_messages_are_rejected() {
 #[test]
 fn holder_status_telemetry_fields_round_trip() {
     let status = HolderStatus {
+        history: None,
         child_pid: 4242,
         rows: 24,
         cols: 80,
@@ -290,4 +292,39 @@ fn holder_status_telemetry_fields_round_trip() {
     write_frame(&mut buf, &msg).unwrap();
     let back: HolderResponse = read_frame(&mut Cursor::new(buf)).unwrap();
     assert_eq!(back, msg);
+}
+
+#[test]
+fn memory_requests_are_additive_and_a_legacy_status_has_no_history() {
+    use poimen_protocol::holder::{HistoryAction, HolderRequest, HolderRequestBody, HolderStatus};
+    let status: HolderStatus = serde_json::from_str(
+        r#"{"child_pid":5,"rows":24,"cols":80,"output_offset":1,"last_input_seq":0,"exit":null}"#,
+    )
+    .unwrap();
+    assert!(status.history.is_none());
+    for body in [
+        HolderRequestBody::RestoreHistory,
+        HolderRequestBody::ReclaimHistory {
+            generation: 10,
+            revision: 33,
+            action: HistoryAction::Spill,
+        },
+        HolderRequestBody::ReclaimHistory {
+            generation: 11,
+            revision: 33,
+            action: HistoryAction::Compact {
+                target_bytes: 65536,
+            },
+        },
+    ] {
+        let req = HolderRequest { id: 9, body };
+        let raw = serde_json::to_vec(&req).unwrap();
+        assert_eq!(serde_json::from_slice::<HolderRequest>(&raw).unwrap(), req);
+    }
+    assert!(
+        serde_json::from_str::<HolderRequest>(
+            r#"{"id":2,"type":"reclaim_history","revision":1,"action":{"kind":"spill"}}"#
+        )
+        .is_err()
+    );
 }

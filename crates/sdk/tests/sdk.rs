@@ -78,6 +78,7 @@ fn external_rust_consumer_builds_and_passes_against_public_sdk_only() {
 fn unavailable_rss_is_distinct_from_zero_and_cgroup_takes_precedence() {
     use poimen_protocol::holder::HolderStatus;
     let mut status = HolderStatus {
+        history: None,
         child_pid: 123,
         rows: 24,
         cols: 80,

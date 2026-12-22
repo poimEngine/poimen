@@ -1,6 +1,6 @@
 //! Admission for every session launch. Starting entries in the registry are
 //! reservations. Transition to a final state releases them without a second ledger.
-mod host;
+pub(crate) mod host;
 use crate::holder_client::query_for_admission;
 use poimen_config::RoleResourceTier;
 use poimen_domain::session::SessionId;
@@ -81,6 +81,13 @@ pub(crate) fn decide(
             }
             if status.exit.is_some() {
                 continue;
+            }
+            if status
+                .history
+                .as_ref()
+                .is_some_and(|h| h.last_error.is_some())
+            {
+                return wait("history recovery pending");
             }
             let mut observed =
                 SessionResourceSnapshot::from_holder_status(id, role, true, 0, &status);

@@ -77,3 +77,13 @@ The launcher and holder must come from the same binary revision. This changes th
 The daemon retains the child handles of the holders it launches and checks for completion every 250 ms. Surviving holders adopted after a restart belong to a different parent. Cleanup signals individual attributed PIDs directly, without invoking a command from the session's search path.
 
 A missing RSS observation remains absent in `HolderStatus`. A readable `VmRSS: 0 kB` is a measured zero. If any live member lacks a sample, the aggregate RSS is unknown. A delegated cgroup's `memory.current` takes precedence when available. The holder reports reclaimed bytes only if both observations are available.
+
+## Optional pressure controller
+
+A holder can include `history` in `status`. Its `generation` identifies the current holder incarnation and `revision` changes with output, input, focus and reclamation. An older status without this object is ineligible. A session is also excluded while it has attached clients, an alternate screen, a pending archive or a role that could not be recovered after adoption.
+
+`reclaim_history` requires both values and one action, either `{"kind":"compact","target_bytes":65536}` or `{"kind":"spill"}`. The daemon checks the holder and child PIDs and registry eligibility again. The holder checks its live state and both counters before touching the grid. The PTY child cannot issue these requests as the owner. Policies can propose at most one action for each sample. The live controller never sends an eviction.
+
+`restore_history` stages off-screen cells in a bounded grid. The holder keeps the parser, visible rows, cursor, subscriber offsets and the 64 KiB output ring. The store verifies a complete stream and the original file receipt. Only then does the holder swap in the grid, retaining newer rows within the normal line cap. It acknowledges installation before retiring the archive. Failed retirement retries only the acknowledgement. On invalid input the live grid is unchanged. Subscribe, focus and resize also request restoration.
+
+The internal VT stream uses `PMNGRID1`, column and line counts checked against the live session, then runs per row. A run contains a nonzero 16-bit count and a 32-bit value. A set high bit encodes a plain Unicode scalar. Otherwise the value is the byte size of a JSON cell with style and optional combining characters. Numbers are little endian. Bounds are 10,000 rows, 64 KiB per styled cell and 64 MiB for grid storage. The store must also cap file input. No frame transports a history buffer. Only the session's own holder may install the data. A new process cannot adopt another holder's file as its history.
