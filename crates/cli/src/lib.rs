@@ -4,6 +4,7 @@ mod attach;
 mod client;
 pub mod json_cli;
 pub mod roles_cli;
+mod validation;
 
 use crate::attach::run_attach;
 use crate::client::{DaemonClient, fmt_daemon_error};
@@ -36,6 +37,9 @@ USAGE:
 COMMANDS:
   tui [--ascii]                Open the interactive workspace TUI (auto-starts daemon)
   daemon                       Run the per-user daemon
+  validate --input FILE [--timeout-ms N] [--exclusive] [--strict|--adaptive|
+           --workers N --max-concurrent N] -- CMD [ARGS...]
+                               Run a finite job under shared per-user limits (JSON)
   policy [ESTIMATE_MIB BUDGET_MIB]
                                Probe the daemon's worker policy on an empty synthetic host (JSON)
   start [--request-id <ID>] [--cwd <DIR>] [-- <CMD> [ARGS...]]
@@ -130,6 +134,7 @@ where
             println!("poimen {}", env!("CARGO_PKG_VERSION"));
             Ok(())
         }
+        "validate" => validation::launch(&rest),
         "holder" => run_holder(&rest, governor.as_ref()).map_err(CliError::Message),
         "tui" => {
             let (runtime, rest) =
@@ -833,6 +838,11 @@ fn fmt_state(s: &StateInfo) -> String {
 
 /// Run all executable modes with one compiled governor, preserving the CLI exit contract.
 pub fn main_with_governor(governor: Box<dyn ResourceGovernor>) -> ExitCode {
+    match std::env::args().nth(1).as_deref() {
+        Some("__validation-supervisor") => return validation::supervise(governor.as_ref()),
+        Some("__validation-exec") => return validation::execute(),
+        _ => {}
+    }
     match dispatch(std::env::args().skip(1), governor) {
         Ok(()) => ExitCode::SUCCESS,
         Err(CliError::Message(msg)) => {

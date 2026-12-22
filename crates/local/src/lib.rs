@@ -3,7 +3,7 @@
 
 pub mod history;
 mod paths;
-pub use paths::{ensure_owned_dir, open_regular_beneath, reject_links};
+pub use paths::{ensure_owned_dir, open_regular_beneath, private_lock_file, reject_links};
 mod peer;
 pub use peer::{current_uid, disconnected, peer_pid, peer_session, process_birth, process_gone};
 
@@ -28,7 +28,7 @@ pub struct Envelope<T> {
 pub struct ListenerKey([u8; 32]);
 
 impl ListenerKey {
-    /// Call after binding the socket, before accepting any connections.
+    /// The caller must have exclusive ownership of the listener path before rotating its key.
     pub fn publish(socket: &Path) -> io::Result<Self> {
         let mut key = [0; 32];
         File::open("/dev/urandom")?.read_exact(&mut key)?;

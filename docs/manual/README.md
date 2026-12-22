@@ -604,3 +604,22 @@ El ejemplo permite hasta cuatro trabajos simultáneos con dos trabajadores solic
 También puedes usar `poimen.setup({validation = {mode = "adaptive"}})` en el `init.lua` de usuario. Para pasar de valores explícitos a adaptativos elimina la configuración explícita de ambas fuentes. Los proyectos no pueden cambiar estos límites compartidos.
 
 Comprueba la configuración con `poimen config check` y consulta `poimen config explain validation`. También puedes consultar `validation.mode`, `validation.workers` y `validation.max_concurrent`.
+
+### Ejecutar validaciones con un límite compartido
+
+Desde la raíz de un proyecto Rust, lanza una orden finita con `poimen validate`. No necesitas abrir la TUI ni arrancar el daemon.
+
+```sh
+poimen validate --input Cargo.toml --input Cargo.lock -- cargo check --locked
+poimen validate --input Cargo.toml --workers 2 --max-concurrent 2 -- cargo test
+poimen validate --input Cargo.toml --exclusive --timeout-ms 30000 -- cargo fmt --check
+```
+
+Los lanzadores del mismo usuario con el mismo `XDG_RUNTIME_DIR` comparten la cola, aunque trabajen en carpetas distintas. Usa el directorio absoluto privado de tu sesión de Linux, de tu propiedad y con permisos `0700`. Si aparece `unsafe_runtime`, comprueba los permisos y enlaces del directorio y de `poimen-validation-v1`. Evita borrar archivos de bloqueo mientras haya trabajos activos.
+
+- Por defecto se usa la configuración de usuario. Para una sola orden, elige `--strict`, `--adaptive` o el par `--workers N --max-concurrent N`. Se respeta el menor límite entre el trabajo candidato y los trabajos activos. Con `--exclusive` esperas a que terminen los demás y reservas toda la capacidad hasta salir.
+- `--input` se puede repetir. Indica archivos regulares existentes. Si alguno cambia de identidad o metadatos durante la espera, recibirás `input_changed` y la orden no arrancará. Revisa los cambios antes de volver a lanzarla. La comprobación acaba justo antes de iniciar la orden.
+- `--timeout-ms` incluye la cola y la ejecución. El plazo predeterminado es de diez minutos. Pulsa `Ctrl+C` para cancelar. El supervisor del mismo binario limpia los procesos atribuibles antes de devolver el permiso. Con `process_group_limited` un descendiente que se desvincule puede escapar de la limpieza.
+- El programa recibe `POIMEN_VALIDATION_WORKERS`, `CARGO_BUILD_JOBS` y `RUST_TEST_THREADS`. El número de trabajadores es una indicación para herramientas compatibles. Las órdenes ejecutadas fuera de `poimen validate` no participan en la cola.
+
+La salida estándar contiene un informe JSON. `queue_ms` mide la espera, `workers` informa del límite solicitado, `outcome` resume el resultado y `exit_code` conserva el código de la orden si lo hay. Por ejemplo, `failed` con `exit_code` igual a `17` significa que la orden terminó con ese código. Poimen devuelve un estado distinto de cero si falla la validación. La orden se ejecuta sin entrada interactiva y su salida se descarta. Si necesitas un diagnóstico, configura la herramienta para escribir en un archivo privado.

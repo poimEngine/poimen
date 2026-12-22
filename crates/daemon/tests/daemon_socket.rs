@@ -274,6 +274,36 @@ fn socket_permissions_live_incumbent_and_clean_shutdown() {
 }
 
 #[test]
+fn startup_excludes_competitors_and_never_listens_on_a_stale_key() {
+    let runtime = unique_dir();
+    fs::create_dir(&runtime).unwrap();
+    let uid = current_uid().unwrap();
+    let socket = socket_path(&runtime);
+    let auth = socket.with_extension("auth");
+    let gate = poimen_local::private_lock_file(&runtime.join("daemon.bind")).unwrap();
+    gate.try_lock().unwrap();
+    let err = OwnedSocket::bind(&runtime, uid).err().unwrap();
+    assert_eq!(err.kind(), io::ErrorKind::AddrInUse);
+    assert!(!socket.exists() && !auth.exists());
+    drop(gate);
+
+    // Force publication to fail before the new listener can accept a client.
+    fs::create_dir(&auth).unwrap();
+    assert!(OwnedSocket::bind(&runtime, uid).is_err());
+    assert!(!socket.exists());
+    fs::remove_dir(&auth).unwrap();
+    let first = OwnedSocket::bind(&runtime, uid).unwrap();
+    let old = fs::read(&auth).unwrap();
+    assert!(OwnedSocket::bind(&runtime, uid).is_err());
+    assert!(fs::read(&auth).unwrap() == old);
+    drop(first);
+    let second = OwnedSocket::bind(&runtime, uid).unwrap();
+    assert!(fs::read(&auth).unwrap() != old);
+    drop(second);
+    fs::remove_dir_all(&runtime).unwrap();
+}
+
+#[test]
 fn stale_socket_is_recovered_but_unrelated_files_are_never_replaced() {
     let root = unique_dir();
     fs::create_dir(&root).unwrap();
