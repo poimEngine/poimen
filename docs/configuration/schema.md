@@ -36,3 +36,12 @@ Profile names use 1 to 64 letters, digits, `-` or `_`. Generate a starter file w
 ## Neovim-style Lua layer (user scope only)
 
 An optional `~/.config/poimen/init.lua` file is evaluated after `config.toml` at user scope only (generate a starter with `poimen config init --lua`). It accepts `poimen.setup({ ... })` calls and/or a returned Lua table using the same validated fields (`session`, `agents`, `terminal`, `shell_profiles`, `tui`, `theme`, `keymap`, `vendors`, `roles`, `skills`). Project files (`.poimen/`) never execute Lua and cannot define `[vendors]`.
+
+### SSH machine fields
+
+Use ASCII letters, numbers, underscores, dots or hyphens for `user` and
+`wireguard_iface`. Names cannot start with a hyphen or be `.` or `..`.
+`remote_poimen_bin` accepts a single executable name or a slash-separated
+path with the same component rules, for example `/opt/bin/poimen`.
+Use a path without spaces or shell expressions. Poimen passes the login
+separately with `-l` and terminates options before the private IP address.

@@ -32,12 +32,13 @@ use poimen_config::{
 use poimen_daemon::{current_uid, query_status, read_meta, session_dir, socket_path};
 use poimen_domain::session::SessionId;
 use poimen_domain::topology::{PaneId, TabId, WorkspaceId};
+use poimen_local::write_request;
 use poimen_protocol::holder::{
     HolderRequest, HolderRequestBody, HolderResponse, HolderResponseBody, ScreenSnapshot,
 };
 use poimen_protocol::{
     AgentInfo, FrameError, MessageKindInfo, Request, RequestBody, Response, ResponseBody,
-    StateInfo, WaitInfo, read_frame, write_frame,
+    StateInfo, WaitInfo, read_frame,
 };
 use ratatui::Terminal;
 use ratatui::backend::CrosstermBackend;
@@ -95,7 +96,7 @@ impl DaemonConn {
     fn call(&mut self, body: RequestBody) -> Result<ResponseBody, String> {
         let id = self.next_id;
         self.next_id += 1;
-        write_frame(&mut self.stream, &Request { id, body })
+        write_request(&mut self.stream, &Request { id, body })
             .map_err(|e| format!("daemon write failed: {e:?}"))?;
         let res: Response =
             read_frame(&mut self.stream).map_err(|e| format!("daemon read failed: {e:?}"))?;
@@ -169,7 +170,7 @@ impl ActiveHolder {
         let mut sub_read = UnixStream::connect(&sock_path)
             .map_err(|e| format!("cannot subscribe to holder {session}: {e}"))?;
         holder_hello(&mut sub_read, session)?;
-        write_frame(
+        write_request(
             &mut sub_read,
             &HolderRequest {
                 id: 2,
@@ -307,7 +308,7 @@ fn holder_call(
     id: u64,
     body: HolderRequestBody,
 ) -> Result<HolderResponseBody, String> {
-    write_frame(stream, &HolderRequest { id, body })
+    write_request(stream, &HolderRequest { id, body })
         .map_err(|e| format!("holder write failed: {e:?}"))?;
     match read_frame::<_, HolderResponse>(stream) {
         Ok(res) => Ok(res.body),
@@ -2577,6 +2578,23 @@ fn refresh_machines_modal(state: &mut ViewState, cfg: &Config) {
     state.machine_rows = rows;
 }
 
+fn machine_ssh_args(m: &MachineOverlayRow) -> Vec<String> {
+    let mut args = vec!["-t".to_string()];
+    if m.port != 22 {
+        args.extend(["-p".into(), m.port.to_string()]);
+    }
+    if let Some(user) = &m.user {
+        args.extend(["-l".into(), user.clone()]);
+    }
+    args.extend([
+        "--".into(),
+        m.address.clone(),
+        m.remote_poimen_bin.clone(),
+        "tui".into(),
+    ]);
+    args
+}
+
 fn attach_machine_in_tui(
     daemon: &mut DaemonConn,
     runtime_dir: &Path,
@@ -2611,19 +2629,7 @@ fn attach_machine_in_tui(
             return;
         }
     };
-    let target = match &m.user {
-        Some(u) if !u.is_empty() => format!("{u}@{}", m.address),
-        _ => m.address.clone(),
-    };
-    let mut ssh_args = vec!["-t".to_string()];
-    if m.port != 22 && m.port > 0 {
-        ssh_args.push("-p".to_string());
-        ssh_args.push(m.port.to_string());
-    }
-    ssh_args.push(target);
-    ssh_args.push(m.remote_poimen_bin.clone());
-    ssh_args.push("tui".to_string());
-
+    let ssh_args = machine_ssh_args(m);
     match create_command_session(daemon, "ssh".to_string(), ssh_args, Some(ws), Some(tab)) {
         Ok((sid, _, _, _)) => {
             if let Ok(fresh) = load_sessions(daemon, runtime_dir, &state.sessions) {
@@ -3168,5 +3174,44 @@ fn open_file_in_editor_tab(
                 file_path.display()
             ));
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn ssh_options_end_before_the_private_address() {
+        let mut m = MachineOverlayRow {
+            name: "dev".into(),
+            address: "fd00::1".into(),
+            port: 2222,
+            role: "spoke".into(),
+            user: Some("ops.user".into()),
+            wireguard_iface: None,
+            remote_poimen_bin: "/opt/bin/poimen".into(),
+            presence: poimen_config::MachinePresence::Unknown,
+            is_local: false,
+        };
+        assert_eq!(
+            machine_ssh_args(&m),
+            [
+                "-t",
+                "-p",
+                "2222",
+                "-l",
+                "ops.user",
+                "--",
+                "fd00::1",
+                "/opt/bin/poimen",
+                "tui"
+            ]
+        );
+        m.port = 22;
+        m.user = None;
+        assert_eq!(
+            machine_ssh_args(&m),
+            ["-t", "--", "fd00::1", "/opt/bin/poimen", "tui"]
+        );
     }
 }

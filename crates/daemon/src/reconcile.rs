@@ -85,10 +85,23 @@ pub(crate) fn reconcile_sessions(
 
         let meta_ok = is_owned_regular_or_socket(&path.join("meta.json"), owner_uid);
         let sock_ok = is_owned_regular_or_socket(&path.join("holder.sock"), owner_uid);
-        if meta_ok
-            && sock_ok
-            && let Ok((hmeta, status)) = probe_holder(&path, id)
-        {
+        let verified = if meta_ok && sock_ok {
+            match probe_holder(&path, id) {
+                Ok(pair) => Some(pair),
+                // A live holder from a previous build may not have a key.
+                // Authentication failure is never proof that the PTY is dead.
+                Err(e) if e.kind() == io::ErrorKind::PermissionDenied => {
+                    return Err(io::Error::new(
+                        e.kind(),
+                        format!("cannot authenticate {id}, preserving session directory: {e}"),
+                    ));
+                }
+                Err(_) => None,
+            }
+        } else {
+            None
+        };
+        if let Some((hmeta, status)) = verified {
             let mut session = Session::new(id, Owner(owner_uid));
             let _ = session.apply(Event::Started);
             if let Some(exit) = status.exit {
@@ -141,7 +154,7 @@ pub(crate) fn reconcile_sessions(
 
     if runtime_dir.is_dir() {
         let state = PersistedTopology::from_state(&machine, next_session, topology.counters());
-        let _ = save_persisted_topology(runtime_dir, &state);
+        save_persisted_topology(runtime_dir, &state)?;
     }
 
     report.adopted.sort();
@@ -151,6 +164,7 @@ pub(crate) fn reconcile_sessions(
 
 /// Public helper to inspect/run reconciliation directly against a runtime directory.
 pub fn reconcile(runtime_dir: &Path, owner_uid: u32) -> io::Result<ReconcileReport> {
+    let _writer = crate::Store::open(runtime_dir)?;
     let (_, _, _, report) = reconcile_sessions(runtime_dir, owner_uid)?;
     Ok(report)
 }

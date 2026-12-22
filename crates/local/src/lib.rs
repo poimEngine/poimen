@@ -1,0 +1,148 @@
+//! Unix transport authentication. Tokens belong to one listener, not a user profile.
+//! Local processes with unrestricted access to the owner's files remain trusted.
+
+mod peer;
+pub use peer::{current_uid, peer_session};
+
+use poimen_protocol::holder::{HolderRequest, HolderRequestBody};
+use poimen_protocol::{FrameError, Request, RequestBody, write_frame};
+use serde::{Deserialize, Serialize};
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, Read, Write};
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+use std::os::unix::net::UnixStream;
+use std::path::Path;
+
+#[derive(Serialize, Deserialize)]
+pub struct Envelope<T> {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    credential: Option<[u8; 32]>,
+    #[serde(flatten)]
+    pub request: T,
+}
+
+// No Debug or Display implementation: never print these bytes in diagnostics.
+pub struct ListenerKey([u8; 32]);
+
+impl ListenerKey {
+    /// Call after binding the socket, before accepting any connections.
+    pub fn publish(socket: &Path) -> io::Result<Self> {
+        let mut key = [0; 32];
+        File::open("/dev/urandom")?.read_exact(&mut key)?;
+        let tmp = socket.with_extension(format!("auth.{}", std::process::id()));
+        let mut file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&tmp)?;
+        let result = file
+            .write_all(&key)
+            .and_then(|_| fs::rename(&tmp, socket.with_extension("auth")));
+        if result.is_err() {
+            let _ = fs::remove_file(&tmp);
+        }
+        result?;
+        Ok(Self(key))
+    }
+
+    pub fn accepts<T>(&self, envelope: &Envelope<T>) -> bool {
+        envelope.credential.as_ref() == Some(&self.0)
+    }
+}
+
+fn read_key(stream: &UnixStream) -> io::Result<[u8; 32]> {
+    let owner = current_uid();
+    peer_session(stream, owner)?;
+    let address = stream.peer_addr()?;
+    let socket = address
+        .as_pathname()
+        .ok_or_else(|| io::Error::other("expected named Unix socket"))?;
+    let mut file = File::options()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(socket.with_extension("auth"))?;
+    let meta = file.metadata()?;
+    if !meta.is_file() || meta.uid() != owner || meta.mode() & 0o077 != 0 || meta.len() != 32 {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "invalid local credential file",
+        ));
+    }
+    let mut bytes = [0; 32];
+    file.read_exact(&mut bytes)?;
+    Ok(bytes)
+}
+
+pub trait LocalRequest: Serialize {
+    fn is_hello(&self) -> bool;
+}
+
+impl LocalRequest for Request {
+    fn is_hello(&self) -> bool {
+        matches!(self.body, RequestBody::Hello { .. })
+    }
+}
+impl LocalRequest for HolderRequest {
+    fn is_hello(&self) -> bool {
+        matches!(self.body, HolderRequestBody::Hello { .. })
+    }
+}
+
+/// Only the handshake carries the credential. The endpoint must also belong to us.
+pub fn write_request<T: LocalRequest>(
+    stream: &mut UnixStream,
+    request: &T,
+) -> Result<(), FrameError> {
+    if request.is_hello() {
+        let credential = Some(read_key(stream).map_err(|e| {
+            io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                format!("cannot authenticate local endpoint: {e}"),
+            )
+        })?);
+        write_frame(
+            stream,
+            &Envelope {
+                credential,
+                request,
+            },
+        )
+    } else {
+        write_frame(stream, request)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::{PermissionsExt, symlink};
+    use std::os::unix::net::UnixListener;
+
+    #[test]
+    fn credentials_rotate_and_clients_reject_unsafe_files() {
+        let dir = std::env::temp_dir().join(format!("poimen-key-test-{}", std::process::id()));
+        fs::create_dir(&dir).unwrap();
+        let path = dir.join("daemon.sock");
+        let auth = path.with_extension("auth");
+        let listener = UnixListener::bind(&path).unwrap();
+        let mut client = UnixStream::connect(&path).unwrap();
+        let key = ListenerKey::publish(&path).unwrap();
+        let request = Request {
+            id: 1,
+            body: RequestBody::Hello { versions: vec![1] },
+        };
+        write_request(&mut client, &request).unwrap();
+        let (mut server, _) = listener.accept().unwrap();
+        let envelope: Envelope<Request> = poimen_protocol::read_frame(&mut server).unwrap();
+        assert!(key.accepts(&envelope));
+        assert!(!ListenerKey::publish(&path).unwrap().accepts(&envelope));
+        fs::set_permissions(&auth, fs::Permissions::from_mode(0o644)).unwrap();
+        assert!(write_request(&mut client, &request).is_err());
+        let target = dir.join("other");
+        fs::rename(&auth, &target).unwrap();
+        fs::set_permissions(&target, fs::Permissions::from_mode(0o600)).unwrap();
+        symlink(&target, &auth).unwrap();
+        assert!(write_request(&mut client, &request).is_err());
+        fs::remove_dir_all(dir).unwrap();
+    }
+}

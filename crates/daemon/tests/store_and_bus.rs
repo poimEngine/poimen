@@ -3,9 +3,10 @@ use poimen_daemon::{
 };
 use poimen_domain::session::SessionId;
 use poimen_domain::topology::{PaneId, WorkspaceId};
+use poimen_local::write_request;
 use poimen_protocol::{
     ErrorCode, MessageKindInfo, Request, RequestBody, Response, ResponseBody, WaitStatusInfo,
-    read_frame, write_frame,
+    read_frame,
 };
 use std::collections::BTreeSet;
 use std::fs;
@@ -56,6 +57,10 @@ if os.path.exists(sock_path):
     os.unlink(sock_path)
 
 srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+auth = os.path.join(session_dir, "holder.auth")
+with open(auth, "wb") as file:
+    file.write(os.urandom(32))
+os.chmod(auth, 0o600)
 srv.bind(sock_path)
 os.chmod(sock_path, 0o600)
 srv.listen(8)
@@ -212,7 +217,7 @@ impl Client {
     fn call(&mut self, body: RequestBody) -> ResponseBody {
         let id = self.next_id;
         self.next_id += 1;
-        write_frame(&mut self.stream, &Request { id, body }).unwrap();
+        write_request(&mut self.stream, &Request { id, body }).unwrap();
         let res: Response = read_frame(&mut self.stream).unwrap();
         assert_eq!(res.id, id);
         res.body
@@ -493,4 +498,48 @@ fn durable_agent_bus_messages_and_waits_survive_daemon_restart_and_enforce_scope
     );
     drop(store);
     let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn completed_retry_and_fresh_create_finish_on_separate_connections() {
+    let root = unique_dir();
+    let runtime = root.join("run");
+    fs::create_dir_all(&root).unwrap();
+    let d = RunningDaemon::start(runtime.clone(), write_fake_holder(&root));
+    let mut first = Client::connect(&runtime);
+    let mut other = Client::connect(&runtime);
+    let create = |client: &mut Client, rid: &str| match client.call(RequestBody::Create {
+        program: "sleep".into(),
+        args: vec!["30".into()],
+        cwd: None,
+        workspace: None,
+        tab: None,
+        request_id: Some(rid.into()),
+        extra_env: Default::default(),
+    }) {
+        ResponseBody::Created { info } => info.id,
+        body => panic!("expected Created, got {body:?}"),
+    };
+    let original = create(&mut first, "first");
+    // Client::connect sets a five-second I/O deadline on each stream.
+    let start = std::sync::Barrier::new(2);
+    let fresh = thread::scope(|scope| {
+        let retry = scope.spawn(|| {
+            start.wait();
+            create(&mut first, "first")
+        });
+        start.wait();
+        let id = create(&mut other, "second");
+        assert_eq!(retry.join().unwrap(), original);
+        id
+    });
+    assert_ne!(original, fresh);
+    assert!(matches!(first.call(RequestBody::List),
+        ResponseBody::Sessions { sessions } if sessions.len() == 2));
+    for session in [original, fresh] {
+        first.call(RequestBody::Stop { session });
+    }
+    drop((first, other));
+    d.stop();
+    fs::remove_dir_all(root).unwrap();
 }

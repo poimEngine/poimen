@@ -1086,8 +1086,31 @@ impl Partial {
                     "address is required (private WireGuard IP)".into(),
                 )
             })?;
-            validate_private_wireguard_address(&addr)
-                .map_err(|m| err(Some(&format!("machines.{name}.address")), m))?;
+            let addr = validate_private_wireguard_address(&addr)
+                .map_err(|m| err(Some(&format!("machines.{name}.address")), m))?
+                .to_string();
+            for (field, value) in [
+                ("user", rm.user.as_deref()),
+                ("wireguard_iface", rm.wireguard_iface.as_deref()),
+            ] {
+                if let Some(value) = value
+                    && !valid_ssh_component(value)
+                {
+                    return Err(err(Some(&format!("machines.{name}.{field}")),
+                        "expected an SSH name using ASCII letters, digits, dot, underscore or hyphen, without a leading hyphen".into()));
+                }
+            }
+            // SSH passes the command through the remote shell, even with separate argv entries.
+            if let Some(bin) = rm.remote_poimen_bin.as_deref()
+                && !bin
+                    .strip_prefix('/')
+                    .unwrap_or(bin)
+                    .split('/')
+                    .all(valid_ssh_component)
+            {
+                return Err(err(Some(&format!("machines.{name}.remote_poimen_bin")),
+                    "expected an executable name or path without spaces, parent traversal or shell syntax".into()));
+            }
             let port = rm.port.unwrap_or(22);
             if port == 0 {
                 return Err(err(
@@ -1566,4 +1589,11 @@ impl Config {
             _ => Ok(()),
         }
     }
+}
+
+fn valid_ssh_component(s: &str) -> bool {
+    !matches!(s, "" | "." | "..")
+        && !s.starts_with('-')
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
 }

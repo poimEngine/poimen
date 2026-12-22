@@ -1,5 +1,15 @@
 # Daemon to holder control channel, version 1
 
+## Local control
+
+Use the [authenticated handshake](local.md#unix-authentication) with
+`holder.auth` for each connection, including subscriptions. An unverified
+connection has no access to the session. A PTY child cannot use the owner
+path on its own holder to write without a grant, grant or revoke access,
+or inject a terminal reply. Grant-bearing input is checked at admission
+and again before the write. Keep runtime files private.
+
+
 One holder process owns one session: a PTY, its child and everything the child starts. The daemon starts the holder as a separate process and talks to it over a Unix socket, so a daemon restart does not end the session. Types live in `crates/protocol/src/holder.rs`; fixtures are `tests/fixtures/protocol/holder-*.json`.
 
 Framing, the 64 KiB frame limit and version negotiation are the same as in [local.md](local.md). Terminal bytes travel inside the JSON as standard base64, so every byte value survives. A chunk is at most `MAX_CHUNK_BYTES` (32 KiB), which always fits one frame.

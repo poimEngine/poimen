@@ -1,5 +1,38 @@
 # Local session control protocol, version 1
 
+## Unix authentication
+
+The CLI, TUI and SDK use `poimen-local` to check that the server UID is
+the caller's effective UID. Daemon and holder check the connecting UID
+before dispatch. Linux uses `SO_PEERCRED`. The macOS implementation uses
+`getpeereid` and `LOCAL_PEERPID`. An unavailable peer identity fails closed.
+
+A listener generates a fresh 32-byte value from the OS at bind time. It
+publishes the binary value in `daemon.auth` or `holder.auth` alongside the
+socket in the private runtime directory. The file is owner-only (`0600`).
+The first `hello` includes a top-level `credential` array of 32 bytes.
+Subsequent frames keep their v1 shape. Never log the handshake or copy
+these files to a project, another host, an incident report or a backup.
+
+A client in a managed PTY is associated with its pane through the Unix
+session ID of the connecting process. The daemon checks the workspace,
+message sender, mailbox, acknowledgements and wait ownership against
+that pane. Changing the CLI flags or `POIMEN_*` variables does not select
+another identity. An external authenticated operator may manage the team.
+
+**Trust boundary.** A local shell with unrestricted access to the owner's
+files has that user's trust. Neither a runtime file nor the Unix session
+ID isolates hostile code running as the same user. Run untrusted agents
+under a different OS identity with a restricted bridge, or decline to run
+them. This release does not provide that bridge.
+
+**Upgrade.** Update local clients, daemon and holder together. Finish
+sessions on legacy holders before switching versions. Old clients lacking
+the credential cannot complete the handshake. If a surviving holder
+cannot authenticate, the daemon preserves the session directory and
+reports the error. Restore the matching build to finish the session.
+
+
 Transport-independent: the same messages run over a Unix socket, an SSH tunnel or a private network. Types live in `crates/protocol`; fixtures for every message are in `tests/fixtures/protocol/`.
 
 ## Framing
@@ -16,6 +49,20 @@ Every request carries a client-chosen numeric `id`; the response echoes it. Requ
 
 Errors: `unsupported_version`, `handshake_required`, `invalid_request`, `frame_too_large`, `unknown_session`, `permission_denied`, `invalid_state`, `internal`. Every error has a stable `code` and a human-readable `message`; clients match on `code`.
 
+### Grant recovery
+
+The daemon reserves each grant ID in `state.db` before contacting the
+holder. Only a holder acknowledgement makes the grant active. Revocation
+records the intent first and reports success after the holder confirms.
+After a daemon restart the live holder retains its access table. The
+daemon withdraws interrupted grants and finishes pending revocations for
+adopted sessions before accepting clients. A failed withdrawal remains
+pending. A repeated delivery cannot clear a revocation or change a role.
+
+This covers a daemon restart with the same runtime directory and database.
+Grants from earlier versions that only held them in RAM cannot be recovered.
+End those sessions before upgrading if they have outstanding grants.
+
 ## Which operations can be retried
 
 | Request | Retry after a lost reply | Why |
@@ -29,3 +76,17 @@ Errors: `unsupported_version`, `handshake_required`, `invalid_request`, `frame_t
 ## Not covered yet
 
 Authorization of writers and observers (#27), terminal output streaming (#50) and input (#26) are separate. This version defines no message for them.
+
+### Optional v1 policy probe
+
+After `hello`, a client can probe the daemon's governor. The request uses positive `u32` values in MiB. They describe a worker on an empty synthetic host with total and available memory equal to the budget. The daemon calls `ResourceGovernor::admit`. The governor may record the decision in its audit log. The probe creates no queue entries, sessions or reservations.
+
+```json
+{"id":2,"type":"policy_probe","estimate_mib":64,"budget_mib":1024}
+```
+
+```json
+{"id":2,"type":"policy_probe","active":"community","decision":"allow","reason":null}
+```
+
+`decision` is `allow`, `queue` or `deny`. The latter two include a reason string. `compiled` is added by the client when printing JSON. Prior requests and replies are unchanged. Older daemons can reject the unknown request. Treat this as a failed probe, never as permission to launch. Downstream Rust consumers matching either enum exhaustively need a new arm.

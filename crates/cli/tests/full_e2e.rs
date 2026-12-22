@@ -543,6 +543,48 @@ fn e2e_multi_agent_comms_skill_discovery_bus_and_waits() {
     let wait_id = wait_json["wait"]["id"].as_str().unwrap().to_string();
     assert_eq!(wait_json["wait"]["awaited"][0], coder_pane);
 
+    // The daemon derives the caller from the PTY, even if a different
+    // participant was selected on the command line.
+    let denied = root.join("denied.log");
+    let checks = format!(
+        "poimen agent send --from brain-1 --to coder-1 --kind brief test > {0} 2>&1; \\
+         poimen agent resolve-wait {wait_id} --summary test >> {0} 2>&1; \\
+         printf 'CHECKED_%s_OK\\n' SCOPE",
+        denied.display()
+    );
+    assert!(
+        run_poimen(
+            &runtime,
+            &xdg,
+            &repo,
+            &test_path,
+            &["pane", "run", &coder_pane, &checks]
+        )
+        .status
+        .success()
+    );
+    assert!(
+        run_poimen(
+            &runtime,
+            &xdg,
+            &repo,
+            &test_path,
+            &[
+                "pane",
+                "wait-output",
+                &coder_pane,
+                "--match",
+                "CHECKED_SCOPE_OK",
+                "--timeout-ms",
+                "5000"
+            ]
+        )
+        .status
+        .success()
+    );
+    let errors = fs::read_to_string(denied).unwrap();
+    assert_eq!(errors.matches("permission_denied").count(), 2, "{errors}");
+
     // 5. From INSIDE coder-1's live PTY, read unread inbox, ack message, send deliverable to `@brain-1`, and broadcast!
     let coder_inbox_file = root.join("coder_inbox.json");
     let coder_inbox_cmd = format!(
@@ -1287,4 +1329,34 @@ wireguard_iface = "wg0"
     }
     kill_daemons_for_runtime(&runtime);
     let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn policy_reports_the_daemon_and_never_starts_a_session() {
+    let runtime = temp_dir("policy");
+    let path = std::env::var("PATH").unwrap();
+    let run = |args: &[&str]| run_poimen(&runtime, &runtime, &runtime, &path, args);
+    for args in [
+        &["policy", "1"][..],
+        &["policy", "0", "16"],
+        &["policy", "1", "4294967296"],
+    ] {
+        assert_eq!(run(args).status.code(), Some(2));
+    }
+    assert_eq!(run(&["policy"]).status.code(), Some(1));
+    let daemon = start_daemon(&runtime, &path);
+    let before = run(&["list"]);
+    assert!(before.status.success());
+    for args in [&["policy"][..], &["policy", "2048", "1024"]] {
+        let out = run(args);
+        assert!(out.status.success());
+        let reply: Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(reply["compiled"], "community");
+        assert_eq!(reply["active"], "community");
+        assert_eq!(reply["probe"]["decision"], "allow");
+        assert_eq!(reply["probe"]["budget_mib"], 1024);
+    }
+    assert_eq!(run(&["list"]).stdout, before.stdout);
+    drop(daemon);
+    fs::remove_dir_all(runtime).unwrap();
 }

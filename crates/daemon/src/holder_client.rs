@@ -2,10 +2,11 @@
 
 use poimen_domain::session::{ExitStatus, SessionId};
 use poimen_domain::topology::{MachineId, PaneContext, PaneId, TabId, WorkspaceId};
+use poimen_local::write_request;
 use poimen_protocol::holder::{
     HolderRequest, HolderRequestBody, HolderResponse, HolderResponseBody, HolderRole, HolderStatus,
 };
-use poimen_protocol::{ExitInfo, FrameError, SessionTopology, read_frame, write_frame};
+use poimen_protocol::{ExitInfo, FrameError, SessionTopology, read_frame};
 use std::collections::BTreeMap;
 use std::fs;
 use std::io;
@@ -98,7 +99,7 @@ fn connect_and_hello(
     let mut stream = UnixStream::connect(session_dir.join("holder.sock"))?;
     stream.set_read_timeout(Some(Duration::from_secs(5)))?;
     stream.set_write_timeout(Some(Duration::from_secs(5)))?;
-    write_frame(
+    write_request(
         &mut stream,
         &HolderRequest {
             id: 1,
@@ -116,7 +117,11 @@ fn connect_and_hello(
             child_pid,
         } => Ok((stream, child_pid)),
         HolderResponseBody::Error { code, message } => Err(io::Error::new(
-            io::ErrorKind::InvalidData,
+            if code == poimen_protocol::ErrorCode::PermissionDenied {
+                io::ErrorKind::PermissionDenied
+            } else {
+                io::ErrorKind::InvalidData
+            },
             format!("holder rejected hello ({code:?}): {message}"),
         )),
         other => Err(io::Error::new(
@@ -152,7 +157,7 @@ pub fn probe_holder(
             ),
         ));
     }
-    write_frame(
+    write_request(
         &mut stream,
         &HolderRequest {
             id: 2,
@@ -175,7 +180,7 @@ pub fn probe_holder(
 
 pub fn query_status(session_dir: &Path, session: SessionId) -> io::Result<HolderStatus> {
     let (mut stream, _) = connect_and_hello(session_dir, session)?;
-    write_frame(
+    write_request(
         &mut stream,
         &HolderRequest {
             id: 2,
@@ -198,7 +203,7 @@ pub fn query_status(session_dir: &Path, session: SessionId) -> io::Result<Holder
 
 pub fn terminate_holder(session_dir: &Path, session: SessionId) -> io::Result<()> {
     let (mut stream, _) = connect_and_hello(session_dir, session)?;
-    write_frame(
+    write_request(
         &mut stream,
         &HolderRequest {
             id: 2,
@@ -233,7 +238,7 @@ pub fn grant_holder_access(
     role: HolderRole,
 ) -> io::Result<()> {
     let (mut stream, _) = connect_and_hello(session_dir, session)?;
-    write_frame(
+    write_request(
         &mut stream,
         &HolderRequest {
             id: 2,
@@ -268,7 +273,7 @@ pub fn revoke_holder_access(
     grant_id: &str,
 ) -> io::Result<()> {
     let (mut stream, _) = connect_and_hello(session_dir, session)?;
-    write_frame(
+    write_request(
         &mut stream,
         &HolderRequest {
             id: 2,

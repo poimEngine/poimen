@@ -6,5 +6,6 @@ license.workspace = true
 publish.workspace = true
 
 [dependencies]
+poimen-local = { path = "../local" }
 poimen-domain = { path = "../domain" }
 poimen-protocol = { path = "../protocol" }

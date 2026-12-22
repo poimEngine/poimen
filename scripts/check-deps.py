@@ -4,16 +4,17 @@ import json, subprocess, sys
 
 ALLOWED = {  # crate -> workspace crates it may depend on
     "domain": set(),
+    "local": {"protocol"},
     "protocol": {"domain"},
     "config": {"domain"},
     "vt": set(),
-    "sdk": {"domain", "protocol"},
-    "holder": {"domain", "protocol", "vt"},
-    "daemon": {"domain", "protocol", "config", "sdk"},
-    "tui": {"domain", "protocol", "config", "daemon", "sdk"},
-    "cli": {"domain", "protocol", "config", "daemon", "holder", "tui", "sdk"},
+    "sdk": {"local", "domain", "protocol"},
+    "holder": {"local", "domain", "protocol", "vt"},
+    "daemon": {"local", "domain", "protocol", "config", "sdk"},
+    "tui": {"local", "domain", "protocol", "config", "daemon", "sdk"},
+    "cli": {"local", "domain", "protocol", "config", "daemon", "holder", "tui", "sdk"},
 }
-PTY_CRATES = {"portable-pty", "nix", "libc", "rustix"}  # only the holder may use these
+PTY_CRATES = {"portable-pty", "nix", "libc", "rustix"}  # local may also use libc for peer credentials
 PTY_OWNER = "holder"
 
 meta = json.loads(subprocess.check_output(["cargo", "metadata", "--locked", "--format-version", "1"]))
@@ -29,7 +30,7 @@ for p in meta["packages"]:
         dep = d["name"].removeprefix("poimen-")
         if d["name"].startswith("poimen-") and dep not in ALLOWED[name]:
             errors.append(f"{p['name']} -> {d['name']}: edge not allowed")
-        if d["name"] in PTY_CRATES and name != PTY_OWNER:
+        if d["name"] in PTY_CRATES and name != PTY_OWNER and (name, d["name"]) != ("local", "libc"):
             errors.append(f"{p['name']} -> {d['name']}: only poimen-{PTY_OWNER} may depend on PTY or OS process crates")
 print("\n".join(errors) or "dependency layout ok")
 sys.exit(1 if errors else 0)

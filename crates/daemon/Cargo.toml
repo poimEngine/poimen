@@ -6,11 +6,13 @@ license.workspace = true
 publish.workspace = true
 
 [dependencies]
+poimen-local = { path = "../local" }
 poimen-domain = { path = "../domain" }
 uuid = { version = "1", features = ["v7"] }
 serde = { version = "1", features = ["derive"] }
 sha2 = "0.10"
 poimen-protocol = { path = "../protocol" }
 poimen-config = { path = "../config" }
+poimen-sdk = { path = "../sdk" }
 serde_json = "1.0.157"
-rusqlite = { version = "0.32", features = ["bundled"] }
+rusqlite = { version = "0.32", features = ["bundled", "backup"] }

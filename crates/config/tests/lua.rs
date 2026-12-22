@@ -158,3 +158,45 @@ fn lua_file_enforces_private_permissions_and_rejects_symlinks() {
     let err = load(&t.0, None, t.euid()).unwrap_err();
     assert!(err.message.contains("not a link"), "{err}");
 }
+
+#[test]
+fn init_exposes_configuration_helpers_without_process_or_file_apis() {
+    for (script, missing) in [
+        ("return os.execute('')", "os"),
+        ("return io.popen('')", "io"),
+        ("return require('os')", "require"),
+        ("return loadfile('')", "loadfile"),
+    ] {
+        let err = resolve_with_lua(None, Some((script, "init.lua")), None).unwrap_err();
+        assert!(err.message.contains(missing), "{err}");
+    }
+    let script = r#"
+        assert(_G == nil and debug == nil and load == nil and package == nil)
+        assert(coroutine == nil and pcall == nil and xpcall == nil)
+        poimen.setup({tui = {sidebar_width = math.max(24, 26)}})
+        return {theme = {preset = string.lower("LIGHT")}}
+    "#;
+    let valid = resolve_with_lua(None, Some((script, "init.lua")), None).unwrap();
+    assert_eq!(valid.config.tui.sidebar_width, Some(26));
+    assert_eq!(valid.config.theme.preset, ThemePreset::Light);
+}
+
+#[test]
+fn lua_limits_keep_the_previous_configuration_and_reset_on_reload() {
+    let t = Tmp::new();
+    let path = write_default_user_lua(&t.0, false).unwrap();
+    let mut current = Current::load(&t.0, None, t.euid()).unwrap();
+    for (script, reason) in [
+        ("while true do end", "instruction limit"),
+        ("return string.rep('x', 9 * 1024 * 1024)", "memory"),
+        ("for i = 1, 65 do poimen.setup({}) end", "too many"),
+    ] {
+        fs::write(&path, script).unwrap();
+        let err = current.reload(&t.0, None, t.euid()).unwrap_err();
+        assert!(err.message.contains(reason), "{err}");
+        assert_eq!(current.get().config, Config::default());
+    }
+    fs::write(&path, "return {theme = {preset = 'light'}}").unwrap();
+    current.reload(&t.0, None, t.euid()).unwrap();
+    assert_eq!(current.get().config.theme.preset, ThemePreset::Light);
+}

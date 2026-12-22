@@ -1,8 +1,9 @@
 use poimen_domain::session::SessionId;
 use poimen_holder::pty::Size;
 use poimen_holder::{Config, serve};
+use poimen_local::write_request;
 use poimen_protocol::holder::*;
-use poimen_protocol::{ErrorCode, ExitInfo, read_frame, write_frame};
+use poimen_protocol::{ErrorCode, ExitInfo, read_frame};
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::UnixStream;
@@ -107,7 +108,7 @@ impl Drop for RunningHolder {
                 let _ = stream.set_read_timeout(Some(Duration::from_secs(3)));
                 let _ = stream.set_write_timeout(Some(Duration::from_secs(3)));
                 let mut c = Client { stream, next_id: 1 };
-                let _ = write_frame(
+                let _ = write_request(
                     &mut c.stream,
                     &HolderRequest {
                         id: 1,
@@ -118,7 +119,7 @@ impl Drop for RunningHolder {
                     },
                 );
                 let _ = read_frame::<_, HolderResponse>(&mut c.stream);
-                let _ = write_frame(
+                let _ = write_request(
                     &mut c.stream,
                     &HolderRequest {
                         id: 2,
@@ -142,7 +143,7 @@ impl Client {
     fn send(&mut self, body: HolderRequestBody) -> u64 {
         let id = self.next_id;
         self.next_id += 1;
-        write_frame(&mut self.stream, &HolderRequest { id, body }).expect("write_frame");
+        write_request(&mut self.stream, &HolderRequest { id, body }).expect("write_frame");
         id
     }
 

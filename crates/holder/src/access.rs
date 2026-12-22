@@ -60,15 +60,13 @@ impl InputGate {
         Self::default()
     }
 
-    /// Register or update a live grant on this holder.
-    pub fn grant(&mut self, grant_id: String, role: HolderRole) {
-        self.grants.insert(
-            grant_id,
-            GrantEntry {
-                role,
-                revoked: false,
-            },
-        );
+    /// Repeated delivery cannot change a role or clear a revocation.
+    pub fn grant(&mut self, grant_id: String, role: HolderRole) -> bool {
+        let entry = self.grants.entry(grant_id).or_insert(GrantEntry {
+            role,
+            revoked: false,
+        });
+        !entry.revoked && entry.role == role
     }
 
     /// Revoke `grant_id` and immediately cancel every uncommitted pending write queued under it.
@@ -92,10 +90,10 @@ impl InputGate {
     }
 
     /// Validate whether `grant_id` is currently authorized to inject PTY input.
-    /// `None` represents the trusted local owner/daemon control path.
+    /// An authenticated owner uses the separate control path in the socket handler.
     pub fn check_write(&self, grant_id: Option<&str>) -> Result<(), AccessRejection> {
         let Some(gid) = grant_id else {
-            return Ok(());
+            return Err(AccessRejection::UnknownGrant);
         };
         let entry = self.grants.get(gid).ok_or(AccessRejection::UnknownGrant)?;
         if entry.revoked {

@@ -4,7 +4,7 @@
 //! never execute Lua). Supports both `poimen.setup({ ... })` and returning a configuration table.
 
 use crate::schema::{ConfigError, Partial, raw};
-use mlua::{Lua, LuaSerdeExt, Value};
+use mlua::{ChunkMode, HookTriggers, Lua, LuaOptions, LuaSerdeExt, StdLib, Table, Value};
 use std::cell::RefCell;
 use std::rc::Rc;
 
@@ -36,8 +36,38 @@ poimen.setup({
 "##
 }
 
+const LUA_MEMORY_BYTES: usize = 8 * 1024 * 1024;
+const LUA_INSTRUCTIONS: u32 = 250_000;
+const MAX_SETUP_CALLS: usize = 64;
+
+fn config_runtime() -> mlua::Result<(Lua, Table)> {
+    let lua = Lua::new_with(
+        StdLib::MATH | StdLib::STRING | StdLib::TABLE | StdLib::UTF8,
+        LuaOptions::default(),
+    )?;
+    lua.set_memory_limit(LUA_MEMORY_BYTES)?;
+    // Give the chunk its own globals. In particular, keep file loaders, protected
+    // calls (which could catch the budget error), and coroutines out of scope.
+    let env = lua.create_table()?;
+    for name in [
+        "assert", "error", "ipairs", "next", "pairs", "select", "tonumber", "tostring", "type",
+        "math", "string", "table", "utf8",
+    ] {
+        env.set(name, lua.globals().get::<Value>(name)?)?;
+    }
+    lua.set_hook(
+        HookTriggers::new().every_nth_instruction(LUA_INSTRUCTIONS),
+        |_, _| Err(mlua::Error::runtime("init.lua instruction limit exceeded")),
+    );
+    Ok((lua, env))
+}
+
 pub(crate) fn eval_lua(source: &str, file: &str) -> Result<Partial, ConfigError> {
-    let lua = Lua::new();
+    let (lua, env) = config_runtime().map_err(|e| ConfigError {
+        file: file.to_owned(),
+        key: None,
+        message: format!("lua init failed: {e}"),
+    })?;
     let collected: Rc<RefCell<Vec<Partial>>> = Rc::new(RefCell::new(Vec::new()));
     let validation_err: Rc<RefCell<Option<ConfigError>>> = Rc::new(RefCell::new(None));
 
@@ -47,6 +77,10 @@ pub(crate) fn eval_lua(source: &str, file: &str) -> Result<Partial, ConfigError>
 
     let setup_fn = lua
         .create_function(move |lua, val: Value| {
+            // The converted patches are Rust allocations outside the Lua heap.
+            if collected_cb.borrow().len() >= MAX_SETUP_CALLS {
+                return Err(mlua::Error::runtime("too many poimen.setup calls"));
+            }
             let patch: raw::Patch = lua
                 .from_value(val)
                 .map_err(|e| mlua::Error::external(e.to_string()))?;
@@ -78,15 +112,19 @@ pub(crate) fn eval_lua(source: &str, file: &str) -> Result<Partial, ConfigError>
         key: None,
         message: format!("lua init failed: {e}"),
     })?;
-    lua.globals()
-        .set("poimen", poimen_tbl)
-        .map_err(|e| ConfigError {
-            file: file.to_owned(),
-            key: None,
-            message: format!("lua init failed: {e}"),
-        })?;
+    env.set("poimen", poimen_tbl).map_err(|e| ConfigError {
+        file: file.to_owned(),
+        key: None,
+        message: format!("lua init failed: {e}"),
+    })?;
 
-    let returned: Value = match lua.load(source).set_name(file).eval() {
+    let returned: Value = match lua
+        .load(source)
+        .set_mode(ChunkMode::Text)
+        .set_environment(env)
+        .set_name(file)
+        .eval()
+    {
         Ok(v) => v,
         Err(e) => {
             if let Some(ce) = validation_err.borrow_mut().take() {

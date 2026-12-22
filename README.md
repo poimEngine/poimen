@@ -17,6 +17,7 @@ cargo +1.96.1 build --release --locked --bin poimen
 
 ## Architecture & Reference Docs
 
+- [Arquitectura v1 y diagramas de comportamiento](docs/architecture/v1.md) — proposed design and verified baseline.
 - [Workspace layout & crate boundaries](docs/architecture/workspace.md)
 - [Configuration schema v1](docs/configuration/schema.md) & [Scope resolution](docs/configuration/resolution.md)
 - [Local protocol v1](docs/protocol/local.md) & [Daemon–holder protocol](docs/protocol/holder.md)

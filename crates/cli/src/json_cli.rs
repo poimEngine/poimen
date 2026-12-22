@@ -9,13 +9,14 @@ use crate::client::DaemonClient;
 use poimen_daemon::{read_meta, session_dir};
 use poimen_domain::session::SessionId;
 use poimen_domain::topology::{PaneId, TabId, WorkspaceId};
+use poimen_local::write_request;
 use poimen_protocol::holder::{
     HolderRequest, HolderRequestBody, HolderResponse, HolderResponseBody, HolderStatus,
     ScreenSnapshot,
 };
 use poimen_protocol::{
     AgentInfo, ErrorCode, MessageKindInfo, RequestBody, ResponseBody, SessionInfo, StateInfo,
-    read_frame, write_frame,
+    read_frame,
 };
 use regex_automata::meta::Regex;
 use serde_json::{Value, json};
@@ -192,7 +193,7 @@ fn connect_holder(runtime_dir: &Path, session: SessionId) -> Result<UnixStream, 
     stream
         .set_write_timeout(Some(Duration::from_secs(5)))
         .map_err(|e| runtime_err("io_error", e.to_string()))?;
-    write_frame(
+    write_request(
         &mut stream,
         &HolderRequest {
             id: 1,
@@ -220,7 +221,7 @@ fn holder_call(
     id: u64,
     body: HolderRequestBody,
 ) -> Result<HolderResponseBody, CliError> {
-    write_frame(stream, &HolderRequest { id, body })
+    write_request(stream, &HolderRequest { id, body })
         .map_err(|e| runtime_err("holder_error", format!("{e:?}")))?;
     let res: HolderResponse =
         read_frame(stream).map_err(|e| runtime_err("holder_error", format!("{e:?}")))?;
@@ -1959,6 +1960,42 @@ fn run_agent_waits(runtime_dir: &Path, args: &[String]) -> Result<(), CliError> 
         other => Err(runtime_err(
             "unexpected_response",
             format!("unexpected list_waits reply: {other:?}"),
+        )),
+    }
+}
+
+pub(crate) fn run_policy(runtime: &Path, args: &[String], compiled: &str) -> Result<(), CliError> {
+    let invalid =
+        || usage("policy [ESTIMATE_MIB BUDGET_MIB] requires two positive 32-bit integers");
+    let positive = |s: &str| s.parse::<u32>().ok().filter(|n| *n > 0).ok_or_else(invalid);
+    let (estimate_mib, budget_mib) = match args {
+        [] => (64, 1024),
+        [estimate, budget] => (positive(estimate)?, positive(budget)?),
+        _ => return Err(invalid()),
+    };
+    match connect_daemon(runtime)?
+        .call(RequestBody::PolicyProbe {
+            estimate_mib,
+            budget_mib,
+        })
+        .map_err(|e| runtime_err("daemon_error", e))?
+    {
+        ResponseBody::PolicyProbe {
+            active,
+            decision,
+            reason,
+        } => {
+            print_json(&json!({
+                "ok": true, "compiled": compiled, "active": active,
+                "probe": {"role":"worker", "estimate_mib":estimate_mib, "budget_mib":budget_mib,
+                          "decision":decision, "reason":reason}
+            }));
+            Ok(())
+        }
+        ResponseBody::Error { code, message } => Err(daemon_err(code, &message)),
+        other => Err(runtime_err(
+            "unexpected_response",
+            format!("unexpected policy reply: {other:?}"),
         )),
     }
 }

@@ -1,6 +1,6 @@
 //! Local protocol v1 server for the per-user daemon.
 
-use crate::access::{DaemonAccess, from_role_info, to_grant_info, to_holder_role};
+use crate::access::{from_role_info, to_grant_info, to_holder_role};
 use crate::holder_client::{
     grant_holder_access, query_status, revoke_holder_access, spawn_holder, terminate_holder,
     to_domain_exit,
@@ -21,13 +21,17 @@ use poimen_protocol::{
     ResponseBody, SessionInfo, SessionTopology, StateInfo, WaitStatusInfo, negotiate, read_frame,
     write_frame,
 };
+use poimen_sdk::{
+    AdmissionDecision, AdmissionRequest, CommunityGovernor, HostMemorySnapshot, ResourceGovernor,
+    ResourceRole,
+};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io;
 use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::thread;
 use std::time::Duration;
 
@@ -66,15 +70,19 @@ impl SessionEntry {
 struct Registry {
     next_id: u64,
     topology: Topology,
-    access: DaemonAccess,
     sessions: BTreeMap<SessionId, SessionEntry>,
 }
 
+// Lock order when both are needed: registry, then store. Never keep a
+// store guard across a registry lookup (including temporaries in a match).
 struct Shared {
+    key: Arc<poimen_local::ListenerKey>,
     cfg: Config,
     registry: Mutex<Registry>,
+    identity_ready: Condvar,
     store: Mutex<Store>,
     next_client: AtomicU64,
+    governor: Box<dyn ResourceGovernor>,
 }
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -83,22 +91,45 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 
 /// Bind the user-owned daemon socket and serve local protocol v1 clients until `shutdown` becomes `true`.
 pub fn serve_until(cfg: Config, shutdown: Arc<AtomicBool>) -> io::Result<()> {
+    serve_until_with_governor(cfg, shutdown, Box::<CommunityGovernor>::default())
+}
+
+/// Supply the governor at the binary composition root. It lives with the daemon.
+pub fn serve_until_with_governor(
+    cfg: Config,
+    shutdown: Arc<AtomicBool>,
+    governor: Box<dyn ResourceGovernor>,
+) -> io::Result<()> {
     let owned = OwnedSocket::bind(&cfg.runtime_dir, cfg.owner_uid)?;
+    let store = Store::open(&cfg.runtime_dir)?;
     let (sessions, next_id, topology, report) =
         reconcile_sessions(&cfg.runtime_dir, cfg.owner_uid)?;
-    let store = Store::open(&cfg.runtime_dir)?;
     let adopted_set: BTreeSet<SessionId> = report.adopted.iter().copied().collect();
     let _ = store.reconcile_in_flight(&adopted_set)?;
+    // An interrupted handoff may have reached the surviving PTY. Withdraw
+    // uncertain grants before accepting clients. Never replay a grant as new.
+    for session in &report.adopted {
+        for id in store.interrupted_grants(*session)? {
+            revoke_holder_access(
+                &session_dir(&cfg.runtime_dir, *session),
+                *session,
+                &id.to_string(),
+            )?;
+            store.finish_revocation(id)?;
+        }
+    }
     let shared = Arc::new(Shared {
+        key: Arc::clone(&owned.key),
         cfg,
+        identity_ready: Condvar::new(),
         registry: Mutex::new(Registry {
             next_id,
             topology,
-            access: DaemonAccess::default(),
             sessions,
         }),
         store: Mutex::new(store),
         next_client: AtomicU64::new(1),
+        governor,
     });
 
     while !shutdown.load(Ordering::SeqCst) {
@@ -137,10 +168,47 @@ fn err(code: ErrorCode, message: impl Into<String>) -> ResponseBody {
     }
 }
 
+fn policy_probe(
+    governor: &dyn ResourceGovernor,
+    estimate_mib: u32,
+    budget_mib: u32,
+) -> ResponseBody {
+    use poimen_protocol::PolicyDecision;
+    if estimate_mib == 0 || budget_mib == 0 {
+        return err(
+            ErrorCode::InvalidRequest,
+            "estimate and budget must be positive",
+        );
+    }
+    let bytes = u64::from(budget_mib) << 20;
+    let host = HostMemorySnapshot {
+        total_bytes: bytes,
+        available_bytes: bytes,
+        budget_bytes: bytes,
+    };
+    let request = AdmissionRequest {
+        role: ResourceRole::Worker,
+        estimated_bytes: u64::from(estimate_mib) << 20,
+    };
+    let (decision, reason) = match governor.admit(&request, &host, &[]) {
+        AdmissionDecision::Allow => (PolicyDecision::Allow, None),
+        AdmissionDecision::Queue { reason } => (PolicyDecision::Queue, Some(reason)),
+        AdmissionDecision::Deny { reason } => (PolicyDecision::Deny, Some(reason)),
+    };
+    ResponseBody::PolicyProbe {
+        active: governor.name().into(),
+        decision,
+        reason,
+    }
+}
+
 fn handle_client(shared: Arc<Shared>, mut conn: UnixStream, client_id: ClientId) {
+    let Ok(sid) = poimen_local::peer_session(&conn, shared.cfg.owner_uid) else {
+        return;
+    };
     let mut greeted = false;
     loop {
-        let req: Request = match read_frame(&mut conn) {
+        let envelope: poimen_local::Envelope<Request> = match read_frame(&mut conn) {
             Ok(r) => r,
             Err(FrameError::Json(e)) => {
                 let _ = send(&mut conn, 0, err(ErrorCode::InvalidRequest, e.to_string()));
@@ -156,9 +224,18 @@ fn handle_client(shared: Arc<Shared>, mut conn: UnixStream, client_id: ClientId)
             }
             Err(_) => break,
         };
+        let authenticated = shared.key.accepts(&envelope);
+        let req = envelope.request;
         let id = req.id;
         let body = match req.body {
             RequestBody::Hello { versions } => match negotiate(&versions) {
+                Some(_) if !authenticated => {
+                    greeted = false;
+                    err(
+                        ErrorCode::PermissionDenied,
+                        "missing or invalid daemon credential",
+                    )
+                }
                 Some(version) => {
                     greeted = true;
                     ResponseBody::HelloOk { version }
@@ -169,6 +246,10 @@ fn handle_client(shared: Arc<Shared>, mut conn: UnixStream, client_id: ClientId)
                 ),
             },
             _ if !greeted => err(ErrorCode::HandshakeRequired, "send hello first"),
+            ref request if !allowed_for_peer(&shared, sid, request) => err(
+                ErrorCode::PermissionDenied,
+                "request outside the calling pane",
+            ),
             RequestBody::Create {
                 program,
                 args,
@@ -188,6 +269,10 @@ fn handle_client(shared: Arc<Shared>, mut conn: UnixStream, client_id: ClientId)
                 &extra_env,
             ),
             RequestBody::List => handle_list(&shared),
+            RequestBody::PolicyProbe {
+                estimate_mib,
+                budget_mib,
+            } => policy_probe(shared.governor.as_ref(), estimate_mib, budget_mib),
             RequestBody::Inspect { session } => handle_inspect(&shared, session),
             RequestBody::Attach { session } => handle_attach(&shared, session, client_id),
             RequestBody::Detach { session } => handle_detach(&shared, session, client_id),
@@ -286,7 +371,8 @@ fn handle_create(
         if let Err(e) = validate_request_id(rid) {
             return err(ErrorCode::InvalidRequest, e.to_string());
         }
-        match lock(&shared.store).lookup_request(rid) {
+        let outcome = lock(&shared.store).lookup_request(rid);
+        match outcome {
             Ok(Some(RequestOutcome::Completed { session })) => {
                 let mut reg = lock(&shared.registry);
                 if let Some(entry) = reg.sessions.get_mut(&session) {
@@ -400,6 +486,7 @@ fn handle_create(
             if let Some(entry) = reg.sessions.get_mut(&id) {
                 let _ = entry.session.apply(Event::Started);
                 entry.child_pid = Some(meta.child_pid);
+                shared.identity_ready.notify_all();
                 ResponseBody::Created { info: entry.info() }
             } else {
                 err(ErrorCode::Internal, "session vanished during create")
@@ -415,6 +502,7 @@ fn handle_create(
             reg.topology.close_pane(ctx.pane);
             if let Some(entry) = reg.sessions.get_mut(&id) {
                 let _ = entry.session.apply(Event::StartFailed);
+                shared.identity_ready.notify_all();
             }
             err(ErrorCode::Internal, msg)
         }
@@ -552,7 +640,7 @@ fn handle_grant_access(
         Err(msg) => return err(ErrorCode::InvalidRequest, msg),
     };
     let domain_role = from_role_info(role);
-    let (dir, grant) = {
+    let dir = {
         let mut reg = lock(&shared.registry);
         let Some(entry) = reg.sessions.get_mut(&session) else {
             return err(
@@ -561,22 +649,25 @@ fn handle_grant_access(
             );
         };
         refresh_entry(entry);
-        let dir = entry.dir.clone();
-        let grant = reg.access.grant(session, actor_id, domain_role);
-        (dir, grant)
+        entry.dir.clone()
     };
-    if let Err(e) = grant_holder_access(
+    let grant = match lock(&shared.store).reserve_grant(session, actor_id, domain_role) {
+        Ok(grant) => grant,
+        Err(e) => return err(ErrorCode::Internal, format!("cannot reserve grant: {e}")),
+    };
+    let result = grant_holder_access(
         &dir,
         session,
         &grant.id.to_string(),
         to_holder_role(domain_role),
-    ) {
-        let mut reg = lock(&shared.registry);
-        let _ = reg.access.revoke(session, grant.id);
-        return err(
-            ErrorCode::Internal,
-            format!("failed to register grant on holder: {e}"),
-        );
+    )
+    .and_then(|_| lock(&shared.store).activate_grant(grant.id));
+    if let Err(e) = result {
+        // If either acknowledgement was lost, retry the withdrawal on restart.
+        if revoke_holder_access(&dir, session, &grant.id.to_string()).is_ok() {
+            let _ = lock(&shared.store).finish_revocation(grant.id);
+        }
+        return err(ErrorCode::Internal, format!("cannot activate grant: {e}"));
     }
     ResponseBody::AccessGranted {
         grant: to_grant_info(&grant),
@@ -589,38 +680,52 @@ fn handle_revoke_access(shared: &Shared, session: SessionId, grant_id: &str) -> 
         Err(e) => return err(ErrorCode::InvalidRequest, e.to_string()),
     };
     let dir = {
-        let mut reg = lock(&shared.registry);
+        let reg = lock(&shared.registry);
         let Some(entry) = reg.sessions.get(&session) else {
             return err(
                 ErrorCode::UnknownSession,
                 format!("unknown session {session}"),
             );
         };
-        let dir = entry.dir.clone();
-        if !reg.access.revoke(session, parsed) {
+        entry.dir.clone()
+    };
+    match lock(&shared.store).begin_revocation(session, parsed) {
+        Ok(false) => {
             return err(
                 ErrorCode::InvalidRequest,
                 format!("unknown or already revoked grant {grant_id} on {session}"),
             );
         }
-        dir
-    };
-    let _ = revoke_holder_access(&dir, session, grant_id);
+        Err(e) => {
+            return err(
+                ErrorCode::Internal,
+                format!("cannot record revocation: {e}"),
+            );
+        }
+        Ok(true) => {}
+    }
+    if let Err(e) = revoke_holder_access(&dir, session, grant_id)
+        .and_then(|_| lock(&shared.store).finish_revocation(parsed))
+    {
+        return err(ErrorCode::Internal, format!("revocation pending: {e}"));
+    }
     ResponseBody::AccessRevoked {
         grant_id: grant_id.to_owned(),
     }
 }
 
 fn handle_list_access(shared: &Shared, session: SessionId) -> ResponseBody {
-    let reg = lock(&shared.registry);
-    if !reg.sessions.contains_key(&session) {
+    if !lock(&shared.registry).sessions.contains_key(&session) {
         return err(
             ErrorCode::UnknownSession,
             format!("unknown session {session}"),
         );
     }
-    ResponseBody::AccessList {
-        grants: reg.access.list(session),
+    match lock(&shared.store).list_grants(session) {
+        Ok(grants) => ResponseBody::AccessList {
+            grants: grants.iter().map(to_grant_info).collect(),
+        },
+        Err(e) => err(ErrorCode::Internal, format!("cannot list grants: {e}")),
     }
 }
 
@@ -806,5 +911,160 @@ fn handle_list_agents(shared: &Shared, workspace: Option<WorkspaceId>) -> Respon
     match lock(&shared.store).list_agents(workspace) {
         Ok(agents) => ResponseBody::Agents { agents },
         Err(e) => err(ErrorCode::Internal, e.to_string()),
+    }
+}
+
+/// Resolve scope from the kernel session, never from client-provided environment
+/// variables. External clients of the same authenticated owner can manage panes.
+fn allowed_for_peer(shared: &Shared, sid: u32, request: &RequestBody) -> bool {
+    // The PTY may connect just before spawn_holder returns its child PID.
+    // Wait outside the registry lock for publication of the identity. Never
+    // promote an unclassified sender to operator during that window.
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    let mut reg = lock(&shared.registry);
+    let pane = loop {
+        if let Some(entry) = reg
+            .sessions
+            .values()
+            .rev()
+            .find(|e| e.child_pid == Some(sid))
+        {
+            let Some(topo) = entry.topology.as_ref() else {
+                return false;
+            };
+            if entry.session.state().is_final() {
+                return false;
+            }
+            break topo.pane;
+        }
+        let starting = reg
+            .sessions
+            .values()
+            .any(|e| e.child_pid.is_none() && !e.session.state().is_final());
+        if !starting
+            || !matches!(
+                request,
+                RequestBody::SendMessage { .. }
+                    | RequestBody::ReadMessages { .. }
+                    | RequestBody::AckMessage { .. }
+                    | RequestBody::RegisterWait { .. }
+                    | RequestBody::ResolveWait { .. }
+                    | RequestBody::CancelWait { .. }
+                    | RequestBody::ListWaits { .. }
+                    | RequestBody::GrantAccess { .. }
+                    | RequestBody::RevokeAccess { .. }
+                    | RequestBody::RegisterAgent { .. }
+            )
+        {
+            return true;
+        }
+        let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+        if remaining.is_zero() {
+            return false;
+        }
+        (reg, _) = shared
+            .identity_ready
+            .wait_timeout(reg, remaining)
+            .unwrap_or_else(|e| e.into_inner());
+    };
+    drop(reg);
+    allowed_for_pane(pane, request, |id| {
+        lock(&shared.store)
+            .get_wait(id)
+            .ok()
+            .flatten()
+            .map(|wait| wait.waiter)
+    })
+}
+
+fn allowed_for_pane(
+    pane: PaneId,
+    request: &RequestBody,
+    wait_owner: impl FnOnce(WaitId) -> Option<PaneId>,
+) -> bool {
+    let own = |workspace: &WorkspaceId, claimed: &PaneId| {
+        *workspace == pane.workspace() && *claimed == pane
+    };
+    match request {
+        RequestBody::Create { workspace, tab, .. } => {
+            workspace.is_none_or(|w| w == pane.workspace())
+                && tab.is_none_or(|t| t.workspace() == pane.workspace())
+        }
+        RequestBody::CreateTab { workspace } => *workspace == pane.workspace(),
+        RequestBody::ListAgents {
+            workspace: Some(workspace),
+        } => *workspace == pane.workspace(),
+        RequestBody::SendMessage {
+            workspace,
+            from,
+            kind,
+            ..
+        } => own(workspace, from) && *kind != MessageKindInfo::System,
+        RequestBody::ReadMessages {
+            workspace,
+            pane: claimed,
+            ..
+        } => own(workspace, claimed),
+        RequestBody::AckMessage { pane: claimed, .. } => *claimed == pane,
+        RequestBody::RegisterWait {
+            workspace, waiter, ..
+        } => own(workspace, waiter),
+        RequestBody::ListWaits { workspace, waiter } => {
+            *workspace == pane.workspace() && waiter.is_none_or(|w| w == pane)
+        }
+        RequestBody::ResolveWait { wait_id, .. } | RequestBody::CancelWait { wait_id, .. } => {
+            wait_id.parse().ok().and_then(wait_owner) == Some(pane)
+        }
+        RequestBody::GrantAccess { .. } | RequestBody::RevokeAccess { .. } => false,
+        RequestBody::RegisterAgent {
+            workspace,
+            pane: claimed,
+            ..
+        } => own(workspace, claimed),
+        _ => true,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn pane_scope_binds_senders_recipients_and_wait_owners() {
+        let me: PaneId = "w1:p1".parse().unwrap();
+        let other: PaneId = "w1:p2".parse().unwrap();
+        let foreign: PaneId = "w2:p1".parse().unwrap();
+        let send = |from: PaneId| RequestBody::SendMessage {
+            workspace: from.workspace(),
+            from,
+            to: None,
+            kind: MessageKindInfo::Brief,
+            payload: "ok".into(),
+        };
+        assert!(allowed_for_pane(me, &send(me), |_| None));
+        for claimed in [other, foreign] {
+            assert!(!allowed_for_pane(me, &send(claimed), |_| None));
+            assert!(!allowed_for_pane(
+                me,
+                &RequestBody::AckMessage {
+                    message_id: "m1".into(),
+                    pane: claimed
+                },
+                |_| None
+            ));
+        }
+        for request in [
+            RequestBody::ResolveWait {
+                wait_id: "wait1".into(),
+                summary: "done".into(),
+            },
+            RequestBody::CancelWait {
+                wait_id: "wait1".into(),
+                reason: "stop".into(),
+            },
+        ] {
+            assert!(allowed_for_pane(me, &request, |_| Some(me)));
+            assert!(!allowed_for_pane(me, &request, |_| Some(other)));
+            assert!(!allowed_for_pane(me, &request, |_| None));
+        }
     }
 }

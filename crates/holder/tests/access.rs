@@ -2,10 +2,11 @@ use poimen_domain::session::SessionId;
 use poimen_holder::access::{AccessRejection, CommitItem, InputGate};
 use poimen_holder::pty::Size;
 use poimen_holder::{Config, serve};
+use poimen_local::write_request;
 use poimen_protocol::holder::{
     HolderRequest, HolderRequestBody, HolderResponse, HolderResponseBody, HolderRole,
 };
-use poimen_protocol::{ErrorCode, read_frame, write_frame};
+use poimen_protocol::{ErrorCode, read_frame};
 use std::fs;
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
@@ -36,7 +37,7 @@ impl HolderClient {
         stream
             .set_write_timeout(Some(Duration::from_secs(5)))
             .unwrap();
-        write_frame(
+        write_request(
             &mut stream,
             &HolderRequest {
                 id: 1,
@@ -55,7 +56,7 @@ impl HolderClient {
     fn call(&mut self, body: HolderRequestBody) -> HolderResponseBody {
         let id = self.next_id;
         self.next_id += 1;
-        write_frame(&mut self.stream, &HolderRequest { id, body }).unwrap();
+        write_request(&mut self.stream, &HolderRequest { id, body }).unwrap();
         let res: HolderResponse = read_frame(&mut self.stream).unwrap();
         assert_eq!(res.id, id);
         res.body
@@ -131,6 +132,54 @@ fn live_holder_enforces_observer_writer_revocation_and_allows_terminal_replies()
         assert!(Instant::now() < deadline, "holder did not start");
         thread::sleep(Duration::from_millis(15));
     }
+
+    // A valid UID and knowledge of the session id alone are insufficient.
+    let mut raw = UnixStream::connect(dir.join("holder.sock")).unwrap();
+    raw.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+    for (i, body) in [
+        HolderRequestBody::Hello {
+            versions: vec![1],
+            session,
+        },
+        HolderRequestBody::GrantAccess {
+            grant_id: "g0".into(),
+            role: HolderRole::Writer,
+        },
+        HolderRequestBody::RevokeAccess {
+            grant_id: "g0".into(),
+        },
+        HolderRequestBody::TerminalReply { data: vec![1] },
+        HolderRequestBody::Write {
+            input_seq: 1,
+            data: vec![1],
+            grant_id: None,
+        },
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        poimen_protocol::write_frame(
+            &mut raw,
+            &HolderRequest {
+                id: i as u64 + 1,
+                body,
+            },
+        )
+        .unwrap();
+        let reply: HolderResponse = read_frame(&mut raw).unwrap();
+        assert!(matches!(
+            reply.body,
+            HolderResponseBody::Error {
+                code: ErrorCode::PermissionDenied | ErrorCode::HandshakeRequired,
+                ..
+            }
+        ));
+    }
+    drop(raw);
+    assert_eq!(
+        InputGate::new().check_write(None),
+        Err(AccessRejection::UnknownGrant)
+    );
 
     let mut c = HolderClient::connect(&dir, session);
     assert_eq!(
@@ -232,4 +281,18 @@ fn live_holder_enforces_observer_writer_revocation_and_allows_terminal_replies()
     );
     handle.join().unwrap().unwrap();
     let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn repeated_grants_do_not_upgrade_roles_or_clear_revocation() {
+    let mut gate = InputGate::new();
+    assert!(gate.grant("g1".into(), HolderRole::Observer));
+    assert!(!gate.grant("g1".into(), HolderRole::Writer));
+    assert_eq!(
+        gate.check_write(Some("g1")),
+        Err(AccessRejection::ObserverCannotWrite)
+    );
+    gate.revoke("g2");
+    assert!(!gate.grant("g2".into(), HolderRole::Writer));
+    assert_eq!(gate.check_write(Some("g2")), Err(AccessRejection::Revoked));
 }

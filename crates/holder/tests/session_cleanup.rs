@@ -2,11 +2,12 @@ use poimen_domain::session::SessionId;
 use poimen_holder::process_scope::{ProcessScope, ScopeMode};
 use poimen_holder::pty::{Pty, Size};
 use poimen_holder::{Config, serve};
+use poimen_local::write_request;
 use poimen_protocol::holder::{
     HolderCleanupCapability, HolderRequest, HolderRequestBody, HolderResponse, HolderResponseBody,
     HolderStatus,
 };
-use poimen_protocol::{read_frame, write_frame};
+use poimen_protocol::read_frame;
 use std::fs;
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
@@ -79,7 +80,7 @@ fn connect_holder(dir: &Path, session: SessionId) -> (UnixStream, u32) {
     stream
         .set_read_timeout(Some(Duration::from_secs(5)))
         .unwrap();
-    write_frame(
+    write_request(
         &mut stream,
         &HolderRequest {
             id: 1,
@@ -98,7 +99,7 @@ fn connect_holder(dir: &Path, session: SessionId) -> (UnixStream, u32) {
 }
 
 fn holder_status(stream: &mut UnixStream, id: u64) -> HolderStatus {
-    write_frame(
+    write_request(
         stream,
         &HolderRequest {
             id,
@@ -114,7 +115,7 @@ fn holder_status(stream: &mut UnixStream, id: u64) -> HolderStatus {
 }
 
 fn holder_terminate(stream: &mut UnixStream, id: u64) {
-    write_frame(
+    write_request(
         stream,
         &HolderRequest {
             id,

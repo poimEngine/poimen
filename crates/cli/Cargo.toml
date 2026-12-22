@@ -6,12 +6,14 @@ license.workspace = true
 publish.workspace = true
 
 [dependencies]
+poimen-local = { path = "../local" }
 poimen-domain = { path = "../domain" }
 poimen-protocol = { path = "../protocol" }
 poimen-config = { path = "../config" }
 poimen-daemon = { path = "../daemon" }
 poimen-holder = { path = "../holder" }
 poimen-tui = { path = "../tui" }
+poimen-sdk = { path = "../sdk" }
 serde_json = "1.0.157"
 regex-automata = "0.4.19"
 
