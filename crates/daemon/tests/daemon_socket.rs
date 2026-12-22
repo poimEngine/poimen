@@ -459,3 +459,120 @@ fn daemon_serves_local_protocol_v1_with_separate_holder_process() {
     daemon.stop().unwrap();
     let _ = fs::remove_dir_all(&root);
 }
+
+#[test]
+fn grants_and_revocations_survive_daemon_restarts_with_live_holder() {
+    let root = unique_dir();
+    fs::create_dir(&root).unwrap();
+    let runtime = root.join("poimen");
+    let holder = write_fake_holder(&root);
+    let start = || {
+        let d = RunningDaemon::start(runtime.clone(), holder.clone());
+        let mut client = d.connect();
+        client.hello();
+        (d, client)
+    };
+    let (d, mut c) = start();
+    let session = match c.call(RequestBody::Create {
+        program: "sleep".into(),
+        args: vec!["30".into()],
+        cwd: None,
+        workspace: None,
+        tab: None,
+        request_id: None,
+        extra_env: Default::default(),
+    }) {
+        ResponseBody::Created { info } => info.id,
+        other => panic!("expected live session, got {other:?}"),
+    };
+    let grant = |client: &mut Client| match client.call(RequestBody::GrantAccess {
+        session,
+        actor: "alice".into(),
+        role: AccessRoleInfo::Writer,
+    }) {
+        ResponseBody::AccessGranted { grant } => grant,
+        other => panic!("expected grant, got {other:?}"),
+    };
+    let mut original = grant(&mut c);
+    drop(c);
+    d.stop().unwrap();
+
+    let (d, mut c) = start();
+    assert_eq!(
+        c.call(RequestBody::ListAccess { session }),
+        ResponseBody::AccessList {
+            grants: vec![original.clone()]
+        }
+    );
+    let id = original.grant_id.clone();
+    assert_eq!(
+        c.call(RequestBody::RevokeAccess {
+            session,
+            grant_id: id.clone()
+        }),
+        ResponseBody::AccessRevoked { grant_id: id }
+    );
+    original.revoked = true;
+    drop(c);
+    d.stop().unwrap();
+
+    let (d, mut c) = start();
+    let fresh = grant(&mut c);
+    assert_ne!(fresh.grant_id, original.grant_id);
+    assert_eq!(
+        c.call(RequestBody::ListAccess { session }),
+        ResponseBody::AccessList {
+            grants: vec![original, fresh]
+        }
+    );
+    c.call(RequestBody::Stop { session });
+    drop(c);
+    d.stop().unwrap();
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn interrupted_grant_and_revocation_are_withdrawn_before_clients_reconnect() {
+    let root = unique_dir();
+    fs::create_dir(&root).unwrap();
+    let runtime = root.join("poimen");
+    let holder = write_fake_holder(&root);
+    let daemon = RunningDaemon::start(runtime.clone(), holder.clone());
+    let mut c = daemon.connect();
+    c.hello();
+    let session = match c.call(RequestBody::Create {
+        program: "sleep".into(),
+        args: vec!["30".into()],
+        cwd: None,
+        workspace: None,
+        tab: None,
+        request_id: None,
+        extra_env: Default::default(),
+    }) {
+        ResponseBody::Created { info } => info.id,
+        other => panic!("expected live session, got {other:?}"),
+    };
+    drop(c);
+    daemon.stop().unwrap();
+    // Model a crash after the intention is committed, before the holder's acknowledgement.
+    let db = rusqlite::Connection::open(poimen_daemon::state_db_path(&runtime)).unwrap();
+    for state in ["pending", "revoking"] {
+        db.execute(
+            "INSERT INTO access_grants(session_id,actor,writer,state) VALUES(?1,'alice',1,?2)",
+            [session.to_string(), state.into()],
+        )
+        .unwrap();
+    }
+    drop(db);
+    let daemon = RunningDaemon::start(runtime, holder);
+    let mut c = daemon.connect();
+    c.hello();
+    assert!(
+        matches!(c.call(RequestBody::ListAccess{session}),ResponseBody::AccessList{grants}
+        if grants.len()==2 && grants.iter().all(|g| g.revoked))
+    );
+    c.call(RequestBody::Stop { session });
+    drop(c);
+    daemon.stop().unwrap();
+    fs::remove_dir_all(root).unwrap();
+}

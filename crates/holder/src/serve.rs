@@ -338,8 +338,14 @@ fn handle(shared: Arc<Shared>, conn: UnixStream) {
             } => write_input(&shared, input_seq, &data, grant_id.as_deref()),
             HolderRequestBody::TerminalReply { data } => write_terminal_reply(&shared, &data),
             HolderRequestBody::GrantAccess { grant_id, role } => {
-                lock(&shared.access).grant(grant_id, role);
-                HolderResponseBody::Done
+                if lock(&shared.access).grant(grant_id, role) {
+                    HolderResponseBody::Done
+                } else {
+                    error(
+                        ErrorCode::PermissionDenied,
+                        "grant revoked or role mismatch",
+                    )
+                }
             }
             HolderRequestBody::RevokeAccess { grant_id } => {
                 let _ = lock(&shared.access).revoke(&grant_id);
