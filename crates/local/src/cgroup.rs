@@ -1,0 +1,151 @@
+//! Map this process's unified hierarchy into its mount namespace.
+use std::ffi::OsString;
+use std::fs;
+use std::io;
+use std::os::unix::ffi::OsStringExt;
+use std::path::{Component, Path, PathBuf};
+
+#[derive(Debug)]
+pub struct CgroupV2 {
+    mount: PathBuf,
+    dir: PathBuf,
+}
+
+impl CgroupV2 {
+    pub fn current() -> io::Result<Option<Self>> {
+        let groups = fs::read("/proc/self/cgroup")?;
+        let mounts = fs::read("/proc/self/mountinfo")?;
+        resolve(&groups, &mounts)
+    }
+
+    /// A v1 memory controller can constrain a process even when v2 is mounted.
+    /// Keep process tracking on v2 but do not assume RAM is unconstrained.
+    pub fn current_for_memory() -> io::Result<Option<Self>> {
+        let groups = fs::read("/proc/self/cgroup")?;
+        if legacy_memory(&groups) {
+            return Err(io::Error::other("memory controller on cgroup v1"));
+        }
+        resolve(&groups, &fs::read("/proc/self/mountinfo")?)
+    }
+
+    pub fn directory(&self) -> &Path {
+        &self.dir
+    }
+
+    /// The mount point itself can be a constrained subtree. Never inspect its parent.
+    pub fn ancestors(&self) -> impl Iterator<Item = &Path> {
+        self.dir
+            .ancestors()
+            .take_while(|dir| dir.starts_with(&self.mount))
+    }
+}
+
+fn legacy_memory(groups: &[u8]) -> bool {
+    groups.split(|b| *b == b'\n').any(|line| {
+        line.splitn(3, |b| *b == b':')
+            .nth(1)
+            .is_some_and(|controllers| controllers.split(|b| *b == b',').any(|c| c == b"memory"))
+    })
+}
+
+fn absolute(bytes: Vec<u8>) -> io::Result<PathBuf> {
+    let path = PathBuf::from(OsString::from_vec(bytes));
+    if !path.is_absolute() || path.components().any(|part| part == Component::ParentDir) {
+        return Err(io::Error::other("invalid cgroup path"));
+    }
+    Ok(path)
+}
+
+// mountinfo encodes tabs, spaces, newlines and backslashes as octal escapes.
+// cgroup membership itself is a raw path, not a mountinfo field.
+fn decode(mut field: &[u8]) -> io::Result<PathBuf> {
+    let mut bytes = Vec::with_capacity(field.len());
+    while let Some((&ch, tail)) = field.split_first() {
+        field = tail;
+        if ch != b'\\' {
+            bytes.push(ch);
+            continue;
+        }
+        bytes.push(match field.get(..3) {
+            Some(b"040") => b' ',
+            Some(b"011") => b'\t',
+            Some(b"012") => b'\n',
+            Some(b"134") => b'\\',
+            _ => return Err(io::Error::other("bad mountinfo escape")),
+        });
+        field = &field[3..];
+    }
+    absolute(bytes)
+}
+
+fn resolve(groups: &[u8], mounts: &[u8]) -> io::Result<Option<CgroupV2>> {
+    let Some(raw) = groups
+        .split(|b| *b == b'\n')
+        .find_map(|line| line.strip_prefix(b"0::"))
+    else {
+        return Ok(None);
+    };
+    let member = absolute(raw.to_vec())?;
+    let mut result = None;
+    for line in mounts.split(|b| *b == b'\n') {
+        if !line.windows(11).any(|s| s == b" - cgroup2 ") {
+            continue;
+        }
+        let mut fields = line.split(|b| *b == b' ').skip(3);
+        let root = decode(fields.next().unwrap_or_default())?;
+        let Ok(relative) = member.strip_prefix(&root) else {
+            continue;
+        };
+        let mount = decode(fields.next().unwrap_or_default())?;
+        let dir = mount.join(relative);
+        // Prefer a complete view over a bind mount hiding tighter ancestors.
+        if root == Path::new("/") {
+            return Ok(Some(CgroupV2 { mount, dir }));
+        }
+        result = Some(CgroupV2 { mount, dir });
+    }
+    result
+        .map(Some)
+        .ok_or_else(|| io::Error::other("unified hierarchy is not visible"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn hybrid_subtree_uses_decoded_mount_and_stops_at_its_root() {
+        let mount = b"10 2 0:7 / /sys/fs/cgroup rw - tmpfs tmpfs rw\n11 2 0:8 /user\\040slice /run/cg\\040v2 rw shared:1 - cgroup2 none rw\n";
+        let cg = resolve(b"4:cpu:/old\n0::/user slice/gnome/term\n", mount)
+            .unwrap()
+            .unwrap();
+        assert_eq!(cg.directory(), Path::new("/run/cg v2/gnome/term"));
+        assert_eq!(
+            cg.ancestors().collect::<Vec<_>>(),
+            [
+                Path::new("/run/cg v2/gnome/term"),
+                Path::new("/run/cg v2/gnome"),
+                Path::new("/run/cg v2")
+            ]
+        );
+        assert!(resolve(b"0::/user slice-other/a", mount).is_err());
+        assert!(resolve(b"0::/user slice/../elsewhere", mount).is_err());
+        assert!(resolve(b"1:cpu:/work", mount).unwrap().is_none());
+    }
+
+    #[test]
+    fn hybrid_controller_does_not_confuse_paths_with_controller_names() {
+        assert!(legacy_memory(b"3:cpu,memory:/work\n0::/work\n"));
+        assert!(!legacy_memory(b"3:cpu:/memory\n0::/memory\n"));
+    }
+
+    #[test]
+    fn root_membership_and_nonstandard_mount() {
+        let mount = b"11 2 0:8 / /run/unified rw - cgroup2 cgroup rw";
+        let cg = resolve(b"0::/\n", mount).unwrap().unwrap();
+        assert_eq!(
+            cg.ancestors().collect::<Vec<_>>(),
+            [Path::new("/run/unified")]
+        );
+        assert!(resolve(b"0::/missing", b"").is_err());
+    }
+}

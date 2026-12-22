@@ -177,17 +177,20 @@ impl Line {
 }
 
 fn memory() -> ValidationHeadroom {
-    let Some(m) = host::measure() else {
+    validation_headroom(host::measure())
+}
+
+fn validation_headroom(snapshot: Option<poimen_sdk::HostMemorySnapshot>) -> ValidationHeadroom {
+    let Some(m) = snapshot else {
         return ValidationHeadroom::default();
     };
     // measure already folds in the minimum over cgroup ancestors.
     ValidationHeadroom {
         host_bytes: Some(m.available_bytes),
         ancestor_bytes: Some(m.available_bytes),
-        budget_bytes: Some(
-            m.budget_bytes
-                .saturating_sub(m.total_bytes.saturating_sub(m.available_bytes)),
-        ),
+        // This is a per-validation ceiling. System usage has already
+        // reduced available_bytes and does not belong to Poimen's budget.
+        budget_bytes: Some(m.budget_bytes),
     }
 }
 
@@ -250,5 +253,25 @@ pub fn acquire(
         drop(gate);
         let delay = Duration::from_millis(15) + queue::jitter(10);
         thread::sleep(delay.min(job.deadline().saturating_duration_since(Instant::now())));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn unrelated_host_usage_is_not_a_validation_commitment() {
+        let usable = |available: u64, budget: u64| {
+            validation_headroom(Some(poimen_sdk::HostMemorySnapshot {
+                total_bytes: 16 << 30,
+                available_bytes: available << 20,
+                budget_bytes: budget << 20,
+            }))
+            .usable_bytes()
+        };
+        assert_eq!(usable(4096, 2048), Some(2048 << 20));
+        assert_eq!(usable(256, 2048), Some(256 << 20));
+        assert_eq!(usable(4096, 0), Some(0));
+        assert_eq!(validation_headroom(None).usable_bytes(), None);
     }
 }

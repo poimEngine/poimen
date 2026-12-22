@@ -587,7 +587,9 @@ La consulta deja intactas las sesiones y las reservas. Si las políticas difiere
 
 ### Presupuesto para abrir terminales
 
-La CLI, la TUI y los agentes piden cada nueva sesión al daemon local. En Linux el daemon calcula un presupuesto del 70 % de la RAM total o del límite de cgroup v2 más bajo, el que sea menor. Puedes reducirlo al iniciar el daemon, por ejemplo con `POIMEN_MEMORY_BUDGET_MIB=2048 poimen daemon`. Un valor inválido, cero o la falta de una medición fiable deja las sesiones actuales disponibles y pausa los nuevos arranques.
+La CLI, la TUI y los agentes piden cada nueva sesión al daemon local. En Linux el daemon calcula un presupuesto del 70 % de la RAM total o del límite de cgroup v2 más bajo, el que sea menor. Puedes reducirlo al iniciar el daemon, por ejemplo con `POIMEN_MEMORY_BUDGET_MIB=2048 poimen daemon`. Un valor inválido o cero pausa los nuevos arranques y mantiene disponibles las sesiones en curso.
+
+El daemon busca la ruta del proceso en `/proc/self/cgroup` y el montaje de cgroup v2 en `/proc/self/mountinfo`. Comprueba los límites de los directorios visibles hasta la raíz del montaje. Si falta una medición fiable, por ejemplo cuando la memoria depende de cgroup v1, la política comunitaria permite una primera terminal si no hay sesiones ni reservas pendientes y se cumplen todos los límites conocidos. Hasta recuperar los datos o cerrar esa terminal, los arranques adicionales esperan. Las políticas externas deben habilitar este comportamiento. La recuperación automática de memoria exige datos completos.
 
 Poimen reserva un 15 % para coordinación. Estima 256 MiB para Lead, 128 para Active y Worker y 64 para Idle. Tras el arranque previsto deben quedar disponibles 128 MiB para Lead y 256 MiB para las demás clases. La reserva cuenta solo en la parte que el proceso aún no ha consumido. Este cálculo decide cuándo arrancar, sin imponer un tope de memoria a procesos que ya están en ejecución.
 
@@ -600,7 +602,7 @@ Para observar las decisiones de una instancia nueva, inicia `POIMEN_ADMISSION_LO
 | Campo | Interpretación |
 | --- | --- |
 | `outcome` | `reserved` reserva memoria antes de arrancar. `queued` indica que la llamada agotó la espera o la cola. También puede aparecer `cancelled`, `denied` o `failed`. |
-| `reason` | `budget` indica que se superaría el presupuesto. `host headroom` significa que faltaría margen en el sistema. Ante `holder unavailable` comprueba la sesión con `poimen inspect s1` usando su ID. |
+| `reason` | `budget` indica que se superaría el presupuesto. `host headroom` significa que faltaría margen en el sistema. `unmeasured first terminal` identifica una primera reserva con medición parcial. Ante `holder unavailable` comprueba la sesión con `poimen inspect s1` usando su ID. |
 | `wait_ms` | Tiempo en la fase de admisión, incluidas las comprobaciones y la espera en cola. |
 | `sample_age_ms` | Antigüedad de la observación más antigua al evaluar la última decisión. Es `null` si no hubo una lectura válida. |
 | `reused` | Número de lecturas de sesiones reutilizadas en la última evaluación. |
@@ -645,6 +647,17 @@ max_concurrent = 4
 ```
 
 El ejemplo permite hasta cuatro trabajos simultáneos con dos trabajadores solicitados por trabajo. Ambos números deben ser enteros de 1 a 65535. Si eliges `mode = "strict"`, omite ambos números. Es el valor predeterminado y permite un trabajo con un trabajador. Con `mode = "adaptive"` también debes omitirlos. La política selecciona los límites, con respaldo estricto en la edición comunitaria.
+
+Para decidir el paralelismo adaptativo, Poimen toma el mínimo de la memoria disponible del equipo, el margen de cada cgroup limitado (`memory.max` menos `memory.current`, con mínimo cero) y el presupuesto. La memoria que usan otras aplicaciones ya reduce la disponibilidad del equipo. No vuelve a descontarse del presupuesto. Ejemplos sobre un equipo de 16 GiB con presupuesto de 2048 MiB.
+
+| RAM disponible | Margen de cgroup | Margen para la política |
+| --- | --- | --- |
+| 4096 MiB | Sin límite | 2048 MiB |
+| 256 MiB | Sin límite | 256 MiB |
+| 4096 MiB | 384 MiB | 384 MiB |
+| Desconocida | Sin límite | Desconocido, perfil estricto |
+
+El margen decide la concurrencia de las validaciones. Con un margen desconocido el perfil estricto permite seguir ejecutando un trabajo con un trabajador.
 
 También puedes usar `poimen.setup({validation = {mode = "adaptive"}})` en el `init.lua` de usuario. Para pasar de valores explícitos a adaptativos elimina la configuración explícita de ambas fuentes. Los proyectos no pueden cambiar estos límites compartidos.
 
