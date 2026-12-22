@@ -90,7 +90,7 @@ fn credentials(_: &UnixStream) -> io::Result<(u32, libc::pid_t)> {
 
 /// Detect a disconnected requester without consuming a pipelined frame or
 /// treating a write-half close as cancellation.
-pub fn disconnected(stream: &UnixStream) -> io::Result<bool> {
+pub fn disconnected(stream: &impl AsRawFd) -> io::Result<bool> {
     let mut fd = libc::pollfd {
         fd: stream.as_raw_fd(),
         events: 0,

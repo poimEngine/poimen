@@ -112,3 +112,31 @@ pub fn open_regular_beneath(root: &Path, relative: &Path) -> io::Result<File> {
     }
     Err(invalid())
 }
+
+/// Open a user-owned advisory lock without following a link or blocking on a FIFO.
+/// The caller verifies the private runtime directory before using this path.
+pub fn private_lock_file(path: &Path) -> io::Result<File> {
+    let safe = |meta: &fs::Metadata| {
+        meta.is_file()
+            && meta.uid() == crate::current_uid()
+            && meta.mode() & 0o777 == 0o600
+            && meta.nlink() == 1
+    };
+    match path.symlink_metadata() {
+        Ok(meta) if !safe(&meta) => return Err(io::Error::other("unsafe lock file")),
+        Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e),
+        _ => {}
+    }
+    let file = File::options()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_NOCTTY)
+        .open(path)?;
+    if !safe(&file.metadata()?) {
+        return Err(io::Error::other("unsafe lock file"));
+    }
+    Ok(file)
+}

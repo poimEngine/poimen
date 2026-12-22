@@ -7,6 +7,9 @@ A TOML document with `schema_version = 1`. The `config` crate parses it and retu
 | `schema_version` | integer | must be `1` | required |
 | `session.default_shell_profile` | string | name of a `shell_profiles` entry | none |
 | `session.max_concurrent` | integer | sessions at once, `1..=256` | `32` |
+| `validation.mode` | string, user scope only | `"strict"`, `"adaptive"` or `"explicit"` for `poimen validate` | `"strict"` |
+| `validation.workers` | integer, user scope only | workers per job, `1..=65535`, required only in explicit mode and forbidden otherwise | omitted |
+| `validation.max_concurrent` | integer, user scope only | simultaneous jobs, `1..=65535`, required only in explicit mode and forbidden otherwise | omitted |
 | `agents.default_provider` | string | 1 to 64 letters, digits, `-` or `_` | none |
 | `terminal.scrollback_lines` | integer | lines per terminal, `0..=1000000` | `10000` |
 | `terminal.max_paste_bytes` | integer | bytes, `1..=16777216` | `262144` |
@@ -35,7 +38,7 @@ Profile names use 1 to 64 letters, digits, `-` or `_`. Generate a starter file w
 
 ## Neovim-style Lua layer (user scope only)
 
-An optional `~/.config/poimen/init.lua` file is evaluated after `config.toml` at user scope only (generate a starter with `poimen config init --lua`). It accepts `poimen.setup({ ... })` calls and/or a returned Lua table using the same validated fields (`session`, `agents`, `terminal`, `shell_profiles`, `tui`, `theme`, `keymap`, `vendors`, `roles`, `skills`). Project files (`.poimen/`) never execute Lua and cannot define `[vendors]`.
+An optional `~/.config/poimen/init.lua` file is evaluated after `config.toml` at user scope only (generate a starter with `poimen config init --lua`). It accepts `poimen.setup({ ... })` calls and/or a returned Lua table using the same validated fields (`session`, `validation`, `agents`, `terminal`, `shell_profiles`, `tui`, `theme`, `keymap`, `vendors`, `roles`, `skills`). Project files (`.poimen/`) never execute Lua and cannot define `[vendors]`.
 
 ### SSH machine fields
 

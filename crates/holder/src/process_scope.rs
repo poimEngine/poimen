@@ -231,6 +231,32 @@ impl ProcessScope {
         )
     }
 
+    /// Reap a finite, non-interactive process group before returning its permit.
+    /// The caller sets a new process group and holds the child at a readiness
+    /// barrier while this scope is being attached.
+    pub fn finish_validation(&self, child: &mut std::process::Child) -> std::io::Result<()> {
+        if child.id() != self.root_pid || self.root_pid <= 1 {
+            return Err(std::io::Error::other("unexpected validation leader"));
+        }
+        let deadline = Instant::now() + Duration::from_secs(2);
+        loop {
+            if let Some(dir) = &self.cgroup_dir {
+                let _ = write_cgroup_kill(dir);
+            }
+            let pids = self.attributable_pids();
+            if pids.is_empty() && child.try_wait()?.is_some() {
+                self.remove_empty_cgroup();
+                return Ok(());
+            }
+            kill_pids(&pids);
+            let _ = child.kill();
+            if Instant::now() >= deadline {
+                return Err(std::io::Error::other("validation cleanup incomplete"));
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+    }
+
     /// Remove the empty leaf cgroup directory if one was created (safe on normal exit; kills nothing).
     pub fn remove_empty_cgroup(&self) {
         if let Some(ref dir) = self.cgroup_dir {
