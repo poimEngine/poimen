@@ -1,6 +1,6 @@
 //! Durable local start effects. A committed identity gates delivery of the
 //! launch frame. Neither commands nor environment values enter the journal.
-use super::{Store, db_err, now_ms};
+use super::{Store, db_err};
 use poimen_domain::session::SessionId;
 use poimen_protocol::SessionTopology;
 use poimen_sdk::{AdmissionRequest, ResourceRole};
@@ -44,7 +44,7 @@ pub(crate) struct Slot {
 
 impl Store {
     pub(crate) fn expire_queue(&self) -> io::Result<()> {
-        let now = now_ms();
+        let now = queue_now()?;
         self.conn
             .execute(
                 "DELETE FROM capacity_queue WHERE deadline_ms<=?1 OR deadline_ms>?1+750",
@@ -108,7 +108,7 @@ impl Store {
                     uid.to_string(),
                     rid,
                     digest,
-                    now_ms() + remaining_ms,
+                    queue_now()? + remaining_ms,
                     crate::queue::CAPACITY
                 ],
             )
@@ -299,6 +299,11 @@ impl Store {
     }
 }
 
+/// Queue deadlines use the monotonic clock: a wall-clock step must not drop live tickets.
+fn queue_now() -> io::Result<u64> {
+    poimen_local::deadline::monotonic_ms()
+}
+
 fn parse_uid(text: &str) -> io::Result<Uuid> {
     Uuid::parse_str(text).map_err(io::Error::other)
 }
@@ -308,6 +313,24 @@ mod tests {
     use super::*;
     use crate::RequestOutcome;
     use poimen_domain::topology::MachineId;
+
+    #[test]
+    fn queue_deadlines_follow_the_monotonic_clock() {
+        let root = std::env::temp_dir().join(format!("poimen-{}", Uuid::now_v7()));
+        std::fs::create_dir(&root).unwrap();
+        let store = Store::open(&root).unwrap();
+        let uid = Uuid::now_v7();
+        let before = queue_now().unwrap();
+        assert!(store.enqueue(uid, None, &"b".repeat(64), 500).unwrap());
+        store.expire_queue().unwrap();
+        let deadline: u64 = store
+            .conn
+            .query_row("SELECT deadline_ms FROM capacity_queue", [], |r| r.get(0))
+            .unwrap();
+        // A wall-clock timestamp is about 1.7e12 ms; this one is boot-relative.
+        assert!((before + 500..=queue_now().unwrap() + 500).contains(&deadline));
+        assert_eq!(store.queue_head(uid).unwrap(), Some(true));
+    }
 
     #[test]
     fn replay_keeps_role_and_receipt_and_fences_old_effects() {
