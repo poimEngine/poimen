@@ -15,7 +15,7 @@ pub enum State {
     Exited(ExitStatus),
     /// The process ended after an explicit termination request.
     Terminated(ExitStatus),
-    /// The process never started.
+    /// Startup failed or the holder disappeared without reporting an exit status.
     Failed,
 }
 
@@ -23,6 +23,7 @@ pub enum State {
 pub enum Event {
     Started,
     StartFailed,
+    HolderLost,
     ProcessExited(ExitStatus),
     TerminateRequested,
 }
@@ -48,6 +49,7 @@ impl State {
         match (self, event) {
             (Starting, Started) => Ok(Running),
             (Starting, StartFailed) => Ok(Failed),
+            (Running | Stopping, HolderLost) => Ok(Failed),
             (Running, ProcessExited(s)) => Ok(Exited(s)),
             (Running, TerminateRequested) => Ok(Stopping),
             (Stopping, ProcessExited(s)) => Ok(Terminated(s)),

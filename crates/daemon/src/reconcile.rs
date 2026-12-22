@@ -96,6 +96,22 @@ pub(crate) fn reconcile_sessions(
                         format!("cannot authenticate {id}, preserving session directory: {e}"),
                     ));
                 }
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        io::ErrorKind::TimedOut
+                            | io::ErrorKind::WouldBlock
+                            | io::ErrorKind::ConnectionReset
+                            | io::ErrorKind::ConnectionRefused
+                            | io::ErrorKind::UnexpectedEof
+                    ) && crate::read_meta(&path)
+                        .is_ok_and(|m| !poimen_local::process_gone(m.holder_pid)) =>
+                {
+                    return Err(io::Error::new(
+                        e.kind(),
+                        format!("holder {id} unavailable, preserving its directory"),
+                    ));
+                }
                 Err(_) => None,
             }
         } else {
@@ -127,6 +143,7 @@ pub(crate) fn reconcile_sessions(
                     session,
                     dir: path,
                     child_pid: Some(hmeta.child_pid),
+                    holder_pid: Some(hmeta.holder_pid),
                     topology: session_topo,
                 },
             );

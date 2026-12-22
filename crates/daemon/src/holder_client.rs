@@ -216,8 +216,7 @@ pub fn terminate_holder(session_dir: &Path, session: SessionId) -> io::Result<()
         Ok(HolderResponse {
             body: HolderResponseBody::Done,
             ..
-        })
-        | Err(FrameError::Closed) => Ok(()),
+        }) => Ok(()),
         Ok(HolderResponse {
             body: HolderResponseBody::Error { code, message },
             ..

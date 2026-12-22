@@ -101,6 +101,11 @@ while not stop:
                 else:
                     write_frame(conn, {"id": rid, "type": "hello_ok", "version": 1, "child_pid": proc.pid})
             elif t == "status":
+                if os.path.exists(os.path.join(session_dir, "slow")):
+                    import time
+                    open(os.path.join(session_dir, "entered"), "w").close()
+                    time.sleep(1.5)
+                    break
                 rc = proc.poll()
                 ex = None if rc is None else ({"signal": -rc} if rc < 0 else {"code": rc})
                 write_frame(conn, {"id": rid, "type": "status", "status": {
@@ -657,5 +662,66 @@ fn runtime_rejects_links_before_credentials_and_reconciliation() {
     let alias = root.join("alias");
     symlink(&runtime, &alias).unwrap();
     assert!(OwnedSocket::bind(&alias, current_uid().unwrap()).is_err());
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn silent_holder_neither_blocks_list_nor_ends_the_live_session() {
+    let root = unique_dir();
+    fs::create_dir(&root).unwrap();
+    let runtime = root.join("runtime");
+    let daemon = RunningDaemon::start(runtime.clone(), write_fake_holder(&root));
+    let mut c = daemon.connect();
+    c.hello();
+    let mut create = || {
+        let ResponseBody::Created { info } = c.call(RequestBody::Create {
+            program: "sleep".into(),
+            args: vec!["30".into()],
+            cwd: None,
+            workspace: None,
+            tab: None,
+            request_id: None,
+            extra_env: Default::default(),
+        }) else {
+            panic!("expected a live session")
+        };
+        info.id
+    };
+    let slow = create();
+    let fast = create();
+    let path = poimen_daemon::session_dir(&runtime, slow);
+    fs::write(path.join("slow"), b"").unwrap();
+    let mut other = daemon.connect();
+    other.hello();
+    let waiting = thread::spawn(move || other.call(RequestBody::Inspect { session: slow }));
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while !path.join("entered").exists() {
+        assert!(Instant::now() < deadline);
+        thread::sleep(Duration::from_millis(10));
+    }
+    let started = Instant::now();
+    let ResponseBody::Sessions { sessions } = c.call(RequestBody::List) else {
+        panic!()
+    };
+    assert_eq!(sessions.len(), 2);
+    assert!(
+        matches!(c.call(RequestBody::Inspect{session:fast}),ResponseBody::Info{info} if info.state==StateInfo::Running)
+    );
+    assert!(started.elapsed() < Duration::from_secs(1));
+    fs::remove_file(path.join("slow")).unwrap();
+    assert!(
+        matches!(waiting.join().unwrap(),ResponseBody::Info{info} if info.state==StateInfo::Running)
+    );
+    assert!(
+        matches!(c.call(RequestBody::Inspect{session:slow}),ResponseBody::Info{info} if info.state==StateInfo::Running)
+    );
+    for session in [slow, fast] {
+        assert!(matches!(
+            c.call(RequestBody::Stop { session }),
+            ResponseBody::Stopping { .. }
+        ));
+    }
+    drop(c);
+    daemon.stop().unwrap();
     fs::remove_dir_all(root).unwrap();
 }

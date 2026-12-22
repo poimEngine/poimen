@@ -52,6 +52,7 @@ pub(crate) struct SessionEntry {
     pub(crate) session: Session,
     pub(crate) dir: PathBuf,
     pub(crate) child_pid: Option<u32>,
+    pub(crate) holder_pid: Option<u32>,
     pub(crate) topology: Option<SessionTopology>,
 }
 
@@ -78,7 +79,8 @@ struct Registry {
 struct Shared {
     key: Arc<poimen_local::ListenerKey>,
     cfg: Config,
-    registry: Mutex<Registry>,
+    registry: Arc<Mutex<Registry>>,
+    refresh: std::sync::mpsc::SyncSender<()>,
     identity_ready: Condvar,
     store: Mutex<Store>,
     children: Mutex<Vec<std::process::Child>>,
@@ -119,15 +121,29 @@ pub fn serve_until_with_governor(
             store.finish_revocation(id)?;
         }
     }
+    let registry = Arc::new(Mutex::new(Registry {
+        next_id,
+        topology,
+        sessions,
+    }));
+    // Coalesce bursts of List requests. Only this registry lives across the
+    // worker's IPC, so it cannot retain the store writer lock on shutdown.
+    let (refresh, events) = std::sync::mpsc::sync_channel(1);
+    let background = Arc::clone(&registry);
+    thread::spawn(move || {
+        while let Ok(()) = events.recv() {
+            let ids: Vec<_> = lock(&background).sessions.keys().copied().collect();
+            for id in ids {
+                refresh_entry(&background, id);
+            }
+        }
+    });
     let shared = Arc::new(Shared {
         key: Arc::clone(&owned.key),
         cfg,
         identity_ready: Condvar::new(),
-        registry: Mutex::new(Registry {
-            next_id,
-            topology,
-            sessions,
-        }),
+        registry,
+        refresh,
         store: Mutex::new(store),
         children: Mutex::default(),
         next_client: AtomicU64::new(1),
@@ -386,9 +402,7 @@ fn handle_create(
         let outcome = lock(&shared.store).lookup_request(rid);
         match outcome {
             Ok(Some(RequestOutcome::Completed { session })) => {
-                let mut reg = lock(&shared.registry);
-                if let Some(entry) = reg.sessions.get_mut(&session) {
-                    refresh_entry(entry);
+                if let Some(entry) = lock(&shared.registry).sessions.get(&session) {
                     return ResponseBody::Created { info: entry.info() };
                 }
                 return err(
@@ -473,6 +487,7 @@ fn handle_create(
                 session: Session::new(id, Owner(shared.cfg.owner_uid)),
                 dir: dir.clone(),
                 child_pid: None,
+                holder_pid: None,
                 topology: Some(session_topo),
             },
         );
@@ -499,6 +514,7 @@ fn handle_create(
             if let Some(entry) = reg.sessions.get_mut(&id) {
                 let _ = entry.session.apply(Event::Started);
                 entry.child_pid = Some(meta.child_pid);
+                entry.holder_pid = Some(meta.holder_pid);
                 shared.identity_ready.notify_all();
                 ResponseBody::Created { info: entry.info() }
             } else {
@@ -522,24 +538,35 @@ fn handle_create(
     }
 }
 
-fn refresh_entry(entry: &mut SessionEntry) {
-    if entry.session.state().is_final() {
-        return;
-    }
-    match query_status(&entry.dir, entry.session.id()) {
-        Ok(st) => {
-            entry.child_pid = Some(st.child_pid);
-            if let Some(exit) = st.exit {
-                let _ = entry
-                    .session
-                    .apply(Event::ProcessExited(to_domain_exit(exit)));
-            }
+fn refresh_entry(registry: &Mutex<Registry>, id: SessionId) {
+    let (dir, holder_pid, child_pid) = {
+        let reg = lock(registry);
+        let Some(entry) = reg.sessions.get(&id) else {
+            return;
+        };
+        if entry.session.state().is_final() {
+            return;
         }
-        Err(_) => {
-            // Holder is gone after ending or being killed; record final exit if not already final.
-            let _ = entry
-                .session
-                .apply(Event::ProcessExited(ExitStatus::Signal(9)));
+        let (Some(holder), Some(child)) = (entry.holder_pid, entry.child_pid) else {
+            return;
+        };
+        (entry.dir.clone(), holder, child)
+    };
+    let event = match query_status(&dir, id) {
+        Ok(st) if st.child_pid == child_pid => {
+            st.exit.map(|e| Event::ProcessExited(to_domain_exit(e)))
+        }
+        Err(_) if poimen_local::process_gone(holder_pid) => Some(Event::HolderLost),
+        _ => None,
+    };
+    if let Some(event) = event {
+        let mut reg = lock(registry);
+        if let Some(entry) = reg.sessions.get_mut(&id)
+            && entry.holder_pid == Some(holder_pid)
+            && entry.child_pid == Some(child_pid)
+            && !entry.session.state().is_final()
+        {
+            let _ = entry.session.apply(event);
         }
     }
 }
@@ -576,30 +603,30 @@ fn handle_create_tab(shared: &Shared, workspace: WorkspaceId) -> ResponseBody {
 }
 
 fn handle_list(shared: &Shared) -> ResponseBody {
-    let mut reg = lock(&shared.registry);
-    let mut sessions = Vec::with_capacity(reg.sessions.len());
-    for entry in reg.sessions.values_mut() {
-        refresh_entry(entry);
-        sessions.push(entry.info());
-    }
+    let sessions = lock(&shared.registry)
+        .sessions
+        .values()
+        .map(SessionEntry::info)
+        .collect();
+    let _ = shared.refresh.try_send(());
     ResponseBody::Sessions { sessions }
 }
 
 fn handle_inspect(shared: &Shared, id: SessionId) -> ResponseBody {
+    refresh_entry(&shared.registry, id);
     let mut reg = lock(&shared.registry);
     let Some(entry) = reg.sessions.get_mut(&id) else {
         return err(ErrorCode::UnknownSession, format!("unknown session {id}"));
     };
-    refresh_entry(entry);
     ResponseBody::Info { info: entry.info() }
 }
 
 fn handle_attach(shared: &Shared, id: SessionId, client_id: ClientId) -> ResponseBody {
+    refresh_entry(&shared.registry, id);
     let mut reg = lock(&shared.registry);
     let Some(entry) = reg.sessions.get_mut(&id) else {
         return err(ErrorCode::UnknownSession, format!("unknown session {id}"));
     };
-    refresh_entry(entry);
     match entry.session.attach(client_id) {
         Ok(()) => ResponseBody::Attached { info: entry.info() },
         Err(AttachError::NotRunning(state)) => err(
@@ -623,12 +650,12 @@ fn handle_detach(shared: &Shared, id: SessionId, client_id: ClientId) -> Respons
 }
 
 fn handle_stop(shared: &Shared, id: SessionId) -> ResponseBody {
+    refresh_entry(&shared.registry, id);
     let (dir, info) = {
         let mut reg = lock(&shared.registry);
         let Some(entry) = reg.sessions.get_mut(&id) else {
             return err(ErrorCode::UnknownSession, format!("unknown session {id}"));
         };
-        refresh_entry(entry);
         if let Err(e) = entry.session.apply(Event::TerminateRequested) {
             return err(
                 ErrorCode::InvalidState,
@@ -638,8 +665,22 @@ fn handle_stop(shared: &Shared, id: SessionId) -> ResponseBody {
         (entry.dir.clone(), entry.info())
     };
 
-    let _ = terminate_holder(&dir, id);
-    ResponseBody::Stopping { info }
+    match terminate_holder(&dir, id) {
+        Ok(()) => {
+            // The local v1 holder acknowledges after its explicit SIGKILL cleanup.
+            // A timeout, reset or EOF is never an acknowledgement.
+            if let Some(entry) = lock(&shared.registry).sessions.get_mut(&id) {
+                let _ = entry
+                    .session
+                    .apply(Event::ProcessExited(ExitStatus::Signal(9)));
+            }
+            ResponseBody::Stopping { info }
+        }
+        Err(e) => err(
+            ErrorCode::Internal,
+            format!("stop unconfirmed for {id}: {e}"),
+        ),
+    }
 }
 
 fn handle_grant_access(
@@ -661,7 +702,6 @@ fn handle_grant_access(
                 format!("unknown session {session}"),
             );
         };
-        refresh_entry(entry);
         entry.dir.clone()
     };
     let grant = match lock(&shared.store).reserve_grant(session, actor_id, domain_role) {

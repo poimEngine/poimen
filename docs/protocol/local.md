@@ -90,3 +90,16 @@ After `hello`, a client can probe the daemon's governor. The request uses positi
 ```
 
 `decision` is `allow`, `queue` or `deny`. The latter two include a reason string. `compiled` is added by the client when printing JSON. Prior requests and replies are unchanged. Older daemons can reject the unknown request. Treat this as a failed probe, never as permission to launch. Downstream Rust consumers matching either enum exhaustively need a new arm.
+
+### Reading session state
+
+`list` returns the last confirmed state of every session and schedules a
+background refresh. Repeated requests coalesce. Use `inspect` to request a
+fresh reading of one session. A slow holder can delay that inspection while
+other clients continue working with other sessions.
+
+An IPC timeout, refused connection or truncated reply alone cannot end a
+session. The daemon keeps the previous state until it receives an exit
+status or confirms that the holder process is gone. Loss of the holder
+without a child exit status is reported as `failed`. An unacknowledged
+`stop` reports an error and leaves the session available for reconciliation.
