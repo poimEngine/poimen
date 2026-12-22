@@ -451,9 +451,9 @@ poimen agent cancel-wait <WAIT_ID> --reason "Cancelado por el coordinador"
 
 ## 7b. Vendors, Roles, Patrones y Skills (inspirado en Shepherd + `lowmem`)
 
-Poimen incluye de serie **3 vendors**, **8 roles**, **3 patrones multi-rol** y **17 skills** integrados y configurables en TOML (`config.toml` / `.poimen/config.toml`) y Lua (`~/.config/poimen/init.lua`):
+Poimen incluye de serie **4 proveedores**, **8 roles**, **3 patrones multi-rol** y **17 skills** integrados y configurables en TOML (`config.toml` / `.poimen/config.toml`) y Lua (`~/.config/poimen/init.lua`):
 
-- **Vendors integrados:** `claude` (`native`), `codex` (`instructions`) y `gemini` (`agy`, `prompt`). Puedes declarar vendors propios en `[vendors.<nombre>]` **solo en ámbito de usuario** (el archivo de proyecto `.poimen/config.toml` rechaza `[vendors]` por seguridad).
+- `simulator` viene dentro del binario. `claude`, `codex` y `gemini` (`agy`) usan programas externos. Consulta [cómo se entregan las instrucciones](agentes.md). Puedes declarar vendors propios en `[vendors.<nombre>]` **solo en ámbito de usuario** (el archivo de proyecto `.poimen/config.toml` rechaza `[vendors]` por seguridad).
 - **Roles integrados (8):**
   - `brain` (`claude`, `resource_role = "lead"`, `permission_ceiling = "full"`, `can_spawn = true`, skills: `plan-tasks`, `poimen-orchestrate`, `poimen-bus`)
   - `coder` (`codex`, `worktree = true`, `resource_role = "active"`, `permission_ceiling = "edit"`, skills: `implement-task`, `write-tests`, `conventional-commits`)
@@ -467,7 +467,7 @@ Poimen incluye de serie **3 vendors**, **8 roles**, **3 patrones multi-rol** y *
   - **17 skills listos al instante**, incluyendo la skill global por defecto **`poimen-comms`** (inyectada automáticamente en `$POIMEN_SKILLS_DIR/poimen-comms/SKILL.md` para **todos** los agentes lanzados), que enseña a cada agente sus variables `POIMEN_*`, cómo descubrir dónde están los demás agentes (`poimen agent whoami`, `poimen agent list`, `workspace/tab/pane/machine list`), cómo coordinarse sobre el bus durable (`send`/`inbox`/`ack`) y `waits`, cómo leer panes sin interrumpir y cómo respetar techos de permisos y worktrees aislados.
   - Resto del catálogo built-in: `plan-tasks`, `implement-task`, `code-review`, `security-review`, `write-tests`, `debug`, `conventional-commits`, `pr-workflow`, `docs-lookup`, `manual-sync`, `lang-rust`, `lang-ts`, `lang-python`, `lang-go`, `poimen-bus`, `poimen-orchestrate`.
   - Detección automática de lenguaje del repositorio (`Cargo.toml` → `lang-rust`, `package.json`/`tsconfig.json` → `lang-ts`, `pyproject.toml`/`requirements.txt` → `lang-python`, `go.mod` → `lang-go`).
-  - Directorio `_global/` (en `~/.config/poimen/skills/_global/` o `.poimen/skills/_global/`) o `[skills].global` para aplicar skills a todos los roles, `[skills].disabled` para excluirlos (incluso `poimen-comms` si el usuario desea desactivarla), y `poimen skill reset` para restaurar un built-in sobreescrito.
+  - Directorio personal `~/.config/poimen/skills/_global/` o `[skills].global` del usuario para aplicar skills a todos los roles, `[skills].disabled` para excluirlos (incluso `poimen-comms` si el usuario desea desactivarla), y `poimen skill reset` para restaurar un built-in sobreescrito.
 
 ### Comandos JSON de `vendor`, `role`, `skill`, `machine` y `pattern`
 ```bash

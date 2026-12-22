@@ -1070,7 +1070,11 @@ pub fn run_agent(runtime_dir: &Path, args: &[String]) -> Result<(), CliError> {
     };
     let rest = &args[1..];
     match sub {
-        "whoami" => run_agent_whoami(runtime_dir, rest),
+        "whoami" => {
+            print_json(&agent_identity(runtime_dir, rest)?);
+            Ok(())
+        }
+        "simulate" => simulate(runtime_dir, rest),
         "start" => run_agent_start(runtime_dir, rest),
         "list" => run_agent_list(runtime_dir, rest),
         "prompt" => run_agent_prompt(runtime_dir, rest),
@@ -1087,7 +1091,7 @@ pub fn run_agent(runtime_dir: &Path, args: &[String]) -> Result<(), CliError> {
     }
 }
 
-fn run_agent_whoami(runtime_dir: &Path, args: &[String]) -> Result<(), CliError> {
+fn agent_identity(runtime_dir: &Path, args: &[String]) -> Result<Value, CliError> {
     let mut explicit_target: Option<String> = None;
     let mut i = 0;
     while i < args.len() {
@@ -1171,30 +1175,113 @@ fn run_agent_whoami(runtime_dir: &Path, args: &[String]) -> Result<(), CliError>
     };
 
     let topo = self_session.as_ref().and_then(|s| s.topology.as_ref());
-    print_json(&json!({
+    let current = explicit_target.is_none();
+    let metadata = |key: &str| std::env::var(key).ok().filter(|_| current);
+    let bundle = metadata("POIMEN_SKILLS_DIR");
+    let delivery = bundle
+        .as_deref()
+        .and_then(|dir| {
+            poimen_daemon::adapters::read_bundle(runtime_dir, Path::new(dir), "delivery.json").ok()
+        })
+        .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
+        .filter(|value| {
+            self_agent.as_ref().is_some_and(|agent| {
+                value["name"] == agent.name && value["role"].as_str() == agent.role.as_deref()
+            })
+        });
+    Ok(json!({
+        "delivery": delivery,
         "ok": true,
         "self": {
-            "name": self_agent.as_ref().map(|a| a.name.clone()).or_else(|| std::env::var("POIMEN_AGENT_NAME").ok()),
-            "role": self_agent.as_ref().and_then(|a| a.role.clone()).or_else(|| std::env::var("POIMEN_ROLE").ok()),
-            "provider": self_agent.as_ref().and_then(|a| a.provider.clone()).or_else(|| std::env::var("POIMEN_VENDOR").ok()),
-            "model": self_agent.as_ref().and_then(|a| a.model.clone()).or_else(|| std::env::var("POIMEN_MODEL").ok()),
-            "worktree_path": self_agent.as_ref().and_then(|a| a.worktree_path.clone()).or_else(|| std::env::var("POIMEN_WORKTREE").ok()),
+            "name": self_agent.as_ref().map(|a| a.name.clone()).or_else(|| metadata("POIMEN_AGENT_NAME")),
+            "role": self_agent.as_ref().and_then(|a| a.role.clone()).or_else(|| metadata("POIMEN_ROLE")),
+            "provider": self_agent.as_ref().and_then(|a| a.provider.clone()).or_else(|| metadata("POIMEN_VENDOR")),
+            "model": self_agent.as_ref().and_then(|a| a.model.clone()).or_else(|| metadata("POIMEN_MODEL")),
+            "worktree_path": self_agent.as_ref().and_then(|a| a.worktree_path.clone()).or_else(|| metadata("POIMEN_WORKTREE")),
             "session": self_session.as_ref().map(|s| s.id.to_string()),
-            "machine": topo.map(|t| t.machine.to_string()).or_else(|| std::env::var("POIMEN_MACHINE_ID").ok()),
+            "machine": topo.map(|t| t.machine.to_string()).or_else(|| metadata("POIMEN_MACHINE_ID")),
             "workspace": workspace.to_string(),
-            "tab": topo.map(|t| t.tab.to_string()).or_else(|| std::env::var("POIMEN_TAB_ID").ok()),
+            "tab": topo.map(|t| t.tab.to_string()).or_else(|| metadata("POIMEN_TAB_ID")),
             "pane": pane.to_string(),
-            "socket": std::env::var("POIMEN_SOCKET").ok(),
-            "skills_dir": std::env::var("POIMEN_SKILLS_DIR").ok(),
-            "permission_ceiling": std::env::var("POIMEN_PERMISSION_CEILING").ok(),
-            "read_only": std::env::var("POIMEN_READ_ONLY").ok().as_deref() == Some("1"),
+            "socket": metadata("POIMEN_SOCKET"),
+            "skills_dir": bundle,
+            "permission_ceiling": metadata("POIMEN_PERMISSION_CEILING"),
+            "read_only": metadata("POIMEN_READ_ONLY").as_deref() == Some("1"),
         },
         "peers": peers,
         "unread_count": unread_messages.len(),
         "unread_messages": unread_messages,
         "waits": waits,
-    }));
-    Ok(())
+    }))
+}
+
+/// Offline simulator in the same binary. Never executes task text or terminal input.
+fn simulate(runtime: &Path, args: &[String]) -> Result<(), CliError> {
+    use poimen_daemon::adapters::{GUIDE, TASK, read_bundle};
+    use std::io::BufRead;
+    let [flag, path] = args else {
+        return Err(usage("expected --instructions PATH"));
+    };
+    let dir = std::env::var_os("POIMEN_SKILLS_DIR")
+        .map(std::path::PathBuf::from)
+        .ok_or_else(|| usage("simulator requires a managed role"))?;
+    if flag != "--instructions" || Path::new(path) != dir.join(GUIDE) {
+        return Err(usage("invalid instructions path"));
+    }
+    let file = |name| {
+        read_bundle(runtime, &dir, name)
+            .map_err(|e| runtime_err("instructions_error", e.to_string()))
+    };
+    let guide = String::from_utf8(file(GUIDE)?)
+        .map_err(|e| runtime_err("instructions_error", e.to_string()))?;
+    let task: Value = serde_json::from_slice(&file(TASK)?)
+        .map_err(|e| runtime_err("instructions_error", e.to_string()))?;
+    if !guide.contains("poimen agent whoami") {
+        return Err(runtime_err("instructions_error", "missing discovery guide"));
+    }
+    // The holder may run before RegisterAgent commits. Wait for the real registration.
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut identity = loop {
+        let identity = agent_identity(runtime, &[])?;
+        if identity["delivery"]["adapter"] == "simulator" {
+            break identity;
+        }
+        if Instant::now() >= deadline {
+            return Err(runtime_err(
+                "registration_timeout",
+                "simulator not registered",
+            ));
+        }
+        thread::sleep(Duration::from_millis(20));
+    };
+    let mut lines = std::io::stdin().lock().lines();
+    loop {
+        println!(
+            "Agent {} role {}",
+            identity["self"]["name"], identity["self"]["role"]
+        );
+        println!("Pane {}", identity["self"]["pane"]);
+        for peer in identity["peers"].as_array().into_iter().flatten() {
+            println!("Peer {}", peer["name"]);
+        }
+        for skill in identity["delivery"]["skills"]
+            .as_array()
+            .into_iter()
+            .flatten()
+        {
+            println!(
+                "Skill {} {} {}",
+                skill["name"], skill["source"], skill["reasons"]
+            );
+        }
+        println!("Objective {}", task["objective"]);
+        println!("Simulator ready. Type whoami or exit.");
+        match lines.next() {
+            Some(Ok(line)) if line.trim() == "whoami" => identity = agent_identity(runtime, &[])?,
+            Some(Ok(line)) if line.trim() != "exit" => continue,
+            _ => return Ok(()),
+        }
+    }
 }
 
 fn run_agent_start(runtime_dir: &Path, args: &[String]) -> Result<(), CliError> {

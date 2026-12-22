@@ -1,6 +1,7 @@
 //! Per-user daemon: serves clients and tracks sessions. It starts a holder process but never links the holder crate.
 
 mod access;
+pub mod adapters;
 mod admission;
 pub mod controllers;
 mod holder_client;

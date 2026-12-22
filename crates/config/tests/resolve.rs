@@ -435,3 +435,22 @@ fn config_initialization_and_reload_leave_links_untouched() {
     symlink(&dir, &alias).unwrap();
     assert!(load(&t.0, Some(&alias.join("config.toml")), t.euid()).is_err());
 }
+
+#[test]
+fn required_capabilities_survive_export_and_cannot_be_removed_by_project() {
+    let user = "schema_version = 1\n[roles.coder]\nrequired_capabilities = ['instructions']\n";
+    let project = "schema_version = 1\n[roles.coder]\nrequired_capabilities = []\n";
+    let role = &resolve(Some((user, "user")), None).unwrap().config.roles["coder"];
+    let exported = poimen_config::export_role_toml(role).unwrap();
+    let imported = poimen_config::parse_imported_roles_toml(&exported, "role").unwrap();
+    assert_eq!(
+        imported[0].required_capabilities,
+        role.required_capabilities
+    );
+    let error = resolve(Some((user, "user")), Some((project, "project"))).unwrap_err();
+    assert_eq!(
+        error.key.as_deref(),
+        Some("roles.coder.required_capabilities")
+    );
+    assert!(resolve(Some((&user.replace("instructions", "typo"), "user")), None).is_err());
+}

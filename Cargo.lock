@@ -933,6 +933,7 @@ dependencies = [
  "libc",
  "mlua",
  "poimen-domain",
+ "poimen-providers",
  "serde",
  "toml",
 ]
@@ -946,6 +947,7 @@ dependencies = [
  "poimen-domain",
  "poimen-local",
  "poimen-protocol",
+ "poimen-providers",
  "poimen-sdk",
  "rusqlite",
  "serde",

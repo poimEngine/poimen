@@ -56,7 +56,7 @@ fn current_uid(existing_path: &Path) -> u32 {
 #[test]
 fn builtins_ship_expected_vendors_roles_and_skills() {
     let vendors = builtin_vendors();
-    assert_eq!(vendors.len(), 3);
+    assert_eq!(vendors.len(), 4);
     assert!(vendors.contains_key("claude"));
     assert!(vendors.contains_key("codex"));
     assert!(vendors.contains_key("gemini"));
@@ -398,6 +398,7 @@ fn toml_role_and_skill_mutations_preserve_other_sections_and_0600_mode() {
     write_private(&cfg_path, "schema_version = 1\n\n[tui]\nmouse = false\n");
 
     let role = RoleSpec {
+        required_capabilities: Vec::new(),
         name: "qa".into(),
         vendor: "claude".into(),
         model: Some("sonnet".into()),
@@ -489,6 +490,16 @@ fn project_cannot_publish_or_shadow_global_skills_or_undo_a_user_disable() {
     create_skill_file(&skills, "poimen-comms", "test", None).unwrap();
     assert!(load().unwrap_err().contains("cannot replace"));
     fs::remove_dir_all(skills.join("poimen-comms")).unwrap();
+    create_skill_file(&skills, "write-tests", "project", None).unwrap();
+    let declared = SkillsConfig {
+        global: vec!["write-tests".into()],
+        ..SkillsConfig::default()
+    };
+    assert!(
+        load_skill_catalog(Some(&user), Some(&skills), &declared)
+            .unwrap_err()
+            .contains("cannot replace")
+    );
     create_skill_file(&user.join("_global"), "private", "personal", None).unwrap();
     create_skill_file(&skills, "private", "project", None).unwrap();
     assert!(load().is_err());

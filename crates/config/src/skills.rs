@@ -166,8 +166,8 @@ pub fn builtin_skills() -> BTreeMap<String, SkillDoc> {
             "# Poimen Agent Communication & Discovery Protocol\n\n\
 You are running inside a managed **Poimen** pane. Every `poimen` CLI command automatically connects to your daemon via `$POIMEN_SOCKET` and returns structured JSON (exit `0` ok stdout, `1` runtime error JSON stderr, `2` usage error).\n\n\
 ## 1. Know Yourself & Discover Peer Agents\n\
-- Authoritative environment variables injected by Poimen: `POIMEN_ENV`, `POIMEN_MACHINE_ID`, `POIMEN_WORKSPACE_ID`, `POIMEN_TAB_ID`, `POIMEN_PANE_ID`, `POIMEN_SOCKET`, plus role metadata `POIMEN_AGENT_NAME`, `POIMEN_ROLE`, `POIMEN_VENDOR`, `POIMEN_MODEL`, `POIMEN_RESOURCE_ROLE`, `POIMEN_PERMISSION_CEILING`, `POIMEN_READ_ONLY`, `POIMEN_SKILLS_DIR`, `POIMEN_WORKTREE`.\n\
-- **Single-shot situational awareness:** `poimen agent whoami` — returns your identity, pane/tab/workspace/worktree, all live peer agents, unread inbox count, active waits, and configured WireGuard machines.\n\
+- Discovery hints injected by Poimen (never proof of permission): `POIMEN_ENV`, `POIMEN_MACHINE_ID`, `POIMEN_WORKSPACE_ID`, `POIMEN_TAB_ID`, `POIMEN_PANE_ID`, `POIMEN_SOCKET`, plus role metadata `POIMEN_AGENT_NAME`, `POIMEN_ROLE`, `POIMEN_VENDOR`, `POIMEN_MODEL`, `POIMEN_RESOURCE_ROLE`, `POIMEN_PERMISSION_CEILING`, `POIMEN_READ_ONLY`, `POIMEN_SKILLS_DIR`, `POIMEN_WORKTREE`.\n\
+- **Single-shot situational awareness:** `poimen agent whoami` — returns your identity, pane/tab/workspace/worktree, other registered agents in your workspace, unread inbox count, active waits and current skill selection.\n\
 - **Find where other agents are:** `poimen agent list` (shows each agent's `name`, `role`, `provider`, `workspace`, `tab`, `pane`, `state`, and `worktree_path`).\n\
 - **Inspect topology & hosts:** `poimen workspace list`, `poimen tab list`, `poimen pane list`, `poimen machine list`, `poimen role list`, `poimen pattern list`.\n\n\
 ## 2. Durable Inter-Agent Message Bus (`send` / `inbox` / `ack`)\n\
@@ -444,34 +444,46 @@ pub fn effective_skills_for_role(
     skills_cfg: &SkillsConfig,
     repo_dir: Option<&Path>,
 ) -> Vec<SkillDoc> {
-    let mut ordered_names: Vec<String> = Vec::new();
-    let mut seen: BTreeSet<String> = BTreeSet::new();
-    let mut push = |name: &str| {
-        if seen.insert(name.to_string()) {
-            ordered_names.push(name.to_string());
+    explain_skills(role, catalog, skills_cfg, repo_dir)
+        .into_iter()
+        .map(|(doc, _)| doc)
+        .collect()
+}
+
+/// Preserve selection order and every matching rule. Disabled definitions always lose.
+pub fn explain_skills(
+    role: &RoleSpec,
+    catalog: &BTreeMap<String, SkillDoc>,
+    skills_cfg: &SkillsConfig,
+    repo_dir: Option<&Path>,
+) -> Vec<(SkillDoc, Vec<&'static str>)> {
+    let mut selected: Vec<(SkillDoc, Vec<&'static str>)> = Vec::new();
+    let mut positions = BTreeMap::<String, usize>::new();
+    let mut add = |name: &str, reason| {
+        if let Some(doc) = catalog.get(name).filter(|d| !d.is_disabled) {
+            let index = *positions.entry(name.to_string()).or_insert_with(|| {
+                selected.push((doc.clone(), Vec::new()));
+                selected.len() - 1
+            });
+            if !selected[index].1.contains(&reason) {
+                selected[index].1.push(reason);
+            }
         }
     };
-
-    for (name, doc) in catalog {
-        if doc.is_global {
-            push(name);
-        }
+    for doc in catalog.values().filter(|d| d.is_global) {
+        add(&doc.name, "global");
     }
     for name in &role.skills {
-        push(name);
+        add(name, "role");
     }
     if skills_cfg.auto_detect_language
         && let Some(dir) = repo_dir
     {
-        for lang_skill in detect_repo_language_skills(dir) {
-            push(lang_skill);
+        for name in detect_repo_language_skills(dir) {
+            add(name, "language");
         }
     }
-
-    ordered_names
-        .into_iter()
-        .filter_map(|name| catalog.get(&name).filter(|d| !d.is_disabled).cloned())
-        .collect()
+    selected
 }
 
 /// Create `<base_skills_dir>/<name>/SKILL.md` with private `0700`/`0600` permissions.

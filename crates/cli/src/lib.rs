@@ -66,7 +66,8 @@ COMMANDS:
                                Manage 3-tier agent skills (project > user > built-in)
   machine <list>               List local and configured private WireGuard machines
   pattern <list|show|run>      List, inspect, and launch multi-role delegation patterns
-  spawn <ROLE> [TASK...]       Launch a role-based agent (vendor fallback, worktree & skills bundle)
+  spawn <ROLE> [TASK...] [--vendor <ID>] [--no-worktree] [--no-prompt-paste]
+                               Launch a role with private skills. Use --vendor simulator for offline use
   config <init|path|show|check|explain>
                                Manage and validate user configuration (~/.config/poimen/config.toml)
   holder --session <ID> --dir <DIR> [--cwd <DIR>] [--rows N] [--cols N] -- <CMD> [ARGS...]

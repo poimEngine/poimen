@@ -522,6 +522,7 @@ pub(crate) mod raw {
         pub resource_role: Option<String>,
         pub permission_ceiling: Option<String>,
         pub read_only_default: Option<bool>,
+        pub required_capabilities: Option<Vec<poimen_providers::Capability>>,
         pub skills: Option<Vec<String>>,
         pub prompt: Option<String>,
     }
@@ -777,6 +778,7 @@ pub(crate) struct PartialRole {
     pub resource_role: Option<RoleResourceTier>,
     pub permission_ceiling: Option<PermissionCeiling>,
     pub read_only_default: Option<bool>,
+    pub required_capabilities: Option<Vec<poimen_providers::Capability>>,
     pub skills: Option<Vec<String>>,
     pub prompt: Option<String>,
 }
@@ -1103,6 +1105,7 @@ impl Partial {
                     resource_role,
                     permission_ceiling,
                     read_only_default: rr.read_only_default,
+                    required_capabilities: rr.required_capabilities,
                     skills: rr.skills,
                     prompt: rr.prompt,
                 },
@@ -1412,6 +1415,9 @@ impl Partial {
             if r.read_only_default.is_some() {
                 entry.read_only_default = r.read_only_default;
             }
+            if r.required_capabilities.is_some() {
+                entry.required_capabilities = r.required_capabilities;
+            }
             if r.skills.is_some() {
                 entry.skills = r.skills;
             }
@@ -1504,6 +1510,9 @@ impl Partial {
                 if let Some(ro) = pr.read_only_default {
                     existing.read_only_default = ro;
                 }
+                if let Some(req) = pr.required_capabilities {
+                    existing.required_capabilities = req;
+                }
                 if let Some(sk) = pr.skills {
                     existing.skills = sk;
                 }
@@ -1524,6 +1533,7 @@ impl Partial {
                         resource_role: pr.resource_role.unwrap_or(RoleResourceTier::Worker),
                         permission_ceiling: pr.permission_ceiling.unwrap_or_default(),
                         read_only_default: pr.read_only_default.unwrap_or(false),
+                        required_capabilities: pr.required_capabilities.unwrap_or_default(),
                         skills: pr.skills.unwrap_or_default(),
                         prompt: pr.prompt,
                         builtin: false,

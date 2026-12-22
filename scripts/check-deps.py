@@ -7,11 +7,11 @@ ALLOWED = {  # crate -> workspace crates it may depend on
     "providers": set(),
     "local": {"protocol"},
     "protocol": {"domain"},
-    "config": {"domain"},
+    "config": {"domain", "providers"},
     "vt": set(),
     "sdk": {"local", "domain", "protocol"},
     "holder": {"local", "domain", "protocol", "vt"},
-    "daemon": {"local", "domain", "protocol", "config", "sdk"},
+    "daemon": {"providers", "local", "domain", "protocol", "config", "sdk"},
     "tui": {"local", "domain", "protocol", "config", "daemon", "sdk"},
     "cli": {"local", "domain", "protocol", "config", "daemon", "holder", "tui", "sdk"},
 }
