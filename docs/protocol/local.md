@@ -156,16 +156,32 @@ without a child exit status is reported as `failed`. An unacknowledged
 
 ### Capacity when creating a session
 
-All clients use `create`. The daemon checks its live governor before it
-allocates a pane, writes a receipt or starts a process. A successful
-decision installs a reservation under the same admission lock. Capacity
-waits release this lock and the registry. The daemon rechecks for about
-750 ms plus sampling and scheduling time. A bounded FIFO persists the
-attempt UID, optional key, digest and deadline. A client can reclaim a
-waiting position across a restart within the original deadline by
-resubmitting the same key and payload. The daemon checks capacity again.
-A disconnected waiting client cannot leave an autonomous launch behind. A `resource_capacity` error
-ends the call without scheduling future work. Retry after releasing memory.
+All clients use `create`. Each new attempt joins a bounded SQLite FIFO
+before sampling. The ticket contains the attempt UID, optional key, digest
+and deadline. A client can reclaim a waiting position across a restart
+within the original deadline by resubmitting the same key and payload.
+
+1. The head copies the non-final sessions and their reservations. It releases
+   the admission gate, registry and store before polling up to four holders
+   concurrently. Other clients can register, cancel or query sessions meanwhile.
+2. A session observation is reusable for less than 100 ms of monotonic time.
+   The cache binds the session, attempt, holder and child to their process
+   identities, including birth times. Each fresh probe checks the socket peer,
+   metadata and child. Host and cgroup headroom and infrastructure RSS are
+   measured each round. If adding another 64 MiB would hit the role budget
+   or the physical headroom floor, the daemon repeats a cached round with
+   fresh probes. The margin never raises the reservation.
+3. Before granting a start the daemon checks the ticket again, compares
+   identities, states and outstanding reservations with the registry, checks
+   sample age and evaluates the governor and the core limits. The registry
+   remains locked through insertion of the new `Starting` reservation.
+   The durable reservation and ticket removal share a transaction. An
+   uncertain launch with a bound holder waits for reconciliation.
+
+Unknown memory or a changed identity cannot supply free capacity. The
+waiting window is 750 ms, subject to I/O and scheduling delay. A disconnected
+waiting client cannot leave an autonomous launch behind. A `resource_capacity`
+error ends the call without scheduling future work. Retry after releasing memory.
 A `resource_denied` error is an explicit refusal. The request shape and
 success reply are unchanged. Clients with exhaustive error enums must
 update before they can decode these two new v1 errors.

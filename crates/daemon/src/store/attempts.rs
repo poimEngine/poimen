@@ -8,7 +8,7 @@ use rusqlite::{OptionalExtension, params};
 use std::io;
 use uuid::Uuid;
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Process {
     pub pid: u32,
     pub birth: String,
