@@ -10,6 +10,7 @@ use poimen_protocol::{ExitInfo, FrameError, SessionTopology, read_frame};
 use std::collections::BTreeMap;
 use std::fs;
 use std::io;
+use std::os::fd::OwnedFd;
 use std::os::unix::net::UnixStream;
 use std::os::unix::process::CommandExt;
 use std::path::Path;
@@ -341,15 +342,34 @@ pub fn spawn_holder(
         full_args.push("--cwd".to_string());
         full_args.push(dir.to_string());
     }
-    for (k, v) in extra_env {
-        full_args.push("--env".to_string());
-        full_args.push(format!("{k}={v}"));
-    }
+    // The program owns the PTY, so the launcher's stdin can carry one
+    // length-delimited frame. Neither argv nor the holder environment carries it.
+    let channel = if extra_env.is_empty() {
+        None
+    } else {
+        full_args.push("--env-stdin".into());
+        let (sender, receiver) = UnixStream::pair()?;
+        sender.set_write_timeout(Some(Duration::from_secs(5)))?;
+        Some((sender, receiver))
+    };
     full_args.push("--".to_string());
     full_args.push(program.to_string());
     full_args.extend(args.iter().cloned());
 
-    let mut child = spawn_detached(holder_program, &full_args)?;
+    let mut child = spawn_detached(
+        holder_program,
+        &full_args,
+        channel.as_ref().map(|(_, reader)| reader),
+    )?;
+    if let Some((mut sender, receiver)) = channel {
+        drop(receiver);
+        if poimen_protocol::write_frame(&mut sender, extra_env).is_err() {
+            drop(sender);
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(io::Error::other("could not deliver session environment"));
+        }
+    }
     let meta_path = session_dir.join("meta.json");
     let sock_path = session_dir.join("holder.sock");
     let deadline = Instant::now() + Duration::from_secs(5);
@@ -385,12 +405,22 @@ pub fn spawn_holder(
     }
 }
 
-fn spawn_detached(program: &Path, args: &[String]) -> io::Result<std::process::Child> {
+fn spawn_detached(
+    program: &Path,
+    args: &[String],
+    receiver: Option<&UnixStream>,
+) -> io::Result<std::process::Child> {
+    let input = || -> io::Result<Stdio> {
+        match receiver {
+            Some(stream) => Ok(Stdio::from(OwnedFd::from(stream.try_clone()?))),
+            None => Ok(Stdio::null()),
+        }
+    };
     let mut setsid = Command::new("setsid");
     setsid
         .arg(program)
         .args(args)
-        .stdin(Stdio::null())
+        .stdin(input()?)
         .stdout(Stdio::null())
         .stderr(Stdio::null());
     match setsid.spawn() {
@@ -398,7 +428,7 @@ fn spawn_detached(program: &Path, args: &[String]) -> io::Result<std::process::C
         Err(e) if e.kind() == io::ErrorKind::NotFound => {
             let mut cmd = Command::new(program);
             cmd.args(args)
-                .stdin(Stdio::null())
+                .stdin(input()?)
                 .stdout(Stdio::null())
                 .stderr(Stdio::null())
                 .process_group(0);

@@ -63,3 +63,11 @@ Output is numbered by byte offset from the start of the session. The holder keep
 ## Not covered yet
 
 The peer user check above; streaming to several clients with backpressure and a full screen snapshot (#50); input priority for terminal replies (#26); descendants that start their own session escape `terminate` (see EXP-0004 and ADR-0005).
+
+## Session environment at startup
+
+The daemon validates the `extra_env` mapping in `Create` before allocating a session. Keys must be nonempty and cannot contain `=` or NUL. Values can contain newlines and `=` but cannot contain NUL. Errors omit the submitted values.
+
+For a nonempty mapping, the daemon connects one end of a private Unix socket pair to the new holder's standard input and passes `--env-stdin`. It writes one length-prefixed JSON frame with the usual 64 KiB limit, then closes the sender. The holder reads and validates the mapping before creating the PTY. The child receives the mapping in its environment, with the reserved topology fields supplied by Poimen. The mapping is absent from the startup argument list. Command arguments supplied by the caller are still visible. Keep secrets out of the command itself.
+
+The launcher and holder must come from the same binary revision. This changes their internal startup contract, leaving the v1 socket messages unchanged. Existing running holders do not need another startup frame.
