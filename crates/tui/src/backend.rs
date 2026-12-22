@@ -94,12 +94,19 @@ impl DaemonConn {
     }
 
     fn call(&mut self, body: RequestBody) -> Result<ResponseBody, String> {
+        poimen_protocol::collect_pages(body, |request| self.call_page(request))
+    }
+
+    fn call_page(&mut self, body: RequestBody) -> Result<ResponseBody, String> {
         let id = self.next_id;
         self.next_id += 1;
         write_request(&mut self.stream, &Request { id, body })
             .map_err(|e| format!("daemon write failed: {e:?}"))?;
         let res: Response =
             read_frame(&mut self.stream).map_err(|e| format!("daemon read failed: {e:?}"))?;
+        if res.id != id {
+            return Err("daemon response id mismatch".into());
+        }
         Ok(res.body)
     }
 }
@@ -293,8 +300,7 @@ impl ActiveHolder {
     }
 
     fn resize_if_needed(&mut self, rows: u16, cols: u16) -> Result<bool, String> {
-        let rows = rows.max(1);
-        let cols = cols.max(1);
+        let (rows, cols) = poimen_protocol::holder::fit_geometry(rows, cols);
         if self.last_size == (rows, cols) {
             return Ok(false);
         }

@@ -67,6 +67,14 @@ string_id_serde!(workspace_id, opt_workspace_id, WorkspaceId, "workspace id");
 string_id_serde!(tab_id, opt_tab_id, TabId, "tab id");
 string_id_serde!(pane_id, opt_pane_id, PaneId, "pane id");
 
+/// Exclusive lower bound and inclusive high watermark in numeric ID order.
+/// The watermark excludes concurrent appends. Authorization is checked on every page.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PageCursor {
+    pub after: u64,
+    pub through: u64,
+}
+
 /// Client to daemon. `id` is chosen by the client and echoed in the response.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Request {
@@ -100,6 +108,9 @@ pub enum RequestBody {
         extra_env: BTreeMap<String, String>,
     },
     List,
+    ListAfter {
+        cursor: PageCursor,
+    },
     /// Diagnostic worker admission on an empty synthetic host, in MiB.
     PolicyProbe {
         estimate_mib: u32,
@@ -149,6 +160,17 @@ pub enum RequestBody {
     },
     /// Read messages addressed to `pane` or broadcast to `workspace` in monotonic order.
     ReadMessages {
+        #[serde(with = "workspace_id")]
+        workspace: WorkspaceId,
+        #[serde(with = "pane_id")]
+        pane: PaneId,
+        #[serde(default)]
+        unread_only: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        limit: Option<u32>,
+    },
+    ReadMessagesAfter {
+        cursor: PageCursor,
         #[serde(with = "workspace_id")]
         workspace: WorkspaceId,
         #[serde(with = "pane_id")]
@@ -267,6 +289,10 @@ pub enum ResponseBody {
     Sessions {
         sessions: Vec<SessionInfo>,
     },
+    SessionsPage {
+        cursor: PageCursor,
+        sessions: Vec<SessionInfo>,
+    },
     Info {
         info: SessionInfo,
     },
@@ -291,6 +317,10 @@ pub enum ResponseBody {
         message: AgentMessageInfo,
     },
     Messages {
+        messages: Vec<AgentMessageInfo>,
+    },
+    MessagesPage {
+        cursor: PageCursor,
         messages: Vec<AgentMessageInfo>,
     },
     MessageAcked {

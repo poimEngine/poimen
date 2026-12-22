@@ -37,7 +37,24 @@ Transport-independent: the same messages run over a Unix socket, an SSH tunnel o
 
 ## Framing
 
-A frame is a 4-byte big-endian length followed by that many bytes of UTF-8 JSON. The payload limit is 64 KiB (`MAX_FRAME_LEN`). The length is checked before any buffer is allocated. A frame over the limit cannot be skipped safely, so the receiver sends `frame_too_large` and closes the connection. Terminal bytes will use their own channel and are not part of this protocol.
+A frame is a 4-byte big-endian length followed by that many bytes of UTF-8 JSON. The payload limit is 64 KiB (`MAX_FRAME_LEN`). The length is checked before any buffer is allocated. An oversized incoming length cannot be skipped safely. The receiver replies `frame_too_large` with ID 0, then closes the connection. Malformed JSON returns `invalid_request` with ID 0. If an outgoing response exceeds the frame budget the server substitutes `frame_too_large` with the original request ID and accepts more requests on the same connection. Terminal traffic uses the [holder protocol](holder.md).
+
+## Session and mailbox pages
+
+An agent payload is limited to 8,192 UTF-8 bytes before JSON encoding. Even 8,192 escaped control bytes use at most 49,152 bytes for the text. The daemon checks this before writing the message to SQLite. Existing records remain intact.
+
+Start with `list` or `read_messages`. Single and final pages use the original v1 response. Intermediate pages include a numeric cursor. A client reading an intermediate page issues the next request with a fresh request ID.
+
+| First request | Intermediate response | Next request | Last response |
+| --- | --- | --- | --- |
+| `list` | `sessions_page` | `list_after` | `sessions` |
+| `read_messages` | `messages_page` | `read_messages_after` | `messages` |
+
+`cursor.after` is the last returned ID, exclusive. `cursor.through` is the high watermark of the first page, inclusive. Use both unchanged. New IDs go into the next independent read. Deletions, state changes and acknowledgements may become visible between pages. The cursor conveys no access rights. Every mailbox request repeats `workspace`, `pane`, `unread_only` and the remaining optional `limit`. The daemon counts eligible rows after filtering. A zero limit returns no messages.
+
+Each page counts the JSON encoding of its records and the separating commas. It reserves 192 bytes for the envelope and cursor. The page ceiling including the four-byte prefix is 65,519 bytes. A record too large to fit alone yields `frame_too_large`. Other RPCs keep the local 64 KiB JSON ceiling. This sizing leaves room for a future transport. It does not activate networking.
+
+The CLI, TUI and `PoimenClient::call` collect continuations and surface an error if a page fails. Use `PoimenClient::call_page` for a single page. See the [request](../../tests/fixtures/protocol/req-read-messages-after.json) and [response](../../tests/fixtures/protocol/res-messages-page.json) examples. Upgrade clients together for large lists. An older client can still read a single v1 page.
 
 ## Handshake
 

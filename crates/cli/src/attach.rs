@@ -156,6 +156,7 @@ pub fn run_attach(runtime_dir: &Path, session: SessionId) -> Result<(), String> 
     };
 
     if let Some((rows, cols)) = current_tty_size() {
+        let (rows, cols) = poimen_protocol::holder::fit_geometry(rows, cols);
         let _ = write_request(
             &mut holder_read,
             &HolderRequest {

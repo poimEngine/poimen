@@ -35,6 +35,19 @@ mod session_id {
     }
 }
 
+/// Bound the visible VT grid before allocating it or changing the PTY.
+pub const MAX_ROWS: u16 = 256;
+pub const MAX_COLS: u16 = 512;
+pub const MAX_CELLS: u32 = 32 * 1024;
+
+/// Local frontends fit a large physical terminal into the supported grid.
+/// Wire requests must already fit, so peers can rely on the requested size.
+pub fn fit_geometry(rows: u16, cols: u16) -> (u16, u16) {
+    let cols = cols.clamp(1, MAX_COLS);
+    let max_rows = MAX_ROWS.min((MAX_CELLS / u32::from(cols)) as u16);
+    (rows.clamp(1, max_rows), cols)
+}
+
 /// Largest chunk of terminal bytes in one message, so a frame always fits `MAX_FRAME_LEN` after base64.
 pub const MAX_CHUNK_BYTES: usize = 32 * 1024;
 

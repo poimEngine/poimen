@@ -103,6 +103,34 @@ class Pressure(unittest.TestCase):
     def counts(self):
         return tuple(len(list((self.proc / item).iterdir())) for item in ("task", "fd"))
 
+    def test_geometry_and_oversized_screen_keep_the_control_socket_usable(self):
+        before = self.status()
+        for rows, cols in [(0, 80), (24, 0), (257, 1), (1, 513), (129, 256), (65535, 65535)]:
+            reply = self.control.call("resize", rows=rows, cols=cols)
+            self.assertEqual(reply["code"], "invalid_request")
+            status = self.status()
+            self.assertEqual((status["rows"], status["cols"]), (before["rows"], before["cols"]))
+        self.assertEqual(self.control.call("resize", rows=128, cols=256)["type"], "done")
+        # A single-width, three-byte character exceeds the frame even with
+        # all style runs removed. The control socket must remain reusable.
+        payload = ("─" * 8192).encode()
+        offset = self.status()["output_offset"]
+        for seq in range(1, 4):
+            self.assertEqual(self.control.call("write", input_seq=seq, data=encoded(payload))["type"], "done")
+        self.until(lambda: self.status()["output_offset"] >= offset + 3 * len(payload))
+        self.assertEqual(self.control.call("screen")["code"], "frame_too_large")
+        self.assertEqual(self.control.call("resize", rows=24, cols=80)["type"], "done")
+        self.assertEqual(self.control.call("screen")["type"], "screen")
+
+    def test_invalid_initial_size_fails_before_creating_a_pty(self):
+        path = self.root / "s2"
+        result = sp.run([BINARY, "holder", "--session", "s2", "--dir", path,
+                         "--rows", "65535", "--cols", "65535", "--", "/bin/true"],
+                        cwd=self.root, capture_output=True, timeout=3)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn(b"geometry", result.stderr)
+        self.assertFalse((path / "holder.sock").exists())
+
     def test_idle_resubscribe_and_disconnect_retire_workers(self):
         idle = self.counts()
         sub = self.client()
