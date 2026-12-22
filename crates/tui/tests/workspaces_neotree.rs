@@ -76,6 +76,8 @@ fn multi_workspace_state() -> (ViewState, WorkspaceId, WorkspaceId, TabId, TabId
                 agent_name: Some("lead".to_string()),
                 agent_role: Some("brain".to_string()),
                 agent_provider: Some("claude".to_string()),
+                names: Default::default(),
+                mark: None,
                 activity: AgentActivity::Working,
             },
             SessionSummary {
@@ -90,6 +92,8 @@ fn multi_workspace_state() -> (ViewState, WorkspaceId, WorkspaceId, TabId, TabId
                 agent_name: Some("worker-1".to_string()),
                 agent_role: Some("coder".to_string()),
                 agent_provider: Some("codex".to_string()),
+                names: Default::default(),
+                mark: None,
                 activity: AgentActivity::Blocked,
             },
             SessionSummary {
@@ -104,6 +108,8 @@ fn multi_workspace_state() -> (ViewState, WorkspaceId, WorkspaceId, TabId, TabId
                 agent_name: Some("reviewer".to_string()),
                 agent_role: Some("reviewer".to_string()),
                 agent_provider: None,
+                names: Default::default(),
+                mark: None,
                 activity: AgentActivity::Idle,
             },
         ],
@@ -444,4 +450,70 @@ fn activity_tracker_detects_working_blocked_and_unseen_attention() {
     // Focusing the blocked session clears its unseen badge.
     tracker.mark_seen(s1);
     assert_eq!(tracker.unseen_count(), 0);
+}
+
+#[test]
+fn rename_command_parses_and_names_show_in_tree_tab_bar_and_80_columns() {
+    use poimen_tui::commands::RenameLevel;
+    assert_eq!(
+        parse_command(":rename ws API server"),
+        Ok(PaletteCommand::Rename {
+            level: RenameLevel::Workspace,
+            name: Some("API server".into())
+        })
+    );
+    assert_eq!(
+        parse_command("rename build"),
+        Ok(PaletteCommand::Rename {
+            level: RenameLevel::Pane,
+            name: Some("build".into())
+        })
+    );
+    assert_eq!(
+        parse_command("rename tab"),
+        Ok(PaletteCommand::Rename {
+            level: RenameLevel::Tab,
+            name: None
+        })
+    );
+
+    let (mut state, w1, _w2, t1, _t2, _t3) = multi_workspace_state();
+    for s in state
+        .sessions
+        .iter_mut()
+        .filter(|s| s.workspace == Some(w1))
+    {
+        s.names.workspace = Some("api".into());
+        if s.tab == Some(t1) {
+            s.names.tab = Some("build".into());
+        }
+    }
+    let (_, text) = render_metrics(&state, 80, 24);
+    assert!(text.contains("api w1"), "workspace name next to its id");
+    assert!(text.contains("build"), "tab name in the bar or tree");
+    let rows = poimen_tui::workspace_tree::build_workspace_tree(
+        &state.sessions,
+        state.active_tab,
+        None,
+        &BTreeSet::new(),
+        &BTreeSet::new(),
+        "",
+    );
+    assert!(rows.iter().any(
+        |r| matches!(r, TreeRow::Workspace { id, name: Some(n), .. } if *id == w1 && n == "api")
+    ));
+}
+
+#[test]
+fn terminals_show_an_ascii_mark_in_the_tree_and_pane_title_at_80x24() {
+    let (mut state, ..) = multi_workspace_state();
+    state.ascii_only = true;
+    let marks = ["Cl", "Go", "Rs"];
+    for (s, m) in state.sessions.iter_mut().zip(marks) {
+        s.mark = Some(m);
+    }
+    let (_, text) = render_metrics(&state, 80, 24);
+    for m in marks.iter().take(state.sessions.len().min(3)) {
+        assert!(text.contains(&format!("[{m}]")), "missing mark {m}\n{text}");
+    }
 }

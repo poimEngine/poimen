@@ -9,7 +9,7 @@ use poimen_domain::session::SessionId;
 use poimen_domain::topology::{PaneId, WorkspaceId};
 use poimen_protocol::{AgentInfo, AgentMessageInfo, MessageKindInfo, WaitInfo, WaitStatusInfo};
 use rusqlite::{Connection, OptionalExtension, params};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io;
 use std::path::Path;
@@ -127,6 +127,11 @@ impl Store {
                  worktree_path TEXT,
                  created_at_ms INTEGER NOT NULL,
                  PRIMARY KEY (workspace, name)
+             );
+             CREATE TABLE IF NOT EXISTS labels (
+                 target TEXT PRIMARY KEY,
+                 scope  TEXT NOT NULL,
+                 label  TEXT NOT NULL
              );",
         )
         .map_err(db_err)?;
@@ -727,6 +732,47 @@ impl Store {
             }
             Err(e) => Err(RegisterAgentError::Io(db_err(e))),
         }
+    }
+
+    /// Set or clear the display name of `target`. `scope` groups siblings: a name is unique within it.
+    /// Returns `Ok(false)` when a sibling already uses the name.
+    pub fn set_label(&self, target: &str, scope: &str, label: Option<&str>) -> io::Result<bool> {
+        let Some(label) = label else {
+            self.conn
+                .execute("DELETE FROM labels WHERE target=?1", [target])
+                .map_err(db_err)?;
+            return Ok(true);
+        };
+        let taken: bool = self
+            .conn
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM labels WHERE scope=?1 AND label=?2 AND target<>?3)",
+                [scope, label, target],
+                |r| r.get(0),
+            )
+            .map_err(db_err)?;
+        if taken {
+            return Ok(false);
+        }
+        self.conn
+            .execute(
+                "INSERT INTO labels(target,scope,label) VALUES(?1,?2,?3)
+                 ON CONFLICT(target) DO UPDATE SET label=excluded.label",
+                [target, scope, label],
+            )
+            .map_err(db_err)?;
+        Ok(true)
+    }
+
+    pub fn list_labels(&self) -> io::Result<BTreeMap<String, String>> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT target,label FROM labels")
+            .map_err(db_err)?;
+        let rows = stmt
+            .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
+            .map_err(db_err)?;
+        rows.map(|r| r.map_err(db_err)).collect()
     }
 
     pub fn list_agents(&self, workspace: Option<WorkspaceId>) -> io::Result<Vec<AgentInfo>> {

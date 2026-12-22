@@ -219,6 +219,13 @@ pub enum RequestBody {
     },
     /// Allocate a brand-new monotonic workspace (`w2`, `w3`, ...) in the daemon topology.
     CreateWorkspace,
+    /// Set or clear (`label: None`) the display name of a workspace (`w1`), tab (`w1:t1`) or pane (`w1:p1`).
+    SetLabel {
+        target: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        label: Option<String>,
+    },
+    ListLabels,
     /// Allocate a brand-new monotonic tab (`w1:t2`, ...) inside an existing workspace.
     CreateTab {
         #[serde(with = "workspace_id")]
@@ -303,6 +310,14 @@ pub enum ResponseBody {
     },
     Agents {
         agents: Vec<AgentInfo>,
+    },
+    LabelSet {
+        target: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        label: Option<String>,
+    },
+    Labels {
+        labels: BTreeMap<String, String>,
     },
     WorkspaceCreated {
         #[serde(with = "workspace_id")]

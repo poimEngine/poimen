@@ -364,6 +364,13 @@ fn handle_client(shared: Arc<Shared>, mut conn: UnixStream, client_id: ClientId)
             ),
             RequestBody::ListAgents { workspace } => handle_list_agents(&shared, workspace),
             RequestBody::CreateWorkspace => handle_create_workspace(&shared),
+            RequestBody::SetLabel { target, label } => {
+                handle_set_label(&shared, &target, label.as_deref())
+            }
+            RequestBody::ListLabels => match lock(&shared.store).list_labels() {
+                Ok(labels) => ResponseBody::Labels { labels },
+                Err(e) => err(ErrorCode::Internal, e.to_string()),
+            },
             RequestBody::CreateTab { workspace } => handle_create_tab(&shared, workspace),
         };
         if send(&mut conn, id, body).is_err() {
@@ -600,6 +607,55 @@ fn handle_create_tab(shared: &Shared, workspace: WorkspaceId) -> ResponseBody {
         );
     }
     ResponseBody::TabCreated { tab }
+}
+
+const MAX_LABEL_CHARS: usize = 32;
+
+/// Names a workspace (`w1`), tab (`w1:t1`) or pane (`w1:p1`). Ids never change; the name is display-only.
+fn handle_set_label(shared: &Shared, target: &str, label: Option<&str>) -> ResponseBody {
+    let label = label.map(str::trim).filter(|l| !l.is_empty());
+    if let Some(l) = label
+        && (l.chars().count() > MAX_LABEL_CHARS || l.chars().any(char::is_control))
+    {
+        return err(
+            ErrorCode::InvalidRequest,
+            format!("name must be 1-{MAX_LABEL_CHARS} characters without control characters"),
+        );
+    }
+    let counters = lock(&shared.registry).topology.counters();
+    // Siblings share a scope: a name is unique among workspaces, or within one workspace's tabs or panes.
+    let scope = if let Ok(w) = target.parse::<WorkspaceId>() {
+        w_known(&counters, w).then(|| "ws".to_string())
+    } else if let Ok(t) = target.parse::<TabId>() {
+        (t.number() < counters.next_tab && w_known(&counters, t.workspace()))
+            .then(|| format!("{}:t", t.workspace()))
+    } else if let Ok(p) = target.parse::<PaneId>() {
+        (p.number() < counters.next_pane && w_known(&counters, p.workspace()))
+            .then(|| format!("{}:p", p.workspace()))
+    } else {
+        None
+    };
+    let Some(scope) = scope else {
+        return err(
+            ErrorCode::InvalidRequest,
+            format!("unknown workspace, tab or pane {target:?}"),
+        );
+    };
+    match lock(&shared.store).set_label(target, &scope, label) {
+        Ok(true) => ResponseBody::LabelSet {
+            target: target.to_string(),
+            label: label.map(str::to_string),
+        },
+        Ok(false) => err(
+            ErrorCode::InvalidRequest,
+            "another item at the same level already uses that name".to_string(),
+        ),
+        Err(e) => err(ErrorCode::Internal, e.to_string()),
+    }
+}
+
+fn w_known(counters: &poimen_domain::topology::TopologyCounters, w: WorkspaceId) -> bool {
+    w.number() < counters.next_workspace
 }
 
 fn handle_list(shared: &Shared) -> ResponseBody {
@@ -1068,7 +1124,9 @@ fn allowed_for_pane(
         RequestBody::ResolveWait { wait_id, .. } | RequestBody::CancelWait { wait_id, .. } => {
             wait_id.parse().ok().and_then(wait_owner) == Some(pane)
         }
-        RequestBody::GrantAccess { .. } | RequestBody::RevokeAccess { .. } => false,
+        RequestBody::GrantAccess { .. }
+        | RequestBody::RevokeAccess { .. }
+        | RequestBody::SetLabel { .. } => false,
         RequestBody::RegisterAgent {
             workspace,
             pane: claimed,
