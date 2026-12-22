@@ -419,3 +419,66 @@ exec sleep 20
     }
     fs::remove_dir_all(&root).unwrap();
 }
+
+#[test]
+fn a_failed_spawn_leaves_no_worktree_or_branch_behind() {
+    let root = temp_dir("failed-spawn");
+    let runtime = root.join("run");
+    let xdg = root.join("xdg");
+    let repo = root.join("demo-repo");
+    for dir in [&runtime, &xdg, &repo] {
+        fs::create_dir_all(dir).unwrap();
+    }
+    for git_args in [
+        &["init", "-b", "main"][..],
+        &["config", "user.email", "test@example.com"][..],
+        &["config", "user.name", "Test User"][..],
+        &["commit", "--allow-empty", "-m", "initial"][..],
+    ] {
+        assert!(
+            Command::new("git")
+                .current_dir(&repo)
+                .args(git_args)
+                .status()
+                .unwrap()
+                .success()
+        );
+    }
+    let path = "/usr/bin:/bin";
+    let _daemon = start_daemon(&runtime, path);
+    let out = run_poimen(
+        &runtime,
+        &xdg,
+        &repo,
+        path,
+        &[
+            "spawn",
+            "coder",
+            "task",
+            "--command",
+            "/nonexistent/poimen-test-binary",
+            "--no-prompt-paste",
+        ],
+    );
+    assert_ne!(
+        out.status.code(),
+        Some(0),
+        "the launch must fail: {}",
+        String::from_utf8_lossy(&out.stdout)
+    );
+    let branches = Command::new("git")
+        .current_dir(&repo)
+        .args(["branch", "--list", "poimen/*"])
+        .output()
+        .unwrap();
+    assert!(
+        String::from_utf8_lossy(&branches.stdout).trim().is_empty(),
+        "branch left behind"
+    );
+    let worktrees = root.join("_worktrees");
+    assert!(
+        !worktrees.exists() || fs::read_dir(&worktrees).unwrap().next().is_none(),
+        "worktree left behind"
+    );
+    fs::remove_dir_all(&root).unwrap();
+}
