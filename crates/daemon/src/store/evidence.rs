@@ -271,6 +271,7 @@ mod tests {
         .unwrap();
         let db = Store {
             conn,
+            mailbox_writes: Default::default(),
             _writer: std::fs::File::open(".").unwrap(),
         };
         (

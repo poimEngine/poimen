@@ -36,7 +36,41 @@ sequenceDiagram
 
 Para una comprobación aislada usa `restore_journal` sobre un Store nuevo y vacío, pasando el Store local de origen como referencia. El método solo transfiere eventos. `rebuild_projection` reconstruye en el mismo Store. Ambas operaciones materializan las últimas filas por clave, respetan las retiradas y rotan la encarnación. Los consumidores deben volver a listar. La reproducción no crea procesos ni vuelve a enviar mensajes.
 
-Conserva una copia SQLite consistente antes de actualizar o retirar el cambio. Perder el archivo completo implica perder también el registro local. El registro puede incluir mensajes históricos aunque hayan salido del buzón activo. Protégelo como dato privado. Todavía no hay compactación del registro. Los contadores externos de topología, las configuraciones y los PTY quedan fuera de esta reconstrucción. Para retirar la versión, detén al escritor, conserva la base completa y valida una copia aislada antes de volver a escribir con otro ejecutable.
+Conserva una copia SQLite consistente antes de actualizar o retirar el cambio. Perder el archivo completo implica perder también el registro local. Los contadores externos de topología, las configuraciones y los PTY quedan fuera de esta reconstrucción. Para retirar la versión, detén al escritor, conserva la base completa y valida una copia aislada antes de volver a escribir con otro ejecutable.
+
+## Retención del buzón y recuperación
+
+El buzón conserva los últimos 2.000 mensajes por espacio. La inserción y la retirada del exceso se confirman juntas, incluso cuando forman parte de una entrega de agente. El escritor compacta el historial del buzón al abrir la base y cada 1.000 envíos o acuses que modifican el buzón. Descarta las versiones sustituidas y las retiradas. Conserva la última posición global y el evento del mayor identificador de mensaje para que la reconstrucción nunca reutilice un número. Hasta el siguiente ciclo, el registro puede contener mensajes que ya salieron del buzón. Protege la base y sus copias como datos privados.
+
+| Tabla | Comportamiento |
+| --- | --- |
+| `capacity_queue` | Los turnos caducan en su tabla local. Al actualizar se eliminan sus antiguos disparadores. Un reinicio normal conserva los turnos vigentes. Una copia del registro no los reactiva. |
+| `agent_messages` | Se conserva la última versión de cada mensaje vigente, incluidos los acuses, y hasta dos eventos necesarios para los contadores. |
+| `changes` y `stream_head` | El historial de Watch conserva su secuencia e identidad. Una reconstrucción cambia de encarnación y exige volver a listar. |
+| `effects` y `outbox` | Se mantienen los recibos de idempotencia y las entregas pendientes. |
+| Recursos, intentos, etiquetas, agentes, esperas, accesos y solicitudes | Se conserva su historial durable. |
+
+El límite corresponde al historial del buzón. La base completa puede seguir creciendo con los recursos y recibos durables. Las páginas liberadas quedan disponibles para reutilización. SQLite puede mantener el tamaño del archivo principal y del WAL.
+
+### Medir con una instancia aislada
+
+```bash
+cargo build --locked --release --bin poimen
+python3 -B scripts/measure-journal.py target/release/poimen
+cargo test --locked -p poimen-daemon --lib store::journal
+```
+
+El medidor inicia un daemon temporal y envía 10.000 mensajes de tamaño fijo a un espacio por el socket v1. Cuenta las páginas ocupadas mediante `(page_count - freelist_count) × page_size`. Los tamaños físicos de `state.db` y del WAL se informan por separado.
+
+| Medición al envío 10.000 | Antes, `5b649cf` | Con compactación |
+| --- | ---: | ---: |
+| Identificadores vigentes | 8.001 a 10.000 | 8.001 a 10.000 |
+| Eventos de mensajes | 18.000 | 2.001 |
+| Páginas ocupadas en bytes | 4.558.848 | 1.245.184 |
+| Archivo principal en bytes | 4.558.848 | 1.716.224 |
+| WAL en bytes | 4.152.992 | 4.466.112 |
+
+La medición se hizo en Linux x86-64 con Rust 1.96.1. El último evento de retirada conserva la posición del registro. La reducción de páginas ocupadas fue del 72,7 % en esta carga. La compactación descarta versiones históricas de forma permanente. Para consultar una versión descartada hace falta una copia coherente anterior.
 
 ## Reproducir
 

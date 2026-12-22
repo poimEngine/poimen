@@ -46,6 +46,7 @@ pub struct RequestReconcileReport {
 pub struct Store {
     conn: Connection,
     _writer: fs::File,
+    mailbox_writes: std::cell::Cell<u16>,
 }
 
 fn db_err(e: rusqlite::Error) -> io::Error {
@@ -436,29 +437,25 @@ impl Store {
         let ws_str = workspace.to_string();
         let from_str = from.to_string();
         let to_str = to.map(|p| p.to_string());
-        self.conn
-            .execute(
+        let row_id = journal::atomic(&self.conn, || {
+            self.conn.execute(
                 "INSERT INTO agent_messages (workspace, from_pane, to_pane, kind, payload, created_at_ms, acked_by_json)
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6, '[]')",
                 params![ws_str, from_str, to_str, kind.as_str(), payload, ts as i64],
-            )
-            .map_err(db_err)?;
-        let row_id = self.conn.last_insert_rowid() as u64;
-
-        // Enforce bounded retention per workspace by pruning oldest excess records.
-        self.conn
-            .execute(
-                "DELETE FROM agent_messages
-                 WHERE workspace = ?1
-                   AND id NOT IN (
-                       SELECT id FROM agent_messages
-                       WHERE workspace = ?1
-                       ORDER BY id DESC
-                       LIMIT ?2
-                   )",
+            )?;
+            let row_id = self.conn.last_insert_rowid() as u64;
+            // Keep the newest messages in this workspace, including when
+            // message IDs from other workspaces interleave.
+            self.conn.execute(
+                "DELETE FROM agent_messages WHERE workspace=?1 AND id <= (
+                    SELECT id FROM agent_messages WHERE workspace=?1
+                    ORDER BY id DESC LIMIT 1 OFFSET ?2
+                )",
                 params![ws_str, MAX_MAILBOX_RETENTION as i64],
-            )
-            .map_err(db_err)?;
+            )?;
+            self.mailbox_changed()?;
+            Ok(row_id)
+        }).map_err(db_err)?;
 
         Ok(AgentMessageInfo {
             id: MessageId::new(row_id).to_string(),
@@ -470,6 +467,19 @@ impl Store {
             created_at_ms: ts,
             acked: false,
         })
+    }
+
+    // Opening the store also compacts it. Count acknowledgements as writes
+    // so a quiet mailbox with many readers cannot accumulate stale versions.
+    fn mailbox_changed(&self) -> rusqlite::Result<()> {
+        let n = self.mailbox_writes.get() + 1;
+        if n >= 1_000 {
+            journal::compact(&self.conn)?;
+            self.mailbox_writes.set(0);
+        } else {
+            self.mailbox_writes.set(n);
+        }
+        Ok(())
     }
 
     /// Read messages addressed directly to `pane` or broadcast to `workspace`, in monotonic order.
@@ -641,6 +651,7 @@ impl Store {
                     params![message_id.number() as i64, encoded],
                 )
                 .map_err(db_err)?;
+            self.mailbox_changed().map_err(db_err)?;
         }
         tx.commit().map_err(db_err)?;
         Ok(AckResult::Acked)
