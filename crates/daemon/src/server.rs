@@ -1,5 +1,6 @@
 //! Local protocol v1 server for the per-user daemon.
 
+mod pressure;
 use crate::access::{from_role_info, to_grant_info, to_holder_role};
 use crate::holder_client::{
     grant_holder_access, query_status, revoke_holder_access, spawn_holder, terminate_holder,
@@ -88,7 +89,7 @@ struct Shared {
     next_client: AtomicU64,
     admission: Mutex<()>,
     creates: Mutex<BTreeMap<String, Weak<Mutex<()>>>>,
-    governor: Box<dyn ResourceGovernor>,
+    governor: Arc<dyn ResourceGovernor>,
 }
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -141,6 +142,8 @@ pub fn serve_until_with_governor(
             }
         }
     });
+    let governor: Arc<dyn ResourceGovernor> = governor.into();
+    pressure::start(Arc::downgrade(&registry), governor.clone(), adopted_set);
     let shared = Arc::new(Shared {
         key: Arc::clone(&owned.key),
         cfg,

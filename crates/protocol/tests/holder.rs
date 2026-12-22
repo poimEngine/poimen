@@ -56,6 +56,7 @@ fn requests() -> Vec<(&'static str, HolderRequest)> {
 fn responses() -> Vec<(&'static str, HolderResponse)> {
     let r = |id, body| HolderResponse { id, body };
     let status = HolderStatus {
+        history: None,
         child_pid: 4242,
         rows: 24,
         cols: 80,
@@ -268,6 +269,7 @@ fn malformed_holder_messages_are_rejected() {
 #[test]
 fn holder_status_telemetry_fields_round_trip() {
     let status = HolderStatus {
+        history: None,
         child_pid: 4242,
         rows: 24,
         cols: 80,

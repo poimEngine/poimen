@@ -2,10 +2,11 @@
 
 pub mod access;
 pub mod env;
+mod history;
 pub mod input;
 pub mod output;
 pub mod process_scope;
 pub mod pty;
 mod serve;
 
-pub use serve::{Config, serve};
+pub use serve::{Config, serve, serve_with_history};

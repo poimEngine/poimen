@@ -19,7 +19,7 @@ use poimen_daemon::{
 use poimen_domain::session::SessionId;
 use poimen_domain::topology::{MachineId, PaneContext, PaneId, TabId, WorkspaceId};
 use poimen_holder::pty::Size;
-use poimen_holder::{Config as HolderConfig, serve as serve_holder};
+use poimen_holder::{Config as HolderConfig, serve_with_history as serve_holder};
 use poimen_protocol::{ExitInfo, RequestBody, ResponseBody, StateInfo};
 use poimen_sdk::{CommunityGovernor, ResourceGovernor};
 use std::path::{Path, PathBuf};
@@ -130,7 +130,7 @@ where
             println!("poimen {}", env!("CARGO_PKG_VERSION"));
             Ok(())
         }
-        "holder" => run_holder(&rest).map_err(CliError::Message),
+        "holder" => run_holder(&rest, governor.as_ref()).map_err(CliError::Message),
         "tui" => {
             let (runtime, rest) =
                 extract_runtime_dir(runtime_override, rest).map_err(CliError::Message)?;
@@ -325,7 +325,7 @@ fn run_daemon(runtime_dir: &Path, governor: Box<dyn ResourceGovernor>) -> Result
     .map_err(|e| format!("daemon exited with error: {e}"))
 }
 
-fn run_holder(args: &[String]) -> Result<(), String> {
+fn run_holder(args: &[String], governor: &dyn ResourceGovernor) -> Result<(), String> {
     let mut session: Option<SessionId> = None;
     let mut dir: Option<PathBuf> = None;
     let mut cwd: Option<PathBuf> = None;
@@ -466,17 +466,24 @@ fn run_holder(args: &[String]) -> Result<(), String> {
         }
     };
 
-    serve_holder(HolderConfig {
-        session,
-        dir,
-        program: program.clone(),
-        args: prog_args.to_vec(),
-        cwd,
-        size: Size { rows, cols },
-        linger: Duration::from_millis(linger_ms),
-        context,
-        extra_env,
-    })
+    let history = dir.parent().and_then(Path::parent).and_then(|runtime| {
+        let path = poimen_daemon::state_db_path(runtime).with_file_name("history");
+        governor.history_store(&path, session)
+    });
+    serve_holder(
+        HolderConfig {
+            session,
+            dir,
+            program: program.clone(),
+            args: prog_args.to_vec(),
+            cwd,
+            size: Size { rows, cols },
+            linger: Duration::from_millis(linger_ms),
+            context,
+            extra_env,
+        },
+        history,
+    )
     .map_err(|e| format!("holder error: {e}"))
 }
 
@@ -608,6 +615,25 @@ fn run_inspect(runtime_dir: &Path, id: SessionId) -> Result<(), String> {
             if let Ok(meta) = read_meta(&session_dir(runtime_dir, info.id)) {
                 println!("holder_pid: {}", meta.holder_pid);
                 println!("child_pid: {}", meta.child_pid);
+                if let Ok(status) =
+                    poimen_daemon::query_status(&session_dir(runtime_dir, info.id), info.id)
+                    && let Some(h) = status.history
+                {
+                    println!("history_lines: {}", h.lines);
+                    println!("history_grid_bytes: {}", h.grid_bytes);
+                    println!("history_saved_lines: {}", h.saved_lines);
+                    println!("history_disk_bytes: {}", h.disk_bytes);
+                    println!("history_trimmed_lines: {}", h.trimmed_lines);
+                    println!(
+                        "history_rss_reclaimed_bytes: {}",
+                        h.rss_reclaimed_bytes
+                            .map(|n| n.to_string())
+                            .unwrap_or_else(|| "unknown".into())
+                    );
+                    if let Some(message) = h.last_error {
+                        println!("history_error: {message}");
+                    }
+                }
             }
             Ok(())
         }

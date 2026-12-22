@@ -47,6 +47,7 @@ enum Push {
 const DEFAULT_SCROLLBACK_LINES: usize = 10_000;
 
 struct State {
+    history: crate::history::History,
     ring: Vec<u8>,
     /// Offset of the first byte in `ring`; `ring_start + ring.len()` is the next byte's offset.
     ring_start: u64,
@@ -57,12 +58,25 @@ struct State {
 }
 
 impl State {
+    fn focus(&mut self) -> io::Result<()> {
+        self.history.focus(&mut self.screen)
+    }
+
+    fn reclaim(&mut self, generation: u64, revision: u64, action: HistoryAction) -> io::Result<()> {
+        if self.exit.is_some() {
+            return Err(io::Error::other("session ended"));
+        }
+        self.history
+            .reclaim(&mut self.screen, generation, revision, action)
+    }
+
     fn next_offset(&self) -> u64 {
         self.ring_start + self.ring.len() as u64
     }
 
     fn append(&mut self, data: &[u8]) {
         let offset = self.next_offset();
+        self.history.touch();
         self.screen.feed(data);
         self.ring.extend_from_slice(data);
         if self.ring.len() > RING_BYTES {
@@ -155,6 +169,14 @@ fn write_meta(
 /// Run the holder until the session ends. Returns after the child exited and the linger time passed,
 /// or after a `terminate` request.
 pub fn serve(cfg: Config) -> io::Result<()> {
+    serve_with_history(cfg, None)
+}
+
+pub fn serve_with_history(
+    cfg: Config,
+    store: Option<Box<dyn poimen_local::history::HistoryStore>>,
+) -> io::Result<()> {
+    let history = crate::history::History::new(store)?;
     poimen_local::ensure_owned_dir(&cfg.dir, poimen_local::current_uid())?;
     poimen_local::reject_links(&cfg.dir)?;
     let sock = cfg.dir.join("holder.sock");
@@ -189,6 +211,7 @@ pub fn serve(cfg: Config) -> io::Result<()> {
     let shared = Arc::new(Shared {
         key,
         state: Mutex::new(State {
+            history,
             ring: Vec::new(),
             ring_start: 0,
             screen: VtScreen::new(cfg.size.rows, cfg.size.cols, DEFAULT_SCROLLBACK_LINES),
@@ -264,6 +287,7 @@ pub fn serve(cfg: Config) -> io::Result<()> {
 
     shared.shutdown.store(true, Ordering::SeqCst);
     lock(&shared.state).subscribers.clear();
+    lock(&shared.state).history.discard_on_exit();
     let _ = accept_thread.join();
 
     shared.scope.remove_empty_cgroup();
@@ -340,6 +364,8 @@ fn handle(shared: Arc<Shared>, conn: UnixStream) {
             _ if !greeted => error(ErrorCode::HandshakeRequired, "send hello first"),
             HolderRequestBody::GrantAccess { .. }
             | HolderRequestBody::RevokeAccess { .. }
+            | HolderRequestBody::ReclaimHistory { .. }
+            | HolderRequestBody::RestoreHistory
             | HolderRequestBody::TerminalReply { .. }
             | HolderRequestBody::Write { grant_id: None, .. }
                 if peer_sid == shared.child_pid =>
@@ -350,6 +376,18 @@ fn handle(shared: Arc<Shared>, conn: UnixStream) {
                 )
             }
             HolderRequestBody::Status => status(&shared),
+            HolderRequestBody::ReclaimHistory {
+                generation,
+                revision,
+                action,
+            } => match lock(&shared.state).reclaim(generation, revision, action) {
+                Ok(()) => HolderResponseBody::Done,
+                Err(e) => error(ErrorCode::InvalidState, e.to_string()),
+            },
+            HolderRequestBody::RestoreHistory => match lock(&shared.state).focus() {
+                Ok(()) => HolderResponseBody::Done,
+                Err(e) => error(ErrorCode::InvalidState, e.to_string()),
+            },
             HolderRequestBody::Write {
                 input_seq,
                 data,
@@ -371,9 +409,11 @@ fn handle(shared: Arc<Shared>, conn: UnixStream) {
                 HolderResponseBody::Done
             }
             HolderRequestBody::Resize { rows, cols } => {
-                match lock(&shared.pty).resize(Size { rows, cols }) {
+                let pty = lock(&shared.pty);
+                let mut state = lock(&shared.state);
+                match state.focus().and_then(|_| pty.resize(Size { rows, cols })) {
                     Ok(()) => {
-                        lock(&shared.state).screen.resize(rows, cols);
+                        state.screen.resize(rows, cols);
                         HolderResponseBody::Done
                     }
                     Err(e) => error(ErrorCode::Internal, e.to_string()),
@@ -403,6 +443,8 @@ fn handle(shared: Arc<Shared>, conn: UnixStream) {
                 // Replay and registration under one lock: no byte is missed or sent twice.
                 let ((offset, data), exit) = {
                     let mut st = lock(&shared.state);
+                    // A missing archive must not prevent access to the live shell.
+                    let _ = st.focus();
                     let replay = match from {
                         Some(f) => {
                             let start = f.clamp(st.ring_start, st.next_offset());
@@ -549,7 +591,7 @@ fn status(shared: &Shared) -> HolderResponseBody {
         Ok(s) => s,
         Err(e) => return error(ErrorCode::Internal, e.to_string()),
     };
-    let (output_offset, last_input_seq, exit, scrollback_bytes) = {
+    let (output_offset, last_input_seq, exit, scrollback_bytes, history) = {
         let st = lock(&shared.state);
         (
             st.next_offset(),
@@ -558,11 +600,13 @@ fn status(shared: &Shared) -> HolderResponseBody {
             st.screen
                 .estimated_scrollback_bytes()
                 .saturating_add(st.ring.len() as u64),
+            st.history.info(&st.screen),
         )
     };
     let tel = shared.scope.telemetry(scrollback_bytes);
     HolderResponseBody::Status {
         status: HolderStatus {
+            history: Some(Box::new(history)),
             child_pid: shared.child_pid,
             rows: size.rows,
             cols: size.cols,
@@ -612,7 +656,9 @@ fn write_input(
     }
     match input.write_all(data).and_then(|_| input.flush()) {
         Ok(()) => {
-            lock(&shared.state).last_input_seq = input_seq;
+            let mut state = lock(&shared.state);
+            state.history.touch();
+            state.last_input_seq = input_seq;
             HolderResponseBody::Done
         }
         Err(e) => error(ErrorCode::Internal, e.to_string()),

@@ -147,6 +147,7 @@ struct ActiveHolder {
     next_input_seq: u64,
     last_size: (u16, u16),
     last_memory_bytes: Option<u64>,
+    supports_history: bool,
     sub_socket: UnixStream,
     signals: Receiver<HolderSignal>,
 }
@@ -218,6 +219,7 @@ impl ActiveHolder {
             next_input_seq: status.last_input_seq + 1,
             last_size: (status.rows, status.cols),
             last_memory_bytes,
+            supports_history: status.history.is_some(),
             sub_socket,
             signals: rx,
         })
@@ -232,6 +234,23 @@ impl ActiveHolder {
             self.last_memory_bytes = status.cgroup_memory_bytes.or(status.rss_bytes);
         }
         self.last_memory_bytes
+    }
+
+    fn restore_history(&mut self) -> Result<(), String> {
+        if !self.supports_history {
+            return Ok(());
+        }
+        let id = self.next_req_id;
+        self.next_req_id += 1;
+        match holder_call(&mut self.ctrl, id, HolderRequestBody::RestoreHistory)? {
+            HolderResponseBody::Error {
+                code: poimen_protocol::ErrorCode::InvalidRequest,
+                ..
+            }
+            | HolderResponseBody::Done => Ok(()),
+            HolderResponseBody::Error { message, .. } => Err(message),
+            other => Err(format!("unexpected history reply: {other:?}")),
+        }
     }
 
     fn fetch_screen(&mut self) -> Result<ScreenSnapshot, String> {
@@ -799,6 +818,7 @@ pub fn run_tui(runtime_dir: &Path, poimen_exe: &Path, ascii_only: bool) -> Resul
     let mut needs_draw = true;
     let mut last_refresh = Instant::now() - Duration::from_secs(1);
     let mut last_meta_refresh = Instant::now();
+    let mut last_history_focus = None;
 
     loop {
         // Reconcile connected holders with the set of sessions visible in the active tab's pane layout.
@@ -838,6 +858,20 @@ pub fn run_tui(runtime_dir: &Path, poimen_exe: &Path, ascii_only: bool) -> Resul
                         state.status_message = Some(e);
                     }
                 }
+                needs_draw = true;
+            }
+        }
+
+        let focused = state.panes.focused();
+        if last_history_focus != focused {
+            last_history_focus = focused;
+            if let Some(id) = focused
+                && let Some(h) = holders.get_mut(&id)
+            {
+                if let Err(message) = h.restore_history() {
+                    state.status_message = Some(message);
+                }
+                dirty_panes.insert(id);
                 needs_draw = true;
             }
         }

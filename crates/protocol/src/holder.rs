@@ -65,6 +65,14 @@ pub enum HolderRequestBody {
         session: SessionId,
     },
     Status,
+    /// Compare both the holder incarnation and interaction revision before acting.
+    ReclaimHistory {
+        generation: u64,
+        revision: u64,
+        action: HistoryAction,
+    },
+    /// Bring back the retained grid on focus. Repeated calls are safe.
+    RestoreHistory,
     /// Input for the child. `input_seq` increases by one per write for the whole session, so a repeated write is not applied twice.
     /// When `grant_id` is present, the holder enforces live writer authorization at the input boundary.
     Write {
@@ -162,8 +170,33 @@ pub enum HolderCleanupCapability {
     ProcessGroupLimited { reason: String },
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum HistoryAction {
+    Compact { target_bytes: u64 },
+    Spill,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HistoryInfo {
+    pub generation: u64,
+    pub revision: u64,
+    pub idle_secs: u64,
+    pub primary: bool,
+    pub lines: usize,
+    pub grid_bytes: u64,
+    pub saved_lines: usize,
+    pub disk_bytes: u64,
+    pub trimmed_lines: u64,
+    pub installed: bool,
+    pub rss_reclaimed_bytes: Option<u64>,
+    pub last_error: Option<String>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HolderStatus {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub history: Option<Box<HistoryInfo>>,
     pub child_pid: u32,
     pub rows: u16,
     pub cols: u16,
