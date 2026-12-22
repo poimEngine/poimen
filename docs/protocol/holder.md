@@ -108,6 +108,12 @@ For a nonempty mapping, the daemon connects one end of a private Unix socket pai
 
 The launcher and holder must come from the same binary revision. This changes their internal startup contract, leaving the v1 socket messages unchanged. Existing running holders do not need another startup frame.
 
+## Access acknowledgements and recovery
+
+The daemon accepts `done` only for the matching access request ID. If grant delivery or activation fails, it withdraws that grant. A failed withdrawal schedules another attempt for the same session and grant. A retry verifies the holder identity and PTY child, then sends only `revoke_access`. A delayed grant cannot reactivate a cancelled ID.
+
+One due withdrawal runs per recovery pass. A retry starts with a 250 ms delay and backs off with jitter up to 30 s. Only failed withdrawals enter this queue. Unrelated grants may still be awaiting their first reply. SQLite retains the intent for recovery across daemon restarts. A grant is marked revoked only after the holder acknowledges withdrawal.
+
 ## Process accounting
 
 The daemon retains the child handles of the holders it launches and checks for completion every 250 ms. Surviving holders adopted after a restart belong to a different parent. Cleanup signals individual attributed PIDs directly, without invoking a command from the session's search path.

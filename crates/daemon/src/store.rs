@@ -241,7 +241,7 @@ impl Store {
 
     pub(crate) fn begin_revocation(&self, session: SessionId, id: GrantId) -> io::Result<bool> {
         self.conn.execute(
-            "UPDATE access_grants SET state='revoking' WHERE session_id=?1 AND id=?2 AND state IN ('active','revoking')",
+            "UPDATE access_grants SET state='revoking' WHERE session_id=?1 AND id=?2 AND state IN ('pending','active','revoking')",
             params![session.to_string(),id.number()],
         ).map(|count| count==1).map_err(db_err)
     }
@@ -251,6 +251,13 @@ impl Store {
             "UPDATE access_grants SET state='revoked' WHERE id=?1 AND state IN ('pending','revoking')",
             params![id.number()],
         ).map(|_| ()).map_err(db_err)
+    }
+
+    pub(crate) fn withdrawal_pending(&self, session: SessionId, id: GrantId) -> io::Result<bool> {
+        self.conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM access_grants WHERE session_id=?1 AND id=?2 AND state IN ('pending','revoking'))",
+            params![session.to_string(), id.number()], |row| row.get(0),
+        ).map_err(db_err)
     }
 
     pub(crate) fn interrupted_grants(&self, session: SessionId) -> io::Result<Vec<GrantId>> {

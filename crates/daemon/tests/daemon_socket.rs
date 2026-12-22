@@ -120,6 +120,13 @@ while not stop:
                     "child_pid": proc.pid, "rows": 24, "cols": 80, "rss_bytes": 1048576,
                     "output_offset": 0, "last_input_seq": 0, "exit": ex,
                 }})
+            elif t in ("grant_access", "revoke_access"):
+                with open(os.path.join(session_dir, "access-events"), "a") as out:
+                    print(t, req["grant_id"], file=out)
+                if os.path.exists(os.path.join(session_dir, "drop-" + t)):
+                    break
+                wrong = os.path.exists(os.path.join(session_dir, "wrong-" + t))
+                write_frame(conn, {"id": rid + int(wrong), "type": "done"})
             elif t == "terminate":
                 marker = os.path.join(session_dir, "partial")
                 receipt = os.path.join(session_dir, "cleanup.json")
@@ -981,5 +988,132 @@ fn incomplete_stop_survives_daemon_restart_and_reports_each_observation_once() {
     drop(log);
     drop(c);
     d.stop().unwrap();
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn lost_grant_and_withdrawal_are_reconciled_without_restarting() {
+    let root = unique_dir();
+    fs::create_dir(&root).unwrap();
+    let runtime = root.join("run");
+    let daemon = RunningDaemon::start(runtime.clone(), write_fake_holder(&root));
+    let mut c = daemon.connect();
+    c.hello();
+    let create = |c: &mut Client| match c.call(RequestBody::Create {
+        program: "/bin/sleep".into(),
+        args: vec!["30".into()],
+        cwd: None,
+        workspace: None,
+        tab: None,
+        request_id: None,
+        extra_env: Default::default(),
+    }) {
+        ResponseBody::Created { info } => info.id,
+        other => panic!("unexpected create: {other:?}"),
+    };
+    let session = create(&mut c);
+    let other = create(&mut c);
+    let dir = sessions_dir(&runtime).join(session.to_string());
+    let db = rusqlite::Connection::open(poimen_daemon::state_db_path(&runtime)).unwrap();
+    let state = |id: u64| {
+        db.query_row("SELECT state FROM access_grants WHERE id=?1", [id], |r| {
+            r.get::<_, String>(0)
+        })
+        .unwrap()
+    };
+    let grant = |client: &mut Client| {
+        client.call(RequestBody::GrantAccess {
+            session,
+            actor: "alice".into(),
+            role: AccessRoleInfo::Writer,
+        })
+    };
+    let revoke = |client: &mut Client, id: &str| {
+        client.call(RequestBody::RevokeAccess {
+            session,
+            grant_id: id.into(),
+        })
+    };
+    let wait = |id| {
+        let until = Instant::now() + Duration::from_secs(5);
+        while state(id) != "revoked" {
+            assert!(Instant::now() < until, "grant {id} stuck in {}", state(id));
+            thread::sleep(Duration::from_millis(20));
+        }
+    };
+    fs::write(dir.join("drop-grant_access"), "").unwrap();
+    fs::write(dir.join("drop-revoke_access"), "").unwrap();
+    assert!(matches!(grant(&mut c), ResponseBody::Error { .. }));
+    assert_ne!(state(1), "revoked");
+    fs::remove_file(dir.join("drop-grant_access")).unwrap();
+    fs::remove_file(dir.join("drop-revoke_access")).unwrap();
+    wait(1);
+    let events = fs::read_to_string(dir.join("access-events")).unwrap();
+    assert_eq!(events.matches("grant_access g1").count(), 1);
+    assert!(events.matches("revoke_access g1").count() >= 2);
+
+    // Explicit cancellation is allowed before activation, but never by a
+    // different session. Model an intention still waiting for its reply.
+    db.execute(
+        "INSERT INTO access_grants(session_id,actor,writer,state) VALUES(?1,'alice',1,'pending')",
+        [session.to_string()],
+    )
+    .unwrap();
+    assert!(matches!(
+        c.call(RequestBody::RevokeAccess {
+            session: other,
+            grant_id: "g2".into()
+        }),
+        ResponseBody::Error {
+            code: ErrorCode::InvalidRequest,
+            ..
+        }
+    ));
+    assert_eq!(state(2), "pending");
+    assert!(matches!(
+        revoke(&mut c, "g2"),
+        ResponseBody::AccessRevoked { .. }
+    ));
+    assert_eq!(state(2), "revoked");
+
+    fs::write(dir.join("wrong-grant_access"), "").unwrap();
+    assert!(matches!(grant(&mut c), ResponseBody::Error { .. }));
+    assert_eq!(state(3), "revoked");
+    fs::remove_file(dir.join("wrong-grant_access")).unwrap();
+    assert!(matches!(grant(&mut c), ResponseBody::AccessGranted { .. }));
+    fs::write(dir.join("wrong-revoke_access"), "").unwrap();
+    assert!(matches!(revoke(&mut c, "g4"), ResponseBody::Error { .. }));
+    assert_eq!(state(4), "revoking");
+    assert!(matches!(grant(&mut c), ResponseBody::AccessGranted { .. }));
+    db.execute(
+        "INSERT INTO access_grants(session_id,actor,writer,state) VALUES(?1,'bob',0,'pending')",
+        [other.to_string()],
+    )
+    .unwrap();
+    fs::remove_file(dir.join("wrong-revoke_access")).unwrap();
+    wait(4);
+    assert_eq!(state(5), "active");
+    assert_eq!(state(6), "pending");
+    assert!(matches!(
+        c.call(RequestBody::RevokeAccess {
+            session: other,
+            grant_id: "g6".into()
+        }),
+        ResponseBody::AccessRevoked { .. }
+    ));
+    assert!(matches!(
+        revoke(&mut c, "g5"),
+        ResponseBody::AccessRevoked { .. }
+    ));
+    assert!(matches!(
+        c.call(RequestBody::Stop { session }),
+        ResponseBody::Stopping { .. }
+    ));
+    assert!(matches!(
+        c.call(RequestBody::Stop { session: other }),
+        ResponseBody::Stopping { .. }
+    ));
+    drop(c);
+    daemon.stop().unwrap();
     fs::remove_dir_all(root).unwrap();
 }

@@ -58,6 +58,7 @@ pub(super) fn start(weak: Weak<Shared>) {
                 };
                 queue.finish(ticket, outcome, Instant::now());
             }
+            super::withdrawals::retry_one(&weak);
         }
     });
 }

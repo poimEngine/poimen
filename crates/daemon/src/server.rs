@@ -11,6 +11,7 @@ mod pressure;
 use page::Page;
 use poimen_protocol::PageCursor;
 mod recovery;
+mod withdrawals;
 use crate::access::{from_role_info, to_grant_info, to_holder_role};
 use crate::holder_client::{
     grant_holder_access, query_status, revoke_holder_access, spawn_holder, to_domain_exit,
@@ -104,6 +105,7 @@ struct Shared {
     admission: Mutex<crate::admission::Cache>,
     roles: crate::admission::RoleCache,
     advanced: Condvar,
+    withdrawals: Mutex<withdrawals::Pending>,
     stops: Mutex<BTreeSet<SessionId>>,
     creates: Mutex<BTreeMap<String, Weak<Mutex<()>>>>,
     governor: Arc<dyn ResourceGovernor>,
@@ -176,6 +178,7 @@ pub fn serve_until_with_governor(
         admission: Mutex::default(),
         roles: Default::default(),
         advanced: Condvar::new(),
+        withdrawals: Mutex::default(),
         stops: Mutex::default(),
         creates: Mutex::default(),
         governor,
@@ -1059,11 +1062,16 @@ fn handle_grant_access(
     )
     .and_then(|_| lock(&shared.store).activate_grant(grant.id));
     if let Err(e) = result {
-        // If either acknowledgement was lost, retry the withdrawal on restart.
-        if revoke_holder_access(&dir, session, &grant.id.to_string()).is_ok() {
-            let _ = lock(&shared.store).finish_revocation(grant.id);
-        }
-        return err(ErrorCode::Internal, format!("cannot activate grant: {e}"));
+        // Only a failed delivery is eligible for compensation. An ordinary
+        // in-flight grant is also pending, so never sweep all pending rows.
+        let reason = match withdrawals::withdraw(shared, &dir, session, grant.id) {
+            Ok(()) => format!("cannot activate grant: {e}"),
+            Err(_) => format!(
+                "cannot activate grant {}: {e} (revocation pending)",
+                grant.id
+            ),
+        };
+        return err(ErrorCode::Internal, reason);
     }
     ResponseBody::AccessGranted {
         grant: to_grant_info(&grant),
@@ -1100,9 +1108,7 @@ fn handle_revoke_access(shared: &Shared, session: SessionId, grant_id: &str) -> 
         }
         Ok(true) => {}
     }
-    if let Err(e) = revoke_holder_access(&dir, session, grant_id)
-        .and_then(|_| lock(&shared.store).finish_revocation(parsed))
-    {
+    if let Err(e) = withdrawals::withdraw(shared, &dir, session, parsed) {
         return err(ErrorCode::Internal, format!("revocation pending: {e}"));
     }
     ResponseBody::AccessRevoked {
