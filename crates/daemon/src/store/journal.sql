@@ -71,3 +71,10 @@ CREATE TRIGGER IF NOT EXISTS deleted_change AFTER DELETE ON resources BEGIN
         OLD.generation,OLD.document,NULL,CAST(unixepoch('subsec')*1000 AS INTEGER)
         FROM stream_head WHERE origin=OLD.owner_machine;
 END;
+
+-- Local signing material is never part of event_log or restored from peers.
+CREATE TABLE IF NOT EXISTS watch_key (
+    id INTEGER PRIMARY KEY CHECK(id=1),
+    secret BLOB NOT NULL CHECK(length(secret)=32)
+) STRICT;
+INSERT OR IGNORE INTO watch_key VALUES(1,randomblob(32));

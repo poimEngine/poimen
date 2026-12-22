@@ -5,6 +5,7 @@
 
 pub mod client;
 pub mod policy;
+pub mod watch;
 
 pub use client::{PoimenClient, SdkError};
 pub use poimen_domain::session::SessionId;

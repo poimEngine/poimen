@@ -900,3 +900,13 @@ pub fn to_kind_info(k: MessageKind) -> MessageKindInfo {
         MessageKind::System => MessageKindInfo::System,
     }
 }
+
+impl Store {
+    /// Open an independent reader for an already authorized subscription.
+    pub fn watch_reader(
+        &self,
+        scope: crate::watch::Scope,
+    ) -> Result<crate::watch::Reader, crate::watch::Error> {
+        crate::watch::Reader::open(&self.conn, scope)
+    }
+}

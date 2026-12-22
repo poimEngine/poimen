@@ -6,6 +6,7 @@
 mod frame;
 pub mod holder;
 mod message;
+pub mod watch;
 
 pub use frame::{FrameError, MAX_FRAME_LEN, read_frame, write_frame};
 pub use message::*;

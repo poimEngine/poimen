@@ -7,6 +7,7 @@ mod server;
 mod store;
 mod topology_state;
 mod transport;
+pub mod watch;
 
 pub use holder_client::{HolderMeta, probe_holder, query_status, read_meta};
 pub use reconcile::{ReconcileReport, reconcile};
