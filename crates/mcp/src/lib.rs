@@ -1,0 +1,170 @@
+//! Local stdio adapter. No shell dispatch and no caller-selected pane identity.
+use poimen_protocol::{
+    RequestBody, ResponseBody,
+    coordination::{COORDINATION, Coordination},
+};
+use poimen_sdk::PoimenClient;
+use rmcp::{
+    ErrorData, RoleServer, ServerHandler, ServiceExt,
+    model::{
+        CallToolRequestParams, CallToolResponse, CallToolResult, ListToolsResult,
+        PaginatedRequestParams, ServerCapabilities, ServerConfig, Tool,
+    },
+    service::RequestContext,
+};
+use serde_json::{Value, json};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use tokio::sync::Semaphore;
+
+pub fn call(socket: &Path, action: Coordination) -> Result<Value, Value> {
+    let unavailable = |_| json!({"code":"daemon_unavailable"});
+    let mut client = PoimenClient::connect(socket).map_err(unavailable)?;
+    if !client.supports(COORDINATION) {
+        return Err(json!({"code":"unsupported_version"}));
+    }
+    match client
+        .call(RequestBody::Coordinate { action })
+        .map_err(unavailable)?
+    {
+        ResponseBody::Coordination { data } => Ok(data),
+        ResponseBody::Error { code, .. } => Err(json!({"code":code})),
+        _ => Err(json!({"code":"unexpected_response"})),
+    }
+}
+
+pub fn schema() -> Value {
+    json!({"capability":COORDINATION,"tools":tools()})
+}
+
+// One tagged enum is the wire contract and the source of each tool's schema.
+fn tools() -> Vec<Tool> {
+    let schema = serde_json::to_value(schemars::schema_for!(Coordination)).unwrap();
+    schema["oneOf"]
+        .as_array()
+        .expect("tagged actions")
+        .iter()
+        .map(|variant| {
+            let mut input = variant.as_object().unwrap().clone();
+            let name = input["properties"]["op"]["const"]
+                .as_str()
+                .unwrap()
+                .to_owned();
+            let description = input.remove("description").unwrap();
+            input
+                .get_mut("properties")
+                .unwrap()
+                .as_object_mut()
+                .unwrap()
+                .remove("op");
+            input
+                .get_mut("required")
+                .unwrap()
+                .as_array_mut()
+                .unwrap()
+                .retain(|v| v != "op");
+            Tool::new(
+                format!("poimen_{name}"),
+                description.as_str().unwrap().to_owned(),
+                input,
+            )
+        })
+        .collect()
+}
+
+#[derive(Clone)]
+struct Bridge {
+    socket: PathBuf,
+    slots: Arc<Semaphore>,
+}
+impl ServerHandler for Bridge {
+    fn get_info(&self) -> ServerConfig {
+        ServerConfig::new(ServerCapabilities::builder().enable_tools().build())
+    }
+
+    async fn list_tools(
+        &self,
+        _: Option<PaginatedRequestParams>,
+        _: RequestContext<RoleServer>,
+    ) -> Result<ListToolsResult, ErrorData> {
+        Ok(ListToolsResult::with_all_items(tools()))
+    }
+
+    async fn call_tool(
+        &self,
+        request: CallToolRequestParams,
+        _: RequestContext<RoleServer>,
+    ) -> Result<CallToolResponse, ErrorData> {
+        let invalid = || ErrorData::invalid_params("invalid coordination tool or arguments", None);
+        let op = request.name.strip_prefix("poimen_").ok_or_else(invalid)?;
+        let mut args = request.arguments.unwrap_or_default();
+        if args.insert("op".into(), Value::String(op.into())).is_some() {
+            return Err(invalid());
+        }
+        let action: Coordination =
+            serde_json::from_value(Value::Object(args)).map_err(|_| invalid())?;
+        let socket = self.socket.clone();
+        let permit = self
+            .slots
+            .clone()
+            .try_acquire_owned()
+            .map_err(|_| ErrorData::internal_error("busy", None))?;
+        let result = tokio::task::spawn_blocking(move || {
+            let _permit = permit;
+            call(&socket, action)
+        })
+        .await
+        .map_err(|_| ErrorData::internal_error("coordination failed", None))?;
+        Ok(match result {
+            Ok(data) => CallToolResult::structured(data),
+            Err(error) => CallToolResult::structured_error(error),
+        }
+        .into())
+    }
+}
+
+pub fn serve(socket: PathBuf) -> Result<(), String> {
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .map_err(|e| e.to_string())?
+        .block_on(async {
+            let server = Bridge {
+                socket,
+                slots: Arc::new(Semaphore::new(8)),
+            };
+            server
+                .serve(rmcp::transport::stdio())
+                .await
+                .map_err(|e| e.to_string())?
+                .waiting()
+                .await
+                .map_err(|e| e.to_string())?;
+            Ok(())
+        })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn tools_have_a_closed_input_schema_and_no_identity_selector() {
+        let tools = tools();
+        assert_eq!(tools.len(), 12);
+        for tool in tools {
+            assert_eq!(tool.input_schema["additionalProperties"], false);
+            for field in ["op", "workspace", "from", "pane", "program", "can_spawn"] {
+                assert!(tool.input_schema["properties"].get(field).is_none());
+            }
+        }
+    }
+}
+
+#[test]
+fn published_tool_contract_is_current() {
+    let contract: serde_json::Value = serde_json::from_str(include_str!(
+        "../../../docs/protocol/coordination-tools.json"
+    ))
+    .unwrap();
+    assert_eq!(schema(), contract);
+}

@@ -15,6 +15,7 @@ use std::io;
 use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
 
+pub(crate) mod coordination;
 mod location;
 pub use location::state_db_path;
 
@@ -118,6 +119,20 @@ impl Store {
                  state TEXT NOT NULL CHECK(state IN ('pending','active','revoking','revoked'))
              );
              CREATE INDEX IF NOT EXISTS grants_by_session ON access_grants(session_id,id);
+             CREATE TABLE IF NOT EXISTS coordination_denials (
+                 id INTEGER PRIMARY KEY, created_at_ms INTEGER NOT NULL,
+                 actor_pane TEXT, operation TEXT NOT NULL
+             );
+             CREATE TABLE IF NOT EXISTS agent_policies (
+                 pane TEXT PRIMARY KEY, session TEXT NOT NULL, attempt TEXT NOT NULL, root TEXT NOT NULL,
+                 depth INTEGER NOT NULL, cwd TEXT NOT NULL, policy TEXT NOT NULL
+             );
+             CREATE INDEX IF NOT EXISTS idx_policy_root ON agent_policies(root);
+             CREATE TABLE IF NOT EXISTS agent_deliveries (
+                 producer TEXT NOT NULL, recipient TEXT NOT NULL, result_key TEXT NOT NULL,
+                 wait_id INTEGER UNIQUE REFERENCES agent_waits(id), message_id TEXT, payload TEXT,
+                 PRIMARY KEY(producer,recipient,result_key)
+             );
              CREATE TABLE IF NOT EXISTS agents (
                  workspace     TEXT NOT NULL,
                  name          TEXT NOT NULL,
@@ -636,7 +651,9 @@ impl Store {
         let changed = self
             .conn
             .execute(
-                "UPDATE agent_waits SET status = ?2, outcome = ?3 WHERE id = ?1",
+                "UPDATE agent_waits SET status = ?2, outcome = ?3 WHERE id = ?1
+                 AND (NOT EXISTS (SELECT 1 FROM agent_deliveries WHERE wait_id = ?1)
+                      OR (status = 'pending' AND ?2 = 'canceled'))",
                 params![wait_id.number() as i64, status_str, outcome],
             )
             .map_err(db_err)?;

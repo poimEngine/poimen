@@ -2,6 +2,7 @@
 
 mod attach;
 mod client;
+mod commands;
 pub mod json_cli;
 pub mod roles_cli;
 mod validation;
@@ -57,7 +58,7 @@ COMMANDS:
   tab <list|new>               Scriptable JSON tab commands
   pane <list|resolve|split|run|read|wait-output|send-keys>
                                Scriptable JSON pane commands (0 ok, 1 runtime, 2 usage)
-  agent <whoami|start|list|prompt|wait|read|send|inbox|ack|register-wait|resolve-wait|cancel-wait|waits>
+  mcp [--schema]               Run local coordination tools on stdio inside an agent\n  agent coord <OP> [OPTIONS]   Operate as the authenticated agent (JSON)\n  agent <whoami|start|list|prompt|wait|read|send|inbox|ack|register-wait|resolve-wait|cancel-wait|waits>
                                Scriptable JSON agent control and inter-agent bus commands
   vendor <list>                List built-in and configured agent CLI vendors
   role <list|show|create|add-skill|remove-skill|delete|export|import>
@@ -154,6 +155,18 @@ where
             let runtime =
                 resolve_runtime_dir(runtime_override, &rest).map_err(CliError::Message)?;
             run_daemon(&runtime, governor).map_err(CliError::Message)
+        }
+        "mcp" if rest == ["--schema"] => {
+            println!("{:#}", poimen_mcp::schema());
+            Ok(())
+        }
+        "mcp" => {
+            let (runtime, rest) =
+                extract_runtime_dir(runtime_override, rest).map_err(CliError::Message)?;
+            if !rest.is_empty() {
+                return Err(CliError::Message("usage: poimen mcp".into()));
+            }
+            poimen_mcp::serve(socket_path(&runtime)).map_err(CliError::Message)
         }
         "control" => {
             let (runtime, rest) =

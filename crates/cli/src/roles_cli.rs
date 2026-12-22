@@ -11,13 +11,13 @@ use poimen_config::{
     render_pattern_ascii_tree, reset_or_delete_skill_dir, resolve_vendor_for_role,
     upsert_role_in_toml, user_file, user_skills_dir, validate_roles_and_vendors, validate_slug,
 };
+use poimen_daemon::adapters::maybe_create_git_worktree;
 use poimen_daemon::{current_uid, read_meta, session_dir};
 use poimen_domain::topology::WorkspaceId;
 use poimen_protocol::{MessageKindInfo, RequestBody, ResponseBody};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
-use std::process::Command;
 use std::thread;
 use std::time::Duration;
 
@@ -1432,13 +1432,13 @@ fn spawn_role_inner(
     };
 
     let created = match client
-        .call(RequestBody::Create {
+        .call(RequestBody::CreateAgent {
+            policy: Box::new(prepared.policy),
             program: prepared.launch.program,
             args: prepared.launch.args,
             cwd: Some(effective_cwd.display().to_string()),
             workspace: Some(target_ws),
             tab: Some(target_tab),
-            request_id: None,
             extra_env: prepared.env,
         })
         .map_err(|e| runtime_err("daemon_error", e))?
@@ -1457,29 +1457,6 @@ fn spawn_role_inner(
         .ok_or_else(|| runtime_err("missing_topology", "created session lacks topology"))?;
 
     let wt_str = worktree_path.as_ref().map(|p| p.display().to_string());
-    let agent = match client
-        .call(RequestBody::RegisterAgent {
-            name: agent_name.clone(),
-            session: created.id,
-            workspace: topo.workspace,
-            pane: topo.pane,
-            provider: Some(vendor_name.clone()),
-            role: Some(role.name.clone()),
-            model: model.clone(),
-            worktree_path: wt_str.clone(),
-        })
-        .map_err(|e| runtime_err("daemon_error", e))?
-    {
-        ResponseBody::AgentRegistered { agent } => agent,
-        ResponseBody::Error { code, message } => return Err(daemon_err(code, &message)),
-        other => {
-            return Err(runtime_err(
-                "unexpected_response",
-                format!("unexpected register_agent reply: {other:?}"),
-            ));
-        }
-    };
-
     let mut prompt_sent = prepared.task_delivered;
     if !plan.injects_instructions()
         && !used_shell_fallback
@@ -1501,7 +1478,7 @@ fn spawn_role_inner(
 
     Ok(json!({
         "ok": true,
-        "agent": agent.name,
+        "agent": agent_name,
         "role": role.name,
         "vendor": vendor_name,
         "model": model,
@@ -1524,70 +1501,4 @@ fn spawn_role_inner(
         "delivery": prepared.delivery,
         "prompt_sent": prompt_sent,
     }))
-}
-
-/// If `base_cwd` is inside a git repository with a valid `HEAD`, create an isolated git worktree
-/// outside the repo at `<repo_parent>/_worktrees/poimen-<agent_name>` on branch `poimen/<agent_name>`.
-fn maybe_create_git_worktree(
-    base_cwd: &Path,
-    agent_name: &str,
-) -> Result<Option<(PathBuf, String)>, String> {
-    let top_out = Command::new("git")
-        .arg("-C")
-        .arg(base_cwd)
-        .args(["rev-parse", "--show-toplevel"])
-        .output();
-    let Ok(top_out) = top_out else {
-        return Ok(None);
-    };
-    if !top_out.status.success() {
-        return Ok(None);
-    }
-    let repo_root = PathBuf::from(String::from_utf8_lossy(&top_out.stdout).trim());
-    let head_ok = Command::new("git")
-        .arg("-C")
-        .arg(&repo_root)
-        .args(["rev-parse", "--verify", "HEAD"])
-        .output()
-        .map(|o| o.status.success())
-        .unwrap_or(false);
-    if !head_ok {
-        return Ok(None);
-    }
-
-    let parent = repo_root.parent().unwrap_or_else(|| Path::new("/tmp"));
-    let wt_root = parent.join("_worktrees");
-    std::fs::create_dir_all(&wt_root)
-        .map_err(|e| format!("cannot create worktrees dir {}: {e}", wt_root.display()))?;
-
-    let mut suffix = 0usize;
-    let (wt_path, branch) = loop {
-        let slug = if suffix == 0 {
-            agent_name.to_string()
-        } else {
-            format!("{agent_name}-{suffix}")
-        };
-        let path = wt_root.join(format!("poimen-{slug}"));
-        let branch = format!("poimen/{slug}");
-        if !path.exists() {
-            break (path, branch);
-        }
-        suffix += 1;
-    };
-
-    let out = Command::new("git")
-        .arg("-C")
-        .arg(&repo_root)
-        .args(["worktree", "add", "-b", &branch])
-        .arg(&wt_path)
-        .arg("HEAD")
-        .output()
-        .map_err(|e| format!("failed to run git worktree add: {e}"))?;
-    if !out.status.success() {
-        return Err(format!(
-            "git worktree add failed: {}",
-            String::from_utf8_lossy(&out.stderr).trim()
-        ));
-    }
-    Ok(Some((wt_path, branch)))
 }

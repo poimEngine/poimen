@@ -1065,7 +1065,7 @@ fn run_pane_send_keys(runtime_dir: &Path, args: &[String]) -> Result<(), CliErro
 pub fn run_agent(runtime_dir: &Path, args: &[String]) -> Result<(), CliError> {
     let Some(sub) = args.first().map(String::as_str) else {
         return Err(usage(
-            "usage: poimen agent <whoami|start|list|prompt|wait|read|send|inbox|ack|register-wait|resolve-wait|cancel-wait|waits> ...",
+            "usage: poimen agent <coord|whoami|start|list|prompt|wait|read|send|inbox|ack|register-wait|resolve-wait|cancel-wait|waits> ...",
         ));
     };
     let rest = &args[1..];
@@ -1075,6 +1075,7 @@ pub fn run_agent(runtime_dir: &Path, args: &[String]) -> Result<(), CliError> {
             Ok(())
         }
         "simulate" => simulate(runtime_dir, rest),
+        "coord" => crate::commands::coordinate(runtime_dir, rest),
         "start" => run_agent_start(runtime_dir, rest),
         "list" => run_agent_list(runtime_dir, rest),
         "prompt" => run_agent_prompt(runtime_dir, rest),
@@ -1371,13 +1372,22 @@ fn run_agent_start(runtime_dir: &Path, args: &[String]) -> Result<(), CliError> 
     }
 
     let created = match client
-        .call(RequestBody::Create {
+        .call(RequestBody::CreateAgent {
+            policy: Box::new(poimen_protocol::coordination::AgentPolicy {
+                name: name.clone(),
+                provider: provider.clone(),
+                role: None,
+                model: None,
+                worktree_path: None,
+                can_spawn: false,
+                read_only: false,
+                permission_ceiling: "deny".into(),
+            }),
             program,
             args: prog_args,
             cwd,
             workspace: target_ws,
             tab,
-            request_id: None,
             extra_env: Default::default(),
         })
         .map_err(|e| runtime_err("daemon_error", e))?
@@ -1395,49 +1405,15 @@ fn run_agent_start(runtime_dir: &Path, args: &[String]) -> Result<(), CliError> 
         .topology
         .ok_or_else(|| runtime_err("missing_topology", "created session lacks topology"))?;
 
-    match client
-        .call(RequestBody::RegisterAgent {
-            name: name.clone(),
-            session: created.id,
-            workspace: topo.workspace,
-            pane: topo.pane,
-            provider: provider.clone(),
-            role: None,
-            model: None,
-            worktree_path: None,
-        })
-        .map_err(|e| runtime_err("daemon_error", e))?
-    {
-        ResponseBody::AgentRegistered { agent } => {
-            let child_pid = read_meta(&session_dir(runtime_dir, created.id))
-                .ok()
-                .map(|m| m.child_pid);
-            print_json(&json!({
-                "ok": true,
-                "agent": {
-                    "name": agent.name,
-                    "session": agent.session.to_string(),
-                    "workspace": agent.workspace.to_string(),
-                    "tab": topo.tab.to_string(),
-                    "pane": agent.pane.to_string(),
-                    "provider": agent.provider,
-                    "child_pid": child_pid,
-                }
-            }));
-            Ok(())
-        }
-        ResponseBody::Error { code, message } => {
-            // Stop the just-spawned session if name registration collided.
-            let _ = client.call(RequestBody::Stop {
-                session: created.id,
-            });
-            Err(daemon_err(code, &message))
-        }
-        other => Err(runtime_err(
-            "unexpected_response",
-            format!("unexpected register_agent reply: {other:?}"),
-        )),
-    }
+    let child_pid = read_meta(&session_dir(runtime_dir, created.id))
+        .ok()
+        .map(|m| m.child_pid);
+    print_json(
+        &json!({"ok":true,"agent":{"name":name,"session":created.id.to_string(),
+        "workspace":topo.workspace.to_string(),"tab":topo.tab.to_string(),"pane":topo.pane.to_string(),
+        "provider":provider,"child_pid":child_pid}}),
+    );
+    Ok(())
 }
 
 fn run_agent_list(runtime_dir: &Path, args: &[String]) -> Result<(), CliError> {

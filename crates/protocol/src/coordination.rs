@@ -1,0 +1,69 @@
+//! Additive, negotiated commands for locally authenticated agents.
+use serde::{Deserialize, Serialize};
+
+pub const COORDINATION: &str = "agent_coordination_v1";
+
+/// Only an operator may supply an initial policy. Children receive the daemon's intersection.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AgentPolicy {
+    pub name: String,
+    pub role: Option<String>,
+    pub provider: Option<String>,
+    pub model: Option<String>,
+    pub worktree_path: Option<String>,
+    pub can_spawn: bool,
+    pub read_only: bool,
+    pub permission_ceiling: String,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
+pub enum Coordination {
+    /// Identify the authenticated agent, its workspace and its role.
+    Identity {},
+    /// List agents and their process states in this workspace.
+    List {},
+    /// Inspect local delegation limits and remaining slots.
+    Capacity {},
+    /// Send a direct brief, question or update to a workspace peer.
+    Send {
+        target: String,
+        kind: String,
+        payload: String,
+    },
+    /// Read one page of messages. Continue with the returned cursor.
+    Inbox {
+        #[serde(default)]
+        unread: bool,
+        cursor: Option<String>,
+    },
+    /// Acknowledge one processed inbox message.
+    Ack { message_id: String },
+    /// Ask the daemon to start a named child with a configured role.
+    Delegate {
+        name: String,
+        role: String,
+        task: String,
+    },
+    /// Publish a result under a unique key for one recipient.
+    Deliver {
+        target: String,
+        key: String,
+        payload: String,
+    },
+    /// Register a result dependency and wait up to 3000 ms for delivery.
+    Wait {
+        target: String,
+        key: String,
+        #[serde(default)]
+        timeout_ms: u32,
+    },
+    /// Read a result from a specific peer without registering a wait.
+    Read { target: String, key: String },
+    /// List this agent's dependencies.
+    Waits {},
+    /// Cancel this agent's pending dependency.
+    Cancel { wait_id: String },
+}

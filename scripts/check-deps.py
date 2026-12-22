@@ -13,7 +13,8 @@ ALLOWED = {  # crate -> workspace crates it may depend on
     "holder": {"local", "domain", "protocol", "vt"},
     "daemon": {"providers", "local", "domain", "protocol", "config", "sdk"},
     "tui": {"local", "domain", "protocol", "config", "daemon", "sdk"},
-    "cli": {"local", "domain", "protocol", "config", "daemon", "holder", "tui", "sdk"},
+    "mcp": {"protocol", "sdk"},
+    "cli": {"mcp", "local", "domain", "protocol", "config", "daemon", "holder", "tui", "sdk"},
 }
 PTY_CRATES = {"portable-pty", "nix", "libc", "rustix"}  # libc supplies local credentials and configuration file flags
 PTY_OWNER = "holder"

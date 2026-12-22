@@ -1,6 +1,10 @@
 //! Local session v1 and resource v2 server for the per-user daemon.
 
 mod capacity;
+#[path = "mcp/mod.rs"]
+mod mcp;
+use crate::store::coordination::Scope;
+use poimen_protocol::coordination::COORDINATION;
 mod control;
 mod page;
 mod pressure;
@@ -92,6 +96,8 @@ struct Shared {
     registry: Arc<Mutex<Registry>>,
     refresh: std::sync::mpsc::SyncSender<()>,
     identity_ready: Condvar,
+    result_ready: Condvar,
+    delegating: Mutex<()>,
     control: control::Hub,
     store: Mutex<Store>,
     children: Mutex<Vec<std::process::Child>>,
@@ -158,6 +164,8 @@ pub fn serve_until_with_governor(
         key: Arc::clone(&owned.key),
         cfg,
         identity_ready: Condvar::new(),
+        result_ready: Condvar::new(),
+        delegating: Mutex::new(()),
         control: control::Hub::default(),
         registry,
         refresh,
@@ -208,7 +216,7 @@ fn send(conn: &mut UnixStream, id: u64, body: ResponseBody) -> Result<(), FrameE
         return write_frame(
             conn,
             &poimen_protocol::HelloResponse {
-                capabilities: vec![poimen_protocol::RESOLVE_PANE.into()],
+                capabilities: vec![poimen_protocol::RESOLVE_PANE.into(), COORDINATION.into()],
                 response: Response { id, body },
             },
         );
@@ -328,6 +336,35 @@ fn handle_client(shared: Arc<Shared>, mut conn: UnixStream, client_id: ClientId)
                 ErrorCode::PermissionDenied,
                 "request outside the calling pane",
             ),
+            RequestBody::Coordinate { action } => mcp::handle(&shared, &conn, sid, action),
+            RequestBody::CreateAgent {
+                policy,
+                program,
+                args,
+                cwd,
+                workspace,
+                tab,
+                extra_env,
+            } => {
+                let scope = Scope {
+                    policy: *policy,
+                    root: Uuid::now_v7().to_string(),
+                    depth: 0,
+                    cwd: cwd.clone().unwrap_or_default(),
+                };
+                handle_create(
+                    &shared,
+                    &conn,
+                    &program,
+                    &args,
+                    cwd.as_deref(),
+                    workspace,
+                    tab,
+                    None,
+                    &extra_env,
+                    Some(&scope),
+                )
+            }
             RequestBody::Create {
                 program,
                 args,
@@ -346,6 +383,7 @@ fn handle_client(shared: Arc<Shared>, mut conn: UnixStream, client_id: ClientId)
                 tab,
                 request_id.as_deref(),
                 &extra_env,
+                None,
             ),
             RequestBody::List => handle_list(&shared, None),
             RequestBody::ListAfter { cursor } => handle_list(&shared, Some(cursor)),
@@ -425,7 +463,11 @@ fn handle_client(shared: Arc<Shared>, mut conn: UnixStream, client_id: ClientId)
                 model.as_deref(),
                 worktree_path.as_deref(),
             ),
-            RequestBody::ListAgents { workspace } => handle_list_agents(&shared, workspace),
+            RequestBody::ListAgents { workspace } => match peer_pane(&shared, sid, true) {
+                Ok(Some(pane)) => handle_list_agents(&shared, Some(pane.workspace())),
+                Ok(None) => handle_list_agents(&shared, workspace),
+                Err(()) => err(ErrorCode::PermissionDenied, "unavailable caller identity"),
+            },
             RequestBody::ListTopology { cursor } => {
                 page::topology(&lock(&shared.registry).topology, cursor)
             }
@@ -462,7 +504,15 @@ fn handle_create(
     tab: Option<TabId>,
     request_id: Option<&str>,
     extra_env: &BTreeMap<String, String>,
+    scope: Option<&Scope>,
 ) -> ResponseBody {
+    if let Some(scope) = scope
+        && (poimen_config::validate_slug(&scope.policy.name).is_err()
+            || poimen_config::PermissionCeiling::parse_str(&scope.policy.permission_ceiling)
+                .is_none())
+    {
+        return err(ErrorCode::InvalidRequest, "invalid agent policy");
+    }
     if !poimen_domain::session::valid_environment(extra_env) {
         return err(ErrorCode::InvalidRequest, "invalid session environment");
     }
@@ -570,6 +620,24 @@ fn handle_create(
         Ok(launch) => launch,
         Err((code, message)) => return err(code, message),
     };
+    if let Some(scope) = scope {
+        let registration = lock(&shared.store).bind_agent(id, ctx.pane, uid, scope);
+        if let Err(failure) = registration {
+            let mut registry = lock(&shared.registry);
+            if let Some(entry) = registry.sessions.get_mut(&id) {
+                let _ = entry.session.apply(Event::StartFailed);
+            }
+            registry.topology.close_pane(ctx.pane);
+            shared.identity_ready.notify_all();
+            let _ = lock(&shared.store).release(uid, Some("agent registration failed"));
+            return match failure {
+                RegisterAgentError::DuplicateName => {
+                    err(ErrorCode::InvalidRequest, "duplicate agent name")
+                }
+                RegisterAgentError::Io(_) => err(ErrorCode::Internal, "agent registration failed"),
+            };
+        }
+    }
     let mut bound = None;
     let result = spawn_holder(
         |process| {
@@ -617,6 +685,9 @@ fn handle_create(
     }
     let msg = format!("failed to start holder: {}", result.unwrap_err());
     let _ = entry.session.apply(Event::StartFailed);
+    if scope.is_some() {
+        let _ = lock(&shared.store).unbind_failed_agent(id);
+    }
     let released = lock(&shared.store).release(uid, Some(&msg));
     reg.topology.close_pane(ctx.pane);
     shared.identity_ready.notify_all();
@@ -1194,6 +1265,18 @@ fn handle_list_agents(shared: &Shared, workspace: Option<WorkspaceId>) -> Respon
 /// Resolve scope from the kernel session, never from client-provided environment
 /// variables. External clients of the same authenticated owner can manage panes.
 fn allowed_for_peer(shared: &Shared, sid: u32, request: &RequestBody) -> bool {
+    // Resolve the authenticated session even during the holder startup window.
+    if matches!(request, RequestBody::Coordinate { .. }) {
+        return true;
+    } // checked in mcp::handle
+    let spawn = matches!(
+        request,
+        RequestBody::Create { .. }
+            | RequestBody::CreateAgent { .. }
+            | RequestBody::CreateTab { .. }
+            | RequestBody::CreateWorkspace
+            | RequestBody::RegisterAgent { .. }
+    );
     let wait = matches!(
         request,
         RequestBody::SendMessage { .. }
@@ -1209,11 +1292,16 @@ fn allowed_for_peer(shared: &Shared, sid: u32, request: &RequestBody) -> bool {
             | RequestBody::ResolvePane { .. }
             | RequestBody::RegisterAgent { .. }
     );
-    let pane = match peer_pane(shared, sid, wait) {
+    let pane = match classify_peer(shared, sid, wait, spawn) {
         Ok(Some(pane)) => pane,
         Ok(None) => return true,
         Err(()) => return false,
     };
+    if spawn && lock(&shared.store).is_agent(pane).unwrap_or(true) {
+        let _ = lock(&shared.store).audit_denial(Some(pane), "raw_create");
+        eprintln!("poimen denied operation=raw_create actor={pane}");
+        return false;
+    }
     allowed_for_pane(pane, request, |id| {
         lock(&shared.store)
             .get_wait(id)
@@ -1224,6 +1312,15 @@ fn allowed_for_peer(shared: &Shared, sid: u32, request: &RequestBody) -> bool {
 }
 
 fn peer_pane(shared: &Shared, sid: u32, wait_for_identity: bool) -> Result<Option<PaneId>, ()> {
+    classify_peer(shared, sid, wait_for_identity, false)
+}
+
+fn classify_peer(
+    shared: &Shared,
+    sid: u32,
+    wait_for_identity: bool,
+    creating: bool,
+) -> Result<Option<PaneId>, ()> {
     // The PTY may connect just before spawn_holder returns its child PID.
     // Wait outside the registry lock for publication of the identity. Never
     // promote an unclassified sender to operator during that window.
@@ -1244,11 +1341,18 @@ fn peer_pane(shared: &Shared, sid: u32, wait_for_identity: bool) -> Result<Optio
             }
             return Ok(Some(topo.pane));
         }
-        let starting = reg
-            .sessions
-            .values()
-            .any(|e| e.child_pid.is_none() && !e.session.state().is_final());
-        if !starting || !wait_for_identity {
+        // A pending ordinary session must not block replay of an interrupted create.
+        // Agent policies are durable before the holder can run any child code.
+        let starting = reg.sessions.values().any(|e| {
+            e.child_pid.is_none()
+                && !e.session.state().is_final()
+                && (wait_for_identity
+                    || (creating
+                        && e.topology
+                            .as_ref()
+                            .is_some_and(|t| lock(&shared.store).is_agent(t.pane).unwrap_or(true))))
+        });
+        if !starting {
             return Ok(None);
         }
         let remaining = deadline.saturating_duration_since(std::time::Instant::now());
@@ -1271,7 +1375,8 @@ fn allowed_for_pane(
         *workspace == pane.workspace() && *claimed == pane
     };
     match request {
-        RequestBody::Create { workspace, tab, .. } => {
+        RequestBody::Create { workspace, tab, .. }
+        | RequestBody::CreateAgent { workspace, tab, .. } => {
             workspace.is_none_or(|w| w == pane.workspace())
                 && tab.is_none_or(|t| t.workspace() == pane.workspace())
         }

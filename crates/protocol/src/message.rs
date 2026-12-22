@@ -103,6 +103,21 @@ pub struct Request {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum RequestBody {
+    Coordinate {
+        action: crate::coordination::Coordination,
+    },
+    CreateAgent {
+        policy: Box<crate::coordination::AgentPolicy>,
+        program: String,
+        args: Vec<String>,
+        cwd: Option<String>,
+        #[serde(default, with = "opt_workspace_id")]
+        workspace: Option<WorkspaceId>,
+        #[serde(default, with = "opt_tab_id")]
+        tab: Option<TabId>,
+        #[serde(default)]
+        extra_env: BTreeMap<String, String>,
+    },
     /// First message on a connection: the protocol versions the client speaks.
     Hello {
         versions: Vec<u32>,
@@ -301,6 +316,9 @@ pub struct Response {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum ResponseBody {
+    Coordination {
+        data: serde_json::Value,
+    },
     HelloOk {
         version: u32,
     },
