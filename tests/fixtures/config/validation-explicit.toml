@@ -1,0 +1,9 @@
+schema_version = 1
+
+[session]
+max_concurrent = 7
+
+[validation]
+mode = "explicit"
+workers = 3
+max_concurrent = 2

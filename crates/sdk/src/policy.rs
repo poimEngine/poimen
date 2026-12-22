@@ -202,6 +202,12 @@ pub struct CleanupReport {
 
 /// Public extension trait for resource admission, memory reclamation, and cleanup accounting.
 pub trait ResourceGovernor: Send + Sync {
+    /// Opt-in advice about finite validation work. A default implementation
+    /// keeps existing external governors source-compatible.
+    fn adaptive_validation(&self, _memory: crate::ValidationHeadroom) -> crate::ValidationPlan {
+        crate::ValidationPlan::strict(crate::ValidationReason::CommunityFallback)
+    }
+
     fn name(&self) -> &'static str;
 
     /// Opt in to the daemon's periodic, one-action pressure controller.

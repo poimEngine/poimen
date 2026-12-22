@@ -1,0 +1,72 @@
+use poimen_config::{
+    Config, Source, ValidationLimits, ValidationMode, explain_key, resolve, resolve_with_lua,
+};
+
+const EXPLICIT: &str = include_str!("../../../tests/fixtures/config/validation-explicit.toml");
+const ADAPTIVE: &str = include_str!("../../../tests/fixtures/config/validation-adaptive.toml");
+const CONFLICT: &str = include_str!("../../../tests/fixtures/config/bad-validation-conflict.toml");
+
+#[test]
+fn validation_modes_are_separate_from_session_cap() {
+    let absent = Config::parse("schema_version=1\n[session]\nmax_concurrent=5", "old").unwrap();
+    assert_eq!(absent.validation, ValidationMode::Strict);
+    assert_eq!(absent.session.max_concurrent, 5);
+    let explicit = resolve(Some((EXPLICIT, "user.toml")), None).unwrap();
+    assert_eq!(
+        explicit.config.validation,
+        ValidationMode::Explicit(ValidationLimits::new(3, 2).unwrap())
+    );
+    assert_eq!(explicit.config.session.max_concurrent, 7);
+    for (key, value) in [
+        ("mode", "explicit"),
+        ("workers", "3"),
+        ("max_concurrent", "2"),
+    ] {
+        assert_eq!(
+            explain_key(&explicit, &format!("validation.{key}")).unwrap(),
+            (value.to_string(), &Source::User("user.toml".into()))
+        );
+    }
+    assert_eq!(
+        Config::parse(ADAPTIVE, "user").unwrap().validation,
+        ValidationMode::Adaptive
+    );
+    let lua = resolve_with_lua(
+        None,
+        Some(("poimen.setup({validation = {mode='adaptive'}})", "init.lua")),
+        None,
+    )
+    .unwrap();
+    assert_eq!(lua.config.validation, ValidationMode::Adaptive);
+    assert!(resolve(None, Some((EXPLICIT, "project"))).is_err());
+}
+
+#[test]
+fn invalid_limits_and_mixed_modes_fail_even_across_lua_layers() {
+    assert!(Config::parse(CONFLICT, "bad").is_err());
+    for bad in [
+        "mode='unknown'",
+        "mode='explicit'\nworkers=1",
+        "mode='strict'\nworkers=1",
+        "mode='explicit'\nworkers=0\nmax_concurrent=2",
+        "mode='explicit'\nworkers=3\nmax_concurrent=-1",
+        "mode='explicit'\nworkers=3\nmax_concurrent=65536",
+    ] {
+        assert!(Config::parse(&format!("schema_version=1\n[validation]\n{bad}"), "bad").is_err());
+    }
+    let adaptive = "poimen.setup({validation = {mode='adaptive'}})";
+    let explicit = "poimen.setup({validation = {mode='explicit', workers=1, max_concurrent=4}})";
+    for (toml, lua) in [(EXPLICIT, adaptive), (ADAPTIVE, explicit)] {
+        assert!(
+            resolve_with_lua(Some((toml, "config.toml")), Some((lua, "init.lua")), None).is_err()
+        );
+    }
+    assert!(
+        resolve_with_lua(
+            None,
+            Some((&format!("{adaptive}\n{explicit}"), "init.lua")),
+            None
+        )
+        .is_err()
+    );
+}

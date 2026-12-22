@@ -10,6 +10,7 @@ use crate::roles::{
     builtin_vendors,
 };
 use crate::skills::{SkillsConfig, validate_slug};
+use crate::{ValidationLimits, ValidationMode};
 use serde::Deserialize;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
@@ -25,6 +26,7 @@ const MAX_SIDEBAR_WIDTH: u16 = 60;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Config {
     pub session: Session,
+    pub validation: ValidationMode,
     pub agents: Agents,
     pub terminal: Terminal,
     pub shell_profiles: BTreeMap<String, ShellProfile>,
@@ -338,6 +340,7 @@ pub(crate) mod raw {
         pub _schema_version: u32,
         #[serde(default)]
         pub session: RawSession,
+        pub validation: Option<RawValidation>,
         #[serde(default)]
         pub agents: RawAgents,
         #[serde(default)]
@@ -366,6 +369,7 @@ pub(crate) mod raw {
         fn from(r: Root) -> Self {
             Self {
                 session: r.session,
+                validation: r.validation,
                 agents: r.agents,
                 terminal: r.terminal,
                 shell_profiles: r.shell_profiles,
@@ -387,6 +391,7 @@ pub(crate) mod raw {
     pub struct Patch {
         #[serde(default)]
         pub session: RawSession,
+        pub validation: Option<RawValidation>,
         #[serde(default)]
         pub agents: RawAgents,
         #[serde(default)]
@@ -409,6 +414,14 @@ pub(crate) mod raw {
         pub machines: BTreeMap<String, RawMachine>,
         #[serde(default)]
         pub patterns: BTreeMap<String, RawPattern>,
+    }
+
+    #[derive(Deserialize, Default)]
+    #[serde(deny_unknown_fields)]
+    pub struct RawValidation {
+        pub mode: String,
+        pub workers: Option<u16>,
+        pub max_concurrent: Option<u16>,
     }
 
     #[derive(Deserialize, Default)]
@@ -556,6 +569,7 @@ struct VersionProbe {
 impl Default for Config {
     fn default() -> Self {
         Self {
+            validation: ValidationMode::default(),
             session: Session {
                 default_shell_profile: None,
                 max_concurrent: 32,
@@ -593,6 +607,12 @@ schema_version = 1
 [session]
 max_concurrent = 32
 # default_shell_profile = "bash"
+
+# Finite validations only. Use either strict, adaptive, or explicit.
+# [validation]
+# mode = "explicit"
+# workers = 2
+# max_concurrent = 4
 
 [agents]
 # default_provider = "claude"
@@ -777,6 +797,7 @@ impl PartialSkills {
 /// The keys one document actually sets, validated on their own. Used to resolve scopes.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub(crate) struct Partial {
+    pub validation: Option<ValidationMode>,
     pub default_shell_profile: Option<String>,
     pub max_concurrent: Option<u32>,
     pub default_provider: Option<String>,
@@ -850,6 +871,23 @@ impl Partial {
             message,
         };
 
+        let invalid_mode = || {
+            err(
+                Some("validation"),
+                "use strict or adaptive alone. Explicit needs workers and max_concurrent".into(),
+            )
+        };
+        let validation = match root.validation {
+            None => None,
+            Some(v) => Some(match (v.mode.as_str(), v.workers, v.max_concurrent) {
+                ("strict", None, None) => ValidationMode::Strict,
+                ("adaptive", None, None) => ValidationMode::Adaptive,
+                ("explicit", Some(w), Some(n)) => {
+                    ValidationMode::Explicit(ValidationLimits::new(w, n).ok_or_else(invalid_mode)?)
+                }
+                _ => return Err(invalid_mode()),
+            }),
+        };
         if let Some(v) = root.session.max_concurrent
             && !(1..=MAX_CONCURRENT_SESSIONS).contains(&v)
         {
@@ -1171,6 +1209,7 @@ impl Partial {
         }
 
         Ok(Partial {
+            validation,
             default_shell_profile: root.session.default_shell_profile,
             max_concurrent: root.session.max_concurrent,
             default_provider: root.agents.default_provider,
@@ -1190,8 +1229,28 @@ impl Partial {
         })
     }
 
+    pub(crate) fn check_validation(
+        &self,
+        prior: Option<ValidationMode>,
+        file: &str,
+    ) -> Result<(), ConfigError> {
+        use ValidationMode::*;
+        if matches!(
+            (prior, self.validation),
+            (Some(Adaptive), Some(Explicit(_))) | (Some(Explicit(_)), Some(Adaptive))
+        ) {
+            return Err(ConfigError {
+                file: file.into(),
+                key: Some("validation".into()),
+                message: "adaptive and explicit validation settings conflict".into(),
+            });
+        }
+        Ok(())
+    }
+
     /// Overlay another `Partial` onto `self` (used to combine multiple `poimen.setup()` calls).
     pub(crate) fn merge(mut self, other: Partial) -> Partial {
+        self.validation = other.validation.or(self.validation);
         if other.default_shell_profile.is_some() {
             self.default_shell_profile = other.default_shell_profile;
         }
@@ -1487,6 +1546,7 @@ impl Partial {
                 .unwrap_or(base.skills.auto_detect_language),
         };
         Config {
+            validation: self.validation.unwrap_or(base.validation),
             session: Session {
                 default_shell_profile: self
                     .default_shell_profile

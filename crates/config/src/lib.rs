@@ -20,6 +20,7 @@ pub use machines_patterns::{
     is_private_vpn_ip, probe_machine_presence, render_pattern_ascii_tree,
     validate_private_wireguard_address,
 };
+pub use poimen_domain::validation::{ValidationLimits, ValidationMode};
 pub use resolve::{Resolved, Source, resolve, resolve_with_lua};
 pub use roles::{
     PermissionCeiling, ResolvedVendor, RoleResourceTier, RoleSpec, VendorSkillsMode, VendorSpec,
