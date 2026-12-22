@@ -89,8 +89,8 @@ pub(super) fn start(
     shared: Arc<Shared>,
     mut sink: Input,
     readiness: Arc<Readiness>,
-) -> thread::JoinHandle<()> {
-    thread::spawn(move || {
+) -> io::Result<thread::JoinHandle<()>> {
+    thread::Builder::new().spawn(move || {
         let ingress = &shared.input;
         loop {
             let result = {

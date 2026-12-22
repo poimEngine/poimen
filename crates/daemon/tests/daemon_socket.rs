@@ -348,6 +348,26 @@ fn startup_excludes_competitors_and_never_listens_on_a_stale_key() {
 }
 
 #[test]
+fn failed_bind_cleans_the_key_and_shutdown_preserves_a_replacement() {
+    let root = unique_dir();
+    fs::create_dir(&root).unwrap();
+    let long = root.join("r".repeat(120));
+    let uid = current_uid().unwrap();
+    assert!(OwnedSocket::bind(&long, uid).is_err());
+    assert!(!long.join("daemon.auth").exists());
+    assert!(!socket_path(&long).exists());
+
+    let owned = OwnedSocket::bind(&root, uid).unwrap();
+    let auth = root.join("daemon.auth");
+    fs::remove_file(&auth).unwrap();
+    fs::write(&auth, b"replacement").unwrap();
+    drop(owned);
+    assert_eq!(fs::read(&auth).unwrap(), b"replacement");
+    assert!(!socket_path(&root).exists());
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
 fn stale_socket_is_recovered_but_unrelated_files_are_never_replaced() {
     let root = unique_dir();
     fs::create_dir(&root).unwrap();

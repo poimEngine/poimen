@@ -153,16 +153,16 @@ pub fn serve_until_with_governor(
     // worker's IPC, so it cannot retain the store writer lock on shutdown.
     let (refresh, events) = std::sync::mpsc::sync_channel(1);
     let background = Arc::clone(&registry);
-    thread::spawn(move || {
+    thread::Builder::new().spawn(move || {
         while let Ok(()) = events.recv() {
             let ids: Vec<_> = lock(&background).sessions.keys().copied().collect();
             for id in ids {
                 refresh_entry(&background, id);
             }
         }
-    });
+    })?;
     let governor: Arc<dyn ResourceGovernor> = governor.into();
-    pressure::start(Arc::downgrade(&registry), governor.clone(), adopted_set);
+    pressure::start(Arc::downgrade(&registry), governor.clone(), adopted_set)?;
     let shared = Arc::new(Shared {
         key: Arc::clone(&owned.key),
         cfg,
@@ -184,7 +184,7 @@ pub fn serve_until_with_governor(
         governor,
     });
 
-    recovery::start(Arc::downgrade(&shared));
+    recovery::start(Arc::downgrade(&shared))?;
     let mut next_reap = std::time::Instant::now();
     while !shutdown.load(Ordering::SeqCst) {
         // Keep ownership of our child handles. Never wait for external holders
@@ -200,7 +200,7 @@ pub fn serve_until_with_governor(
                 }
                 let s = shared.clone();
                 let client_id = ClientId(s.next_client.fetch_add(1, Ordering::SeqCst));
-                thread::spawn(move || handle_client(s, conn, client_id));
+                let _ = thread::Builder::new().spawn(move || handle_client(s, conn, client_id));
             }
             Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
                 thread::sleep(Duration::from_millis(15));

@@ -17,6 +17,19 @@ The first `hello` includes a top-level `credential` array of 32 bytes.
 Subsequent frames keep their v1 shape. Never log the handshake or copy
 these files to a project, another host, an incident report or a backup.
 
+The CLI reports that daemon startup has begun. Use a successful `poimen list`
+from the same runtime as the readiness check. An existing socket alone does
+not establish readiness. A failed bind, store open or reconciliation releases
+the socket and credential of that launch. The private `daemon.bind` lock file
+can remain on disk. Its descriptor releases the lock.
+
+The holder reserves `meta.json.tmp` and obtains the PTY descriptors before
+starting the program. It publishes `meta.json` without replacing an earlier
+record. If initialization fails after launch, the holder closes input and
+runs the same bounded process cleanup used by an explicit stop. An incomplete
+cleanup is reported as such. A daemon timeout waiting for a holder is still
+ambiguous. Reconcile the original attempt before requesting a new one.
+
 A client in a managed PTY is associated with its pane through the Unix
 session ID of the connecting process. The daemon checks the workspace,
 message sender, mailbox, acknowledgements and wait ownership against

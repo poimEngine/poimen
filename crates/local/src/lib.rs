@@ -7,8 +7,10 @@ pub mod deadline;
 pub mod history;
 mod paste;
 mod paths;
+mod runtime;
 pub use paste::bracketed_paste;
 pub use paths::{ensure_owned_dir, open_regular_beneath, private_lock_file, reject_links};
+pub use runtime::{RuntimeFile, SocketPath};
 mod peer;
 pub use peer::{
     current_uid, disconnected, peer_lineage, peer_pid, peer_session, process_birth, process_gone,
@@ -17,7 +19,7 @@ pub use peer::{
 use poimen_protocol::holder::{HolderRequest, HolderRequestBody};
 use poimen_protocol::{FrameError, Request, RequestBody, write_frame};
 use serde::{Deserialize, Serialize};
-use std::fs::{self, File, OpenOptions};
+use std::fs::File;
 use std::io::{self, Read, Write};
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::os::unix::net::UnixStream;
@@ -37,22 +39,19 @@ pub struct ListenerKey([u8; 32]);
 impl ListenerKey {
     /// The caller must have exclusive ownership of the listener path before rotating its key.
     pub fn publish(socket: &Path) -> io::Result<Self> {
+        let (key, file) = Self::publish_scoped(socket)?;
+        file.persist();
+        Ok(key)
+    }
+
+    /// Keep publication tied to the listener even if request workers retain the key.
+    pub fn publish_scoped(socket: &Path) -> io::Result<(Self, RuntimeFile)> {
         let mut key = [0; 32];
         File::open("/dev/urandom")?.read_exact(&mut key)?;
-        let tmp = socket.with_extension(format!("auth.{}", std::process::id()));
-        let mut file = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .open(&tmp)?;
-        let result = file
-            .write_all(&key)
-            .and_then(|_| fs::rename(&tmp, socket.with_extension("auth")));
-        if result.is_err() {
-            let _ = fs::remove_file(&tmp);
-        }
-        result?;
-        Ok(Self(key))
+        let mut file =
+            RuntimeFile::create(socket.with_extension(format!("auth.{}", std::process::id())))?;
+        file.rotate(socket.with_extension("auth"), &key)?;
+        Ok((Self(key), file))
     }
 
     pub fn accepts<T>(&self, envelope: &Envelope<T>) -> bool {
@@ -144,6 +143,7 @@ impl LocalRequest for poimen_protocol::v2::Request {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fs;
     use std::os::unix::fs::{PermissionsExt, symlink};
     use std::os::unix::net::UnixListener;
 

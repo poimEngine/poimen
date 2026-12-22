@@ -336,7 +336,7 @@ fn run_daemon(runtime_dir: &Path, governor: Box<dyn ResourceGovernor>) -> Result
     let exe = std::env::current_exe().map_err(|e| format!("cannot locate poimen binary: {e}"))?;
     let owner_uid = current_uid().map_err(|e| format!("cannot determine uid: {e}"))?;
     eprintln!(
-        "poimen daemon listening on {} (pid {})",
+        "poimen daemon starting at {} (pid {})",
         socket_path(runtime_dir).display(),
         std::process::id()
     );
