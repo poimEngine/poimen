@@ -12,7 +12,7 @@ type Key = (SessionId, GrantId);
 pub(super) struct Pending(BTreeMap<Key, (Instant, u8)>);
 
 impl Pending {
-    fn schedule(&mut self, key: Key, failures: u8) {
+    pub(super) fn schedule(&mut self, key: Key, failures: u8) {
         self.0
             .entry(key)
             .or_insert_with(|| (Instant::now() + delay(failures), failures));
@@ -70,10 +70,18 @@ fn retry(weak: &Weak<Shared>, (session, id): Key) -> io::Result<()> {
     let (dir, holder, child) = {
         let reg = lock(&shared.registry);
         let Some(entry) = reg.sessions.get(&session) else {
+            drop(reg);
+            lock(&shared.store).finish_revocation(id)?;
             return Ok(());
         };
         if entry.session.state().is_final() {
-            return Ok(());
+            let holder_gone = entry.holder.as_ref().is_none_or(|h| h.gone());
+            drop(reg);
+            if holder_gone {
+                lock(&shared.store).finish_revocation(id)?;
+                return Ok(());
+            }
+            return Err(io::Error::other("final session holder still running"));
         }
         let (Some(holder), Some(child)) = (entry.holder.clone(), entry.child_pid) else {
             return Err(io::Error::other("holder not yet confirmed"));
