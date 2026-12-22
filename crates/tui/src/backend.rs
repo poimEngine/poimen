@@ -2683,7 +2683,6 @@ fn refresh_all_sessions_memory(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 /// `:rename`: label the focused workspace, tab or terminal through the daemon, then reload the names.
 fn rename_in_tui(
     daemon: &mut DaemonConn,
@@ -2722,6 +2721,7 @@ fn rename_in_tui(
     );
 }
 
+#[allow(clippy::too_many_arguments)]
 fn run_pattern_in_tui(
     daemon: &mut DaemonConn,
     runtime_dir: &Path,
