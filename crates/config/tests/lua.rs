@@ -200,3 +200,53 @@ fn lua_limits_keep_the_previous_configuration_and_reset_on_reload() {
     current.reload(&t.0, None, t.euid()).unwrap();
     assert_eq!(current.get().config.theme.preset, ThemePreset::Light);
 }
+
+#[test]
+fn lua_overrides_only_matching_shell_profiles() {
+    let toml = r#"
+schema_version = 1
+[session]
+default_shell_profile = "plain"
+[shell_profiles.plain]
+program = "/bin/sh"
+[shell_profiles.login]
+program = "/bin/bash"
+args = ["-l"]
+"#;
+    let lua = r#"
+poimen.setup({shell_profiles = {extra = {program = "/bin/fish"}}})
+return {shell_profiles = {login = {program = "/bin/zsh"}}}
+"#;
+    let resolve = |project| {
+        resolve_with_lua(
+            Some((toml, "config.toml")),
+            Some((lua, "init.lua")),
+            project,
+        )
+    };
+    let resolved = resolve(None).unwrap();
+    let profiles = &resolved.config.shell_profiles;
+    assert_eq!(
+        resolved.config.session.default_shell_profile.as_deref(),
+        Some("plain")
+    );
+    assert_eq!(profiles.len(), 3);
+    assert_eq!(profiles["plain"].program, "/bin/sh");
+    assert_eq!(profiles["extra"].program, "/bin/fish");
+    assert_eq!(profiles["login"].program, "/bin/zsh");
+    assert!(profiles["login"].args.is_empty());
+    assert_eq!(
+        resolved.sources["shell_profiles"],
+        Source::User("init.lua".into())
+    );
+
+    let project = "schema_version = 1\n[session]\ndefault_shell_profile = 'extra'";
+    let selected = resolve(Some((project, "project.toml"))).unwrap();
+    assert_eq!(
+        selected.config.session.default_shell_profile.as_deref(),
+        Some("extra")
+    );
+    let project = "schema_version = 1\n[shell_profiles.plain]\nprogram = '/bin/bash'";
+    let err = resolve(Some((project, "project.toml"))).unwrap_err();
+    assert_eq!(err.key.as_deref(), Some("shell_profiles"));
+}

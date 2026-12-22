@@ -1,6 +1,6 @@
 # Resolving configuration
 
-Three layers, lowest to highest: built-in defaults, the user file, the project file.
+Poimen loads four layers in order. Built-in defaults come first, followed by user TOML, optional user Lua and project TOML.
 
 | Layer | Path | May set |
 | --- | --- | --- |
@@ -11,7 +11,9 @@ Three layers, lowest to highest: built-in defaults, the user file, the project f
 
 A project file can tighten a limit but not raise it above the user value (or the built-in default when the user sets none). It cannot define shell profiles, cannot execute Lua, and cannot override `tui`, `theme` or `keymap`: executables, scripts, UI presentation and keybindings are trusted at user scope only, and a project may only select a profile the user already approved. Anything else is rejected with the file, the key and the reason.
 
-`resolve` returns the final values and, for each key, the source that won (`Default`, `User(file)` or `Project(file)`). `shell_profiles` is tracked as one key.
+`resolve` returns the final values and, for each key, the source that won (`Default`, `User(file)` or `Project(file)`). `shell_profiles` records the last user file that contributed profiles.
+
+Poimen combines shell profiles by name. If `config.toml` defines `plain` and `init.lua` adds `login`, both remain available. If Lua redefines `plain`, the new profile replaces the entire previous entry, including its arguments. A project may select either name as its default but cannot redefine either program.
 
 ## File safety
 

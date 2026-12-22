@@ -1547,6 +1547,8 @@ impl Partial {
         for (name, p) in self.patterns {
             base.patterns.insert(name, p);
         }
+        // Replace a named profile as a unit so arguments never leak to a new program.
+        base.shell_profiles.extend(self.shell_profiles);
         let skills = SkillsConfig {
             global: self.skills.global.unwrap_or(base.skills.global),
             disabled: self.skills.disabled.unwrap_or(base.skills.disabled),
@@ -1578,11 +1580,7 @@ impl Partial {
                     .confirm_multiline_paste
                     .unwrap_or(base.terminal.confirm_multiline_paste),
             },
-            shell_profiles: if self.shell_profiles.is_empty() {
-                base.shell_profiles
-            } else {
-                self.shell_profiles
-            },
+            shell_profiles: base.shell_profiles,
             tui: TuiConfig {
                 sidebar_open: self.tui.sidebar_open.unwrap_or(base.tui.sidebar_open),
                 sidebar_width: self.tui.sidebar_width.or(base.tui.sidebar_width),
