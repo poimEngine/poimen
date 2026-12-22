@@ -3025,6 +3025,18 @@ fn run_pattern_in_tui(
         ) {
             roster.push(info);
             spawned.push(step.role.clone());
+        } else {
+            // Keep earlier agents, but do not launch dependants or announce a complete team.
+            let reason = state
+                .status_message
+                .take()
+                .unwrap_or_else(|| "launch failed".into());
+            state.status_message = Some(format!(
+                "stopped at {} ({} started): {reason}",
+                step.role,
+                spawned.len()
+            ));
+            return;
         }
     }
     if let Some((_, _, ws, from_pane, _)) = roster.first() {
@@ -3219,67 +3231,6 @@ fn toggle_skill_global_in_tui(
     }
 }
 
-fn maybe_create_tui_git_worktree(
-    base_cwd: &Path,
-    agent_name: &str,
-) -> Result<Option<PathBuf>, String> {
-    let top_out = Command::new("git")
-        .arg("-C")
-        .arg(base_cwd)
-        .args(["rev-parse", "--show-toplevel"])
-        .output();
-    let Ok(top_out) = top_out else {
-        return Ok(None);
-    };
-    if !top_out.status.success() {
-        return Ok(None);
-    }
-    let repo_root = PathBuf::from(String::from_utf8_lossy(&top_out.stdout).trim());
-    let head_ok = Command::new("git")
-        .arg("-C")
-        .arg(&repo_root)
-        .args(["rev-parse", "--verify", "HEAD"])
-        .output()
-        .map(|o| o.status.success())
-        .unwrap_or(false);
-    if !head_ok {
-        return Ok(None);
-    }
-    let parent = repo_root.parent().unwrap_or_else(|| Path::new("/tmp"));
-    let wt_root = parent.join("_worktrees");
-    std::fs::create_dir_all(&wt_root)
-        .map_err(|e| format!("cannot create worktrees dir {}: {e}", wt_root.display()))?;
-    let mut suffix = 0usize;
-    let (wt_path, branch) = loop {
-        let slug = if suffix == 0 {
-            agent_name.to_string()
-        } else {
-            format!("{agent_name}-{suffix}")
-        };
-        let path = wt_root.join(format!("poimen-{slug}"));
-        let branch = format!("poimen/{slug}");
-        if !path.exists() {
-            break (path, branch);
-        }
-        suffix += 1;
-    };
-    let out = Command::new("git")
-        .arg("-C")
-        .arg(&repo_root)
-        .args(["worktree", "add", "-b", &branch])
-        .arg(&wt_path)
-        .arg("HEAD")
-        .output()
-        .map_err(|e| format!("failed to run git worktree add: {e}"))?;
-    if !out.status.success() {
-        return Err(format!(
-            "git worktree add failed: {}",
-            String::from_utf8_lossy(&out.stderr).trim()
-        ));
-    }
-    Ok(Some(wt_path))
-}
-
 #[allow(clippy::too_many_arguments)]
 fn spawn_role_in_tui(
     daemon: &mut DaemonConn,
@@ -3346,26 +3297,30 @@ fn spawn_role_in_tui(
         n += 1;
     };
 
-    let base_cwd = std::env::current_dir().ok();
-    let worktree_path = if role.worktree
-        && let Some(ref base) = base_cwd
-    {
-        match maybe_create_tui_git_worktree(base, &agent_name) {
-            Ok(wt) => wt,
+    let base_cwd = match std::env::current_dir() {
+        Ok(path) => path,
+        Err(e) => {
+            state.status_message = Some(format!("cannot resolve launch directory: {e}"));
+            return None;
+        }
+    };
+    let worktree_path = if role.worktree {
+        match poimen_daemon::adapters::maybe_create_git_worktree(&base_cwd, &agent_name) {
+            Ok(worktree) => worktree.map(|(path, _)| path),
             Err(e) => {
-                state.status_message = Some(format!("worktree warning: {e}"));
-                None
+                state.status_message = Some(format!("worktree failed: {e}"));
+                return None;
             }
         }
     } else {
         None
     };
-    let effective_cwd = worktree_path.clone().or(base_cwd);
+    let effective_cwd = worktree_path.clone().unwrap_or(base_cwd);
 
     let prepared = match plan.prepare(
         runtime_dir,
         cfg_root,
-        effective_cwd.as_deref(),
+        Some(&effective_cwd),
         worktree_path.as_deref(),
         &agent_name,
         model.as_deref(),
@@ -3399,7 +3354,7 @@ fn spawn_role_in_tui(
         daemon,
         prepared.launch.program,
         prepared.launch.args,
-        effective_cwd,
+        Some(effective_cwd),
         Some(ws),
         Some(tab),
         prepared.env,
