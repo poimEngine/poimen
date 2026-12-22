@@ -2709,6 +2709,9 @@ fn close_single_session(
 fn stop_confirmed(daemon: &mut DaemonConn, id: SessionId) -> Result<(), String> {
     match daemon.call(RequestBody::Stop { session: id }) {
         Ok(ResponseBody::Stopping { info }) if info.id == id => Ok(()),
+        Ok(ResponseBody::Error { message, .. }) if message.contains("cleanup incomplete") => {
+            Err(format!("cleanup incomplete for {id} · retry stop"))
+        }
         Ok(ResponseBody::Error { message, .. }) | Err(message) => {
             Err(format!("stop unconfirmed for {id}: {message}"))
         }

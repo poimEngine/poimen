@@ -49,6 +49,7 @@ dependencies = [
  "libc",
  "poimen-protocol",
  "serde",
+ "serde_json",
 ]
 
 [[package]]

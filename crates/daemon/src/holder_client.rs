@@ -268,8 +268,8 @@ pub(crate) fn terminate_holder(
     .map_err(frame_to_io)?;
     match read_frame::<_, HolderResponse>(&mut stream) {
         Ok(HolderResponse {
+            id: 2,
             body: HolderResponseBody::Done,
-            ..
         }) => Ok(()),
         Ok(HolderResponse {
             body: HolderResponseBody::Error { code, message },

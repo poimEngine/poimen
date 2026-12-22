@@ -13,8 +13,7 @@ use poimen_protocol::PageCursor;
 mod recovery;
 use crate::access::{from_role_info, to_grant_info, to_holder_role};
 use crate::holder_client::{
-    grant_holder_access, query_status, revoke_holder_access, spawn_holder, terminate_holder,
-    to_domain_exit,
+    grant_holder_access, query_status, revoke_holder_access, spawn_holder, to_domain_exit,
 };
 use crate::reconcile::reconcile_sessions;
 use crate::store::attempts::Process;
@@ -26,7 +25,7 @@ use poimen_domain::bus::{
     MessageId, WaitId, validate_message_scope, validate_payload, validate_request_id,
     validate_wait_scope,
 };
-use poimen_domain::session::{AttachError, ClientId, Event, ExitStatus, Session, SessionId};
+use poimen_domain::session::{AttachError, ClientId, Event, Session, SessionId};
 use poimen_domain::topology::{PaneId, TabId, Topology, WorkspaceId};
 use poimen_protocol::{
     AccessRoleInfo, ErrorCode, FrameError, MessageKindInfo, Request, RequestBody, Response,
@@ -105,6 +104,7 @@ struct Shared {
     admission: Mutex<crate::admission::Cache>,
     roles: crate::admission::RoleCache,
     advanced: Condvar,
+    stops: Mutex<BTreeSet<SessionId>>,
     creates: Mutex<BTreeMap<String, Weak<Mutex<()>>>>,
     governor: Arc<dyn ResourceGovernor>,
 }
@@ -176,6 +176,7 @@ pub fn serve_until_with_governor(
         admission: Mutex::default(),
         roles: Default::default(),
         advanced: Condvar::new(),
+        stops: Mutex::default(),
         creates: Mutex::default(),
         governor,
     });
@@ -761,12 +762,14 @@ fn refresh_entry(registry: &Mutex<Registry>, id: SessionId) {
         (entry.dir.clone(), holder, child)
     };
     let event = if holder.gone() {
-        Some(Event::HolderLost)
+        crate::cleanup::may_retire(&dir, id, holder.pid, Some(child_pid))
+            .then_some(Event::HolderLost)
     } else {
         match query_status(&dir, id) {
-            Ok(st) if st.child_pid == child_pid => {
-                st.exit.map(|e| Event::ProcessExited(to_domain_exit(e)))
-            }
+            Ok(st) if st.child_pid == child_pid => st
+                .exit
+                .filter(|_| !crate::cleanup::pending(&dir, id, holder.pid, child_pid))
+                .map(|e| Event::ProcessExited(to_domain_exit(e))),
             _ => None,
         }
     };
@@ -998,14 +1001,18 @@ fn handle_stop(shared: &Shared, id: SessionId) -> ResponseBody {
         (entry.dir.clone(), entry.info(), holder, child)
     };
 
-    match terminate_holder(&dir, id, &holder, child) {
-        Ok(()) => {
-            // The local v1 holder acknowledges after its explicit SIGKILL cleanup.
-            // A timeout, reset or EOF is never an acknowledgement.
+    if !lock(&shared.stops).insert(id) {
+        return err(
+            ErrorCode::InvalidState,
+            format!("stop already pending for {id}"),
+        );
+    }
+    let outcome = crate::cleanup::terminate(&dir, id, &holder, child, shared.governor.as_ref());
+    lock(&shared.stops).remove(&id);
+    match outcome {
+        Ok(exit) => {
             if let Some(entry) = lock(&shared.registry).sessions.get_mut(&id) {
-                let _ = entry
-                    .session
-                    .apply(Event::ProcessExited(ExitStatus::Signal(9)));
+                let _ = entry.session.apply(Event::ProcessExited(exit));
             }
             ResponseBody::Stopping { info }
         }

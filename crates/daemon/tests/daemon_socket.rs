@@ -1,16 +1,22 @@
-use poimen_daemon::{Config, OwnedSocket, current_uid, serve_until, sessions_dir, socket_path};
+use poimen_daemon::{
+    Config, OwnedSocket, current_uid, serve_until_with_governor, sessions_dir, socket_path,
+};
 use poimen_domain::session::SessionId;
 use poimen_local::write_request;
 use poimen_protocol::{
     AccessRoleInfo, ErrorCode, Request, RequestBody, Response, ResponseBody, StateInfo, read_frame,
+};
+use poimen_sdk::{
+    AdmissionDecision, AdmissionRequest, CleanupReport, HostMemorySnapshot, ReclaimAction,
+    ResourceGovernor, SessionResourceSnapshot,
 };
 use std::fs;
 use std::io;
 use std::os::unix::fs::{PermissionsExt, symlink};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -108,11 +114,30 @@ while not stop:
                     break
                 rc = proc.poll()
                 ex = None if rc is None else ({"signal": -rc} if rc < 0 else {"code": rc})
+                if os.path.exists(os.path.join(session_dir, "cleanup.json")):
+                    ex = {"signal": 9}  # Child exit alone must not release a partial scope.
                 write_frame(conn, {"id": rid, "type": "status", "status": {
                     "child_pid": proc.pid, "rows": 24, "cols": 80, "rss_bytes": 1048576,
                     "output_offset": 0, "last_input_seq": 0, "exit": ex,
                 }})
             elif t == "terminate":
+                marker = os.path.join(session_dir, "partial")
+                receipt = os.path.join(session_dir, "cleanup.json")
+                partial = os.path.exists(marker)
+                if partial or os.path.exists(receipt):
+                    result = dict(meta, capability={"mode":"cgroup_v2_delegated"},
+                        revision=1 if partial else 2, exit={"signal":9},
+                        reaped_pids=[12345] if partial else [proc.pid],
+                        surviving_pids=[proc.pid] if partial else [],
+                        reclaimed_bytes=4096 if partial else None, note=None)
+                    with open(receipt + ".tmp", "w") as file:
+                        json.dump(result, file)
+                    os.chmod(receipt + ".tmp", 0o600)
+                    os.replace(receipt + ".tmp", receipt)
+                    if partial:
+                        # Even a contradictory Done cannot override known survivors.
+                        write_frame(conn, {"id":rid, "type":"done"})
+                        continue
                 try:
                     proc.kill()
                     proc.wait(timeout=2)
@@ -160,6 +185,18 @@ struct RunningDaemon {
 
 impl RunningDaemon {
     fn start(runtime_dir: PathBuf, holder_program: PathBuf) -> Self {
+        Self::with_policy(
+            runtime_dir,
+            holder_program,
+            Box::<poimen_sdk::CommunityGovernor>::default(),
+        )
+    }
+
+    fn with_policy(
+        runtime_dir: PathBuf,
+        holder_program: PathBuf,
+        policy: Box<dyn ResourceGovernor>,
+    ) -> Self {
         let shutdown = Arc::new(AtomicBool::new(false));
         let cfg = Config {
             runtime_dir: runtime_dir.clone(),
@@ -168,7 +205,7 @@ impl RunningDaemon {
             owner_uid: current_uid().unwrap(),
         };
         let s = shutdown.clone();
-        let handle = thread::spawn(move || serve_until(cfg, s));
+        let handle = thread::spawn(move || serve_until_with_governor(cfg, s, policy));
         let sock = socket_path(&runtime_dir);
         let deadline = Instant::now() + Duration::from_secs(5);
         while !sock.exists() {
@@ -831,5 +868,118 @@ fn silent_holder_neither_blocks_list_nor_ends_the_live_session() {
     }
     drop(c);
     daemon.stop().unwrap();
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[derive(Default, Clone)]
+struct Reports(Arc<Mutex<Vec<CleanupReport>>>);
+
+impl ResourceGovernor for Reports {
+    fn name(&self) -> &'static str {
+        "recording"
+    }
+
+    fn admit(
+        &self,
+        _: &AdmissionRequest,
+        _: &HostMemorySnapshot,
+        _: &[SessionResourceSnapshot],
+    ) -> AdmissionDecision {
+        AdmissionDecision::Allow
+    }
+
+    fn plan_reclaim(
+        &self,
+        _: &HostMemorySnapshot,
+        _: &[SessionResourceSnapshot],
+    ) -> Vec<ReclaimAction> {
+        vec![]
+    }
+
+    fn record_cleanup(&self, report: &CleanupReport) {
+        self.0.lock().unwrap().push(report.clone());
+    }
+}
+
+#[test]
+fn incomplete_stop_survives_daemon_restart_and_reports_each_observation_once() {
+    let root = unique_dir();
+    fs::create_dir(&root).unwrap();
+    let runtime = root.join("run");
+    let holder = write_fake_holder(&root);
+    let reports = Reports::default();
+    let start = || {
+        let d =
+            RunningDaemon::with_policy(runtime.clone(), holder.clone(), Box::new(reports.clone()));
+        let mut c = d.connect();
+        c.hello();
+        (d, c)
+    };
+    let (d, mut c) = start();
+    let session = match c.call(RequestBody::Create {
+        program: "/bin/sleep".into(),
+        args: vec!["30".into()],
+        cwd: None,
+        workspace: None,
+        tab: None,
+        request_id: None,
+        extra_env: Default::default(),
+    }) {
+        ResponseBody::Created { info } => info.id,
+        other => panic!("unexpected create: {other:?}"),
+    };
+    let state = || {
+        rusqlite::Connection::open(poimen_daemon::state_db_path(&runtime))
+            .unwrap()
+            .query_row(
+                "SELECT state FROM session_attempts WHERE session_id=1",
+                [],
+                |row| row.get::<_, String>(0),
+            )
+            .unwrap()
+    };
+    let marker = sessions_dir(&runtime)
+        .join(session.to_string())
+        .join("partial");
+    fs::write(&marker, "").unwrap();
+    let partial = |c: &mut Client| {
+        assert!(matches!(c.call(RequestBody::Stop { session }),
+            ResponseBody::Error { message, .. } if message.contains("cleanup incomplete")));
+        assert!(matches!(c.call(RequestBody::Inspect { session }),
+            ResponseBody::Info { info } if info.state == StateInfo::Stopping));
+        assert_eq!(state(), "running");
+        assert_eq!(reports.0.lock().unwrap().len(), 1);
+    };
+    partial(&mut c);
+    partial(&mut c);
+    drop(c);
+    d.stop().unwrap();
+    let (d, mut c) = start();
+    partial(&mut c);
+    fs::remove_file(marker).unwrap();
+    assert!(matches!(
+        c.call(RequestBody::Stop { session }),
+        ResponseBody::Stopping { .. }
+    ));
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while state() != "released" {
+        assert!(Instant::now() < deadline);
+        thread::sleep(Duration::from_millis(20));
+    }
+    let log = reports.0.lock().unwrap();
+    assert_eq!(log.len(), 2);
+    assert_eq!(
+        log[0].capability,
+        poimen_sdk::CleanupCapability::CgroupV2Delegated
+    );
+    assert_eq!(log[0].reaped_pids, [12345]);
+    assert_eq!(log[0].reclaimed_bytes, 4096);
+    assert_eq!(log[0].surviving_pids, log[1].reaped_pids);
+    assert!(log[1].surviving_pids.is_empty());
+    assert_eq!(log[1].reclaimed_bytes, 0);
+    assert!(log[1].note.as_deref().unwrap().contains("unavailable"));
+    drop(log);
+    drop(c);
+    d.stop().unwrap();
     fs::remove_dir_all(root).unwrap();
 }

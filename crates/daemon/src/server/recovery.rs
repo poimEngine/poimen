@@ -66,7 +66,7 @@ fn reconcile(weak: &Weak<Shared>, id: SessionId, uid: Uuid) -> io::Result<()> {
     let Some(shared) = weak.upgrade() else {
         return Ok(());
     };
-    let (path, holder, topology) = {
+    let (path, holder, topology, child) = {
         let mut reg = lock(&shared.registry);
         let Some(entry) = reg.sessions.get_mut(&id).filter(|e| e.attempt == Some(uid)) else {
             return Ok(());
@@ -79,10 +79,18 @@ fn reconcile(weak: &Weak<Shared>, id: SessionId, uid: Uuid) -> io::Result<()> {
         let Some(holder) = entry.holder.clone() else {
             return Ok(());
         };
-        (entry.dir.clone(), holder, entry.topology.clone())
+        (
+            entry.dir.clone(),
+            holder,
+            entry.topology.clone(),
+            entry.child_pid,
+        )
     };
     drop(shared);
     if holder.gone() {
+        if !crate::cleanup::may_retire(&path, id, holder.pid, child) {
+            return Err(io::Error::other("cleanup incomplete after holder exit"));
+        }
         let Some(shared) = weak.upgrade() else {
             return Ok(());
         };
@@ -111,6 +119,7 @@ fn reconcile(weak: &Weak<Shared>, id: SessionId, uid: Uuid) -> io::Result<()> {
     let Some(shared) = weak.upgrade() else {
         return Ok(());
     };
+    let stopping = crate::cleanup::pending(&path, id, holder.pid, meta.child_pid);
     let grants = lock(&shared.store).interrupted_grants(id)?;
     drop(shared);
     for grant in grants {
@@ -128,7 +137,9 @@ fn reconcile(weak: &Weak<Shared>, id: SessionId, uid: Uuid) -> io::Result<()> {
         lock(&shared.store).confirm(uid, &holder, meta.child_pid)?;
         let _ = entry.session.apply(Event::Started);
         entry.child_pid = Some(meta.child_pid);
-        if let Some(exit) = status.exit {
+        if stopping {
+            let _ = entry.session.apply(Event::TerminateRequested);
+        } else if let Some(exit) = status.exit {
             let _ = entry
                 .session
                 .apply(Event::ProcessExited(to_domain_exit(exit)));
