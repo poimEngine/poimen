@@ -1945,6 +1945,7 @@ fn render_changes_modal_body(
             if row_y >= list_area.height {
                 break;
             }
+            let partial = if grp.truncated { "[partial] " } else { "" };
             let detached = if grp.detached_head { " [detached]" } else { "" };
             let wt_dir = grp
                 .worktree_path
@@ -1952,7 +1953,7 @@ fn render_changes_modal_body(
                 .and_then(|s| s.to_str())
                 .unwrap_or(".");
             let hdr = format!(
-                "{} / {} ({}{detached}) [{}]",
+                "{partial}{} / {} ({}{detached}) [{}]",
                 grp.repo_name,
                 wt_dir,
                 grp.branch,
@@ -1997,7 +1998,7 @@ fn render_changes_modal_body(
                     " {marker}[{}] {:<9} {}{bin_tag}",
                     item.status_letter,
                     item.section.short_tag(),
-                    item.path
+                    item.display_path()
                 );
                 let st = if selected {
                     if ascii {

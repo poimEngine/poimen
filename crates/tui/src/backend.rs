@@ -1200,7 +1200,7 @@ pub fn run_tui(runtime_dir: &Path, poimen_exe: &Path, ascii_only: bool) -> Resul
                                         Ok(()) => {
                                             refresh_changes_modal(&mut state, false);
                                             state.status_message =
-                                                Some(format!("staged {}", item.path));
+                                                Some(format!("staged {}", item.display_path()));
                                         }
                                         Err(e) => state.status_message = Some(e),
                                     }
@@ -1217,7 +1217,7 @@ pub fn run_tui(runtime_dir: &Path, poimen_exe: &Path, ascii_only: bool) -> Resul
                                         Ok(()) => {
                                             refresh_changes_modal(&mut state, false);
                                             state.status_message =
-                                                Some(format!("unstaged {}", item.path));
+                                                Some(format!("unstaged {}", item.display_path()));
                                         }
                                         Err(e) => state.status_message = Some(e),
                                     }
