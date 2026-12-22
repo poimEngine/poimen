@@ -185,7 +185,19 @@ fn workspace_tab_and_pane_json_cli_end_to_end() {
     let missing_err = parse_stderr_json(&missing);
     assert_eq!(missing_err["error"]["code"], "unknown_pane");
 
-    let _ = poimen(&runtime, &["stop", "s1"]);
+    let mut sdk = poimen_sdk::PoimenClient::connect(&runtime.join("daemon.sock")).unwrap();
+    assert!(sdk.supports(poimen_protocol::RESOLVE_PANE));
+    let pane = "w1:p2".parse().unwrap();
+    assert_eq!(sdk.resolve_pane(pane).unwrap().id.to_string(), "s2");
+    let resolved = parse_stdout_json(&poimen(&runtime, &["pane", "resolve", "w1:p2"]));
+    assert_eq!(resolved["session"], "s2");
+    assert_eq!(resolved["topology"]["pane"], "w1:p2");
+    assert!(poimen(&runtime, &["stop", "s1"]).status.success());
+    assert_eq!(
+        parse_stderr_json(&poimen(&runtime, &["pane", "resolve", "w1:p1"]))["error"]["code"],
+        "unknown_pane"
+    );
+    assert_eq!(sdk.resolve_pane(pane).unwrap().id.to_string(), "s2");
     let _ = poimen(&runtime, &["stop", "s2"]);
     let _ = daemon.kill();
     let _ = daemon.wait();

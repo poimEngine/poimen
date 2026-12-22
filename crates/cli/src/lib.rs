@@ -50,7 +50,7 @@ COMMANDS:
   stop <SESSION>               Terminate a session and its process tree
   workspace <list|new>         Scriptable JSON workspace commands
   tab <list|new>               Scriptable JSON tab commands
-  pane <list|split|run|read|wait-output|send-keys>
+  pane <list|resolve|split|run|read|wait-output|send-keys>
                                Scriptable JSON pane commands (0 ok, 1 runtime, 2 usage)
   agent <whoami|start|list|prompt|wait|read|send|inbox|ack|register-wait|resolve-wait|cancel-wait|waits>
                                Scriptable JSON agent control and inter-agent bus commands

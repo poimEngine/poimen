@@ -201,6 +201,15 @@ pub fn serve(cfg: Config) -> io::Result<()> {
 }
 
 fn send(conn: &mut UnixStream, id: u64, body: ResponseBody) -> Result<(), FrameError> {
+    if matches!(body, ResponseBody::HelloOk { .. }) {
+        return write_frame(
+            conn,
+            &poimen_protocol::HelloResponse {
+                capabilities: vec![poimen_protocol::RESOLVE_PANE.into()],
+                response: Response { id, body },
+            },
+        );
+    }
     match write_frame(conn, &Response { id, body }) {
         Err(FrameError::TooLarge(_)) => write_frame(
             conn,
@@ -327,6 +336,7 @@ fn handle_client(shared: Arc<Shared>, mut conn: UnixStream, client_id: ClientId)
                 estimate_mib,
                 budget_mib,
             } => policy_probe(shared.governor.as_ref(), estimate_mib, budget_mib),
+            RequestBody::ResolvePane { pane } => handle_resolve_pane(&shared, pane),
             RequestBody::Inspect { session } => handle_inspect(&shared, session),
             RequestBody::Attach { session } => handle_attach(&shared, session, client_id),
             RequestBody::Detach { session } => handle_detach(&shared, session, client_id),
@@ -756,6 +766,35 @@ fn session_page(
         Some(cursor) => ResponseBody::SessionsPage { sessions, cursor },
         None => ResponseBody::Sessions { sessions },
     })
+}
+
+fn handle_resolve_pane(shared: &Shared, pane: PaneId) -> ResponseBody {
+    let missing = || {
+        err(
+            ErrorCode::UnknownSession,
+            format!("no live session owns pane {pane}"),
+        )
+    };
+    let Some(id) = lock(&shared.registry).topology.session_for_pane(pane) else {
+        return missing();
+    };
+    // Only the requested holder is queried. Revalidate the association
+    // after that IPC, without retaining the registry lock across the call.
+    refresh_entry(&shared.registry, id);
+    let reg = lock(&shared.registry);
+    let Some(entry) = reg.sessions.get(&id) else {
+        return missing();
+    };
+    if reg.topology.session_for_pane(pane) != Some(id)
+        || entry.topology.as_ref().is_none_or(|t| t.pane != pane)
+        || !matches!(
+            entry.session.state(),
+            poimen_domain::session::State::Running
+        )
+    {
+        return missing();
+    }
+    ResponseBody::Info { info: entry.info() }
 }
 
 fn handle_inspect(shared: &Shared, id: SessionId) -> ResponseBody {
@@ -1213,6 +1252,7 @@ fn allowed_for_pane(
                 && tab.is_none_or(|t| t.workspace() == pane.workspace())
         }
         RequestBody::CreateTab { workspace } => *workspace == pane.workspace(),
+        RequestBody::ResolvePane { pane: target } => target.workspace() == pane.workspace(),
         RequestBody::ListAgents {
             workspace: Some(workspace),
         } => *workspace == pane.workspace(),

@@ -133,6 +133,11 @@ pub enum RequestBody {
         estimate_mib: u32,
         budget_mib: u32,
     },
+    /// Available when the authenticated hello advertises RESOLVE_PANE.
+    ResolvePane {
+        #[serde(with = "pane_id")]
+        pane: PaneId,
+    },
     Inspect {
         #[serde(with = "session_id")]
         session: SessionId,
@@ -564,3 +569,14 @@ impl From<&State> for StateInfo {
         }
     }
 }
+
+/// Optional v1 hello fields. An older reader can still decode a Response.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HelloResponse {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub capabilities: Vec<String>,
+    #[serde(flatten)]
+    pub response: Response,
+}
+
+pub const RESOLVE_PANE: &str = "resolve_pane";
