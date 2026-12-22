@@ -5,6 +5,7 @@ import json
 import os
 from pathlib import Path
 import shutil
+import signal
 import sqlite3
 import subprocess as sp
 import sys
@@ -294,6 +295,23 @@ os.execv(sys.argv[1], sys.argv[1:])
             # Release our own fixture via the original shell's bounded lifetime.
             if meta.exists() and json.loads(meta.read_text()) == identity:
                 os.kill(identity["child_pid"], 15)
+
+    def test_lost_holder_is_not_shown_as_live_or_recreated(self):
+        command = ["start", "--request-id", "lost", "--", "/bin/sleep", "8"]
+        with self.daemon():
+            self.cli(*command)
+            info = dict(line.split(": ", 1) for line in self.cli("inspect", "s1").splitlines())
+            self.assertEqual(info["state"], "running")
+            os.kill(int(info["holder_pid"]), signal.SIGKILL)
+            self.eventually(lambda: "state: failed" in self.cli("inspect", "s1"))
+            self.assertNotIn("child_pid:", self.cli("inspect", "s1"))
+            self.assertNotIn(info["child_pid"], self.cli("list"))
+            self.rejected_cli("InvalidState", "attach", "s1")
+            self.assert_released_once()
+        with self.daemon():
+            self.assertNotIn("s1", self.cli("list"))
+            self.rejected_cli("AmbiguousRecovery", *command)
+            self.assert_released_once()
 
     def test_disconnected_waiter_and_unobserved_exit(self):
         self.env["POIMEN_MEMORY_BUDGET_MIB"] = "256"

@@ -439,11 +439,20 @@ fn load_sessions(
     match daemon.call(RequestBody::List)? {
         ResponseBody::Sessions { sessions } => Ok(sessions
             .into_iter()
-            .filter(|s| matches!(s.state, StateInfo::Running | StateInfo::Starting))
+            .filter(|s| {
+                matches!(
+                    s.state,
+                    StateInfo::Running | StateInfo::Starting | StateInfo::Stopping
+                )
+            })
             .map(|s| {
-                let child_pid = read_meta(&session_dir(runtime_dir, s.id))
-                    .ok()
-                    .map(|m| m.child_pid);
+                let child_pid = if matches!(s.state, StateInfo::Starting) {
+                    None
+                } else {
+                    read_meta(&session_dir(runtime_dir, s.id))
+                        .ok()
+                        .map(|m| m.child_pid)
+                };
                 let (workspace, tab, pane_id) = match s.topology {
                     Some(t) => (Some(t.workspace), Some(t.tab), Some(t.pane.to_string())),
                     None => (None, None, None),
@@ -837,7 +846,15 @@ pub fn run_tui(runtime_dir: &Path, poimen_exe: &Path, ascii_only: bool) -> Resul
         }
         for &id in &desired_panes {
             if let std::collections::btree_map::Entry::Vacant(slot) = holders.entry(id) {
-                let _ = daemon.call(RequestBody::Attach { session: id });
+                // A directory alone cannot turn an uncertain start into a live pane.
+                if !state
+                    .sessions
+                    .iter()
+                    .any(|s| s.id == id && s.state == StateInfo::Running)
+                    || !matches!(daemon.call(RequestBody::Attach {session:id}), Ok(ResponseBody::Attached{info}) if info.id==id)
+                {
+                    continue;
+                }
                 match ActiveHolder::connect(&runtime_dir, id) {
                     Ok(mut h) => {
                         if let Some(&(rows, cols)) = last_pane_sizes.get(&id)
@@ -855,6 +872,7 @@ pub fn run_tui(runtime_dir: &Path, poimen_exe: &Path, ascii_only: bool) -> Resul
                         slot.insert(h);
                     }
                     Err(e) => {
+                        let _ = daemon.call(RequestBody::Detach { session: id });
                         state.status_message = Some(e);
                     }
                 }
@@ -892,6 +910,7 @@ pub fn run_tui(runtime_dir: &Path, poimen_exe: &Path, ascii_only: bool) -> Resul
         }
         if !exited_sessions.is_empty() {
             for sid in exited_sessions {
+                let _ = daemon.call(RequestBody::Detach { session: sid });
                 holders.remove(&sid);
                 state.screens.remove(&sid);
                 last_pane_sizes.remove(&sid);
@@ -951,6 +970,8 @@ pub fn run_tui(runtime_dir: &Path, poimen_exe: &Path, ascii_only: bool) -> Resul
                 && (fresh.len() != state.sessions.len()
                     || fresh.iter().zip(&state.sessions).any(|(a, b)| {
                         a.id != b.id
+                            || a.state != b.state
+                            || a.child_pid != b.child_pid
                             || a.agent_name != b.agent_name
                             || a.mark != b.mark
                             || a.names != b.names
@@ -2493,6 +2514,10 @@ fn close_single_session(
     dirty_panes: &mut BTreeSet<SessionId>,
     id: SessionId,
 ) {
+    if let Err(message) = stop_confirmed(daemon, id) {
+        state.status_message = Some(message);
+        return;
+    }
     holders.remove(&id);
     state.screens.remove(&id);
     last_pane_sizes.remove(&id);
@@ -2501,10 +2526,19 @@ fn close_single_session(
     for layout in tab_layouts.values_mut() {
         layout.remove_session(id);
     }
-    let _ = daemon.call(RequestBody::Stop { session: id });
     thread::sleep(Duration::from_millis(60));
     reconcile_after_close(daemon, runtime_dir, state, tab_layouts);
     state.status_message = Some(format!("closed {id}"));
+}
+
+fn stop_confirmed(daemon: &mut DaemonConn, id: SessionId) -> Result<(), String> {
+    match daemon.call(RequestBody::Stop { session: id }) {
+        Ok(ResponseBody::Stopping { info }) if info.id == id => Ok(()),
+        Ok(ResponseBody::Error { message, .. }) | Err(message) => {
+            Err(format!("stop unconfirmed for {id}: {message}"))
+        }
+        _ => Err(format!("stop unconfirmed for {id}")),
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2527,8 +2561,12 @@ fn close_tab_sessions(
     if target_ids.is_empty() {
         return;
     }
-    tab_layouts.remove(&tab);
+    let mut unconfirmed = None;
     for &id in &target_ids {
+        if let Err(message) = stop_confirmed(daemon, id) {
+            unconfirmed = Some(message);
+            continue;
+        }
         holders.remove(&id);
         state.screens.remove(&id);
         last_pane_sizes.remove(&id);
@@ -2537,14 +2575,16 @@ fn close_tab_sessions(
         for layout in tab_layouts.values_mut() {
             layout.remove_session(id);
         }
-        let _ = daemon.call(RequestBody::Stop { session: id });
     }
-    if state.active_tab == Some(tab) {
-        state.active_tab = None;
+    if unconfirmed.is_none() {
+        tab_layouts.remove(&tab);
+        if state.active_tab == Some(tab) {
+            state.active_tab = None;
+        }
     }
     thread::sleep(Duration::from_millis(60));
     reconcile_after_close(daemon, runtime_dir, state, tab_layouts);
-    state.status_message = Some(format!("closed tab {tab}"));
+    state.status_message = Some(unconfirmed.unwrap_or_else(|| format!("closed tab {tab}")));
 }
 
 fn reconcile_after_close(

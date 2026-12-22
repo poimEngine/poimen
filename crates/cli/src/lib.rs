@@ -592,9 +592,11 @@ fn run_list(runtime_dir: &Path) -> Result<(), String> {
             }
             println!("{:<8} {:<16} {:<10} PID", "ID", "STATE", "ATTACHED");
             for s in sessions {
-                let pid = read_meta(&session_dir(runtime_dir, s.id))
+                let pid = matches!(s.state, StateInfo::Running | StateInfo::Stopping)
+                    .then(|| read_meta(&session_dir(runtime_dir, s.id)).ok())
+                    .flatten()
                     .map(|m| m.child_pid.to_string())
-                    .unwrap_or_else(|_| "-".to_string());
+                    .unwrap_or_else(|| "-".into());
                 println!(
                     "{:<8} {:<16} {:<10} {}",
                     s.id.to_string(),
@@ -624,13 +626,34 @@ fn run_inspect(runtime_dir: &Path, id: SessionId) -> Result<(), String> {
                 println!("tab: {}", t.tab);
                 println!("pane: {}", t.pane);
             }
-            if let Ok(meta) = read_meta(&session_dir(runtime_dir, info.id)) {
+            if matches!(info.state, StateInfo::Running | StateInfo::Stopping)
+                && let Ok((meta, status)) =
+                    poimen_daemon::probe_holder(&session_dir(runtime_dir, info.id), info.id)
+            {
                 println!("holder_pid: {}", meta.holder_pid);
                 println!("child_pid: {}", meta.child_pid);
-                if let Ok(status) =
-                    poimen_daemon::query_status(&session_dir(runtime_dir, info.id), info.id)
-                    && let Some(h) = status.history
-                {
+                let (usage, source) = match (status.cgroup_memory_bytes, status.rss_bytes) {
+                    (Some(bytes), _) => (bytes.to_string(), "cgroup_v2"),
+                    (_, Some(bytes)) => (bytes.to_string(), "rss"),
+                    _ => ("unknown".to_string(), "unknown"),
+                };
+                println!("memory_bytes: {usage}");
+                println!("memory_source: {source}");
+                let descendants = status
+                    .descendant_count
+                    .map(|n| n.to_string())
+                    .unwrap_or_else(|| "unknown".into());
+                println!("descendant_count: {descendants}");
+                use poimen_protocol::holder::HolderCleanupCapability;
+                let cleanup = match status.cleanup_capability {
+                    Some(HolderCleanupCapability::CgroupV2Delegated) => "cgroup_v2_delegated",
+                    Some(HolderCleanupCapability::ProcessGroupLimited { .. }) => {
+                        "process_group_limited"
+                    }
+                    None => "unknown",
+                };
+                println!("cleanup_capability: {cleanup}");
+                if let Some(h) = status.history {
                     println!("history_lines: {}", h.lines);
                     println!("history_grid_bytes: {}", h.grid_bytes);
                     println!("history_saved_lines: {}", h.saved_lines);
