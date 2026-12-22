@@ -297,7 +297,7 @@ fn forced_fallback_reports_process_group_limited_and_cleans_only_owned_tree() {
     let child2 = wait_for_pid_file(&child2_file, Duration::from_secs(5));
 
     let tel1 = scope1.telemetry(4096);
-    assert!(tel1.rss_bytes > 0);
+    assert!(tel1.rss_bytes.is_some_and(|rss| rss > 0));
     assert_eq!(tel1.cgroup_memory_bytes, None);
     assert!(tel1.descendant_count >= 1);
 

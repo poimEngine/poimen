@@ -959,6 +959,7 @@ dependencies = [
 name = "poimen-holder"
 version = "0.0.0"
 dependencies = [
+ "libc",
  "poimen-domain",
  "poimen-local",
  "poimen-protocol",

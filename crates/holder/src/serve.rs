@@ -576,7 +576,7 @@ fn status(shared: &Shared) -> HolderResponseBody {
             output_offset,
             last_input_seq,
             exit,
-            rss_bytes: Some(tel.rss_bytes),
+            rss_bytes: tel.rss_bytes,
             cgroup_memory_bytes: tel.cgroup_memory_bytes,
             scrollback_bytes: Some(tel.scrollback_bytes),
             descendant_count: Some(tel.descendant_count),
