@@ -13,11 +13,13 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io;
 use std::path::Path;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 pub(crate) mod coordination;
 mod location;
 pub use location::state_db_path;
+
+pub(crate) const BUSY_TIMEOUT: Duration = Duration::from_millis(2500);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RequestOutcome {
@@ -67,6 +69,7 @@ impl Store {
     }
 
     fn initialize(conn: &Connection) -> io::Result<()> {
+        conn.busy_timeout(BUSY_TIMEOUT).map_err(db_err)?;
         let version: u32 = conn
             .pragma_query_value(None, "user_version", |r| r.get(0))
             .map_err(db_err)?;
@@ -75,8 +78,6 @@ impl Store {
                 "unsupported state schema {version}"
             )));
         }
-        conn.busy_timeout(std::time::Duration::from_millis(2500))
-            .map_err(db_err)?;
         conn.execute_batch(
             "PRAGMA journal_mode = WAL;
              PRAGMA synchronous = FULL;
