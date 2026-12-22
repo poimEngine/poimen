@@ -1,0 +1,323 @@
+{
+  "$defs": {
+    "Dependency": {
+      "additionalProperties": false,
+      "properties": {
+        "node_uid": {
+          "format": "uuid",
+          "type": "string"
+        },
+        "requires": {
+          "format": "uuid",
+          "type": "string"
+        },
+        "uid": {
+          "format": "uuid",
+          "type": "string"
+        }
+      },
+      "required": [
+        "uid",
+        "node_uid",
+        "requires"
+      ],
+      "type": "object"
+    },
+    "Node": {
+      "additionalProperties": false,
+      "properties": {
+        "format": {
+          "type": "string"
+        },
+        "name": {
+          "type": "string"
+        },
+        "uid": {
+          "format": "uuid",
+          "type": "string"
+        }
+      },
+      "required": [
+        "uid",
+        "name",
+        "format"
+      ],
+      "type": "object"
+    },
+    "Operation": {
+      "oneOf": [
+        {
+          "additionalProperties": false,
+          "properties": {
+            "continuation": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "method": {
+              "const": "list_resources",
+              "type": "string"
+            },
+            "selector": {
+              "$ref": "#/$defs/Selector"
+            }
+          },
+          "required": [
+            "method",
+            "selector"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "method": {
+              "const": "get_resource",
+              "type": "string"
+            },
+            "uid": {
+              "format": "uuid",
+              "type": "string"
+            },
+            "workspace": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "method",
+            "workspace",
+            "uid"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "cursor": {
+              "type": "string"
+            },
+            "method": {
+              "const": "watch",
+              "type": "string"
+            },
+            "selector": {
+              "$ref": "#/$defs/Selector"
+            },
+            "wait_ms": {
+              "format": "uint32",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "watch_id": {
+              "format": "uuid",
+              "type": "string"
+            }
+          },
+          "required": [
+            "method",
+            "selector",
+            "cursor",
+            "watch_id",
+            "wait_ms"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "method": {
+              "const": "cancel_watch",
+              "type": "string"
+            },
+            "watch_id": {
+              "format": "uuid",
+              "type": "string"
+            },
+            "workspace": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "method",
+            "workspace",
+            "watch_id"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "description": "Submit an immutable graph. Process observations remain internal.",
+          "properties": {
+            "method": {
+              "const": "apply",
+              "type": "string"
+            },
+            "plan": {
+              "$ref": "#/$defs/Plan"
+            },
+            "request_id": {
+              "format": "uuid",
+              "type": "string"
+            },
+            "workspace": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "method",
+            "workspace",
+            "request_id",
+            "plan"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "expected_version": {
+              "format": "uint64",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "method": {
+              "const": "cancel",
+              "type": "string"
+            },
+            "request_id": {
+              "format": "uuid",
+              "type": "string"
+            },
+            "run_uid": {
+              "format": "uuid",
+              "type": "string"
+            },
+            "workspace": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "method",
+            "workspace",
+            "request_id",
+            "run_uid",
+            "expected_version"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "method": {
+              "const": "resolve_pane",
+              "type": "string"
+            },
+            "pane": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "method",
+            "pane"
+          ],
+          "type": "object"
+        }
+      ]
+    },
+    "Plan": {
+      "additionalProperties": false,
+      "properties": {
+        "dependencies": {
+          "items": {
+            "$ref": "#/$defs/Dependency"
+          },
+          "type": "array"
+        },
+        "goal": {
+          "type": "string"
+        },
+        "input_revision": {
+          "type": "string"
+        },
+        "nodes": {
+          "items": {
+            "$ref": "#/$defs/Node"
+          },
+          "type": "array"
+        },
+        "run_uid": {
+          "format": "uuid",
+          "type": "string"
+        },
+        "task_uid": {
+          "format": "uuid",
+          "type": "string"
+        }
+      },
+      "required": [
+        "task_uid",
+        "run_uid",
+        "goal",
+        "input_revision",
+        "nodes",
+        "dependencies"
+      ],
+      "type": "object"
+    },
+    "Selector": {
+      "additionalProperties": false,
+      "properties": {
+        "kind": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "phase": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "target": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "workspace": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "workspace"
+      ],
+      "type": "object"
+    }
+  },
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
+  "properties": {
+    "deadline_ms": {
+      "description": "Absolute CLOCK_MONOTONIC milliseconds on the local host.",
+      "format": "uint64",
+      "minimum": 0,
+      "type": "integer"
+    },
+    "id": {
+      "format": "uint64",
+      "minimum": 0,
+      "type": "integer"
+    },
+    "operation": {
+      "$ref": "#/$defs/Operation"
+    }
+  },
+  "required": [
+    "id",
+    "deadline_ms",
+    "operation"
+  ],
+  "title": "Request",
+  "type": "object"
+}

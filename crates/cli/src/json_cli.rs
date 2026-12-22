@@ -2110,3 +2110,87 @@ pub(crate) fn run_policy(runtime: &Path, args: &[String], compiled: &str) -> Res
         )),
     }
 }
+
+/// Read-only access to the negotiated resource API. Keep large list pages
+/// separate so a pipe does not need to hold the full SQLite view in RAM.
+pub fn run_control(runtime: &Path, args: &[String]) -> Result<(), CliError> {
+    use poimen_sdk::{
+        ControlClient, ControlError,
+        control::{Next, Operation, Reply, Selector},
+    };
+    use std::io::Write;
+    let help = || {
+        usage(
+            "poimen control capabilities | list WORKSPACE | get WORKSPACE UID | watch WORKSPACE CURSOR",
+        )
+    };
+    let workspace = |arg: &str| {
+        arg.parse::<WorkspaceId>()
+            .map(|id| id.to_string())
+            .map_err(|_| help())
+    };
+    let selector = |arg: &str| -> Result<_, CliError> {
+        Ok(Selector {
+            workspace: workspace(arg)?,
+            ..Default::default()
+        })
+    };
+    let op = match args {
+        [cmd] if cmd == "capabilities" => None,
+        [cmd, w] if cmd == "list" => Some(Operation::ListResources {
+            selector: selector(w)?,
+            continuation: None,
+        }),
+        [cmd, w, uid] if cmd == "get" => Some(Operation::GetResource {
+            workspace: workspace(w)?,
+            uid: uid.parse().map_err(|_| help())?,
+        }),
+        [cmd, w, cursor] if cmd == "watch" => Some(Operation::Watch {
+            selector: selector(w)?,
+            cursor: cursor.clone(),
+            watch_id: uuid::Uuid::now_v7(),
+            wait_ms: poimen_protocol::v2::MAX_WAIT_MS,
+        }),
+        _ => return Err(help()),
+    };
+    let map_error = |e: ControlError| {
+        let code = match &e {
+            ControlError::Transport(poimen_sdk::SdkError::Daemon { code, message }) => {
+                return daemon_err(*code, message);
+            }
+            ControlError::Transport(_) => "connection_error",
+            ControlError::UnsupportedVersion { .. } => "unsupported_version",
+            ControlError::MissingCapability(_) => "unsupported_capability",
+            ControlError::InvalidReply => "unexpected_response",
+            ControlError::DeadlineExpired => "deadline_expired",
+            ControlError::Rejected { code, message } => return runtime_err(code, message),
+        };
+        runtime_err(code, e.to_string())
+    };
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let mut client = ControlClient::connect_until(&poimen_daemon::socket_path(runtime), deadline)
+        .map_err(map_error)?;
+    let Some(mut op) = op else {
+        print_json(
+            &json!({"ok":true,"version":client.protocol_version(),"capabilities":client.capabilities()}),
+        );
+        return Ok(());
+    };
+    let mut output = std::io::stdout().lock();
+    loop {
+        let response = client.call_until(op, deadline).map_err(map_error)?;
+        serde_json::to_writer(&mut output, &response)
+            .map_err(|e| runtime_err("output_error", e.to_string()))?;
+        writeln!(output).map_err(|e| runtime_err("output_error", e.to_string()))?;
+        let Reply::Resources { page } = response else {
+            return Ok(());
+        };
+        let Next::Continue(token) = page.next else {
+            return Ok(());
+        };
+        op = Operation::ListResources {
+            selector: selector(&args[1])?,
+            continuation: Some(token),
+        };
+    }
+}

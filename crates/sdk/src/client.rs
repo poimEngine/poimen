@@ -41,10 +41,10 @@ impl SdkError {
 
 /// Authenticated local client for CLI, TUI, desktop apps, and external Rust tools.
 pub struct PoimenClient {
-    stream: Connection,
-    next_id: u64,
+    pub(crate) stream: Connection,
+    pub(crate) next_id: u64,
     negotiated_version: u32,
-    capabilities: Vec<String>,
+    pub(crate) capabilities: Vec<String>,
 }
 
 impl PoimenClient {
@@ -54,6 +54,14 @@ impl PoimenClient {
     }
 
     pub fn connect_until(daemon_sock: &Path, deadline: Instant) -> Result<Self, SdkError> {
+        Self::connect_versions(daemon_sock, deadline, SUPPORTED_VERSIONS)
+    }
+
+    pub(crate) fn connect_versions(
+        daemon_sock: &Path,
+        deadline: Instant,
+        versions: &[u32],
+    ) -> Result<Self, SdkError> {
         let stream = Connection::connect(daemon_sock, deadline).map_err(SdkError::Io)?;
         let mut client = Self {
             stream,
@@ -63,11 +71,11 @@ impl PoimenClient {
         };
         match client.call_until(
             RequestBody::Hello {
-                versions: SUPPORTED_VERSIONS.to_vec(),
+                versions: versions.to_vec(),
             },
             deadline,
         )? {
-            ResponseBody::HelloOk { version } if SUPPORTED_VERSIONS.contains(&version) => {
+            ResponseBody::HelloOk { version } if versions.contains(&version) => {
                 client.negotiated_version = version;
                 Ok(client)
             }

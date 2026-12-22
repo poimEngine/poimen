@@ -1,0 +1,180 @@
+//! Resource operations use a dedicated connection. Legacy daemons negotiate
+//! session v1, where only existing reads can be performed.
+use crate::{PoimenClient, SdkError};
+use poimen_local::deadline::monotonic_ms;
+pub use poimen_protocol::v2::{Dependency, Node, Operation, Plan, Reply, Resource, Selector, Uuid};
+use poimen_protocol::v2::{MAX_DEADLINE_MS, Request, Response, VERSIONS};
+pub use poimen_protocol::watch::{Change, Frame, Next, Page};
+use std::{fmt, path::Path, time::Instant};
+
+#[derive(Debug)]
+pub enum ControlError {
+    Transport(SdkError),
+    UnsupportedVersion {
+        negotiated: u32,
+        method: &'static str,
+    },
+    MissingCapability(&'static str),
+    DeadlineExpired,
+    Rejected {
+        code: String,
+        message: String,
+    },
+    InvalidReply,
+}
+
+impl From<SdkError> for ControlError {
+    fn from(error: SdkError) -> Self {
+        if error.is_timeout() {
+            Self::DeadlineExpired
+        } else {
+            Self::Transport(error)
+        }
+    }
+}
+
+impl fmt::Display for ControlError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Transport(e) => write!(f, "{e}"),
+            Self::UnsupportedVersion { negotiated, method } => {
+                write!(f, "{method} requires v2, negotiated v{negotiated}")
+            }
+            Self::MissingCapability(method) => write!(f, "missing capability {method}"),
+            Self::DeadlineExpired => f.write_str("control deadline expired"),
+            Self::Rejected { code, message } => write!(f, "{code}: {message}"),
+            Self::InvalidReply => f.write_str("unexpected control reply"),
+        }
+    }
+}
+impl std::error::Error for ControlError {}
+
+pub struct ControlClient(PoimenClient);
+
+impl ControlClient {
+    pub fn connect_until(socket: &Path, deadline: Instant) -> Result<Self, ControlError> {
+        Ok(Self(PoimenClient::connect_versions(
+            socket, deadline, VERSIONS,
+        )?))
+    }
+
+    pub fn protocol_version(&self) -> u32 {
+        self.0.protocol_version()
+    }
+    /// Connection-scoped methods advertised by the authenticated daemon.
+    pub fn capabilities(&self) -> &[String] {
+        &self.0.capabilities
+    }
+
+    pub fn supports(&self, method: &str) -> bool {
+        self.0.supports(method)
+    }
+
+    /// Keep a single absolute deadline across handshake, pages and retries.
+    /// After a partial frame or transport timeout, reconnect before reuse.
+    pub fn call_until(
+        &mut self,
+        operation: Operation,
+        deadline: Instant,
+    ) -> Result<Reply, ControlError> {
+        let deadline =
+            deadline.min(Instant::now() + std::time::Duration::from_millis(MAX_DEADLINE_MS));
+        let method = operation.capability();
+        if self.protocol_version() != 2 {
+            if let Operation::ResolvePane { pane } = operation {
+                let target = pane.parse().map_err(|_| ControlError::Rejected {
+                    code: "invalid_request".into(),
+                    message: "invalid pane".into(),
+                })?;
+                let info = self.0.resolve_pane_until(target, deadline)?;
+                let topology = info.topology.ok_or(ControlError::InvalidReply)?;
+                return Ok(Reply::Panel {
+                    pane,
+                    session: info.id.to_string(),
+                    workspace: topology.workspace.to_string(),
+                    tab: topology.tab.to_string(),
+                    machine: topology.machine.to_string(),
+                });
+            }
+            return Err(ControlError::UnsupportedVersion {
+                negotiated: self.protocol_version(),
+                method,
+            });
+        }
+        if !self.supports(method) {
+            return Err(ControlError::MissingCapability(method));
+        }
+        let clock = monotonic_ms().map_err(SdkError::Io)?;
+        let remaining = deadline
+            .saturating_duration_since(Instant::now())
+            .as_millis();
+        if remaining == 0 {
+            return Err(ControlError::DeadlineExpired);
+        }
+        let id = self.0.next_id;
+        self.0.next_id += 1;
+        let req = Request {
+            id,
+            deadline_ms: clock + remaining.min(MAX_DEADLINE_MS as u128) as u64,
+            operation,
+        };
+        let response: Response = self
+            .0
+            .stream
+            .exchange(&req, deadline)
+            .map_err(SdkError::Frame)?;
+        if response.id != id {
+            return Err(ControlError::InvalidReply);
+        }
+        match response.result {
+            Reply::Error { code, .. } if code == "deadline_expired" => {
+                Err(ControlError::DeadlineExpired)
+            }
+            Reply::Error { code, message } => Err(ControlError::Rejected { code, message }),
+            reply if matches_request(&req.operation, &reply) => Ok(reply),
+            _ => Err(ControlError::InvalidReply),
+        }
+    }
+}
+
+fn matches_request(op: &Operation, reply: &Reply) -> bool {
+    match (op, reply) {
+        (Operation::ListResources { selector, .. }, Reply::Resources { page }) => {
+            page.items.iter().all(|r| selector.matches(r))
+        }
+        (Operation::GetResource { workspace, uid }, Reply::Resource { resource }) => {
+            resource.uid == *uid && resource.workspace == *workspace
+        }
+        (Operation::Watch { selector, .. }, Reply::Watched { frame }) => {
+            match frame.as_ref().map(|f| &f.change) {
+                Some(Change::Added { resource } | Change::Modified { resource }) => {
+                    selector.matches(resource)
+                }
+                _ => true,
+            }
+        }
+        (Operation::CancelWatch { .. }, Reply::WatchCancelled { .. }) => true,
+        (Operation::Apply { plan, .. }, Reply::Committed { uid, .. }) => plan.run_uid == *uid,
+        (Operation::Cancel { run_uid, .. }, Reply::Committed { uid, .. }) => run_uid == uid,
+        (
+            Operation::ResolvePane { pane },
+            Reply::Panel {
+                pane: actual,
+                workspace,
+                tab,
+                session,
+                ..
+            },
+        ) => {
+            pane == actual
+                && pane.parse::<crate::PaneId>().is_ok_and(|p| {
+                    p.workspace().to_string() == *workspace
+                        && tab
+                            .parse::<crate::TabId>()
+                            .is_ok_and(|t| t.workspace() == p.workspace())
+                })
+                && session.parse::<crate::SessionId>().is_ok()
+        }
+        _ => false,
+    }
+}

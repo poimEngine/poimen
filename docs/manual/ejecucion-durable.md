@@ -1,6 +1,6 @@
 # Ejecución durable de una tarea local
 
-El escritor del daemon ofrece `ResourceCommand::Execution` para controladores de confianza. La CLI y la TUI conservan sus comandos v1. El modelo registra decisiones y referencias de salida. El controlador que inicia procesos y el que comprueba el contenido de cada artefacto son responsabilidades separadas.
+El escritor del daemon ofrece `ResourceCommand::Execution` para controladores de confianza. El [SDK de control v2](../protocol/schema/README.md) permite al operador local registrar un plan y solicitar una cancelación. Las sesiones de la CLI y la TUI conservan sus comandos v1. El modelo registra decisiones y referencias de salida. El controlador que inicia procesos y el que comprueba el contenido de cada artefacto son responsabilidades separadas.
 
 ## Crear y seguir una ejecución
 

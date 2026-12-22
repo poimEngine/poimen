@@ -1,0 +1,373 @@
+{
+  "apply": {
+    "invalid_request": {
+      "deadline_ms": 800000,
+      "id": 6,
+      "operation": {
+        "method": "apply",
+        "plan": {
+          "dependencies": [],
+          "goal": "Measure the local build",
+          "input_revision": "abc",
+          "nodes": [
+            {
+              "format": "json",
+              "name": "measure",
+              "uid": "01990402-0000-7000-8000-000000000004"
+            }
+          ],
+          "run_uid": "01990402-0000-7000-8000-000000000003",
+          "task_uid": "01990402-0000-7000-8000-000000000002"
+        },
+        "principal": "untrusted",
+        "request_id": "01990402-0000-7000-8000-000000000001",
+        "workspace": "w1"
+      }
+    },
+    "rejection": {
+      "id": 6,
+      "result": {
+        "code": "invalid_request",
+        "message": "invalid_request",
+        "type": "error"
+      }
+    },
+    "request": {
+      "deadline_ms": 800000,
+      "id": 6,
+      "operation": {
+        "method": "apply",
+        "plan": {
+          "dependencies": [],
+          "goal": "Measure the local build",
+          "input_revision": "abc",
+          "nodes": [
+            {
+              "format": "json",
+              "name": "measure",
+              "uid": "01990402-0000-7000-8000-000000000004"
+            }
+          ],
+          "run_uid": "01990402-0000-7000-8000-000000000003",
+          "task_uid": "01990402-0000-7000-8000-000000000002"
+        },
+        "request_id": "01990402-0000-7000-8000-000000000001",
+        "workspace": "w1"
+      }
+    },
+    "response": {
+      "id": 6,
+      "result": {
+        "generation": 1,
+        "resource_version": 1,
+        "type": "committed",
+        "uid": "01990402-0000-7000-8000-000000000003"
+      }
+    }
+  },
+  "cancel": {
+    "invalid_request": {
+      "deadline_ms": 800000,
+      "id": 7,
+      "operation": {
+        "expected_version": 1,
+        "method": "cancel",
+        "principal": "untrusted",
+        "request_id": "01990402-0000-7000-8000-000000000005",
+        "run_uid": "01990402-0000-7000-8000-000000000003",
+        "workspace": "w1"
+      }
+    },
+    "rejection": {
+      "id": 7,
+      "result": {
+        "code": "invalid_request",
+        "message": "invalid_request",
+        "type": "error"
+      }
+    },
+    "request": {
+      "deadline_ms": 800000,
+      "id": 7,
+      "operation": {
+        "expected_version": 1,
+        "method": "cancel",
+        "request_id": "01990402-0000-7000-8000-000000000005",
+        "run_uid": "01990402-0000-7000-8000-000000000003",
+        "workspace": "w1"
+      }
+    },
+    "response": {
+      "id": 7,
+      "result": {
+        "generation": 1,
+        "resource_version": 2,
+        "type": "committed",
+        "uid": "01990402-0000-7000-8000-000000000003"
+      }
+    }
+  },
+  "cancel_watch": {
+    "invalid_request": {
+      "deadline_ms": 800000,
+      "id": 5,
+      "operation": {
+        "method": "cancel_watch",
+        "principal": "untrusted",
+        "watch_id": "01990402-0000-7000-8000-000000000006",
+        "workspace": "w1"
+      }
+    },
+    "rejection": {
+      "id": 5,
+      "result": {
+        "code": "invalid_request",
+        "message": "invalid_request",
+        "type": "error"
+      }
+    },
+    "request": {
+      "deadline_ms": 800000,
+      "id": 5,
+      "operation": {
+        "method": "cancel_watch",
+        "watch_id": "01990402-0000-7000-8000-000000000006",
+        "workspace": "w1"
+      }
+    },
+    "response": {
+      "id": 5,
+      "result": {
+        "found": true,
+        "type": "watch_cancelled"
+      }
+    }
+  },
+  "get_resource": {
+    "invalid_request": {
+      "deadline_ms": 800000,
+      "id": 3,
+      "operation": {
+        "method": "get_resource",
+        "principal": "untrusted",
+        "uid": "01990402-0000-7000-8000-000000000003",
+        "workspace": "w1"
+      }
+    },
+    "rejection": {
+      "id": 3,
+      "result": {
+        "code": "invalid_request",
+        "message": "invalid_request",
+        "type": "error"
+      }
+    },
+    "request": {
+      "deadline_ms": 800000,
+      "id": 3,
+      "operation": {
+        "method": "get_resource",
+        "uid": "01990402-0000-7000-8000-000000000003",
+        "workspace": "w1"
+      }
+    },
+    "response": {
+      "id": 3,
+      "result": {
+        "resource": {
+          "api_version": "v2",
+          "deletion_timestamp": null,
+          "finalizers": [
+            "poimen/execution"
+          ],
+          "generation": 1,
+          "kind": "Run",
+          "name": "Run",
+          "owner_machine": "local",
+          "resource_version": 1,
+          "spec": {
+            "body": {
+              "object": "Run"
+            },
+            "poimen_lifecycle": "v1",
+            "run_uid": "01990402-0000-7000-8000-000000000003",
+            "task_uid": "01990402-0000-7000-8000-000000000002"
+          },
+          "status": {
+            "conditions": [],
+            "observed_generation": 1,
+            "phase": "queued",
+            "reason": "submitted",
+            "updated_at": 1800000000000
+          },
+          "uid": "01990402-0000-7000-8000-000000000003",
+          "workspace": "w1"
+        },
+        "type": "resource"
+      }
+    }
+  },
+  "list_resources": {
+    "invalid_request": {
+      "deadline_ms": 800000,
+      "id": 2,
+      "operation": {
+        "method": "list_resources",
+        "principal": "untrusted",
+        "selector": {
+          "kind": "Run",
+          "workspace": "w1"
+        }
+      }
+    },
+    "rejection": {
+      "id": 2,
+      "result": {
+        "code": "invalid_request",
+        "message": "invalid_request",
+        "type": "error"
+      }
+    },
+    "request": {
+      "deadline_ms": 800000,
+      "id": 2,
+      "operation": {
+        "method": "list_resources",
+        "selector": {
+          "kind": "Run",
+          "workspace": "w1"
+        }
+      }
+    },
+    "response": {
+      "id": 2,
+      "result": {
+        "page": {
+          "items": [],
+          "next": {
+            "watch": "opaque-cursor-A"
+          }
+        },
+        "type": "resources"
+      }
+    }
+  },
+  "resolve_pane": {
+    "invalid_request": {
+      "deadline_ms": 800000,
+      "id": 8,
+      "operation": {
+        "method": "resolve_pane",
+        "pane": "w1:p1",
+        "principal": "untrusted"
+      }
+    },
+    "rejection": {
+      "id": 8,
+      "result": {
+        "code": "invalid_request",
+        "message": "invalid_request",
+        "type": "error"
+      }
+    },
+    "request": {
+      "deadline_ms": 800000,
+      "id": 8,
+      "operation": {
+        "method": "resolve_pane",
+        "pane": "w1:p1"
+      }
+    },
+    "response": {
+      "id": 8,
+      "result": {
+        "machine": "local",
+        "pane": "w1:p1",
+        "session": "s1",
+        "tab": "w1:t1",
+        "type": "panel",
+        "workspace": "w1"
+      }
+    }
+  },
+  "watch": {
+    "invalid_request": {
+      "deadline_ms": 800000,
+      "id": 4,
+      "operation": {
+        "cursor": "opaque-cursor-A",
+        "method": "watch",
+        "principal": "untrusted",
+        "selector": {
+          "kind": "Run",
+          "workspace": "w1"
+        },
+        "wait_ms": 250,
+        "watch_id": "01990402-0000-7000-8000-000000000006"
+      }
+    },
+    "rejection": {
+      "id": 4,
+      "result": {
+        "code": "invalid_request",
+        "message": "invalid_request",
+        "type": "error"
+      }
+    },
+    "request": {
+      "deadline_ms": 800000,
+      "id": 4,
+      "operation": {
+        "cursor": "opaque-cursor-A",
+        "method": "watch",
+        "selector": {
+          "kind": "Run",
+          "workspace": "w1"
+        },
+        "wait_ms": 250,
+        "watch_id": "01990402-0000-7000-8000-000000000006"
+      }
+    },
+    "response": {
+      "id": 4,
+      "result": {
+        "frame": {
+          "change": {
+            "op": "added",
+            "resource": {
+              "api_version": "v2",
+              "deletion_timestamp": null,
+              "finalizers": [
+                "poimen/execution"
+              ],
+              "generation": 1,
+              "kind": "Run",
+              "name": "Run",
+              "owner_machine": "local",
+              "resource_version": 1,
+              "spec": {
+                "body": {
+                  "object": "Run"
+                },
+                "poimen_lifecycle": "v1",
+                "run_uid": "01990402-0000-7000-8000-000000000003",
+                "task_uid": "01990402-0000-7000-8000-000000000002"
+              },
+              "status": {
+                "conditions": [],
+                "observed_generation": 1,
+                "phase": "queued",
+                "reason": "submitted",
+                "updated_at": 1800000000000
+              },
+              "uid": "01990402-0000-7000-8000-000000000003",
+              "workspace": "w1"
+            }
+          },
+          "cursor": "opaque-cursor-B"
+        },
+        "type": "watched"
+      }
+    }
+  }
+}

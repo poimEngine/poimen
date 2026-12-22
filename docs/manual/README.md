@@ -332,6 +332,28 @@ Todos los subcomandos bajo `workspace`, `tab`, `pane` y `agent` siguen un contra
 - **Código `1`:** error en tiempo de ejecución, JSON en `stderr`.
 - **Código `2`:** error de uso (flags inválidos, tecla desconocida, argumentos faltantes).
 
+### Consultar recursos y cambios
+
+Abre una shell con el mismo directorio de ejecución del daemon y sustituye `w1` por un espacio de `poimen workspace list`.
+
+```sh
+poimen control capabilities
+poimen control list w1
+```
+
+La primera orden muestra la versión y los métodos permitidos para esa conexión. La segunda entrega una página JSON por línea. Acumula las páginas hasta encontrar `page.next.watch`. Los recursos representan tareas, ejecuciones, nodos y resultados registrados. Puedes tener paneles activos y una lista de recursos vacía.
+
+Usa el `uid` de una fila con `poimen control get w1 "$uid"`. Para esperar un cambio, copia el cursor de la última página. Con `jq` puedes extraerlo automáticamente.
+
+```sh
+cursor=$(poimen control list w1 | jq -r '.page.next.watch // empty')
+poimen control watch w1 "$cursor"
+```
+
+La espera termina al recibir un cambio o tras un máximo de 15 segundos de observación. Guarda `frame.cursor` después de aplicar el cambio. Ante `frame: null` conserva el cursor anterior. Un latido indica que el lector sigue disponible. Si recibes `cursor_expired`, vuelve a listar. Si recibes `unsupported_version`, el daemon sigue usando el protocolo anterior y las sesiones clásicas continúan disponibles.
+
+Los comandos de `control` son de consulta. El [SDK v2](../protocol/schema/README.md) permite que un operador registre un plan y solicite su cancelación. Registrar el plan lo deja en cola. El [lector de cambios](list-watch.md) describe la recuperación de una vista.
+
 ### Identificar la sesión de un panel
 
 Usa `poimen pane resolve w1:p2` para obtener el ID de la sesión en ejecución, su estado y el espacio, pestaña y máquina del panel. Desde una shell administrada puedes usar `poimen pane resolve --current`. Si has cerrado el panel, la orden devuelve `unknown_pane`. Para descubrir los paneles disponibles, usa `poimen pane list`.

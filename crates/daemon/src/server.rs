@@ -1,6 +1,7 @@
-//! Local protocol v1 server for the per-user daemon.
+//! Local session v1 and resource v2 server for the per-user daemon.
 
 mod capacity;
+mod control;
 mod page;
 mod pressure;
 use page::Page;
@@ -91,6 +92,7 @@ struct Shared {
     registry: Arc<Mutex<Registry>>,
     refresh: std::sync::mpsc::SyncSender<()>,
     identity_ready: Condvar,
+    control: control::Hub,
     store: Mutex<Store>,
     children: Mutex<Vec<std::process::Child>>,
     next_client: AtomicU64,
@@ -156,6 +158,7 @@ pub fn serve_until_with_governor(
         key: Arc::clone(&owned.key),
         cfg,
         identity_ready: Condvar::new(),
+        control: control::Hub::default(),
         registry,
         refresh,
         store: Mutex::new(store),
@@ -289,6 +292,17 @@ fn handle_client(shared: Arc<Shared>, mut conn: UnixStream, client_id: ClientId)
         let req = envelope.request;
         let id = req.id;
         let body = match req.body {
+            RequestBody::Hello { versions } if versions.contains(&2) && authenticated => {
+                control::serve(&shared, &mut conn, sid, id);
+                break;
+            }
+            RequestBody::Hello { versions } if versions.contains(&2) => {
+                greeted = false;
+                err(
+                    ErrorCode::PermissionDenied,
+                    "missing or invalid daemon credential",
+                )
+            }
             RequestBody::Hello { versions } => match negotiate(&versions) {
                 Some(_) if !authenticated => {
                     greeted = false;
@@ -301,10 +315,13 @@ fn handle_client(shared: Arc<Shared>, mut conn: UnixStream, client_id: ClientId)
                     greeted = true;
                     ResponseBody::HelloOk { version }
                 }
-                None => err(
-                    ErrorCode::UnsupportedVersion,
-                    "this daemon speaks version 1",
-                ),
+                None => {
+                    greeted = false;
+                    err(
+                        ErrorCode::UnsupportedVersion,
+                        "this daemon speaks versions 1 and 2",
+                    )
+                }
             },
             _ if !greeted => err(ErrorCode::HandshakeRequired, "send hello first"),
             ref request if !allowed_for_peer(&shared, sid, request) => err(
@@ -1177,58 +1194,26 @@ fn handle_list_agents(shared: &Shared, workspace: Option<WorkspaceId>) -> Respon
 /// Resolve scope from the kernel session, never from client-provided environment
 /// variables. External clients of the same authenticated owner can manage panes.
 fn allowed_for_peer(shared: &Shared, sid: u32, request: &RequestBody) -> bool {
-    // The PTY may connect just before spawn_holder returns its child PID.
-    // Wait outside the registry lock for publication of the identity. Never
-    // promote an unclassified sender to operator during that window.
-    let deadline = std::time::Instant::now() + Duration::from_secs(5);
-    let mut reg = lock(&shared.registry);
-    let pane = loop {
-        if let Some(entry) = reg
-            .sessions
-            .values()
-            .rev()
-            .find(|e| e.child_pid == Some(sid))
-        {
-            let Some(topo) = entry.topology.as_ref() else {
-                return false;
-            };
-            if entry.session.state().is_final() {
-                return false;
-            }
-            break topo.pane;
-        }
-        let starting = reg
-            .sessions
-            .values()
-            .any(|e| e.child_pid.is_none() && !e.session.state().is_final());
-        if !starting
-            || !matches!(
-                request,
-                RequestBody::SendMessage { .. }
-                    | RequestBody::ReadMessages { .. }
-                    | RequestBody::ReadMessagesAfter { .. }
-                    | RequestBody::AckMessage { .. }
-                    | RequestBody::RegisterWait { .. }
-                    | RequestBody::ResolveWait { .. }
-                    | RequestBody::CancelWait { .. }
-                    | RequestBody::ListWaits { .. }
-                    | RequestBody::GrantAccess { .. }
-                    | RequestBody::RevokeAccess { .. }
-                    | RequestBody::RegisterAgent { .. }
-            )
-        {
-            return true;
-        }
-        let remaining = deadline.saturating_duration_since(std::time::Instant::now());
-        if remaining.is_zero() {
-            return false;
-        }
-        (reg, _) = shared
-            .identity_ready
-            .wait_timeout(reg, remaining)
-            .unwrap_or_else(|e| e.into_inner());
+    let wait = matches!(
+        request,
+        RequestBody::SendMessage { .. }
+            | RequestBody::ReadMessages { .. }
+            | RequestBody::ReadMessagesAfter { .. }
+            | RequestBody::AckMessage { .. }
+            | RequestBody::RegisterWait { .. }
+            | RequestBody::ResolveWait { .. }
+            | RequestBody::CancelWait { .. }
+            | RequestBody::ListWaits { .. }
+            | RequestBody::GrantAccess { .. }
+            | RequestBody::RevokeAccess { .. }
+            | RequestBody::ResolvePane { .. }
+            | RequestBody::RegisterAgent { .. }
+    );
+    let pane = match peer_pane(shared, sid, wait) {
+        Ok(Some(pane)) => pane,
+        Ok(None) => return true,
+        Err(()) => return false,
     };
-    drop(reg);
     allowed_for_pane(pane, request, |id| {
         lock(&shared.store)
             .get_wait(id)
@@ -1236,6 +1221,45 @@ fn allowed_for_peer(shared: &Shared, sid: u32, request: &RequestBody) -> bool {
             .flatten()
             .map(|wait| wait.waiter)
     })
+}
+
+fn peer_pane(shared: &Shared, sid: u32, wait_for_identity: bool) -> Result<Option<PaneId>, ()> {
+    // The PTY may connect just before spawn_holder returns its child PID.
+    // Wait outside the registry lock for publication of the identity. Never
+    // promote an unclassified sender to operator during that window.
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    let mut reg = lock(&shared.registry);
+    loop {
+        if let Some(entry) = reg
+            .sessions
+            .values()
+            .rev()
+            .find(|e| e.child_pid == Some(sid))
+        {
+            let Some(topo) = entry.topology.as_ref() else {
+                return Err(());
+            };
+            if entry.session.state().is_final() {
+                return Err(());
+            }
+            return Ok(Some(topo.pane));
+        }
+        let starting = reg
+            .sessions
+            .values()
+            .any(|e| e.child_pid.is_none() && !e.session.state().is_final());
+        if !starting || !wait_for_identity {
+            return Ok(None);
+        }
+        let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+        if remaining.is_zero() {
+            return Err(());
+        }
+        (reg, _) = shared
+            .identity_ready
+            .wait_timeout(reg, remaining)
+            .unwrap_or_else(|e| e.into_inner());
+    }
 }
 
 fn allowed_for_pane(

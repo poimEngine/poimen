@@ -48,10 +48,30 @@ impl Store {
         command: ResourceCommand,
         notify: Option<&MachineId>,
     ) -> Result<Receipt, ResourceError> {
+        self.commit_checked(actor, request_id, authority, command, notify, || true)
+    }
+
+    /// Check the local RPC's absolute deadline after acquiring the writer and
+    /// after staging. Dropping the transaction also rolls back the receipt.
+    pub(crate) fn commit_checked(
+        &mut self,
+        actor: &str,
+        request_id: Uuid,
+        authority: &MachineId,
+        command: ResourceCommand,
+        notify: Option<&MachineId>,
+        live: impl Fn() -> bool,
+    ) -> Result<Receipt, ResourceError> {
         let tx = self
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        if !live() {
+            return Err(ResourceError::DeadlineExpired);
+        }
         let receipt = stage(&tx, actor, request_id, authority, command, notify)?;
+        if !live() {
+            return Err(ResourceError::DeadlineExpired);
+        }
         tx.commit()?;
         Ok(receipt)
     }
@@ -173,6 +193,42 @@ fn stage(
 mod tests {
     use super::*;
     use std::{fs, process::Command};
+
+    #[test]
+    fn expired_after_staging_rolls_back_rows_and_receipts() {
+        let root = std::env::temp_dir().join(format!("expiry-{}", Uuid::now_v7()));
+        std::fs::create_dir(&root).unwrap();
+        let mut store = Store::open(&root).unwrap();
+        let active = std::cell::Cell::new(true);
+        let uid = Uuid::now_v7();
+        let request = Uuid::now_v7();
+        let new = |name: &str| ResourceCommand::Create {
+            uid,
+            kind: "Task".into(),
+            workspace: "w1".into(),
+            name: name.into(),
+            spec: Spec::new(),
+        };
+        let err = store
+            .commit_checked(
+                "operator",
+                request,
+                &MachineId::local(),
+                new("before"),
+                None,
+                || active.replace(false),
+            )
+            .unwrap_err();
+        assert_eq!(err.code(), "deadline_expired");
+        assert_eq!(store.resource(uid).unwrap_err().code(), "not_found");
+        let applied = store
+            .commit_resource("operator", request, &MachineId::local(), new("after"), None)
+            .unwrap();
+        assert_eq!(applied.seq, 1);
+        assert_eq!(store.resource(uid).unwrap().name, "after");
+        drop(store);
+        std::fs::remove_dir_all(root).unwrap();
+    }
 
     #[test]
     fn crash_before_commit_leaves_no_effect_or_sequence_gap() {
