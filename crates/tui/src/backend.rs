@@ -771,6 +771,15 @@ fn focus_session_anywhere(
     }
 }
 
+fn catalog_command(
+    root: &Path,
+    args: &[String],
+    review: poimen_config::catalog::Review<'_>,
+) -> Result<poimen_config::catalog::Report, String> {
+    let cwd = std::env::current_dir().map_err(|e| e.to_string())?;
+    poimen_config::catalog::run(root, &cwd, args, review)
+}
+
 fn detect_project_config() -> Option<PathBuf> {
     let p = std::env::current_dir()
         .ok()?
@@ -828,7 +837,7 @@ fn sync_selected_to_focused(state: &mut ViewState) {
 /// Neo-tree Workspace explorer, live Agents panel, LazyVim leader/command palette, and clickable mouse support.
 pub fn run_tui(runtime_dir: &Path, poimen_exe: &Path, ascii_only: bool) -> Result<(), String> {
     let runtime_dir = PathBuf::from(runtime_dir);
-    let (cfg_root, project_cfg, euid, mut current_cfg, startup_cfg_err) = load_initial_config();
+    let (cfg_root, mut project_cfg, euid, mut current_cfg, startup_cfg_err) = load_initial_config();
     let initial_cfg = current_cfg
         .as_ref()
         .map(|c| c.get().config.clone())
@@ -885,6 +894,8 @@ pub fn run_tui(runtime_dir: &Path, poimen_exe: &Path, ascii_only: bool) -> Resul
         change_groups: Vec::new(),
         selected_diff_lines: Vec::new(),
         machine_rows: Vec::new(),
+        catalog_lines: Vec::new(),
+        catalog_pending: None,
         pattern_rows: Vec::new(),
     };
     refresh_roles_and_skills_rows(&mut state, &initial_cfg, cfg_root.as_deref());
@@ -1158,7 +1169,44 @@ pub fn run_tui(runtime_dir: &Path, poimen_exe: &Path, ascii_only: bool) -> Resul
                             .map(|c| c.get().config.clone())
                             .unwrap_or_default();
                         match key.code {
+                            KeyCode::Char('y') if state.overlay == OverlayMode::Catalog => {
+                                if let Some((args, receipt)) = state.catalog_pending.take()
+                                    && let Some(root) = cfg_root.as_deref()
+                                {
+                                    match catalog_command(
+                                        root,
+                                        &args,
+                                        poimen_config::catalog::Review::Accept(&receipt),
+                                    ) {
+                                        Ok(report) => {
+                                            project_cfg = detect_project_config();
+                                            reload_config_quiet(
+                                                &mut state,
+                                                &mut current_cfg,
+                                                &mut router,
+                                                &mut guard,
+                                                root,
+                                                project_cfg.as_deref(),
+                                                euid,
+                                            );
+                                            state.status_message = Some(format!(
+                                                "Catalog saved ({})",
+                                                report.imported.join(", ")
+                                            ));
+                                            state.overlay = OverlayMode::None;
+                                            router.focus = FocusMode::Pty;
+                                        }
+                                        Err(e) => {
+                                            state.catalog_lines = vec![e];
+                                            state.overlay_selected = 0;
+                                        }
+                                    }
+                                }
+                                None
+                            }
                             KeyCode::Esc | KeyCode::Char('q') => {
+                                state.catalog_pending = None;
+                                state.catalog_lines.clear();
                                 state.overlay = OverlayMode::None;
                                 router.focus = FocusMode::Pty;
                                 None
@@ -1365,6 +1413,7 @@ pub fn run_tui(runtime_dir: &Path, poimen_exe: &Path, ascii_only: bool) -> Resul
                                         &active_cfg,
                                         cfg_root.as_deref(),
                                         &role_name,
+                                        BTreeMap::new(),
                                         None,
                                     );
                                 }
@@ -1709,6 +1758,7 @@ pub fn run_tui(runtime_dir: &Path, poimen_exe: &Path, ascii_only: bool) -> Resul
                                             &active_cfg,
                                             cfg_root.as_deref(),
                                             &role_name,
+                                            BTreeMap::new(),
                                             None,
                                         );
                                         needs_draw = true;
@@ -1856,6 +1906,41 @@ pub fn run_tui(runtime_dir: &Path, poimen_exe: &Path, ascii_only: bool) -> Resul
                         Ok(PaletteCommand::OpenChangesOverlay) => Action::OpenChangesOverlay,
                         Ok(PaletteCommand::OpenTasksOverlay) => Action::OpenTasksOverlay,
                         Ok(PaletteCommand::OpenMachinesOverlay) => Action::OpenMachinesOverlay,
+                        Ok(PaletteCommand::Catalog(args)) => {
+                            state.catalog_pending = None;
+                            state.overlay = OverlayMode::Catalog;
+                            state.overlay_selected = 0;
+                            let result = cfg_root
+                                .as_deref()
+                                .ok_or_else(|| "missing config root".to_string())
+                                .and_then(|root| {
+                                    catalog_command(
+                                        root,
+                                        &args,
+                                        poimen_config::catalog::Review::Preview,
+                                    )
+                                });
+                            let rows = match result {
+                                Ok(report) => {
+                                    state.catalog_pending =
+                                        report.receipt.map(|receipt| (args, receipt));
+                                    report.lines
+                                }
+                                Err(e) => vec![e],
+                            };
+                            state.catalog_lines = rows
+                                .iter()
+                                .flat_map(|row| row.lines())
+                                .flat_map(|line| {
+                                    let safe: Vec<_> =
+                                        line.chars().filter(|c| !c.is_control()).collect();
+                                    safe.chunks(54)
+                                        .map(|part| part.iter().collect::<String>())
+                                        .collect::<Vec<_>>()
+                                })
+                                .collect();
+                            Action::None
+                        }
                         Ok(PaletteCommand::OpenPatternsOverlay) => Action::OpenPatternsOverlay,
                         Ok(PaletteCommand::RunPattern { name, task }) => {
                             run_pattern_in_tui(
@@ -1906,7 +1991,11 @@ pub fn run_tui(runtime_dir: &Path, poimen_exe: &Path, ascii_only: bool) -> Resul
                             }
                             Action::None
                         }
-                        Ok(PaletteCommand::SpawnRole { role, task }) => {
+                        Ok(PaletteCommand::SpawnRole {
+                            role,
+                            task,
+                            choices,
+                        }) => {
                             spawn_role_in_tui(
                                 &mut daemon,
                                 &runtime_dir,
@@ -1916,6 +2005,7 @@ pub fn run_tui(runtime_dir: &Path, poimen_exe: &Path, ascii_only: bool) -> Resul
                                 &active_cfg,
                                 cfg_root.as_deref(),
                                 &role,
+                                choices,
                                 task.as_deref(),
                             );
                             Action::None
@@ -1927,6 +2017,11 @@ pub fn run_tui(runtime_dir: &Path, poimen_exe: &Path, ascii_only: bool) -> Resul
                         }) => {
                             if let Err(msg) = validate_slug(&name) {
                                 state.status_message = Some(msg);
+                            } else if let Some(unknown) = skills
+                                .iter()
+                                .find(|s| !state.skill_rows.iter().any(|row| &row.name == *s))
+                            {
+                                state.status_message = Some(format!("unknown skill {unknown:?}"));
                             } else if !active_cfg.vendors.contains_key(&vendor) {
                                 state.status_message = Some(format!("unknown vendor {vendor:?}"));
                             } else if let Some(ref root_path) = cfg_root {
@@ -1973,7 +2068,9 @@ pub fn run_tui(runtime_dir: &Path, poimen_exe: &Path, ascii_only: bool) -> Resul
                         }
                         Ok(PaletteCommand::RoleAddSkill { role, skill }) => {
                             if let Some(ref root_path) = cfg_root {
-                                if let Some(spec) = active_cfg.roles.get(&role) {
+                                if !state.skill_rows.iter().any(|row| row.name == skill) {
+                                    state.status_message = Some(format!("unknown skill {skill:?}"));
+                                } else if let Some(spec) = active_cfg.roles.get(&role) {
                                     match mutate_role_skill_in_toml(
                                         &user_file(root_path),
                                         spec,
@@ -3021,6 +3118,7 @@ fn run_pattern_in_tui(
             cfg,
             cfg_root,
             &step.role,
+            BTreeMap::new(),
             step_task.as_deref(),
         ) {
             roster.push(info);
@@ -3241,6 +3339,7 @@ fn spawn_role_in_tui(
     cfg: &Config,
     cfg_root: Option<&Path>,
     role_name: &str,
+    choices: BTreeMap<String, bool>,
     task: Option<&str>,
 ) -> Option<(String, String, WorkspaceId, PaneId, Option<PathBuf>)> {
     let Some(role) = cfg.roles.get(role_name) else {
@@ -3275,7 +3374,7 @@ fn spawn_role_in_tui(
         };
 
     let plan = match poimen_daemon::adapters::Plan::check(cfg, role, &vendor_name, note.is_some()) {
-        Ok(plan) => plan,
+        Ok(plan) => plan.with_skills(choices),
         Err(e) => {
             state.status_message = Some(e);
             return None;

@@ -158,6 +158,8 @@ fn renders_wireguard_machines_and_patterns_modals_at_80x24_and_140x40() {
                 is_local: false,
             },
         ],
+        catalog_lines: Vec::new(),
+        catalog_pending: None,
         pattern_rows: builtin_patterns().values().cloned().collect(),
     };
 

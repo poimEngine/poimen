@@ -1,5 +1,6 @@
 //! Versioned TOML configuration and safe resolution of user and project settings.
 
+pub mod catalog;
 pub mod limits;
 mod load;
 mod lua;

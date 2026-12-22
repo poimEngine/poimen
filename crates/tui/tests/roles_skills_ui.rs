@@ -126,6 +126,8 @@ fn sample_overlay_state(overlay: OverlayMode, ascii_only: bool) -> ViewState {
         change_groups: Vec::new(),
         selected_diff_lines: Vec::new(),
         machine_rows: Vec::new(),
+        catalog_lines: Vec::new(),
+        catalog_pending: None,
         pattern_rows: Vec::new(),
     }
 }
@@ -155,9 +157,14 @@ fn parses_lazyvim_role_skill_spawn_and_sigquit_commands() {
     assert_eq!(
         parse_command(":spawn coder Fix the login bug").unwrap(),
         PaletteCommand::SpawnRole {
+            choices: Default::default(),
             role: "coder".into(),
             task: Some("Fix the login bug".into()),
         }
+    );
+    assert!(
+        matches!(parse_command(":spawn coder --skill debug --no-skill write-tests Fix it").unwrap(),
+        PaletteCommand::SpawnRole{choices,task:Some(task),..} if choices["debug"] && !choices["write-tests"] && task=="Fix it")
     );
     assert_eq!(
         parse_command("role list").unwrap(),

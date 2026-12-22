@@ -10,6 +10,8 @@ flowchart LR
     checks -->|json| review
 ```
 
+También puedes usar un [patrón del catálogo](../manual/catalogos.md) con `pattern plan @tests-first` o `pattern start @tests-first`. La referencia se resuelve en el cliente y se envía el mismo documento v1.
+
 ## Contrato de intercambio
 
 JSON UTF-8 de hasta 1 MiB. La versión es el entero `1`. Se rechazan versiones y campos desconocidos. La biblioteca Rust ofrece `Flow::from_json` y `Flow::to_json`. Ambas operaciones validan el documento. Si se usa otro deserializador, llama a `Flow::validate` antes de compilar o guardar.

@@ -39,6 +39,7 @@ pub enum OverlayMode {
     Tasks,
     Machines,
     Patterns,
+    Catalog,
     Help,
 }
 
@@ -152,6 +153,8 @@ pub struct ViewState {
     pub machine_rows: Vec<MachineOverlayRow>,
     /// Built-in + custom multi-role Patterns for `OverlayMode::Patterns` (`11 §8`).
     pub pattern_rows: Vec<PatternSpec>,
+    pub catalog_lines: Vec<String>,
+    pub catalog_pending: Option<(Vec<String>, String)>,
 }
 
 const HELP_ROWS: &[&str] = &[
@@ -165,6 +168,7 @@ const HELP_ROWS: &[&str] = &[
     "  Space r s/n/l  Roles | Space s n/a/l Skills | Space g d Diff | Space l Tasks",
     "  Space m        WireGuard Remote Machines (:hosts) — private VPN IPs only",
     "  Space p        Multi-Role Patterns (:patterns / :pattern run <name> [task])",
+    "  :catalog list | show KIND NAME | import | copy | assign | export",
     "Command Palette (:):",
     "  :spawn <role> | :role new | :skill new | :diff | :commit <msg> | :tasks",
     "  :hosts | :pattern run feature-flow <task> | :ws new | :tabnew | :rename | :q",
@@ -198,6 +202,7 @@ impl ViewState {
             OverlayMode::Tasks => self.sessions.len(),
             OverlayMode::Changes => self.change_groups.iter().map(|g| g.items.len()).sum(),
             OverlayMode::Patterns => self.pattern_rows.len(),
+            OverlayMode::Catalog => self.catalog_lines.len(),
             OverlayMode::Machines => self.machine_rows.len(),
             OverlayMode::Help => HELP_ROWS.len(),
             OverlayMode::None => 0,
@@ -1679,6 +1684,10 @@ fn render_modal_overlay(
             " Multi-Role Patterns ({}) — Enter/click [Run] | Esc close ",
             state.pattern_rows.len()
         ),
+        OverlayMode::Catalog if state.catalog_pending.is_some() => {
+            " Catalog review | y save | Esc cancel ".into()
+        }
+        OverlayMode::Catalog => " Catalog | j/k scroll | Esc close ".into(),
         OverlayMode::Help => " Poimen Help & Shortcuts (?) — Esc close ".to_string(),
         OverlayMode::None => return,
     };
@@ -1898,6 +1907,15 @@ fn render_modal_overlay(
         OverlayMode::Patterns => {
             render_patterns_modal_body(frame, body_area, state, palette, ascii, regions);
             return;
+        }
+        OverlayMode::Catalog => {
+            for (_, _, row) in visible_rows(
+                &state.catalog_lines,
+                state.overlay_selected,
+                body_area.height,
+            ) {
+                lines.push(Line::from(row.as_str()));
+            }
         }
         OverlayMode::Help => {
             for (_, _, &row) in visible_rows(HELP_ROWS, state.overlay_selected, body_area.height) {

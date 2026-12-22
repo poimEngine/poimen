@@ -10,7 +10,7 @@ use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsE
 use std::path::{Path, PathBuf};
 
 /// Configuration files are small; anything bigger is a mistake or an attack.
-const MAX_FILE_BYTES: u64 = 64 * 1024;
+pub(crate) const MAX_FILE_BYTES: u64 = 64 * 1024;
 
 fn err(path: &Path, message: impl Into<String>) -> ConfigError {
     ConfigError {
@@ -126,7 +126,7 @@ fn not_found(e: &std::io::Error) -> bool {
 
 /// Read optional user TOML and optional user `init.lua`, both enforcing strict private ownership.
 #[allow(clippy::type_complexity)]
-fn read_user_files(
+pub(crate) fn read_user_files(
     root: &Path,
     euid: u32,
 ) -> Result<(Option<(String, String)>, Option<(String, String)>), ConfigError> {
@@ -244,7 +244,7 @@ fn read_text(path: &Path, owner: Option<u32>) -> Result<String, ConfigError> {
 
 /// The project file may be changed by anyone who can edit the repository, so it can only tighten limits.
 /// It must be a regular file, not a link, and small.
-fn read_project(file: &Path) -> Result<Option<(String, String)>, ConfigError> {
+pub(crate) fn read_project(file: &Path) -> Result<Option<(String, String)>, ConfigError> {
     if let Some(dir) = file.parent()
         && dir.file_name() == Some(OsStr::new(".poimen"))
         && fs::symlink_metadata(dir).is_ok_and(|m| m.is_symlink())

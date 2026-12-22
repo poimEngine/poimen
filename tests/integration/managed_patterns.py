@@ -158,6 +158,37 @@ class Managed(unittest.TestCase):
         self.assertEqual(json.loads(value["payload"])["inputs"],["code","tests"])
         self.assertEqual(self.rows("SELECT count(*) FROM session_attempts WHERE state='released'"),[(4,)])
 
+    def test_catalog_replacement_preserves_active_attempt(self):
+        def apply(*args):
+            review=self.cli("catalog",*args)
+            self.assertEqual(review["status"],"waiting")
+            saved=self.cli("catalog",*args,"--accept",review["receipt"])
+            self.assertEqual(saved["status"],"saved")
+
+        apply("import","pattern","team",str(FLOW))
+        self.assertFalse(self.rows("SELECT 1 FROM session_attempts"))
+        self.cli("pattern","start","@team","--workspace","w1","--revision","abc",
+                 "--request-id",RID,"--","Review")
+        sql="SELECT attempt_uid,child_pid FROM session_attempts WHERE state='running'"
+        self.until(lambda:(self.home/"plan.json").exists() and len(self.rows(sql))==1)
+        identity=self.rows(sql)
+        directory=json.loads((self.home/"plan.json").read_text())["directory"]
+        bundle=next((self.home/"run").rglob(directory))
+        def frozen():
+            return {f.name:f.read_bytes() for f in bundle.rglob("*") if f.is_file()}
+        before=frozen()
+        self.assertIn("FLOW.json",before)
+        self.assertIn("delivery.json",before)
+        apply("copy","pattern","tests-first","team")
+        apply("copy","skill","debug","plan-tasks")
+        self.assertEqual(self.rows(sql),identity)
+        self.assertEqual(frozen(),before)
+        self.assertEqual(self.rows("SELECT count(*) FROM session_attempts"),[(1,)])
+        self.touch("plan.go")
+        self.until(lambda:(self.home/"plan.sent").exists())
+        self.cli("pattern","cancel","w1",RID)
+        self.until(lambda:self.phase()=="cancelled")
+
     def test_interrupt_first_child_before_it_submits(self):
         self.launch()
         # The provider can be visible before the daemon confirms its PID.
