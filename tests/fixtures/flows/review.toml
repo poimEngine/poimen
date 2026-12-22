@@ -1,0 +1,45 @@
+version = 1
+coordinator = "plan"
+
+[[nodes]]
+id = "plan"
+role = "brain"
+output = "json"
+
+[[nodes]]
+id = "patch"
+role = "coder"
+inputs = [{name = "spec", format = "json"}]
+output = "text"
+
+[[nodes]]
+id = "checks"
+role = "tester"
+inputs = [{name = "spec", format = "json"}]
+output = "json"
+
+[[nodes]]
+id = "review"
+role = "reviewer"
+inputs = [{name = "code", format = "text"}, {name = "tests", format = "json"}]
+output = "json"
+
+[[edges]]
+from = "plan"
+to = "patch"
+input = "spec"
+
+[[edges]]
+from = "plan"
+to = "checks"
+input = "spec"
+
+[[edges]]
+from = "patch"
+to = "review"
+input = "code"
+
+[[edges]]
+from = "checks"
+to = "review"
+input = "tests"

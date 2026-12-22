@@ -66,7 +66,7 @@ COMMANDS:
   skill <list|show|create|attach|global|disable|reset|explain>
                                Manage 3-tier agent skills (project > user > built-in)
   machine <list>               List local and configured private WireGuard machines
-  pattern <list|show|run>      List, inspect, and launch multi-role delegation patterns
+  pattern <list|show|plan|run> Inspect flows, preview typed plans, or launch classic patterns
   spawn <ROLE> [TASK...] [--vendor <ID>] [--no-worktree] [--no-prompt-paste]
                                Launch a role with private skills. Use --vendor simulator for offline use
   config <init|path|show|check|explain>
@@ -244,6 +244,9 @@ where
         "role" => roles_cli::run_role(&rest),
         "skill" => roles_cli::run_skill(&rest),
         "machine" => roles_cli::run_machine(&rest),
+        "pattern" if rest.first().is_some_and(|s| s == "plan") => {
+            roles_cli::plan_pattern(&rest[1..])
+        }
         "pattern" => {
             let (runtime, rest) =
                 extract_runtime_dir(runtime_override, rest).map_err(|m| CliError::Usage {
