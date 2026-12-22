@@ -225,6 +225,14 @@ pub fn resolve_with_lua(
                 "project files cannot disable multiline paste confirmation".into(),
             ));
         }
+        for name in p.patterns.keys() {
+            if config.patterns.contains_key(name) {
+                return Err(err(
+                    &format!("patterns.{name}"),
+                    "project patterns must use a new name".into(),
+                ));
+            }
+        }
         // Contract 11 §7 safety: project files may restrict role permissions, never widen them.
         for (role_name, pr) in &p.roles {
             let previous = config.roles.get(role_name);
@@ -243,6 +251,27 @@ pub fn resolve_with_lua(
                 ));
             }
             if let Some(existing) = config.roles.get(role_name) {
+                if existing.worktree && pr.worktree == Some(false) {
+                    return Err(err(
+                        &format!("roles.{role_name}.worktree"),
+                        "project files cannot disable an existing worktree requirement".into(),
+                    ));
+                }
+                if pr.prompt.is_some() && pr.prompt != existing.prompt {
+                    return Err(err(
+                        &format!("roles.{role_name}.prompt"),
+                        "set instructions for an existing role in user settings".into(),
+                    ));
+                }
+                if existing.must_differ_from.is_some()
+                    && pr.must_differ_from.is_some()
+                    && pr.must_differ_from != existing.must_differ_from
+                {
+                    return Err(err(
+                        &format!("roles.{role_name}.must_differ_from"),
+                        "project files cannot change the existing review target".into(),
+                    ));
+                }
                 if let Some(req) = &pr.required_capabilities
                     && existing
                         .required_capabilities

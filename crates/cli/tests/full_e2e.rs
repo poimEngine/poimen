@@ -2114,3 +2114,67 @@ fn spawn_reports_a_git_failure_before_creating_an_agent_tab() {
     drop(daemon);
     fs::remove_dir_all(root).unwrap();
 }
+
+#[test]
+fn project_role_edits_preserve_user_instructions_and_reject_partial_imports() {
+    let root = temp_dir("role-file");
+    let runtime = root.join("run");
+    let repo = root.join("project");
+    let project = repo.join(".poimen/config.toml");
+    write_private(
+        &project,
+        "schema_version = 1\n[roles.coder]\nskills = ['debug']\n",
+    );
+    write_private(
+        &root.join("poimen/init.lua"),
+        r#"return {roles={coder={prompt="private instructions"}}}"#,
+    );
+    let cli = |args: &[&str]| run_poimen(&runtime, &root, &repo, "/usr/bin:/bin", args);
+    let out = cli(&["role", "add-skill", "coder", "write-tests", "--project"]);
+    assert!(out.status.success(), "{out:?}");
+    let saved = fs::read_to_string(&project).unwrap();
+    assert!(saved.contains("write-tests") && saved.contains("debug"));
+    assert!(
+        !saved.contains("prompt")
+            && !saved.contains("private instructions")
+            && !saved.contains("worktree")
+    );
+    let file = root.join("team.toml");
+    write_private(
+        &file,
+        "schema_version=1\n[roles.aaa]\nvendor='simulator'\n[roles.coder]\nworktree=false\n",
+    );
+    for args in [
+        vec!["role", "import", file.to_str().unwrap(), "--project"],
+        vec![
+            "role",
+            "create",
+            "coder",
+            "--worktree",
+            "--prompt",
+            "new",
+            "--project",
+        ],
+    ] {
+        let out = cli(&args);
+        assert!(!out.status.success(), "{out:?}");
+        assert!(
+            String::from_utf8_lossy(&out.stderr).contains("roles.coder."),
+            "{out:?}"
+        );
+        assert_eq!(fs::read_to_string(&project).unwrap(), saved);
+    }
+    let out = cli(&[
+        "role",
+        "create",
+        "local",
+        "--vendor",
+        "simulator",
+        "--prompt",
+        "test",
+        "--project",
+    ]);
+    assert!(out.status.success(), "{out:?}");
+    assert!(cli(&["config", "check"]).status.success());
+    fs::remove_dir_all(root).unwrap();
+}
