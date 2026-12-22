@@ -291,34 +291,14 @@ pub fn grant_holder_access(
     grant_id: &str,
     role: HolderRole,
 ) -> io::Result<()> {
-    let (mut stream, _) = connect_and_hello(session_dir, session)?;
-    write_request(
-        &mut stream,
-        &HolderRequest {
-            id: 2,
-            body: HolderRequestBody::GrantAccess {
-                grant_id: grant_id.to_owned(),
-                role,
-            },
+    let (stream, _) = connect_and_hello(session_dir, session)?;
+    access_call(
+        stream,
+        HolderRequestBody::GrantAccess {
+            grant_id: grant_id.to_owned(),
+            role,
         },
     )
-    .map_err(frame_to_io)?;
-    match read_frame::<_, HolderResponse>(&mut stream).map_err(frame_to_io)? {
-        HolderResponse {
-            body: HolderResponseBody::Done,
-            ..
-        } => Ok(()),
-        HolderResponse {
-            body: HolderResponseBody::Error { code, message },
-            ..
-        } => Err(io::Error::other(format!(
-            "holder grant_access error ({code:?}): {message}"
-        ))),
-        other => Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            format!("unexpected grant_access response: {other:?}"),
-        )),
-    }
 }
 
 pub fn revoke_holder_access(
@@ -326,31 +306,55 @@ pub fn revoke_holder_access(
     session: SessionId,
     grant_id: &str,
 ) -> io::Result<()> {
-    let (mut stream, _) = connect_and_hello(session_dir, session)?;
-    write_request(
-        &mut stream,
-        &HolderRequest {
-            id: 2,
-            body: HolderRequestBody::RevokeAccess {
-                grant_id: grant_id.to_owned(),
-            },
+    let (stream, _) = connect_and_hello(session_dir, session)?;
+    access_call(
+        stream,
+        HolderRequestBody::RevokeAccess {
+            grant_id: grant_id.to_owned(),
         },
     )
-    .map_err(frame_to_io)?;
-    match read_frame::<_, HolderResponse>(&mut stream).map_err(frame_to_io)? {
-        HolderResponse {
-            body: HolderResponseBody::Done,
-            ..
-        } => Ok(()),
-        HolderResponse {
-            body: HolderResponseBody::Error { code, message },
-            ..
-        } => Err(io::Error::other(format!(
-            "holder revoke_access error ({code:?}): {message}"
-        ))),
-        other => Err(io::Error::new(
+}
+
+pub(crate) fn retry_withdrawal(
+    dir: &Path,
+    session: SessionId,
+    grant: &str,
+    holder: &Process,
+    child: u32,
+) -> io::Result<()> {
+    let (stream, pid) = hello_with_timeout(dir, session, Duration::from_millis(100))?;
+    holder.verify(poimen_local::peer_pid(
+        &stream,
+        poimen_local::current_uid(),
+    )?)?;
+    if pid != child {
+        return Err(io::Error::other("holder child changed"));
+    }
+    access_call(
+        stream,
+        HolderRequestBody::RevokeAccess {
+            grant_id: grant.into(),
+        },
+    )
+}
+
+fn access_call(mut stream: UnixStream, body: HolderRequestBody) -> io::Result<()> {
+    write_request(&mut stream, &HolderRequest { id: 2, body }).map_err(frame_to_io)?;
+    let response: HolderResponse = read_frame(&mut stream).map_err(frame_to_io)?;
+    if response.id != 2 {
+        return Err(io::Error::new(
             io::ErrorKind::InvalidData,
-            format!("unexpected revoke_access response: {other:?}"),
+            "wrong holder access response id",
+        ));
+    }
+    match response.body {
+        HolderResponseBody::Done => Ok(()),
+        HolderResponseBody::Error { code, message } => Err(io::Error::other(format!(
+            "holder access error ({code:?}): {message}"
+        ))),
+        _ => Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "unexpected holder access response",
         )),
     }
 }

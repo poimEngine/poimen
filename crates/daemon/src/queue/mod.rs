@@ -47,7 +47,7 @@ pub(super) fn jitter(max_ms: u64) -> Duration {
     Duration::from_millis((Uuid::now_v7().as_u128() as u64) % (max_ms + 1))
 }
 
-fn delay(failures: u8) -> Duration {
+pub(super) fn delay(failures: u8) -> Duration {
     let base = (250u64 << failures.min(7)).min(30_000);
     Duration::from_millis(base) + jitter((base / 4).min(30_000 - base))
 }

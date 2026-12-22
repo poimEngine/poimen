@@ -14,6 +14,14 @@ Cada holder mantiene viva una terminal. Desde el panel puedes consultar su salid
 
 Al actualizar, las sesiones existentes conservan el proceso que las inició. Guarda tu trabajo y vuelve a abrirlas con la versión nueva para aplicar los controles entre holders de la misma instancia. La cuenta local sigue siendo de confianza. Si se pierden tanto la sesión original como los ancestros, un proceso huérfano puede parecer un cliente externo. Utiliza cuentas separadas para cargas que necesiten aislamiento del sistema operativo.
 
+## Retirar un permiso desde un cliente del protocolo local
+
+Desde un cliente propietario externo, envía `revoke_access` con la sesión original y el `grant_id`. Puedes cancelar una concesión incluso si `grant_access` sigue pendiente. La operación afecta solo a ese identificador en esa sesión.
+
+Si aparece `revocation pending`, la retirada aún no está confirmada. Conserva el identificador que muestra el error. El daemon reintenta la retirada mientras la sesión sigue viva. Evita repetir `grant_access`, que crearía otra concesión. También puedes volver a enviar `revoke_access` con los mismos datos.
+
+Espera `access_revoked` o comprueba `revoked: true` con `list_access`. La lista omite las altas pendientes y mantiene `revoked: false` durante la retirada. Que falte una fila no demuestra que se haya retirado el permiso. Los bytes que ya aceptó la terminal no se pueden recuperar.
+
 ## Si Poimen rechaza el arranque
 
 Comprueba la ruta indicada, su propietario y si es un enlace. El directorio de ejecución y los de sesión deben ser directorios reales, del usuario, con modo `0700`. El daemon comprueba el primer nivel, `sessions/` y los archivos de cada sesión antes de recuperar procesos. El holder verifica su propio directorio antes de abrir la terminal. Se rechazan enlaces simbólicos en esas ubicaciones. Los sockets y archivos de credenciales usan el modo `0600`.
