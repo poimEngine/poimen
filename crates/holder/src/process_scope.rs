@@ -347,8 +347,10 @@ struct ProcEntry {
     sid: u32,
 }
 
-fn parse_proc_stat(stat: &str) -> Option<ProcEntry> {
-    let (_, rest) = stat.rsplit_once(')')?;
+/// `comm` may hold any byte, so only the part after the last `)` must be text.
+fn parse_proc_stat(stat: &[u8]) -> Option<ProcEntry> {
+    let close = stat.iter().rposition(|b| *b == b')')?;
+    let rest = std::str::from_utf8(&stat[close + 1..]).ok()?;
     let mut fields = rest.split_whitespace();
     let state = fields.next()?.chars().next()?;
     let ppid = fields.next()?.parse::<u32>().ok()?;
@@ -363,7 +365,7 @@ fn parse_proc_stat(stat: &str) -> Option<ProcEntry> {
 }
 
 fn is_live_non_zombie(pid: u32) -> bool {
-    let Ok(stat) = fs::read_to_string(format!("/proc/{pid}/stat")) else {
+    let Ok(stat) = fs::read(format!("/proc/{pid}/stat")) else {
         return false;
     };
     parse_proc_stat(&stat).is_some_and(|e| e.state != 'Z' && e.state != 'X')
@@ -385,7 +387,7 @@ fn proc_attributable_pids(root_pid: u32, self_pid: u32) -> Vec<u32> {
         if pid <= 1 || pid == self_pid {
             continue;
         }
-        let Ok(stat) = fs::read_to_string(format!("/proc/{pid}/stat")) else {
+        let Ok(stat) = fs::read(format!("/proc/{pid}/stat")) else {
             continue;
         };
         let Some(parsed) = parse_proc_stat(&stat) else {
@@ -423,8 +425,8 @@ fn proc_attributable_pids(root_pid: u32, self_pid: u32) -> Vec<u32> {
 
 /// An unavailable or malformed sample is different from a measured zero.
 pub fn read_proc_rss_bytes(pid: u32) -> Option<u64> {
-    let status = fs::read_to_string(format!("/proc/{pid}/status")).ok()?;
-    parse_vm_rss_bytes(&status)
+    let status = fs::read(format!("/proc/{pid}/status")).ok()?;
+    parse_vm_rss_bytes(&String::from_utf8_lossy(&status))
 }
 
 fn parse_vm_rss_bytes(status: &str) -> Option<u64> {
@@ -481,9 +483,39 @@ mod tests {
     }
 
     #[test]
+    fn parses_proc_stat_with_non_utf8_comm() {
+        let stat = b"12345 (a\xff\xfe b) S 100 12345 12345 0 -1 4194304";
+        let parsed = parse_proc_stat(stat).expect("valid stat line");
+        assert_eq!((parsed.state, parsed.ppid, parsed.sid), ('S', 100, 12345));
+        assert!(parse_proc_stat(b"12345 no parenthesis").is_none());
+    }
+
+    #[test]
+    fn a_live_process_with_non_utf8_comm_is_found() {
+        use std::os::unix::ffi::OsStrExt;
+        // The kernel takes comm from the executable's file name.
+        let dir = std::env::temp_dir().join(format!("poimen-comm-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let exe = dir.join(std::ffi::OsStr::from_bytes(b"pm\xffsleep"));
+        fs::copy("/bin/sh", &exe).unwrap();
+        let mut child = std::process::Command::new(&exe)
+            .args(["-c", "while :; do sleep 1; done"])
+            .spawn()
+            .unwrap();
+        thread::sleep(Duration::from_millis(100));
+        let comm = fs::read(format!("/proc/{}/comm", child.id())).unwrap();
+        assert!(std::str::from_utf8(&comm).is_err(), "comm must be non-UTF8");
+        assert!(is_live_non_zombie(child.id()));
+        assert!(proc_attributable_pids(child.id(), std::process::id()).contains(&child.id()));
+        child.kill().unwrap();
+        child.wait().unwrap();
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
     fn parses_proc_stat_with_spaces_and_parens_in_comm() {
         let stat = "12345 (my (weird) proc) S 100 12345 12345 0 -1 4194304";
-        let parsed = parse_proc_stat(stat).expect("valid stat line");
+        let parsed = parse_proc_stat(stat.as_bytes()).expect("valid stat line");
         assert_eq!(parsed.state, 'S');
         assert_eq!(parsed.ppid, 100);
         assert_eq!(parsed.pgrp, 12345);

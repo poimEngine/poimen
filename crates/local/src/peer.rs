@@ -15,10 +15,14 @@ pub fn process_gone(pid: u32) -> bool {
         return io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH);
     }
     #[cfg(target_os = "linux")]
-    if let Ok(stat) = std::fs::read_to_string(format!("/proc/{pid}/stat")) {
-        return stat
-            .rsplit_once(')')
-            .is_some_and(|(_, tail)| matches!(tail.split_whitespace().next(), Some("Z" | "X")));
+    if let Ok(stat) = std::fs::read(format!("/proc/{pid}/stat")) {
+        // comm may contain non-UTF8 bytes; only the text after the last `)` matters.
+        return stat.rsplit(|b| *b == b')').next().is_some_and(|tail| {
+            matches!(
+                tail.split(u8::is_ascii_whitespace).find(|f| !f.is_empty()),
+                Some(b"Z" | b"X")
+            )
+        });
     }
     false
 }
