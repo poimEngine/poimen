@@ -467,7 +467,7 @@ impl Execution {
                 uid,
                 attempt_uid,
                 text,
-            } if phase == Working => {
+            } if live => {
                 if self.has_question(attempt_uid) {
                     return Err(Fault::InvalidTransition);
                 }
@@ -499,7 +499,7 @@ impl Execution {
                 uid,
                 attempt_uid,
                 evidence_ref,
-            } if phase == Working => {
+            } if live => {
                 let node_uid = self.attempt(attempt_uid, Working)?;
                 if crate::bus::validate_request_id(&evidence_ref).is_err() {
                     return Err(Fault::InvalidEvidence);

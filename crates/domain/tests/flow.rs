@@ -74,3 +74,35 @@ fn cycles_unsupported_versions_oversized_and_executable_fields_are_refused() {
             .contains("command")
     );
 }
+
+#[test]
+fn disconnected_islands_and_excessive_node_counts_are_rejected() {
+    use poimen_domain::flow::{MAX_NODES, Node};
+    let mut a = review();
+    a.nodes.push(Node {
+        id: "island".into(),
+        role: "reviewer".into(),
+        inputs: vec![],
+        output: "text".into(),
+        position: None,
+    });
+    assert!(a.validate().unwrap_err().contains("disconnected"));
+
+    let mut huge = Flow {
+        version: 1,
+        coordinator: "n0".into(),
+        nodes: (0..=MAX_NODES)
+            .map(|i| Node {
+                id: format!("n{i}"),
+                role: "coder".into(),
+                inputs: vec![],
+                output: "text".into(),
+                position: None,
+            })
+            .collect(),
+        edges: vec![],
+    };
+    assert!(huge.validate().unwrap_err().contains("maximum"));
+    huge.nodes.truncate(1);
+    assert!(huge.validate().is_ok());
+}

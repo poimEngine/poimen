@@ -91,7 +91,11 @@ impl VendorSpec {
 
     pub fn adapter(&self) -> poimen_providers::Adapter {
         use poimen_providers::Adapter;
-        match (self.name.as_str(), self.command.as_str()) {
+        let cmd_name = std::path::Path::new(&self.command)
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or(self.command.as_str());
+        match (self.name.as_str(), cmd_name) {
             ("simulator", "poimen") => Adapter::Simulator,
             ("claude", "claude") => Adapter::Claude,
             _ => Adapter::Generic,
@@ -409,12 +413,34 @@ pub fn resolve_vendor_for_role(
     override_model: Option<&str>,
     check_path: bool,
 ) -> Result<ResolvedVendor, String> {
+    resolve_vendor_for_role_with_capabilities(
+        role,
+        roles,
+        vendors,
+        override_vendor,
+        override_model,
+        check_path,
+        &[],
+    )
+}
+
+/// Resolve the vendor for `role` requiring every adapter capability in `required`.
+pub fn resolve_vendor_for_role_with_capabilities(
+    role: &RoleSpec,
+    roles: &BTreeMap<String, RoleSpec>,
+    vendors: &BTreeMap<String, VendorSpec>,
+    override_vendor: Option<&str>,
+    override_model: Option<&str>,
+    check_path: bool,
+    required: &[poimen_providers::Capability],
+) -> Result<ResolvedVendor, String> {
     let is_usable = |v: &VendorSpec| -> bool {
-        if check_path {
+        let present = if check_path {
             v.available()
         } else {
             !v.disabled
-        }
+        };
+        present && v.adapter().require(required).is_ok()
     };
 
     if let Some(ov) = override_vendor {
@@ -743,4 +769,36 @@ pub fn parse_imported_roles_toml(raw: &str, file: &str) -> Result<Vec<RoleSpec>,
         }
     }
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn claude_adapter_recognizes_absolute_binary_paths() {
+        let mut vendors = builtin_vendors();
+        let claude = vendors.get_mut("claude").unwrap();
+        claude.command = "/usr/local/bin/claude".into();
+        assert_eq!(claude.adapter(), poimen_providers::Adapter::Claude);
+    }
+
+    #[test]
+    fn capability_filtered_resolution_falls_back_to_instruction_capable_vendor() {
+        let roles = builtin_roles();
+        let vendors = builtin_vendors();
+        let coder = &roles["coder"];
+        let resolved = resolve_vendor_for_role_with_capabilities(
+            coder,
+            &roles,
+            &vendors,
+            None,
+            None,
+            false,
+            &[poimen_providers::Capability::Instructions],
+        )
+        .unwrap();
+        assert_eq!(resolved.vendor.name, "claude");
+        assert!(resolved.used_fallback);
+    }
 }
