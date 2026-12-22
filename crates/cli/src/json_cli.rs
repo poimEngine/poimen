@@ -465,12 +465,55 @@ fn state_label(state: &StateInfo) -> &'static str {
     }
 }
 
+/// Display names set with `rename`; an old daemon without the request yields none.
+fn fetch_labels(client: &mut DaemonClient) -> BTreeMap<String, String> {
+    match client.call(RequestBody::ListLabels) {
+        Ok(ResponseBody::Labels { labels }) => labels,
+        _ => BTreeMap::new(),
+    }
+}
+
+/// `poimen <workspace|tab|pane> rename <id> <name...>`; an empty name clears it.
+fn run_rename(runtime_dir: &Path, kind: &str, args: &[String]) -> Result<(), CliError> {
+    let Some(target) = args.first() else {
+        return Err(usage(format!("usage: poimen {kind} rename <id> <name>")));
+    };
+    let ok = match kind {
+        "workspace" => target.parse::<WorkspaceId>().is_ok(),
+        "tab" => target.parse::<TabId>().is_ok(),
+        _ => target.parse::<PaneId>().is_ok(),
+    };
+    if !ok {
+        return Err(usage(format!("{target:?} is not a valid {kind} id")));
+    }
+    let name = args[1..].join(" ");
+    let mut client = connect_daemon(runtime_dir)?;
+    match client
+        .call(RequestBody::SetLabel {
+            target: target.clone(),
+            label: Some(name).filter(|n| !n.trim().is_empty()),
+        })
+        .map_err(|e| runtime_err("daemon_error", e))?
+    {
+        ResponseBody::LabelSet { target, label } => {
+            print_json(&json!({ "ok": true, "id": target, "name": label }));
+            Ok(())
+        }
+        ResponseBody::Error { code, message } => Err(daemon_err(code, &message)),
+        other => Err(runtime_err(
+            "unexpected_response",
+            format!("unexpected rename reply: {other:?}"),
+        )),
+    }
+}
+
 pub fn run_workspace(runtime_dir: &Path, args: &[String]) -> Result<(), CliError> {
     let sub = args.first().map(String::as_str).unwrap_or("");
     match sub {
         "list" => {
             let mut client = connect_daemon(runtime_dir)?;
             let sessions = list_sessions(&mut client)?;
+            let labels = fetch_labels(&mut client);
             let mut workspaces: BTreeMap<String, (BTreeSet<String>, usize)> = BTreeMap::new();
             for s in sessions {
                 if let Some(t) = s.topology {
@@ -484,6 +527,7 @@ pub fn run_workspace(runtime_dir: &Path, args: &[String]) -> Result<(), CliError
                 .map(|(id, (tabs, panes))| {
                     json!({
                         "id": id,
+                        "name": labels.get(&id),
                         "tabs": tabs.into_iter().collect::<Vec<_>>(),
                         "pane_count": panes,
                     })
@@ -509,14 +553,20 @@ pub fn run_workspace(runtime_dir: &Path, args: &[String]) -> Result<(), CliError
                 )),
             }
         }
-        _ => Err(usage("usage: poimen workspace <list|new>")),
+        "rename" => run_rename(runtime_dir, "workspace", &args[1..]),
+        _ => Err(usage("usage: poimen workspace <list|new|rename>")),
     }
 }
 
 pub fn run_tab(runtime_dir: &Path, args: &[String]) -> Result<(), CliError> {
     let sub = args.first().map(String::as_str).unwrap_or("");
+    if sub == "rename" {
+        return run_rename(runtime_dir, "tab", &args[1..]);
+    }
     if !matches!(sub, "list" | "new") {
-        return Err(usage("usage: poimen tab <list|new> [--workspace <W>]"));
+        return Err(usage(
+            "usage: poimen tab <list|new|rename> [--workspace <W>]",
+        ));
     }
     let mut ws_filter: Option<WorkspaceId> = None;
     let mut i = 1;
@@ -561,6 +611,7 @@ pub fn run_tab(runtime_dir: &Path, args: &[String]) -> Result<(), CliError> {
         };
     }
     let sessions = list_sessions(&mut client)?;
+    let labels = fetch_labels(&mut client);
     let mut tabs: BTreeMap<String, (String, Vec<String>)> = BTreeMap::new();
     for s in sessions {
         if let Some(t) = s.topology {
@@ -580,6 +631,7 @@ pub fn run_tab(runtime_dir: &Path, args: &[String]) -> Result<(), CliError> {
         .map(|(id, (ws, panes))| {
             json!({
                 "id": id,
+                "name": labels.get(&id),
                 "workspace": ws,
                 "panes": panes,
             })
@@ -598,6 +650,7 @@ pub fn run_pane(runtime_dir: &Path, args: &[String]) -> Result<(), CliError> {
     let rest = &args[1..];
     match sub {
         "list" => run_pane_list(runtime_dir, rest),
+        "rename" => run_rename(runtime_dir, "pane", rest),
         "split" => run_pane_split(runtime_dir, rest),
         "run" => run_pane_run(runtime_dir, rest),
         "read" => run_pane_read(runtime_dir, rest),

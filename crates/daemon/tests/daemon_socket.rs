@@ -633,6 +633,84 @@ fn interrupted_grant_and_revocation_are_withdrawn_before_clients_reconnect() {
 }
 
 #[test]
+fn labels_validate_stay_unique_per_level_and_survive_restart() {
+    let root = unique_dir();
+    fs::create_dir(&root).unwrap();
+    let runtime = root.join("poimen");
+    fs::create_dir(&runtime).unwrap();
+    let holder = write_fake_holder(&root);
+    let set = |c: &mut Client, target: &str, label: Option<&str>| {
+        c.call(RequestBody::SetLabel {
+            target: target.into(),
+            label: label.map(str::to_string),
+        })
+    };
+    let is_invalid = |r: &ResponseBody| matches!(r, ResponseBody::Error { code, .. } if *code == ErrorCode::InvalidRequest);
+
+    let daemon = RunningDaemon::start(runtime.clone(), holder.clone());
+    let mut c = daemon.connect();
+    c.hello();
+    assert!(matches!(
+        c.call(RequestBody::CreateWorkspace),
+        ResponseBody::WorkspaceCreated { .. }
+    ));
+    assert!(matches!(
+        c.call(RequestBody::CreateWorkspace),
+        ResponseBody::WorkspaceCreated { .. }
+    ));
+    let ResponseBody::TabCreated { tab } = c.call(RequestBody::CreateTab {
+        workspace: "w1".parse().unwrap(),
+    }) else {
+        panic!("tab not created")
+    };
+
+    assert_eq!(
+        set(&mut c, "w1", Some(" api ")),
+        ResponseBody::LabelSet {
+            target: "w1".into(),
+            label: Some("api".into())
+        }
+    );
+    assert!(is_invalid(&set(&mut c, "w2", Some("api"))), "duplicate");
+    assert!(is_invalid(&set(&mut c, "w1", Some(&"x".repeat(33)))));
+    assert!(is_invalid(&set(&mut c, "w1", Some("a\nb"))));
+    assert!(is_invalid(&set(&mut c, "w99", Some("ghost"))), "unknown id");
+    assert!(is_invalid(&set(&mut c, "bogus", Some("x"))));
+    // Same name is fine at another level, and a tab can be named.
+    assert!(matches!(
+        set(&mut c, &tab.to_string(), Some("api")),
+        ResponseBody::LabelSet { .. }
+    ));
+    // Renaming to the same value is not a collision; an empty name clears it.
+    assert!(matches!(
+        set(&mut c, "w1", Some("api")),
+        ResponseBody::LabelSet { .. }
+    ));
+    assert!(matches!(
+        set(&mut c, "w2", Some("  ")),
+        ResponseBody::LabelSet { label: None, .. }
+    ));
+    drop(c);
+    daemon.stop().unwrap();
+
+    let daemon = RunningDaemon::start(runtime, holder);
+    let mut c = daemon.connect();
+    c.hello();
+    let ResponseBody::Labels { labels } = c.call(RequestBody::ListLabels) else {
+        panic!("expected labels")
+    };
+    assert_eq!(labels.get("w1").map(String::as_str), Some("api"));
+    assert_eq!(
+        labels.get(&tab.to_string()).map(String::as_str),
+        Some("api")
+    );
+    assert!(!labels.contains_key("w2"));
+    drop(c);
+    daemon.stop().unwrap();
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
 fn runtime_rejects_links_before_credentials_and_reconciliation() {
     let root = unique_dir();
     let runtime = root.join("runtime");

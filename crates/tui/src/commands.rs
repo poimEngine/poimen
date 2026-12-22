@@ -1,5 +1,12 @@
 //! LazyVim / Vim `:` command-line parser for `poimen tui`.
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RenameLevel {
+    Workspace,
+    Tab,
+    Pane,
+}
+
 /// Parsed command executed from the `:` LazyVim command bar.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PaletteCommand {
@@ -50,6 +57,11 @@ pub enum PaletteCommand {
         name: String,
         task: Option<String>,
     },
+    /// Name the workspace, tab or terminal in focus; `None` clears the name.
+    Rename {
+        level: RenameLevel,
+        name: Option<String>,
+    },
     JumpNextAttention,
     ToggleZoom,
     ToggleSidebar,
@@ -71,6 +83,19 @@ pub fn parse_command(raw: &str) -> Result<PaletteCommand, String> {
             Some("new" | "n" | "create") | None => Ok(PaletteCommand::NewWorkspace),
             Some(other) => Err(format!("unknown workspace command {other:?} (try :ws new)")),
         },
+        "rename" | "rn" => {
+            let (level, rest) = match parts.get(1).copied() {
+                Some("ws" | "workspace") => (RenameLevel::Workspace, &parts[2..]),
+                Some("tab") => (RenameLevel::Tab, &parts[2..]),
+                Some("pane" | "term" | "terminal") => (RenameLevel::Pane, &parts[2..]),
+                _ => (RenameLevel::Pane, &parts[1..]),
+            };
+            let name = rest.join(" ");
+            Ok(PaletteCommand::Rename {
+                level,
+                name: Some(name).filter(|n| !n.is_empty()),
+            })
+        }
         "wsnew" => Ok(PaletteCommand::NewWorkspace),
         "tab" => match parts.get(1).copied() {
             Some("new" | "n" | "create") | None => Ok(PaletteCommand::NewTab),

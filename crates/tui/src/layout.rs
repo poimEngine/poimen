@@ -77,6 +77,14 @@ pub struct SkillOverlayRow {
     pub is_disabled: bool,
 }
 
+/// Display names set with `:rename` or `poimen <workspace|tab|pane> rename`; `None` shows the id.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SessionNames {
+    pub workspace: Option<String>,
+    pub tab: Option<String>,
+    pub pane: Option<String>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SessionSummary {
     pub id: SessionId,
@@ -96,6 +104,9 @@ pub struct SessionSummary {
     pub agent_provider: Option<String>,
     /// Live heuristic activity state (`Working`, `Blocked`, `Idle`, `Done`, `Exited`).
     pub activity: AgentActivity,
+    pub names: SessionNames,
+    /// ASCII mark of the agent provider or foreground process (`Cl`, `Go`, `Rs`, ...), if recognised.
+    pub mark: Option<&'static str>,
 }
 
 #[derive(Debug, Clone)]
@@ -790,6 +801,7 @@ fn render_workspace_tree_panel(
             let (text, action, base_style) = match row {
                 TreeRow::Workspace {
                     id,
+                    name,
                     tab_count,
                     pane_count,
                     collapsed,
@@ -803,7 +815,11 @@ fn render_workspace_tree_panel(
                         "▾"
                     };
                     let attn = if *has_attention { " !" } else { "" };
-                    let text = format!("{arrow} {id} ({tab_count}t/{pane_count}p){attn}");
+                    let title = match name {
+                        Some(n) => format!("{n} {id}"),
+                        None => id.to_string(),
+                    };
+                    let text = format!("{arrow} {title} ({tab_count}t/{pane_count}p){attn}");
                     let style = if *has_attention && !ascii {
                         Style::default()
                             .fg(palette.accent_prefix)
@@ -815,6 +831,7 @@ fn render_workspace_tree_panel(
                 }
                 TreeRow::Tab {
                     id,
+                    name,
                     pane_count,
                     collapsed,
                     is_active,
@@ -828,7 +845,11 @@ fn render_workspace_tree_panel(
                         "▾"
                     };
                     let star = if *is_active { "*" } else { "" };
-                    let text = format!("  {arrow} t{} ({pane_count}){star}", id.number());
+                    let title = match name {
+                        Some(n) => format!("{n} t{}", id.number()),
+                        None => format!("t{}", id.number()),
+                    };
+                    let text = format!("  {arrow} {title} ({pane_count}){star}");
                     let style = if *is_active && !ascii {
                         Style::default()
                             .fg(palette.accent_pty)
@@ -844,13 +865,15 @@ fn render_workspace_tree_panel(
                     agent_name,
                     activity,
                     is_focused,
+                    mark,
                     ..
                 } => {
                     let icon = activity.icon(ascii);
                     let marker = if *is_focused { ">" } else { " " };
+                    let mark = mark.map(|m| format!("[{m}] ")).unwrap_or_default();
                     let label = match agent_name {
-                        Some(name) => format!("   {marker}{icon} {name} ({session})"),
-                        None => format!("   {marker}{icon} {pane_label} ({session})"),
+                        Some(name) => format!("   {marker}{icon} {mark}{name} ({session})"),
+                        None => format!("   {marker}{icon} {mark}{pane_label} ({session})"),
                     };
                     let style = if *is_focused {
                         if ascii {
@@ -988,8 +1011,9 @@ fn render_agents_panel(
                 (None, None) => String::new(),
             };
             let unseen_tag = if entry.unseen { " *" } else { "" };
+            let mark = entry.mark.map(|m| format!("[{m}] ")).unwrap_or_default();
             let text = format!(
-                "{icon} {}{identity_tag} [{}]{loc}{unseen_tag}",
+                "{icon} {mark}{}{identity_tag} [{}]{loc}{unseen_tag}",
                 entry.display_name,
                 entry.activity.label()
             );
@@ -1081,7 +1105,8 @@ fn render_legacy_sidebar(
                 .child_pid
                 .map(|p| p.to_string())
                 .unwrap_or_else(|| "-".to_string());
-            let row = format!("{marker} {} [{}] {pid}", s.id, short_state(&s.state));
+            let mark = s.mark.map(|m| format!(" [{m}]")).unwrap_or_default();
+            let row = format!("{marker} {}{mark} [{}] {pid}", s.id, short_state(&s.state));
             let row_style = if idx == state.selected {
                 if ascii {
                     Style::default().add_modifier(Modifier::REVERSED)
@@ -1215,11 +1240,13 @@ fn render_terminal_pane(
     };
     let title = match state.session_by_id(session_id) {
         Some(s) => {
-            let pane_part = s
-                .pane_id
-                .as_deref()
-                .map(|p| format!(" [{p}]"))
-                .unwrap_or_default();
+            let pane_part = match (s.names.pane.as_deref(), s.pane_id.as_deref()) {
+                (Some(n), Some(p)) => format!(" {n} [{p}]"),
+                (Some(n), None) => format!(" {n}"),
+                (None, Some(p)) => format!(" [{p}]"),
+                (None, None) => String::new(),
+            };
+            let mark_part = s.mark.map(|m| format!("[{m}] ")).unwrap_or_default();
             let agent_part = s
                 .agent_name
                 .as_deref()
@@ -1228,11 +1255,14 @@ fn render_terminal_pane(
             match s.child_pid {
                 Some(pid) => {
                     format!(
-                        " {}{agent_part}{pane_part} (pid {pid}){ro_tag}{zoom_tag} ",
+                        " {mark_part}{}{agent_part}{pane_part} (pid {pid}){ro_tag}{zoom_tag} ",
                         s.id
                     )
                 }
-                None => format!(" {}{agent_part}{pane_part}{ro_tag}{zoom_tag} ", s.id),
+                None => format!(
+                    " {mark_part}{}{agent_part}{pane_part}{ro_tag}{zoom_tag} ",
+                    s.id
+                ),
             }
         }
         None => format!(" {session_id}{ro_tag}{zoom_tag} "),
@@ -1764,7 +1794,7 @@ fn render_modal_overlay(
                 "  Space p        Multi-Role Patterns (:patterns / :pattern run <name> [task])",
                 "Command Palette (:):",
                 "  :spawn <role> | :role new | :skill new | :diff | :commit <msg> | :tasks",
-                "  :hosts | :pattern run feature-flow <task> | :ws new | :tabnew | :q",
+                "  :hosts | :pattern run feature-flow <task> | :ws new | :tabnew | :rename | :q",
             ];
             for row in help_rows {
                 lines.push(Line::from(row));

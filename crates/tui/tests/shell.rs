@@ -79,6 +79,8 @@ fn sample_state(ascii_only: bool) -> ViewState {
                 agent_name: None,
                 agent_role: None,
                 agent_provider: None,
+                names: Default::default(),
+                mark: None,
                 activity: AgentActivity::Idle,
             },
             SessionSummary {
@@ -93,6 +95,8 @@ fn sample_state(ascii_only: bool) -> ViewState {
                 agent_name: None,
                 agent_role: None,
                 agent_provider: None,
+                names: Default::default(),
+                mark: None,
                 activity: AgentActivity::Idle,
             },
         ],

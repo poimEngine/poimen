@@ -92,6 +92,8 @@ fn sample_overlay_state(overlay: OverlayMode, ascii_only: bool) -> ViewState {
             agent_name: Some("coder-1".to_string()),
             agent_role: Some("coder".to_string()),
             agent_provider: Some("codex".to_string()),
+            names: Default::default(),
+            mark: None,
             activity: AgentActivity::Working,
         }],
         selected: 0,

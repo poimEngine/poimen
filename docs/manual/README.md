@@ -90,6 +90,9 @@ Cuando hay sesiones con topología (`w1`/`w2`, `t1`/`t2`), la TUI muestra:
   - **Patterns multi-rol (`P` / `Space p` / `:patterns` / `:pattern run <nombre> [tarea]`):** 3 patrones integrados (`feature-flow`, `bugfix-fast`, `audit-hardening`) + patrones propios en TOML/Lua, vista previa en árbol ASCII (`11 §8` / `09 §3`) y lanzamiento `[Run]` de todo el equipo en tabs dedicados.
   - **Ayuda (`?`):** chuleta contextual K9s/Vim con `Ctrl+\`, `[RO]`, prefijo `Ctrl-b`, acordes `<Space>` y paleta `:`.
 
+### Marcas ASCII de agente y proceso
+Cada terminal muestra una marca corta entre corchetes en el borde del pane, en el explorador y en el panel `Agents`. Si hay un agente registrado, es la de su proveedor: `[Cl]` claude, `[Cx]` codex, `[Gm]` gemini, `[AI]` otro. Si no, es la del proceso en primer plano (Linux): `[Go]`, `[Rs]` (cargo, rustc), `[Py]`, `[Js]` (node, npm, deno, bun), `[vi]`, `[git]`, `[ssh]`, `[dk]`, `[mk]`, y `[sh]` para una shell en reposo. Un proceso desconocido no muestra marca. Son solo ASCII, así que funcionan con `--ascii` y a 80x24.
+
 ### Comandos estilo LazyVim y Neo-tree
 - **Entrar al explorador Neo-tree (`NAV`):** `Ctrl-b e` o `Ctrl-b Tab` (o clic en el sidebar / pastilla de modo).
 - **Dentro de `NAV` (teclas Neo-tree):**
@@ -113,6 +116,7 @@ Cuando hay sesiones con topología (`w1`/`w2`, `t1`/`t2`), la TUI muestra:
   - `:role list` · `:role new <nombre> [vendor] [skills...]` · `:role add-skill <rol> <skill>`
   - `:skill list` · `:skill new <nombre> [descripción]` (crea `~/.config/poimen/skills/<nombre>/SKILL.md` en `0600` y lo abre en `$EDITOR` en un tab nuevo) · `:skill add <skill> <rol>` · `:skill global <skill>`
   - `:send-sigquit` (envía `Ctrl+\` / `0x1c` literal al proceso enfocado)
+  - `:rename [ws|tab|pane] <nombre>`: pone nombre al workspace, tab o terminal enfocado (sin nivel, la terminal; sin nombre, lo quita). 1–32 caracteres, único entre hermanos. El nombre se guarda en el daemon y sobrevive a reinicios.
   - `:ws new` · `:tabnew` · `:agent <nombre> [comando]` · `:vs` / `:sp` · `:nb` (siguiente bloqueado) · `:zoom` · `:neotree` · `:reload` · `:stop` · `:q` (detach) · `:help` (abre modal `?`).
 
 ### Uso con ratón (elementos clickeables, activado por defecto)
@@ -275,8 +279,11 @@ Todos los subcomandos bajo `workspace`, `tab`, `pane` y `agent` siguen un contra
 # Explorar y crear topología
 poimen workspace list
 poimen workspace new
+poimen workspace rename w1 "api"      # nombre de visualización; el id no cambia
 poimen tab list --workspace w1
 poimen tab new --workspace w1
+poimen tab rename w1:t1 "build"
+poimen pane rename w1:p1 "servidor"   # sin nombre, lo quita
 poimen pane list --workspace w1
 
 # Dividir sin robar el foco
@@ -458,6 +465,7 @@ chmod 600 ~/.config/poimen/config.toml ~/.config/poimen/init.lua 2>/dev/null || 
 | 2026-12-19 | Issue #116 (Workspaces, Tabs, Neo-tree y LazyVim) | API `CreateWorkspace`/`CreateTab` (`poimen workspace new`, `poimen tab new`), barra superior de Tabs independiente por workspace con layouts por tab, sidebar dividido en explorador Neo-tree (`Workspaces`) + panel en vivo `Agents` estilo Herdr (`working`/`blocked`/`idle`/`done`, badge `!N`), acordes `<Space>` estilo LazyVim, teclas Neo-tree (`j/k/h/l/a/v/s/W/t/H/L/1..9//`) y paleta de comandos `:` (`:ws new`, `:tabnew`, `:agent <name>`, `:vs`, `:sp`, `:nb`, `:zoom`, `:reload`, `:q`). |
 | 2026-12-19 | Issue #114 (TUI clickeable) | Soporte de ratón clickeable en `poimen tui`: selección/rueda en sidebar, foco por clic en panes divididos, barra superior (`PTY`/`NAV`, zoom) y barra inferior de botones (`[+New]`, `[|Split]`, `[-Split]`, `[Pane]`, `[Zoom]`, `[Side]`, `[Reload]`, `[Detach]`), reenvío SGR/X10 a apps internas con reporte de ratón y opción `tui.mouse` en TOML/Lua. |
 | 2026-12-19 | Base completa hasta `b012d8f` (PR #82–#112; `poimen-lowmem` PR #1; `poimen-bench` PR #1) | Primera edición integral del manual vivo: TUI multi-pane + `mem:`, configuración TOML+Lua y `config check`/`explain`, CLI de sesiones, topología `POIMEN_*`, CLI JSON `workspace`/`tab`/`pane`/`agent`, bus durable y `waits`, `lowmem`/cgroup v2/`poimen-bench` y solución de problemas. |
+| 2026-12-22 | Issues #212 y #213 | `:rename` y `poimen workspace\|tab\|pane rename` con nombres persistentes (`SetLabel`/`ListLabels`), y marcas ASCII de agente o proceso en cada terminal. |
 
 ## Consultar la política de recursos
 
