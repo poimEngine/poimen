@@ -4,7 +4,7 @@
 mod paths;
 pub use paths::{ensure_owned_dir, reject_links};
 mod peer;
-pub use peer::{current_uid, peer_session};
+pub use peer::{current_uid, peer_session, process_gone};
 
 use poimen_protocol::holder::{HolderRequest, HolderRequestBody};
 use poimen_protocol::{FrameError, Request, RequestBody, write_frame};
