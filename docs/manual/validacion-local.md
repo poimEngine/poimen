@@ -36,3 +36,17 @@ El programa comprueba primero los sockets Unix y el acceso a un PTY. Ejecuta `ca
 Compara las cinco rondas en el mismo hardware y sin otras cargas. Publica el JSON de cada revisión con `dirty=false`. La suma RSS incluye cliente, daemon, holders, shells y descendientes. Puede contar páginas compartidas varias veces. Es una muestra tras el calentamiento, sin medir pico ni ahorro de RAM. Las metas son hasta 118,66 MiB y P95 de eco por debajo de 0,5 ms en cada ronda. El cumplimiento de cada meta se informa aparte de la integridad del ensayo.
 
 Quedan fuera la certificación de macOS y musl, la comparación de políticas, la pérdida de un holder, el reinicio del host y los contratos futuros de red y protocolo v2. Para volver a la referencia anterior basta con usar su checkout y su toolchain. El ensayo no instala ni reemplaza el binario de usuario.
+
+## Paridad de CLI y TUI
+
+Con el mismo entorno aislado que usa la suite, ejecuta las pruebas dirigidas desde la raíz del núcleo.
+
+```bash
+cargo test --locked -p poimen-cli --test full_e2e cli_and_80_column_tui_control_the_same_pty_across_crashes
+cargo test --locked -p poimen-cli --test durable_state
+cargo test --locked -p poimen-tui --test changes_and_tasks
+```
+
+El primer recorrido arranca la shell por CLI, conecta la TUI ASCII en una PTY de 80×24 y valida pie, navegación, consumo y foco. Escribe desde la TUI, termina solo el cliente y verifica la misma sesión por CLI. Tras matar el daemon, compara ambos PID y el texto de pantalla. Vuelve a abrir la TUI, detiene la sesión desde Tasks y espera la desaparición de ambos procesos. La segunda suite cubre por separado la pérdida del holder y el rechazo de un segundo inicio. La tercera comprueba también la fila de un PID de siete cifras con las dos acciones visibles. No se requiere Go.
+
+El cambio de presentación y lectura no modifica el esquema ni las tramas de control. Para volver a la presentación anterior conserva el daemon con soporte de recuperación y vuelve al cliente anterior compatible con v1.

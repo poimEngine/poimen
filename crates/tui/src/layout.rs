@@ -1952,7 +1952,7 @@ fn render_tasks_modal_body(
 ) {
     let mut lines: Vec<Line<'_>> = Vec::new();
     let hdr = format!(
-        " {:<3} {:<6} {:<16} {:<6} {:<8} {:<7} {:<2} ACTION",
+        " {:<3} {:<7} {:<16} {:<6} {:<8} {:<7} {:<2} ACTION",
         "SID", "PID", "AGENT/ROLE", "LOC", "RAM", "STATE", "LK"
     );
     lines.push(Line::from(Span::styled(
@@ -1990,9 +1990,9 @@ fn render_tasks_modal_body(
             "RW"
         };
         let row_prefix = format!(
-            "{marker}{:<3} {:<6} {:<16} {:<6} {:<8} {:<7} {:<2} ",
+            "{marker}{:<3} {:<7} {:<16} {:<6} {:<8} {:<7} {:<2} ",
             s.id,
-            truncate_chars(&pid, 6),
+            pid,
             truncate_chars(&who, 16),
             truncate_chars(&loc, 6),
             truncate_chars(&ram, 8),

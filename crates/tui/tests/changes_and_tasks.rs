@@ -203,7 +203,7 @@ fn renders_changes_and_tasks_modals_with_clickable_regions_at_80x24_and_140x40()
             id: s1,
             state: StateInfo::Running,
             attached_clients: 1,
-            child_pid: Some(4242),
+            child_pid: Some(1_234_567),
             workspace: Some(w1),
             tab: Some(t1),
             pane_id: Some("w1:p1".into()),
@@ -265,6 +265,8 @@ fn renders_changes_and_tasks_modals_with_clickable_regions_at_80x24_and_140x40()
         state.overlay = OverlayMode::Tasks;
         let (mt, out_t) = render_metrics(&state, w, h);
         assert!(out_t.contains("Tasks / lowmem"), "tasks:\n{out_t}");
+        assert!(out_t.contains("1234567"), "tasks:\n{out_t}");
+        assert!(out_t.contains("[Focus] [Stop]"), "tasks:\n{out_t}");
         assert!(out_t.contains("@coder-1[coder]"), "tasks:\n{out_t}");
         assert!(
             mt.regions

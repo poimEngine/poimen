@@ -5,6 +5,7 @@ import json
 import os
 from pathlib import Path
 import shutil
+import signal
 import sqlite3
 import subprocess as sp
 import sys
@@ -218,6 +219,15 @@ os.execv(sys.argv[1], sys.argv[1:])
         child = int(starts.read_text())
         for _ in range(2):
             with self.daemon():
+                # The shell can write the marker before its holder publishes
+                # metadata. An early retry may be ambiguous, never a new launch.
+                retry = sp.run([BINARY, *self.request()], env=self.env, text=True,
+                               capture_output=True, timeout=5)
+                if retry.returncode:
+                    self.assertIn("AmbiguousRecovery", retry.stderr)
+                    self.eventually(lambda: self.sql("SELECT status FROM create_requests") == [("completed",)])
+                else:
+                    self.assertIn(f"s1 (pid {child}, state running", retry.stdout)
                 self.assertIn(f"s1 (pid {child}, state running", self.cli(*self.request()))
                 self.assertEqual(self.sql("SELECT holder_pid,child_pid FROM session_attempts"),
                                  [(holder, child)])
@@ -294,6 +304,23 @@ os.execv(sys.argv[1], sys.argv[1:])
             # Release our own fixture via the original shell's bounded lifetime.
             if meta.exists() and json.loads(meta.read_text()) == identity:
                 os.kill(identity["child_pid"], 15)
+
+    def test_lost_holder_is_not_shown_as_live_or_recreated(self):
+        command = ["start", "--request-id", "lost", "--", "/bin/sleep", "8"]
+        with self.daemon():
+            self.cli(*command)
+            info = dict(line.split(": ", 1) for line in self.cli("inspect", "s1").splitlines())
+            self.assertEqual(info["state"], "running")
+            os.kill(int(info["holder_pid"]), signal.SIGKILL)
+            self.eventually(lambda: "state: failed" in self.cli("inspect", "s1"))
+            self.assertNotIn("child_pid:", self.cli("inspect", "s1"))
+            self.assertNotIn(info["child_pid"], self.cli("list"))
+            self.rejected_cli("InvalidState", "attach", "s1")
+            self.assert_released_once()
+        with self.daemon():
+            self.assertNotIn("s1", self.cli("list"))
+            self.rejected_cli("AmbiguousRecovery", *command)
+            self.assert_released_once()
 
     def test_disconnected_waiter_and_unobserved_exit(self):
         self.env["POIMEN_MEMORY_BUDGET_MIB"] = "256"

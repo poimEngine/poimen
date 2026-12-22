@@ -1529,3 +1529,147 @@ fn concurrent_creates_reserve_once_wait_and_reuse_released_capacity() {
     drop(daemon);
     fs::remove_dir_all(runtime).unwrap();
 }
+
+#[test]
+fn cli_and_80_column_tui_control_the_same_pty_across_crashes() {
+    let root = temp_dir("parity");
+    let runtime = root.join("run");
+    let path = "/usr/bin:/bin";
+    let mut first = start_daemon(&runtime, path);
+    let cli = |args: &[&str]| {
+        let output = run_poimen(&runtime, &root, &root, path, args);
+        assert!(
+            output.status.success(),
+            "{args:?}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        String::from_utf8(output.stdout).unwrap()
+    };
+    let request = [
+        "start",
+        "--request-id",
+        "parity",
+        "--",
+        "/bin/sh",
+        "-c",
+        "echo parity-ready; exec /bin/sh",
+    ];
+    let created = cli(&request);
+    assert!(created.starts_with("s1 "));
+    let dir = runtime.join("sessions/s1");
+    let identity = poimen_daemon::read_meta(&dir).unwrap();
+    let pid = identity.child_pid.to_string();
+    let check_cli = || {
+        assert!(cli(&["list"]).contains(&pid));
+        let info = cli(&["inspect", "s1"]);
+        assert!(info.contains(&format!("holder_pid: {}", identity.holder_pid)));
+        assert!(info.contains(&format!("child_pid: {pid}")));
+        assert!(info.contains("state: running"));
+        assert!(info.contains("cleanup_capability: "));
+        #[cfg(target_os = "linux")]
+        {
+            assert!(
+                info.contains("memory_source: rss") || info.contains("memory_source: cgroup_v2"),
+                "{info}"
+            );
+            assert!(info.lines().any(|l| {
+                l.strip_prefix("memory_bytes: ")
+                    .and_then(|n| n.parse::<u64>().ok())
+                    .is_some_and(|n| n > 0)
+            }));
+        }
+        let view: Value = serde_json::from_str(&cli(&["pane", "read", "w1:p1"])).unwrap();
+        assert_eq!(view["session"], "s1");
+        assert!(view["text"].as_str().unwrap().contains("parity-ready"));
+    };
+    check_cli();
+    let open_tui = |lose_client: bool| {
+        let args = vec![
+            "-u".into(),
+            "POIMEN_RUNTIME_DIR".into(),
+            "-u".into(),
+            "POIMEN_SOCKET".into(),
+            format!("XDG_CONFIG_HOME={}", root.display()),
+            format!("HOME={}", root.display()),
+            format!("PATH={path}"),
+            "SHELL=/bin/sh".into(),
+            BIN.into(),
+            "--runtime-dir".into(),
+            runtime.display().to_string(),
+            "tui".into(),
+            "--ascii".into(),
+        ];
+        let (mut tui, mut reader, mut writer) = poimen_holder::pty::Pty::spawn(
+            "/usr/bin/env",
+            &args,
+            Some(&root),
+            poimen_holder::pty::Size { rows: 24, cols: 80 },
+        )
+        .unwrap();
+        let (tx, rx) = mpsc::channel();
+        thread::spawn(move || {
+            let mut buf = [0; 4096];
+            while let Ok(n) = reader.read(&mut buf) {
+                if n == 0 || tx.send(buf[..n].to_vec()).is_err() {
+                    break;
+                }
+            }
+        });
+        let mut screen = MiniVtScreen::new(24, 80);
+        let mut expect = |needle: &str| wait_screen_contains(&rx, &mut screen, needle);
+        let mut send = |keys: &[u8]| {
+            writer.write_all(keys).unwrap();
+            writer.flush().unwrap();
+        };
+        expect("parity-ready");
+        expect("Ctrl-b:");
+        expect("[d detach]");
+        send(&[0x1c]);
+        expect("NAV:");
+        send(b"T");
+        expect("Tasks / lowmem");
+        expect("[Focus] [Stop]");
+        expect(&pid);
+        #[cfg(target_os = "linux")]
+        expect("MiB");
+        if lose_client {
+            send(b"\r");
+            expect("PTY");
+            send(b"printf 'from-%s\\n' tui\r");
+            expect("from-tui");
+            tui.kill().unwrap();
+        } else {
+            send(b"x");
+            expect("closed s1");
+            send(&[b'q', 0x02, b'd']);
+        }
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while tui.try_wait().unwrap().is_none() {
+            assert!(
+                Instant::now() < deadline,
+                "TUI did not exit (lost client = {lose_client})"
+            );
+            thread::sleep(Duration::from_millis(20));
+        }
+    };
+    open_tui(true);
+    check_cli();
+    first.child.kill().unwrap();
+    first.child.wait().unwrap();
+    let second = start_daemon(&runtime, path);
+    assert_eq!(cli(&request), created);
+    check_cli();
+    assert!(cli(&["pane", "read", "w1:p1"]).contains("from-tui"));
+    open_tui(false);
+    assert!(cli(&["inspect", "s1"]).contains("state: terminated"));
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !poimen_local::process_gone(identity.child_pid)
+        || !poimen_local::process_gone(identity.holder_pid)
+    {
+        assert!(Instant::now() < deadline, "session survived stop");
+        thread::sleep(Duration::from_millis(20));
+    }
+    drop(second);
+    drop(first);
+    fs::remove_dir_all(root).unwrap();
+}

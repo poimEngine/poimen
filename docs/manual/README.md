@@ -251,9 +251,27 @@ poimen inspect s1
 # Adjuntar en crudo a una sesión (salir sin cerrarla con Ctrl-])
 poimen attach s1
 
-# Detener una sesión y limpiar todo su árbol de procesos sin dejar huérfanos
+# Detener una sesión y comprobar el alcance de la limpieza
 poimen stop s1
 ```
+
+### Pasar de la CLI a la TUI y volver
+
+1. Ejecuta `poimen start --request-id revision-42 -- /bin/sh` con el daemon activo. Conserva el ID que devuelve, por ejemplo `s1`.
+2. En `poimen tui` pulsa `Ctrl-\` para navegar. `T` abre Tasks. Comprueba el PID y la RAM, selecciona una fila y pulsa Enter para escribir en esa terminal. `Ctrl-b d` desconecta el cliente.
+3. Desde otra terminal, `poimen inspect s1` consulta el estado y `poimen attach s1` recupera la pantalla. `Ctrl-]` sale de la conexión CLI.
+4. Guarda los cambios antes de pulsar `x` en Tasks o ejecutar `poimen stop s1`. Si aparece `stop unconfirmed`, vuelve a consultar el estado antes de dar por terminado el proceso.
+
+`inspect` añade los siguientes campos cuando responde el holder de una sesión activa. Los clientes que lean las líneas por nombre pueden ignorar los nuevos campos. El protocolo local sigue en v1.
+
+| Campo | Interpretación |
+| --- | --- |
+| `memory_bytes` | Valor en bytes que la TUI presenta en unidades legibles. Una muestra ausente se indica con `unknown`. |
+| `memory_source` | `cgroup_v2` para el grupo de la sesión cuando dispone de medida, `rss` para la suma residente de sus procesos o `unknown`. La suma RSS puede contar páginas compartidas varias veces. |
+| `descendant_count` | Número de procesos descendientes vivos, sin contar el programa principal. |
+| `cleanup_capability` | `cgroup_v2_delegated` para un grupo delegado o `process_group_limited` para el seguimiento limitado del árbol. Un proceso independiente puede escapar a esta segunda modalidad. |
+
+Si desaparece el holder, `inspect` pasa a `failed` y deja de mostrar sus PID como activos. Una desconexión del cliente conserva el proceso y la pantalla mientras estén vivos el programa y su holder.
 
 ---
 
