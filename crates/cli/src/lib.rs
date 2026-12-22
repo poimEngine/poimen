@@ -184,11 +184,7 @@ where
                 })?;
             json_cli::run_policy(&runtime, &rest, governor.name())
         }
-        "start" => {
-            let (runtime, rest) =
-                extract_runtime_dir(runtime_override, rest).map_err(CliError::Message)?;
-            run_start(&runtime, &rest).map_err(CliError::Message)
-        }
+        "start" => run_start(runtime_override, &rest).map_err(CliError::Message),
         "list" => {
             let (runtime, _) =
                 extract_runtime_dir(runtime_override, rest).map_err(CliError::Message)?;
@@ -519,7 +515,7 @@ fn run_holder(args: &[String], governor: &dyn ResourceGovernor) -> Result<(), St
     .map_err(|e| format!("holder error: {e}"))
 }
 
-fn run_start(runtime_dir: &Path, args: &[String]) -> Result<(), String> {
+fn run_start(mut runtime_override: Option<PathBuf>, args: &[String]) -> Result<(), String> {
     let mut request_id = None;
     let mut cwd: Option<String> = None;
     let mut workspace: Option<WorkspaceId> = None;
@@ -528,6 +524,12 @@ fn run_start(runtime_dir: &Path, args: &[String]) -> Result<(), String> {
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
+            // After the program name, every flag belongs to the child.
+            "--runtime-dir" => {
+                let dir = args.get(i + 1).ok_or("--runtime-dir requires a path")?;
+                runtime_override = Some(PathBuf::from(dir));
+                i += 2;
+            }
             "--request-id" => {
                 if request_id.is_some() {
                     return Err("duplicate --request-id".into());
@@ -581,7 +583,8 @@ fn run_start(runtime_dir: &Path, args: &[String]) -> Result<(), String> {
         (shell, Vec::new())
     };
 
-    let mut client = DaemonClient::connect(runtime_dir)?;
+    let runtime_dir = resolve_runtime_dir(runtime_override, &[])?;
+    let mut client = DaemonClient::connect(&runtime_dir)?;
     match client.call(RequestBody::Create {
         program,
         args: prog_args,
@@ -592,7 +595,7 @@ fn run_start(runtime_dir: &Path, args: &[String]) -> Result<(), String> {
         extra_env: Default::default(),
     })? {
         ResponseBody::Created { info } => {
-            let pid_str = read_meta(&session_dir(runtime_dir, info.id))
+            let pid_str = read_meta(&session_dir(&runtime_dir, info.id))
                 .map(|m| m.child_pid.to_string())
                 .unwrap_or_else(|_| "-".to_string());
             let pane_suffix = info

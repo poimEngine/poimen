@@ -1965,3 +1965,51 @@ fn process_names_from_live_ptys_reach_the_explorer() {
     drop(daemon);
     fs::remove_dir_all(root).unwrap();
 }
+
+#[test]
+fn start_keeps_runtime_dir_arguments_after_the_program() {
+    let root = temp_dir("argv");
+    let runtime = root.join("run");
+    let path = "/usr/bin:/bin";
+    let daemon = start_daemon(&runtime, path);
+    let other = root.join("other");
+    // Select the real daemon after `start`. Everything after the executable
+    // belongs to the child, including a literal trailing --runtime-dir.
+    for (i, separator) in [false, true].into_iter().enumerate() {
+        let marker = root.join(format!("received-{i}"));
+        let mut args = vec![
+            "start",
+            "--cwd",
+            root.to_str().unwrap(),
+            "--runtime-dir",
+            runtime.to_str().unwrap(),
+        ];
+        if separator {
+            args.push("--");
+        }
+        args.extend([
+            "/bin/sh",
+            "-c",
+            r#"printf '%s\n' "$@" > "$0""#,
+            marker.to_str().unwrap(),
+            "--runtime-dir",
+            "child-dir",
+            "--runtime-dir",
+        ]);
+        let out = run_poimen(&other, &root, &root, path, &args);
+        assert!(out.status.success(), "{out:?}");
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while fs::read_to_string(&marker).unwrap_or_default()
+            != "--runtime-dir\nchild-dir\n--runtime-dir\n"
+        {
+            assert!(
+                Instant::now() < deadline,
+                "wrong child arguments: {:?}",
+                fs::read_to_string(&marker)
+            );
+            thread::sleep(Duration::from_millis(10));
+        }
+    }
+    drop(daemon);
+    fs::remove_dir_all(root).unwrap();
+}
