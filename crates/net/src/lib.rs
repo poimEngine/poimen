@@ -1,0 +1,281 @@
+//! Optional asynchronous transport island for the synchronous daemon.
+//!
+//! The daemon keeps its threads, locks and single SQLite writer. When a network is
+//! switched on, [`Net::start`] runs one `current_thread` runtime on its own thread and
+//! connects it to the daemon through two bounded queues. Nothing here starts on its own:
+//! with the network off there is no runtime, no thread and no memory cost.
+//!
+//! Callers never touch `tokio`: [`Net::send`], [`Net::send_timeout`] and [`Inbox::recv_timeout`]
+//! are plain blocking-free or timed calls.
+
+pub mod sim;
+
+use std::future::Future;
+use std::io;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::mpsc::{self, RecvTimeoutError, TrySendError};
+use std::sync::{Arc, Mutex};
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
+use tokio::sync::{mpsc as queue, watch};
+
+/// Largest payload accepted from the daemon or from a peer (the local frame budget).
+pub const MAX_FRAME_BYTES: usize = 64 * 1024;
+const RETRY: Duration = Duration::from_millis(1);
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Frame {
+    pub peer: String,
+    pub payload: Vec<u8>,
+}
+
+/// A bidirectional link to other machines. `ponytail:` replaced by the common `PeerTransport`
+/// of P11 (#153); this trait only fixes what the bridge needs from it.
+///
+/// `recv` must be cancel safe: the bridge drops it when it shuts down or while it applies
+/// backpressure, and a frame must not be lost by that.
+pub trait Transport: Send + 'static {
+    /// Both methods take `&self` because the bridge sends and receives at the same time.
+    /// A send that waits for the peer must never stop the bridge from reading.
+    fn send(&self, frame: Frame) -> impl Future<Output = io::Result<()>> + Send;
+    /// `Ok(None)` means the peer closed the link.
+    fn recv(&self) -> impl Future<Output = io::Result<Option<Frame>>> + Send;
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct Limits {
+    /// Frames waiting to leave. A full queue refuses new frames instead of growing.
+    pub outbound: usize,
+    /// Frames waiting for the daemon. While it is full the bridge stops reading the link.
+    pub inbound: usize,
+}
+
+impl Default for Limits {
+    fn default() -> Self {
+        Self {
+            outbound: 64,
+            inbound: 64,
+        }
+    }
+}
+
+/// The bridge has ended and nothing more will arrive.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Closed;
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum SendError {
+    /// The outbound queue is full. The frame comes back so the caller decides what to do.
+    Full(Frame),
+    /// The bridge has stopped, or the link closed.
+    Closed,
+    TooLarge,
+}
+
+#[derive(Debug, Default)]
+struct Counters {
+    sent: AtomicU64,
+    received: AtomicU64,
+    link_errors: AtomicU64,
+    inbound_stalls: AtomicU64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Stats {
+    pub sent: u64,
+    pub received: u64,
+    pub link_errors: u64,
+    /// Times the bridge held a frame because the daemon was not reading.
+    pub inbound_stalls: u64,
+}
+
+/// Handle used by the daemon to send frames and to stop the bridge.
+pub struct Net {
+    outbound: queue::Sender<Frame>,
+    stop: watch::Sender<bool>,
+    counters: Arc<Counters>,
+    worker: Mutex<Option<JoinHandle<()>>>,
+}
+
+/// Frames arriving from the link, in order.
+pub struct Inbox {
+    inbound: mpsc::Receiver<Frame>,
+}
+
+impl Net {
+    /// Start the runtime thread and run the bridge over `transport`.
+    pub fn start<T: Transport>(transport: T, limits: Limits) -> io::Result<(Net, Inbox)> {
+        let limits = Limits {
+            outbound: limits.outbound.max(1),
+            inbound: limits.inbound.max(1),
+        };
+        let (out_tx, out_rx) = queue::channel(limits.outbound);
+        let (in_tx, in_rx) = mpsc::sync_channel(limits.inbound);
+        let (stop_tx, stop_rx) = watch::channel(false);
+        let counters = Arc::new(Counters::default());
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()?;
+        let worker = thread::Builder::new().name("poimen-net".into()).spawn({
+            let counters = counters.clone();
+            move || runtime.block_on(bridge(transport, out_rx, in_tx, stop_rx, counters))
+        })?;
+        Ok((
+            Net {
+                outbound: out_tx,
+                stop: stop_tx,
+                counters,
+                worker: Mutex::new(Some(worker)),
+            },
+            Inbox { inbound: in_rx },
+        ))
+    }
+
+    /// Queue a frame without waiting.
+    pub fn send(&self, frame: Frame) -> Result<(), SendError> {
+        if frame.payload.len() > MAX_FRAME_BYTES {
+            return Err(SendError::TooLarge);
+        }
+        self.outbound.try_send(frame).map_err(|e| match e {
+            queue::error::TrySendError::Full(frame) => SendError::Full(frame),
+            queue::error::TrySendError::Closed(_) => SendError::Closed,
+        })
+    }
+
+    /// Queue a frame, waiting up to `timeout` for room. Returns the frame on timeout.
+    pub fn send_timeout(&self, mut frame: Frame, timeout: Duration) -> Result<(), SendError> {
+        let deadline = Instant::now() + timeout;
+        loop {
+            match self.send(frame) {
+                Err(SendError::Full(back)) if Instant::now() < deadline => {
+                    frame = back;
+                    thread::sleep(RETRY);
+                }
+                other => return other,
+            }
+        }
+    }
+
+    pub fn stats(&self) -> Stats {
+        Stats {
+            sent: self.counters.sent.load(Ordering::Relaxed),
+            received: self.counters.received.load(Ordering::Relaxed),
+            link_errors: self.counters.link_errors.load(Ordering::Relaxed),
+            inbound_stalls: self.counters.inbound_stalls.load(Ordering::Relaxed),
+        }
+    }
+
+    /// Cancel everything in flight and wait for the thread to end. Safe to call twice.
+    pub fn shutdown(&self) {
+        let _ = self.stop.send(true);
+        let worker = self.worker.lock().unwrap_or_else(|e| e.into_inner()).take();
+        if let Some(worker) = worker {
+            let _ = worker.join();
+        }
+    }
+}
+
+impl Drop for Net {
+    fn drop(&mut self) {
+        self.shutdown();
+    }
+}
+
+impl Inbox {
+    /// `Ok(None)` on timeout, `Err(Closed)` once the bridge has ended and the queue is empty.
+    pub fn recv_timeout(&self, timeout: Duration) -> Result<Option<Frame>, Closed> {
+        match self.inbound.recv_timeout(timeout) {
+            Ok(frame) => Ok(Some(frame)),
+            Err(RecvTimeoutError::Timeout) => Ok(None),
+            Err(RecvTimeoutError::Disconnected) => Err(Closed),
+        }
+    }
+}
+
+/// Run `work` unless a stop arrives first. `None` means stop.
+async fn unless_stopped<F: Future>(stop: &mut watch::Receiver<bool>, work: F) -> Option<F::Output> {
+    tokio::select! {
+        biased;
+        _ = stop.changed() => None,
+        out = work => Some(out),
+    }
+}
+
+/// Sending and receiving run as two futures on the same thread. Either ending stops both,
+/// which closes the queues so the daemon sees `Closed`.
+async fn bridge<T: Transport>(
+    link: T,
+    outbound: queue::Receiver<Frame>,
+    inbound: mpsc::SyncSender<Frame>,
+    stop: watch::Receiver<bool>,
+    counters: Arc<Counters>,
+) {
+    tokio::select! {
+        _ = send_loop(&link, outbound, stop.clone(), &counters) => {}
+        _ = receive_loop(&link, inbound, stop, &counters) => {}
+    }
+}
+
+async fn send_loop<T: Transport>(
+    link: &T,
+    mut outbound: queue::Receiver<Frame>,
+    mut stop: watch::Receiver<bool>,
+    counters: &Counters,
+) {
+    while let Some(frame) = tokio::select! {
+        biased;
+        _ = stop.changed() => None,
+        frame = outbound.recv() => frame,
+    } {
+        let Some(sent) = unless_stopped(&mut stop, link.send(frame)).await else {
+            return;
+        };
+        count_send(sent, counters);
+    }
+}
+
+async fn receive_loop<T: Transport>(
+    link: &T,
+    inbound: mpsc::SyncSender<Frame>,
+    mut stop: watch::Receiver<bool>,
+    counters: &Counters,
+) {
+    loop {
+        let Some(received) = unless_stopped(&mut stop, link.recv()).await else {
+            return;
+        };
+        let mut frame = match received {
+            Ok(Some(frame)) if frame.payload.len() <= MAX_FRAME_BYTES => frame,
+            Ok(Some(_)) => {
+                counters.link_errors.fetch_add(1, Ordering::Relaxed);
+                continue;
+            }
+            Ok(None) | Err(_) => return,
+        };
+        counters.received.fetch_add(1, Ordering::Relaxed);
+        // While the daemon is not reading, the link is not read either.
+        loop {
+            match inbound.try_send(frame) {
+                Ok(()) => break,
+                Err(TrySendError::Disconnected(_)) => return,
+                Err(TrySendError::Full(back)) => {
+                    frame = back;
+                    counters.inbound_stalls.fetch_add(1, Ordering::Relaxed);
+                    if unless_stopped(&mut stop, tokio::time::sleep(RETRY))
+                        .await
+                        .is_none()
+                    {
+                        return;
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn count_send(sent: io::Result<()>, counters: &Counters) {
+    match sent {
+        Ok(()) => counters.sent.fetch_add(1, Ordering::Relaxed),
+        Err(_) => counters.link_errors.fetch_add(1, Ordering::Relaxed),
+    };
+}

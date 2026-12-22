@@ -9,6 +9,8 @@ mod holder_client;
 mod queue;
 mod reconcile;
 mod server;
+#[cfg(feature = "net")]
+pub use poimen_net as net;
 mod store;
 mod topology_state;
 mod transport;
