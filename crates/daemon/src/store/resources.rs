@@ -1,5 +1,6 @@
 //! Conditional writes for the local resource projection.
-use super::{Store, now_ms};
+use super::{Store, lifecycle, now_ms};
+use poimen_domain::lifecycle::Fault;
 use poimen_domain::resource::{Mutation, Rejection, Resource, Spec, Transition};
 use poimen_domain::topology::{MachineId, WorkspaceId};
 use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
@@ -7,6 +8,7 @@ use uuid::Uuid;
 
 #[derive(Debug)]
 pub enum ResourceError {
+    Lifecycle(Fault),
     Missing,
     IdempotencyConflict,
     Rejected(Rejection),
@@ -17,6 +19,15 @@ pub enum ResourceError {
 impl ResourceError {
     pub fn code(&self) -> &'static str {
         match self {
+            Self::Lifecycle(fault) => match fault {
+                Fault::InvalidTransition => "invalid_transition",
+                Fault::InvalidGraph => "invalid_graph",
+                Fault::DuplicateUid => "conflict",
+                Fault::StaleAttempt => "stale_attempt",
+                Fault::InvalidEvidence => "invalid_evidence",
+                Fault::MissingEvidence => "missing_evidence",
+                Fault::CleanupRequired => "cleanup_required",
+            },
             Self::Missing => "not_found",
             Self::IdempotencyConflict => "idempotency_conflict",
             Self::Rejected(Rejection::Conflict) => "conflict",
@@ -43,7 +54,7 @@ impl From<serde_json::Error> for ResourceError {
     }
 }
 
-fn read(db: &Connection, uid: Uuid) -> Result<Resource, ResourceError> {
+pub(super) fn read(db: &Connection, uid: Uuid) -> Result<Resource, ResourceError> {
     let document: String = db
         .query_row(
             "SELECT document FROM resources WHERE uid=?1",
@@ -63,11 +74,39 @@ pub(super) fn apply(
     change: Mutation,
 ) -> Result<(Resource, Transition), ResourceError> {
     let current = read(tx, uid)?;
+    lifecycle::check_generic(&current.spec)?;
+    if let Mutation::ReplaceSpec(spec) = &change {
+        lifecycle::check_generic(spec)?;
+    }
     let (row, op) = current
         .transition(authority, expected, change, now_ms() as i64)
         .map_err(ResourceError::Rejected)?;
+    write(tx, &row, expected, op)?;
+    Ok((row, op))
+}
+
+pub(super) fn insert(tx: &Transaction<'_>, row: &Resource) -> Result<(), ResourceError> {
+    let inserted = tx.execute(
+        "INSERT INTO resources(uid,document) SELECT ?1,?2
+         WHERE NOT EXISTS(SELECT 1 FROM retired_resources WHERE uid=?1)
+         ON CONFLICT(uid) DO NOTHING",
+        params![row.uid.to_string(), serde_json::to_string(row)?],
+    )?;
+    if inserted != 1 {
+        return Err(ResourceError::Rejected(Rejection::Conflict));
+    }
+    Ok(())
+}
+
+pub(super) fn write(
+    tx: &Transaction<'_>,
+    row: &Resource,
+    expected: u64,
+    op: Transition,
+) -> Result<(), ResourceError> {
+    let uid = row.uid;
     let affected = match op {
-        Transition::Unchanged => return Ok((row, op)),
+        Transition::Unchanged => return Ok(()),
         Transition::Modified => tx.execute(
             "UPDATE resources SET document=?3 WHERE uid=?1 AND resource_version=?2",
             params![uid.to_string(), expected, serde_json::to_string(&row)?],
@@ -80,7 +119,7 @@ pub(super) fn apply(
     if affected != 1 {
         return Err(ResourceError::Rejected(Rejection::Conflict));
     }
-    Ok((row, op))
+    Ok(())
 }
 
 impl Store {
@@ -92,6 +131,7 @@ impl Store {
         name: String,
         spec: Spec,
     ) -> Result<Resource, ResourceError> {
+        lifecycle::check_generic(&spec)?;
         let row = Resource::new(
             Uuid::now_v7(),
             kind,
@@ -105,10 +145,7 @@ impl Store {
         let tx = self
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        tx.execute(
-            "INSERT INTO resources(uid,document) VALUES(?1,?2)",
-            params![row.uid.to_string(), serde_json::to_string(&row)?],
-        )?;
+        insert(&tx, &row)?;
         tx.commit()?;
         Ok(row)
     }

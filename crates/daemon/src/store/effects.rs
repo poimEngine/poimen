@@ -9,6 +9,10 @@ use uuid::{Uuid, Variant};
 
 #[derive(Debug, Clone, Serialize)]
 pub enum ResourceCommand {
+    Execution {
+        workspace: String,
+        command: poimen_domain::lifecycle::Command,
+    },
     Create {
         uid: Uuid,
         kind: String,
@@ -87,6 +91,15 @@ fn stage(
     }
 
     let (row, changed) = match command {
+        ResourceCommand::Execution { workspace, command } => {
+            let workspace = workspace
+                .parse()
+                .map_err(|_| ResourceError::Rejected(Rejection::Invalid))?;
+            (
+                super::lifecycle::apply(tx, authority, workspace, command)?,
+                true,
+            )
+        }
         ResourceCommand::Create {
             uid,
             kind,
@@ -97,6 +110,7 @@ fn stage(
             let workspace = workspace
                 .parse()
                 .map_err(|_| ResourceError::Rejected(Rejection::Invalid))?;
+            super::lifecycle::check_generic(&spec)?;
             let resource = Resource::new(
                 uid,
                 kind,
@@ -107,15 +121,7 @@ fn stage(
                 now_ms() as i64,
             )
             .map_err(ResourceError::Rejected)?;
-            let inserted = tx.execute(
-                "INSERT INTO resources(uid,document) SELECT ?1,?2
-                 WHERE NOT EXISTS(SELECT 1 FROM retired_resources WHERE uid=?1)
-                 ON CONFLICT(uid) DO NOTHING",
-                params![uid.to_string(), serde_json::to_string(&resource)?],
-            )?;
-            if inserted != 1 {
-                return Err(ResourceError::Rejected(Rejection::Conflict));
-            }
+            resources::insert(tx, &resource)?;
             (resource, true)
         }
         ResourceCommand::Change {

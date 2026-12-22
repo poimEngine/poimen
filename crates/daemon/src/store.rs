@@ -30,6 +30,7 @@ pub(crate) mod attempts;
 mod effects;
 pub use effects::{Receipt, ResourceCommand};
 mod journal;
+mod lifecycle;
 use journal::Journal;
 mod resources;
 pub use resources::ResourceError;
