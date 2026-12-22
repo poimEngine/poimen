@@ -6,7 +6,7 @@ El daemon y cada holder verifican el UID que informa el sistema operativo antes 
 
 Una terminal externa autenticada permite administrar todos los espacios del usuario. En un panel que el daemon reconoce, `poimen list`, `poimen workspace list` y `poimen agent list` muestran su espacio. Las etiquetas y las páginas siguientes conservan ese límite. La inspección, la conexión, la desconexión, la parada y la consulta de accesos exigen una sesión del mismo espacio.
 
-En una shell ordinaria, las sesiones que se crean sin especificar espacio heredan el del panel. Un agente registrado solicita hijos mediante `poimen agent coord delegate`. Para crear otro espacio o modificar las concesiones de acceso utiliza una terminal externa de confianza.
+En una shell ordinaria, las sesiones que se crean sin especificar espacio heredan el del panel. Un agente registrado solicita hijos mediante `poimen agent coord delegate`. Para crear otro espacio o modificar las concesiones de acceso utiliza una terminal externa de confianza. Una sesión creada desde un panel no elige su nivel de reserva con `POIMEN_ROLE`: obtiene la reserva ordinaria. Solo una terminal externa, o un rol delegado con `poimen agent coord delegate`, usa el nivel que fija la configuración.
 
 Este control se aplica a las operaciones del daemon según la sesión Unix que reconoce. La cuenta y los procesos que puedan acceder a sus archivos siguen siendo de confianza. Utiliza cuentas separadas para cargas que necesiten aislamiento del sistema operativo.
 

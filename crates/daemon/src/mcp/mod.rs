@@ -410,6 +410,7 @@ fn delegate(
         None,
         &prepared.env,
         Some(&scope),
+        true, // the role comes from the daemon's own configuration
     ) {
         ResponseBody::Created { info } => Ok(
             json!({"name":name,"role":role.name,"session":info.id.to_string(),

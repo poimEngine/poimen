@@ -391,6 +391,7 @@ fn handle_client(shared: Arc<Shared>, mut conn: UnixStream, client_id: ClientId)
                     None,
                     &extra_env,
                     Some(&agent),
+                    scope.is_none(),
                 )
             }
             RequestBody::Create {
@@ -412,6 +413,7 @@ fn handle_client(shared: Arc<Shared>, mut conn: UnixStream, client_id: ClientId)
                 request_id.as_deref(),
                 &extra_env,
                 None,
+                scope.is_none(),
             ),
             RequestBody::List => handle_list(&shared, None, scope),
             RequestBody::ListAfter { cursor } => handle_list(&shared, Some(cursor), scope),
@@ -537,6 +539,7 @@ fn handle_create(
     request_id: Option<&str>,
     extra_env: &BTreeMap<String, String>,
     scope: Option<&Scope>,
+    trusted_role: bool,
 ) -> ResponseBody {
     if let Some(scope) = scope
         && (poimen_config::validate_slug(&scope.policy.name).is_err()
@@ -647,7 +650,10 @@ fn handle_create(
         }
     }
 
-    let reservation = crate::admission::request(extra_env.get("POIMEN_ROLE").map(String::as_str));
+    let reservation = crate::admission::request(
+        extra_env.get("POIMEN_ROLE").map(String::as_str),
+        trusted_role,
+    );
     let capacity::Launch { uid, id, dir, ctx } = match capacity::reserve(
         shared,
         requester,

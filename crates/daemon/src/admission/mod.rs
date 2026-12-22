@@ -20,8 +20,10 @@ pub(crate) struct Candidate {
     pub state: State,
 }
 
-pub(crate) fn request(name: Option<&str>) -> AdmissionRequest {
-    let Some(name) = name else {
+/// `name` comes from the client's `POIMEN_ROLE`. A client running inside a pane is not trusted
+/// to name its own tier, so its claim is ignored and the session gets the default reservation.
+pub(crate) fn request(name: Option<&str>, trusted: bool) -> AdmissionRequest {
+    let Some(name) = name.filter(|_| trusted) else {
         return estimate(ResourceRole::Active);
     };
     // Never use POIMEN_RESOURCE_ROLE or project configuration to grant Lead.
@@ -52,5 +54,21 @@ pub(crate) fn estimate(role: ResourceRole) -> AdmissionRequest {
     AdmissionRequest {
         role,
         estimated_bytes: mib << 20,
+    }
+}
+
+#[cfg(test)]
+mod role_tests {
+    use super::*;
+
+    #[test]
+    fn a_pane_cannot_name_its_own_reservation_tier() {
+        // An unknown role is a Worker for a trusted caller, so the difference below can only
+        // come from the client's claim being ignored.
+        let trusted = request(Some("no-such-role"), true);
+        let pane = request(Some("no-such-role"), false);
+        assert_eq!(trusted.role, ResourceRole::Worker);
+        assert_eq!(pane, request(None, true));
+        assert_eq!(pane.role, ResourceRole::Active);
     }
 }
