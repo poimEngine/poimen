@@ -8,6 +8,7 @@ publish.workspace = true
 [dependencies]
 poimen-local = { path = "../local" }
 poimen-domain = { path = "../domain" }
+uuid = { version = "1", features = ["v7"] }
 poimen-protocol = { path = "../protocol" }
 poimen-config = { path = "../config" }
 poimen-sdk = { path = "../sdk" }

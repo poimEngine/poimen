@@ -2,5 +2,6 @@
 
 pub mod access;
 pub mod bus;
+pub mod resource;
 pub mod session;
 pub mod topology;

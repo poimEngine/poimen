@@ -55,6 +55,8 @@ El daemon migra la base anterior al primer arranque. Consulta [cómo comprobar y
 
 ---
 
+Para desarrollar controladores, consulta [cómo versionar recursos y resolver escrituras concurrentes](recursos-versionados.md).
+
 ## 3. Usar la TUI interactiva (`poimen tui`)
 
 ```bash
