@@ -5,6 +5,8 @@ use std::collections::{BTreeMap, BTreeSet};
 
 pub const VERSION: u32 = 1;
 pub const MAX_DOCUMENT_BYTES: usize = 1024 * 1024;
+pub const MAX_NODES: usize = 128;
+pub const MAX_EDGES: usize = 512;
 
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
@@ -91,6 +93,12 @@ impl Flow {
         if self.version != VERSION {
             return Err(format!("unsupported flow version {}", self.version));
         }
+        if self.nodes.len() > MAX_NODES {
+            return Err(format!("flow exceeds maximum of {MAX_NODES} nodes"));
+        }
+        if self.edges.len() > MAX_EDGES {
+            return Err(format!("flow exceeds maximum of {MAX_EDGES} edges"));
+        }
         let mut nodes = BTreeMap::new();
         let mut ports = BTreeMap::new();
         let mut degree = BTreeMap::new();
@@ -119,6 +127,7 @@ impl Flow {
             return Err(format!("unknown coordinator {:?}", self.coordinator));
         }
         let mut outgoing = BTreeMap::<&str, BTreeSet<&str>>::new();
+        let mut neighbors = BTreeMap::<&str, BTreeSet<&str>>::new();
         for edge in &self.edges {
             let (src, dst) = (edge.from.as_str(), edge.to.as_str());
             let source = nodes
@@ -139,9 +148,26 @@ impl Flow {
             if !outgoing.entry(src).or_default().insert(dst) {
                 return Err(format!("duplicate dependency {src} -> {dst}"));
             }
+            neighbors.entry(src).or_default().insert(dst);
+            neighbors.entry(dst).or_default().insert(src);
         }
         if let Some(((node, input), _)) = ports.first_key_value() {
             return Err(format!("missing producer for {node}.{input}"));
+        }
+        let mut visited = BTreeSet::from([self.coordinator.as_str()]);
+        let mut stack = vec![self.coordinator.as_str()];
+        while let Some(node) = stack.pop() {
+            for &next in neighbors.get(node).into_iter().flatten() {
+                if visited.insert(next) {
+                    stack.push(next);
+                }
+            }
+        }
+        if let Some(&disconnected) = nodes.keys().find(|id| !visited.contains(*id)) {
+            return Err(format!(
+                "node {disconnected} is disconnected from coordinator {}",
+                self.coordinator
+            ));
         }
         // Iterative traversal also handles deeply nested imported flows.
         let mut ready: Vec<_> = degree
