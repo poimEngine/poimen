@@ -163,6 +163,7 @@ mod tests {
                     estimated_bytes: 0,
                 },
                 child_pid: None,
+                child_birth: None,
                 holder: None,
                 attempt: None,
                 topology: None,

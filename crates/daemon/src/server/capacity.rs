@@ -272,6 +272,7 @@ pub(super) fn reserve(
                 reservation,
                 dir: dir.clone(),
                 child_pid: None,
+                child_birth: None,
                 holder: None,
                 attempt: Some(uid),
                 topology: Some(session_topo),

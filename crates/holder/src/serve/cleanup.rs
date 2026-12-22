@@ -19,6 +19,10 @@ impl Stop {
         self.last.is_some()
     }
 
+    fn has_exit(&self) -> bool {
+        self.last.as_ref().is_some_and(|r| r.exit.is_some())
+    }
+
     fn begin(&mut self, child_pid: u32, outcome: CleanupOutcome, exit: Option<ExitInfo>) {
         self.last = Some(Receipt {
             session: outcome.session.to_string(),
@@ -93,7 +97,14 @@ pub(super) fn terminate(shared: &Shared) -> HolderResponseBody {
         let (outcome, exit) = shared.scope.cleanup(&shared.pty, Duration::from_secs(2));
         stop.begin(shared.child_pid, outcome, exit.map(exit_info));
     } else {
-        let exit = lock(&shared.pty).try_wait().ok().flatten().map(exit_info);
+        shared.scope.retry_kill_cgroup();
+        let exit = {
+            let mut pty = lock(&shared.pty);
+            if !stop.has_exit() {
+                let _ = pty.kill();
+            }
+            pty.try_wait().ok().flatten().map(exit_info)
+        };
         stop.observe(
             exit,
             shared.scope.attributable_pids(),

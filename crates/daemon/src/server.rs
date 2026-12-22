@@ -66,6 +66,7 @@ pub(crate) struct SessionEntry {
     pub(crate) reservation: AdmissionRequest,
     pub(crate) dir: PathBuf,
     pub(crate) child_pid: Option<u32>,
+    pub(crate) child_birth: Option<String>,
     pub(crate) holder: Option<Process>,
     pub(crate) attempt: Option<Uuid>,
     pub(crate) topology: Option<SessionTopology>,
@@ -751,6 +752,7 @@ fn start_reserved(
         {
             let _ = entry.session.apply(Event::Started);
             entry.child_pid = Some(meta.child_pid);
+            entry.child_birth = poimen_local::process_birth(meta.child_pid).ok();
             return ResponseBody::Created { info: entry.info() };
         }
         // The frame may have arrived. Leave Starting charged until the
@@ -1387,9 +1389,12 @@ fn authorize_peer(
     let Some(pane) = peer_pane(shared, lineage)? else {
         return Ok(None);
     };
-    if spawn && lock(&shared.store).is_agent(pane).unwrap_or(true) {
-        let _ = lock(&shared.store).audit_denial(Some(pane), "raw_create");
-        eprintln!("poimen denied operation=raw_create actor={pane}");
+    if (spawn || matches!(request, RequestBody::Stop { .. }))
+        && lock(&shared.store).is_agent(pane).unwrap_or(true)
+    {
+        let op = if spawn { "raw_create" } else { "raw_stop" };
+        let _ = lock(&shared.store).audit_denial(Some(pane), op);
+        eprintln!("poimen denied operation={op} actor={pane}");
         return Err(());
     }
     let allowed = allowed_for_pane(
@@ -1417,6 +1422,13 @@ fn authorize_peer(
     Ok(Some(pane.workspace()))
 }
 
+fn pid_reused(pid: u32, recorded_birth: Option<&str>) -> bool {
+    let Some(recorded) = recorded_birth else {
+        return false;
+    };
+    poimen_local::process_birth(pid).is_ok_and(|live| live != recorded)
+}
+
 /// Every request uses the same publication barrier. Until the binding is visible,
 /// any new client could be the PTY child. After binding, only descendants of that
 /// holder must wait. An external operator can still inspect an uncertain start.
@@ -1425,10 +1437,10 @@ fn peer_pane(shared: &Shared, lineage: &[u32]) -> Result<Option<PaneId>, ()> {
     let mut reg = lock(&shared.registry);
     loop {
         if let Some(entry) = lineage.iter().find_map(|id| {
-            reg.sessions
-                .values()
-                .rev()
-                .find(|e| e.child_pid == Some(*id))
+            reg.sessions.values().rev().find(|e| {
+                e.child_pid == Some(*id)
+                    && !(e.session.state().is_final() && pid_reused(*id, e.child_birth.as_deref()))
+            })
         }) {
             let Some(topo) = entry.topology.as_ref() else {
                 return Err(());
@@ -1440,11 +1452,11 @@ fn peer_pane(shared: &Shared, lineage: &[u32]) -> Result<Option<PaneId>, ()> {
         }
         let mut pending = false;
         for entry in reg.sessions.values() {
-            if entry
-                .holder
-                .as_ref()
-                .is_some_and(|p| lineage[1..].contains(&p.pid))
-            {
+            if entry.holder.as_ref().is_some_and(|p| {
+                lineage[1..].contains(&p.pid)
+                    && !(entry.session.state().is_final()
+                        && pid_reused(p.pid, Some(p.birth.as_str())))
+            }) {
                 // A holder ancestor alone never grants a pane or operator authority.
                 if entry.child_pid.is_some() || entry.session.state().is_final() {
                     return Err(());
@@ -1585,5 +1597,14 @@ mod tests {
             assert!(!allowed_for_pane(me, &request, |_| None, |_| Some(other)));
             assert!(!allowed_for_pane(me, &request, |_| None, |_| None));
         }
+    }
+
+    #[test]
+    fn pid_reused_distinguishes_live_process_birth_from_dead_or_matching_pid() {
+        let me = std::process::id();
+        let birth = poimen_local::process_birth(me).unwrap();
+        assert!(!pid_reused(me, Some(&birth)));
+        assert!(!pid_reused(me, None));
+        assert!(pid_reused(me, Some("0:0")));
     }
 }

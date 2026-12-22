@@ -107,6 +107,14 @@ impl ProcessScope {
         self.cgroup_dir.as_deref()
     }
 
+    /// Re-trigger `cgroup.kill` on a delegated cgroup v2 leaf during cleanup retry.
+    /// Kernel-scoped to this session's cgroup so it cannot affect unrelated or reused PIDs.
+    pub fn retry_kill_cgroup(&self) {
+        if let Some(ref dir) = self.cgroup_dir {
+            let _ = write_cgroup_kill(dir);
+        }
+    }
+
     /// Return all live, non-zombie PIDs currently attributable to this session (excluding the holder itself).
     pub fn attributable_pids(&self) -> Vec<u32> {
         let self_pid = std::process::id();
