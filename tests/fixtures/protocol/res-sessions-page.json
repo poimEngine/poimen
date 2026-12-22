@@ -1,0 +1,18 @@
+{
+  "cursor": {
+    "after": 7,
+    "through": 20
+  },
+  "id": 3,
+  "sessions": [
+    {
+      "attached_clients": 1,
+      "id": "s7",
+      "owner": 1000,
+      "state": {
+        "kind": "running"
+      }
+    }
+  ],
+  "type": "sessions_page"
+}

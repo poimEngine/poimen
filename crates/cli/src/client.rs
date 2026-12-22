@@ -41,6 +41,10 @@ impl DaemonClient {
     }
 
     pub fn call(&mut self, body: RequestBody) -> Result<ResponseBody, String> {
+        poimen_protocol::collect_pages(body, |request| self.call_page(request))
+    }
+
+    fn call_page(&mut self, body: RequestBody) -> Result<ResponseBody, String> {
         let id = self.next_id;
         self.next_id += 1;
         write_request(&mut self.stream, &Request { id, body }).map_err(fmt_frame_err)?;

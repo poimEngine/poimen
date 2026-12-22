@@ -166,6 +166,12 @@ pub fn serve_with_history(
     cfg: Config,
     store: Option<Box<dyn poimen_local::history::HistoryStore>>,
 ) -> io::Result<()> {
+    if fit_geometry(cfg.size.rows, cfg.size.cols) != (cfg.size.rows, cfg.size.cols) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "invalid initial terminal geometry",
+        ));
+    }
     let history = crate::history::History::new(store)?;
     poimen_local::ensure_owned_dir(&cfg.dir, poimen_local::current_uid())?;
     poimen_local::reject_links(&cfg.dir)?;
@@ -294,7 +300,17 @@ pub fn serve_with_history(
 }
 
 fn reply(w: &Mutex<UnixStream>, id: u64, body: HolderResponseBody) -> Result<(), FrameError> {
-    write_frame(&mut *lock(w), &HolderResponse { id, body })
+    let mut socket = lock(w);
+    match write_frame(&mut *socket, &HolderResponse { id, body }) {
+        Err(FrameError::TooLarge(_)) => write_frame(
+            &mut *socket,
+            &HolderResponse {
+                id,
+                body: error(ErrorCode::FrameTooLarge, "response exceeds frame budget"),
+            },
+        ),
+        other => other,
+    }
 }
 
 fn error(code: ErrorCode, message: impl Into<String>) -> HolderResponseBody {
@@ -424,6 +440,11 @@ fn handle(shared: Arc<Shared>, conn: UnixStream) {
                 shared.input.revoke(&grant_id);
                 HolderResponseBody::Done
             }
+            HolderRequestBody::Resize { rows, cols }
+                if fit_geometry(rows, cols) != (rows, cols) =>
+            {
+                error(ErrorCode::InvalidRequest, "invalid terminal geometry")
+            }
             HolderRequestBody::Resize { rows, cols } => {
                 let pty = lock(&shared.pty);
                 let mut state = lock(&shared.state);
@@ -481,6 +502,10 @@ fn map_vt_color(c: VtColor) -> ScreenColor {
 fn build_screen_response(shared: &Shared, id: u64) -> HolderResponseBody {
     let (snap, output_offset) = {
         let st = lock(&shared.state);
+        let (rows, cols) = st.screen.size();
+        if fit_geometry(rows, cols) != (rows, cols) {
+            return error(ErrorCode::InvalidState, "invalid screen geometry");
+        }
         (st.screen.snapshot(), st.next_offset())
     };
     let lines: Vec<ScreenRow> = snap
@@ -519,8 +544,8 @@ fn build_screen_response(shared: &Shared, id: u64) -> HolderResponseBody {
         .map(|v| v.len() <= MAX_FRAME_LEN)
         .unwrap_or(false);
     if !fits {
-        // Pathological rainbow screen exceeds MAX_FRAME_LEN: fall back to plain runs per row so
-        // the frame always fits without dropping text.
+        // Preserve the text, strip styling first. If even the plain screen
+        // is too large, reply() returns a typed error on the same connection.
         screen.lines = snap
             .lines
             .iter()

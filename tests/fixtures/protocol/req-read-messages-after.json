@@ -1,0 +1,12 @@
+{
+  "cursor": {
+    "after": 12,
+    "through": 23
+  },
+  "id": 10,
+  "limit": 3,
+  "pane": "w1:p2",
+  "type": "read_messages_after",
+  "unread_only": true,
+  "workspace": "w1"
+}

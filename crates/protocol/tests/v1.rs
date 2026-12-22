@@ -38,6 +38,34 @@ fn requests() -> Vec<(&'static str, Request)> {
         ),
         ("req-list", r(3, RequestBody::List)),
         (
+            "req-list-after",
+            r(
+                9,
+                RequestBody::ListAfter {
+                    cursor: PageCursor {
+                        after: 7,
+                        through: 20,
+                    },
+                },
+            ),
+        ),
+        (
+            "req-read-messages-after",
+            r(
+                10,
+                RequestBody::ReadMessagesAfter {
+                    workspace: "w1".parse().unwrap(),
+                    pane: "w1:p2".parse().unwrap(),
+                    unread_only: true,
+                    limit: Some(3),
+                    cursor: PageCursor {
+                        after: 12,
+                        through: 23,
+                    },
+                },
+            ),
+        ),
+        (
             "req-inspect",
             r(4, RequestBody::Inspect { session: sid(7) }),
         ),
@@ -71,6 +99,41 @@ fn responses() -> Vec<(&'static str, Response)> {
                             status: ExitInfo::Code(0),
                         }),
                     ],
+                },
+            ),
+        ),
+        (
+            "res-sessions-page",
+            r(
+                3,
+                ResponseBody::SessionsPage {
+                    sessions: vec![info(StateInfo::Running)],
+                    cursor: PageCursor {
+                        after: 7,
+                        through: 20,
+                    },
+                },
+            ),
+        ),
+        (
+            "res-messages-page",
+            r(
+                8,
+                ResponseBody::MessagesPage {
+                    messages: vec![AgentMessageInfo {
+                        id: "m12".into(),
+                        workspace: "w1".parse().unwrap(),
+                        from: "w1:p1".parse().unwrap(),
+                        to: Some("w1:p2".parse().unwrap()),
+                        kind: MessageKindInfo::Brief,
+                        payload: "ready".into(),
+                        created_at_ms: 42,
+                        acked: false,
+                    }],
+                    cursor: PageCursor {
+                        after: 12,
+                        through: 23,
+                    },
                 },
             ),
         ),

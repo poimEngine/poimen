@@ -610,3 +610,168 @@ fn concurrent_create_receipts_survive_replay_and_reject_changed_arguments() {
     daemon.stop();
     fs::remove_dir_all(root).unwrap();
 }
+
+#[test]
+fn escaped_payloads_page_by_wire_bytes_and_keep_the_original_read_limit() {
+    use poimen_domain::bus::MAX_MESSAGE_PAYLOAD_BYTES;
+    use poimen_sdk::PoimenClient;
+    let root = unique_dir();
+    let runtime = root.join("run");
+    fs::create_dir_all(&root).unwrap();
+    let daemon = RunningDaemon::start(runtime.clone(), write_fake_holder(&root));
+    let mut client = Client::connect(&runtime);
+    let mut sdk = PoimenClient::connect(&socket_path(&runtime)).unwrap();
+    let workspace = "w1".parse().unwrap();
+    let from = "w1:p1".parse().unwrap();
+    let pane = "w1:p2".parse().unwrap();
+    let escaped = "\0".repeat(MAX_MESSAGE_PAYLOAD_BYTES);
+    for _ in 0..5 {
+        let sent = sdk
+            .send_message(
+                workspace,
+                from,
+                Some(pane),
+                MessageKindInfo::Brief,
+                &escaped,
+            )
+            .unwrap();
+        assert_eq!(sent.payload, escaped);
+    }
+    assert!(matches!(
+        client.call(RequestBody::SendMessage {
+            workspace,
+            from,
+            to: Some(pane),
+            kind: MessageKindInfo::Brief,
+            payload: "x".repeat(8193),
+        }),
+        ResponseBody::Error {
+            code: ErrorCode::InvalidRequest,
+            ..
+        }
+    ));
+    let cursor = match client.call(RequestBody::ReadMessages {
+        workspace,
+        pane,
+        unread_only: false,
+        limit: None,
+    }) {
+        ResponseBody::MessagesPage { messages, cursor } => {
+            assert_eq!(messages.len(), 1);
+            assert_eq!((cursor.after, cursor.through), (1, 5));
+            cursor
+        }
+        other => panic!("unexpected response {other:?}"),
+    };
+    sdk.send_message(workspace, from, None, MessageKindInfo::Brief, "late")
+        .unwrap();
+    assert!(matches!(
+        client.call(RequestBody::ReadMessagesAfter {
+            workspace,
+            pane: "w2:p3".parse().unwrap(),
+            unread_only: false,
+            limit: None,
+            cursor
+        }),
+        ResponseBody::Error {
+            code: ErrorCode::PermissionDenied,
+            ..
+        }
+    ));
+    let mut next = cursor;
+    for id in 2..=5 {
+        let response = client.call(RequestBody::ReadMessagesAfter {
+            workspace,
+            pane,
+            unread_only: false,
+            limit: None,
+            cursor: next,
+        });
+        let messages = match response {
+            ResponseBody::MessagesPage { messages, cursor } if id < 5 => {
+                assert_eq!(cursor.through, 5);
+                next = cursor;
+                messages
+            }
+            ResponseBody::Messages { messages } if id == 5 => messages,
+            _ => panic!("invalid continuation"),
+        };
+        assert_eq!(messages.len(), 1);
+        assert_eq!(messages[0].id, format!("m{id}"));
+    }
+    client.call(RequestBody::AckMessage {
+        message_id: "m2".into(),
+        pane,
+    });
+    assert!(
+        sdk.read_messages(workspace, pane, false, Some(0))
+            .unwrap()
+            .is_empty()
+    );
+    let unread = sdk.read_messages(workspace, pane, true, Some(3)).unwrap();
+    assert!(unread.iter().map(|m| m.id.as_str()).eq(["m1", "m3", "m4"]));
+    assert_eq!(
+        sdk.read_messages(workspace, pane, false, None)
+            .unwrap()
+            .len(),
+        6
+    );
+    drop((client, sdk));
+    daemon.stop();
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn oversized_responses_report_the_request_id_and_preserve_the_stream() {
+    let root = unique_dir();
+    let runtime = root.join("run");
+    fs::create_dir_all(&root).unwrap();
+    let daemon = RunningDaemon::start(runtime.clone(), write_fake_holder(&root));
+    let mut client = Client::connect(&runtime);
+    let workspace = "w1".parse().unwrap();
+    let pane = "w1:p2".parse().unwrap();
+    // Simulate a pre-limit entry in the existing database.
+    let db = rusqlite::Connection::open(state_db_path(&runtime)).unwrap();
+    db.execute("INSERT INTO agent_messages (workspace, from_pane, to_pane, kind, payload, created_at_ms, acked_by_json)
+                VALUES ('w1','w1:p1','w1:p2','brief',?1,42,'[]')", ["\0".repeat(16384)]).unwrap();
+    assert!(matches!(
+        client.call(RequestBody::ReadMessages {
+            workspace,
+            pane,
+            unread_only: false,
+            limit: None,
+        }),
+        ResponseBody::Error {
+            code: ErrorCode::FrameTooLarge,
+            ..
+        }
+    ));
+    for _ in 0..2 {
+        assert!(matches!(
+            client.call(RequestBody::RegisterWait {
+                workspace,
+                waiter: pane,
+                awaited: vec!["w1:p3".into()],
+                reason: "a".repeat(36_000),
+            }),
+            ResponseBody::WaitRegistered { .. }
+        ));
+    }
+    assert!(matches!(
+        client.call(RequestBody::ListWaits {
+            workspace,
+            waiter: Some(pane)
+        }),
+        ResponseBody::Error {
+            code: ErrorCode::FrameTooLarge,
+            ..
+        }
+    ));
+    assert!(matches!(
+        client.call(RequestBody::List),
+        ResponseBody::Sessions { .. }
+    ));
+    drop((db, client));
+    daemon.stop();
+    fs::remove_dir_all(root).unwrap();
+}

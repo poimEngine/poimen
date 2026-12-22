@@ -73,6 +73,11 @@ impl PoimenClient {
     }
 
     pub fn call(&mut self, body: RequestBody) -> Result<ResponseBody, SdkError> {
+        poimen_protocol::collect_pages(body, |request| self.call_page(request))
+    }
+
+    /// Exchange one frame without automatically following a page cursor.
+    pub fn call_page(&mut self, body: RequestBody) -> Result<ResponseBody, SdkError> {
         let id = self.next_id;
         self.next_id += 1;
         write_request(&mut self.stream, &Request { id, body }).map_err(SdkError::Frame)?;

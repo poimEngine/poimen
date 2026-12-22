@@ -43,6 +43,10 @@ The local transport checks Unix peer credentials and `holder.auth`. The private 
 
 Responses echo the request `id`. Pushed `output` and `exited` messages use id `0`. `exited` is sent after the last `output`, and the holder keeps running briefly afterwards so the daemon can read the exit status.
 
+## Terminal geometry
+
+Initial geometry and `resize` must fit 1–256 rows, 1–512 columns and at most 32,768 cells. The CLI and TUI constrain the physical terminal before requesting a resize. Invalid wire requests return `invalid_request` without changing the PTY or the screen. The holder checks the visible grid before taking a snapshot. If a styled `screen` exceeds 64 KiB of JSON, the holder retries with plain text. If that still exceeds the limit, `frame_too_large` carries the original request ID. Reduce the pane size and retry on the same connection. Text is never silently cut to fit.
+
 ## Input ordering
 
 `write` uses a positive, session-wide `input_seq`. `done` acknowledges admission into the ordered queue. It does not guarantee delivery to the child. An authorized retry at or below `last_input_seq` receives `duplicate`. Gaps are allowed. A rejected write leaves the sequence unchanged. To retry a full queue, keep the same number and do not send later writes ahead of it.

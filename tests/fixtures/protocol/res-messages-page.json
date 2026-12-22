@@ -1,0 +1,20 @@
+{
+  "cursor": {
+    "after": 12,
+    "through": 23
+  },
+  "id": 8,
+  "messages": [
+    {
+      "acked": false,
+      "created_at_ms": 42,
+      "from": "w1:p1",
+      "id": "m12",
+      "kind": "brief",
+      "payload": "ready",
+      "to": "w1:p2",
+      "workspace": "w1"
+    }
+  ],
+  "type": "messages_page"
+}

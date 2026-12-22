@@ -264,6 +264,8 @@ poimen stop s1
 
 Si la salida supera la velocidad de lectura del cliente, Poimen desconecta ese lector al llenar su cola de 512 KiB. La TUI intenta recuperar la pantalla del panel activo. En la CLI consulta `poimen inspect s1`. Si la sesión sigue en ejecución, vuelve con `poimen attach s1`. El flujo conserva los últimos 64 KiB, por lo que podrías perder salida anterior. Antes de repetir una orden, comprueba si ya se ejecutó.
 
+La TUI y `attach` ajustan el tamaño de la terminal hasta 256 filas, 512 columnas y 32.768 celdas en total. Una pantalla con muchos estilos puede aparecer en texto plano. Si al leerla aparece `FrameTooLarge`, reduce el tamaño del panel y vuelve a entrar.
+
 Una aplicación que deja de leer puede llenar el MiB reservado para entrada. Si ves `resource_capacity` al escribir, espera a que vuelva a consumir datos. Las respuestas de terminal disponen de 64 KiB adicionales. Revocar un permiso retira los bytes pendientes de ese escritor, incluidos los que falten de un envío parcial. El programa aún puede leer lo que el sistema operativo ya aceptó.
 
 `inspect` añade los siguientes campos cuando responde el holder de una sesión activa. Los clientes que lean las líneas por nombre pueden ignorar los nuevos campos. El protocolo local sigue en v1.
@@ -348,6 +350,8 @@ poimen agent read worker-1 --mode recent --lines 60
 ---
 
 ## 7. Bus durable de mensajes y esperas (`waits`) entre agentes
+
+Cada mensaje admite **8.192 bytes de texto UTF-8**. Para enviar un informe largo, guarda el contenido en una ruta que el destinatario pueda leer y envía la ubicación y un resumen. `poimen list` y `poimen agent inbox` reúnen las páginas automáticamente. En `inbox`, `--limit 20` devuelve como máximo 20 mensajes entre todas las páginas y `--unread` aplica el filtro antes de contarlos.
 
 El daemon mantiene un buffer/bus persistente en SQLite (`state.db`, WAL, `0600`) para coordinar agentes sin perder mensajes si el daemon se reinicia. Todos los comandos aceptan **nombre de agente** (`coder-1` o `@coder-1`) o **`PaneId`** (`w1:p2`):
 

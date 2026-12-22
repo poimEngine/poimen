@@ -386,6 +386,8 @@ impl Store {
         kind: MessageKind,
         payload: &str,
     ) -> io::Result<AgentMessageInfo> {
+        poimen_domain::bus::validate_payload(payload)
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
         let ts = now_ms();
         let ws_str = workspace.to_string();
         let from_str = from.to_string();
@@ -434,6 +436,42 @@ impl Store {
         unread_only: bool,
         limit: Option<u32>,
     ) -> io::Result<Vec<AgentMessageInfo>> {
+        let mut out = Vec::new();
+        self.visit_messages(workspace, pane, unread_only, limit, None, |_, row| {
+            out.push(row);
+            true
+        })?;
+        Ok(out)
+    }
+
+    /// Stop at the first row that exceeds the caller's byte budget. Filter
+    /// unread messages before counting them against the logical item limit.
+    pub(crate) fn visit_messages(
+        &self,
+        workspace: WorkspaceId,
+        pane: PaneId,
+        unread_only: bool,
+        limit: Option<u32>,
+        cursor: Option<poimen_protocol::PageCursor>,
+        mut accept: impl FnMut(u64, AgentMessageInfo) -> bool,
+    ) -> io::Result<u64> {
+        if limit == Some(0) {
+            return Ok(0);
+        }
+        let cursor = match cursor {
+            Some(cursor) => cursor,
+            None => poimen_protocol::PageCursor {
+                after: 0,
+                through: self
+                    .conn
+                    .query_row(
+                        "SELECT COALESCE(MAX(id), 0) FROM agent_messages WHERE workspace = ?1",
+                        [workspace.to_string()],
+                        |row| row.get::<_, u64>(0),
+                    )
+                    .map_err(db_err)?,
+            },
+        };
         let ws_str = workspace.to_string();
         let pane_str = pane.to_string();
         let mut stmt = self
@@ -442,26 +480,29 @@ impl Store {
                 "SELECT id, from_pane, to_pane, kind, payload, created_at_ms, acked_by_json
                  FROM agent_messages
                  WHERE workspace = ?1 AND (to_pane IS NULL OR to_pane = ?2)
-                 ORDER BY id ASC",
+                 AND id > ?3 AND id <= ?4 ORDER BY id ASC",
             )
             .map_err(db_err)?;
 
         let rows = stmt
-            .query_map(params![ws_str, pane_str], |r| {
-                Ok((
-                    r.get::<_, i64>(0)?,
-                    r.get::<_, String>(1)?,
-                    r.get::<_, Option<String>>(2)?,
-                    r.get::<_, String>(3)?,
-                    r.get::<_, String>(4)?,
-                    r.get::<_, i64>(5)?,
-                    r.get::<_, String>(6)?,
-                ))
-            })
+            .query_map(
+                params![ws_str, pane_str, cursor.after, cursor.through],
+                |r| {
+                    Ok((
+                        r.get::<_, i64>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, Option<String>>(2)?,
+                        r.get::<_, String>(3)?,
+                        r.get::<_, String>(4)?,
+                        r.get::<_, i64>(5)?,
+                        r.get::<_, String>(6)?,
+                    ))
+                },
+            )
             .map_err(db_err)?;
 
         let max_items = limit.map(|l| l as usize).unwrap_or(usize::MAX);
-        let mut out = Vec::new();
+        let mut count = 0;
         for row in rows {
             let (id, from_raw, to_raw, kind_raw, payload, ts, acked_json) = row.map_err(db_err)?;
             let acked_by: Vec<String> = serde_json::from_str(&acked_json).unwrap_or_default();
@@ -485,7 +526,7 @@ impl Store {
                     format!("bad message kind {kind_raw:?}"),
                 )
             })?;
-            out.push(AgentMessageInfo {
+            let message = AgentMessageInfo {
                 id: MessageId::new(id as u64).to_string(),
                 workspace,
                 from,
@@ -494,12 +535,13 @@ impl Store {
                 payload,
                 created_at_ms: ts as u64,
                 acked,
-            });
-            if out.len() >= max_items {
+            };
+            count += 1;
+            if !accept(id as u64, message) || count >= max_items {
                 break;
             }
         }
-        Ok(out)
+        Ok(cursor.through)
     }
 
     /// Record acknowledgement of `message_id` by `pane` (verifying workspace ownership).

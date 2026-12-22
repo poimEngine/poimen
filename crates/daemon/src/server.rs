@@ -1,6 +1,9 @@
 //! Local protocol v1 server for the per-user daemon.
 
+mod page;
 mod pressure;
+use page::Page;
+use poimen_protocol::PageCursor;
 mod recovery;
 use crate::access::{from_role_info, to_grant_info, to_holder_role};
 use crate::holder_client::{
@@ -195,7 +198,16 @@ pub fn serve(cfg: Config) -> io::Result<()> {
 }
 
 fn send(conn: &mut UnixStream, id: u64, body: ResponseBody) -> Result<(), FrameError> {
-    write_frame(conn, &Response { id, body })
+    match write_frame(conn, &Response { id, body }) {
+        Err(FrameError::TooLarge(_)) => write_frame(
+            conn,
+            &Response {
+                id,
+                body: err(ErrorCode::FrameTooLarge, "response exceeds frame budget"),
+            },
+        ),
+        other => other,
+    }
 }
 
 fn err(code: ErrorCode, message: impl Into<String>) -> ResponseBody {
@@ -306,7 +318,8 @@ fn handle_client(shared: Arc<Shared>, mut conn: UnixStream, client_id: ClientId)
                 request_id.as_deref(),
                 &extra_env,
             ),
-            RequestBody::List => handle_list(&shared),
+            RequestBody::List => handle_list(&shared, None),
+            RequestBody::ListAfter { cursor } => handle_list(&shared, Some(cursor)),
             RequestBody::PolicyProbe {
                 estimate_mib,
                 budget_mib,
@@ -336,7 +349,14 @@ fn handle_client(shared: Arc<Shared>, mut conn: UnixStream, client_id: ClientId)
                 pane,
                 unread_only,
                 limit,
-            } => handle_read_messages(&shared, workspace, pane, unread_only, limit),
+            } => handle_read_messages(&shared, workspace, pane, unread_only, limit, None),
+            RequestBody::ReadMessagesAfter {
+                workspace,
+                pane,
+                unread_only,
+                limit,
+                cursor,
+            } => handle_read_messages(&shared, workspace, pane, unread_only, limit, Some(cursor)),
             RequestBody::AckMessage { message_id, pane } => {
                 handle_ack_message(&shared, &message_id, pane)
             }
@@ -823,14 +843,42 @@ fn w_known(counters: &poimen_domain::topology::TopologyCounters, w: WorkspaceId)
     w.number() < counters.next_workspace
 }
 
-fn handle_list(shared: &Shared) -> ResponseBody {
-    let sessions = lock(&shared.registry)
-        .sessions
-        .values()
-        .map(SessionEntry::info)
-        .collect();
-    let _ = shared.refresh.try_send(());
-    ResponseBody::Sessions { sessions }
+fn handle_list(shared: &Shared, cursor: Option<PageCursor>) -> ResponseBody {
+    let body = session_page(&lock(&shared.registry).sessions, cursor);
+    if cursor.is_none() {
+        let _ = shared.refresh.try_send(());
+    }
+    body
+}
+
+fn session_page(
+    sessions: &BTreeMap<SessionId, SessionEntry>,
+    cursor: Option<PageCursor>,
+) -> ResponseBody {
+    use std::ops::Bound::{Excluded, Included};
+    let bounds = match cursor {
+        Some(c) if c.after == 0 || c.after >= c.through => {
+            return err(ErrorCode::InvalidRequest, "invalid session cursor");
+        }
+        Some(c) => c,
+        None => PageCursor {
+            after: 0,
+            through: sessions.last_key_value().map_or(0, |(id, _)| id.number()),
+        },
+    };
+    let mut page = Page::new();
+    for (id, entry) in sessions.range((
+        Excluded(SessionId::new(bounds.after)),
+        Included(SessionId::new(bounds.through)),
+    )) {
+        if !page.push(id.number(), entry.info()) {
+            break;
+        }
+    }
+    page.finish(bounds.through, |sessions, cursor| match cursor {
+        Some(cursor) => ResponseBody::SessionsPage { sessions, cursor },
+        None => ResponseBody::Sessions { sessions },
+    })
 }
 
 fn handle_inspect(shared: &Shared, id: SessionId) -> ResponseBody {
@@ -1035,6 +1083,7 @@ fn handle_read_messages(
     pane: PaneId,
     unread_only: bool,
     limit: Option<u32>,
+    cursor: Option<PageCursor>,
 ) -> ResponseBody {
     if pane.workspace() != workspace {
         return err(
@@ -1045,8 +1094,23 @@ fn handle_read_messages(
             ),
         );
     }
-    match lock(&shared.store).read_messages(workspace, pane, unread_only, limit) {
-        Ok(messages) => ResponseBody::Messages { messages },
+    if cursor.is_some_and(|c| c.after == 0 || c.after >= c.through || c.through > i64::MAX as u64) {
+        return err(ErrorCode::InvalidRequest, "invalid message cursor");
+    }
+    let mut page = Page::new();
+    let result = lock(&shared.store).visit_messages(
+        workspace,
+        pane,
+        unread_only,
+        limit,
+        cursor,
+        |id, row| page.push(id, row),
+    );
+    match result {
+        Ok(through) => page.finish(through, |messages, cursor| match cursor {
+            Some(cursor) => ResponseBody::MessagesPage { messages, cursor },
+            None => ResponseBody::Messages { messages },
+        }),
         Err(e) => err(ErrorCode::Internal, e.to_string()),
     }
 }
@@ -1226,6 +1290,7 @@ fn allowed_for_peer(shared: &Shared, sid: u32, request: &RequestBody) -> bool {
                 request,
                 RequestBody::SendMessage { .. }
                     | RequestBody::ReadMessages { .. }
+                    | RequestBody::ReadMessagesAfter { .. }
                     | RequestBody::AckMessage { .. }
                     | RequestBody::RegisterWait { .. }
                     | RequestBody::ResolveWait { .. }
@@ -1281,6 +1346,11 @@ fn allowed_for_pane(
             ..
         } => own(workspace, from) && *kind != MessageKindInfo::System,
         RequestBody::ReadMessages {
+            workspace,
+            pane: claimed,
+            ..
+        }
+        | RequestBody::ReadMessagesAfter {
             workspace,
             pane: claimed,
             ..

@@ -4,8 +4,8 @@ use crate::topology::{PaneId, WorkspaceId};
 use std::fmt;
 use std::str::FromStr;
 
-/// Hard cap per agent message payload (64 KiB) to bound memory and storage.
-pub const MAX_MESSAGE_PAYLOAD_BYTES: usize = 64 * 1024;
+/// Even six-byte JSON escapes (\u0000) leave room for routing and envelope fields.
+pub const MAX_MESSAGE_PAYLOAD_BYTES: usize = 8 * 1024;
 
 /// Maximum retained messages per workspace before oldest records are pruned.
 pub const MAX_MAILBOX_RETENTION: usize = 2_000;
