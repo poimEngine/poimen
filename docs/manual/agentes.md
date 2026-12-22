@@ -15,6 +15,14 @@ actualizar la vista o `exit` para salir. El simulador muestra el encargo sin
 ejecutarlo. Si necesitas un modelo, consulta `poimen vendor list` y configura
 la CLI del proveedor.
 
+## Lanzar un rol en una copia de Git
+
+Desde un repositorio con al menos un commit, ejecuta `poimen spawn coder --vendor simulator "Revisar el cambio"`. Consulta `worktree` y `worktree_branch` en la respuesta. El rol parte de `HEAD`, por lo que los cambios locales sin confirmar de tu directorio original se quedan allí. En la TUI abre la paleta con `Ctrl-b :` y escribe `spawn coder` para usar el proveedor configurado.
+
+Si aparece `worktree_failed` en la CLI o `worktree failed` en la TUI, comprueba `git status`, `git worktree list` y el directorio `_worktrees` junto al repositorio. Poimen se detiene antes de abrir la pestaña del agente. En un repositorio nuevo, crea el primer commit antes de reintentar. Fuera de Git, el rol usa el directorio actual. Para trabajar explícitamente sobre el directorio original desde la CLI, agrega `--no-worktree`.
+
+Si falla un paso de un patrón, los agentes que ya arrancaron siguen disponibles. La TUI muestra el rol que falló y cuántos se iniciaron. Usa `poimen agent list` antes de volver a lanzar el equipo para evitar duplicar trabajo.
+
 ## Exigir una capacidad
 
 Añade este rol a la configuración del usuario. Mantén una única línea

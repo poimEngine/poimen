@@ -2013,3 +2013,104 @@ fn start_keeps_runtime_dir_arguments_after_the_program() {
     drop(daemon);
     fs::remove_dir_all(root).unwrap();
 }
+
+#[test]
+fn tui_aborts_role_and_pattern_if_worktree_creation_fails() {
+    let root = temp_dir("blocked-tree");
+    let runtime = root.join("run");
+    let repo = root.join("repo");
+    init_git_repo(&repo);
+    fs::write(root.join("_worktrees"), "keep this file").unwrap();
+    write_private(
+        &repo.join("poimen/config.toml"),
+        r#"schema_version = 1
+[patterns.blocked]
+description = "Stop before launching a dependent role"
+steps = [{role = "coder"}, {role = "reviewer"}]
+[patterns.partial]
+description = "Keep the first agent"
+steps = [{role = "reviewer"}, {role = "coder"}, {role = "docs"}]
+"#,
+    );
+    let path = "/usr/bin:/bin";
+    let daemon = start_daemon(&runtime, path);
+    let (mut tui, rx, mut writer) = ascii_tui(&repo, &runtime, path);
+    let mut screen = MiniVtScreen::new(24, 80);
+    wait_screen_contains(&rx, &mut screen, "Workspaces");
+    let list = |kind: &str| parse_json(&run_poimen(&runtime, &repo, &repo, path, &[kind, "list"]));
+    let before = list("tab");
+    for (command, expected) in [
+        (b"\x1c:spawn coder\r".as_slice(), "worktree failed"),
+        (b"\x1c:pattern run blocked\r".as_slice(), "stopped at coder"),
+    ] {
+        writer.write_all(command).unwrap();
+        writer.flush().unwrap();
+        wait_screen_contains(&rx, &mut screen, expected);
+        assert_eq!(list("tab"), before);
+        assert!(list("agent")["agents"].as_array().unwrap().is_empty());
+    }
+    writer.write_all(b"\x1c:pattern run partial\r").unwrap();
+    writer.flush().unwrap();
+    wait_screen_contains(&rx, &mut screen, "stopped at coder (1 started)");
+    let agents = list("agent");
+    assert_eq!(agents["agents"].as_array().unwrap().len(), 1);
+    assert_eq!(agents["agents"][0]["role"], "reviewer");
+    assert_eq!(
+        fs::read_to_string(root.join("_worktrees")).unwrap(),
+        "keep this file"
+    );
+    writer.write_all(b"\x02d").unwrap();
+    writer.flush().unwrap();
+    let end = Instant::now() + Duration::from_secs(5);
+    while tui.try_wait().unwrap().is_none() {
+        assert!(Instant::now() < end);
+        thread::sleep(Duration::from_millis(20));
+    }
+    run_poimen(&runtime, &repo, &repo, path, &["stop", "s1"]);
+    run_poimen(&runtime, &repo, &repo, path, &["stop", "s2"]);
+    drop(daemon);
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn spawn_reports_a_git_failure_before_creating_an_agent_tab() {
+    let root = temp_dir("unborn");
+    let runtime = root.join("run");
+    let repo = root.join("repo");
+    let path = "/usr/bin:/bin";
+    assert!(
+        Command::new("git")
+            .arg("init")
+            .arg(&repo)
+            .output()
+            .unwrap()
+            .status
+            .success()
+    );
+    let daemon = start_daemon(&runtime, path);
+    let args = ["spawn", "coder", "--command", "/bin/sh"];
+    for bin_path in [path, "/nonexistent"] {
+        let out = run_poimen(&runtime, &root, &repo, bin_path, &args);
+        assert!(!out.status.success());
+        let failure: Value = serde_json::from_slice(&out.stderr).unwrap();
+        assert_eq!(failure["error"]["code"], "worktree_failed");
+        let tabs = parse_json(&run_poimen(&runtime, &root, &repo, path, &["tab", "list"]));
+        assert!(tabs["tabs"].as_array().unwrap().is_empty());
+    }
+    let mut args = args.to_vec();
+    args.push("--no-worktree");
+    let out = run_poimen(&runtime, &root, &repo, path, &args);
+    assert!(out.status.success(), "{out:?}");
+    let launched = parse_json(&out);
+    assert!(launched["worktree"].is_null());
+    assert_eq!(launched["cwd"], repo.to_str().unwrap());
+    run_poimen(
+        &runtime,
+        &root,
+        &repo,
+        path,
+        &["stop", launched["session"].as_str().unwrap()],
+    );
+    drop(daemon);
+    fs::remove_dir_all(root).unwrap();
+}

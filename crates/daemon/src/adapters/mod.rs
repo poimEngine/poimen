@@ -250,8 +250,8 @@ pub fn read_bundle(runtime: &Path, directory: &Path, file: &str) -> io::Result<V
     Ok(bytes)
 }
 
-/// If `base_cwd` is inside a git repository with a valid `HEAD`, create an isolated git worktree
-/// outside the repo at `<repo_parent>/_worktrees/poimen-<agent_name>` on branch `poimen/<agent_name>`.
+/// Return `None` outside Git. Inside a repository create a worktree from `HEAD` or fail
+/// before launch. The new directory is `<repo_parent>/_worktrees/poimen-<agent_name>`.
 pub fn maybe_create_git_worktree(
     base_cwd: &Path,
     agent_name: &str,
@@ -261,24 +261,28 @@ pub fn maybe_create_git_worktree(
         .arg(base_cwd)
         .args(["rev-parse", "--show-toplevel"])
         .output();
-    let Ok(top_out) = top_out else {
-        return Ok(None);
+    let top_out = match top_out {
+        Ok(out) if out.status.success() => out,
+        result => {
+            // Outside a repository a role may use its ordinary working directory.
+            // A failed probe in a checkout must never silently select that directory.
+            let checkout = base_cwd
+                .ancestors()
+                .any(|dir| dir.join(".git").try_exists().unwrap_or(true))
+                || std::env::var_os("GIT_DIR").is_some();
+            if !checkout {
+                return Ok(None);
+            }
+            return Err(match result {
+                Ok(_) => "cannot identify the Git working tree".into(),
+                Err(e) => format!("cannot run Git: {e}"),
+            });
+        }
     };
-    if !top_out.status.success() {
-        return Ok(None);
-    }
-    let repo_root = PathBuf::from(String::from_utf8_lossy(&top_out.stdout).trim());
-    let head_ok = Command::new("git")
-        .arg("-C")
-        .arg(&repo_root)
-        .args(["rev-parse", "--verify", "HEAD"])
-        .output()
-        .map(|o| o.status.success())
-        .unwrap_or(false);
-    if !head_ok {
-        return Ok(None);
-    }
-
+    let root =
+        std::str::from_utf8(&top_out.stdout).map_err(|_| "Git working tree path is not UTF-8")?;
+    let repo_root = PathBuf::from(root.strip_suffix('\n').unwrap_or(root));
+    // Let Git verify HEAD during worktree add. An unborn branch is a launch error.
     let parent = repo_root.parent().unwrap_or_else(|| Path::new("/tmp"));
     let wt_root = parent.join("_worktrees");
     std::fs::create_dir_all(&wt_root)
