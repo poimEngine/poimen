@@ -319,6 +319,34 @@ os.execv(sys.argv[1], sys.argv[1:])
             self.assert_released_once()
             self.start_and_stop("s2")
 
+    def test_panel_list_waits_for_child_identity_during_recovery(self):
+        home = Path(self.env["HOME"])
+        script = """
+while [ ! -e "$HOME/query" ]; do sleep .02; done
+touch "$HOME/querying"
+"$1" list > "$HOME/result" 2>&1
+touch "$HOME/replied"
+exec /bin/sleep 15
+"""
+        with self.daemon():
+            self.cli("start", "--", "/bin/sh", "-c", script, "panel", str(Path(BINARY).resolve()))
+        meta = self.runtime / "sessions/s1/meta.json"
+        identity = json.loads(meta.read_text())
+        meta.write_text(json.dumps(dict(identity, child_pid=os.getpid())))
+        with self.daemon():
+            self.assertIn("starting", self.cli("list"))
+            (home / "query").touch()
+            self.eventually((home / "querying").exists)
+            # The ordinary panel's List must wait, while the independent
+            # operator can still diagnose the interrupted start.
+            time.sleep(.2)
+            self.assertIn("starting", self.cli("list"))
+            self.assertFalse((home / "replied").exists())
+            meta.write_text(json.dumps(identity))
+            self.eventually((home / "replied").exists)
+            self.assertIn("running", (home / "result").read_text())
+            self.cli("stop", "s1")
+
     def test_pending_receipt_preserves_live_directory_until_child_matches(self):
         gate = self.gate()
         gate.touch()

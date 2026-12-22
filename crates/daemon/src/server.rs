@@ -1288,10 +1288,20 @@ fn handle_register_agent(
             format!("invalid agent name {name:?}; use 1..=64 letters, digits, '-' or '_'"),
         );
     }
-    if pane.workspace() != workspace {
+    let registry = lock(&shared.registry);
+    if pane.workspace() != workspace
+        || !registry.sessions.get(&session).is_some_and(|entry| {
+            !entry.session.state().is_final()
+                && entry.child_pid.is_some()
+                && entry
+                    .topology
+                    .as_ref()
+                    .is_some_and(|t| t.pane == pane && t.workspace == workspace)
+        })
+    {
         return err(
             ErrorCode::PermissionDenied,
-            format!("pane {pane} does not belong to workspace {workspace}"),
+            "session does not belong to the specified live pane",
         );
     }
     match lock(&shared.store).register_agent(
@@ -1320,7 +1330,7 @@ fn handle_list_agents(shared: &Shared, workspace: Option<WorkspaceId>) -> Respon
     }
 }
 
-/// Resolve scope from the kernel session, never from client-provided environment
+/// Resolve scope from kernel process identity, never from client-provided environment
 /// variables. External clients of the same authenticated owner can manage panes.
 fn authorize_peer(
     shared: &Shared,
@@ -1335,24 +1345,7 @@ fn authorize_peer(
             | RequestBody::CreateWorkspace
             | RequestBody::RegisterAgent { .. }
     );
-    let wait = matches!(
-        request,
-        RequestBody::SendMessage { .. }
-            | RequestBody::ReadMessages { .. }
-            | RequestBody::ReadMessagesAfter { .. }
-            | RequestBody::AckMessage { .. }
-            | RequestBody::RegisterWait { .. }
-            | RequestBody::ResolveWait { .. }
-            | RequestBody::CancelWait { .. }
-            | RequestBody::ListWaits { .. }
-            | RequestBody::GrantAccess { .. }
-            | RequestBody::RevokeAccess { .. }
-            | RequestBody::ListAgents { .. }
-            | RequestBody::ResolvePane { .. }
-            | RequestBody::RegisterAgent { .. }
-    );
-    // A starting agent has its durable scope before the holder reports a PID.
-    let Some(pane) = peer_pane(shared, lineage, wait)? else {
+    let Some(pane) = peer_pane(shared, lineage)? else {
         return Ok(None);
     };
     if spawn && lock(&shared.store).is_agent(pane).unwrap_or(true) {
@@ -1385,17 +1378,10 @@ fn authorize_peer(
     Ok(Some(pane.workspace()))
 }
 
-/// `lineage` is the client's session id followed by its own and its ancestors' PIDs. `setsid`
-/// moves a process out of its PTY's session but not out of the shell's process tree, so any
-/// element may name the PTY child. With no match the client is an external operator.
-fn peer_pane(
-    shared: &Shared,
-    lineage: &[u32],
-    wait_for_identity: bool,
-) -> Result<Option<PaneId>, ()> {
-    // The PTY may connect just before spawn_holder returns its child PID.
-    // Wait outside the registry lock for publication of the identity. Never
-    // promote an unclassified sender to operator during that window.
+/// Every request uses the same publication barrier. Until the binding is visible,
+/// any new client could be the PTY child. After binding, only descendants of that
+/// holder must wait. An external operator can still inspect an uncertain start.
+fn peer_pane(shared: &Shared, lineage: &[u32]) -> Result<Option<PaneId>, ()> {
     let deadline = std::time::Instant::now() + Duration::from_secs(5);
     let mut reg = lock(&shared.registry);
     loop {
@@ -1413,18 +1399,26 @@ fn peer_pane(
             }
             return Ok(Some(topo.pane));
         }
-        // A pending ordinary session must not block replay of an interrupted create.
-        // Agent policies are durable before the holder can run any child code.
-        let starting = reg.sessions.values().any(|e| {
-            e.child_pid.is_none()
-                && !e.session.state().is_final()
-                && (wait_for_identity
-                    || e.holder.is_none()
-                    || e.topology
-                        .as_ref()
-                        .is_some_and(|t| lock(&shared.store).is_agent(t.pane).unwrap_or(true)))
-        });
-        if !starting {
+        let mut pending = false;
+        for entry in reg.sessions.values() {
+            if entry
+                .holder
+                .as_ref()
+                .is_some_and(|p| lineage[1..].contains(&p.pid))
+            {
+                // A holder ancestor alone never grants a pane or operator authority.
+                if entry.child_pid.is_some() || entry.session.state().is_final() {
+                    return Err(());
+                }
+                pending = true;
+            } else if entry.holder.is_none()
+                && entry.child_pid.is_none()
+                && !entry.session.state().is_final()
+            {
+                pending = true;
+            }
+        }
+        if !pending {
             return Ok(None);
         }
         let remaining = deadline.saturating_duration_since(std::time::Instant::now());

@@ -1,5 +1,6 @@
 //! One holder serves one session over a Unix socket (see `docs/protocol/holder.md`).
 
+mod identity;
 mod input;
 mod subscription;
 use crate::process_scope::{ProcessScope, ScopeMode};
@@ -89,6 +90,7 @@ impl State {
 struct Shared {
     output_changed: Condvar,
     key: poimen_local::ListenerKey,
+    identity: identity::Identity,
     state: Mutex<State>,
     pty: Mutex<Pty>,
     input: input::Ingress,
@@ -180,6 +182,7 @@ pub fn serve_with_history(
     let history = crate::history::History::new(store)?;
     poimen_local::ensure_owned_dir(&cfg.dir, poimen_local::current_uid())?;
     poimen_local::reject_links(&cfg.dir)?;
+    let identity = identity::Identity::publish(&cfg.dir)?;
     let sock = cfg.dir.join("holder.sock");
     // Only the daemon may retire stale sessions. Never unlink a live listener.
     let listener = UnixListener::bind(&sock)?;
@@ -213,6 +216,7 @@ pub fn serve_with_history(
     let shared = Arc::new(Shared {
         output_changed: Condvar::new(),
         key,
+        identity,
         state: Mutex::new(State {
             output_revision: 0,
             waiters: 0,
@@ -343,7 +347,9 @@ fn error(code: ErrorCode, message: impl Into<String>) -> HolderResponseBody {
 }
 
 fn handle(shared: Arc<Shared>, conn: UnixStream) {
-    let Ok(peer_sid) = poimen_local::peer_session(&conn, poimen_local::current_uid()) else {
+    let Ok(confined) = poimen_local::peer_lineage(&conn, poimen_local::current_uid())
+        .and_then(|lineage| shared.identity.confined(&lineage, shared.child_pid))
+    else {
         return;
     };
     let Ok(mut r) = conn.try_clone() else {
@@ -410,7 +416,9 @@ fn handle(shared: Arc<Shared>, conn: UnixStream) {
             | HolderRequestBody::RestoreHistory
             | HolderRequestBody::TerminalReply { .. }
             | HolderRequestBody::Write { grant_id: None, .. }
-                if peer_sid == shared.child_pid =>
+            | HolderRequestBody::Terminate
+            | HolderRequestBody::Resize { .. }
+                if confined =>
             {
                 error(
                     ErrorCode::PermissionDenied,

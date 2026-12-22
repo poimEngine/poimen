@@ -4,11 +4,19 @@
 
 Use the [authenticated handshake](local.md#unix-authentication) with
 `holder.auth` for each connection, including subscriptions. An unverified
-connection has no access to the session. A PTY child cannot use the owner
-path on its own holder to write without a grant, grant or revoke access,
-or inject a terminal reply. Grant-bearing input is checked at admission
-and again before the write. Keep runtime files private.
+connection has no access to the session. The holder checks the peer's session and ancestry once per
+connection. Descendants of a managed PTY cannot use owner operations on their
+own holder or its peers in the same runtime. These operations cover resize,
+termination, history management, grants, terminal replies and ungranted input.
+Grant-bearing input is checked at admission and again before the write.
 
+Before starting a PTY, each managed holder takes a POSIX record lock at its PID
+offset in `sessions/.holders.lock` (mode `0600`). A holder probes ancestor PIDs
+with `F_GETLK` and checks its own PID directly. The kernel releases each lock
+when its holder exits. This requires local filesystem locking. The lock only
+restricts operations. It cannot confer a grant. Older running holders acquire
+this protection when their sessions are recreated. The local user and processes
+that can freely modify runtime files remain trusted.
 
 One holder process owns one session: a PTY, its child and everything the child starts. The daemon starts the holder as a separate process and talks to it over a Unix socket, so a daemon restart does not end the session. Types live in `crates/protocol/src/holder.rs`; fixtures are `tests/fixtures/protocol/holder-*.json`.
 
