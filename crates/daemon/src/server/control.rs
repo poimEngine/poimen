@@ -24,6 +24,7 @@ use std::{
 use uuid::Uuid;
 
 mod files;
+mod pulls;
 
 type Key = (String, String, Uuid);
 #[derive(Default)]
@@ -1008,6 +1009,38 @@ impl Session<'_> {
                 last,
                 page,
             } => self.files_save(&workspace, root, &path, version, (data, last), page),
+            Operation::PullPrepare {
+                workspace,
+                worktree,
+                remote,
+                base,
+                env,
+            } => self.pull_prepare(
+                (conn, deadline),
+                &workspace,
+                worktree,
+                remote.as_deref(),
+                base.as_deref(),
+                &env,
+            ),
+            Operation::PullPropose {
+                workspace,
+                worktree,
+                title,
+                description,
+            } => self.pull_propose((conn, deadline), &workspace, worktree, &title, &description),
+            Operation::PullLinks {
+                workspace,
+                worktree,
+                add,
+                remove,
+            } => self.pull_links(
+                (conn, deadline),
+                &workspace,
+                worktree,
+                add.as_deref(),
+                remove.as_deref(),
+            ),
             Operation::ResolvePane { pane } => {
                 let target = pane.parse::<PaneId>().map_err(|_| "invalid_request")?;
                 self.authorize(&target.workspace().to_string())?;
@@ -1046,6 +1079,20 @@ fn error(code: &str) -> Reply {
         }
         "storage_full" => "no space left to save, the file was not changed",
         "idempotency_conflict" => "request ID already used with different arguments",
+        "no_branch" => "HEAD is not on a branch",
+        "no_remote" => "no such remote, or several and none is called origin",
+        "unsupported_remote" => "the remote's address does not name a repository on a web host",
+        "branch_is_base" => "create a branch first, this one is the base",
+        "base_unknown" => "this clone does not have the base branch, fetch it first",
+        "nothing_to_publish" => "the branch has no commits of its own",
+        "invalid_link" => "not the https address of a pull request or an issue",
+        "invalid_text" => {
+            "needs a title of one line up to 256 characters and a plain description up to 16 KiB"
+        }
+        "gh_missing" => "the GitHub CLI `gh` is not on the PATH",
+        "gh_signed_out" => "`gh` has no valid session for this host, run `gh auth login`",
+        "gh_forbidden" => "your GitHub account cannot see this repository",
+        "gh_failed" => "GitHub did not give a usable answer, try again later",
         _ => code,
     };
     Reply::Error {
@@ -1090,6 +1137,8 @@ pub(super) fn serve(shared: &Arc<Shared>, conn: &mut UnixStream, lineage: &[u32]
                         | "git_commit_status"
                         | "git_commit_cancel"
                         | "files_save"
+                        | "pull_prepare"
+                        | "pull_links"
                 )
         })
         .map(str::to_string)

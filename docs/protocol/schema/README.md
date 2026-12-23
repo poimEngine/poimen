@@ -38,6 +38,9 @@ Each request has a numeric correlation `id`, an absolute `deadline_ms` and an `o
 | `git_commit` | Operator. Worktree ID, `version`, UUIDv7 `request_id`, message (up to 16 KiB) and `env`. Answers once Git starts. | `git_commit` with phase `running` |
 | `git_commit_status` | Operator. `request_id` and `wait_ms` from 0 to 15,000. | `git_commit` with the current phase |
 | `git_commit_cancel` | Operator. `request_id`. Ask for the status to learn how it ended. | `git_commit` |
+| `pull_prepare` | Operator. Worktree ID, optional `remote` and `base`, and `env`. Sends nothing to the provider's repository. | `pull_draft` with the commits, the text, the open pull request if there is one, and a `version` of all of it |
+| `pull_propose` | Worktree ID, title and description. A managed agent can call it for its own worktree. Replaces the branch's previous proposal. | `pull_proposed` |
+| `pull_links` | Operator. Worktree ID and optional web addresses to `add` and `remove`. | `pull_links` with the pull requests and issues linked to the branch |
 
 ## Git reads
 
@@ -52,6 +55,14 @@ Only the operator can write. The daemon runs one change at a time per worktree. 
 A commit runs apart from the request because a hook can take longer than a request may last. It ends as `committed`, `failed`, `cancelled` or `unknown`, and is stopped after 10 minutes. `unknown` means that it was interrupted, for example by a daemon restart, and may exist: read HEAD before trying again. Repeating a `request_id` with the same worktree, version and message returns the same commit. With other arguments it fails with `idempotency_conflict`. The daemon keeps the last 1024 requests in `state.db` without their messages. `output` holds the last 8 KiB from Git and its hooks and is lost on restart.
 
 Hooks and signing run in the daemon's environment. `env` can replace only `PATH`, `GPG_TTY`, `SSH_AUTH_SOCK` and the author and committer names and emails. Any other name is rejected.
+
+## Pull requests
+
+The daemon asks GitHub through the user's `gh` and never reads or stores a token. `env` can set only `PATH`, `SSH_AUTH_SOCK`, `GH_CONFIG_DIR` and `DBUS_SESSION_BUS_ADDRESS`. Token variables that the daemon inherited are dropped. The remote's address is reduced to its host and repository, so credentials written in it are never shown. A draft lists the 30 newest commits and counts all of them, compared with the base as last fetched.
+
+A title is one line of up to 256 characters and a description takes up to 16 KiB. Proposals and links belong to the branch of a repository, are stored in `state.db` and survive the worktree. The daemon keeps the last 1024 proposals and up to 32 links per branch.
+
+Errors say what is missing: `gh_missing`, `gh_signed_out`, `gh_forbidden`, `gh_failed`, `no_branch`, `no_remote`, `unsupported_remote`, `branch_is_base`, `base_unknown`, `nothing_to_publish`, `invalid_text` and `invalid_link`.
 
 Questions and answers have a limit of 8192 UTF-8 bytes each. The private payload and the public `Consultation` status share a single SQLite transaction. Workspace List and Watch expose a reference and the phase (`waiting`, `satisfied` or `cancelled`). The bound agent retrieves the private text separately. An unanswered question blocks that attempt's result. It consumes one of the node's three consultation rounds. A replay with the same principal, request ID and arguments reuses the original receipt.
 

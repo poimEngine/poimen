@@ -235,6 +235,15 @@ fn matches_request(op: &Operation, reply: &Reply) -> bool {
             *root == content.root
         }
         (Operation::FilesSave { root, .. }, Reply::FilesSaved { saved }) => *root == saved.root,
+        (Operation::PullPrepare { worktree, .. }, Reply::PullDraft { draft }) => {
+            *worktree == draft.worktree
+        }
+        (Operation::PullPropose { worktree, .. }, Reply::PullProposed { worktree: id }) => {
+            worktree == id
+        }
+        (Operation::PullLinks { worktree, .. }, Reply::PullLinks { worktree: id, .. }) => {
+            worktree == id
+        }
         _ => false,
     }
 }

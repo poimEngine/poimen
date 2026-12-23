@@ -6,6 +6,7 @@ mod commands;
 pub mod json_cli;
 mod mesh_help;
 mod pattern_control;
+mod pr;
 pub mod roles_cli;
 mod validation;
 mod work;
@@ -80,6 +81,9 @@ COMMANDS:
   mesh grant PEER WORKSPACE [--kind KIND]...  Let a remote machine observe a workspace (all kinds by default)
   mesh revoke PEER [WORKSPACE] Withdraw a remote machine's access, effective on its next read
   mesh grants [PEER]           List what remote machines may observe
+  pr show [--remote NAME] [--base BRANCH] [--json]   Review what a pull request from this branch would publish
+  pr propose --title TEXT [--description-file FILE|-]   Suggest its text (agents can do this)
+  pr link [URL | --remove URL] [--json]   Link pull requests and issues to this branch
   work submit FILE|@NAME --workspace W --revision REV [--request-id UUIDv7] -- GOAL...
   work list W | show/cancel/resume W RUN | wait W RUN [--timeout-ms N]
   work ask [--request-id UUIDv7] -- QUESTION... | question W UID [--wait-ms N]
@@ -273,6 +277,11 @@ where
         "role" => roles_cli::run_role(&rest),
         "skill" => roles_cli::run_skill(&rest),
         "machine" => roles_cli::run_machine(&rest),
+        "pr" => {
+            let (runtime, rest) =
+                extract_runtime_dir(runtime_override, rest).map_err(CliError::Message)?;
+            pr::run(&runtime, &rest)
+        }
         "work" => {
             let (runtime, rest) =
                 extract_runtime_dir(runtime_override, rest).map_err(|message| CliError::Usage {

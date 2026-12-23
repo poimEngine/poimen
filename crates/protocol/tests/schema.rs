@@ -4,7 +4,8 @@
 use poimen_domain::resource::{Spec, Status};
 use poimen_protocol::{
     v2::{
-        self, Node, Operation, Plan, Reply, Request, Resource, Response, Selector, Uuid, files, git,
+        self, Node, Operation, Plan, Reply, Request, Resource, Response, Selector, Uuid, files,
+        git, pulls,
     },
     watch::{Change, Frame, Next, Page},
 };
@@ -429,7 +430,71 @@ fn examples() -> Vec<(Operation, Reply)> {
                 },
             },
         ),
+        (
+            Operation::PullPrepare {
+                workspace: "w1".into(),
+                worktree: uid(15),
+                remote: None,
+                base: Some("main".into()),
+                env: [("PATH".to_string(), "/usr/bin:/bin".to_string())].into(),
+            },
+            Reply::PullDraft {
+                draft: Box::new(pulls::PullDraft {
+                    worktree: uid(15),
+                    version: "2".repeat(64),
+                    remote: "origin".into(),
+                    host: "github.com".into(),
+                    repository: "acme/tool".into(),
+                    branch: "feat/parser".into(),
+                    base: "main".into(),
+                    head: "a".repeat(40),
+                    commits: vec![pulls::PullCommit {
+                        commit: "a".repeat(40),
+                        subject: "Fix the parser".into(),
+                    }],
+                    commits_total: 1,
+                    title: "Fix the parser".into(),
+                    description: "It lost the last line.".into(),
+                    proposed_by: Some("w1:p2".into()),
+                    existing: None,
+                    uncommitted: false,
+                    links: vec![repo_link()],
+                }),
+            },
+        ),
+        (
+            Operation::PullPropose {
+                workspace: "w1".into(),
+                worktree: uid(15),
+                title: "Fix the parser".into(),
+                description: "It lost the last line.".into(),
+            },
+            Reply::PullProposed { worktree: uid(15) },
+        ),
+        (
+            Operation::PullLinks {
+                workspace: "w1".into(),
+                worktree: uid(15),
+                add: Some("https://github.com/acme/tool/issues/12".into()),
+                remove: None,
+            },
+            Reply::PullLinks {
+                worktree: uid(15),
+                links: vec![repo_link()],
+            },
+        ),
     ]
+}
+
+fn repo_link() -> pulls::RepoLink {
+    pulls::RepoLink {
+        provider: pulls::RepoProvider::Github,
+        host: "github.com".into(),
+        repository: "acme/tool".into(),
+        kind: pulls::RepoLinkKind::Issue,
+        number: 12,
+        url: "https://github.com/acme/tool/issues/12".into(),
+    }
 }
 
 fn git_commit(phase: git::GitCommitPhase, commit: Option<String>) -> Reply {

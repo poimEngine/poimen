@@ -125,7 +125,7 @@ impl Call<'_> {
         }
     }
 
-    fn head(&self, worktree: &Path) -> Outcome<Option<String>> {
+    pub(super) fn head(&self, worktree: &Path) -> Outcome<Option<String>> {
         let out = self.output(
             git(worktree).args(["rev-parse", "-q", "--verify", "HEAD"]),
             STATUS_BYTES,

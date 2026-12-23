@@ -16,6 +16,8 @@ pub struct Finished {
     pub success: bool,
     /// The sink asked to stop, so the group was killed before it finished.
     pub stopped: bool,
+    /// `None` when the group was stopped or a signal ended the tool.
+    pub code: Option<i32>,
 }
 
 /// Until `wait` succeeds the leader is unreaped, so its PID still names the group.
@@ -139,6 +141,7 @@ pub fn run_fed(
                 return Ok(Finished {
                     success: false,
                     stopped: true,
+                    code: None,
                 });
             }
             Ok(_) => {}
@@ -155,6 +158,7 @@ pub fn run_fed(
             return Ok(Finished {
                 success: status.success(),
                 stopped: false,
+                code: status.code(),
             });
         }
         check()?;
