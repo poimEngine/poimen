@@ -1,16 +1,13 @@
 //! A peer reads this daemon's resources over real QUIC (loopback, no relay): handshake, the
 //! operation gate, the grant, and revocation, all the way down to the store.
-#![cfg(feature = "iroh")]
-use poimen_daemon::mesh::{Mesh, MeshSettings, Serve};
-use poimen_daemon::net::iroh_transport::{
-    IrohConfig, IrohTransport, SecretKey, load_or_create_key,
-};
-use poimen_daemon::net::{Frame, Limits, Net};
 use poimen_daemon::{PeerReads, Store};
 use poimen_domain::{
     resource::Spec,
     topology::{MachineId, WorkspaceId},
 };
+use poimen_netd::mesh::{Mesh, MeshSettings, Serve};
+use poimen_netd::net::iroh_transport::{IrohConfig, IrohTransport, SecretKey, load_or_create_key};
+use poimen_netd::net::{Frame, Limits, Net};
 use poimen_protocol::peer::{Offer, PeerMessage, Rejection};
 use poimen_protocol::v2::{self, Operation, Reply, Request, Selector};
 use serde_json::json;
@@ -22,13 +19,13 @@ const WAIT: Duration = Duration::from_secs(10);
 
 struct Client {
     net: Net,
-    inbox: poimen_daemon::net::Inbox,
+    inbox: poimen_netd::net::Inbox,
     server: String,
 }
 
 impl Client {
     fn new(secret: SecretKey, server: &str, addrs: &[std::net::SocketAddr]) -> Self {
-        let id: poimen_daemon::net::iroh_transport::EndpointId = server.parse().unwrap();
+        let id: poimen_netd::net::iroh_transport::EndpointId = server.parse().unwrap();
         let cfg = IrohConfig {
             secret,
             relays: vec![],

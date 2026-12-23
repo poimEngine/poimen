@@ -16,16 +16,5 @@ hmac = "0.12"
 poimen-protocol = { path = "../protocol" }
 poimen-config = { path = "../config" }
 poimen-sdk = { path = "../sdk" }
-poimen-net = { path = "../net", optional = true }
 serde_json = "1.0.157"
 rusqlite = { version = "0.32", features = ["bundled", "backup"] }
-
-[features]
-# The async transport island. Off by default: the daemon then links no async runtime.
-net = ["dep:poimen-net"]
-# Real peer-to-peer transport (iroh). Implies `net`; still off unless the daemon is told to start it.
-iroh = ["net", "poimen-net/iroh"]
-
-[[example]]
-name = "mesh_memory"
-required-features = ["iroh"]

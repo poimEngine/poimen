@@ -45,3 +45,58 @@ fn peer_access_messages_round_trip() {
         }
     ));
 }
+
+#[test]
+fn the_daemon_and_the_network_helper_understand_each_other() {
+    use poimen_protocol::netd::{FromNetd, NetdConfig, ToNetd};
+    use poimen_protocol::v2;
+    let start = ToNetd::Start {
+        config: NetdConfig {
+            key_path: "/s/mesh.key".into(),
+            state_path: "/s/mesh-network.json".into(),
+            relays: vec!["https://r.example.com".into()],
+            allowed: vec!["a".repeat(64)],
+            port: Some(7000),
+            announce_secs: None,
+        },
+    };
+    assert!(matches!(round(&start), ToNetd::Start { config } if config.port == Some(7000)));
+    let call = ToNetd::Call {
+        id: 9,
+        request: RequestBody::MeshFleet,
+    };
+    assert!(matches!(
+        round(&call),
+        ToNetd::Call {
+            id: 9,
+            request: RequestBody::MeshFleet
+        }
+    ));
+    let served = ToNetd::Served {
+        id: 4,
+        reply: v2::Reply::Error {
+            code: "forbidden".into(),
+            message: "no".into(),
+        },
+    };
+    assert!(matches!(round(&served), ToNetd::Served { id: 4, .. }));
+    let ready = FromNetd::Ready {
+        id: "b".repeat(64),
+        listen: vec!["127.0.0.1:1".into()],
+    };
+    assert!(matches!(round(&ready), FromNetd::Ready { listen, .. } if listen.len() == 1));
+    let reply = FromNetd::Reply {
+        id: 9,
+        body: ResponseBody::MeshFleet { rows: vec![] },
+    };
+    assert!(matches!(
+        round(&reply),
+        FromNetd::Reply {
+            id: 9,
+            body: ResponseBody::MeshFleet { .. }
+        }
+    ));
+    // Unknown fields in the start message are refused: the helper does not guess.
+    let bad = r#"{"type":"start","config":{"key_path":"k","state_path":"s","relays":[],"allowed":[],"port":null,"announce_secs":null,"admin":true}}"#;
+    assert!(serde_json::from_str::<ToNetd>(bad).is_err());
+}

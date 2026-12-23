@@ -43,4 +43,4 @@ The scope carries the principal (the peer id) and `peer_epoch`, a counter that g
 - `get_resource` answers `not_found` for a resource that is missing, in another workspace or machine, or of a kind outside the grant, with the same message, so a peer cannot probe for what exists.
 - Paged lists keep up to four open readers per peer; a reader made under an older grant epoch is dropped, so a continuation after a narrowing fails.
 - An answer that does not fit the agreed frame is replaced by `frame_too_large`, never cut.
-- `daemon::serve_until_with_mesh` (with `--features iroh`) starts the link and gives it `PeerReads` over the daemon's store. The network thread talks to the daemon only through the bridge queues and the store's mutex, taken for the duration of one read.
+- `daemon::serve_until_with_net` starts the network helper `poimen-net` (its own process) and answers, with `PeerReads` over the daemon's store, the reads the helper forwards (`poimen_protocol::netd`: `FromNetd::Serve` / `ToNetd::Served`). The store's mutex is taken for the duration of one read.

@@ -2692,7 +2692,6 @@ dependencies = [
  "poimen-config",
  "poimen-domain",
  "poimen-local",
- "poimen-net",
  "poimen-protocol",
  "poimen-providers",
  "poimen-sdk",
@@ -2757,6 +2756,20 @@ dependencies = [
  "serde_json",
  "sha2 0.10.9",
  "tokio",
+]
+
+[[package]]
+name = "poimen-netd"
+version = "0.0.0"
+dependencies = [
+ "poimen-daemon",
+ "poimen-domain",
+ "poimen-local",
+ "poimen-net",
+ "poimen-protocol",
+ "poimen-sdk",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]

@@ -1,14 +1,13 @@
 //! A real daemon with the network link on: granting admits a peer at once, revoking closes its
 //! connection, and granting again readmits it. The operator talks to the daemon over its socket;
 //! the peer is a separate iroh endpoint on loopback.
-#![cfg(feature = "iroh")]
-use poimen_daemon::mesh::MeshSettings;
-use poimen_daemon::net::iroh_transport::{
+use poimen_daemon::NetSettings;
+use poimen_daemon::{Config, current_uid, serve_until_with_net, socket_path};
+use poimen_local::write_request;
+use poimen_netd::net::iroh_transport::{
     EndpointId, IrohConfig, IrohTransport, SecretKey, load_or_create_key,
 };
-use poimen_daemon::net::{Frame, Inbox, Limits, Net};
-use poimen_daemon::{Config, current_uid, serve_until_with_mesh, socket_path};
-use poimen_local::write_request;
+use poimen_netd::net::{Frame, Inbox, Limits, Net};
 use poimen_protocol::peer::{Offer, PeerMessage};
 use poimen_protocol::v2::{Operation, Reply, Request, Selector};
 use poimen_protocol::{Request as Wire, RequestBody, Response, ResponseBody, read_frame};
@@ -162,16 +161,17 @@ fn granting_admits_a_peer_live_and_revoking_disconnects_it() {
             },
             shutdown.clone(),
         );
-        let settings = MeshSettings {
+        let settings = NetSettings {
+            program: env!("CARGO_BIN_EXE_poimen-net").into(),
+            state_path: key_path.with_file_name("mesh-network.json"),
             key_path,
             relays: vec![],
-            allowed: vec![], // nobody is admitted by the configuration
-            addresses: vec![],
+            allowed: vec![],
             port: Some(port),
             announce_secs: None,
         };
         std::thread::spawn(move || {
-            serve_until_with_mesh(
+            serve_until_with_net(
                 cfg,
                 flag,
                 Box::new(CommunityGovernor::default()),

@@ -11,10 +11,11 @@ ALLOWED = {  # crate -> workspace crates it may depend on
     "vt": set(),
     "sdk": {"local", "domain", "protocol"},
     "holder": {"local", "domain", "protocol", "vt"},
-    "daemon": {"providers", "local", "domain", "protocol", "config", "sdk", "net"},
+    "daemon": {"providers", "local", "domain", "protocol", "config", "sdk"},
     "tui": {"local", "domain", "protocol", "config", "daemon", "sdk"},
     "mcp": {"protocol", "sdk"},
-    "net": set(),  # async transport island: only the daemon may link it, behind its `net` feature
+    "net": set(),  # async transport island: only the network helper (`netd`) links it
+    "netd": {"net", "protocol", "daemon", "domain", "local", "sdk"},  # the network helper binary; the rest are dev-dependencies for its tests
     "cli": {"mcp", "local", "domain", "protocol", "config", "daemon", "holder", "tui", "sdk"},
 }
 PTY_CRATES = {"portable-pty", "nix", "libc", "rustix"}  # libc supplies local credentials and configuration file flags

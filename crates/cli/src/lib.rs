@@ -72,7 +72,7 @@ COMMANDS:
   skill <list|show|create|attach|global|disable|reset|explain>
                                Manage 3-tier agent skills (project > user > built-in)
   machine <list>               List local and configured private WireGuard machines
-  mesh id                      Print this machine's peer id for the network link (needs the iroh build)
+  mesh id                      Print this machine's peer id for the network link (needs poimen-net)
   mesh fleet [--json]          Show the other machines of the network: state, route, latency and load
   mesh enable [--relay URL]... | disable   Switch the network link on or off in your configuration
   mesh relay --host HOST [--contact EMAIL]   Print the configuration of a relay for your own machines
@@ -394,13 +394,7 @@ fn run_daemon(runtime_dir: &Path, governor: Box<dyn ResourceGovernor>) -> Result
         owner_uid,
     };
     let shutdown = Arc::new(AtomicBool::new(false));
-    #[cfg(feature = "iroh")]
-    let served = poimen_daemon::serve_until_with_mesh(config, shutdown, governor, mesh_settings());
-    #[cfg(not(feature = "iroh"))]
-    let served = {
-        warn_if_mesh_enabled();
-        poimen_daemon::serve_until_with_governor(config, shutdown, governor)
-    };
+    let served = poimen_daemon::serve_until_with_net(config, shutdown, governor, net_settings());
     served.map_err(|e| format!("daemon exited with error: {e}"))
 }
 
@@ -970,17 +964,26 @@ pub fn main_with_governor(governor: Box<dyn ResourceGovernor>) -> ExitCode {
     }
 }
 
-/// The network link: off unless the user's `[mesh] enabled = true` and this build has iroh.
-/// A problem here never stops the local daemon; it is reported and the daemon runs without a network.
-#[cfg(feature = "iroh")]
-fn mesh_settings() -> Option<poimen_daemon::mesh::MeshSettings> {
+/// The network link: off unless the user's `[mesh] enabled = true`, and then it is run by the
+/// helper `poimen-net`, which has to be installed next to `poimen` or on the `PATH`. A problem here
+/// never stops the local daemon: it is reported and the daemon runs without a network.
+fn net_settings() -> Option<poimen_daemon::NetSettings> {
     let cfg = mesh_config()?;
-    match poimen_daemon::mesh::default_key_path() {
-        Ok(key_path) => Some(poimen_daemon::mesh::MeshSettings {
+    let Some(program) = poimen_daemon::find_helper() else {
+        eprintln!(
+            "poimen: [mesh] enabled = true, but the network helper poimen-net was not found (put it next to poimen)"
+        );
+        return None;
+    };
+    let paths = poimen_daemon::default_key_path()
+        .and_then(|k| Ok((k, poimen_daemon::default_state_path()?)));
+    match paths {
+        Ok((key_path, state_path)) => Some(poimen_daemon::NetSettings {
+            program,
             key_path,
+            state_path,
             relays: cfg.relays,
             allowed: cfg.allowed,
-            addresses: Vec::new(),
             port: None,
             announce_secs: None,
         }),
@@ -988,15 +991,6 @@ fn mesh_settings() -> Option<poimen_daemon::mesh::MeshSettings> {
             eprintln!("poimen network link not started: {e}");
             None
         }
-    }
-}
-
-#[cfg(not(feature = "iroh"))]
-fn warn_if_mesh_enabled() {
-    if mesh_config().is_some() {
-        eprintln!(
-            "poimen: [mesh] enabled = true, but this build has no network support (build with --features iroh)"
-        );
     }
 }
 
@@ -1018,15 +1012,9 @@ const MESH_USAGE: &str = "usage: poimen mesh id | grant PEER WORKSPACE [--kind K
 fn run_mesh(runtime_dir: &Path, args: &[String]) -> Result<(), String> {
     match args.first().map(String::as_str) {
         Some("id") if args.len() == 1 => {
-            #[cfg(feature = "iroh")]
-            {
-                use poimen_daemon::mesh::{default_key_path, identity};
-                let key = default_key_path().map_err(|e| e.to_string())?;
-                println!("{}", identity(&key).map_err(|e| e.to_string())?);
-                Ok(())
-            }
-            #[cfg(not(feature = "iroh"))]
-            Err("this build has no network support (build with --features iroh)".into())
+            let key = poimen_daemon::default_key_path().map_err(|e| e.to_string())?;
+            print!("{}", helper(&["id", "--key", &key.display().to_string()])?);
+            Ok(())
         }
         Some("grant" | "revoke" | "grants") => mesh_access(runtime_dir, args),
         Some("fleet") => mesh_fleet(runtime_dir, args),
@@ -1139,7 +1127,7 @@ fn mesh_doctor(runtime_dir: &Path) -> Result<(), String> {
         mesh_help::DaemonView { network, fleet }
     });
     let checks = mesh_help::diagnose(&mesh_help::Inputs {
-        build_has_network: cfg!(feature = "iroh"),
+        helper_found: poimen_daemon::find_helper().is_some(),
         enabled: mesh.enabled,
         relays: &mesh.relays,
         daemon,
@@ -1158,35 +1146,44 @@ fn mesh_doctor(runtime_dir: &Path) -> Result<(), String> {
 /// one, before waiting. The authority shows the same code next to the request. Returns whether
 /// the invitation was open.
 fn announce_pairing_code(invitation: &str) -> bool {
-    #[cfg(feature = "iroh")]
-    {
-        use poimen_daemon::mesh::{default_key_path, identity};
-        use poimen_daemon::net::membership::{Invitation, pairing_code};
-        let Some(inv) = Invitation::decode(invitation) else {
-            return false;
-        };
-        if !inv.is_open() {
-            return false;
+    let Ok(key) = poimen_daemon::default_key_path() else {
+        return false;
+    };
+    // The helper knows this machine's key: it says no for an invitation made for one key.
+    match helper(&[
+        "code",
+        "--key",
+        &key.display().to_string(),
+        "--invitation",
+        invitation,
+    ]) {
+        Ok(code) => {
+            println!(
+                "pairing code: {}   compare it with the one the other machine shows, then approve it there",
+                code.trim()
+            );
+            println!(
+                "waiting for approval (poimen mesh pending / approve on the other machine)..."
+            );
+            true
         }
-        let me = default_key_path().and_then(|k| identity(&k));
-        match me {
-            Ok(me) => {
-                println!(
-                    "pairing code: {}   compare it with the one the other machine shows, then approve it there",
-                    pairing_code(&inv.token, &inv.authority, &me)
-                );
-                println!(
-                    "waiting for approval (poimen mesh pending / approve on the other machine)..."
-                );
-            }
-            Err(e) => eprintln!("could not work out the pairing code here: {e}"),
-        }
-        true
+        Err(_) => false,
     }
-    #[cfg(not(feature = "iroh"))]
-    {
-        let _ = invitation;
-        false
+}
+
+/// Run the network helper for a one-shot answer (`id`, `code`) and return what it printed.
+fn helper(args: &[&str]) -> Result<String, String> {
+    let program = poimen_daemon::find_helper().ok_or_else(|| {
+        "the network helper poimen-net was not found: put it next to poimen".to_string()
+    })?;
+    let out = std::process::Command::new(program)
+        .args(args)
+        .output()
+        .map_err(|e| e.to_string())?;
+    if out.status.success() {
+        Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+    } else {
+        Err(String::from_utf8_lossy(&out.stderr).trim().to_string())
     }
 }
 
