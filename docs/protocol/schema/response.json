@@ -678,7 +678,7 @@
           "type": "boolean"
         },
         "version": {
-          "description": "Digest of everything below, except `uncommitted` and `links`.",
+          "description": "Digest of everything below, except `proposed_by`, `uncommitted` and\n`links`.",
           "type": "string"
         },
         "worktree": {
@@ -703,6 +703,74 @@
         "links"
       ],
       "type": "object"
+    },
+    "PullPublication": {
+      "properties": {
+        "created": {
+          "description": "This request opened it. Otherwise its text was left as it was.",
+          "type": "boolean"
+        },
+        "link": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/RepoLink"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "output": {
+          "description": "The end of what Git, its hooks or the provider said. Lost when the\ndaemon restarts.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "phase": {
+          "$ref": "#/$defs/PullPublicationPhase"
+        },
+        "request_id": {
+          "format": "uuid",
+          "type": "string"
+        }
+      },
+      "required": [
+        "request_id",
+        "phase",
+        "created"
+      ],
+      "type": "object"
+    },
+    "PullPublicationPhase": {
+      "oneOf": [
+        {
+          "enum": [
+            "running"
+          ],
+          "type": "string"
+        },
+        {
+          "const": "published",
+          "description": "The branch is pushed and `link` is its open pull request.",
+          "type": "string"
+        },
+        {
+          "const": "failed",
+          "description": "Refused. The branch may already be pushed.",
+          "type": "string"
+        },
+        {
+          "const": "cancelled",
+          "description": "Stopped before asking for the pull request. The branch may be pushed.",
+          "type": "string"
+        },
+        {
+          "const": "unknown",
+          "description": "The pull request may exist. Prepare again to find out.",
+          "type": "string"
+        }
+      ]
     },
     "Question": {
       "properties": {
@@ -1184,6 +1252,22 @@
             "type",
             "worktree",
             "links"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "publication": {
+              "$ref": "#/$defs/PullPublication"
+            },
+            "type": {
+              "const": "pull_publication",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "publication"
           ],
           "type": "object"
         },

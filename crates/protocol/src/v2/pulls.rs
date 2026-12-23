@@ -57,7 +57,8 @@ pub struct PullCommit {
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct PullDraft {
     pub worktree: Uuid,
-    /// Digest of everything below, except `uncommitted` and `links`.
+    /// Digest of everything below, except `proposed_by`, `uncommitted` and
+    /// `links`.
     pub version: String,
     pub remote: String,
     pub host: String,
@@ -80,4 +81,34 @@ pub struct PullDraft {
     /// The worktree has changes that no commit includes.
     pub uncommitted: bool,
     pub links: Vec<RepoLink>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum PullPublicationPhase {
+    Running,
+    /// The branch is pushed and `link` is its open pull request.
+    Published,
+    /// Refused. The branch may already be pushed.
+    Failed,
+    /// Stopped before asking for the pull request. The branch may be pushed.
+    Cancelled,
+    /// The pull request may exist. Prepare again to find out.
+    Unknown,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct PullPublication {
+    pub request_id: Uuid,
+    pub phase: PullPublicationPhase,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub link: Option<RepoLink>,
+    /// This request opened it. Otherwise its text was left as it was.
+    pub created: bool,
+    /// The end of what Git, its hooks or the provider said. Lost when the
+    /// daemon restarts.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output: Option<String>,
 }

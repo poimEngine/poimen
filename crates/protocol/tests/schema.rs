@@ -436,6 +436,8 @@ fn examples() -> Vec<(Operation, Reply)> {
                 worktree: uid(15),
                 remote: None,
                 base: Some("main".into()),
+                title: None,
+                description: None,
                 env: [("PATH".to_string(), "/usr/bin:/bin".to_string())].into(),
             },
             Reply::PullDraft {
@@ -483,7 +485,55 @@ fn examples() -> Vec<(Operation, Reply)> {
                 links: vec![repo_link()],
             },
         ),
+        (
+            Operation::PullPublish {
+                workspace: "w1".into(),
+                worktree: uid(15),
+                version: "2".repeat(64),
+                request_id: uid(19),
+                remote: "origin".into(),
+                base: "main".into(),
+                title: "Fix the parser".into(),
+                description: "It lost the last line.".into(),
+                draft: false,
+                env: [("PATH".to_string(), "/usr/bin:/bin".to_string())].into(),
+            },
+            publication(pulls::PullPublicationPhase::Running),
+        ),
+        (
+            Operation::PullPublishStatus {
+                workspace: "w1".into(),
+                request_id: uid(19),
+                wait_ms: 10_000,
+            },
+            publication(pulls::PullPublicationPhase::Published),
+        ),
+        (
+            Operation::PullPublishCancel {
+                workspace: "w1".into(),
+                request_id: uid(19),
+            },
+            publication(pulls::PullPublicationPhase::Cancelled),
+        ),
     ]
+}
+
+fn publication(phase: pulls::PullPublicationPhase) -> Reply {
+    let done = phase == pulls::PullPublicationPhase::Published;
+    Reply::PullPublication {
+        publication: pulls::PullPublication {
+            request_id: uid(19),
+            phase,
+            link: done.then(|| pulls::RepoLink {
+                kind: pulls::RepoLinkKind::PullRequest,
+                number: 13,
+                url: "https://github.com/acme/tool/pull/13".into(),
+                ..repo_link()
+            }),
+            created: done,
+            output: None,
+        },
+    }
 }
 
 fn repo_link() -> pulls::RepoLink {

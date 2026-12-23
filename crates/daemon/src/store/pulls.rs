@@ -64,6 +64,16 @@ impl Store {
             .map_err(db_err)
     }
 
+    pub(crate) fn forget_proposal(&self, key: Key) -> io::Result<()> {
+        self.conn
+            .execute(
+                "DELETE FROM pull_proposals WHERE repository=?1 AND branch=?2",
+                params![key.0, key.1],
+            )
+            .map(|_| ())
+            .map_err(db_err)
+    }
+
     /// `false` when the branch already has as many links as it can.
     pub(crate) fn link_pull(&self, key: Key, link: &RepoLink) -> io::Result<bool> {
         let links = self.pull_links(key)?;

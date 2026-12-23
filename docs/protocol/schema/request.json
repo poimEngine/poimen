@@ -1093,6 +1093,12 @@
                 "null"
               ]
             },
+            "description": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
             "env": {
               "additionalProperties": {
                 "type": "string"
@@ -1106,6 +1112,13 @@
             },
             "remote": {
               "description": "Without it, the branch's own remote and then `origin`.",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "title": {
+              "description": "Use this text instead of the suggested one.",
               "type": [
                 "string",
                 "null"
@@ -1189,6 +1202,116 @@
             "method",
             "workspace",
             "worktree"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "description": "Push the commit of a draft, never by force, and open its pull request.\nIf the branch already has one, only push. Everything repeats the draft,\nand `version` proves that nothing changed since it was read. Answers as\nsoon as the work starts.",
+          "properties": {
+            "base": {
+              "type": "string"
+            },
+            "description": {
+              "type": "string"
+            },
+            "draft": {
+              "default": false,
+              "description": "Open it as a draft. Ignored when it already exists.",
+              "type": "boolean"
+            },
+            "env": {
+              "additionalProperties": {
+                "type": "string"
+              },
+              "default": {},
+              "type": "object"
+            },
+            "method": {
+              "const": "pull_publish",
+              "type": "string"
+            },
+            "remote": {
+              "type": "string"
+            },
+            "request_id": {
+              "format": "uuid",
+              "type": "string"
+            },
+            "title": {
+              "type": "string"
+            },
+            "version": {
+              "type": "string"
+            },
+            "workspace": {
+              "type": "string"
+            },
+            "worktree": {
+              "format": "uuid",
+              "type": "string"
+            }
+          },
+          "required": [
+            "method",
+            "workspace",
+            "worktree",
+            "version",
+            "request_id",
+            "remote",
+            "base",
+            "title",
+            "description"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "method": {
+              "const": "pull_publish_status",
+              "type": "string"
+            },
+            "request_id": {
+              "format": "uuid",
+              "type": "string"
+            },
+            "wait_ms": {
+              "format": "uint32",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "workspace": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "method",
+            "workspace",
+            "request_id",
+            "wait_ms"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "method": {
+              "const": "pull_publish_cancel",
+              "type": "string"
+            },
+            "request_id": {
+              "format": "uuid",
+              "type": "string"
+            },
+            "workspace": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "method",
+            "workspace",
+            "request_id"
           ],
           "type": "object"
         }

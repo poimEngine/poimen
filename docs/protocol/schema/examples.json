@@ -1370,6 +1370,156 @@
       }
     }
   },
+  "pull_publish": {
+    "invalid_request": {
+      "deadline_ms": 800000,
+      "id": 33,
+      "operation": {
+        "base": "main",
+        "description": "It lost the last line.",
+        "draft": false,
+        "env": {
+          "PATH": "/usr/bin:/bin"
+        },
+        "method": "pull_publish",
+        "principal": "untrusted",
+        "remote": "origin",
+        "request_id": "01990402-0000-7000-8000-000000000013",
+        "title": "Fix the parser",
+        "version": "2222222222222222222222222222222222222222222222222222222222222222",
+        "workspace": "w1",
+        "worktree": "01990402-0000-7000-8000-00000000000f"
+      }
+    },
+    "rejection": {
+      "id": 33,
+      "result": {
+        "code": "invalid_request",
+        "message": "invalid_request",
+        "type": "error"
+      }
+    },
+    "request": {
+      "deadline_ms": 800000,
+      "id": 33,
+      "operation": {
+        "base": "main",
+        "description": "It lost the last line.",
+        "draft": false,
+        "env": {
+          "PATH": "/usr/bin:/bin"
+        },
+        "method": "pull_publish",
+        "remote": "origin",
+        "request_id": "01990402-0000-7000-8000-000000000013",
+        "title": "Fix the parser",
+        "version": "2222222222222222222222222222222222222222222222222222222222222222",
+        "workspace": "w1",
+        "worktree": "01990402-0000-7000-8000-00000000000f"
+      }
+    },
+    "response": {
+      "id": 33,
+      "result": {
+        "publication": {
+          "created": false,
+          "phase": "running",
+          "request_id": "01990402-0000-7000-8000-000000000013"
+        },
+        "type": "pull_publication"
+      }
+    }
+  },
+  "pull_publish_cancel": {
+    "invalid_request": {
+      "deadline_ms": 800000,
+      "id": 35,
+      "operation": {
+        "method": "pull_publish_cancel",
+        "principal": "untrusted",
+        "request_id": "01990402-0000-7000-8000-000000000013",
+        "workspace": "w1"
+      }
+    },
+    "rejection": {
+      "id": 35,
+      "result": {
+        "code": "invalid_request",
+        "message": "invalid_request",
+        "type": "error"
+      }
+    },
+    "request": {
+      "deadline_ms": 800000,
+      "id": 35,
+      "operation": {
+        "method": "pull_publish_cancel",
+        "request_id": "01990402-0000-7000-8000-000000000013",
+        "workspace": "w1"
+      }
+    },
+    "response": {
+      "id": 35,
+      "result": {
+        "publication": {
+          "created": false,
+          "phase": "cancelled",
+          "request_id": "01990402-0000-7000-8000-000000000013"
+        },
+        "type": "pull_publication"
+      }
+    }
+  },
+  "pull_publish_status": {
+    "invalid_request": {
+      "deadline_ms": 800000,
+      "id": 34,
+      "operation": {
+        "method": "pull_publish_status",
+        "principal": "untrusted",
+        "request_id": "01990402-0000-7000-8000-000000000013",
+        "wait_ms": 10000,
+        "workspace": "w1"
+      }
+    },
+    "rejection": {
+      "id": 34,
+      "result": {
+        "code": "invalid_request",
+        "message": "invalid_request",
+        "type": "error"
+      }
+    },
+    "request": {
+      "deadline_ms": 800000,
+      "id": 34,
+      "operation": {
+        "method": "pull_publish_status",
+        "request_id": "01990402-0000-7000-8000-000000000013",
+        "wait_ms": 10000,
+        "workspace": "w1"
+      }
+    },
+    "response": {
+      "id": 34,
+      "result": {
+        "publication": {
+          "created": true,
+          "link": {
+            "host": "github.com",
+            "kind": "pull_request",
+            "number": 13,
+            "provider": "github",
+            "repository": "acme/tool",
+            "url": "https://github.com/acme/tool/pull/13"
+          },
+          "phase": "published",
+          "request_id": "01990402-0000-7000-8000-000000000013"
+        },
+        "type": "pull_publication"
+      }
+    }
+  },
   "resolve_pane": {
     "invalid_request": {
       "deadline_ms": 800000,

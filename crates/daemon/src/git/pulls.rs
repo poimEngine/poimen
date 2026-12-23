@@ -3,12 +3,16 @@
 use super::*;
 use poimen_protocol::v2::pulls::{
     MAX_PULL_COMMITS, MAX_PULL_DESCRIPTION, MAX_PULL_TITLE, PULL_ENV, PullCommit, PullDraft,
-    RepoLink, RepoLinkKind, RepoProvider,
+    PullPublicationPhase, RepoLink, RepoLinkKind, RepoProvider,
 };
+use std::sync::Arc;
 
 const REPLY_BYTES: usize = 1024 * 1024;
 const MAX_ENV: usize = 16 * 1024;
 const MAX_SUBJECT: usize = 120;
+/// Enough for a slow `pre-push` hook.
+const PUSH_TIME: Duration = Duration::from_secs(600);
+const CREATE_TIME: Duration = Duration::from_secs(60);
 
 /// The branch that proposals and links belong to. They outlive the worktree.
 pub(crate) struct Branch {
@@ -16,10 +20,26 @@ pub(crate) struct Branch {
     pub name: String,
 }
 
+impl Branch {
+    pub(crate) fn key(&self) -> (&[u8], &str) {
+        (&self.repository, &self.name)
+    }
+}
+
 pub(crate) struct Suggestion {
     pub title: String,
     pub description: String,
     pub by: String,
+}
+
+/// What a client chose. The rest is suggested.
+#[derive(Default)]
+pub(crate) struct Asked {
+    pub remote: Option<String>,
+    pub base: Option<String>,
+    pub title: Option<String>,
+    pub description: Option<String>,
+    pub env: BTreeMap<String, String>,
 }
 
 /// A repository on a provider. Built from an address without its credentials.
@@ -207,6 +227,22 @@ impl Call<'_> {
         host: &str,
         args: &[&str],
     ) -> Outcome<serde_json::Value> {
+        match self.ask(env, host, args, None)? {
+            (200..=299, body) => Ok(body),
+            (401, _) => Err("gh_signed_out"),
+            (403 | 404, _) => Err("gh_forbidden"),
+            _ => Err("gh_failed"),
+        }
+    }
+
+    /// The provider's status and body, whatever it answered.
+    fn ask(
+        &self,
+        env: &BTreeMap<String, String>,
+        host: &str,
+        args: &[&str],
+        input: Option<Vec<u8>>,
+    ) -> Outcome<(u16, serde_json::Value)> {
         let mut command = Command::new("gh");
         command
             .args(["api", "-i", "--hostname", host])
@@ -235,7 +271,7 @@ impl Call<'_> {
         // A slow network must not hold one of the few places for Git.
         let done = run_fed(
             &mut command,
-            None,
+            input,
             false,
             self.until,
             &mut || self.gone(),
@@ -251,12 +287,10 @@ impl Call<'_> {
             _ => "gh_failed",
         })?;
         match answer(&out) {
-            Some((200..=299, body)) if done.success => Ok(body),
-            Some((401, _)) => Err("gh_signed_out"),
-            Some((403 | 404, _)) => Err("gh_forbidden"),
+            Some(answer) => Ok(answer),
             // How `gh` reports that a command needs a session.
-            _ if done.code == Some(4) => Err("gh_signed_out"),
-            _ => Err("gh_failed"),
+            None if done.code == Some(4) => Err("gh_signed_out"),
+            None => Err("gh_failed"),
         }
     }
 
@@ -289,18 +323,16 @@ impl Call<'_> {
             .map(|number| linked(at, RepoLinkKind::PullRequest, number)))
     }
 
-    #[allow(clippy::too_many_arguments)]
     pub(crate) fn draft(
         &self,
         id: Uuid,
         worktree: &Path,
         branch: &str,
-        remote: Option<&str>,
-        base: Option<&str>,
-        env: &BTreeMap<String, String>,
+        asked: &Asked,
         proposal: Option<Suggestion>,
         links: Vec<RepoLink>,
     ) -> Outcome<PullDraft> {
+        let env = &asked.env;
         let allowed = env.iter().all(|(name, value)| {
             PULL_ENV.contains(&name.as_str()) && value.len() <= MAX_ENV && !value.contains('\0')
         });
@@ -308,10 +340,12 @@ impl Call<'_> {
             return Err("invalid_request");
         }
         let head = self.head(worktree)?.ok_or("nothing_to_publish")?;
-        let remote = self.remote(worktree, branch, remote)?;
+        let remote = self.remote(worktree, branch, asked.remote.as_deref())?;
         let url = self
-            .line(worktree, &["remote", "get-url", "--push", &remote])?
+            .line(worktree, &["remote", "get-url", "--push", "--all", &remote])?
             .ok_or("no_remote")?;
+        // A push goes to every address of the remote. With several, they do
+        // not name one repository and this refuses them.
         let at = remote_place(&url).ok_or("unsupported_remote")?;
         let about = self.gh(env, &at.host, &[&format!("repos/{}", at.repository)])?;
         // A renamed repository answers under its current name.
@@ -321,7 +355,7 @@ impl Call<'_> {
             .ok_or("gh_failed")?;
         let at = place(&at.host, owner, name).ok_or("gh_failed")?;
         let main = about["default_branch"].as_str().ok_or("gh_failed")?;
-        let base = base.unwrap_or(main);
+        let base = asked.base.as_deref().unwrap_or(main);
         if branch == base || branch == main {
             return Err("branch_is_base");
         }
@@ -387,6 +421,13 @@ impl Call<'_> {
                 (title, description, None)
             }
         };
+        let (title, description) = text(
+            asked.title.as_deref().unwrap_or(&title),
+            asked.description.as_deref().unwrap_or(&description),
+        )
+        .ok_or("invalid_text")?;
+        let proposed_by =
+            proposed_by.filter(|_| asked.title.is_none() || asked.description.is_none());
         let existing = self.open_pull(env, &at, branch)?;
         let changes = self
             .output(git(worktree).args(["status", "--porcelain", "-z"]), 1)?
@@ -418,10 +459,203 @@ fn version(d: &PullDraft) -> Outcome<String> {
     let seen = serde_json::to_vec(&(
         (&d.remote, &d.host, &d.repository, &d.branch, &d.base),
         (&d.head, &d.commits, d.commits_total),
-        (&d.title, &d.description, &d.proposed_by, &d.existing),
+        (&d.title, &d.description, &d.existing),
     ))
     .map_err(|_| "internal")?;
     Ok(format!("{:x}", Sha256::digest(seen)))
+}
+
+/// Why the provider refused, in its own words.
+fn refusal(body: &serde_json::Value) -> String {
+    let more = body["errors"].as_array().into_iter().flatten();
+    let texts = std::iter::once(&body["message"]).chain(more.map(|e| &e["message"]));
+    let texts: Vec<String> = texts
+        .filter_map(|t| t.as_str())
+        .take(8)
+        .map(|t| cut(&printable(t), MAX_PULL_TITLE))
+        .collect();
+    texts.join("\n")
+}
+
+/// Git hides a password in its own messages. A hook that prints its arguments
+/// does not.
+fn redact(said: String, urls: &str) -> String {
+    let mut said = said;
+    for url in urls.lines() {
+        if let Some((secret, _)) = url
+            .split_once("://")
+            .and_then(|(_, rest)| rest.split_once('/'))
+            .and_then(|(authority, _)| authority.rsplit_once('@'))
+        {
+            said = said.replace(&format!("{secret}@"), "");
+        }
+    }
+    said
+}
+
+/// A publication that was confirmed against `draft`.
+pub(crate) struct Publish {
+    pub request: Uuid,
+    pub worktree: PathBuf,
+    pub draft: PullDraft,
+    /// Open the pull request as a draft.
+    pub unfinished: bool,
+    pub env: BTreeMap<String, String>,
+}
+
+impl Publish {
+    fn ended(
+        &self,
+        phase: PullPublicationPhase,
+        link: Option<RepoLink>,
+        output: String,
+    ) -> PullPublication {
+        PullPublication {
+            request_id: self.request,
+            phase,
+            link,
+            created: false,
+            output: Some(output),
+        }
+    }
+
+    fn push(&self, stop: &AtomicBool) -> Result<(), (PullPublicationPhase, String)> {
+        let mut command = plain(&self.worktree);
+        command.env("GIT_TERMINAL_PROMPT", "0");
+        // Nobody is at the daemon's terminal to answer SSH, so do not wait.
+        command
+            .env("SSH_ASKPASS", "false")
+            .env("SSH_ASKPASS_REQUIRE", "force");
+        for name in PULL_ENV {
+            match self.env.get(name) {
+                Some(value) => command.env(name, value),
+                None if name != "PATH" => command.env_remove(name),
+                None => &mut command,
+            };
+        }
+        let d = &self.draft;
+        // The exact commit that was shown, and no tag or submodule with it.
+        command
+            .args(["push", "--no-force", "--no-follow-tags"])
+            .args(["--recurse-submodules=no", "--", &d.remote])
+            .arg(format!("{}:refs/heads/{}", d.head, d.branch));
+        let mut said = writes::Tail::default();
+        let done = run_piped(
+            &mut command,
+            true,
+            Instant::now() + PUSH_TIME,
+            &mut || stop.load(Ordering::SeqCst),
+            &mut |bytes| {
+                said.push(bytes);
+                true
+            },
+        );
+        let (phase, note) = match done {
+            Ok(done) if done.success => return Ok(()),
+            Ok(_) => (PullPublicationPhase::Failed, ""),
+            Err(e) if e.kind() == io::ErrorKind::ConnectionAborted => {
+                (PullPublicationPhase::Cancelled, "")
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                (PullPublicationPhase::Failed, "the daemon cannot run Git")
+            }
+            Err(_) => (
+                PullPublicationPhase::Failed,
+                "(stopped before the push finished)",
+            ),
+        };
+        let urls = plain(&self.worktree)
+            .args(["remote", "get-url", "--push", "--all", &d.remote])
+            .output()
+            .map(|out| String::from_utf8_lossy(&out.stdout).into_owned())
+            .unwrap_or_default();
+        let said = format!("{}\n{note}", redact(said.text(), &urls));
+        Err((phase, said.trim().to_owned()))
+    }
+
+    fn run(&self, stop: &AtomicBool) -> PullPublication {
+        if let Err((phase, said)) = self.push(stop) {
+            return self.ended(phase, None, said);
+        }
+        if stop.load(Ordering::SeqCst) {
+            return self.ended(PullPublicationPhase::Cancelled, None, String::new());
+        }
+        // From here a stop could hide a pull request that was created.
+        static NEVER: AtomicBool = AtomicBool::new(false);
+        let service = Service::default();
+        let call = |limit| Call {
+            service: &service,
+            stop: Stop::Flag(&NEVER),
+            until: Instant::now() + limit,
+        };
+        let d = &self.draft;
+        let at = Place {
+            host: d.host.clone(),
+            repository: d.repository.clone(),
+        };
+        let open = || call(CREATE_TIME).open_pull(&self.env, &at, &d.branch);
+        match open() {
+            Ok(None) => {}
+            Ok(found) => return self.ended(PullPublicationPhase::Published, found, String::new()),
+            // Creating one now could repeat a pull request we failed to see.
+            Err(code) => return self.ended(PullPublicationPhase::Failed, None, code.into()),
+        }
+        let body = serde_json::json!({
+            "title": d.title, "body": d.description, "head": d.branch,
+            "base": d.base, "draft": self.unfinished,
+        });
+        let path = format!("repos/{}/pulls", d.repository);
+        // The text goes through stdin: arguments are visible to other users.
+        let created = call(CREATE_TIME).ask(
+            &self.env,
+            &d.host,
+            &["-X", "POST", &path, "--input", "-"],
+            Some(body.to_string().into_bytes()),
+        );
+        if let Ok((200..=299, body)) = &created
+            && let Some(number) = body["number"].as_u64()
+        {
+            let link = linked(&at, RepoLinkKind::PullRequest, number);
+            return PullPublication {
+                created: true,
+                ..self.ended(PullPublicationPhase::Published, Some(link), String::new())
+            };
+        }
+        // The answer can be lost after the pull request was created, and
+        // someone else can create it first.
+        match (open(), created) {
+            (Ok(Some(link)), _) => {
+                self.ended(PullPublicationPhase::Published, Some(link), String::new())
+            }
+            (_, Ok((400..=499, body))) => {
+                self.ended(PullPublicationPhase::Failed, None, refusal(&body))
+            }
+            (_, Err(code @ ("gh_missing" | "gh_signed_out"))) => {
+                self.ended(PullPublicationPhase::Failed, None, code.into())
+            }
+            _ => self.ended(PullPublicationPhase::Unknown, None, String::new()),
+        }
+    }
+}
+
+impl Service {
+    /// `record` must be durable before anyone can see the end.
+    pub(crate) fn publish(
+        self: &Arc<Self>,
+        asked: Publish,
+        stop: Arc<AtomicBool>,
+        record: impl FnOnce(&PullPublication) + Send + 'static,
+    ) -> io::Result<()> {
+        let service = Arc::clone(self);
+        std::thread::Builder::new()
+            .name("pull-publish".into())
+            .spawn(move || {
+                let state = asked.run(&stop);
+                record(&state);
+                service.publications.finish(asked.request, state);
+            })
+            .map(|_| ())
+    }
 }
 
 #[cfg(test)]
@@ -447,6 +681,7 @@ mod tests {
             "https://github.com/o",
             "https://github.com/o/r/extra",
             "https://github.com/-o/r",
+            "https://github.com/o/r\nhttps://github.com/o/copy",
             "https://github.com/../r",
             "git@github.com:o/r?x=1",
         ] {
@@ -491,5 +726,14 @@ mod tests {
         let long = "é\u{1b}".repeat(MAX_PULL_DESCRIPTION);
         let (title, description) = suggested(&long, &long);
         assert!(text(&title, &description).is_some());
+    }
+
+    #[test]
+    fn what_a_hook_prints_does_not_reveal_the_address_credentials() {
+        let said = redact(
+            "pushing to https://me:ghp_x@github.com/o/r".into(),
+            "https://me:ghp_x@github.com/o/r",
+        );
+        assert_eq!(said, "pushing to https://github.com/o/r");
     }
 }

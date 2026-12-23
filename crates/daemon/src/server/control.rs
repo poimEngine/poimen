@@ -3,6 +3,7 @@
 use super::{Shared, handle_resolve_pane, lock, peer_pane};
 use crate::{
     ResourceCommand,
+    store::ledger::{Ledger, Recorded},
     watch::{self, Scope, Source},
 };
 use poimen_domain::{
@@ -25,6 +26,7 @@ use uuid::Uuid;
 
 mod files;
 mod pulls;
+use crate::git::Asked;
 
 type Key = (String, String, Uuid);
 #[derive(Default)]
@@ -379,6 +381,28 @@ impl Session<'_> {
         )
     }
 
+    /// The stored record of a request, if it is this caller's.
+    fn recorded(
+        &self,
+        ledger: Ledger,
+        workspace: &str,
+        request: Uuid,
+        digest: Option<&str>,
+    ) -> Outcome<Option<Recorded>> {
+        let found = lock(&self.shared.store)
+            .job(ledger, &request.to_string())
+            .map_err(|_| "internal")?;
+        let Some(found) = found else {
+            return Ok(None);
+        };
+        let own = found.principal == self.principal && found.workspace == workspace;
+        match digest {
+            Some(d) if !own || found.digest != d => Err("idempotency_conflict"),
+            None if !own => Ok(None),
+            _ => Ok(Some(found)),
+        }
+    }
+
     /// What is known about a commit, in memory first because it has the output.
     fn git_commit_known(
         &self,
@@ -387,23 +411,15 @@ impl Session<'_> {
         digest: Option<&str>,
         wait: (Instant, &UnixStream),
     ) -> Outcome<Option<Reply>> {
-        let found = lock(&self.shared.store)
-            .git_commit(&request.to_string())
-            .map_err(|_| "internal")?;
-        let Some(found) = found else {
+        let Some(found) = self.recorded(Ledger::Commits, workspace, request, digest)? else {
             return Ok(None);
         };
-        let own = found.principal == self.principal && found.workspace == workspace;
-        match digest {
-            Some(d) if !own || found.digest != d => return Err("idempotency_conflict"),
-            None if !own => return Ok(None),
-            _ => {}
-        }
         let gone = || poimen_local::disconnected(wait.1).unwrap_or(true);
-        let live = self
-            .shared
-            .git
-            .follow(&self.principal, workspace, request, wait.0, &gone);
+        let live =
+            self.shared
+                .git
+                .commits
+                .follow(&self.principal, workspace, request, wait.0, &gone);
         let commit = live.unwrap_or(git::GitCommitState {
             request_id: request,
             phase: match found.phase.as_str() {
@@ -413,7 +429,7 @@ impl Session<'_> {
                 "cancelled" => git::GitCommitPhase::Cancelled,
                 _ => git::GitCommitPhase::Unknown,
             },
-            commit: found.oid,
+            commit: found.result,
             output: None,
         });
         Ok(Some(Reply::GitCommit { commit }))
@@ -455,12 +471,25 @@ impl Session<'_> {
         }
         let writing = writing?;
         check(deadline)?;
-        service.admit(&self.principal, &workspace, request)?;
+        let running = git::GitCommitState {
+            request_id: request,
+            phase: git::GitCommitPhase::Running,
+            commit: None,
+            output: None,
+        };
+        let stop = service
+            .commits
+            .admit(&self.principal, &workspace, request, None, running)?;
         let key = request.to_string();
-        let begun =
-            lock(&self.shared.store).begin_git_commit(&key, &self.principal, &workspace, &digest);
+        let begun = lock(&self.shared.store).begin_job(
+            Ledger::Commits,
+            &key,
+            &self.principal,
+            &workspace,
+            &digest,
+        );
         if begun.is_err() {
-            service.forget(request);
+            service.commits.forget(request);
             return Err("internal");
         }
         let shared = Arc::clone(self.shared);
@@ -471,14 +500,20 @@ impl Session<'_> {
                 git::GitCommitPhase::Cancelled => "cancelled",
                 git::GitCommitPhase::Running | git::GitCommitPhase::Unknown => "unknown",
             };
-            let saved = lock(&shared.store).end_git_commit(&key, phase, state.commit.as_deref());
+            let saved =
+                lock(&shared.store).end_job(Ledger::Commits, &key, phase, state.commit.as_deref());
             if let Err(e) = saved {
                 eprintln!("poimen could not record the end of a commit: {e}");
             }
         };
-        if service.start(writing, root, asked, record).is_err() {
-            service.forget(request);
-            let _ = lock(&self.shared.store).end_git_commit(&request.to_string(), "failed", None);
+        if service.start(writing, root, asked, stop, record).is_err() {
+            service.commits.forget(request);
+            let _ = lock(&self.shared.store).end_job(
+                Ledger::Commits,
+                &request.to_string(),
+                "failed",
+                None,
+            );
             return Err("internal");
         }
         known()?.ok_or("internal")
@@ -977,7 +1012,10 @@ impl Session<'_> {
                 request_id,
             } => {
                 self.operator(&workspace)?;
-                shared.git.cancel(&self.principal, &workspace, request_id);
+                shared
+                    .git
+                    .commits
+                    .cancel(&self.principal, &workspace, request_id);
                 self.git_commit_known(&workspace, request_id, None, (Instant::now(), conn))?
                     .ok_or("not_found")
             }
@@ -1014,15 +1052,69 @@ impl Session<'_> {
                 worktree,
                 remote,
                 base,
+                title,
+                description,
                 env,
             } => self.pull_prepare(
                 (conn, deadline),
                 &workspace,
                 worktree,
-                remote.as_deref(),
-                base.as_deref(),
-                &env,
+                Asked {
+                    remote,
+                    base,
+                    title,
+                    description,
+                    env,
+                },
             ),
+            Operation::PullPublish {
+                workspace,
+                worktree,
+                version,
+                request_id,
+                remote,
+                base,
+                title,
+                description,
+                draft,
+                env,
+            } => self.pull_publish(
+                (conn, deadline),
+                workspace,
+                worktree,
+                (request_id, version, draft),
+                Asked {
+                    remote: Some(remote),
+                    base: Some(base),
+                    title: Some(title),
+                    description: Some(description),
+                    env,
+                },
+            ),
+            Operation::PullPublishStatus {
+                workspace,
+                request_id,
+                wait_ms,
+            } => {
+                self.operator(&workspace)?;
+                if wait_ms > v2::MAX_WAIT_MS {
+                    return Err("invalid_request");
+                }
+                let wait = (wait_ms as u64).min(deadline.saturating_sub(now()?));
+                let until = Instant::now() + Duration::from_millis(wait);
+                self.publication_known(&workspace, request_id, None, (until, conn))?
+                    .ok_or("not_found")
+            }
+            Operation::PullPublishCancel {
+                workspace,
+                request_id,
+            } => {
+                self.operator(&workspace)?;
+                let jobs = &shared.git.publications;
+                jobs.cancel(&self.principal, &workspace, request_id);
+                self.publication_known(&workspace, request_id, None, (Instant::now(), conn))?
+                    .ok_or("not_found")
+            }
             Operation::PullPropose {
                 workspace,
                 worktree,
@@ -1061,7 +1153,14 @@ impl Session<'_> {
 }
 
 fn error(code: &str) -> Reply {
-    let message = match code {
+    Reply::Error {
+        code: code.into(),
+        message: reason(code).into(),
+    }
+}
+
+fn reason(code: &str) -> &str {
+    match code {
         "unsupported_capability" => "method not available on this connection",
         "forbidden" => "outside the authenticated workspace or role",
         "cursor_expired" => "discard the partial view and list again",
@@ -1089,15 +1188,12 @@ fn error(code: &str) -> Reply {
         "invalid_text" => {
             "needs a title of one line up to 256 characters and a plain description up to 16 KiB"
         }
+        "already_running" => "this branch is already being published",
         "gh_missing" => "the GitHub CLI `gh` is not on the PATH",
         "gh_signed_out" => "`gh` has no valid session for this host, run `gh auth login`",
         "gh_forbidden" => "your GitHub account cannot see this repository",
         "gh_failed" => "GitHub did not give a usable answer, try again later",
         _ => code,
-    };
-    Reply::Error {
-        code: code.into(),
-        message: message.into(),
     }
 }
 
@@ -1139,6 +1235,9 @@ pub(super) fn serve(shared: &Arc<Shared>, conn: &mut UnixStream, lineage: &[u32]
                         | "files_save"
                         | "pull_prepare"
                         | "pull_links"
+                        | "pull_publish"
+                        | "pull_publish_status"
+                        | "pull_publish_cancel"
                 )
         })
         .map(str::to_string)

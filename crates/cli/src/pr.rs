@@ -1,8 +1,9 @@
 //! Pull requests from the current worktree, through the daemon.
 use crate::CliError;
+use poimen_protocol::v2::Operation;
 use poimen_protocol::v2::Uuid;
 use poimen_sdk::{ControlClient, ControlError, git, pulls};
-use std::io::Read;
+use std::io::{IsTerminal, Read, Write};
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -11,6 +12,7 @@ fn usage() -> CliError {
     CliError::Usage {
         json: false,
         message: "usage: poimen pr show [--remote NAME] [--base BRANCH] [--json]
+       poimen pr create [--title TEXT] [--description-file FILE|-] [--draft] [--remote NAME] [--base BRANCH] [--accept RECEIPT]
        poimen pr propose --title TEXT [--description-file FILE|-]
        poimen pr link [URL | --remove URL] [--json]
 Every command accepts --workspace W (default: this panel's, or w1)"
@@ -44,7 +46,9 @@ struct Options {
     description_file: Option<String>,
     remove: Option<String>,
     plain: Option<String>,
+    accept: Option<String>,
     json: bool,
+    draft: bool,
 }
 
 fn options(args: &[String], allowed: &[&str]) -> Result<Options, CliError> {
@@ -56,6 +60,10 @@ fn options(args: &[String], allowed: &[&str]) -> Result<Options, CliError> {
                 found.json = true;
                 continue;
             }
+            "--draft" if allowed.contains(&"--draft") => {
+                found.draft = true;
+                continue;
+            }
             "--workspace" => &mut found.workspace,
             name if name.starts_with("--") && !allowed.contains(&name) => return Err(usage()),
             "--remote" => &mut found.remote,
@@ -63,6 +71,7 @@ fn options(args: &[String], allowed: &[&str]) -> Result<Options, CliError> {
             "--title" => &mut found.title,
             "--description-file" => &mut found.description_file,
             "--remove" => &mut found.remove,
+            "--accept" => &mut found.accept,
             plain if allowed.contains(&"URL") && !plain.starts_with('-') => {
                 if found.plain.replace(plain.into()).is_some() {
                     return Err(usage());
@@ -177,6 +186,86 @@ fn description(file: Option<&str>) -> Result<String, CliError> {
     Ok(text)
 }
 
+/// Ask on a terminal. Anywhere else, give a receipt to repeat with.
+fn confirmed(draft: &pulls::PullDraft, accept: Option<&str>) -> Result<bool, CliError> {
+    match accept {
+        Some(receipt) if receipt == draft.version => return Ok(true),
+        Some(_) => {
+            return Err(failed(
+                "something changed since that receipt: review it again without --accept",
+            ));
+        }
+        None => {}
+    }
+    print!("{}", show(draft));
+    if draft.existing.is_some() {
+        println!("Its title and description will stay as they are.");
+    }
+    if !std::io::stdin().is_terminal() || !std::io::stdout().is_terminal() {
+        println!("Nothing was published. To publish it, repeat with:");
+        println!("  --accept {}", draft.version);
+        return Ok(false);
+    }
+    print!("Publish this branch? [y/N] ");
+    let mut answer = String::new();
+    std::io::stdout()
+        .flush()
+        .and_then(|()| std::io::stdin().read_line(&mut answer))
+        .map_err(|e| failed(format!("cannot read the answer: {e}")))?;
+    let yes = matches!(answer.trim(), "y" | "Y" | "yes");
+    if !yes {
+        println!("Nothing was published.");
+    }
+    Ok(yes)
+}
+
+fn create(runtime: &Path, o: Options) -> Result<(), CliError> {
+    let text = match &o.description_file {
+        Some(file) => Some(description(Some(file))?),
+        None => None,
+    };
+    let mut at = here(runtime, o.workspace)?;
+    operator_only(&at)?;
+    let wanted = pulls::Wanted {
+        remote: o.remote.as_deref(),
+        base: o.base.as_deref(),
+        title: o.title.as_deref(),
+        description: text.as_deref(),
+    };
+    let draft = pulls::prepare(&mut at.client, &at.workspace, at.worktree, wanted, soon(45))
+        .map_err(control_error)?;
+    if !confirmed(&draft, o.accept.as_deref())? {
+        return Ok(());
+    }
+    let request_id = Uuid::now_v7();
+    let (client, workspace) = (&mut at.client, &at.workspace);
+    let mut state = pulls::publish(client, workspace, &draft, o.draft, request_id, soon(45))
+        .map_err(control_error)?;
+    while state.phase == pulls::PullPublicationPhase::Running {
+        let wait = Operation::PullPublishStatus {
+            workspace: workspace.clone(),
+            request_id,
+            wait_ms: 10_000,
+        };
+        state = pulls::publication(client, wait, soon(20)).map_err(control_error)?;
+    }
+    let said = state.output.filter(|said| !said.is_empty());
+    match (state.phase, state.link) {
+        (pulls::PullPublicationPhase::Published, Some(link)) => {
+            println!("{}", link.url);
+            Ok(())
+        }
+        (pulls::PullPublicationPhase::Unknown, _) => Err(failed(
+            "it is not known whether the pull request was created. \
+             Repeat the command: it finds it if it exists",
+        )),
+        _ => Err(failed(format!(
+            "not published: {}",
+            said.as_deref().unwrap_or("cancelled")
+        ))),
+    }
+}
+
 pub(crate) fn run(runtime: &Path, args: &[String]) -> Result<(), CliError> {
     let (command, rest) = args.split_first().ok_or_else(usage)?;
     let json = |value: serde_json::Value| println!("{value}");
@@ -189,8 +278,11 @@ pub(crate) fn run(runtime: &Path, args: &[String]) -> Result<(), CliError> {
                 &mut at.client,
                 &at.workspace,
                 at.worktree,
-                o.remote.as_deref(),
-                o.base.as_deref(),
+                pulls::Wanted {
+                    remote: o.remote.as_deref(),
+                    base: o.base.as_deref(),
+                    ..Default::default()
+                },
                 soon(45),
             )
             .map_err(control_error)?;
@@ -199,6 +291,17 @@ pub(crate) fn run(runtime: &Path, args: &[String]) -> Result<(), CliError> {
             } else {
                 print!("{}", show(&draft));
             }
+        }
+        "create" => {
+            let allowed = [
+                "--title",
+                "--description-file",
+                "--draft",
+                "--remote",
+                "--base",
+                "--accept",
+            ];
+            create(runtime, options(rest, &allowed)?)?;
         }
         "propose" => {
             let o = options(rest, &["--title", "--description-file"])?;

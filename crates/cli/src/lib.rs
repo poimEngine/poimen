@@ -82,6 +82,8 @@ COMMANDS:
   mesh revoke PEER [WORKSPACE] Withdraw a remote machine's access, effective on its next read
   mesh grants [PEER]           List what remote machines may observe
   pr show [--remote NAME] [--base BRANCH] [--json]   Review what a pull request from this branch would publish
+  pr create [--title TEXT] [--description-file FILE|-] [--draft] [--accept RECEIPT]
+                               Push this branch and open its pull request, after you confirm
   pr propose --title TEXT [--description-file FILE|-]   Suggest its text (agents can do this)
   pr link [URL | --remove URL] [--json]   Link pull requests and issues to this branch
   work submit FILE|@NAME --workspace W --revision REV [--request-id UUIDv7] -- GOAL...

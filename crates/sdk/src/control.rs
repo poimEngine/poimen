@@ -241,6 +241,12 @@ fn matches_request(op: &Operation, reply: &Reply) -> bool {
         (Operation::PullPropose { worktree, .. }, Reply::PullProposed { worktree: id }) => {
             worktree == id
         }
+        (
+            Operation::PullPublish { request_id, .. }
+            | Operation::PullPublishStatus { request_id, .. }
+            | Operation::PullPublishCancel { request_id, .. },
+            Reply::PullPublication { publication },
+        ) => *request_id == publication.request_id,
         (Operation::PullLinks { worktree, .. }, Reply::PullLinks { worktree: id, .. }) => {
             worktree == id
         }
