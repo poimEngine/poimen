@@ -13,6 +13,8 @@ pub mod sim;
 
 #[cfg(feature = "iroh")]
 pub mod iroh_transport;
+#[cfg(feature = "iroh")]
+pub mod membership;
 
 use std::future::Future;
 use std::io;

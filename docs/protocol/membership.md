@@ -1,0 +1,38 @@
+# Network membership
+
+Rules in `crates/net/src/membership.rs` (#241, A25 and A26 of the v1 guide). This document covers the rules; keeping the state on disk, carrying lists between machines and the commands are separate steps.
+
+## Authority
+
+The machine that creates a network is its authority, and its key is the network's identity. It alone signs the **membership list**: `version`, `network_id`, `epoch`, `authority`, sorted unique `members` and sorted unique `revoked` ids (64 lowercase hexadecimal characters each). The list travels as the exact signed text plus an Ed25519 signature over `poimen/membership/v1\0` and that text. Unknown fields, unsorted or duplicate ids, a member that is also revoked, an authority that is not a member, or an `epoch` of 0 make a list malformed.
+
+## Joining
+
+`Authority::invite` makes a one-use token valid for 15 minutes. The authority stores only its SHA-256, so a copy of its state cannot be used to join. `Authority::join` checks the token, the expiry and the new member's id, then removes the token, adds the member, raises the epoch and signs, all under one lock: two joins with one token cannot both succeed (tested with 100 races). A request that is invalid or names an existing member does not burn the token. A revoked id can never be invited again.
+
+The invitation also carries the network id and the authority's id. The joining machine pins that authority and should compare its fingerprint by another channel (A26). `Registry::join` then accepts the first list only if the authority and the network match.
+
+## What a peer accepts
+
+`Registry::accept` takes a list from anyone: only the signature decides. A peer refuses:
+
+- a list not signed by the pinned authority, or altered after signing (`BadSignature`);
+- another network or another authority (`WrongNetwork`, `WrongAuthority`);
+- an older epoch (`Rollback`) and a different list at the epoch it already holds (`Conflict`); the same list again is a no-op;
+- a list that brings back a revoked id (`Unrevoked`), whatever its epoch;
+- anything malformed.
+
+Epochs may skip ahead. Because a revoked id stays in every later list and a peer never goes back, a machine that was removed is refused by every peer that has seen the list, including when the authority is offline: a peer can pass the newest list it holds to any other peer.
+
+## Revoking
+
+`Authority::revoke` removes a machine for good and records it even if it never joined, so it can never be invited. The authority cannot revoke itself. A revoked machine that returns needs a new key and a new invitation.
+
+## If the authority disappears
+
+The network keeps working: every peer keeps the last list, so current members stay members and revoked machines stay out. What stops is changing it: no new members and no new revocations. Two ways forward, chosen by whether the authority's key is still available:
+
+1. **The key survives (planned move or replacement hardware).** The authority is its key. Copy the key file and the authority state (`AuthorityState`, which holds only hashes of open invitations) to the new machine with a private channel, start it as the authority, and retire the old machine. The network id, the epoch and every member stay. Delete the key from the old machine afterwards: two machines holding it can sign conflicting lists, which peers refuse at the same epoch but cannot arbitrate.
+2. **The key is lost.** Nobody can sign a valid list, by design: there is no vote and no takeover, so a machine that has seen the network cannot claim it. Create a new network (new key, new network id) and invite the members again. Machines of the old network stop trusting it by being removed from their configuration.
+
+Planned authority change with the old key in hand but a different identity is not supported: the list pins one authority for the life of the network.
