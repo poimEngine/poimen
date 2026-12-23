@@ -136,7 +136,7 @@ pub fn diagnose(i: &Inputs<'_>) -> Vec<Check> {
                 out.push(Check::new(
                     Level::Warn,
                     "no other machine yet",
-                    Some("run: poimen mesh invite <id of the other machine> (it gets its id from: poimen mesh id)"),
+                    Some("run: poimen mesh pair here, and give the line it prints to the other machine"),
                 ));
             }
             for row in &daemon.fleet {

@@ -324,6 +324,12 @@ pub struct Invitation {
 }
 
 impl Invitation {
+    /// An open invitation is not for one key: whoever holds it can ask to join, and a person on the
+    /// authority's side must approve after comparing the code both machines show.
+    pub fn is_open(&self) -> bool {
+        self.member.is_empty()
+    }
+
     /// One line to copy to the other machine (hexadecimal of the JSON).
     pub fn encode(&self) -> String {
         let json = serde_json::to_vec(self).expect("an invitation serializes");
@@ -355,6 +361,21 @@ pub struct AuthorityState {
 pub struct Authority {
     key: SecretKey,
     state: Mutex<AuthorityState>,
+}
+
+/// The code two machines show while pairing: six digits derived from the secret, the authority and
+/// the joining machine's key, so a person can check by another channel that the machine asking to
+/// join is the one in front of them. Someone who only holds the invitation line gets another code.
+pub fn pairing_code(token: &str, authority: &str, member: &str) -> String {
+    let mut h = Sha256::new();
+    h.update(b"poimen/pairing/v1\0");
+    for part in [token, authority, member] {
+        h.update((part.len() as u32).to_be_bytes());
+        h.update(part.as_bytes());
+    }
+    let d = h.finalize();
+    let n = u32::from_be_bytes([d[0], d[1], d[2], d[3]]) % 1_000_000;
+    format!("{:03}-{:03}", n / 1000, n % 1000)
 }
 
 fn hash(token: &str) -> String {
@@ -413,6 +434,68 @@ impl Authority {
         sign(&self.key, &self.lock().current)
     }
 
+    /// Make an open invitation: for whichever machine holds it, but only after approval. The
+    /// token is single use like any other; asking to join does not consume it, approving does.
+    pub fn invite_open(&self, now: u64) -> Invitation {
+        let token: String = SecretKey::generate()
+            .to_bytes()
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect();
+        let mut state = self.lock();
+        state.invites.retain(|(_, _, expires)| *expires > now);
+        if state.invites.len() >= MAX_INVITES {
+            state.invites.remove(0);
+        }
+        let expires_at = now + INVITE_TTL_SECS;
+        state
+            .invites
+            .push((hash(&token), String::new(), expires_at));
+        Invitation {
+            token,
+            member: String::new(),
+            network_id: state.current.network_id.clone(),
+            authority: state.current.authority.clone(),
+            expires_at,
+            relays: vec![],
+            addresses: vec![],
+        }
+    }
+
+    /// Check a request to join with an open invitation, without consuming it. The caller shows the
+    /// pairing code and, once a person approves, calls [`Authority::join`].
+    pub fn request(&self, token: &str, member: &str, now: u64) -> Result<(), JoinError> {
+        if !valid_id(member) {
+            return Err(JoinError::InvalidMember);
+        }
+        let mut state = self.lock();
+        let digest = hash(token);
+        let at = state
+            .invites
+            .iter()
+            .position(|(h, _, _)| *h == digest)
+            .ok_or(JoinError::UnknownOrUsed)?;
+        if !state.invites[at].1.is_empty() {
+            // Made for one key: it joins without approval, never through a request.
+            return Err(JoinError::InvalidMember);
+        }
+        if state.invites[at].2 <= now {
+            state.invites.remove(at);
+            return Err(JoinError::Expired);
+        }
+        let list = &state.current;
+        if list.revoked.binary_search(&member.to_owned()).is_ok() {
+            return Err(JoinError::Revoked);
+        }
+        if list.members.binary_search(&member.to_owned()).is_ok() {
+            return Err(JoinError::AlreadyMember);
+        }
+        if list.members.len() >= MAX_MEMBERS {
+            return Err(JoinError::Full);
+        }
+        Ok(())
+    }
+
     /// Make a one-use invitation for `member`, valid for [`INVITE_TTL_SECS`]. `now` is Unix seconds.
     pub fn invite(&self, member: &str, now: u64) -> Result<Invitation, JoinError> {
         if !valid_id(member) {
@@ -466,8 +549,9 @@ impl Authority {
             .iter()
             .position(|(h, _, _)| *h == digest)
             .ok_or(JoinError::UnknownOrUsed)?;
-        // An invitation is for one machine: another key cannot use it, and does not burn it.
-        if state.invites[at].1 != member {
+        // An invitation is for one machine: another key cannot use it, and does not burn it. An
+        // open one is for whoever was approved.
+        if !state.invites[at].1.is_empty() && state.invites[at].1 != member {
             return Err(JoinError::InvalidMember);
         }
         if state.invites[at].2 <= now {

@@ -210,6 +210,11 @@ pub enum PeerMessage {
     },
     /// A heartbeat: the sender is alive and this is how loaded it is. Metadata only, never output
     /// or file names (A25: a peer is observed without reading its terminals).
+    /// The authority holds a request to join with an open invitation until a person approves it.
+    /// `code` is the pairing code, for the person at the joining machine to compare.
+    Pending {
+        code: String,
+    },
     Signal {
         sessions: u32,
         mem_total_mib: u64,

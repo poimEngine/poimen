@@ -7,7 +7,9 @@
 //! waiting for the authority to answer a join. The state is saved after every change and its signed
 //! lists are checked again when it is loaded.
 use crate::net::iroh_transport::SecretKey;
-use crate::net::membership::{Authority, AuthorityState, Invitation, Registry, Signed};
+use crate::net::membership::{
+    Authority, AuthorityState, Invitation, JoinError, Registry, Signed, pairing_code,
+};
 use crate::net::{Frame, Net};
 use poimen_protocol::peer::{PeerMessage, Rejection};
 use serde::{Deserialize, Serialize};
@@ -30,6 +32,18 @@ pub struct Metrics {
 }
 
 pub type Sample = Box<dyn Fn() -> Metrics + Send + Sync>;
+
+/// How many requests to join may wait for a person at once.
+const MAX_PENDING: usize = 16;
+
+/// A machine that asked to join with an open invitation and waits for a person to approve it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PendingJoin {
+    pub member: String,
+    pub code: String,
+    token: String,
+    at: std::time::Instant,
+}
 
 /// One other machine of the network: whether it is alive, how it is reached and its last sample.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -85,6 +99,8 @@ pub struct Network {
     persist: Persist,
     link: OnceLock<(Arc<Net>, Vec<String>)>,
     hints: Mutex<Vec<String>>,
+    pending: Mutex<Vec<PendingJoin>>,
+    refusal: Mutex<Option<String>>,
     fleet: Mutex<std::collections::HashMap<String, (std::time::Instant, Metrics)>>,
     sample: OnceLock<Sample>,
     backoff: Mutex<std::collections::HashMap<String, (std::time::Instant, u32)>>,
@@ -104,6 +120,12 @@ fn now() -> u64 {
 
 fn other(message: impl std::fmt::Display) -> io::Error {
     io::Error::other(message.to_string())
+}
+
+impl PendingJoin {
+    pub fn at_age(&self) -> Duration {
+        self.at.elapsed()
+    }
 }
 
 impl Network {
@@ -144,6 +166,8 @@ impl Network {
             persist,
             link: OnceLock::new(),
             hints: Mutex::new(hints),
+            pending: Mutex::new(Vec::new()),
+            refusal: Mutex::new(None),
             fleet: Mutex::new(Default::default()),
             sample: OnceLock::new(),
             backoff: Mutex::new(Default::default()),
@@ -293,7 +317,7 @@ impl Network {
     /// Use an invitation: ask the authority to add this machine and wait for its answer.
     pub fn join(&self, encoded: &str, wait: Duration) -> io::Result<Status> {
         let invitation = Invitation::decode(encoded).ok_or_else(|| other("not an invitation"))?;
-        if invitation.member != self.me {
+        if !invitation.is_open() && invitation.member != self.me {
             return Err(other("this invitation is for another machine"));
         }
         let (net, _) = self
@@ -307,6 +331,7 @@ impl Network {
             }
             *role = Role::Joining(invitation.clone());
         }
+        *self.refusal.lock().unwrap_or_else(|e| e.into_inner()) = None;
         let _ = net.allow(&invitation.authority);
         let _ = net.hint(&invitation.authority, invitation.addresses.clone());
         // The send below must find the authority admitted and its address known.
@@ -338,7 +363,15 @@ impl Network {
         }
         drop(role);
         if matches!(*self.lock(), Role::None) {
-            return Err(other("the authority refused the join"));
+            let why = self
+                .refusal
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .take();
+            return Err(other(match why {
+                Some(why) => format!("the authority refused the join: {why}"),
+                None => "the authority refused the join".to_string(),
+            }));
         }
         Ok(self.status())
     }
@@ -451,6 +484,8 @@ impl Network {
             return;
         };
         let m = sample();
+        // The pairing door closes by itself when no open invitation is left to use.
+        self.close_door_if_idle();
         self.deliver(|peer| {
             frame(
                 peer,
@@ -578,6 +613,13 @@ impl Network {
             PeerMessage::Membership { payload, signature } => {
                 self.handle_list(peer, Signed { payload, signature })
             }
+            PeerMessage::Rejected {
+                rejection: Rejection::Join { detail },
+            } => {
+                self.handle_refusal(peer, detail);
+                vec![]
+            }
+            PeerMessage::Pending { .. } => vec![],
             PeerMessage::Route { relays, addresses } => {
                 self.handle_route(peer, relays, addresses);
                 vec![]
@@ -617,6 +659,24 @@ impl Network {
         // A machine joins as itself: the key on the connection is the key it asks to add.
         if member != peer {
             return refuse("the member is not the machine on this connection");
+        }
+        // An open invitation does not add anyone by itself: the request waits for a person.
+        {
+            let role = self.lock();
+            if let Role::Authority(authority) = &*role {
+                match authority.request(token, member, now()) {
+                    Ok(()) => {
+                        drop(role);
+                        return self.hold_request(peer, token, member);
+                    }
+                    // Not an open invitation (or not a valid id): the ordinary path decides.
+                    Err(JoinError::InvalidMember) => {}
+                    Err(e) => {
+                        drop(role);
+                        return refuse(&format!("{e:?}"));
+                    }
+                }
+            }
         }
         let signed = {
             let role = self.lock();
@@ -662,6 +722,200 @@ impl Network {
             }
         }
         out
+    }
+
+    /// The authority said no to a join. Only the authority this machine is joining may say so.
+    fn handle_refusal(&self, peer: &str, detail: String) {
+        let mut role = self.lock();
+        let Role::Joining(invitation) = &*role else {
+            return;
+        };
+        if peer != invitation.authority {
+            return;
+        }
+        *self.refusal.lock().unwrap_or_else(|e| e.into_inner()) =
+            Some(detail.chars().take(120).collect());
+        *role = Role::None;
+        drop(role);
+        self.changed.notify_all();
+    }
+
+    /// Keep a request to join until a person approves or denies it, and tell the machine so, with
+    /// the code that person should compare. One request per machine; the newest replaces its own.
+    fn hold_request(&self, peer: &str, token: &str, member: &str) -> Vec<Frame> {
+        let me = self.me.clone();
+        let code = pairing_code(token, &me, member);
+        {
+            let mut pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
+            pending.retain(|p| p.member != member && p.at.elapsed() < Duration::from_secs(15 * 60));
+            if pending.len() >= MAX_PENDING {
+                drop(pending);
+                return frame(
+                    peer,
+                    &PeerMessage::Rejected {
+                        rejection: Rejection::Join {
+                            detail: "too many requests are waiting".into(),
+                        },
+                    },
+                )
+                .into_iter()
+                .collect();
+            }
+            pending.push(PendingJoin {
+                member: member.to_owned(),
+                code: code.clone(),
+                token: token.to_owned(),
+                at: std::time::Instant::now(),
+            });
+        }
+        frame(peer, &PeerMessage::Pending { code })
+            .into_iter()
+            .collect()
+    }
+
+    /// An open invitation: for whoever holds it, once a person approves. Opens the door to
+    /// machines that are not listed, only so they can ask. Authority only.
+    pub fn pair(&self) -> io::Result<String> {
+        let mut invitation = {
+            let role = self.lock();
+            let Role::Authority(authority) = &*role else {
+                return Err(other(
+                    "only the machine that created the network can pair new machines",
+                ));
+            };
+            let invitation = authority.invite_open(now());
+            self.save(&role)?;
+            invitation
+        };
+        invitation.relays = self.relays.clone();
+        invitation.addresses = self.link.get().map(|(_, a)| a.clone()).unwrap_or_default();
+        if let Some((net, _)) = self.link.get() {
+            let _ = net.guests(true);
+        }
+        Ok(invitation.encode())
+    }
+
+    /// The requests waiting for a person, oldest first. Anything older than an invitation lasts is dropped.
+    pub fn pending(&self) -> Vec<PendingJoin> {
+        let mut pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
+        pending.retain(|p| p.at.elapsed() < Duration::from_secs(15 * 60));
+        pending.clone()
+    }
+
+    fn pick(&self, who: &str) -> io::Result<PendingJoin> {
+        let who = who.trim().to_ascii_lowercase();
+        let pending = self.pending();
+        let found: Vec<&PendingJoin> = pending
+            .iter()
+            .filter(|p| p.code == who || (who.len() >= 6 && p.member.starts_with(&who)))
+            .collect();
+        match found.as_slice() {
+            [one] => Ok((*one).clone()),
+            [] => Err(other("no waiting request matches that code or id")),
+            _ => Err(other(
+                "that matches more than one waiting request: use more of the id",
+            )),
+        }
+    }
+
+    /// Add the machine whose request a person has checked. Spends the invitation.
+    pub fn approve(&self, who: &str) -> io::Result<Status> {
+        let request = self.pick(who)?;
+        let signed = {
+            let role = self.lock();
+            let Role::Authority(authority) = &*role else {
+                return Err(other("only the authority approves"));
+            };
+            let signed = authority
+                .join(&request.token, &request.member, now())
+                .map_err(|e| other(format!("{e:?}")))?;
+            self.save(&role)?;
+            signed
+        };
+        // The invitation is spent, so every other request made with it is void, and says so.
+        let others: Vec<String> = {
+            let mut pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
+            let voided = pending
+                .iter()
+                .filter(|p| p.token == request.token && p.member != request.member)
+                .map(|p| p.member.clone())
+                .collect();
+            pending.retain(|p| p.token != request.token);
+            voided
+        };
+        if let Some((net, _)) = self.link.get() {
+            for member in &others {
+                if let Ok(f) = frame(
+                    member,
+                    &PeerMessage::Rejected {
+                        rejection: Rejection::Join {
+                            detail: "the invitation was used by another machine".into(),
+                        },
+                    },
+                ) {
+                    let _ = net.send(f);
+                }
+            }
+        }
+        if let Some((net, _)) = self.link.get() {
+            let _ = net.allow(&request.member);
+            if let Ok(f) = frame(
+                &request.member,
+                &PeerMessage::Joined {
+                    payload: signed.payload.clone(),
+                    signature: signed.signature.clone(),
+                },
+            ) {
+                let _ = net.send(f);
+            }
+        }
+        self.broadcast(&signed, Some(&request.member));
+        // Let the answers leave before the door closes on the machines that were turned away.
+        if let Some((net, _)) = self.link.get() {
+            net.drain(Duration::from_secs(3));
+        }
+        self.close_door_if_idle();
+        Ok(self.status())
+    }
+
+    /// Turn a request down. The invitation stays valid for the machine that should have it.
+    pub fn deny(&self, who: &str) -> io::Result<Status> {
+        let request = self.pick(who)?;
+        self.pending
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .retain(|p| p.member != request.member);
+        if let Some((net, _)) = self.link.get()
+            && let Ok(f) = frame(
+                &request.member,
+                &PeerMessage::Rejected {
+                    rejection: Rejection::Join {
+                        detail: "denied by the authority".into(),
+                    },
+                },
+            )
+        {
+            let _ = net.send(f);
+            net.drain(Duration::from_secs(3));
+        }
+        Ok(self.status())
+    }
+
+    /// Close the pairing door once no open invitation is left to use. Called with every heartbeat.
+    pub fn close_door_if_idle(&self) {
+        let open = match &*self.lock() {
+            Role::Authority(a) => {
+                let t = now();
+                a.state()
+                    .invites
+                    .iter()
+                    .any(|(_, member, until)| member.is_empty() && *until > t)
+            }
+            _ => false,
+        };
+        if !open && let Some((net, _)) = self.link.get() {
+            let _ = net.guests(false);
+        }
     }
 
     fn handle_joined(&self, peer: &str, signed: Signed) {
@@ -792,6 +1046,7 @@ fn frame(peer: &str, message: &PeerMessage) -> io::Result<Frame> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::net::membership::pairing_code;
 
     fn id(key: &SecretKey) -> String {
         key.public().to_string()
@@ -1351,6 +1606,159 @@ mod tests {
         assert_eq!(
             sent.lock().unwrap().clone(),
             vec![(bob, "signal".to_string())]
+        );
+    }
+
+    /// An authority with an open invitation, and the token of that invitation.
+    fn authority_pairing() -> (Arc<Network>, SecretKey, String) {
+        let key = SecretKey::generate();
+        let (net, _) = open(&key, None);
+        net.create("net-1").unwrap();
+        let line = net.pair().unwrap();
+        let token = Invitation::decode(&line).unwrap().token;
+        (net, key, token)
+    }
+
+    fn asks(net: &Network, token: &str, who: &SecretKey) -> Vec<PeerMessage> {
+        decode(&net.handle(
+            &id(who),
+            PeerMessage::Join {
+                token: token.into(),
+                member: id(who),
+            },
+        ))
+    }
+
+    #[test]
+    fn a_request_with_an_open_invitation_waits_for_a_person_and_shows_the_code_both_sides_compute()
+    {
+        let (net, key, token) = authority_pairing();
+        let bob = SecretKey::generate();
+        let answer = asks(&net, &token, &bob);
+        let want = pairing_code(&token, &id(&key), &id(&bob));
+        assert!(
+            matches!(answer.as_slice(), [PeerMessage::Pending { code }] if *code == want),
+            "{answer:?}"
+        );
+        // Waiting adds nobody and spends nothing.
+        assert_eq!(net.status().members.len(), 1);
+        let rows = net.pending();
+        assert_eq!(
+            (rows[0].member.as_str(), rows[0].code.as_str()),
+            (id(&bob).as_str(), want.as_str())
+        );
+        // Asking again replaces the request instead of piling up.
+        asks(&net, &token, &bob);
+        assert_eq!(net.pending().len(), 1);
+        // A machine cannot ask in the name of another, and a wrong token gets a refusal.
+        let mallory = SecretKey::generate();
+        let forged = decode(&net.handle(
+            &id(&mallory),
+            PeerMessage::Join {
+                token: token.clone(),
+                member: id(&bob),
+            },
+        ));
+        assert!(matches!(forged.as_slice(), [PeerMessage::Rejected { .. }]));
+        let wrong = asks(&net, "not-a-token", &mallory);
+        assert!(matches!(wrong.as_slice(), [PeerMessage::Rejected { .. }]));
+        assert_eq!(net.pending().len(), 1);
+    }
+
+    #[test]
+    fn approving_adds_only_the_machine_chosen_and_voids_the_rest() {
+        let (net, _, token) = authority_pairing();
+        let (bob, carol) = (SecretKey::generate(), SecretKey::generate());
+        asks(&net, &token, &bob);
+        asks(&net, &token, &carol);
+        assert_eq!(net.pending().len(), 2);
+        // Nothing matches a code that nobody shows; a short id prefix is not enough.
+        assert!(net.approve("123-456").is_err());
+        assert!(net.approve(&id(&bob)[..5]).is_err());
+        assert_eq!(net.status().members.len(), 1);
+        // By code, or by enough of the id.
+        let code = net
+            .pending()
+            .into_iter()
+            .find(|p| p.member == id(&bob))
+            .unwrap()
+            .code;
+        let status = net.approve(&code).unwrap();
+        assert_eq!(
+            (status.epoch, status.members.contains(&id(&bob))),
+            (2, true)
+        );
+        assert!(!status.members.contains(&id(&carol)));
+        assert!(
+            net.pending().is_empty(),
+            "the spent invitation voided the other request"
+        );
+        // The invitation is spent: Carol cannot use it again.
+        let again = asks(&net, &token, &carol);
+        assert!(matches!(again.as_slice(), [PeerMessage::Rejected { .. }]));
+    }
+
+    #[test]
+    fn denying_leaves_the_invitation_usable_for_the_right_machine() {
+        let (net, _, token) = authority_pairing();
+        let (bob, carol) = (SecretKey::generate(), SecretKey::generate());
+        asks(&net, &token, &bob);
+        asks(&net, &token, &carol);
+        assert_eq!(net.deny(&id(&carol)[..12]).unwrap().epoch, 1);
+        assert_eq!(net.pending().len(), 1);
+        // The invitation still works for the right machine.
+        let code = net.pending()[0].code.clone();
+        assert_eq!(net.approve(&code).unwrap().epoch, 2);
+    }
+
+    #[test]
+    fn requests_are_bounded_and_only_an_authority_can_pair() {
+        let (net, _, token) = authority_pairing();
+        for _ in 0..16 {
+            asks(&net, &token, &SecretKey::generate());
+        }
+        assert_eq!(net.pending().len(), 16);
+        let over = asks(&net, &token, &SecretKey::generate());
+        assert!(matches!(over.as_slice(), [PeerMessage::Rejected { .. }]));
+        assert_eq!(net.pending().len(), 16);
+        // A member or a machine in no network has nobody to pair.
+        let (alone, _) = open(&SecretKey::generate(), None);
+        assert!(alone.pair().is_err());
+        assert!(alone.approve("123-456").is_err());
+    }
+
+    #[test]
+    fn a_joining_machine_learns_why_it_was_turned_away_only_from_its_authority() {
+        let (net, key, token) = authority_pairing();
+        let bob = SecretKey::generate();
+        let (b, _) = open(&bob, None);
+        let line = net.pair().unwrap();
+        let invitation = Invitation::decode(&line).unwrap();
+        let _ = token;
+        *b.lock() = Role::Joining(invitation);
+        // Anyone else saying no changes nothing.
+        b.handle(
+            &id(&SecretKey::generate()),
+            PeerMessage::Rejected {
+                rejection: Rejection::Join {
+                    detail: "nope".into(),
+                },
+            },
+        );
+        assert_eq!(b.status().role, "joining");
+        // The authority's refusal ends the attempt and is kept for the person to read.
+        b.handle(
+            &id(&key),
+            PeerMessage::Rejected {
+                rejection: Rejection::Join {
+                    detail: "denied by the authority".into(),
+                },
+            },
+        );
+        assert_eq!(b.status().role, "none");
+        assert_eq!(
+            b.refusal.lock().unwrap().as_deref(),
+            Some("denied by the authority")
         );
     }
 }

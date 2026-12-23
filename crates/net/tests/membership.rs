@@ -3,7 +3,7 @@
 use iroh::SecretKey;
 use poimen_net::membership::{
     Authority, INVITE_TTL_SECS, Invitation, JoinError, Membership, Outcome, Registry, Reject,
-    RevokeError, Signed,
+    RevokeError, Signed, pairing_code,
 };
 use std::sync::{Arc, Barrier};
 
@@ -379,4 +379,101 @@ fn state_survives_a_restart_and_a_stored_list_is_checked_again() {
     let revived = Authority::restore(key, authority.state()).unwrap();
     assert_eq!(revived.members(), authority.members());
     assert_eq!(revived.current().payload, authority.current().payload);
+}
+
+#[test]
+fn an_open_invitation_needs_approval_and_is_spent_only_by_the_machine_approved() {
+    let (authority, _, _) = network();
+    let invite = authority.invite_open(NOW);
+    assert!(invite.is_open());
+    assert_eq!(Invitation::decode(&invite.encode()), Some(invite.clone()));
+    let (bob, mallory) = (id(&SecretKey::generate()), id(&SecretKey::generate()));
+    // Asking changes nothing and can be repeated, by different machines.
+    assert_eq!(authority.request(&invite.token, &bob, NOW + 1), Ok(()));
+    assert_eq!(authority.request(&invite.token, &mallory, NOW + 1), Ok(()));
+    assert_eq!(authority.members().len(), 1);
+    // Only approving adds a machine, and it spends the invitation: the other cannot follow.
+    assert!(authority.join(&invite.token, &bob, NOW + 2).is_ok());
+    assert_eq!(
+        authority.request(&invite.token, &mallory, NOW + 3),
+        Err(JoinError::UnknownOrUsed)
+    );
+    assert_eq!(
+        authority.join(&invite.token, &mallory, NOW + 3),
+        Err(JoinError::UnknownOrUsed)
+    );
+    assert!(authority.members().contains(&bob) && !authority.members().contains(&mallory));
+}
+
+#[test]
+fn a_request_is_checked_like_a_join_without_spending_anything() {
+    let (authority, key, _) = network();
+    let bob = id(&SecretKey::generate());
+    let open = authority.invite_open(NOW);
+    assert_eq!(
+        authority.request("nope", &bob, NOW),
+        Err(JoinError::UnknownOrUsed)
+    );
+    assert_eq!(
+        authority.request(&open.token, "short", NOW),
+        Err(JoinError::InvalidMember)
+    );
+    assert_eq!(
+        authority.request(&open.token, &id(&key), NOW),
+        Err(JoinError::AlreadyMember)
+    );
+    // Expired invitations are gone.
+    assert_eq!(
+        authority.request(&open.token, &bob, NOW + INVITE_TTL_SECS),
+        Err(JoinError::Expired)
+    );
+    assert_eq!(
+        authority.request(&open.token, &bob, NOW),
+        Err(JoinError::UnknownOrUsed)
+    );
+    // A removed machine cannot even ask, and an invitation made for one key is not a request path.
+    let gone = id(&SecretKey::generate());
+    authority.revoke(&gone).unwrap();
+    let again = authority.invite_open(NOW);
+    assert_eq!(
+        authority.request(&again.token, &gone, NOW),
+        Err(JoinError::Revoked)
+    );
+    let bound = authority.invite(&bob, NOW).unwrap();
+    assert_eq!(
+        authority.request(&bound.token, &bob, NOW),
+        Err(JoinError::InvalidMember)
+    );
+    // An id-bound invitation still refuses another key, open ones are not confused with it.
+    assert_eq!(
+        authority.join(&bound.token, &gone, NOW),
+        Err(JoinError::InvalidMember)
+    );
+}
+
+#[test]
+fn the_pairing_code_depends_on_the_secret_the_authority_and_the_machine() {
+    let (token, authority, bob) = ("t".repeat(64), "a".repeat(64), "b".repeat(64));
+    let code = pairing_code(&token, &authority, &bob);
+    assert_eq!(code, pairing_code(&token, &authority, &bob));
+    assert_eq!(code.len(), 7);
+    assert!(
+        code.bytes().enumerate().all(|(i, b)| if i == 3 {
+            b == b'-'
+        } else {
+            b.is_ascii_digit()
+        }),
+        "{code}"
+    );
+    // Someone with the line but another key, or another invitation, gets another code.
+    assert_ne!(code, pairing_code(&token, &authority, &"c".repeat(64)));
+    assert_ne!(code, pairing_code(&"u".repeat(64), &authority, &bob));
+    assert_ne!(code, pairing_code(&token, &"d".repeat(64), &bob));
+    // Fields cannot slide into each other.
+    assert_ne!(pairing_code("ab", "c", &bob), pairing_code("a", "bc", &bob));
+    // The codes spread over the range: a thousand machines do not give a thousand-way collision.
+    let distinct: std::collections::BTreeSet<String> = (0..1000)
+        .map(|i| pairing_code(&token, &authority, &format!("{i:064}")))
+        .collect();
+    assert!(distinct.len() > 900, "{}", distinct.len());
 }

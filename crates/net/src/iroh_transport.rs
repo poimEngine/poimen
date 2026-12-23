@@ -46,8 +46,16 @@ pub struct IrohConfig {
 /// The live allow list. Removing a key closes nothing by itself; [`IrohTransport::revoke`] does.
 type Allowed = Arc<RwLock<BTreeSet<EndpointId>>>;
 
+/// Who may connect: the listed keys, and, while a pairing is open, anyone. A guest is let in only
+/// so it can ask to join; it is remembered so the door can be closed on it afterwards.
+#[derive(Debug, Default)]
+struct Guests {
+    open: std::sync::atomic::AtomicBool,
+    seen: std::sync::Mutex<std::collections::HashSet<EndpointId>>,
+}
+
 #[derive(Debug)]
-struct Gate(Allowed, Arc<std::sync::atomic::AtomicU64>);
+struct Gate(Allowed, Arc<std::sync::atomic::AtomicU64>, Arc<Guests>);
 
 impl EndpointHooks for Gate {
     async fn after_handshake<'a>(&'a self, conn: &'a Connection) -> AfterHandshakeOutcome {
@@ -57,6 +65,13 @@ impl EndpointHooks for Gate {
             .unwrap_or_else(|e| e.into_inner())
             .contains(&conn.remote_id());
         if ok {
+            AfterHandshakeOutcome::accept()
+        } else if self.2.open.load(std::sync::atomic::Ordering::SeqCst) {
+            self.2
+                .seen
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(conn.remote_id());
             AfterHandshakeOutcome::accept()
         } else {
             self.1.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -82,6 +97,7 @@ pub struct IrohTransport {
     inbox: Mutex<mpsc::Receiver<Frame>>,
     allowed: Allowed,
     strangers: Arc<std::sync::atomic::AtomicU64>,
+    guests: Arc<Guests>,
     relays: Vec<RelayUrl>,
     addresses: std::sync::Mutex<HashMap<EndpointId, Vec<SocketAddr>>>,
     /// Relays a peer told us it uses, besides the ones this machine is configured with.
@@ -152,6 +168,7 @@ impl IrohTransport {
     pub async fn bind(cfg: IrohConfig) -> io::Result<Self> {
         let allowed: Allowed = Arc::new(RwLock::new(cfg.allowed));
         let strangers = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let guests = Arc::new(Guests::default());
         let mode = if cfg.relays.is_empty() {
             RelayMode::Disabled
         } else {
@@ -168,7 +185,7 @@ impl IrohTransport {
             .secret_key(cfg.secret)
             .alpns(vec![ALPN.to_vec()])
             .relay_mode(mode)
-            .hooks(Gate(allowed.clone(), strangers.clone()))
+            .hooks(Gate(allowed.clone(), strangers.clone(), guests.clone()))
             .bind()
             .await
             .map_err(other)?;
@@ -212,6 +229,7 @@ impl IrohTransport {
             inbox: Mutex::new(rx),
             allowed,
             strangers,
+            guests,
             relays: cfg.relays,
             addresses: std::sync::Mutex::new(cfg.addresses),
             peer_relays: std::sync::Mutex::new(HashMap::new()),
@@ -326,11 +344,21 @@ impl IrohTransport {
 impl Transport for IrohTransport {
     async fn send(&self, frame: Frame) -> io::Result<()> {
         let id: EndpointId = frame.peer.parse().map_err(other)?;
-        if !self
-            .allowed
-            .read()
-            .unwrap_or_else(|e| e.into_inner())
-            .contains(&id)
+        // Listed machines, and guests that are inside while a pairing is open: a guest that asked
+        // to join is answered over the connection it opened, never dialed.
+        let guest = self.guests.open.load(std::sync::atomic::Ordering::SeqCst)
+            && self
+                .guests
+                .seen
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .contains(&id);
+        if !guest
+            && !self
+                .allowed
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .contains(&id)
         {
             return Err(io::Error::new(
                 io::ErrorKind::PermissionDenied,
@@ -406,6 +434,33 @@ impl Transport for IrohTransport {
     async fn allow(&self, peer: &str) {
         if let Ok(id) = peer.parse() {
             IrohTransport::allow(self, id);
+        }
+    }
+
+    async fn guests(&self, on: bool) {
+        self.guests
+            .open
+            .store(on, std::sync::atomic::Ordering::SeqCst);
+        if on {
+            return;
+        }
+        // Closing the door also closes the guests still inside, unless they were listed since.
+        let inside: Vec<EndpointId> = self
+            .guests
+            .seen
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .drain()
+            .collect();
+        for id in inside {
+            let listed = self
+                .allowed
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .contains(&id);
+            if !listed && let Some(peer) = self.shared.peers.lock().await.remove(&id) {
+                peer.conn.close(7u32.into(), b"pairing closed");
+            }
         }
     }
 

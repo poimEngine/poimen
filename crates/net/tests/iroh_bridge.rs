@@ -279,3 +279,73 @@ fn the_bridge_reports_how_a_connected_peer_is_reached() {
     assert!(info.rtt < Duration::from_secs(1), "{:?}", info.rtt);
     assert_eq!(a.net.path("not-a-key", Duration::from_millis(500)), None);
 }
+
+#[test]
+fn an_open_door_lets_unlisted_machines_in_and_closing_it_sends_them_out() {
+    let (ka, kc, kd) = (
+        SecretKey::generate(),
+        SecretKey::generate(),
+        SecretKey::generate(),
+    );
+    let (ida, idd) = (ka.public(), kd.public());
+    let a = node(ka, &[], &[], Limits::default()); // lists nobody
+    let c = node(kc, &[ida], &[(ida, a.addrs.clone())], Limits::default());
+    let d = node(kd, &[ida], &[(ida, a.addrs.clone())], Limits::default());
+
+    // Door shut: nothing from a stranger arrives.
+    let _ = c.net.send_timeout(frame(a.id, b"closed"), WAIT);
+    assert!(
+        a.inbox
+            .recv_timeout(Duration::from_secs(2))
+            .unwrap()
+            .is_none()
+    );
+
+    // Door open: strangers get in, and a frame from each arrives with its key.
+    a.net.guests(true).unwrap();
+    a.net.settle(WAIT);
+    let mut got = vec![];
+    let deadline = std::time::Instant::now() + WAIT;
+    while got.len() < 2 && std::time::Instant::now() < deadline {
+        let _ = c.net.send_timeout(frame(a.id, b"c"), WAIT);
+        let _ = d.net.send_timeout(frame(a.id, b"d"), WAIT);
+        while let Ok(Some(f)) = a.inbox.recv_timeout(Duration::from_millis(500)) {
+            if !got.contains(&f.peer) {
+                got.push(f.peer);
+            }
+        }
+    }
+    assert!(
+        got.contains(&c.id.to_string()) && got.contains(&idd.to_string()),
+        "{got:?}"
+    );
+
+    // One of them is listed meanwhile; closing the door keeps it and sends the other out.
+    a.net.allow(&idd.to_string()).unwrap();
+    a.net.guests(false).unwrap();
+    a.net.settle(WAIT);
+    std::thread::sleep(Duration::from_millis(500));
+    while a
+        .inbox
+        .recv_timeout(Duration::from_millis(200))
+        .unwrap()
+        .is_some()
+    {}
+    for _ in 0..3 {
+        let _ = c.net.send_timeout(frame(a.id, b"c after"), WAIT);
+        let _ = d.net.send_timeout(frame(a.id, b"d after"), WAIT);
+        std::thread::sleep(Duration::from_millis(300));
+    }
+    let mut after = vec![];
+    while let Ok(Some(f)) = a.inbox.recv_timeout(Duration::from_millis(500)) {
+        after.push((f.peer, f.payload));
+    }
+    assert!(
+        after.iter().any(|(p, _)| *p == idd.to_string()),
+        "the listed one was cut off: {after:?}"
+    );
+    assert!(
+        after.iter().all(|(p, _)| *p != c.id.to_string()),
+        "the guest stayed: {after:?}"
+    );
+}
