@@ -5,9 +5,11 @@
 //! long-lived unidirectional stream per direction, so they stay in order. The list of allowed
 //! peers is closed: a connection from any other key is rejected right after the handshake,
 //! before it can deliver a single frame. An empty list admits nobody.
+use crate::accept_limit::{AcceptLimits, Limiter, Source, Verdict};
 use crate::{Frame, MAX_FRAME_BYTES, Transport};
+use iroh::endpoint::IncomingAddr;
 use iroh::endpoint::{AfterHandshakeOutcome, Connection, EndpointHooks, SendStream, presets};
-use iroh::protocol::{AcceptError, ProtocolHandler, Router};
+use iroh::protocol::{AcceptError, IncomingFilterOutcome, ProtocolHandler, Router};
 use iroh::{Endpoint, EndpointAddr, RelayMode};
 pub use iroh::{EndpointId, RelayUrl, SecretKey};
 use std::collections::{BTreeSet, HashMap};
@@ -37,13 +39,15 @@ pub struct IrohConfig {
     pub addresses: HashMap<EndpointId, Vec<SocketAddr>>,
     /// Fixed UDP port to listen on (for a firewall rule or a test). `None` picks a free one.
     pub port: Option<u16>,
+    /// Cost control for handshakes from strangers (#239).
+    pub limits: AcceptLimits,
 }
 
 /// The live allow list. Removing a key closes nothing by itself; [`IrohTransport::revoke`] does.
 type Allowed = Arc<RwLock<BTreeSet<EndpointId>>>;
 
 #[derive(Debug)]
-struct Gate(Allowed);
+struct Gate(Allowed, Arc<std::sync::atomic::AtomicU64>);
 
 impl EndpointHooks for Gate {
     async fn after_handshake<'a>(&'a self, conn: &'a Connection) -> AfterHandshakeOutcome {
@@ -55,6 +59,7 @@ impl EndpointHooks for Gate {
         if ok {
             AfterHandshakeOutcome::accept()
         } else {
+            self.1.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             AfterHandshakeOutcome::accept().reject(7u32.into(), b"not authorised")
         }
     }
@@ -76,6 +81,7 @@ pub struct IrohTransport {
     shared: Arc<Shared>,
     inbox: Mutex<mpsc::Receiver<Frame>>,
     allowed: Allowed,
+    strangers: Arc<std::sync::atomic::AtomicU64>,
     relays: Vec<RelayUrl>,
     addresses: HashMap<EndpointId, Vec<SocketAddr>>,
 }
@@ -143,6 +149,7 @@ impl IrohTransport {
     /// Bind the endpoint. Must run inside the bridge runtime ([`crate::Net::start_with`]).
     pub async fn bind(cfg: IrohConfig) -> io::Result<Self> {
         let allowed: Allowed = Arc::new(RwLock::new(cfg.allowed));
+        let strangers = Arc::new(std::sync::atomic::AtomicU64::new(0));
         let mode = if cfg.relays.is_empty() {
             RelayMode::Disabled
         } else {
@@ -159,7 +166,7 @@ impl IrohTransport {
             .secret_key(cfg.secret)
             .alpns(vec![ALPN.to_vec()])
             .relay_mode(mode)
-            .hooks(Gate(allowed.clone()))
+            .hooks(Gate(allowed.clone(), strangers.clone()))
             .bind()
             .await
             .map_err(other)?;
@@ -168,7 +175,27 @@ impl IrohTransport {
             peers: Mutex::new(HashMap::new()),
             inbound: tx,
         });
+        let limiter = std::sync::Mutex::new(Limiter::new(cfg.limits, std::time::Instant::now()));
         let router = Router::builder(endpoint.clone())
+            .incoming_filter(Arc::new(move |incoming| {
+                let source = match incoming.remote_addr() {
+                    IncomingAddr::Ip(addr) => Source::Ip(addr.ip()),
+                    IncomingAddr::Relay { endpoint_id, .. } => {
+                        Source::Relay(endpoint_id.to_string())
+                    }
+                    _ => return IncomingFilterOutcome::Ignore,
+                };
+                let verdict = limiter.lock().unwrap_or_else(|e| e.into_inner()).judge(
+                    source,
+                    incoming.remote_addr_validated(),
+                    std::time::Instant::now(),
+                );
+                match verdict {
+                    Verdict::Accept => IncomingFilterOutcome::Accept,
+                    Verdict::Retry => IncomingFilterOutcome::Retry,
+                    Verdict::Ignore => IncomingFilterOutcome::Ignore,
+                }
+            }))
             .accept(
                 ALPN,
                 Control {
@@ -182,9 +209,16 @@ impl IrohTransport {
             shared,
             inbox: Mutex::new(rx),
             allowed,
+            strangers,
             relays: cfg.relays,
             addresses: cfg.addresses,
         })
+    }
+
+    /// Handshakes that completed with a key outside the list, since the endpoint started.
+    /// Each one cost the full TLS work before it was refused, which is what the limits bound.
+    pub fn stranger_handshakes(&self) -> u64 {
+        self.strangers.load(std::sync::atomic::Ordering::Relaxed)
     }
 
     pub fn id(&self) -> EndpointId {

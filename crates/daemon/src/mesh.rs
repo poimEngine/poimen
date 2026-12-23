@@ -71,6 +71,7 @@ impl Mesh {
             allowed,
             addresses: addresses_by_peer(&settings.addresses)?,
             port: settings.port,
+            limits: Default::default(),
         };
         let (local_tx, local_rx) = std::sync::mpsc::channel();
         let (net, inbox) = Net::start_with(

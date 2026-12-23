@@ -30,6 +30,7 @@ fn node(
         allowed: allowed.iter().copied().collect::<BTreeSet<_>>(),
         addresses: peers.iter().cloned().collect::<HashMap<_, _>>(),
         port: None,
+        limits: Default::default(),
     };
     let (net, inbox) = Net::start_with(
         move || async move {
@@ -110,6 +111,7 @@ async fn revoking_a_peer_closes_its_link_and_refuses_it_again() {
         allowed: allowed.into_iter().collect(),
         addresses: peers,
         port: None,
+        limits: Default::default(),
     };
     let a = IrohTransport::bind(cfg(ka, vec![idb], HashMap::new()))
         .await
