@@ -533,6 +533,9 @@ poimen spawn reviewer --workspace w1
 poimen spawn tester --vendor claude --no-worktree --shell-fallback
 ```
 
+
+Si el lanzamiento falla antes de empezar, Poimen retira el worktree y la rama que acababa de crear. Si ya contienen cambios, Git se niega a borrarlos: se conservan y el error lo indica (`kept worktree` / `kept branch`). La pestaña vacía hay que cerrarla a mano.
+
 ---
 
 ## 8. Gestión de memoria (`lowmem`), cgroup v2 y benchmarks (`poimen-bench`)
@@ -571,6 +574,9 @@ chmod 700 ~/.config/poimen
 chmod 600 ~/.config/poimen/config.toml ~/.config/poimen/init.lua 2>/dev/null || true
 ```
 
+### El historial restaurado tiene otro ancho
+- Si cambiaste el tamaño de la terminal mientras su historial estaba en disco, al volver se restaura sin reflujo: las líneas más anchas se recortan y las más estrechas se rellenan. No se pierde la sesión.
+
 ### Prompts rotos o sin colores dentro del pane
 - `Pty::spawn` inyecta `TERM=xterm-256color` (si falta o venía `TERM=dumb`) y `COLORTERM=truecolor`. Si tu terminal externo no soporta TrueColor ni Unicode, lanza `poimen tui --ascii` o configura `theme.preset = "ansi"` y `tui.border_style = "ascii"`.
 
@@ -592,6 +598,9 @@ chmod 600 ~/.config/poimen/config.toml ~/.config/poimen/init.lua 2>/dev/null || 
 | 2026-12-19 | Issue #114 (TUI clickeable) | Soporte de ratón clickeable en `poimen tui`: selección/rueda en sidebar, foco por clic en panes divididos, barra superior (`PTY`/`NAV`, zoom) y barra inferior de botones (`[+New]`, `[|Split]`, `[-Split]`, `[Pane]`, `[Zoom]`, `[Side]`, `[Reload]`, `[Detach]`), reenvío SGR/X10 a apps internas con reporte de ratón y opción `tui.mouse` en TOML/Lua. |
 | 2026-12-19 | Base completa hasta `b012d8f` (PR #82–#112; `poimen-lowmem` PR #1; `poimen-bench` PR #1) | Primera edición integral del manual vivo: TUI multi-pane + `mem:`, configuración TOML+Lua y `config check`/`explain`, CLI de sesiones, topología `POIMEN_*`, CLI JSON `workspace`/`tab`/`pane`/`agent`, bus durable y `waits`, `lowmem`/cgroup v2/`poimen-bench` y solución de problemas. |
 | 2026-12-22 | Issues #212 y #213 | `:rename` y `poimen workspace\|tab\|pane rename` con nombres persistentes (`SetLabel`/`ListLabels`), y marcas ASCII de agente o proceso en cada terminal. |
+| 2026-12-23 | Issue #295 (PR #301) | El historial guardado en disco bajo presión de memoria se restaura aunque la terminal haya cambiado de ancho: se rellena o se recorta cada línea sin reflujo, y un carácter ancho cortado se descarta. |
+| 2026-12-23 | Issue #302 (PR #303) | Si `poimen spawn`, `:spawn`, un patrón o MCP fallan antes de arrancar, se retiran el worktree y la rama recién creados, salvo que contengan trabajo (Git se niega y quedan conservados, con aviso). La pestaña vacía no se cierra sola. |
+| 2026-12-23 | Issue #238 (PR #309) | Nuevo crate interno `poimen-net` (puente asíncrono aislado para el transporte entre equipos). Sin efecto para el usuario: la característica `net` del daemon está apagada por defecto y no hay red ni tokio en el binario habitual. |
 
 ## Consultar la política de recursos
 
