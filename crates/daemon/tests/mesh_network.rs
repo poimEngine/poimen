@@ -68,6 +68,7 @@ impl Node {
             allowed: vec![],
             addresses: vec![],
             port: Some(self.port),
+            announce_secs: Some(1),
         };
         let flag = self.shutdown.clone();
         self.daemon = Some(std::thread::spawn(move || {
@@ -248,16 +249,36 @@ fn three_machines_form_a_network_lose_a_member_and_survive_a_restart() {
         member: b.id.clone()
     })));
 
+    // The removed machine is told: its own view says it was removed, and it keeps no peers.
+    b.until("B learns it was removed", |v| v.0 == "removed" && v.1 == 4);
+    assert!(refused(&b.call(RequestBody::MeshInvite {
+        member: c.id.clone()
+    })));
+
     // A restart keeps the network, with its lists verified again.
     let before = c.status();
     let mut c = c;
     c.stop();
     c.start();
     c.until("C after restart", |v| *v == before);
+
+    // C is off while the network changes, and catches up on its own when it comes back: it finds
+    // the authority again from the address it saved when it joined.
+    c.stop();
+    let d = Node::new(root.join("d"));
+    let for_d = invite(&a, &d);
+    assert!(matches!(
+        join(&d, &for_d),
+        ResponseBody::MeshNetwork { epoch: 5, .. }
+    ));
+    c.start();
+    c.until("C catches up", |v| v.1 == 5 && v.2.contains(&d.id));
+    d.until("D sees C", |v| v.2.contains(&c.id));
+
     a.stop();
     a.start();
     a.until("A after restart", |v| {
-        v.0 == "authority" && v.1 == 4 && !v.2.contains(&b.id)
+        v.0 == "authority" && v.1 == 5 && !v.2.contains(&b.id)
     });
     b.stop();
     let _ = std::fs::remove_dir_all(&root);

@@ -27,7 +27,7 @@ pub const ALPN: &[u8] = b"poimen/control/v2";
 const READ_AHEAD: usize = 16;
 /// `ponytail:` one dial at a time, so an unreachable peer delays sends to others by this much.
 /// Per-peer dial tasks if that matters.
-const DIAL_TIMEOUT: Duration = Duration::from_secs(10);
+const DIAL_TIMEOUT: Duration = Duration::from_secs(5);
 
 pub struct IrohConfig {
     pub secret: SecretKey,
@@ -305,26 +305,43 @@ impl Transport for IrohTransport {
                 "peer is not allowed",
             ));
         }
-        let mut peers = self.shared.peers.lock().await;
-        if peers
-            .get(&id)
-            .is_none_or(|p| p.conn.close_reason().is_some())
-        {
-            peers.remove(&id);
+        // Never hold the peer table across a wait: a dial or a slow write would otherwise block
+        // a revocation and the registration of incoming connections.
+        let stale = {
+            let peers = self.shared.peers.lock().await;
+            peers
+                .get(&id)
+                .is_none_or(|p| p.conn.close_reason().is_some())
+        };
+        if stale {
             let conn = self.dial(id).await?;
-            peers.insert(id, Peer { conn, out: None });
+            self.shared
+                .peers
+                .lock()
+                .await
+                .insert(id, Peer { conn, out: None });
         }
-        let peer = peers.get_mut(&id).ok_or_else(|| other("peer vanished"))?;
-        if peer.out.is_none() {
-            peer.out = Some(peer.conn.open_uni().await.map_err(other)?);
-        }
-        let out = peer.out.as_mut().ok_or_else(|| other("no stream"))?;
+        let (conn, stream) = {
+            let mut peers = self.shared.peers.lock().await;
+            let peer = peers.get_mut(&id).ok_or_else(|| other("peer vanished"))?;
+            (peer.conn.clone(), peer.out.take())
+        };
+        let mut out = match stream {
+            Some(out) => out,
+            None => conn.open_uni().await.map_err(other)?,
+        };
         let mut buf = Vec::with_capacity(4 + frame.payload.len());
         buf.extend_from_slice(&(frame.payload.len() as u32).to_be_bytes());
         buf.extend_from_slice(&frame.payload);
         let sent = out.write_all(&buf).await.map_err(other);
-        if sent.is_err() {
-            peers.remove(&id);
+        let mut peers = self.shared.peers.lock().await;
+        match (sent.is_ok(), peers.get_mut(&id)) {
+            // Keep the stream for the next frame, unless the peer was revoked meanwhile.
+            (true, Some(peer)) if peer.conn.stable_id() == conn.stable_id() => peer.out = Some(out),
+            (false, _) => {
+                peers.remove(&id);
+            }
+            _ => {}
         }
         sent
     }

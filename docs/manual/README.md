@@ -291,7 +291,7 @@ poimen mesh remove <id>                       # solo la autoridad: baja definiti
 - Ser miembro admite al equipo a conectar. Lo que puede **ver** lo siguen decidiendo las concesiones de `poimen mesh grant`.
 - La lista de miembros va firmada por la autoridad y con una época que solo sube. Los equipos se la pasan entre sí; un equipo da de baja a quien la lista da de baja aunque la autoridad esté apagada, y rechaza listas viejas, falsas o que devuelvan a alguien dado de baja. Un equipo dado de baja no vuelve: necesita una clave nueva.
 - Si la autoridad se pierde la red sigue como estaba, sin altas ni bajas. Con su clave se puede mover a otra máquina; sin ella hay que crear una red nueva (detalle en `docs/protocol/membership.md`).
-- Un equipo que estuvo apagado se pone al día cuando alguien le habla; no hay sondeo periódico todavía.
+- Cada miembro anuncia su lista más reciente a los demás al arrancar y cada minuto, así que un equipo que estuvo apagado se pone al día solo; un miembro que no contesta se deja en paz 30 segundos, y luego más (hasta 10 minutos). Si te dan de baja, tu equipo lo sabe: pasa a `removed`, cierra sus conexiones y puedes crear o unirte a otra red.
 
 > **Seguridad y rendimiento de Lua:** los archivos de proyecto (`.poimen/config.toml`) **nunca ejecutan Lua**; `init.lua` solo se evalúa en `~/.config/poimen/init.lua` propiedad del usuario (`0600`). Además, la VM de Lua solo se crea si existe `init.lua` y se destruye al terminar de leer la configuración (coste `0` en tiempo de ejecución del PTY/TUI). Si un cambio tiene un error de sintaxis, `Ctrl-b r` mantiene la configuración anterior funcionando.
 

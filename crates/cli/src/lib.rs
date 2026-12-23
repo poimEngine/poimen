@@ -977,6 +977,7 @@ fn mesh_settings() -> Option<poimen_daemon::mesh::MeshSettings> {
             allowed: cfg.allowed,
             addresses: Vec::new(),
             port: None,
+            announce_secs: None,
         }),
         Err(e) => {
             eprintln!("poimen network link not started: {e}");
