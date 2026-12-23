@@ -114,6 +114,169 @@
       ],
       "type": "string"
     },
+    "FileContent": {
+      "properties": {
+        "binary": {
+          "description": "It has NUL bytes. `data` still carries them.",
+          "type": "boolean"
+        },
+        "data": {
+          "type": "string"
+        },
+        "next": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/GitPage"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "root": {
+          "format": "uuid",
+          "type": "string"
+        },
+        "size": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "truncated": {
+          "type": "boolean"
+        },
+        "version": {
+          "description": "SHA-256 of the whole file. Absent when it was cut.",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "root",
+        "size",
+        "binary",
+        "truncated",
+        "data"
+      ],
+      "type": "object"
+    },
+    "FileEntry": {
+      "properties": {
+        "ignored": {
+          "type": "boolean"
+        },
+        "kind": {
+          "$ref": "#/$defs/FileKind"
+        },
+        "name": {
+          "$ref": "#/$defs/GitPath",
+          "description": "The name inside the listed directory."
+        },
+        "size": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "name",
+        "kind",
+        "size",
+        "ignored"
+      ],
+      "type": "object"
+    },
+    "FileKind": {
+      "oneOf": [
+        {
+          "enum": [
+            "file",
+            "directory",
+            "other"
+          ],
+          "type": "string"
+        },
+        {
+          "const": "symlink",
+          "description": "Listed but never followed.",
+          "type": "string"
+        }
+      ]
+    },
+    "FileList": {
+      "properties": {
+        "entries": {
+          "items": {
+            "$ref": "#/$defs/FileEntry"
+          },
+          "type": "array"
+        },
+        "ignored_known": {
+          "description": "Git answered, so `ignored` can be trusted. False outside a repository.",
+          "type": "boolean"
+        },
+        "next": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/GitPage"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "root": {
+          "format": "uuid",
+          "type": "string"
+        },
+        "truncated": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "root",
+        "entries",
+        "ignored_known",
+        "truncated"
+      ],
+      "type": "object"
+    },
+    "FileMatches": {
+      "properties": {
+        "next": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/GitPage"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "paths": {
+          "description": "Relative to the root.",
+          "items": {
+            "$ref": "#/$defs/GitPath"
+          },
+          "type": "array"
+        },
+        "root": {
+          "format": "uuid",
+          "type": "string"
+        },
+        "truncated": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "root",
+        "paths",
+        "truncated"
+      ],
+      "type": "object"
+    },
     "Frame": {
       "properties": {
         "change": {
@@ -743,6 +906,71 @@
           "required": [
             "type",
             "commit"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "root": {
+              "format": "uuid",
+              "type": "string"
+            },
+            "type": {
+              "const": "files_root",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "root"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "files": {
+              "$ref": "#/$defs/FileList"
+            },
+            "type": {
+              "const": "files_list",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "files"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "matches": {
+              "$ref": "#/$defs/FileMatches"
+            },
+            "type": {
+              "const": "files_found",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "matches"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "content": {
+              "$ref": "#/$defs/FileContent"
+            },
+            "type": {
+              "const": "files_content",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "content"
           ],
           "type": "object"
         },

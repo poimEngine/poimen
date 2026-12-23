@@ -23,6 +23,8 @@ use std::{
 };
 use uuid::Uuid;
 
+mod files;
+
 type Key = (String, String, Uuid);
 #[derive(Default)]
 struct Waits {
@@ -143,7 +145,7 @@ struct Session<'a> {
     git: Option<Kept>,
 }
 
-/// One Git answer kept between pages. A new request replaces it.
+/// One Git or files answer kept between pages. A new request replaces it.
 struct Kept {
     id: Uuid,
     since: Instant,
@@ -153,6 +155,7 @@ struct Kept {
 enum KeptBody {
     Status(crate::git::Status),
     Diff(Box<DiffKey>, crate::git::Diff),
+    Files(files::Files),
 }
 type DiffKey = (git::GitPath, Option<git::GitPath>, git::GitSection, u32);
 
@@ -977,6 +980,25 @@ impl Session<'_> {
                 self.git_commit_known(&workspace, request_id, None, (Instant::now(), conn))?
                     .ok_or("not_found")
             }
+            Operation::FilesOpen { workspace, root } => self.files_open(&workspace, root),
+            Operation::FilesList {
+                workspace,
+                root,
+                path,
+                page,
+            } => self.files_list((conn, deadline), &workspace, root, path, page),
+            Operation::FilesFind {
+                workspace,
+                root,
+                query,
+                page,
+            } => self.files_find((conn, deadline), &workspace, root, query, page),
+            Operation::FilesRead {
+                workspace,
+                root,
+                path,
+                page,
+            } => self.files_read((conn, deadline), &workspace, root, &path, page),
             Operation::ResolvePane { pane } => {
                 let target = pane.parse::<PaneId>().map_err(|_| "invalid_request")?;
                 self.authorize(&target.workspace().to_string())?;

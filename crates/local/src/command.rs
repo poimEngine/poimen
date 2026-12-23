@@ -2,7 +2,7 @@
 //! stop writing. The child leads its own process group so helpers go with it.
 //! A group is asked to stop before it is killed: Git removes its lock files
 //! on SIGTERM, and a stale `index.lock` would block the repository.
-use std::io::{self, Read};
+use std::io::{self, Read, Write};
 use std::os::fd::AsRawFd;
 use std::os::unix::process::CommandExt;
 use std::process::{Child, Command, Stdio};
@@ -65,19 +65,44 @@ pub fn run_piped(
     cancelled: &mut dyn FnMut() -> bool,
     sink: &mut dyn FnMut(&[u8]) -> bool,
 ) -> io::Result<Finished> {
+    run_fed(command, None, errors, until, cancelled, sink)
+}
+
+/// `run_piped` for a tool that reads `input` from its stdin.
+pub fn run_fed(
+    command: &mut Command,
+    input: Option<Vec<u8>>,
+    errors: bool,
+    until: Instant,
+    cancelled: &mut dyn FnMut() -> bool,
+    sink: &mut dyn FnMut(&[u8]) -> bool,
+) -> io::Result<Finished> {
     let (mut out, into) = io::pipe()?;
+    let stdin = match input {
+        Some(input) => {
+            let (from, mut feed) = io::pipe()?;
+            // A full pipe must not stop us from reading the answer. The write
+            // fails, and the thread ends, once the tool is gone.
+            std::thread::spawn(move || feed.write_all(&input));
+            from.into()
+        }
+        None => Stdio::null(),
+    };
     let second = match errors {
         true => into.try_clone()?.into(),
         false => Stdio::null(),
     };
     let child = command
-        .stdin(Stdio::null())
+        .stdin(stdin)
         .stdout(into)
         .stderr(second)
         .process_group(0)
         .spawn();
     // The command keeps its ends open, and the pipe would never finish.
-    command.stdout(Stdio::null()).stderr(Stdio::null());
+    command
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
     let mut group = Group(Some(child?));
     let mut check = || {
         if cancelled() {
@@ -167,6 +192,29 @@ mod tests {
         .unwrap();
         assert_eq!(seen, b"abc");
         assert!(!done.success && !done.stopped);
+    }
+
+    #[test]
+    fn a_large_input_does_not_block_the_output() {
+        let run = |script: &str| {
+            let mut seen = 0;
+            let input = Some(vec![b'x'; 1 << 20]);
+            let sink = &mut |b: &[u8]| {
+                seen += b.len();
+                true
+            };
+            let done = run_fed(
+                &mut sh(script),
+                input,
+                false,
+                soon(5000),
+                &mut || false,
+                sink,
+            );
+            (done.unwrap().success, seen)
+        };
+        assert_eq!(run("cat"), (true, 1 << 20));
+        assert_eq!(run("exit 0"), (true, 0));
     }
 
     #[test]

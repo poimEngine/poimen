@@ -143,6 +143,181 @@
       }
     }
   },
+  "files_find": {
+    "invalid_request": {
+      "deadline_ms": 800000,
+      "id": 27,
+      "operation": {
+        "method": "files_find",
+        "principal": "untrusted",
+        "query": "lib",
+        "root": "01990402-0000-7000-8000-000000000012",
+        "workspace": "w1"
+      }
+    },
+    "rejection": {
+      "id": 27,
+      "result": {
+        "code": "invalid_request",
+        "message": "invalid_request",
+        "type": "error"
+      }
+    },
+    "request": {
+      "deadline_ms": 800000,
+      "id": 27,
+      "operation": {
+        "method": "files_find",
+        "query": "lib",
+        "root": "01990402-0000-7000-8000-000000000012",
+        "workspace": "w1"
+      }
+    },
+    "response": {
+      "id": 27,
+      "result": {
+        "matches": {
+          "paths": [
+            "c3JjL2xpYi5ycw=="
+          ],
+          "root": "01990402-0000-7000-8000-000000000012",
+          "truncated": false
+        },
+        "type": "files_found"
+      }
+    }
+  },
+  "files_list": {
+    "invalid_request": {
+      "deadline_ms": 800000,
+      "id": 26,
+      "operation": {
+        "method": "files_list",
+        "path": "c3Jj",
+        "principal": "untrusted",
+        "root": "01990402-0000-7000-8000-000000000012",
+        "workspace": "w1"
+      }
+    },
+    "rejection": {
+      "id": 26,
+      "result": {
+        "code": "invalid_request",
+        "message": "invalid_request",
+        "type": "error"
+      }
+    },
+    "request": {
+      "deadline_ms": 800000,
+      "id": 26,
+      "operation": {
+        "method": "files_list",
+        "path": "c3Jj",
+        "root": "01990402-0000-7000-8000-000000000012",
+        "workspace": "w1"
+      }
+    },
+    "response": {
+      "id": 26,
+      "result": {
+        "files": {
+          "entries": [
+            {
+              "ignored": false,
+              "kind": "file",
+              "name": "bGliLnJz",
+              "size": 12
+            }
+          ],
+          "ignored_known": true,
+          "root": "01990402-0000-7000-8000-000000000012",
+          "truncated": false
+        },
+        "type": "files_list"
+      }
+    }
+  },
+  "files_open": {
+    "invalid_request": {
+      "deadline_ms": 800000,
+      "id": 25,
+      "operation": {
+        "method": "files_open",
+        "principal": "untrusted",
+        "root": "L3dvcmsvcHJvamVjdA==",
+        "workspace": "w1"
+      }
+    },
+    "rejection": {
+      "id": 25,
+      "result": {
+        "code": "invalid_request",
+        "message": "invalid_request",
+        "type": "error"
+      }
+    },
+    "request": {
+      "deadline_ms": 800000,
+      "id": 25,
+      "operation": {
+        "method": "files_open",
+        "root": "L3dvcmsvcHJvamVjdA==",
+        "workspace": "w1"
+      }
+    },
+    "response": {
+      "id": 25,
+      "result": {
+        "root": "01990402-0000-7000-8000-000000000012",
+        "type": "files_root"
+      }
+    }
+  },
+  "files_read": {
+    "invalid_request": {
+      "deadline_ms": 800000,
+      "id": 28,
+      "operation": {
+        "method": "files_read",
+        "path": "c3JjL2xpYi5ycw==",
+        "principal": "untrusted",
+        "root": "01990402-0000-7000-8000-000000000012",
+        "workspace": "w1"
+      }
+    },
+    "rejection": {
+      "id": 28,
+      "result": {
+        "code": "invalid_request",
+        "message": "invalid_request",
+        "type": "error"
+      }
+    },
+    "request": {
+      "deadline_ms": 800000,
+      "id": 28,
+      "operation": {
+        "method": "files_read",
+        "path": "c3JjL2xpYi5ycw==",
+        "root": "01990402-0000-7000-8000-000000000012",
+        "workspace": "w1"
+      }
+    },
+    "response": {
+      "id": 28,
+      "result": {
+        "content": {
+          "binary": false,
+          "data": "Zm4gbWFpbigpIHt9Cg==",
+          "root": "01990402-0000-7000-8000-000000000012",
+          "size": 13,
+          "truncated": false,
+          "version": "536e506bb90914c243a12b397b9a998f85ae2cbd9ba02dfd03a9e155ca5ca0f4"
+        },
+        "type": "files_content"
+      }
+    }
+  },
   "get_resource": {
     "invalid_request": {
       "deadline_ms": 800000,

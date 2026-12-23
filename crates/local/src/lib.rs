@@ -10,7 +10,10 @@ mod paste;
 mod paths;
 mod runtime;
 pub use paste::bracketed_paste;
-pub use paths::{ensure_owned_dir, open_regular_beneath, private_lock_file, reject_links};
+pub use paths::{
+    directory_names, ensure_owned_dir, entry_at, open_beneath, open_dir, open_regular_beneath,
+    private_lock_file, reject_links,
+};
 pub use runtime::{RuntimeFile, SocketPath};
 mod peer;
 pub use peer::{

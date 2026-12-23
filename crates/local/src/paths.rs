@@ -1,8 +1,12 @@
 //! Checks shared by local listeners. Never chmod through a symbolic link.
+use std::ffi::{CStr, CString, OsStr, OsString};
 use std::fs::{self, DirBuilder, File};
 use std::io;
+use std::mem::MaybeUninit;
+use std::os::fd::{AsRawFd, FromRawFd, IntoRawFd};
+use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
-use std::path::Path;
+use std::path::{Component, Path};
 
 /// Ensure `dir` exists as a real directory owned by `owner_uid` with mode `0700`.
 pub fn ensure_owned_dir(dir: &Path, owner_uid: u32) -> io::Result<()> {
@@ -45,72 +49,142 @@ pub fn reject_links(dir: &Path) -> io::Result<()> {
 /// links. Keep each parent open until its child is acquired so renames do
 /// not redirect a later path lookup through an unchecked ancestor.
 pub fn open_regular_beneath(root: &Path, relative: &Path) -> io::Result<File> {
-    use std::ffi::CString;
-    use std::mem::MaybeUninit;
-    use std::os::fd::{AsRawFd, FromRawFd};
-    use std::os::unix::ffi::OsStrExt;
-    use std::path::Component;
+    open_beneath(&open_dir(root)?, relative, false)
+}
 
+/// Open a real directory, not a link to one.
+pub fn open_dir(path: &Path) -> io::Result<File> {
+    File::options()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_DIRECTORY | libc::O_NONBLOCK)
+        .open(path)
+}
+
+fn component(name: &OsStr) -> io::Result<CString> {
+    CString::new(name.as_bytes()).map_err(|_| io::ErrorKind::InvalidInput.into())
+}
+
+fn open_child(parent: &File, name: &CStr, flags: i32) -> io::Result<File> {
+    let flags = flags | libc::O_RDONLY | libc::O_CLOEXEC | libc::O_NOFOLLOW | libc::O_NONBLOCK;
+    // SAFETY: name is a single NUL-terminated component, parent is live, and
+    // flags never request file creation.
+    let fd = unsafe { libc::openat(parent.as_raw_fd(), name.as_ptr(), flags) };
+    if fd < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: a successful openat returns a new descriptor owned here.
+    Ok(unsafe { File::from_raw_fd(fd) })
+}
+
+/// The mode, with the file type, and the size of one entry. Never follows it.
+pub fn entry_at(dir: &File, name: &OsStr) -> io::Result<(u32, u64)> {
+    let name = component(name)?;
+    let mut stat = MaybeUninit::<libc::stat>::uninit();
+    // SAFETY: dir and name are live, and stat is writable.
+    let failed = unsafe {
+        libc::fstatat(
+            dir.as_raw_fd(),
+            name.as_ptr(),
+            stat.as_mut_ptr(),
+            libc::AT_SYMLINK_NOFOLLOW,
+        )
+    } < 0;
+    if failed {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: fstatat succeeded and initialized the whole struct.
+    let stat = unsafe { stat.assume_init() };
+    // The width of st_mode depends on the platform.
+    #[allow(clippy::unnecessary_cast)]
+    Ok((stat.st_mode as u32, stat.st_size as u64))
+}
+
+/// Walk from an open directory to a regular file, or to a directory with
+/// `directory`. Then an empty path is the root itself.
+pub fn open_beneath(root: &File, relative: &Path, directory: bool) -> io::Result<File> {
     let invalid = || {
         io::Error::new(
             io::ErrorKind::InvalidInput,
-            "expected a regular file below the worktree",
+            "expected a regular file or directory below the root",
         )
     };
-    let mut parent = File::options()
-        .read(true)
-        .custom_flags(libc::O_NOFOLLOW | libc::O_DIRECTORY | libc::O_NONBLOCK)
-        .open(root)?;
+    // A fresh description, so that readers do not share a directory offset.
+    let mut parent = open_child(root, c".", libc::O_DIRECTORY)?;
     let mut parts = relative.components().peekable();
     while let Some(part) = parts.next() {
         let Component::Normal(name) = part else {
             return Err(invalid());
         };
-        let name = CString::new(name.as_bytes()).map_err(|_| invalid())?;
-        let mut flags =
-            libc::O_RDONLY | libc::O_CLOEXEC | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_NOCTTY;
-        let leaf = parts.peek().is_none();
-        if leaf {
-            // Reject devices and FIFOs before opening. Recheck the opened
-            // descriptor below in case the leaf was replaced concurrently.
-            let mut stat = MaybeUninit::<libc::stat>::uninit();
-            // SAFETY: parent and name are live, and stat is writable.
-            if unsafe {
-                libc::fstatat(
-                    parent.as_raw_fd(),
-                    name.as_ptr(),
-                    stat.as_mut_ptr(),
-                    libc::AT_SYMLINK_NOFOLLOW,
-                )
-            } < 0
-            {
-                return Err(io::Error::last_os_error());
-            }
-            // SAFETY: fstatat succeeded and initialized the whole struct.
-            if unsafe { stat.assume_init() }.st_mode & libc::S_IFMT != libc::S_IFREG {
-                return Err(invalid());
-            }
+        if directory || parts.peek().is_some() {
+            parent = open_child(&parent, &component(name)?, libc::O_DIRECTORY)?;
+            continue;
+        }
+        // Reject devices and FIFOs before opening. Recheck the opened
+        // descriptor below in case the leaf was replaced concurrently.
+        if entry_at(&parent, name)?.0 & 0o170000 != 0o100000 {
+            return Err(invalid());
+        }
+        let file = open_child(&parent, &component(name)?, libc::O_NOCTTY)?;
+        return if file.metadata()?.is_file() {
+            Ok(file)
         } else {
-            flags |= libc::O_DIRECTORY;
+            Err(invalid())
+        };
+    }
+    if directory {
+        Ok(parent)
+    } else {
+        Err(invalid())
+    }
+}
+
+/// Hand every name except `.` and `..` to `visit` until it returns `false`.
+pub fn directory_names(dir: &File, visit: &mut dyn FnMut(OsString) -> bool) -> io::Result<()> {
+    struct Stream(*mut libc::DIR);
+    impl Drop for Stream {
+        fn drop(&mut self) {
+            // SAFETY: the stream came from fdopendir and is closed once.
+            unsafe { libc::closedir(self.0) };
         }
-        // SAFETY: name is a single NUL-terminated component, parent is
-        // live, and flags never request file creation.
-        let fd = unsafe { libc::openat(parent.as_raw_fd(), name.as_ptr(), flags) };
-        if fd < 0 {
-            return Err(io::Error::last_os_error());
-        }
-        // SAFETY: a successful openat returns a new descriptor owned here.
-        let child = unsafe { File::from_raw_fd(fd) };
-        if leaf {
-            return if child.metadata()?.is_file() {
-                Ok(child)
-            } else {
-                Err(invalid())
+    }
+    fn clear_errno() {
+        // SAFETY: both return the address of this thread's own errno.
+        #[cfg(target_os = "linux")]
+        unsafe {
+            *libc::__errno_location() = 0
+        };
+        #[cfg(target_os = "macos")]
+        unsafe {
+            *libc::__error() = 0
+        };
+    }
+    let fd = open_child(dir, c".", libc::O_DIRECTORY)?.into_raw_fd();
+    // SAFETY: fd is an owned directory descriptor.
+    let stream = unsafe { libc::fdopendir(fd) };
+    if stream.is_null() {
+        let error = io::Error::last_os_error();
+        // SAFETY: on failure the descriptor is still ours.
+        drop(unsafe { File::from_raw_fd(fd) });
+        return Err(error);
+    }
+    let stream = Stream(stream);
+    loop {
+        clear_errno();
+        // SAFETY: the stream is live and used by this thread only.
+        let entry = unsafe { libc::readdir(stream.0) };
+        if entry.is_null() {
+            let error = io::Error::last_os_error();
+            return match error.raw_os_error() {
+                Some(0) | None => Ok(()),
+                _ => Err(error),
             };
         }
-        parent = child;
+        // SAFETY: d_name is NUL-terminated and valid until the next readdir.
+        let name = unsafe { CStr::from_ptr((*entry).d_name.as_ptr()) }.to_bytes();
+        if name != b"." && name != b".." && !visit(OsStr::from_bytes(name).to_owned()) {
+            return Ok(());
+        }
     }
-    Err(invalid())
 }
 
 /// Open a user-owned advisory lock without following a link or blocking on a FIFO.

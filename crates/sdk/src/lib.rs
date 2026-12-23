@@ -6,6 +6,7 @@
 pub use poimen_local::history;
 pub mod client;
 pub mod control;
+pub mod files;
 pub mod git;
 pub use control::{ControlClient, ControlError};
 pub mod output;

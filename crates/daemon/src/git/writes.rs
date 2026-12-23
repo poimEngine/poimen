@@ -114,7 +114,7 @@ impl Call<'_> {
         }
         command.arg("--").arg(path).args(renamed_from);
         let mut said = Tail::default();
-        let done = self.run_with(&mut command, true, &mut |bytes| {
+        let done = self.run_with(&mut command, None, true, &mut |bytes| {
             said.push(bytes);
             true
         })?;
