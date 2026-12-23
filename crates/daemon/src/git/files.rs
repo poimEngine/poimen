@@ -100,13 +100,40 @@ impl Call<'_> {
         if !in_repository(dir) {
             return Ok(None);
         }
+        self.check_ignore(dir, names, true).map(Some)
+    }
+
+    /// `ignored` for a whole page. Git looks through the index for every name,
+    /// so match the patterns alone first and confirm only what they match.
+    /// Only a label: a `.gitignore` left out of a sparse checkout is missed,
+    /// so never decide access with this.
+    pub(crate) fn ignored_labels(
+        &self,
+        dir: &Path,
+        names: &[&OsStr],
+    ) -> Outcome<Option<Vec<bool>>> {
+        if !in_repository(dir) {
+            return Ok(None);
+        }
+        let mut marks = self.check_ignore(dir, names, false)?;
+        let matched: Vec<usize> = (0..names.len()).filter(|&i| marks[i]).collect();
+        let again: Vec<&OsStr> = matched.iter().map(|&i| names[i]).collect();
+        let exact = self.check_ignore(dir, &again, true)?;
+        for (i, ignored) in matched.into_iter().zip(exact) {
+            marks[i] = ignored;
+        }
+        Ok(Some(marks))
+    }
+
+    fn check_ignore(&self, dir: &Path, names: &[&OsStr], index: bool) -> Outcome<Vec<bool>> {
         if names.is_empty() {
-            return Ok(Some(Vec::new()));
+            return Ok(Vec::new());
         }
         let mut command = plain(dir);
         command
             .args(["-c", "core.fsmonitor=false", "check-ignore"])
             .args(["--verbose", "--non-matching", "-z", "--stdin"])
+            .args((!index).then_some("--no-index"))
             .env("GIT_OPTIONAL_LOCKS", "0");
         let mut input = Vec::new();
         for name in names {
@@ -131,7 +158,7 @@ impl Call<'_> {
             .map(|f| !f[0].is_empty() && !f[2].starts_with(b"!"))
             .collect();
         if marks.len() == names.len() {
-            Ok(Some(marks))
+            Ok(marks)
         } else {
             Err("git_failed")
         }

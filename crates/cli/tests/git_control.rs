@@ -285,6 +285,10 @@ fn an_agent_reads_its_own_worktree_and_a_plain_panel_reads_none() {
     lab.cli(&["workspace", "new"]);
     fs::write(lab.repo.join(".gitignore"), ".env\n").unwrap();
     fs::write(lab.repo.join(".env"), "TOKEN=1").unwrap();
+    // Git still ignores `.env` when a sparse checkout leaves this file out.
+    lab.git(&["add", ".gitignore"]);
+    lab.git(&["update-index", "--skip-worktree", ".gitignore"]);
+    fs::remove_file(lab.repo.join(".gitignore")).unwrap();
     let linked = lab.root.join("other");
     lab.git(&[
         "worktree",
