@@ -103,6 +103,10 @@ pub enum Rejection {
     NotAllowed {
         capability: String,
     },
+    /// A join was refused. The reason is for the operator, not a code to branch on.
+    Join {
+        detail: String,
+    },
 }
 
 /// Decide what a remote `Offer` gets. `local` is normally [`Offer::local`].
@@ -168,9 +172,34 @@ impl Agreement {
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum PeerMessage {
-    Hello { offer: Offer },
-    Accepted { agreement: Agreement },
-    Rejected { rejection: Rejection },
-    Request { request: v2::Request },
-    Response { response: v2::Response },
+    Hello {
+        offer: Offer,
+    },
+    Accepted {
+        agreement: Agreement,
+    },
+    Rejected {
+        rejection: Rejection,
+    },
+    Request {
+        request: v2::Request,
+    },
+    Response {
+        response: v2::Response,
+    },
+    /// A machine invited to a network asks to join. `token` is the invitation's secret.
+    Join {
+        token: String,
+        member: String,
+    },
+    /// The authority's answer to a join: the signed list that now includes the member.
+    Joined {
+        payload: String,
+        signature: String,
+    },
+    /// A signed membership list, pushed to a peer. Only the signature matters, not the sender.
+    Membership {
+        payload: String,
+        signature: String,
+    },
 }

@@ -115,6 +115,9 @@ struct Shared {
     /// The running network link, when there is one: peer-access changes reach its live peer list.
     #[cfg(feature = "iroh")]
     link: std::sync::OnceLock<Arc<crate::net::Net>>,
+    /// The network this machine belongs to, once the link is up.
+    #[cfg(feature = "iroh")]
+    network: std::sync::OnceLock<Arc<crate::network::Network>>,
 }
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -229,6 +232,8 @@ fn serve_inner(
         governor,
         #[cfg(feature = "iroh")]
         link: std::sync::OnceLock::new(),
+        #[cfg(feature = "iroh")]
+        network: std::sync::OnceLock::new(),
     });
 
     recovery::start(Arc::downgrade(&shared))?;
@@ -250,10 +255,52 @@ fn serve_inner(
         let store = Arc::clone(&shared);
         let serve: crate::mesh::Serve =
             Box::new(move |peer, operation| reads.handle(&store.store, peer, operation));
-        match crate::mesh::Mesh::start(settings, Some(serve)) {
+        // The network this machine belongs to, loaded with its signed lists checked again. A state
+        // that does not verify is reported and left alone, and the link runs without a network.
+        let network = crate::net::iroh_transport::load_or_create_key(&settings.key_path)
+            .map_err(|e| e.to_string())
+            .and_then(|key| {
+                let saved = lock(&shared.store)
+                    .mesh_network()
+                    .map_err(|e| e.to_string())?;
+                let weak = Arc::downgrade(&shared);
+                let persist: crate::network::Persist = Box::new(move |state| {
+                    let shared = weak
+                        .upgrade()
+                        .ok_or_else(|| io::Error::other("daemon is stopping"))?;
+                    lock(&shared.store).set_mesh_network(state)
+                });
+                crate::network::Network::open(
+                    key,
+                    saved.as_deref(),
+                    settings.relays.clone(),
+                    persist,
+                )
+                .map_err(|e| e.to_string())
+            });
+        let network = match network {
+            Ok(network) => {
+                for peer in network.peers() {
+                    if !settings.allowed.contains(&peer) {
+                        settings.allowed.push(peer);
+                    }
+                }
+                Some(network)
+            }
+            Err(e) => {
+                eprintln!("poimen network membership not loaded: {e}");
+                None
+            }
+        };
+        match crate::mesh::Mesh::start(settings, Some(serve), network.clone()) {
             Ok(mesh) => {
                 eprintln!("poimen network link on, peer id {}", mesh.id());
                 let _ = shared.link.set(mesh.handle());
+                if let Some(network) = network {
+                    let listen = mesh.local_addrs().iter().map(|a| a.to_string()).collect();
+                    network.attach(mesh.handle(), listen);
+                    let _ = shared.network.set(network);
+                }
                 Some(mesh)
             }
             Err(e) => {
@@ -518,6 +565,16 @@ fn handle_client(shared: Arc<Shared>, mut conn: UnixStream, client_id: ClientId)
                 handle_peer_revoke(&shared, &peer, workspace.as_deref())
             }
             RequestBody::PeerGrants { peer } => handle_peer_grants(&shared, peer.as_deref(), 0),
+            RequestBody::MeshCreate { network_id } => {
+                handle_mesh(&shared, MeshCall::Create(network_id))
+            }
+            RequestBody::MeshInvite { member } => handle_mesh(&shared, MeshCall::Invite(member)),
+            RequestBody::MeshJoin {
+                invitation,
+                wait_ms,
+            } => handle_mesh(&shared, MeshCall::Join(invitation, wait_ms)),
+            RequestBody::MeshRemove { member } => handle_mesh(&shared, MeshCall::Remove(member)),
+            RequestBody::MeshStatus => handle_mesh(&shared, MeshCall::Status),
             RequestBody::GrantAccess {
                 session,
                 actor,
@@ -1235,6 +1292,60 @@ fn handle_revoke_access(shared: &Shared, session: SessionId, grant_id: &str) -> 
     }
 }
 
+#[cfg_attr(not(feature = "iroh"), allow(dead_code))]
+enum MeshCall {
+    Create(String),
+    Invite(String),
+    Join(String, u32),
+    Remove(String),
+    Status,
+}
+
+#[cfg(feature = "iroh")]
+fn handle_mesh(shared: &Shared, call: MeshCall) -> ResponseBody {
+    let Some(network) = shared.network.get() else {
+        return err(
+            ErrorCode::InvalidState,
+            "the network link is off: set [mesh] enabled = true and restart the daemon",
+        );
+    };
+    let mut invitation = None;
+    let done = match call {
+        MeshCall::Create(id) => network.create(&id).map(|_| ()),
+        MeshCall::Invite(member) => network.invite(&member).map(|text| invitation = Some(text)),
+        MeshCall::Join(text, wait_ms) => network
+            .join(
+                &text,
+                Duration::from_millis(u64::from(wait_ms.clamp(1, 120_000))),
+            )
+            .map(|_| ()),
+        MeshCall::Remove(member) => network.remove(&member).map(|_| ()),
+        MeshCall::Status => Ok(()),
+    };
+    match done {
+        Ok(()) => {
+            let s = network.status();
+            ResponseBody::MeshNetwork {
+                role: s.role.into(),
+                network_id: s.network_id,
+                epoch: s.epoch,
+                authority: s.authority,
+                members: s.members,
+                invitation,
+            }
+        }
+        Err(e) => err(ErrorCode::InvalidRequest, e.to_string()),
+    }
+}
+
+#[cfg(not(feature = "iroh"))]
+fn handle_mesh(_shared: &Shared, _call: MeshCall) -> ResponseBody {
+    err(
+        ErrorCode::InvalidState,
+        "this build has no network support (build with --features iroh)",
+    )
+}
+
 fn peer_access(shared: &Shared, peer: Option<&str>, changed: u64) -> ResponseBody {
     let store = lock(&shared.store);
     let epoch = match store.peer_epoch() {
@@ -1720,6 +1831,11 @@ fn allowed_for_pane(
         | RequestBody::PeerGrant { .. }
         | RequestBody::PeerRevoke { .. }
         | RequestBody::PeerGrants { .. }
+        | RequestBody::MeshCreate { .. }
+        | RequestBody::MeshInvite { .. }
+        | RequestBody::MeshJoin { .. }
+        | RequestBody::MeshRemove { .. }
+        | RequestBody::MeshStatus
         | RequestBody::SetLabel { .. }
         | RequestBody::CreateWorkspace => false,
         // Handshake and authenticated coordination have separate checks.

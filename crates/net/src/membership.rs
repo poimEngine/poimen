@@ -25,6 +25,7 @@ const MAX_MEMBERS: usize = 256;
 const MAX_REVOKED: usize = 1024;
 const MAX_INVITES: usize = 64;
 const DOMAIN: &[u8] = b"poimen/membership/v1\0";
+const INVITE_PREFIX: &str = "poimen-invite-1:";
 
 /// The list. Members and revoked ids are sorted, unique and disjoint, so one list has one text.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -303,17 +304,47 @@ impl Registry {
 pub struct Invitation {
     /// Secret. Shown once, never stored by the authority.
     pub token: String,
+    /// The only machine that may use it: the authority admits that key, and no other, to join.
+    pub member: String,
     pub network_id: String,
     /// The authority's id, to pin and to compare by another channel.
     pub authority: String,
     pub expires_at: u64,
+    /// Where to reach the authority: relay URLs and direct addresses. Hints, not trust: the
+    /// authority's key is what is pinned.
+    #[serde(default)]
+    pub relays: Vec<String>,
+    #[serde(default)]
+    pub addresses: Vec<String>,
+}
+
+impl Invitation {
+    /// One line to copy to the other machine (hexadecimal of the JSON).
+    pub fn encode(&self) -> String {
+        let json = serde_json::to_vec(self).expect("an invitation serializes");
+        let mut out = String::from(INVITE_PREFIX);
+        out.extend(json.iter().map(|b| format!("{b:02x}")));
+        out
+    }
+
+    pub fn decode(text: &str) -> Option<Self> {
+        let hex = text.trim().strip_prefix(INVITE_PREFIX)?;
+        if hex.len() % 2 != 0 || hex.len() > 8192 || !hex.is_ascii() {
+            return None;
+        }
+        let bytes: Option<Vec<u8>> = (0..hex.len() / 2)
+            .map(|i| u8::from_str_radix(&hex[i * 2..i * 2 + 2], 16).ok())
+            .collect();
+        serde_json::from_slice(&bytes?).ok()
+    }
 }
 
 /// What the authority persists (with its key kept apart). Holds hashes of open invitations only.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AuthorityState {
     pub current: Membership,
-    pub invites: Vec<(String, u64)>,
+    /// (hash of the token, the machine it is for, expiry).
+    pub invites: Vec<(String, String, u64)>,
 }
 
 pub struct Authority {
@@ -377,27 +408,44 @@ impl Authority {
         sign(&self.key, &self.lock().current)
     }
 
-    /// Make a one-use invitation valid for [`INVITE_TTL_SECS`]. `now` is Unix seconds.
-    pub fn invite(&self, now: u64) -> Invitation {
+    /// Make a one-use invitation for `member`, valid for [`INVITE_TTL_SECS`]. `now` is Unix seconds.
+    pub fn invite(&self, member: &str, now: u64) -> Result<Invitation, JoinError> {
+        if !valid_id(member) {
+            return Err(JoinError::InvalidMember);
+        }
         let token: String = SecretKey::generate()
             .to_bytes()
             .iter()
             .map(|b| format!("{b:02x}"))
             .collect();
         let mut state = self.lock();
-        state.invites.retain(|(_, expires)| *expires > now);
+        // A removed machine is never invited again, so it is never admitted to try.
+        if state
+            .current
+            .revoked
+            .binary_search(&member.to_owned())
+            .is_ok()
+        {
+            return Err(JoinError::Revoked);
+        }
+        state.invites.retain(|(_, _, expires)| *expires > now);
         if state.invites.len() >= MAX_INVITES {
             // The oldest goes: an authority that is asked for invitations all day keeps the newest.
             state.invites.remove(0);
         }
         let expires_at = now + INVITE_TTL_SECS;
-        state.invites.push((hash(&token), expires_at));
-        Invitation {
+        state
+            .invites
+            .push((hash(&token), member.to_owned(), expires_at));
+        Ok(Invitation {
             token,
+            member: member.to_owned(),
             network_id: state.current.network_id.clone(),
             authority: state.current.authority.clone(),
             expires_at,
-        }
+            relays: vec![],
+            addresses: vec![],
+        })
     }
 
     /// Consume an invitation and add `member`. Two joins with one token: exactly one succeeds,
@@ -411,9 +459,13 @@ impl Authority {
         let at = state
             .invites
             .iter()
-            .position(|(h, _)| *h == digest)
+            .position(|(h, _, _)| *h == digest)
             .ok_or(JoinError::UnknownOrUsed)?;
-        if state.invites[at].1 <= now {
+        // An invitation is for one machine: another key cannot use it, and does not burn it.
+        if state.invites[at].1 != member {
+            return Err(JoinError::InvalidMember);
+        }
+        if state.invites[at].2 <= now {
             state.invites.remove(at);
             return Err(JoinError::Expired);
         }

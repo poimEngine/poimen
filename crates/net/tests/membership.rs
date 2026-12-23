@@ -2,8 +2,8 @@
 #![cfg(feature = "iroh")]
 use iroh::SecretKey;
 use poimen_net::membership::{
-    Authority, INVITE_TTL_SECS, JoinError, Membership, Outcome, Registry, Reject, RevokeError,
-    Signed,
+    Authority, INVITE_TTL_SECS, Invitation, JoinError, Membership, Outcome, Registry, Reject,
+    RevokeError, Signed,
 };
 use std::sync::{Arc, Barrier};
 
@@ -42,7 +42,8 @@ fn body(signed: &Signed) -> Membership {
 fn a_machine_joins_with_an_invitation_and_follows_the_list() {
     let (authority, _, first) = network();
     let me = SecretKey::generate();
-    let invite = authority.invite(NOW);
+    let invite = authority.invite(&id(&me), NOW).unwrap();
+    assert_eq!(Invitation::decode(&invite.encode()), Some(invite.clone()));
     let joined = authority.join(&invite.token, &id(&me), NOW + 10).unwrap();
     let mut registry = Registry::join(&first, &invite.authority, &invite.network_id).unwrap();
     assert_eq!(registry.epoch(), 1);
@@ -58,13 +59,14 @@ fn an_invitation_works_once_even_when_two_joins_race() {
     for _ in 0..100 {
         let (authority, _, _) = network();
         let authority = Arc::new(authority);
-        let invite = authority.invite(NOW);
+        let member = id(&SecretKey::generate());
+        let invite = authority.invite(&member, NOW).unwrap();
         let barrier = Arc::new(Barrier::new(2));
         let handles: Vec<_> = (0..2)
             .map(|_| {
                 let (authority, barrier, token) =
                     (authority.clone(), barrier.clone(), invite.token.clone());
-                let member = id(&SecretKey::generate());
+                let member = member.clone();
                 std::thread::spawn(move || {
                     barrier.wait();
                     authority.join(&token, &member, NOW + 1)
@@ -83,7 +85,7 @@ fn an_invitation_works_once_even_when_two_joins_race() {
 fn expired_unknown_and_reused_invitations_are_refused() {
     let (authority, _, _) = network();
     let a = id(&SecretKey::generate());
-    let invite = authority.invite(NOW);
+    let invite = authority.invite(&a, NOW).unwrap();
     // Valid until the second before it expires; at the expiry it is gone.
     assert_eq!(
         authority.join(&invite.token, &a, NOW + INVITE_TTL_SECS),
@@ -97,7 +99,7 @@ fn expired_unknown_and_reused_invitations_are_refused() {
         authority.join("not-a-token", &a, NOW),
         Err(JoinError::UnknownOrUsed)
     );
-    let fresh = authority.invite(NOW);
+    let fresh = authority.invite(&a, NOW).unwrap();
     assert!(
         authority
             .join(&fresh.token, &a, NOW + INVITE_TTL_SECS - 1)
@@ -107,28 +109,43 @@ fn expired_unknown_and_reused_invitations_are_refused() {
         authority.join(&fresh.token, &id(&SecretKey::generate()), NOW),
         Err(JoinError::UnknownOrUsed)
     );
+    // An invitation is for one machine: another key is refused and does not burn it.
+    let (alice, mallory) = (id(&SecretKey::generate()), id(&SecretKey::generate()));
+    let mine = authority.invite(&alice, NOW).unwrap();
+    assert_eq!(
+        authority.join(&mine.token, &mallory, NOW),
+        Err(JoinError::InvalidMember)
+    );
+    assert!(authority.join(&mine.token, &alice, NOW).is_ok());
 }
 
 #[test]
 fn a_bad_request_does_not_burn_the_invitation() {
     let (authority, _, _) = network();
-    let invite = authority.invite(NOW);
+    let ok = id(&SecretKey::generate());
+    let invite = authority.invite(&ok, NOW).unwrap();
     assert_eq!(
         authority.join(&invite.token, "short", NOW),
         Err(JoinError::InvalidMember)
     );
     assert_eq!(
-        authority.join(&invite.token, &invite.authority, NOW),
+        authority.invite("short", NOW),
+        Err(JoinError::InvalidMember)
+    );
+    // An invitation for the authority itself: it is a member already and the token stays valid.
+    let own = authority.invite(&invite.authority, NOW).unwrap();
+    assert_eq!(
+        authority.join(&own.token, &invite.authority, NOW),
         Err(JoinError::AlreadyMember)
     );
-    let ok = id(&SecretKey::generate());
     assert!(authority.join(&invite.token, &ok, NOW).is_ok());
 }
 
 #[test]
 fn the_authority_keeps_only_a_hash_of_open_invitations() {
     let (authority, key, _) = network();
-    let invite = authority.invite(NOW);
+    let member = id(&SecretKey::generate());
+    let invite = authority.invite(&member, NOW).unwrap();
     let state = serde_json::to_string(&authority.state()).unwrap();
     assert!(
         !state.contains(&invite.token),
@@ -137,11 +154,7 @@ fn the_authority_keeps_only_a_hash_of_open_invitations() {
     assert_eq!(authority.state().invites.len(), 1);
     // A restored authority honours the invitation it handed out, and a different key cannot take over.
     let restored = Authority::restore(key, authority.state()).unwrap();
-    assert!(
-        restored
-            .join(&invite.token, &id(&SecretKey::generate()), NOW)
-            .is_ok()
-    );
+    assert!(restored.join(&invite.token, &member, NOW).is_ok());
     let other = Authority::restore(SecretKey::generate(), authority.state());
     assert_eq!(other.err(), Some(Reject::WrongAuthority));
 }
@@ -150,10 +163,14 @@ fn the_authority_keeps_only_a_hash_of_open_invitations() {
 fn a_revoked_machine_is_refused_by_every_peer_without_the_authority() {
     let (authority, _, first) = network();
     let (bob, carol) = (SecretKey::generate(), SecretKey::generate());
-    let invite = authority.invite(NOW);
+    let invite = authority.invite(&id(&bob), NOW).unwrap();
     let l2 = authority.join(&invite.token, &id(&bob), NOW).unwrap();
     let l3 = authority
-        .join(&authority.invite(NOW).token, &id(&carol), NOW)
+        .join(
+            &authority.invite(&id(&carol), NOW).unwrap().token,
+            &id(&carol),
+            NOW,
+        )
         .unwrap();
     let mut b = Registry::join(&first, &invite.authority, "net-1").unwrap();
     let mut c = Registry::join(&first, &invite.authority, "net-1").unwrap();
@@ -183,10 +200,10 @@ fn peers_reject_rollbacks_conflicts_and_lists_that_unrevoke() {
     let authority_id = id(&key);
     let (bob, carol) = (id(&SecretKey::generate()), id(&SecretKey::generate()));
     let l2 = authority
-        .join(&authority.invite(NOW).token, &bob, NOW)
+        .join(&authority.invite(&bob, NOW).unwrap().token, &bob, NOW)
         .unwrap();
     let l3 = authority
-        .join(&authority.invite(NOW).token, &carol, NOW)
+        .join(&authority.invite(&carol, NOW).unwrap().token, &carol, NOW)
         .unwrap();
     let l4 = authority.revoke(&bob).unwrap();
     let mut peer = Registry::join(&first, &authority_id, "net-1").unwrap();
@@ -228,10 +245,11 @@ fn peers_reject_forgeries_and_malformed_lists() {
     let (authority, key, first) = network();
     let authority_id = id(&key);
     let mut peer = Registry::join(&first, &authority_id, "net-1").unwrap();
+    let newcomer = id(&SecretKey::generate());
     let good = authority
         .join(
-            &authority.invite(NOW).token,
-            &id(&SecretKey::generate()),
+            &authority.invite(&newcomer, NOW).unwrap().token,
+            &newcomer,
             NOW,
         )
         .unwrap();
@@ -315,18 +333,21 @@ fn the_authority_cannot_revoke_itself_and_revoked_ids_cannot_rejoin() {
     assert_eq!(authority.revoke("nope"), Err(RevokeError::InvalidMember));
     let bob = id(&SecretKey::generate());
     authority
-        .join(&authority.invite(NOW).token, &bob, NOW)
+        .join(&authority.invite(&bob, NOW).unwrap().token, &bob, NOW)
         .unwrap();
     authority.revoke(&bob).unwrap();
-    assert_eq!(
-        authority.join(&authority.invite(NOW).token, &bob, NOW),
-        Err(JoinError::Revoked)
-    );
+    // A removed machine is not even invited again.
+    assert_eq!(authority.invite(&bob, NOW), Err(JoinError::Revoked));
     // Revoking an id that never joined still records it: it can never be invited later.
     let ghost = id(&SecretKey::generate());
     assert!(authority.revoke(&ghost).is_ok());
+    assert_eq!(authority.invite(&ghost, NOW), Err(JoinError::Revoked));
+    // An invitation made before the removal stops working too.
+    let late = id(&SecretKey::generate());
+    let early = authority.invite(&late, NOW).unwrap();
+    authority.revoke(&late).unwrap();
     assert_eq!(
-        authority.join(&authority.invite(NOW).token, &ghost, NOW),
+        authority.join(&early.token, &late, NOW),
         Err(JoinError::Revoked)
     );
 }
@@ -335,10 +356,11 @@ fn the_authority_cannot_revoke_itself_and_revoked_ids_cannot_rejoin() {
 fn state_survives_a_restart_and_a_stored_list_is_checked_again() {
     let (authority, key, first) = network();
     let authority_id = id(&key);
+    let newcomer = id(&SecretKey::generate());
     let l2 = authority
         .join(
-            &authority.invite(NOW).token,
-            &id(&SecretKey::generate()),
+            &authority.invite(&newcomer, NOW).unwrap().token,
+            &newcomer,
             NOW,
         )
         .unwrap();

@@ -250,3 +250,133 @@ mod access {
         let _ = fs::remove_dir_all(&root);
     }
 }
+
+/// The network commands against real daemons. Without the iroh build they say so; with it two
+/// machines form a network from the command line alone.
+mod network {
+    use super::*;
+
+    fn run(root: &Path, args: &[&str]) -> std::process::Output {
+        let runtime = root.join("run");
+        cmd(root)
+            .args(["--runtime-dir", &runtime.display().to_string(), "mesh"])
+            .args(args)
+            .output()
+            .unwrap()
+    }
+
+    fn start(root: &Path) -> Daemon {
+        let runtime = root.join("run");
+        let child = cmd(root)
+            .args(["--runtime-dir", &runtime.display().to_string(), "daemon"])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        let guard = Daemon(child);
+        let deadline = Instant::now() + Duration::from_secs(15);
+        while !run(root, &["members"]).status.success() && !run(root, &["grants"]).status.success()
+        {
+            assert!(Instant::now() < deadline, "daemon did not start");
+            thread::sleep(Duration::from_millis(50));
+        }
+        guard
+    }
+
+    #[cfg_attr(not(feature = "iroh"), allow(dead_code))]
+    fn out(o: &std::process::Output) -> String {
+        String::from_utf8_lossy(&o.stdout).to_string()
+    }
+
+    fn err(o: &std::process::Output) -> String {
+        String::from_utf8_lossy(&o.stderr).to_string()
+    }
+
+    #[cfg(not(feature = "iroh"))]
+    #[test]
+    fn a_build_without_the_network_refuses_network_commands_clearly() {
+        let root = sandbox("net-none");
+        let _daemon = start(&root);
+        let o = run(&root, &["create", "net-1"]);
+        assert!(!o.status.success());
+        assert!(err(&o).contains("no network support"), "{}", err(&o));
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn usage_mistakes_never_reach_the_daemon() {
+        let root = sandbox("net-usage");
+        for args in [
+            vec!["create"],
+            vec!["invite"],
+            vec!["join"],
+            vec!["join", "x", "--wait"],
+            vec!["join", "x", "--wait", "soon"],
+            vec!["remove"],
+            vec!["members", "extra"],
+        ] {
+            let o = run(&root, &args);
+            assert!(!o.status.success(), "{args:?}");
+            assert!(
+                err(&o).contains("usage: poimen mesh"),
+                "{args:?}: {}",
+                err(&o)
+            );
+        }
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[cfg(feature = "iroh")]
+    #[test]
+    fn two_machines_form_a_network_from_the_command_line() {
+        let (a, b) = (sandbox("net-a"), sandbox("net-b"));
+        enable_mesh(&a);
+        enable_mesh(&b);
+        let (_da, _db) = (start(&a), start(&b));
+        let b_id = out(&run(&b, &["id"])).trim().to_string();
+        assert_eq!(b_id.len(), 64);
+
+        assert!(out(&run(&a, &["members"])).contains("no network"));
+        assert!(run(&a, &["create", "net-1"]).status.success());
+        let shown = out(&run(&a, &["members"]));
+        assert!(
+            shown.contains("role authority") && shown.contains("epoch 1"),
+            "{shown}"
+        );
+
+        let invite = run(&a, &["invite", &b_id]);
+        assert!(invite.status.success(), "{}", err(&invite));
+        let line = out(&invite).trim().to_string();
+        assert!(line.starts_with("poimen-invite-1:"));
+        assert!(err(&invite).contains("works once"));
+
+        let joined = run(&b, &["join", &line, "--wait", "20"]);
+        assert!(joined.status.success(), "{}", err(&joined));
+        assert!(
+            out(&joined).contains("role member") && out(&joined).contains("epoch 2"),
+            "{}",
+            out(&joined)
+        );
+        // The same line cannot be used again, and a machine in a network cannot join another.
+        assert!(!run(&b, &["join", &line, "--wait", "5"]).status.success());
+
+        let seen = out(&run(&a, &["members"]));
+        assert!(
+            seen.contains(&format!("member {b_id}")) && seen.contains("epoch 2"),
+            "{seen}"
+        );
+        // Removing it takes it out of the authority's list for good.
+        assert!(run(&a, &["remove", &b_id]).status.success());
+        let after = out(&run(&a, &["members"]));
+        assert!(
+            !after.contains(&format!("member {b_id}")) && after.contains("epoch 3"),
+            "{after}"
+        );
+        assert!(
+            !run(&a, &["invite", &b_id]).status.success(),
+            "a removed machine was invited again"
+        );
+        let _ = fs::remove_dir_all(&a);
+        let _ = fs::remove_dir_all(&b);
+    }
+}

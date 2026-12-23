@@ -83,7 +83,7 @@ pub struct IrohTransport {
     allowed: Allowed,
     strangers: Arc<std::sync::atomic::AtomicU64>,
     relays: Vec<RelayUrl>,
-    addresses: HashMap<EndpointId, Vec<SocketAddr>>,
+    addresses: std::sync::Mutex<HashMap<EndpointId, Vec<SocketAddr>>>,
 }
 
 #[derive(Clone)]
@@ -211,7 +211,7 @@ impl IrohTransport {
             allowed,
             strangers,
             relays: cfg.relays,
-            addresses: cfg.addresses,
+            addresses: std::sync::Mutex::new(cfg.addresses),
         })
     }
 
@@ -267,8 +267,14 @@ impl IrohTransport {
         for relay in &self.relays {
             addr = addr.with_relay_url(relay.clone());
         }
-        for ip in self.addresses.get(&id).into_iter().flatten() {
-            addr = addr.with_ip_addr(*ip);
+        let known = self
+            .addresses
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&id)
+            .cloned();
+        for ip in known.into_iter().flatten() {
+            addr = addr.with_ip_addr(ip);
         }
         let conn = tokio::time::timeout(DIAL_TIMEOUT, self.endpoint.connect(addr, ALPN))
             .await
@@ -330,6 +336,23 @@ impl Transport for IrohTransport {
     async fn allow(&self, peer: &str) {
         if let Ok(id) = peer.parse() {
             IrohTransport::allow(self, id);
+        }
+    }
+
+    async fn hint(&self, peer: &str, addresses: &[String]) {
+        let Ok(id) = peer.parse::<EndpointId>() else {
+            return;
+        };
+        let parsed: Vec<SocketAddr> = addresses
+            .iter()
+            .filter_map(|a| a.parse().ok())
+            .take(8)
+            .collect();
+        if !parsed.is_empty() {
+            self.addresses
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(id, parsed);
         }
     }
 

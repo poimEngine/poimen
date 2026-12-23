@@ -15,6 +15,8 @@ mod server;
 pub use poimen_net as net;
 #[cfg(feature = "iroh")]
 pub mod mesh;
+#[cfg(feature = "iroh")]
+pub mod network;
 mod store;
 mod topology_state;
 mod transport;

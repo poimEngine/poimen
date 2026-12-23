@@ -131,6 +131,7 @@ fn a_granted_peer_reads_over_quic_and_loses_access_when_revoked() {
             port: None,
         },
         Some(serve),
+        None,
     )
     .unwrap();
     assert_eq!(mesh.id(), server_id);
@@ -218,6 +219,7 @@ fn a_machine_outside_the_list_gets_no_answer() {
             port: None,
         },
         Some(serve),
+        None,
     )
     .unwrap();
     let stranger = Client::new(SecretKey::generate(), &server_id, mesh.local_addrs());

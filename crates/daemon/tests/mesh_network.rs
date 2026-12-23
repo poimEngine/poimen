@@ -1,0 +1,264 @@
+//! Three real daemons form a network over QUIC on loopback: one creates it, invites the others,
+//! they join, one is removed, and a restart keeps what was agreed (#241).
+#![cfg(feature = "iroh")]
+use poimen_daemon::mesh::MeshSettings;
+use poimen_daemon::net::iroh_transport::load_or_create_key;
+use poimen_daemon::{Config, current_uid, serve_until_with_mesh, socket_path};
+use poimen_local::write_request;
+use poimen_protocol::{Request, RequestBody, Response, ResponseBody, read_frame};
+use poimen_sdk::CommunityGovernor;
+use std::os::unix::fs::PermissionsExt;
+use std::os::unix::net::UnixStream;
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
+
+struct Node {
+    dir: PathBuf,
+    runtime: PathBuf,
+    id: String,
+    port: u16,
+    shutdown: Arc<AtomicBool>,
+    daemon: Option<JoinHandle<std::io::Result<()>>>,
+}
+
+fn free_port() -> u16 {
+    std::net::UdpSocket::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port()
+}
+
+impl Node {
+    fn new(dir: PathBuf) -> Self {
+        std::fs::create_dir_all(&dir).unwrap();
+        let runtime = dir.join("run");
+        std::fs::create_dir_all(&runtime).unwrap();
+        std::fs::set_permissions(&runtime, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let id = load_or_create_key(&dir.join("mesh.key"))
+            .unwrap()
+            .public()
+            .to_string();
+        let mut node = Self {
+            dir,
+            runtime,
+            id,
+            port: free_port(),
+            shutdown: Arc::new(AtomicBool::new(false)),
+            daemon: None,
+        };
+        node.start();
+        node
+    }
+
+    fn start(&mut self) {
+        self.shutdown = Arc::new(AtomicBool::new(false));
+        let cfg = Config {
+            runtime_dir: self.runtime.clone(),
+            holder_program: "/bin/true".into(),
+            holder_args: vec![],
+            owner_uid: current_uid().unwrap(),
+        };
+        let settings = MeshSettings {
+            key_path: self.dir.join("mesh.key"),
+            relays: vec![],
+            allowed: vec![],
+            addresses: vec![],
+            port: Some(self.port),
+        };
+        let flag = self.shutdown.clone();
+        self.daemon = Some(std::thread::spawn(move || {
+            serve_until_with_mesh(
+                cfg,
+                flag,
+                Box::new(CommunityGovernor::default()),
+                Some(settings),
+            )
+        }));
+    }
+
+    fn stop(&mut self) {
+        self.shutdown.store(true, Ordering::SeqCst);
+        if let Some(d) = self.daemon.take() {
+            let _ = d.join();
+        }
+    }
+
+    fn call(&self, body: RequestBody) -> ResponseBody {
+        let deadline = Instant::now() + Duration::from_secs(15);
+        loop {
+            if let Ok(stream) = UnixStream::connect(socket_path(&self.runtime)) {
+                stream
+                    .set_read_timeout(Some(Duration::from_secs(40)))
+                    .unwrap();
+                stream
+                    .set_write_timeout(Some(Duration::from_secs(10)))
+                    .unwrap();
+                let mut c = Client(stream);
+                if matches!(
+                    c.call(RequestBody::Hello { versions: vec![1] }),
+                    ResponseBody::HelloOk { .. }
+                ) {
+                    return c.call(body);
+                }
+            }
+            assert!(Instant::now() < deadline, "daemon did not come up");
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
+
+    fn status(&self) -> (String, u64, Vec<String>) {
+        match self.call(RequestBody::MeshStatus) {
+            ResponseBody::MeshNetwork {
+                role,
+                epoch,
+                members,
+                ..
+            } => (role, epoch, members),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    /// Wait until `check` holds for this node's view of the network.
+    fn until(&self, what: &str, check: impl Fn(&(String, u64, Vec<String>)) -> bool) {
+        let deadline = Instant::now() + Duration::from_secs(15);
+        loop {
+            let view = self.status();
+            if check(&view) {
+                return;
+            }
+            assert!(Instant::now() < deadline, "{what}: {view:?}");
+            std::thread::sleep(Duration::from_millis(100));
+        }
+    }
+}
+
+impl Drop for Node {
+    fn drop(&mut self) {
+        self.stop();
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
+}
+
+struct Client(UnixStream);
+
+impl Client {
+    fn call(&mut self, body: RequestBody) -> ResponseBody {
+        write_request(&mut self.0, &Request { id: 1, body }).unwrap();
+        let res: Response = read_frame(&mut self.0).unwrap();
+        res.body
+    }
+}
+
+fn invite(from: &Node, member: &Node) -> String {
+    match from.call(RequestBody::MeshInvite {
+        member: member.id.clone(),
+    }) {
+        ResponseBody::MeshNetwork {
+            invitation: Some(text),
+            ..
+        } => text,
+        other => panic!("{other:?}"),
+    }
+}
+
+fn join(node: &Node, invitation: &str) -> ResponseBody {
+    node.call(RequestBody::MeshJoin {
+        invitation: invitation.to_owned(),
+        wait_ms: 20_000,
+    })
+}
+
+fn refused(reply: &ResponseBody) -> bool {
+    matches!(reply, ResponseBody::Error { .. })
+}
+
+#[test]
+fn three_machines_form_a_network_lose_a_member_and_survive_a_restart() {
+    let root = std::env::temp_dir().join(format!("mesh-network-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    let (mut a, mut b, c) = (
+        Node::new(root.join("a")),
+        Node::new(root.join("b")),
+        Node::new(root.join("c")),
+    );
+
+    // Nobody is in a network, and only the operator of an authority can invite.
+    assert_eq!(a.status().0, "none");
+    assert!(refused(&a.call(RequestBody::MeshInvite {
+        member: b.id.clone()
+    })));
+
+    // A creates it and is alone in it.
+    assert!(matches!(
+        a.call(RequestBody::MeshCreate {
+            network_id: "net-1".into()
+        }),
+        ResponseBody::MeshNetwork { .. }
+    ));
+    assert_eq!(a.status(), ("authority".into(), 1, vec![a.id.clone()]));
+    assert!(
+        refused(&a.call(RequestBody::MeshCreate {
+            network_id: "net-2".into()
+        })),
+        "a second network was created"
+    );
+
+    // B joins with an invitation made for B.
+    let for_b = invite(&a, &b);
+    assert!(
+        refused(&join(&c, &for_b)),
+        "C used an invitation made for B"
+    );
+    assert!(
+        matches!(join(&b, &for_b), ResponseBody::MeshNetwork { ref role, epoch: 2, .. } if role == "member")
+    );
+    a.until("A sees B", |v| v.1 == 2 && v.2.contains(&b.id));
+    assert!(refused(&join(&b, &for_b)), "B joined twice");
+
+    // The invitation is spent: not even B can reuse it elsewhere.
+    let for_c = invite(&a, &c);
+    assert!(matches!(join(&c, &for_c), ResponseBody::MeshNetwork { .. }));
+    // B learns of C from the authority's push.
+    b.until("B sees C", |v| v.2.contains(&c.id) && v.1 == 3);
+    c.until("C sees everyone", |v| v.2.len() == 3);
+
+    // Members cannot invite or remove: only the authority can.
+    assert!(refused(&b.call(RequestBody::MeshInvite {
+        member: c.id.clone()
+    })));
+    assert!(refused(&b.call(RequestBody::MeshRemove {
+        member: c.id.clone()
+    })));
+
+    // A removes B: the others learn of it and B is no longer a member of their list.
+    assert!(matches!(
+        a.call(RequestBody::MeshRemove {
+            member: b.id.clone()
+        }),
+        ResponseBody::MeshNetwork { .. }
+    ));
+    a.until("A drops B", |v| v.1 == 4 && !v.2.contains(&b.id));
+    c.until("C drops B", |v| v.1 == 4 && !v.2.contains(&b.id));
+    // A removed machine is never invited again.
+    assert!(refused(&a.call(RequestBody::MeshInvite {
+        member: b.id.clone()
+    })));
+
+    // A restart keeps the network, with its lists verified again.
+    let before = c.status();
+    let mut c = c;
+    c.stop();
+    c.start();
+    c.until("C after restart", |v| *v == before);
+    a.stop();
+    a.start();
+    a.until("A after restart", |v| {
+        v.0 == "authority" && v.1 == 4 && !v.2.contains(&b.id)
+    });
+    b.stop();
+    let _ = std::fs::remove_dir_all(&root);
+}

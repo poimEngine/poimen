@@ -268,6 +268,31 @@ poimen mesh revoke <id-del-par> [<workspace>]                          # sin wor
 
 Conceder acceso admite al equipo a conectar de inmediato, sin reiniciar; al arrancar, el daemon admite también a todos los que ya tienen una concesión. La revocación y el estrechamiento valen en la siguiente lectura del par, aunque siga conectado, y si a un equipo no le queda ninguna concesión el daemon cierra su conexión y deja de admitirlo hasta que vuelvas a concederle acceso. Estos tres comandos los rechaza el daemon si vienen del panel de un agente: solo el operador concede acceso.
 
+### Crear una red de equipos (`poimen mesh create|invite|join|remove|members`)
+
+Varios equipos tuyos pueden formar una red. Hace falta el enlace encendido (`[mesh] enabled = true` y un binario con `--features iroh`) en todos. El equipo que crea la red es su **autoridad**: solo él puede invitar y retirar.
+
+```bash
+# En cada equipo: su identificador
+poimen mesh id
+
+# En el equipo que será la autoridad
+poimen mesh create casa
+poimen mesh invite <id-del-otro-equipo>      # imprime una línea poimen-invite-1:...
+
+# En el otro equipo, con esa línea (entregada por un canal que controles tú)
+poimen mesh join poimen-invite-1:... [--wait 30]
+
+poimen mesh members                           # red, rol, época y miembros
+poimen mesh remove <id>                       # solo la autoridad: baja definitiva
+```
+
+- La invitación es de un solo uso, vale 15 minutos y está hecha para el id que le diste: otro equipo no puede usarla. La autoridad solo guarda un resumen del secreto.
+- Ser miembro admite al equipo a conectar. Lo que puede **ver** lo siguen decidiendo las concesiones de `poimen mesh grant`.
+- La lista de miembros va firmada por la autoridad y con una época que solo sube. Los equipos se la pasan entre sí; un equipo da de baja a quien la lista da de baja aunque la autoridad esté apagada, y rechaza listas viejas, falsas o que devuelvan a alguien dado de baja. Un equipo dado de baja no vuelve: necesita una clave nueva.
+- Si la autoridad se pierde la red sigue como estaba, sin altas ni bajas. Con su clave se puede mover a otra máquina; sin ella hay que crear una red nueva (detalle en `docs/protocol/membership.md`).
+- Un equipo que estuvo apagado se pone al día cuando alguien le habla; no hay sondeo periódico todavía.
+
 > **Seguridad y rendimiento de Lua:** los archivos de proyecto (`.poimen/config.toml`) **nunca ejecutan Lua**; `init.lua` solo se evalúa en `~/.config/poimen/init.lua` propiedad del usuario (`0600`). Además, la VM de Lua solo se crea si existe `init.lua` y se destruye al terminar de leer la configuración (coste `0` en tiempo de ejecución del PTY/TUI). Si un cambio tiene un error de sintaxis, `Ctrl-b r` mantiene la configuración anterior funcionando.
 
 ---
@@ -630,6 +655,7 @@ chmod 600 ~/.config/poimen/config.toml ~/.config/poimen/init.lua 2>/dev/null || 
 | 2026-12-23 | Issue #238 (PR #309) | Nuevo crate interno `poimen-net` (puente asíncrono aislado para el transporte entre equipos). Sin efecto para el usuario: la característica `net` del daemon está apagada por defecto y no hay red ni tokio en el binario habitual. |
 | 2026-12-23 | Issue #238 (arranque desde la configuración) | Sección `[mesh]` (apagada por defecto, solo ámbito de usuario), `poimen mesh id` y arranque opcional del enlace entre equipos con iroh en binarios compilados con `--features iroh`. |
 | 2026-12-23 | Issue #157 (acceso de pares) | `poimen mesh grant`, `mesh grants` y `mesh revoke`: qué puede observar cada equipo remoto, por workspace y tipo de recurso, con efecto en su siguiente lectura. Solo el operador, nunca un agente. Conceder admite al equipo en vivo; retirar la última concesión cierra su conexión. |
+| 2026-12-23 | Issue #241 (red de equipos) | `poimen mesh create`, `invite`, `join`, `remove` y `members`: una red con una autoridad, invitaciones de un solo uso ligadas a un equipo y una lista firmada con época que los equipos se pasan entre sí. |
 
 ## Consultar la política de recursos
 

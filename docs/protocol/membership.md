@@ -1,6 +1,6 @@
 # Network membership
 
-Rules in `crates/net/src/membership.rs` (#241, A25 and A26 of the v1 guide). This document covers the rules; keeping the state on disk, carrying lists between machines and the commands are separate steps.
+Rules in `crates/net/src/membership.rs` (#241, A25 and A26 of the v1 guide). This document covers the rules and how the daemon applies them.
 
 ## Authority
 
@@ -36,3 +36,18 @@ The network keeps working: every peer keeps the last list, so current members st
 2. **The key is lost.** Nobody can sign a valid list, by design: there is no vote and no takeover, so a machine that has seen the network cannot claim it. Create a new network (new key, new network id) and invite the members again. Machines of the old network stop trusting it by being removed from their configuration.
 
 Planned authority change with the old key in hand but a different identity is not supported: the list pins one authority for the life of the network.
+
+## In the daemon
+
+`crates/daemon/src/network.rs` keeps the machine's role (none, authority, member, or joining) and saves it in the daemon's SQLite after every change. A member's saved lists are verified again on load, so an edited or damaged file is refused; the authority's state holds no secret.
+
+Three peer messages carry it (`poimen-protocol::peer`): `join` (a machine asks the authority to add it, with the invitation's token), `joined` (the signed list that includes it) and `membership` (a signed list pushed to a peer). Rules the daemon enforces beyond the list itself:
+
+- A join is accepted only when the key on the connection is the key it asks to add, and only from a machine the invitation was made for; a refused join does not burn the token.
+- A `joined` answer counts only from the invitation's authority and only while this machine is joining.
+- The authority never takes a list from a peer; a peer that holds an older one is sent the current list. A member that receives a bad list answers with its own newest one.
+- A list that removes a machine closes its connection and stops admitting it; a list that adds one admits it. A new list is passed on to the other members, so it reaches machines the authority cannot reach.
+- The invitation also admits its machine to connect, and an invitation that expires unused stops admitting it. A removed machine is never invited again.
+- Membership admits a machine to connect; what it may read is still decided by its grants.
+
+Limits today: a machine that was off learns the newest list when a peer next talks to it (a hello or a pushed list); there is no periodic poll. The removed machine is not told that it was removed.
