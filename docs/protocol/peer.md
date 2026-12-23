@@ -24,3 +24,13 @@ Each side sends an `Offer { versions, capabilities, max_frame }` and the receive
 ## Compatibility
 
 New and additive: no protected fixture changes, so the compatibility version does not move. A change to `PEER_VERSIONS` or to the allowed operations needs a new peer version.
+
+## What a peer may observe (P11a, #154)
+
+Being in `[mesh] allowed` only lets a machine connect. What it may see is a per-peer grant stored in the daemon's SQLite (`peer_grants`): one peer, one workspace and, optionally, the resource kinds it may read. `Store::peer_scope` turns a requested selector into the `Scope` of the read, or refuses it:
+
+- No grant for that peer and workspace: `NoGrant`.
+- A grant that lists kinds: the request must name one of them. A request with no kind would mean every kind, so it is refused (`Kind`). A peer can narrow its selector, never widen it.
+- A grant with no kinds covers the workspace.
+
+The scope carries the principal (the peer id) and `peer_epoch`, a counter that goes up on every grant, narrowing or revocation (also when a revocation removes nothing) and never goes down, including across restarts. A cursor or an open reader made under an older epoch fails at once: a revoked peer gets `Forbidden`, its local view is cleared, and a cursor issued to one peer does not work for another. Narrowing a grant cuts off readers of the removed kind, and content of that kind created later never reaches the narrower scope. Granting and revoking have no command yet; that is P14 (#157).
