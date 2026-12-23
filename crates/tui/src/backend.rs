@@ -8,8 +8,8 @@ use crate::git_changes::{
     unstage_file,
 };
 use crate::layout::{
-    HitAction, LayoutMetrics, MachineOverlayRow, OverlayMode, RoleOverlayRow, SessionNames,
-    SessionSummary, SkillOverlayRow, ViewState, render_with_layout,
+    FleetView, HitAction, LayoutMetrics, MachineOverlayRow, OverlayMode, RoleOverlayRow,
+    SessionNames, SessionSummary, SkillOverlayRow, ViewState, render_with_layout,
 };
 use crate::mouse::encode_pty_mouse;
 use crate::split::{PaneLayout, SplitAxis};
@@ -543,6 +543,26 @@ fn load_sessions(
     }
 }
 
+/// The other machines of the network, or why there are none to show. Never an error dialog: the
+/// Hosts modal always opens, with a line saying what to do.
+fn load_fleet(daemon: &mut DaemonConn) -> FleetView {
+    match daemon.call(RequestBody::MeshFleet) {
+        Ok(ResponseBody::MeshFleet { rows }) if rows.is_empty() => FleetView {
+            rows,
+            note: Some("no other machines: poimen mesh create | invite | join".into()),
+        },
+        Ok(ResponseBody::MeshFleet { rows }) => FleetView { rows, note: None },
+        Ok(ResponseBody::Error { message, .. }) => FleetView {
+            rows: Vec::new(),
+            note: Some(message),
+        },
+        Ok(_) | Err(_) => FleetView {
+            rows: Vec::new(),
+            note: Some("the daemon does not report the network".into()),
+        },
+    }
+}
+
 fn load_waits(daemon: &mut DaemonConn, sessions: &[SessionSummary]) -> Vec<WaitInfo> {
     let workspaces: BTreeSet<WorkspaceId> = sessions.iter().filter_map(|s| s.workspace).collect();
     let mut all = Vec::new();
@@ -942,6 +962,7 @@ pub fn run_tui(runtime_dir: &Path, poimen_exe: &Path, ascii_only: bool) -> Resul
         read_only_panes: BTreeSet::new(),
         change_groups: Vec::new(),
         selected_diff_lines: Vec::new(),
+        fleet: Default::default(),
         machine_rows: Vec::new(),
         work: Default::default(),
         catalog_lines: Vec::new(),
@@ -1133,6 +1154,14 @@ pub fn run_tui(runtime_dir: &Path, poimen_exe: &Path, ascii_only: bool) -> Resul
             {
                 state.sessions = fresh;
                 needs_draw = true;
+            }
+            // Presence and age move on their own: keep the open Hosts modal current.
+            if state.overlay == OverlayMode::Machines {
+                let fresh = load_fleet(&mut daemon);
+                if fresh != state.fleet {
+                    state.fleet = fresh;
+                    needs_draw = true;
+                }
             }
             let waits = load_waits(&mut daemon, &state.sessions);
             let focused_id = state.panes.focused();
@@ -2701,6 +2730,7 @@ pub fn run_tui(runtime_dir: &Path, poimen_exe: &Path, ascii_only: bool) -> Resul
                             state.overlay = OverlayMode::None;
                         } else {
                             refresh_machines_modal(&mut state, &active_cfg);
+                            state.fleet = load_fleet(&mut daemon);
                             state.overlay_selected = 0;
                             state.overlay = OverlayMode::Machines;
                         }
@@ -3646,6 +3676,62 @@ fn open_file_in_editor_tab(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A daemon that answers one `MeshFleet` request with `body`.
+    fn fleet_with(body: ResponseBody) -> FleetView {
+        let (client, mut server) = UnixStream::pair().unwrap();
+        let handle = thread::spawn(move || {
+            let request: Request = read_frame(&mut server).unwrap();
+            assert!(matches!(request.body, RequestBody::MeshFleet));
+            poimen_protocol::write_frame(
+                &mut server,
+                &Response {
+                    id: request.id,
+                    body,
+                },
+            )
+            .unwrap();
+        });
+        let mut daemon = DaemonConn {
+            stream: client,
+            next_id: 1,
+            pending_directory: None,
+            coordination: false,
+        };
+        let view = load_fleet(&mut daemon);
+        handle.join().unwrap();
+        view
+    }
+
+    #[test]
+    fn the_hosts_modal_always_has_something_to_say_about_the_network() {
+        let row = poimen_protocol::FleetRowInfo {
+            id: "a".repeat(64),
+            state: "online".into(),
+            transport: Some("direct".into()),
+            rtt_ms: Some(3),
+            age_secs: Some(2),
+            sessions: Some(1),
+            mem_total_mib: Some(8000),
+            mem_available_mib: Some(4000),
+        };
+        let shown = fleet_with(ResponseBody::MeshFleet {
+            rows: vec![row.clone()],
+        });
+        assert_eq!((shown.rows, shown.note), (vec![row], None));
+        // A network with nobody else in it says how to grow it.
+        let alone = fleet_with(ResponseBody::MeshFleet { rows: vec![] });
+        assert!(alone.rows.is_empty() && alone.note.is_some_and(|n| n.contains("poimen mesh")));
+        // A daemon with the link off says why, in its own words.
+        let off = fleet_with(ResponseBody::Error {
+            code: poimen_protocol::ErrorCode::InvalidState,
+            message: "the network link is off".into(),
+        });
+        assert_eq!(off.note.as_deref(), Some("the network link is off"));
+        // An answer the TUI does not know is a note too, never a crash.
+        let odd = fleet_with(ResponseBody::Sessions { sessions: vec![] });
+        assert!(odd.rows.is_empty() && odd.note.is_some());
+    }
     #[test]
     fn ssh_options_end_before_the_private_address() {
         let mut m = MachineOverlayRow {
