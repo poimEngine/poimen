@@ -154,6 +154,10 @@ impl<E: Env> Host<E> {
         if let Err(r) = open.check() {
             return refuse(r);
         }
+        // The epoch is taken before the access is read: a change from here on is always seen.
+        let Ok(epoch) = self.env.epoch() else {
+            return refuse(Refusal::NoAccess);
+        };
         // A terminal that is not there and one the peer may not see answer the same.
         let Some(found) = self.env.resolve(target) else {
             return refuse(Refusal::NoAccess);
@@ -170,7 +174,7 @@ impl<E: Env> Host<E> {
             return refuse(Refusal::TooMany);
         };
         let _ = reader.set_read_timeout(None);
-        if let Err(e) = self.run(peer, found, mode, &stream, reader) {
+        if let Err(e) = self.run(peer, found, mode, epoch, &stream, reader) {
             eprintln!("poimen terminal for peer {peer}: {e}");
             stream.close(CloseReason::HostStopping);
         }
@@ -181,6 +185,7 @@ impl<E: Env> Host<E> {
         peer: &str,
         found: Target,
         mode: Mode,
+        epoch: u64,
         stream: &Arc<Stream>,
         mut reader: UnixStream,
     ) -> io::Result<()> {
@@ -221,7 +226,7 @@ impl<E: Env> Host<E> {
                 return Ok(());
             }
         }
-        let mut epoch = self.env.epoch()?;
+        let mut epoch = epoch;
         let output = {
             let (env, stream, peer, workspace) = (
                 self.env.clone(),
@@ -507,13 +512,20 @@ mod tests {
         epoch: AtomicU64,
         log: Arc<HolderLog>,
         revoked: Mutex<Vec<String>>,
+        /// When set, the peer's access is taken back right after the next time it is read.
+        revoke_after_read: AtomicBool,
     }
 
     impl Env for FakeEnv {
         fn access(&self, peer: &str, workspace: &str) -> io::Result<Option<Access>> {
-            Ok((workspace == "w1")
+            let read = (workspace == "w1")
                 .then(|| self.access.lock().unwrap().get(peer).copied())
-                .flatten())
+                .flatten();
+            if self.revoke_after_read.swap(false, Ordering::SeqCst) {
+                self.access.lock().unwrap().remove(peer);
+                self.epoch.fetch_add(1, Ordering::SeqCst);
+            }
+            Ok(read)
         }
         fn epoch(&self) -> io::Result<u64> {
             Ok(self.epoch.load(Ordering::SeqCst))
@@ -561,6 +573,7 @@ mod tests {
             epoch: AtomicU64::new(1),
             log,
             revoked: Mutex::new(vec![]),
+            revoke_after_read: AtomicBool::new(false),
         });
         Rig {
             host: Host::new(env.clone()),
@@ -832,6 +845,17 @@ mod tests {
         .unwrap();
         assert_eq!(closed_with(&mut s), CloseReason::WriteRevoked);
         assert!(rig.env.log.writes.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn access_taken_back_just_after_it_was_read_is_still_noticed() {
+        let rig = rig(Some(Access::Observe));
+        rig.env.revoke_after_read.store(true, Ordering::SeqCst);
+        let mut s = connect(&rig);
+        write_frame(&mut s, &open(Mode::Observe)).unwrap();
+        // The host read Observe, which was true when it opened, and the world changed right then.
+        assert!(matches!(next(&mut s), FromHost::Opened { .. }));
+        assert_eq!(closed_with(&mut s), CloseReason::AccessRevoked);
     }
 
     fn rig_with(access: Access) -> Rig {
