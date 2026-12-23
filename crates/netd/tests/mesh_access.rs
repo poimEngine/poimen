@@ -71,6 +71,7 @@ impl Peer {
             addresses: HashMap::from([(id, vec![([127, 0, 0, 1], port).into()])]),
             port: None,
             limits: Default::default(),
+            terminals: None,
         };
         let (net, inbox) = Net::start_with(
             move || async move { IrohTransport::bind(cfg).await },

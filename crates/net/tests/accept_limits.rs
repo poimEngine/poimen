@@ -16,6 +16,7 @@ async fn server(limits: AcceptLimits, allowed: BTreeSet<iroh::EndpointId>) -> Ir
         addresses: HashMap::new(),
         port: None,
         limits,
+        terminals: None,
     })
     .await
     .unwrap()
@@ -108,6 +109,7 @@ async fn a_flood_of_strangers_is_bounded_and_a_listed_peer_still_gets_in() {
         addresses: HashMap::from([(guarded.id(), guarded.local_addrs())]),
         port: None,
         limits: AcceptLimits::default(),
+        terminals: None,
     })
     .await
     .unwrap();

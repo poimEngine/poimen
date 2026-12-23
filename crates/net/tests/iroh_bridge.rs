@@ -31,6 +31,7 @@ fn node(
         addresses: peers.iter().cloned().collect::<HashMap<_, _>>(),
         port: None,
         limits: Default::default(),
+        terminals: None,
     };
     let (net, inbox) = Net::start_with(
         move || async move {
@@ -112,6 +113,7 @@ async fn revoking_a_peer_closes_its_link_and_refuses_it_again() {
         addresses: peers,
         port: None,
         limits: Default::default(),
+        terminals: None,
     };
     let a = IrohTransport::bind(cfg(ka, vec![idb], HashMap::new()))
         .await
@@ -219,6 +221,7 @@ async fn a_peer_route_keeps_relays_and_addresses_and_ignores_the_rest() {
         addresses: HashMap::new(),
         port: None,
         limits: Default::default(),
+        terminals: None,
     })
     .await
     .unwrap();

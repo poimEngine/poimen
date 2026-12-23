@@ -34,6 +34,8 @@ pub struct MeshSettings {
     pub port: Option<u16>,
     /// Seconds between announcements of the newest membership list. `None` means 60.
     pub announce_secs: Option<u64>,
+    /// The daemon's door for terminals that peers watch. `None`: terminals are not offered.
+    pub door: Option<poimen_protocol::netd::DoorConfig>,
 }
 
 pub struct Mesh {
@@ -76,6 +78,7 @@ impl Mesh {
             addresses: addresses_by_peer(&settings.addresses)?,
             port: settings.port,
             limits: Default::default(),
+            terminals: settings.door.clone().map(terminal_connector),
         };
         let (local_tx, local_rx) = std::sync::mpsc::channel();
         let (net, inbox) = Net::start_with(
@@ -185,6 +188,25 @@ impl Drop for Mesh {
     fn drop(&mut self) {
         self.stop();
     }
+}
+
+/// How a terminal stream from a peer reaches the daemon: a connection to its door that starts with
+/// the secret and the id the transport authenticated for the peer, and then carries the stream.
+fn terminal_connector(
+    door: poimen_protocol::netd::DoorConfig,
+) -> iroh_transport::TerminalConnector {
+    Arc::new(move |peer: &str| {
+        let mut stream = std::os::unix::net::UnixStream::connect(&door.path)?;
+        poimen_protocol::write_frame(
+            &mut stream,
+            &poimen_protocol::netd::DoorHello {
+                token: door.token.clone(),
+                peer: peer.to_owned(),
+            },
+        )
+        .map_err(|e| io::Error::other(format!("{e:?}")))?;
+        Ok(stream)
+    })
 }
 
 /// This machine's id for `key_path`, creating the key (mode 0600) on first use.

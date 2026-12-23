@@ -190,6 +190,7 @@ fn boot(
             addresses: Vec::new(),
             port: config.port,
             announce_secs: config.announce_secs,
+            door: config.door.clone(),
         },
         Some(serve),
         Some(network.clone()),

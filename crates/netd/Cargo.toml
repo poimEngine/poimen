@@ -19,6 +19,8 @@ poimen-daemon = { path = "../daemon" }
 poimen-domain = { path = "../domain" }
 poimen-local = { path = "../local" }
 poimen-sdk = { path = "../sdk" }
+iroh = { version = "=1.7.0", default-features = false, features = ["tls-ring-ml-kem"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "time", "io-util"] }
 
 [[bin]]
 name = "poimen-net"
