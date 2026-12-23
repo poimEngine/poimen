@@ -36,6 +36,8 @@ pub struct MeshSettings {
     pub addresses: Vec<(String, std::net::SocketAddr)>,
     /// Fixed UDP port to listen on. `None` picks a free one.
     pub port: Option<u16>,
+    /// Seconds between announcements of the newest membership list. `None` means 60.
+    pub announce_secs: Option<u64>,
 }
 
 pub struct Mesh {
@@ -44,6 +46,7 @@ pub struct Mesh {
     local: Vec<std::net::SocketAddr>,
     stop: Arc<AtomicBool>,
     worker: Option<JoinHandle<()>>,
+    announcer: Option<JoinHandle<()>>,
 }
 
 impl Mesh {
@@ -89,10 +92,11 @@ impl Mesh {
         )?;
         let net = Arc::new(net);
         let stop = Arc::new(AtomicBool::new(false));
+        let worker_network = network.clone();
         let worker = thread::Builder::new().name("poimen-mesh".into()).spawn({
             let (net, stop) = (net.clone(), stop.clone());
             move || {
-                let mut peers = Peers::new(serve, network);
+                let mut peers = Peers::new(serve, worker_network);
                 while !stop.load(Ordering::Relaxed) {
                     match inbox.recv_timeout(Duration::from_millis(200)) {
                         Ok(Some(frame)) => {
@@ -106,9 +110,25 @@ impl Mesh {
                 }
             }
         })?;
+        // Members that missed an update catch up from this, without waiting to be spoken to.
+        let announcer = match network {
+            Some(network) => {
+                let (stop, every) = (
+                    stop.clone(),
+                    Duration::from_secs(settings.announce_secs.unwrap_or(60).max(1)),
+                );
+                Some(
+                    thread::Builder::new()
+                        .name("poimen-announce".into())
+                        .spawn(move || announce_loop(&network, &stop, every))?,
+                )
+            }
+            None => None,
+        };
         Ok(Self {
             net,
             id,
+            announcer,
             local: local_rx.recv().unwrap_or_default(),
             stop,
             worker: Some(worker),
@@ -136,6 +156,25 @@ impl Mesh {
         if let Some(w) = self.worker.take() {
             let _ = w.join();
         }
+        if let Some(w) = self.announcer.take() {
+            let _ = w.join();
+        }
+    }
+}
+
+fn announce_loop(network: &Network, stop: &AtomicBool, every: Duration) {
+    // A first round soon after start-up, then one every `every`.
+    let mut wait = Duration::from_secs(3).min(every);
+    while !stop.load(Ordering::Relaxed) {
+        let until = std::time::Instant::now() + wait;
+        while std::time::Instant::now() < until {
+            if stop.load(Ordering::Relaxed) {
+                return;
+            }
+            thread::sleep(Duration::from_millis(100));
+        }
+        network.announce();
+        wait = every;
     }
 }
 

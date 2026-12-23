@@ -48,6 +48,7 @@ fn main() {
                     allowed: vec![],
                     addresses: vec![],
                     port: None,
+                    announce_secs: None,
                 },
                 None,
                 None,

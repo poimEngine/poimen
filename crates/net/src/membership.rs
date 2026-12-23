@@ -292,6 +292,11 @@ impl Registry {
         &self.current().members
     }
 
+    /// The pinned authority's id.
+    pub fn authority(&self) -> &str {
+        &self.authority
+    }
+
     /// The newest verified list, to hand to a peer that has an older one.
     pub fn latest(&self) -> &Signed {
         &self.latest
