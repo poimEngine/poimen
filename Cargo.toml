@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/local", "crates/domain", "crates/providers", "crates/protocol", "crates/config", "crates/vt", "crates/sdk", "crates/holder", "crates/daemon", "crates/tui", "crates/mcp", "crates/cli"]
+members = ["crates/local", "crates/domain", "crates/providers", "crates/protocol", "crates/config", "crates/vt", "crates/sdk", "crates/holder", "crates/daemon", "crates/tui", "crates/mcp", "crates/net", "crates/cli"]
 exclude = ["tests/fixtures/external-sdk"]
 
 [workspace.package]

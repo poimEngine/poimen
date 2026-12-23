@@ -14,7 +14,8 @@ The core is a Cargo workspace under `crates/`.
 | `vt` | Renderer-independent terminal state (`alacritty_terminal` + `vte`, ADR-0009) | none |
 | `sdk` | Public Rust client and `ResourceGovernor` policy traits for CLI, TUI, GUI, and `poimen-lowmem` | `domain`, `protocol`, `local` |
 | `holder` | Owns the PTY, VT screen state, and child processes | `domain`, `protocol`, `vt`, `local` |
-| `daemon` | Per-user process that serves clients | `domain`, `protocol`, `config`, `sdk`, `local`, `providers` |
+| `net` | Optional async transport island: one runtime thread bridged to the daemon by bounded queues, plus a simulated link. Not a transport yet (ADR-0017, #237) | none |
+| `daemon` | Per-user process that serves clients | `domain`, `protocol`, `config`, `sdk`, `local`, `providers`, `net` (optional, `net` feature) |
 | `tui` | Interactive keyboard-first TUI workspace (`ratatui` + `crossterm`) | `domain`, `protocol`, `config`, `daemon`, `sdk`, `local` |
 | `mcp` | Scoped coordination tools over local stdio | `protocol`, `sdk` |
 | `cli` | The single `poimen` binary (`daemon`, `holder`, `tui` and CLI client modes) | `domain`, `protocol`, `config`, `daemon`, `holder`, `tui`, `sdk`, `local`, `mcp` |
@@ -28,7 +29,11 @@ The core is a Cargo workspace under `crates/`.
 
 ## Planned crates
 
-`keymap`, `theme`, `agent` and `net` are tracked in their own issues and will be added to the table and to `scripts/check-deps.py` when they land.
+`keymap`, `theme` and `agent` are tracked in their own issues and will be added to the table and to `scripts/check-deps.py` when they land.
+
+## The network island
+
+`net` keeps the daemon synchronous: threads, locks and the single SQLite writer stay as they are. With the `net` feature off, the daemon links no async runtime. With it on, `Net::start` runs one `current_thread` runtime on its own thread and connects it to the daemon through two bounded queues. A full outbound queue refuses frames; a daemon that stops reading makes the bridge stop reading the link, so memory stays bounded. Only `daemon` may depend on `net`, and `cli`, `tui` and `holder` never link it directly. The transport itself (iroh or integrated WireGuard) is decided in #237; the `Transport` trait here is replaced by the common `PeerTransport` of #153.
 
 ## Checks
 
