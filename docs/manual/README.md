@@ -241,6 +241,21 @@ poimen.setup({
   },
 })
 ```
+### Plugins locales (`[plugins.<id>]`, en preparación)
+
+Poimen ya define y valida el formato de los plugins, pero **todavía no los ejecuta** ni hay comandos `poimen plugin`. Cada plugin va en `~/.config/poimen/plugins/<id>/`, con `plugin.toml` y `main.lua`. El formato completo está en [plugins.md](../configuration/plugins.md).
+
+```toml
+# ~/.config/poimen/config.toml
+[plugins.aviso]
+enabled = true
+```
+
+- Sin esa entrada, el plugin está desactivado. `enabled = true` solo lo solicita: seguirá inactivo hasta que lo apruebes en este equipo, cuando exista ese paso.
+- Solo vale en tu `config.toml`. Se rechaza en `init.lua` y en `.poimen/config.toml` de un proyecto.
+- `poimen config check` valida esta tabla, pero aún no los archivos del plugin.
+- Antes de volver a una versión anterior de Poimen, quita `[plugins]`: las versiones antiguas rechazan tablas que no conocen.
+
 ### Enlace entre equipos (`[mesh]`, experimental)
 
 El enlace con otros equipos (ADR-0017) está **apagado por defecto** y lo ejecuta un programa aparte, `poimen-net`, que va junto a `poimen` (o en el `PATH`). El binario `poimen` no contiene código de red, así que apagado no cuesta memoria. Si activas `[mesh]` y `poimen-net` no está, el daemon lo avisa en el arranque y sigue funcionando en local; `poimen mesh doctor` te lo dice. Si `poimen-net` se detiene, el daemon lo arranca de nuevo.
@@ -855,3 +870,4 @@ La salida estándar contiene un informe JSON. `queue_ms` mide la espera, `worker
 | 2026-12-23 | Red en un proceso aparte | La red (iroh, relays, pertenencia, emparejamiento) vive en `poimen-net`, un programa aparte que arranca el daemon solo si activas `[mesh]`. `poimen` ya no incluye código de red: memoria apagada igual que antes (6 sesiones + cliente, objetivo 118,66 MiB: cumple). `poimen mesh id`, el código de emparejamiento y `mesh doctor` usan ese programa; sin él lo dicen claro. |
 | 2026-12-23 | Red fácil, paso 6 (Hosts de la TUI) | En el modal Hosts, una sección "WAITING TO JOIN" lista las máquinas que piden unirse, con el código para comparar con la otra pantalla (`poimen mesh pending`). `a` y luego `y` aprueban la primera (pide confirmación; `n` cancela) y `d` la deniega. Solo se actúa sobre la primera de la lista, así que el código en pantalla es el código aprobado. Retirar un equipo sigue siendo `poimen mesh remove`. |
 | 2026-12-23 | Terminales de otras máquinas, permiso (PR siguiente al #363) | `poimen mesh terminals PAR WORKSPACE observe\|write\|off` da o quita a un par el permiso sobre los terminales de un workspace, aparte de lo que lee: `observe` solo ve, `write` ve y escribe. `mesh grants` añade `terminals:observe\|write\|-` y un `-` donde no lee nada. `mesh revoke` quita los dos permisos. Un agente no puede darlo. Aún no hay forma de abrir un terminal remoto: este paso solo guarda el permiso. |
+| 2026-12-23 | Issue #175 (P41, formato de plugins) | Se define `plugins/<id>/plugin.toml` y `[plugins.<id>] enabled` en el `config.toml` de usuario, y Poimen valida ambos. Un proyecto o `init.lua` no pueden activarlos. Los plugins aún no se ejecutan: faltan el proceso aislado (#176), los eventos (#177) y la aprobación con sus comandos (#178). |
