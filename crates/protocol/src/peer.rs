@@ -202,4 +202,10 @@ pub enum PeerMessage {
         payload: String,
         signature: String,
     },
+    /// Where the sender can be reached now: its relays (`https://` URLs) and socket addresses. A
+    /// machine that changes relay says so, and its peers use the new route to find it.
+    Route {
+        relays: Vec<String>,
+        addresses: Vec<String>,
+    },
 }

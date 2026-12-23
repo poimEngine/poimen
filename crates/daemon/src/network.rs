@@ -386,6 +386,10 @@ impl Network {
                 continue;
             };
             let errors = net.stats().link_errors;
+            // Our route goes first, so a peer that has to dial us back already knows how.
+            if let Ok(route) = frame(&peer, &self.route_message()) {
+                let _ = net.send(route);
+            }
             let sent = net.send(f).is_ok() && net.drain(Duration::from_secs(8));
             let failed = !sent || net.stats().link_errors > errors;
             let mut backoff = self.backoff.lock().unwrap_or_else(|e| e.into_inner());
@@ -395,6 +399,40 @@ impl Network {
             } else {
                 backoff.remove(&peer);
             }
+        }
+    }
+
+    /// This machine's route: the relays it is configured with and the addresses it listens on.
+    /// Sent with every announcement, so a member that changes relay is found at the new one.
+    fn route_message(&self) -> PeerMessage {
+        PeerMessage::Route {
+            relays: self.relays.clone(),
+            addresses: self.link.get().map(|(_, a)| a.clone()).unwrap_or_default(),
+        }
+    }
+
+    /// A member says where it can be reached. Only members are believed, the lists are bounded and
+    /// only well-formed entries are kept: a relay must be an `https://` URL, an address a socket address.
+    fn handle_route(&self, peer: &str, relays: Vec<String>, addresses: Vec<String>) {
+        if !self.peers().iter().any(|p| p == peer) {
+            return;
+        }
+        let Some((net, _)) = self.link.get() else {
+            return;
+        };
+        let relays = relays
+            .into_iter()
+            .filter(|r| {
+                r.starts_with("https://") && r.len() <= 256 && !r.chars().any(char::is_whitespace)
+            })
+            .take(4);
+        let addresses = addresses
+            .into_iter()
+            .filter(|a| a.parse::<std::net::SocketAddr>().is_ok())
+            .take(8);
+        let hints: Vec<String> = relays.chain(addresses).collect();
+        if !hints.is_empty() {
+            let _ = net.hint(peer, hints);
         }
     }
 
@@ -418,6 +456,10 @@ impl Network {
             }
             PeerMessage::Membership { payload, signature } => {
                 self.handle_list(peer, Signed { payload, signature })
+            }
+            PeerMessage::Route { relays, addresses } => {
+                self.handle_route(peer, relays, addresses);
+                vec![]
             }
             _ => vec![],
         }
@@ -936,5 +978,152 @@ mod tests {
         let (again, _) = open(&bob, Some(&saved));
         assert_eq!(again.status().role, "removed");
         assert_eq!(again.create("net-2").unwrap().role, "authority");
+    }
+
+    /// A link that records what the network asks of it, so routes and announcements are observable.
+    type Sent = Arc<Mutex<Vec<(String, String)>>>;
+    type Hints = Arc<Mutex<Vec<(String, Vec<String>)>>>;
+
+    #[derive(Default)]
+    struct Spy {
+        sent: Sent,
+        hints: Hints,
+        fail: Arc<std::sync::atomic::AtomicBool>,
+    }
+
+    impl crate::net::Transport for Spy {
+        async fn send(&self, frame: Frame) -> io::Result<()> {
+            if self.fail.load(std::sync::atomic::Ordering::SeqCst) {
+                return Err(io::Error::other("unreachable"));
+            }
+            let kind = match serde_json::from_slice::<PeerMessage>(&frame.payload) {
+                Ok(PeerMessage::Route { .. }) => "route",
+                Ok(PeerMessage::Membership { .. }) => "membership",
+                _ => "other",
+            };
+            self.sent.lock().unwrap().push((frame.peer, kind.into()));
+            Ok(())
+        }
+        async fn recv(&self) -> io::Result<Option<Frame>> {
+            std::future::pending().await
+        }
+        async fn hint(&self, peer: &str, addresses: &[String]) {
+            self.hints
+                .lock()
+                .unwrap()
+                .push((peer.into(), addresses.to_vec()));
+        }
+    }
+
+    /// An authority with one member, bob, and a spy link attached.
+    fn authority_with_member_and_spy() -> (
+        Arc<Network>,
+        String,
+        Sent,
+        Hints,
+        Arc<std::sync::atomic::AtomicBool>,
+    ) {
+        let bob = SecretKey::generate();
+        let key = SecretKey::generate();
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let sink = log.clone();
+        let persist: Persist = Box::new(move |state| {
+            sink.lock().unwrap().push(state.to_owned());
+            Ok(())
+        });
+        let net = Network::open(
+            SecretKey::from_bytes(&key.to_bytes()),
+            None,
+            vec!["https://relay.example.com".into()],
+            persist,
+        )
+        .unwrap();
+        net.create("net-1").unwrap();
+        let text = net.invite(&id(&bob)).unwrap();
+        let token = Invitation::decode(&text).unwrap().token;
+        net.handle(
+            &id(&bob),
+            PeerMessage::Join {
+                token,
+                member: id(&bob),
+            },
+        );
+        let spy = Spy::default();
+        let (sent, hints, fail) = (spy.sent.clone(), spy.hints.clone(), spy.fail.clone());
+        let (link, _inbox) = Net::start(spy, crate::net::Limits::default()).unwrap();
+        net.attach(Arc::new(link), vec!["10.0.0.1:7000".into()]);
+        (net, id(&bob), sent, hints, fail)
+    }
+
+    #[test]
+    fn a_member_that_changes_relay_is_found_at_the_new_one() {
+        let (net, bob, _, hints, _) = authority_with_member_and_spy();
+        let link = net.link.get().unwrap().0.clone();
+        // A member says where it is now: relays and addresses are taken, junk is not.
+        net.handle(
+            &bob,
+            PeerMessage::Route {
+                relays: vec![
+                    "https://new-relay.example.com".into(),
+                    "http://plain.example.com".into(),
+                    "https://a b".into(),
+                    "https://x1".into(),
+                    "https://x2".into(),
+                    "https://x3".into(),
+                    "https://x4".into(),
+                ],
+                addresses: vec!["192.168.1.9:7000".into(), "not-an-address".into()],
+            },
+        );
+        link.settle(Duration::from_secs(5));
+        let seen = hints.lock().unwrap().clone();
+        assert_eq!(seen.len(), 1);
+        assert_eq!(seen[0].0, bob);
+        // Four relays at most, all https and well formed, then the good address.
+        assert_eq!(
+            seen[0].1,
+            vec![
+                "https://new-relay.example.com",
+                "https://x1",
+                "https://x2",
+                "https://x3",
+                "192.168.1.9:7000"
+            ]
+        );
+        // A machine that is not a member is not believed.
+        let stranger = id(&SecretKey::generate());
+        net.handle(
+            &stranger,
+            PeerMessage::Route {
+                relays: vec!["https://evil.example.com".into()],
+                addresses: vec![],
+            },
+        );
+        link.settle(Duration::from_secs(5));
+        assert_eq!(hints.lock().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn an_announcement_sends_the_route_before_the_list_and_leaves_a_silent_member_alone() {
+        let (net, bob, sent, _, fail) = authority_with_member_and_spy();
+        net.announce();
+        assert_eq!(
+            sent.lock().unwrap().clone(),
+            vec![
+                (bob.clone(), "route".to_string()),
+                (bob.clone(), "membership".to_string())
+            ]
+        );
+        // The member stops answering: the next round tries once, then leaves it alone for a while.
+        fail.store(true, std::sync::atomic::Ordering::SeqCst);
+        net.announce();
+        fail.store(false, std::sync::atomic::Ordering::SeqCst);
+        let after_failure = sent.lock().unwrap().len();
+        net.announce();
+        assert_eq!(
+            sent.lock().unwrap().len(),
+            after_failure,
+            "a silent member was announced to again at once"
+        );
     }
 }

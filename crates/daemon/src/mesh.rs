@@ -248,6 +248,7 @@ impl Peers {
                 PeerMessage::Join { .. }
                     | PeerMessage::Joined { .. }
                     | PeerMessage::Membership { .. }
+                    | PeerMessage::Route { .. }
             )
         {
             return network.handle(&frame.peer, message);
@@ -350,7 +351,8 @@ impl Peers {
             | PeerMessage::Response { .. }
             | PeerMessage::Join { .. }
             | PeerMessage::Joined { .. }
-            | PeerMessage::Membership { .. } => None,
+            | PeerMessage::Membership { .. }
+            | PeerMessage::Route { .. } => None,
         }
     }
 }

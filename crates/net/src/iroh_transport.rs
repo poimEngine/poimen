@@ -84,6 +84,8 @@ pub struct IrohTransport {
     strangers: Arc<std::sync::atomic::AtomicU64>,
     relays: Vec<RelayUrl>,
     addresses: std::sync::Mutex<HashMap<EndpointId, Vec<SocketAddr>>>,
+    /// Relays a peer told us it uses, besides the ones this machine is configured with.
+    peer_relays: std::sync::Mutex<HashMap<EndpointId, Vec<RelayUrl>>>,
 }
 
 #[derive(Clone)]
@@ -212,6 +214,7 @@ impl IrohTransport {
             strangers,
             relays: cfg.relays,
             addresses: std::sync::Mutex::new(cfg.addresses),
+            peer_relays: std::sync::Mutex::new(HashMap::new()),
         })
     }
 
@@ -219,6 +222,26 @@ impl IrohTransport {
     /// Each one cost the full TLS work before it was refused, which is what the limits bound.
     pub fn stranger_handshakes(&self) -> u64 {
         self.strangers.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// What this machine would use to reach `peer` besides its own relays: the relays and
+    /// addresses the peer announced or the invitation carried.
+    pub fn known_route(&self, peer: EndpointId) -> (Vec<RelayUrl>, Vec<SocketAddr>) {
+        let relays = self
+            .peer_relays
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&peer)
+            .cloned()
+            .unwrap_or_default();
+        let addresses = self
+            .addresses
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&peer)
+            .cloned()
+            .unwrap_or_default();
+        (relays, addresses)
     }
 
     pub fn id(&self) -> EndpointId {
@@ -266,6 +289,15 @@ impl IrohTransport {
         let mut addr = EndpointAddr::new(id);
         for relay in &self.relays {
             addr = addr.with_relay_url(relay.clone());
+        }
+        let told = self
+            .peer_relays
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&id)
+            .cloned();
+        for relay in told.into_iter().flatten() {
+            addr = addr.with_relay_url(relay);
         }
         let known = self
             .addresses
@@ -360,6 +392,19 @@ impl Transport for IrohTransport {
         let Ok(id) = peer.parse::<EndpointId>() else {
             return;
         };
+        // A hint is a socket address or an `https://` relay URL: where a peer says it can be reached.
+        let relays: Vec<RelayUrl> = addresses
+            .iter()
+            .filter(|a| a.starts_with("https://"))
+            .filter_map(|a| a.parse().ok())
+            .take(4)
+            .collect();
+        if !relays.is_empty() {
+            self.peer_relays
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(id, relays);
+        }
         let parsed: Vec<SocketAddr> = addresses
             .iter()
             .filter_map(|a| a.parse().ok())
