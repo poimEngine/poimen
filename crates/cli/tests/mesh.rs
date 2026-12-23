@@ -150,3 +150,103 @@ mod without_network {
         let _ = fs::remove_dir_all(&root);
     }
 }
+
+/// `mesh grant|grants|revoke` against a real daemon, with no network feature needed.
+mod access {
+    use super::*;
+
+    const PEER: &str = "3e09b428403e09b428403e09b428403e09b428403e09b428403e09b428403e09";
+
+    fn run(root: &Path, args: &[&str]) -> std::process::Output {
+        let runtime = root.join("run");
+        cmd(root)
+            .args(["--runtime-dir", &runtime.display().to_string(), "mesh"])
+            .args(args)
+            .output()
+            .unwrap()
+    }
+
+    fn start(root: &Path) -> Daemon {
+        let runtime = root.join("run");
+        let child = cmd(root)
+            .args(["--runtime-dir", &runtime.display().to_string(), "daemon"])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        let guard = Daemon(child);
+        let deadline = Instant::now() + Duration::from_secs(10);
+        // The socket file appears before the daemon accepts: wait until it answers.
+        while !run(root, &["grants"]).status.success() {
+            assert!(Instant::now() < deadline, "daemon did not start");
+            thread::sleep(Duration::from_millis(50));
+        }
+        guard
+    }
+
+    fn out(o: &std::process::Output) -> String {
+        String::from_utf8_lossy(&o.stdout).to_string()
+    }
+
+    #[test]
+    fn an_operator_grants_lists_and_revokes_peer_access() {
+        let root = sandbox("access");
+        let _daemon = start(&root);
+        let empty = run(&root, &["grants"]);
+        assert!(empty.status.success(), "{empty:?}");
+        assert!(out(&empty).contains("no peer grants"));
+
+        let granted = run(
+            &root,
+            &["grant", PEER, "w1", "--kind", "Task", "--kind", "Run"],
+        );
+        assert!(granted.status.success(), "{granted:?}");
+        let listed = run(&root, &["grants", PEER]);
+        assert!(
+            out(&listed).contains(&format!("{PEER} w1 Run,Task")),
+            "{}",
+            out(&listed)
+        );
+        // A grant with no kinds covers the whole workspace.
+        assert!(run(&root, &["grant", PEER, "w2"]).status.success());
+        assert!(out(&run(&root, &["grants"])).contains(&format!("{PEER} w2 all")));
+
+        let one = run(&root, &["revoke", PEER, "w1"]);
+        assert!(out(&one).contains("revoked 1 grant(s)"), "{}", out(&one));
+        let all = run(&root, &["revoke", PEER]);
+        assert!(out(&all).contains("revoked 1 grant(s)"), "{}", out(&all));
+        assert!(out(&run(&root, &["grants"])).contains("no peer grants"));
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn bad_input_is_refused_and_nothing_is_stored() {
+        let root = sandbox("access-bad");
+        let _daemon = start(&root);
+        for args in [
+            vec!["grant", "short", "w1"],
+            vec!["grant", PEER, "bad workspace"],
+            vec!["grant", PEER, "w1", "--kind", "bad kind"],
+            vec!["revoke", "short"],
+        ] {
+            let o = run(&root, &args);
+            assert!(!o.status.success(), "{args:?} was accepted");
+        }
+        // Usage mistakes never reach the daemon.
+        for args in [
+            vec!["grant", PEER],
+            vec!["grant", PEER, "w1", "--kind"],
+            vec!["grants", PEER, "x"],
+            vec!["frob"],
+        ] {
+            let o = run(&root, &args);
+            assert!(!o.status.success());
+            assert!(
+                String::from_utf8_lossy(&o.stderr).contains("usage: poimen mesh"),
+                "{args:?}"
+            );
+        }
+        assert!(out(&run(&root, &["grants"])).contains("no peer grants"));
+        let _ = fs::remove_dir_all(&root);
+    }
+}

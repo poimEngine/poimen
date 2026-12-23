@@ -30,9 +30,9 @@ use poimen_domain::bus::{
 use poimen_domain::session::{AttachError, ClientId, Event, Session, SessionId};
 use poimen_domain::topology::{PaneId, TabId, Topology, WorkspaceId};
 use poimen_protocol::{
-    AccessRoleInfo, ErrorCode, FrameError, MessageKindInfo, Request, RequestBody, Response,
-    ResponseBody, SessionInfo, SessionTopology, StateInfo, WaitStatusInfo, negotiate, read_frame,
-    write_frame,
+    AccessRoleInfo, ErrorCode, FrameError, MessageKindInfo, PeerGrantInfo, Request, RequestBody,
+    Response, ResponseBody, SessionInfo, SessionTopology, StateInfo, WaitStatusInfo, negotiate,
+    read_frame, write_frame,
 };
 use poimen_sdk::{
     AdmissionDecision, AdmissionRequest, CommunityGovernor, HostMemorySnapshot, ResourceGovernor,
@@ -495,6 +495,15 @@ fn handle_client(shared: Arc<Shared>, mut conn: UnixStream, client_id: ClientId)
             RequestBody::Attach { session } => handle_attach(&shared, session, client_id),
             RequestBody::Detach { session } => handle_detach(&shared, session, client_id),
             RequestBody::Stop { session } => handle_stop(&shared, session),
+            RequestBody::PeerGrant {
+                peer,
+                workspace,
+                kinds,
+            } => handle_peer_grant(&shared, &peer, &workspace, &kinds),
+            RequestBody::PeerRevoke { peer, workspace } => {
+                handle_peer_revoke(&shared, &peer, workspace.as_deref())
+            }
+            RequestBody::PeerGrants { peer } => handle_peer_grants(&shared, peer.as_deref(), 0),
             RequestBody::GrantAccess {
                 session,
                 actor,
@@ -1212,6 +1221,73 @@ fn handle_revoke_access(shared: &Shared, session: SessionId, grant_id: &str) -> 
     }
 }
 
+fn peer_access(shared: &Shared, peer: Option<&str>, changed: u64) -> ResponseBody {
+    let store = lock(&shared.store);
+    let epoch = match store.peer_epoch() {
+        Ok(epoch) => epoch,
+        Err(e) => return err(ErrorCode::Internal, format!("cannot read peer access: {e}")),
+    };
+    match store.peer_grants_all(peer) {
+        Ok(grants) => ResponseBody::PeerAccess {
+            grants: grants
+                .into_iter()
+                .map(|g| PeerGrantInfo {
+                    peer: g.peer,
+                    workspace: g.workspace,
+                    kinds: g.kinds,
+                })
+                .collect(),
+            epoch,
+            changed,
+        },
+        Err(e) => err(ErrorCode::Internal, format!("cannot list peer access: {e}")),
+    }
+}
+
+fn handle_peer_grants(shared: &Shared, peer: Option<&str>, changed: u64) -> ResponseBody {
+    peer_access(shared, peer, changed)
+}
+
+fn handle_peer_grant(
+    shared: &Shared,
+    peer: &str,
+    workspace: &str,
+    kinds: &[String],
+) -> ResponseBody {
+    // Bind first: a guard in the `match` head would still be held when `peer_access` locks again.
+    let granted = lock(&shared.store).grant_peer(peer, workspace, kinds);
+    match granted {
+        Ok(()) => {
+            eprintln!("poimen peer access granted peer={peer} workspace={workspace}");
+            peer_access(shared, Some(peer), 1)
+        }
+        Err(e) if e.kind() == io::ErrorKind::InvalidInput => {
+            err(ErrorCode::InvalidRequest, e.to_string())
+        }
+        Err(e) => err(
+            ErrorCode::Internal,
+            format!("cannot grant peer access: {e}"),
+        ),
+    }
+}
+
+fn handle_peer_revoke(shared: &Shared, peer: &str, workspace: Option<&str>) -> ResponseBody {
+    if !crate::valid_peer(peer) {
+        return err(ErrorCode::InvalidRequest, "invalid peer id");
+    }
+    let revoked = lock(&shared.store).revoke_peer(peer, workspace);
+    match revoked {
+        Ok(removed) => {
+            eprintln!("poimen peer access revoked peer={peer} removed={removed}");
+            peer_access(shared, Some(peer), removed as u64)
+        }
+        Err(e) => err(
+            ErrorCode::Internal,
+            format!("cannot revoke peer access: {e}"),
+        ),
+    }
+}
+
 fn handle_list_access(shared: &Shared, session: SessionId) -> ResponseBody {
     if !lock(&shared.registry).sessions.contains_key(&session) {
         return err(
@@ -1612,6 +1688,10 @@ fn allowed_for_pane(
         }
         RequestBody::GrantAccess { .. }
         | RequestBody::RevokeAccess { .. }
+        // Giving a remote machine access is the operator's call, never an agent's.
+        | RequestBody::PeerGrant { .. }
+        | RequestBody::PeerRevoke { .. }
+        | RequestBody::PeerGrants { .. }
         | RequestBody::SetLabel { .. }
         | RequestBody::CreateWorkspace => false,
         // Handshake and authenticated coordination have separate checks.
@@ -1628,6 +1708,29 @@ fn allowed_for_pane(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn an_agent_pane_can_never_manage_peer_access() {
+        let me: PaneId = "w1:p1".parse().unwrap();
+        let peer = "a".repeat(64);
+        for request in [
+            RequestBody::PeerGrant {
+                peer: peer.clone(),
+                workspace: "w1".into(),
+                kinds: vec![],
+            },
+            RequestBody::PeerRevoke {
+                peer: peer.clone(),
+                workspace: None,
+            },
+            RequestBody::PeerGrants { peer: None },
+        ] {
+            assert!(
+                !allowed_for_pane(me, &request, |_| None, |_| None),
+                "{request:?}"
+            );
+        }
+    }
+
     #[test]
     fn pane_scope_binds_senders_recipients_and_wait_owners() {
         let me: PaneId = "w1:p1".parse().unwrap();

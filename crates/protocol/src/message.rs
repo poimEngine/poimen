@@ -184,6 +184,22 @@ pub enum RequestBody {
         #[serde(with = "session_id")]
         session: SessionId,
     },
+    /// Let a remote machine observe a workspace, optionally only some resource kinds (none means all).
+    /// Operator only: never allowed from inside a pane.
+    PeerGrant {
+        peer: String,
+        workspace: String,
+        kinds: Vec<String>,
+    },
+    /// Withdraw one workspace, or every workspace when `workspace` is `None`. Operator only.
+    PeerRevoke {
+        peer: String,
+        workspace: Option<String>,
+    },
+    /// List what remote machines may observe. Operator only.
+    PeerGrants {
+        peer: Option<String>,
+    },
     /// Send a structured message from one agent pane to another pane (or broadcast to workspace when `to` is `None`).
     SendMessage {
         #[serde(with = "workspace_id")]
@@ -357,6 +373,12 @@ pub enum ResponseBody {
     AccessList {
         grants: Vec<GrantInfo>,
     },
+    /// Answer to the three peer access requests. `changed` counts grants written or removed.
+    PeerAccess {
+        grants: Vec<PeerGrantInfo>,
+        epoch: u64,
+        changed: u64,
+    },
     MessageSent {
         message: AgentMessageInfo,
     },
@@ -511,6 +533,13 @@ pub struct WaitInfo {
 pub enum AccessRoleInfo {
     Observer,
     Writer,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PeerGrantInfo {
+    pub peer: String,
+    pub workspace: String,
+    pub kinds: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
