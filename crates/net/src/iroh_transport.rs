@@ -22,6 +22,16 @@ use std::time::Duration;
 use tokio::sync::{Mutex, mpsc};
 
 pub const ALPN: &[u8] = b"poimen/control/v2";
+/// Terminals one peer watches on this machine, on connections of their own.
+pub const TERMINAL_ALPN: &[u8] = b"poimen/terminal/v1";
+/// Terminal streams one connection may have open at once.
+const MAX_TERMINAL_STREAMS: usize = 8;
+
+/// Opens, for a peer that has just opened a terminal stream, the other end of it (the daemon's
+/// door, in the network helper). The transport only moves bytes between the two; what is said on
+/// the stream, and whether the peer may say it, is decided on the other side.
+pub type TerminalConnector =
+    Arc<dyn Fn(&str) -> io::Result<std::os::unix::net::UnixStream> + Send + Sync>;
 /// Frames waiting between the QUIC readers and the bridge. Full means the readers stop reading,
 /// and QUIC flow control slows the sender.
 const READ_AHEAD: usize = 16;
@@ -41,6 +51,8 @@ pub struct IrohConfig {
     pub port: Option<u16>,
     /// Cost control for handshakes from strangers (#239).
     pub limits: AcceptLimits,
+    /// Where terminals that peers watch are served. `None`: the terminal protocol is not offered.
+    pub terminals: Option<TerminalConnector>,
 }
 
 /// The live allow list. Removing a key closes nothing by itself; [`IrohTransport::revoke`] does.
@@ -102,7 +114,11 @@ pub struct IrohTransport {
     addresses: std::sync::Mutex<HashMap<EndpointId, Vec<SocketAddr>>>,
     /// Relays a peer told us it uses, besides the ones this machine is configured with.
     peer_relays: std::sync::Mutex<HashMap<EndpointId, Vec<RelayUrl>>>,
+    /// Connections peers hold open for terminals, to close them when a peer is revoked.
+    terminal_conns: TerminalConns,
 }
+
+type TerminalConns = Arc<std::sync::Mutex<HashMap<EndpointId, Vec<Connection>>>>;
 
 #[derive(Clone)]
 struct Control {
@@ -127,6 +143,98 @@ impl ProtocolHandler for Control {
         );
         read_frames(conn, id, self.shared.inbound.clone()).await;
         Ok(())
+    }
+}
+
+/// The terminal protocol: a peer opens one bidirectional stream per terminal, and this side joins
+/// it to the daemon. Only listed machines: a guest let in so it can ask to join a network is not
+/// one of them.
+#[derive(Clone)]
+struct Terminals {
+    allowed: Allowed,
+    connector: TerminalConnector,
+    conns: TerminalConns,
+}
+
+impl std::fmt::Debug for Terminals {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Terminals")
+    }
+}
+
+impl ProtocolHandler for Terminals {
+    async fn accept(&self, conn: Connection) -> Result<(), AcceptError> {
+        let id = conn.remote_id();
+        let listed = self
+            .allowed
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains(&id);
+        if !listed {
+            conn.close(7u32.into(), b"not authorised");
+            return Ok(());
+        }
+        self.conns
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .entry(id)
+            .or_default()
+            .push(conn.clone());
+        let room = Arc::new(tokio::sync::Semaphore::new(MAX_TERMINAL_STREAMS));
+        while let Ok((send, recv)) = conn.accept_bi().await {
+            // Past the limit the stream is dropped, which resets it: the peer sees it refused.
+            let Ok(permit) = room.clone().try_acquire_owned() else {
+                continue;
+            };
+            let (peer, connector) = (id.to_string(), self.connector.clone());
+            tokio::spawn(async move {
+                pump(peer, connector, send, recv).await;
+                drop(permit);
+            });
+        }
+        if let Some(list) = self
+            .conns
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get_mut(&id)
+        {
+            list.retain(|c| c.stable_id() != conn.stable_id());
+        }
+        Ok(())
+    }
+}
+
+/// Join one terminal stream to the daemon's end, byte for byte, until either side ends.
+async fn pump(
+    peer: String,
+    connector: TerminalConnector,
+    mut send: SendStream,
+    mut recv: iroh::endpoint::RecvStream,
+) {
+    // Connecting may block briefly (a Unix socket): never on the async threads.
+    let Ok(Ok(std_stream)) = tokio::task::spawn_blocking(move || connector(&peer)).await else {
+        return;
+    };
+    if std_stream.set_nonblocking(true).is_err() {
+        return;
+    }
+    let Ok(local) = tokio::net::UnixStream::from_std(std_stream) else {
+        return;
+    };
+    let (mut from_daemon, mut to_daemon) = local.into_split();
+    let up = async {
+        let _ = tokio::io::copy(&mut recv, &mut to_daemon).await;
+        let _ = tokio::io::AsyncWriteExt::shutdown(&mut to_daemon).await;
+    };
+    let down = async {
+        let _ = tokio::io::copy(&mut from_daemon, &mut send).await;
+        let _ = send.finish();
+    };
+    // When the daemon ends the stream the peer has nothing more to say; when the peer ends it the
+    // daemon is told by the shutdown. Either way both halves are done together.
+    tokio::select! {
+        _ = up => {}
+        _ = down => {}
     }
 }
 
@@ -183,7 +291,10 @@ impl IrohTransport {
         }
         let endpoint = builder
             .secret_key(cfg.secret)
-            .alpns(vec![ALPN.to_vec()])
+            .alpns(match cfg.terminals {
+                Some(_) => vec![ALPN.to_vec(), TERMINAL_ALPN.to_vec()],
+                None => vec![ALPN.to_vec()],
+            })
             .relay_mode(mode)
             .hooks(Gate(allowed.clone(), strangers.clone(), guests.clone()))
             .bind()
@@ -194,6 +305,7 @@ impl IrohTransport {
             peers: Mutex::new(HashMap::new()),
             inbound: tx,
         });
+        let terminal_conns: TerminalConns = Arc::default();
         let limiter = std::sync::Mutex::new(Limiter::new(cfg.limits, std::time::Instant::now()));
         let router = Router::builder(endpoint.clone())
             .incoming_filter(Arc::new(move |incoming| {
@@ -220,8 +332,19 @@ impl IrohTransport {
                 Control {
                     shared: shared.clone(),
                 },
-            )
-            .spawn();
+            );
+        let router = match cfg.terminals.clone() {
+            Some(connector) => router.accept(
+                TERMINAL_ALPN,
+                Terminals {
+                    allowed: allowed.clone(),
+                    connector,
+                    conns: terminal_conns.clone(),
+                },
+            ),
+            None => router,
+        }
+        .spawn();
         Ok(Self {
             endpoint,
             _router: router,
@@ -233,6 +356,7 @@ impl IrohTransport {
             relays: cfg.relays,
             addresses: std::sync::Mutex::new(cfg.addresses),
             peer_relays: std::sync::Mutex::new(HashMap::new()),
+            terminal_conns,
         })
     }
 
@@ -300,6 +424,16 @@ impl IrohTransport {
             .remove(&id);
         if let Some(peer) = self.shared.peers.lock().await.remove(&id) {
             peer.conn.close(7u32.into(), b"revoked");
+        }
+        // Its terminals go with it.
+        let open = self
+            .terminal_conns
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&id)
+            .unwrap_or_default();
+        for conn in open {
+            conn.close(7u32.into(), b"revoked");
         }
     }
 

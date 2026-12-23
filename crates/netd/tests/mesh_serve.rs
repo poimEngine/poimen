@@ -33,6 +33,7 @@ impl Client {
             addresses: HashMap::from([(id, addrs.to_vec())]),
             port: None,
             limits: Default::default(),
+            terminals: None,
         };
         let (net, inbox) = Net::start_with(
             move || async move { IrohTransport::bind(cfg).await },
@@ -127,6 +128,7 @@ fn a_granted_peer_reads_over_quic_and_loses_access_when_revoked() {
             addresses: vec![],
             port: None,
             announce_secs: None,
+            door: None,
         },
         Some(serve),
         None,
@@ -216,6 +218,7 @@ fn a_machine_outside_the_list_gets_no_answer() {
             addresses: vec![],
             port: None,
             announce_secs: None,
+            door: None,
         },
         Some(serve),
         None,

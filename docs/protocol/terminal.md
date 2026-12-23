@@ -42,4 +42,13 @@ The grant is stored apart from the resource grant (`peer_terminals`: peer, works
 - The first bytes sent are the recent output the holder keeps, so the watcher starts from where the terminal is. When the program ends the stream closes with `exited`.
 - A peer holds at most four terminals open (`too_many`).
 
-Not done yet: carrying the stream over iroh (the helper does not open the door yet), the client side, and the TUI.
+## Over iroh (the network helper)
+
+`poimen-net` offers the protocol `poimen/terminal/v1` on its own QUIC connections, next to the control one, only when the daemon gave it a door. A peer opens one bidirectional stream per terminal; the helper joins it byte for byte to a new connection to the daemon's door (`{token, peer}` first, with the peer id the transport authenticated), and the daemon's host does the rest. The helper checks nothing about what is said.
+
+- Only listed machines: a guest that is let in while a pairing is open, so it can ask to join, is not one of them and gets its connection closed.
+- A connection may hold 8 streams at once; a ninth is reset. The daemon limits a peer to 4 terminals across all its connections.
+- Revoking a machine (it has no read grant and no terminal grant left) closes its terminal connections at once, with the streams on them.
+- Without a door the protocol is not offered at all.
+
+Not done yet: the client side (opening a terminal on another machine from this one), the TUI, and SSH over iroh.

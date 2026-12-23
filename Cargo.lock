@@ -2763,6 +2763,7 @@ dependencies = [
 name = "poimen-netd"
 version = "0.0.0"
 dependencies = [
+ "iroh",
  "poimen-daemon",
  "poimen-domain",
  "poimen-local",
@@ -2771,6 +2772,7 @@ dependencies = [
  "poimen-sdk",
  "serde",
  "serde_json",
+ "tokio",
 ]
 
 [[package]]
