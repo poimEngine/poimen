@@ -286,8 +286,10 @@ poimen mesh join poimen-invite-1:... [--wait 30]
 
 poimen mesh members                           # red, rol, época y miembros
 poimen mesh remove <id>                       # solo la autoridad: baja definitiva
+poimen mesh fleet [--json]                    # los otros equipos: estado, ruta, latencia y carga
 ```
 
+- `mesh fleet` muestra una línea por equipo: huella (los 12 primeros caracteres del id), estado, `VIA` (`direct` si se hablan de equipo a equipo, `relay` si pasan por un relay), latencia, edad de la última señal, sesiones abiertas y memoria libre/total. Cada equipo manda una señal de vida cada 15 segundos con esas cifras y nada más (nunca salida de terminales ni nombres de archivos). Estado `online` mientras llegue señal; `unknown` desde 75 segundos sin señal; `offline` desde 300. Un equipo que calla conserva su última muestra y su edad, y una sola fila por equipo aunque se vaya y vuelva. `--json` da un objeto por línea con el id completo.
 - La invitación es de un solo uso, vale 15 minutos y está hecha para el id que le diste: otro equipo no puede usarla. La autoridad solo guarda un resumen del secreto.
 - Ser miembro admite al equipo a conectar. Lo que puede **ver** lo siguen decidiendo las concesiones de `poimen mesh grant`.
 - La lista de miembros va firmada por la autoridad y con una época que solo sube. Los equipos se la pasan entre sí; un equipo da de baja a quien la lista da de baja aunque la autoridad esté apagada, y rechaza listas viejas, falsas o que devuelvan a alguien dado de baja. Un equipo dado de baja no vuelve: necesita una clave nueva.
@@ -657,13 +659,14 @@ chmod 600 ~/.config/poimen/config.toml ~/.config/poimen/init.lua 2>/dev/null || 
 | 2026-12-19 | Base completa hasta `b012d8f` (PR #82–#112; `poimen-lowmem` PR #1; `poimen-bench` PR #1) | Primera edición integral del manual vivo: TUI multi-pane + `mem:`, configuración TOML+Lua y `config check`/`explain`, CLI de sesiones, topología `POIMEN_*`, CLI JSON `workspace`/`tab`/`pane`/`agent`, bus durable y `waits`, `lowmem`/cgroup v2/`poimen-bench` y solución de problemas. |
 | 2026-12-22 | Issues #212 y #213 | `:rename` y `poimen workspace\|tab\|pane rename` con nombres persistentes (`SetLabel`/`ListLabels`), y marcas ASCII de agente o proceso en cada terminal. |
 | 2026-12-23 | Issue #295 (PR #301) | El historial guardado en disco bajo presión de memoria se restaura aunque la terminal haya cambiado de ancho: se rellena o se recorta cada línea sin reflujo, y un carácter ancho cortado se descarta. |
+| 2026-12-23 | Issue #331 (lectura de Git en el daemon) | La lista y el diff de Git Changes los lee el daemon, con límite de tiempo y sin seguir enlaces. Las teclas y la pantalla no cambian. `s`, `u` y `:commit` siguen ejecutándose desde la TUI. |
+| 2026-12-23 | Issue #331 (escritura de Git en el daemon) | `s`, `u` y `:commit` los ejecuta el daemon. Si el índice cambió fuera de la vista, no se toca nada y la lista se actualiza. `:commit` ya no bloquea la pantalla mientras corren los hooks. |
 | 2026-12-23 | Issue #302 (PR #303) | Si `poimen spawn`, `:spawn`, un patrón o MCP fallan antes de arrancar, se retiran el worktree y la rama recién creados, salvo que contengan trabajo (Git se niega y quedan conservados, con aviso). La pestaña vacía no se cierra sola. |
 | 2026-12-23 | Issue #238 (PR #309) | Nuevo crate interno `poimen-net` (puente asíncrono aislado para el transporte entre equipos). Sin efecto para el usuario: la característica `net` del daemon está apagada por defecto y no hay red ni tokio en el binario habitual. |
 | 2026-12-23 | Issue #238 (arranque desde la configuración) | Sección `[mesh]` (apagada por defecto, solo ámbito de usuario), `poimen mesh id` y arranque opcional del enlace entre equipos con iroh en binarios compilados con `--features iroh`. |
 | 2026-12-23 | Issue #157 (acceso de pares) | `poimen mesh grant`, `mesh grants` y `mesh revoke`: qué puede observar cada equipo remoto, por workspace y tipo de recurso, con efecto en su siguiente lectura. Solo el operador, nunca un agente. Conceder admite al equipo en vivo; retirar la última concesión cierra su conexión. |
 | 2026-12-23 | Issue #241 (red de equipos) | `poimen mesh create`, `invite`, `join`, `remove` y `members`: una red con una autoridad, invitaciones de un solo uso ligadas a un equipo y una lista firmada con época que los equipos se pasan entre sí. |
-| 2026-12-23 | Issue #331 (lectura de Git en el daemon) | La lista y el diff de Git Changes los lee el daemon, con límite de tiempo y sin seguir enlaces. Las teclas y la pantalla no cambian. `s`, `u` y `:commit` siguen ejecutándose desde la TUI. |
-| 2026-12-23 | Issue #331 (escritura de Git en el daemon) | `s`, `u` y `:commit` los ejecuta el daemon. Si el índice cambió fuera de la vista, no se toca nada y la lista se actualiza. `:commit` ya no bloquea la pantalla mientras corren los hooks. |
+| 2026-12-23 | Issue #158 (flota y señal) | `poimen mesh fleet [--json]`: presencia de los otros equipos de la red (`online`, `unknown` a los 75 s, `offline` a los 300 s), ruta (`direct` o `relay`), latencia, edad de la última señal y carga (sesiones y memoria), con una señal de vida cada 15 s que no lleva contenido. |
 | 2026-12-23 | Issue #240 (relay) | Política de relay: sin relay por defecto, aviso si se usa el público de n0, guía `relay.md` para montar uno propio con lista de equipos, y anuncio de ruta entre miembros para encontrar a un equipo que cambia de relay. |
 
 ## Consultar la política de recursos

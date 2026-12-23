@@ -162,9 +162,12 @@ impl Mesh {
     }
 }
 
+/// A heartbeat every quarter of `every` (15 s by default) and the membership list every `every`
+/// (60 s). The first round comes soon after start-up.
 fn announce_loop(network: &Network, stop: &AtomicBool, every: Duration) {
-    // A first round soon after start-up, then one every `every`.
-    let mut wait = Duration::from_secs(3).min(every);
+    let beat = (every / 4).max(Duration::from_secs(1));
+    let mut wait = Duration::from_secs(3).min(beat);
+    let mut round: u32 = 0;
     while !stop.load(Ordering::Relaxed) {
         let until = std::time::Instant::now() + wait;
         while std::time::Instant::now() < until {
@@ -173,8 +176,12 @@ fn announce_loop(network: &Network, stop: &AtomicBool, every: Duration) {
             }
             thread::sleep(Duration::from_millis(100));
         }
-        network.announce();
-        wait = every;
+        network.heartbeat();
+        if round.is_multiple_of(4) {
+            network.announce();
+        }
+        round = round.wrapping_add(1);
+        wait = beat;
     }
 }
 
@@ -249,6 +256,7 @@ impl Peers {
                     | PeerMessage::Joined { .. }
                     | PeerMessage::Membership { .. }
                     | PeerMessage::Route { .. }
+                    | PeerMessage::Signal { .. }
             )
         {
             return network.handle(&frame.peer, message);
@@ -352,7 +360,8 @@ impl Peers {
             | PeerMessage::Join { .. }
             | PeerMessage::Joined { .. }
             | PeerMessage::Membership { .. }
-            | PeerMessage::Route { .. } => None,
+            | PeerMessage::Route { .. }
+            | PeerMessage::Signal { .. } => None,
         }
     }
 }

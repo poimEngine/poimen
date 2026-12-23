@@ -310,6 +310,19 @@ fn serve_inner(
                 eprintln!("poimen network link on, peer id {}", mesh.id());
                 let _ = shared.link.set(mesh.handle());
                 if let Some(network) = network {
+                    // What a heartbeat tells the others: how many sessions and how much memory.
+                    let weak = Arc::downgrade(&shared);
+                    network.set_sample(Box::new(move || {
+                        let sessions = weak
+                            .upgrade()
+                            .map_or(0, |s| lock(&s.registry).sessions.len() as u32);
+                        let (total, available) = host_memory_mib();
+                        crate::network::Metrics {
+                            sessions,
+                            mem_total_mib: total,
+                            mem_available_mib: available,
+                        }
+                    }));
                     let listen = mesh.local_addrs().iter().map(|a| a.to_string()).collect();
                     network.attach(mesh.handle(), listen);
                     let _ = shared.network.set(network);
@@ -588,6 +601,7 @@ fn handle_client(shared: Arc<Shared>, mut conn: UnixStream, client_id: ClientId)
             } => handle_mesh(&shared, MeshCall::Join(invitation, wait_ms)),
             RequestBody::MeshRemove { member } => handle_mesh(&shared, MeshCall::Remove(member)),
             RequestBody::MeshStatus => handle_mesh(&shared, MeshCall::Status),
+            RequestBody::MeshFleet => handle_mesh_fleet(&shared),
             RequestBody::GrantAccess {
                 session,
                 actor,
@@ -1351,6 +1365,48 @@ fn handle_mesh(shared: &Shared, call: MeshCall) -> ResponseBody {
     }
 }
 
+#[cfg(feature = "iroh")]
+fn handle_mesh_fleet(shared: &Shared) -> ResponseBody {
+    let Some(network) = shared.network.get() else {
+        return err(
+            ErrorCode::InvalidState,
+            "the network link is off: set [mesh] enabled = true and restart the daemon",
+        );
+    };
+    let rows = network
+        .fleet()
+        .into_iter()
+        .map(|row| {
+            let path = network.path(&row.id);
+            poimen_protocol::FleetRowInfo {
+                transport: path.map(|p| {
+                    match p.kind {
+                        crate::net::PathKind::Direct => "direct",
+                        crate::net::PathKind::Relay => "relay",
+                    }
+                    .to_string()
+                }),
+                rtt_ms: path.map(|p| p.rtt.as_millis() as u64),
+                age_secs: row.age.map(|a| a.as_secs()),
+                sessions: row.metrics.map(|m| m.sessions),
+                mem_total_mib: row.metrics.map(|m| m.mem_total_mib),
+                mem_available_mib: row.metrics.map(|m| m.mem_available_mib),
+                state: row.presence.to_string(),
+                id: row.id,
+            }
+        })
+        .collect();
+    ResponseBody::MeshFleet { rows }
+}
+
+#[cfg(not(feature = "iroh"))]
+fn handle_mesh_fleet(_shared: &Shared) -> ResponseBody {
+    err(
+        ErrorCode::InvalidState,
+        "this build has no network support (build with --features iroh)",
+    )
+}
+
 #[cfg(not(feature = "iroh"))]
 fn handle_mesh(_shared: &Shared, _call: MeshCall) -> ResponseBody {
     err(
@@ -1438,6 +1494,22 @@ fn handle_peer_revoke(shared: &Shared, peer: &str, workspace: Option<&str>) -> R
             format!("cannot revoke peer access: {e}"),
         ),
     }
+}
+
+/// (total, available) memory of the machine in MiB, from `/proc/meminfo`; zeros where it cannot be read.
+#[cfg(feature = "iroh")]
+fn host_memory_mib() -> (u64, u64) {
+    let Ok(text) = std::fs::read_to_string("/proc/meminfo") else {
+        return (0, 0);
+    };
+    let kib = |key: &str| {
+        text.lines()
+            .find_map(|l| l.strip_prefix(key))
+            .and_then(|v| v.split_whitespace().next())
+            .and_then(|v| v.parse::<u64>().ok())
+            .unwrap_or(0)
+    };
+    (kib("MemTotal:") / 1024, kib("MemAvailable:") / 1024)
 }
 
 fn handle_list_access(shared: &Shared, session: SessionId) -> ResponseBody {
@@ -1849,6 +1921,7 @@ fn allowed_for_pane(
         | RequestBody::MeshJoin { .. }
         | RequestBody::MeshRemove { .. }
         | RequestBody::MeshStatus
+        | RequestBody::MeshFleet
         | RequestBody::SetLabel { .. }
         | RequestBody::CreateWorkspace => false,
         // Handshake and authenticated coordination have separate checks.

@@ -57,3 +57,7 @@ Catching up and removal notices:
 - Before the authority closes a removed machine's connection it sends it the new list, so the machine learns why. A machine that hears it was removed keeps that list (role `removed`), closes every network connection, admits nobody and passes nothing on; it can then create or join another network with a new invitation.
 
 Limit today: a removed machine that was offline when it was removed learns it the next time it announces to a machine that still talks to it; the authority no longer admits it, so in practice it learns from a member that still has a path to it. Handing the authority over has no command yet.
+
+## Presence and signal (#158)
+
+Every member sends the others a `signal` every 15 seconds (a quarter of the announcement period): sessions open, memory total and available, and nothing else: no terminal output, no file names. A machine believes a signal only from a current member and keeps the last one with the time it arrived. Presence is read from the age of that sample: `online` below 75 seconds, `unknown` from 75, `offline` from 300 (A25). A machine keeps its last valid sample and its age after it goes quiet, there is one row per machine however often it goes and comes back, and a machine never heard from is `unknown` with no figures. How a member is reached comes from the link, not from what the member says: `Net::path` reports whether the selected path is direct or through a relay and its round-trip time. `poimen mesh fleet` shows it.
