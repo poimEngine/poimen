@@ -33,8 +33,8 @@ pub(crate) mod attempts;
 mod effects;
 pub(crate) mod evidence;
 pub use effects::{Receipt, ResourceCommand};
-mod git_commits;
 mod journal;
+pub(crate) mod ledger;
 mod lifecycle;
 pub(crate) mod patterns;
 pub mod peers;
@@ -203,7 +203,7 @@ impl Store {
             }
         }
         conn.execute_batch(peers::SCHEMA).map_err(db_err)?;
-        conn.execute_batch(git_commits::SCHEMA).map_err(db_err)?;
+        conn.execute_batch(ledger::SCHEMA).map_err(db_err)?;
         conn.execute_batch(pulls::SCHEMA).map_err(db_err)?;
         conn.install_journal().map_err(db_err)?;
         conn.execute_batch("PRAGMA user_version=1; COMMIT;")

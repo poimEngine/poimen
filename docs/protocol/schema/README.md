@@ -38,7 +38,10 @@ Each request has a numeric correlation `id`, an absolute `deadline_ms` and an `o
 | `git_commit` | Operator. Worktree ID, `version`, UUIDv7 `request_id`, message (up to 16 KiB) and `env`. Answers once Git starts. | `git_commit` with phase `running` |
 | `git_commit_status` | Operator. `request_id` and `wait_ms` from 0 to 15,000. | `git_commit` with the current phase |
 | `git_commit_cancel` | Operator. `request_id`. Ask for the status to learn how it ended. | `git_commit` |
-| `pull_prepare` | Operator. Worktree ID, optional `remote` and `base`, and `env`. Sends nothing to the provider's repository. | `pull_draft` with the commits, the text, the open pull request if there is one, and a `version` of all of it |
+| `pull_prepare` | Operator. Worktree ID, optional `remote`, `base`, `title` and `description`, and `env`. Sends nothing to the provider's repository. | `pull_draft` with the commits, the text, the open pull request if there is one, and a `version` of all of it |
+| `pull_publish` | Operator. The draft's worktree ID, `version`, remote, base, title and description, a UUIDv7 `request_id`, `draft` and `env`. Answers once the work starts. | `pull_publication` with phase `running` |
+| `pull_publish_status` | Operator. `request_id` and `wait_ms` from 0 to 15,000. | `pull_publication` with the current phase |
+| `pull_publish_cancel` | Operator. `request_id`. Ask for the status to learn how it ended. | `pull_publication` |
 | `pull_propose` | Worktree ID, title and description. A managed agent can call it for its own worktree. Replaces the branch's previous proposal. | `pull_proposed` |
 | `pull_links` | Operator. Worktree ID and optional web addresses to `add` and `remove`. | `pull_links` with the pull requests and issues linked to the branch |
 
@@ -61,6 +64,8 @@ Hooks and signing run in the daemon's environment. `env` can replace only `PATH`
 The daemon asks GitHub through the user's `gh` and never reads or stores a token. `env` can set only `PATH`, `SSH_AUTH_SOCK`, `GH_CONFIG_DIR` and `DBUS_SESSION_BUS_ADDRESS`. Token variables that the daemon inherited are dropped. The remote's address is reduced to its host and repository, so credentials written in it are never shown. A draft lists the 30 newest commits and counts all of them, compared with the base as last fetched.
 
 A title is one line of up to 256 characters and a description takes up to 16 KiB. Proposals and links belong to the branch of a repository, are stored in `state.db` and survive the worktree. The daemon keeps the last 1024 proposals and up to 32 links per branch.
+
+`pull_publish` prepares the draft again and answers `conflict` if its `version` is no longer the same. Then it pushes that exact commit to the branch, never by force and without tags or submodules, and looks for an open pull request before creating one. An existing one keeps its title and description. One publication runs at a time per branch (`already_running`). It ends as `published`, `failed`, `cancelled` or `unknown`. A cancelled or failed one may have pushed the branch. `unknown` means that the answer was lost, for example by a daemon restart: prepare a new draft, whose `existing` tells whether the pull request is there. `request_id` works as in a commit. The push stops after 10 minutes. Git and SSH cannot ask for a password.
 
 Errors say what is missing: `gh_missing`, `gh_signed_out`, `gh_forbidden`, `gh_failed`, `no_branch`, `no_remote`, `unsupported_remote`, `branch_is_base`, `base_unknown`, `nothing_to_publish`, `invalid_text` and `invalid_link`.
 

@@ -1,8 +1,8 @@
 //! Pull requests through the daemon. Worktree IDs come from `git::open`.
 use crate::{ControlClient, ControlError, control::Uuid};
 pub use poimen_protocol::v2::pulls::{
-    MAX_PULL_DESCRIPTION, MAX_PULL_TITLE, PULL_ENV, PullCommit, PullDraft, RepoLink, RepoLinkKind,
-    RepoProvider,
+    MAX_PULL_DESCRIPTION, MAX_PULL_TITLE, PULL_ENV, PullCommit, PullDraft, PullPublication,
+    PullPublicationPhase, RepoLink, RepoLinkKind, RepoProvider,
 };
 use poimen_protocol::v2::{Operation, Reply};
 use std::time::Instant;
@@ -15,21 +15,31 @@ pub fn pull_env() -> std::collections::BTreeMap<String, String> {
         .collect()
 }
 
+/// Choices for a draft. What is left out is suggested by the daemon.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Wanted<'a> {
+    pub remote: Option<&'a str>,
+    pub base: Option<&'a str>,
+    pub title: Option<&'a str>,
+    pub description: Option<&'a str>,
+}
+
 /// What publishing the current branch would send. Asks the provider, so allow
 /// it several seconds.
 pub fn prepare(
     client: &mut ControlClient,
     workspace: &str,
     worktree: Uuid,
-    remote: Option<&str>,
-    base: Option<&str>,
+    wanted: Wanted,
     deadline: Instant,
 ) -> Result<PullDraft, ControlError> {
     let operation = Operation::PullPrepare {
         workspace: workspace.into(),
         worktree,
-        remote: remote.map(Into::into),
-        base: base.map(Into::into),
+        remote: wanted.remote.map(Into::into),
+        base: wanted.base.map(Into::into),
+        title: wanted.title.map(Into::into),
+        description: wanted.description.map(Into::into),
         env: pull_env(),
     };
     match client.call_until(operation, deadline)? {
@@ -75,6 +85,43 @@ pub fn links(
     };
     match client.call_until(operation, deadline)? {
         Reply::PullLinks { links, .. } => Ok(links),
+        _ => Err(ControlError::InvalidReply),
+    }
+}
+
+/// Publish exactly `draft`. `conflict` means that something changed since it
+/// was read. Follow the work with `publication`, using the same `request_id`.
+pub fn publish(
+    client: &mut ControlClient,
+    workspace: &str,
+    draft: &PullDraft,
+    unfinished: bool,
+    request_id: Uuid,
+    deadline: Instant,
+) -> Result<PullPublication, ControlError> {
+    let operation = Operation::PullPublish {
+        workspace: workspace.into(),
+        worktree: draft.worktree,
+        version: draft.version.clone(),
+        request_id,
+        remote: draft.remote.clone(),
+        base: draft.base.clone(),
+        title: draft.title.clone(),
+        description: draft.description.clone(),
+        draft: unfinished,
+        env: pull_env(),
+    };
+    publication(client, operation, deadline)
+}
+
+/// Send `pull_publish`, `pull_publish_status` or `pull_publish_cancel`.
+pub fn publication(
+    client: &mut ControlClient,
+    operation: Operation,
+    deadline: Instant,
+) -> Result<PullPublication, ControlError> {
+    match client.call_until(operation, deadline)? {
+        Reply::PullPublication { publication } => Ok(publication),
         _ => Err(ControlError::InvalidReply),
     }
 }

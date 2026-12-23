@@ -8,17 +8,8 @@ use std::sync::Arc;
 
 /// The end of the output. A failing hook explains itself in its last lines.
 const OUTPUT_BYTES: usize = 8 * 1024;
-const MAX_COMMITS: usize = 4;
-const KEPT_COMMITS: usize = 64;
 const COMMIT_TIME: Duration = Duration::from_secs(600);
 const MAX_ENV: usize = 16 * 1024;
-
-pub(super) struct Job {
-    principal: String,
-    workspace: String,
-    stop: Arc<AtomicBool>,
-    state: GitCommitState,
-}
 
 /// Exclusive use of one worktree for as long as this value lives.
 pub(crate) struct Writing {
@@ -61,14 +52,14 @@ impl Commit {
 }
 
 #[derive(Default)]
-struct Tail(VecDeque<u8>);
+pub(super) struct Tail(VecDeque<u8>);
 impl Tail {
-    fn push(&mut self, bytes: &[u8]) {
+    pub(super) fn push(&mut self, bytes: &[u8]) {
         self.0.extend(bytes);
         let extra = self.0.len().saturating_sub(OUTPUT_BYTES);
         self.0.drain(..extra);
     }
-    fn text(self) -> String {
+    pub(super) fn text(self) -> String {
         let bytes: Vec<u8> = self.0.into();
         let text = String::from_utf8_lossy(&bytes);
         let lines: Vec<String> = text.trim().lines().map(printable).collect();
@@ -206,52 +197,15 @@ fn commit(worktree: &Path, commit: &Commit, stop: &AtomicBool) -> GitCommitState
 }
 
 impl Service {
-    /// Reserve a place for this commit before anything durable is written.
-    pub(crate) fn admit(&self, principal: &str, workspace: &str, request: Uuid) -> Outcome<()> {
-        let mut jobs = lock(&self.jobs);
-        // The same ID can arrive at once for two worktrees.
-        if jobs.contains_key(&request) {
-            return Err("idempotency_conflict");
-        }
-        let running = |j: &Job| j.state.phase == GitCommitPhase::Running;
-        if jobs.values().filter(|j| running(j)).count() >= MAX_COMMITS {
-            return Err("resource_capacity");
-        }
-        while jobs.len() >= KEPT_COMMITS {
-            let old = jobs.iter().find(|(_, j)| !running(j)).map(|(id, _)| *id);
-            jobs.remove(&old.ok_or("resource_capacity")?);
-        }
-        let job = Job {
-            principal: principal.into(),
-            workspace: workspace.into(),
-            stop: Arc::default(),
-            state: GitCommitState {
-                request_id: request,
-                phase: GitCommitPhase::Running,
-                commit: None,
-                output: None,
-            },
-        };
-        jobs.insert(request, job);
-        Ok(())
-    }
-
-    pub(crate) fn forget(&self, request: Uuid) {
-        lock(&self.jobs).remove(&request);
-    }
-
     /// `record` must be durable before anyone can see the commit as finished.
     pub(crate) fn start(
         &self,
         writing: Writing,
         worktree: PathBuf,
         asked: Commit,
+        stop: Arc<AtomicBool>,
         record: impl FnOnce(&GitCommitState) + Send + 'static,
     ) -> io::Result<()> {
-        let stop = lock(&self.jobs)
-            .get(&asked.request)
-            .map(|j| Arc::clone(&j.stop))
-            .unwrap_or_default();
         std::thread::Builder::new()
             .name("git-commit".into())
             .spawn(move || {
@@ -260,45 +214,8 @@ impl Service {
                 // A client that sees the end can write again at once.
                 let service = Arc::clone(&writing.service);
                 drop(writing);
-                if let Some(job) = lock(&service.jobs).get_mut(&asked.request) {
-                    job.state = state;
-                }
-                service.ended.notify_all();
+                service.commits.finish(asked.request, state);
             })
             .map(|_| ())
-    }
-
-    /// The commit as this daemon knows it, after waiting for its end.
-    pub(crate) fn follow(
-        &self,
-        principal: &str,
-        workspace: &str,
-        request: Uuid,
-        until: Instant,
-        gone: &dyn Fn() -> bool,
-    ) -> Option<GitCommitState> {
-        let mut jobs = lock(&self.jobs);
-        loop {
-            let job = jobs
-                .get(&request)
-                .filter(|j| j.principal == principal && j.workspace == workspace)?;
-            let left = until.saturating_duration_since(Instant::now());
-            if job.state.phase != GitCommitPhase::Running || left.is_zero() || gone() {
-                return Some(job.state.clone());
-            }
-            (jobs, _) = self
-                .ended
-                .wait_timeout(jobs, left.min(Duration::from_millis(100)))
-                .unwrap_or_else(|e| e.into_inner());
-        }
-    }
-
-    pub(crate) fn cancel(&self, principal: &str, workspace: &str, request: Uuid) {
-        if let Some(job) = lock(&self.jobs)
-            .get(&request)
-            .filter(|j| j.principal == principal && j.workspace == workspace)
-        {
-            job.stop.store(true, Ordering::SeqCst);
-        }
     }
 }

@@ -17,7 +17,16 @@ case "$(cat "$HOME/gh.mode" 2>/dev/null)" in
   broken) echo 'dial tcp: no route' >&2; exit 1 ;;
   hung) exec sleep 60 ;;
 esac
+opened='[{"number":9,"head":{"ref":"feat/new-parser"}}]'
 case "$*" in
+  *POST*)
+    cat > "$HOME/gh.body"
+    case "$(cat "$HOME/gh.post" 2>/dev/null)" in
+      refused) say '422 Unprocessable' '{"message":"Validation Failed","errors":[{"message":"base is protected"}]}'; exit 1 ;;
+      nothing) exit 1 ;;
+      lost) printf '%s' "$opened" > "$HOME/gh.pulls"; exit 1 ;;
+      *) printf '%s' "$opened" > "$HOME/gh.pulls"; say '201 Created' '{"number":9}' ;;
+    esac ;;
   *pulls*) say '200 OK' "$(cat "$HOME/gh.pulls" 2>/dev/null || echo '[]')" ;;
   *repos/old/name*) say '200 OK' '{"full_name":"acme/tool","default_branch":"main"}' ;;
   *) say '422 Unexpected' '{}'; exit 1 ;;
@@ -169,6 +178,8 @@ fn a_hung_provider_ends_with_the_deadline_and_holds_no_git() {
                     worktree: tree,
                     remote: None,
                     base: None,
+                    title: None,
+                    description: None,
                     env: [("PATH".to_string(), path)].into(),
                 };
                 code(c.call_until(ask, soon(2500)))
@@ -236,6 +247,7 @@ fn an_agent_proposes_the_text_and_sees_nothing_else() {
             run(&["pr", "propose", "--title", "From the agent"]),
             run(&["pr", "propose", "--title", "two\nlines"]),
             run(&["pr", "show"]),
+            run(&["pr", "create"]),
             run(&["pr", "link", "https://github.com/a/b/pull/1"]),
         ];
         fs::write(root.join("temp"), said.join("---")).unwrap();
@@ -271,6 +283,7 @@ fn an_agent_proposes_the_text_and_sees_nothing_else() {
     assert!(said[1].starts_with("false"), "{said:?}");
     assert!(said[2].contains("only the operator"), "{said:?}");
     assert!(said[3].contains("only the operator"), "{said:?}");
+    assert!(said[4].contains("only the operator"), "{said:?}");
 
     let seen = draft(&lab);
     assert_eq!(seen.title, "From the agent");
@@ -282,4 +295,226 @@ fn an_agent_proposes_the_text_and_sees_nothing_else() {
         ("Mine", Some("operator"))
     );
     assert_ne!(mine.version, seen.version);
+}
+
+/// Pushes go to `remote.git` through a pretend SSH.
+fn publishing_lab() -> Lab {
+    let lab = lab();
+    let remote = lab.root.join("remote.git");
+    lab.git(&["init", "-q", "--bare", remote.to_str().unwrap()]);
+    let ssh = lab.root.join("bin/pretend-ssh");
+    let body = format!(
+        "#!/bin/sh\nfor last; do :; done\nexec \"${{last%% *}}\" '{}'\n",
+        remote.display()
+    );
+    fs::write(&ssh, body).unwrap();
+    fs::set_permissions(&ssh, fs::Permissions::from_mode(0o755)).unwrap();
+    lab.git(&["config", "core.sshCommand", ssh.to_str().unwrap()]);
+    lab.git(&["config", "ssh.variant", "simple"]);
+    lab.git(&["remote", "set-url", "origin", "git@github.com:old/name.git"]);
+    lab
+}
+fn pushed(lab: &Lab) -> String {
+    let remote = lab.root.join("remote.git");
+    lab.ask(&[
+        "--git-dir",
+        remote.to_str().unwrap(),
+        "for-each-ref",
+        "--format=%(refname) %(objectname)",
+    ])
+}
+fn topic(lab: &Lab, commit: &str) -> String {
+    format!(
+        "refs/heads/feat/new-parser {}",
+        lab.ask(&["rev-parse", commit])
+    )
+}
+fn posts(lab: &Lab) -> usize {
+    let log = fs::read_to_string(lab.root.join("gh.log")).unwrap();
+    log.lines().filter(|l| l.contains("POST")).count()
+}
+fn create(lab: &Lab, more: &[&str]) -> Output {
+    let version = |out: String| out.trim().rsplit(' ').next().unwrap().to_owned();
+    let receipt = version(ok(pr(lab, &[&["create"], more].concat())));
+    pr(lab, &[&["create", "--accept", &receipt], more].concat())
+}
+
+#[test]
+fn only_what_was_reviewed_is_published_and_only_once() {
+    let lab = publishing_lab();
+    // Neither of these was shown, so neither can travel with the branch.
+    lab.git(&["tag", "-a", "v1", "-m", "v1"]);
+    lab.git(&["config", "push.followTags", "true"]);
+    ok(pr(&lab, &["propose", "--title", "Proposed"]));
+    let seen = ok(pr(&lab, &["create", "--title", "Faster parser"]));
+    assert!(seen.contains("Faster parser") && seen.contains("Nothing was published"));
+    assert_eq!((pushed(&lab), posts(&lab)), (String::new(), 0));
+    let receipt = seen.trim().rsplit(' ').next().unwrap();
+
+    // Another text and another commit are both something else.
+    let other = pr(&lab, &["create", "--accept", receipt]);
+    assert!(refused(other).contains("something changed"));
+    lab.git(&["commit", "-q", "--allow-empty", "-m", "three"]);
+    let stale = ["create", "--title", "Faster parser", "--accept", receipt];
+    assert!(refused(pr(&lab, &stale)).contains("something changed"));
+    assert_eq!(pushed(&lab), "");
+
+    let url = "https://github.com/acme/tool/pull/9\n";
+    assert_eq!(
+        ok(create(&lab, &["--title", "Faster parser", "--draft"])),
+        url
+    );
+    assert_eq!(pushed(&lab), topic(&lab, "HEAD"));
+    let sent = fs::read_to_string(lab.root.join("gh.body")).unwrap();
+    let sent: serde_json::Value = serde_json::from_str(&sent).unwrap();
+    assert_eq!(sent["title"], "Faster parser");
+    assert_eq!(
+        (&sent["head"], &sent["base"]),
+        (&"feat/new-parser".into(), &"main".into())
+    );
+    assert_eq!(sent["draft"], true);
+    // Other users can read the arguments of a process.
+    let log = fs::read_to_string(lab.root.join("gh.log")).unwrap();
+    assert!(!log.contains("Faster"));
+    let after = draft(&lab);
+    assert_eq!(after.links.len(), 1);
+    assert_eq!(after.proposed_by, None);
+
+    // With the pull request open, publishing again only pushes.
+    lab.git(&["commit", "-q", "--allow-empty", "-m", "four"]);
+    ok(pr(&lab, &["propose", "--title", "Kept"]));
+    assert_eq!(ok(create(&lab, &[])), url);
+    assert_eq!(pushed(&lab), topic(&lab, "HEAD"));
+    assert_eq!(posts(&lab), 1);
+    assert_eq!(draft(&lab).title, "Kept");
+}
+
+#[test]
+fn a_lost_answer_and_a_refusal_are_told_apart() {
+    let lab = publishing_lab();
+    let post = |how: &str| fs::write(lab.root.join("gh.post"), how).unwrap();
+    post("refused");
+    let said = refused(create(&lab, &[]));
+    assert!(said.contains("base is protected"), "{said}");
+    post("nothing");
+    assert!(refused(create(&lab, &[])).contains("not known"));
+    post("lost");
+    assert!(ok(create(&lab, &[])).contains("/pull/9"));
+    assert_eq!(posts(&lab), 3);
+}
+
+#[test]
+fn a_push_that_would_overwrite_or_that_a_hook_refuses_changes_nothing() {
+    let lab = publishing_lab();
+    lab.git(&["push", "-q", "origin", "HEAD:refs/heads/feat/new-parser"]);
+    let theirs = pushed(&lab);
+    lab.git(&[
+        "commit",
+        "-q",
+        "--amend",
+        "--allow-empty",
+        "-m",
+        "rewritten",
+    ]);
+    // Not even when the repository asks for it.
+    lab.git(&["config", "remote.origin.push", "+refs/heads/*:refs/heads/*"]);
+    let said = refused(create(&lab, &[]));
+    assert!(
+        said.contains("rejected") || said.contains("fast-forward"),
+        "{said}"
+    );
+    assert_eq!((pushed(&lab), posts(&lab)), (theirs, 0));
+
+    lab.git(&[
+        "reset",
+        "-q",
+        "--soft",
+        "refs/remotes/origin/feat/new-parser",
+    ]);
+    lab.git(&["commit", "-q", "--allow-empty", "-m", "next"]);
+    lab.hook("pre-push", "echo 'tests are red' >&2; exit 1");
+    let said = refused(create(&lab, &[]));
+    assert!(said.contains("tests are red"), "{said}");
+    assert_eq!(posts(&lab), 0);
+}
+
+#[test]
+fn a_slow_push_can_be_cancelled_and_is_not_repeated_after_a_crash() {
+    let mut lab = publishing_lab();
+    lab.hook("pre-push", "echo x >> \"$PWD/../held\"; exec sleep 30");
+    let held = lab.root.join("held");
+    let started = |n: usize| {
+        until("the push did not start", || {
+            fs::read_to_string(&held).is_ok_and(|t| t.lines().count() == n)
+        })
+    };
+    let ask = |c: &mut poimen_sdk::ControlClient, lab: &Lab, seen: &pulls::PullDraft, request| {
+        let path = format!("{}:/usr/bin:/bin", lab.root.join("bin").display());
+        let publish = Operation::PullPublish {
+            workspace: "w1".into(),
+            worktree: seen.worktree,
+            version: seen.version.clone(),
+            request_id: request,
+            remote: seen.remote.clone(),
+            base: seen.base.clone(),
+            title: seen.title.clone(),
+            description: seen.description.clone(),
+            draft: false,
+            env: [("PATH".to_string(), path)].into(),
+        };
+        pulls::publication(c, publish, soon(8000))
+    };
+    let status = |request| Operation::PullPublishStatus {
+        workspace: "w1".into(),
+        request_id: request,
+        wait_ms: 5000,
+    };
+    let mut c = lab.client();
+    // The same operator opens it from another process, and gets the same ID.
+    lab.open(&mut c);
+    let old = draft(&lab);
+    lab.git(&["commit", "-q", "--allow-empty", "-m", "three"]);
+    // A client that skips the review is stopped by the daemon.
+    let stale = ask(&mut c, &lab, &old, Uuid::now_v7());
+    assert_eq!(code(stale), "conflict");
+    let seen = draft(&lab);
+    let first = Uuid::now_v7();
+    let state = ask(&mut c, &lab, &seen, first).unwrap();
+    assert_eq!(state.phase, pulls::PullPublicationPhase::Running);
+    started(1);
+    assert_eq!(ask(&mut c, &lab, &seen, first).unwrap(), state);
+    let second = ask(&mut c, &lab, &seen, Uuid::now_v7());
+    assert_eq!(code(second), "already_running");
+    // The worktree stays usable in the meantime.
+    let tree = seen.worktree;
+    poimen_sdk::git::status(&mut c, "w1", tree, soon(1000)).unwrap();
+    let cancel = Operation::PullPublishCancel {
+        workspace: "w1".into(),
+        request_id: first,
+    };
+    pulls::publication(&mut c, cancel, soon(5000)).unwrap();
+    let state = pulls::publication(&mut c, status(first), soon(8000)).unwrap();
+    assert_eq!(state.phase, pulls::PullPublicationPhase::Cancelled);
+
+    let lost = Uuid::now_v7();
+    ask(&mut c, &lab, &seen, lost).unwrap();
+    started(2);
+    lab.child.kill().unwrap();
+    lab.child.wait().unwrap();
+    lab.child = Lab::daemon(&lab.root);
+    until("daemon did not return", || {
+        poimen_sdk::ControlClient::connect_until(&lab.socket(), soon(500)).is_ok()
+    });
+    let mut c = lab.client();
+    let again = ask(&mut c, &lab, &seen, lost).unwrap();
+    assert_eq!(again.phase, pulls::PullPublicationPhase::Unknown);
+    assert_eq!(
+        (
+            fs::read_to_string(&held).unwrap().lines().count(),
+            posts(&lab)
+        ),
+        (2, 0)
+    );
+    fs::remove_file(lab.repo.join(".git/hooks/pre-push")).unwrap();
+    assert!(ok(create(&lab, &[])).contains("/pull/9"));
 }

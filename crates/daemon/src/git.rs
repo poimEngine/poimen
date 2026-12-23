@@ -2,7 +2,8 @@
 //! worktrees by an ID bound to that caller, so later requests carry no root.
 //! IDs live in memory: after a restart the client opens the directory again.
 use poimen_local::command::{run_fed, run_piped};
-use poimen_protocol::v2::git::{GitEntry, GitPath, GitSection, GitWorktree};
+use poimen_protocol::v2::git::{GitCommitState, GitEntry, GitPath, GitSection, GitWorktree};
+use poimen_protocol::v2::pulls::PullPublication;
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsStr;
@@ -18,10 +19,11 @@ use std::time::{Duration, Instant};
 use uuid::Uuid;
 
 mod files;
+mod jobs;
 mod pulls;
 mod writes;
 pub(crate) use files::{Content, Found, Listing};
-pub(crate) use pulls::{Suggestion, link, text};
+pub(crate) use pulls::{Asked, Branch, Publish, Suggestion, link, text};
 pub(crate) use writes::{Changed, Commit};
 
 const BINARY_BYTES: usize = 4096;
@@ -59,8 +61,8 @@ pub(crate) struct Service {
     known: Mutex<BTreeMap<Uuid, Known>>,
     load: Mutex<Load>,
     freed: Condvar,
-    jobs: Mutex<BTreeMap<Uuid, writes::Job>>,
-    ended: Condvar,
+    pub(crate) commits: jobs::Jobs<GitCommitState>,
+    pub(crate) publications: jobs::Jobs<PullPublication>,
     // ponytail: one save at a time in the whole daemon. Lock by directory if
     // slow disks make clients wait for each other.
     saving: Mutex<()>,

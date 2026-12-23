@@ -155,7 +155,7 @@ fn serve_inner(
 ) -> io::Result<()> {
     let owned = OwnedSocket::bind(&cfg.runtime_dir, cfg.owner_uid)?;
     let store = Store::open(&cfg.runtime_dir)?;
-    store.lose_git_commits()?;
+    store.lose_jobs()?;
     let (sessions, next_id, topology, report) =
         reconcile_sessions(&cfg.runtime_dir, cfg.owner_uid, &store)?;
     let adopted_set: BTreeSet<SessionId> = report.adopted.iter().copied().collect();

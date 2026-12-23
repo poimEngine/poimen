@@ -10,7 +10,7 @@ pub use poimen_domain::{
     lifecycle::{Dependency, Node, Plan},
     resource::Resource,
 };
-use pulls::{PullDraft, RepoLink};
+use pulls::{PullDraft, PullPublication, RepoLink};
 use serde::{Deserialize, Serialize};
 pub use uuid::Uuid;
 
@@ -47,6 +47,9 @@ pub const CAPABILITIES: &[&str] = &[
     "pull_prepare",
     "pull_propose",
     "pull_links",
+    "pull_publish",
+    "pull_publish_status",
+    "pull_publish_cancel",
 ];
 pub const MAX_WAIT_MS: u32 = 15_000;
 pub const MAX_DEADLINE_MS: u64 = 60_000;
@@ -275,6 +278,11 @@ pub enum Operation {
         /// Without it, the repository's default branch.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         base: Option<String>,
+        /// Use this text instead of the suggested one.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        title: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        description: Option<String>,
         #[serde(default)]
         env: std::collections::BTreeMap<String, String>,
     },
@@ -295,6 +303,34 @@ pub enum Operation {
         add: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         remove: Option<String>,
+    },
+    /// Push the commit of a draft, never by force, and open its pull request.
+    /// If the branch already has one, only push. Everything repeats the draft,
+    /// and `version` proves that nothing changed since it was read. Answers as
+    /// soon as the work starts.
+    PullPublish {
+        workspace: String,
+        worktree: Uuid,
+        version: String,
+        request_id: Uuid,
+        remote: String,
+        base: String,
+        title: String,
+        description: String,
+        /// Open it as a draft. Ignored when it already exists.
+        #[serde(default)]
+        draft: bool,
+        #[serde(default)]
+        env: std::collections::BTreeMap<String, String>,
+    },
+    PullPublishStatus {
+        workspace: String,
+        request_id: Uuid,
+        wait_ms: u32,
+    },
+    PullPublishCancel {
+        workspace: String,
+        request_id: Uuid,
     },
 }
 
@@ -332,6 +368,9 @@ impl Operation {
             Self::PullPrepare { .. } => "pull_prepare",
             Self::PullPropose { .. } => "pull_propose",
             Self::PullLinks { .. } => "pull_links",
+            Self::PullPublish { .. } => "pull_publish",
+            Self::PullPublishStatus { .. } => "pull_publish_status",
+            Self::PullPublishCancel { .. } => "pull_publish_cancel",
         }
     }
 }
@@ -428,6 +467,9 @@ pub enum Reply {
     PullLinks {
         worktree: Uuid,
         links: Vec<RepoLink>,
+    },
+    PullPublication {
+        publication: PullPublication,
     },
     Error {
         code: String,
