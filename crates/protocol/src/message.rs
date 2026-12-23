@@ -200,6 +200,25 @@ pub enum RequestBody {
     PeerGrants {
         peer: Option<String>,
     },
+    /// Start a network with this machine as its authority. Operator only.
+    MeshCreate {
+        network_id: String,
+    },
+    /// Make a one-use invitation for the machine with this id. Authority only.
+    MeshInvite {
+        member: String,
+    },
+    /// Join a network with an invitation made for this machine; wait up to `wait_ms` for the answer.
+    MeshJoin {
+        invitation: String,
+        wait_ms: u32,
+    },
+    /// Remove a machine from the network for good. Authority only.
+    MeshRemove {
+        member: String,
+    },
+    /// The network this machine belongs to.
+    MeshStatus,
     /// Send a structured message from one agent pane to another pane (or broadcast to workspace when `to` is `None`).
     SendMessage {
         #[serde(with = "workspace_id")]
@@ -372,6 +391,16 @@ pub enum ResponseBody {
     },
     AccessList {
         grants: Vec<GrantInfo>,
+    },
+    /// Answer to the mesh requests: the network as this machine sees it. `invitation` is set by
+    /// `MeshInvite` and shown once.
+    MeshNetwork {
+        role: String,
+        network_id: Option<String>,
+        epoch: u64,
+        authority: Option<String>,
+        members: Vec<String>,
+        invitation: Option<String>,
     },
     /// Answer to the three peer access requests. `changed` counts grants written or removed.
     PeerAccess {

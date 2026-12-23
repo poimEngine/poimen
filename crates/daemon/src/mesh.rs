@@ -10,6 +10,7 @@
 //! #155); without one the answer is `not_implemented`, never an execution.
 use crate::net::iroh_transport::{self, EndpointId, IrohConfig, IrohTransport, RelayUrl};
 use crate::net::{Frame, Limits, Net};
+use crate::network::Network;
 use poimen_protocol::peer::{self, Agreement, Offer, PeerMessage, Rejection};
 use poimen_protocol::v2;
 use std::collections::{BTreeSet, HashMap};
@@ -46,7 +47,11 @@ pub struct Mesh {
 }
 
 impl Mesh {
-    pub fn start(settings: MeshSettings, serve: Option<Serve>) -> io::Result<Self> {
+    pub fn start(
+        settings: MeshSettings,
+        serve: Option<Serve>,
+        network: Option<Arc<Network>>,
+    ) -> io::Result<Self> {
         let secret = iroh_transport::load_or_create_key(&settings.key_path)?;
         let id = secret.public();
         let relays = settings
@@ -87,11 +92,11 @@ impl Mesh {
         let worker = thread::Builder::new().name("poimen-mesh".into()).spawn({
             let (net, stop) = (net.clone(), stop.clone());
             move || {
-                let mut peers = Peers::new(serve);
+                let mut peers = Peers::new(serve, network);
                 while !stop.load(Ordering::Relaxed) {
                     match inbox.recv_timeout(Duration::from_millis(200)) {
                         Ok(Some(frame)) => {
-                            if let Some(reply) = peers.handle(frame) {
+                            for reply in peers.handle_all(frame) {
                                 let _ = net.send(reply);
                             }
                         }
@@ -166,6 +171,7 @@ pub fn identity(key_path: &Path) -> io::Result<String> {
 /// What each connected peer agreed to. The peer list itself is closed by the transport, so only
 /// allowed machines get here; the map is still bounded.
 struct Peers {
+    network: Option<Arc<Network>>,
     serve: Option<Serve>,
     local: Offer,
     agreed: HashMap<String, Agreement>,
@@ -174,8 +180,9 @@ struct Peers {
 const MAX_PEERS: usize = 256;
 
 impl Peers {
-    fn new(serve: Option<Serve>) -> Self {
+    fn new(serve: Option<Serve>, network: Option<Arc<Network>>) -> Self {
         Self {
+            network,
             serve,
             local: Offer::local(),
             agreed: HashMap::new(),
@@ -190,6 +197,42 @@ impl Peers {
 
     fn refuse(peer: String, rejection: Rejection) -> Option<Frame> {
         Self::reply(peer, &PeerMessage::Rejected { rejection })
+    }
+
+    /// Answer one frame, possibly with several: membership messages are handled by the network,
+    /// and a peer that has just agreed to talk is sent our newest membership list.
+    fn handle_all(&mut self, frame: Frame) -> Vec<Frame> {
+        if let Some(network) = self.network.clone()
+            && let Ok(message) = serde_json::from_slice::<PeerMessage>(&frame.payload)
+            && matches!(
+                message,
+                PeerMessage::Join { .. }
+                    | PeerMessage::Joined { .. }
+                    | PeerMessage::Membership { .. }
+            )
+        {
+            return network.handle(&frame.peer, message);
+        }
+        let peer = frame.peer.clone();
+        let greet = matches!(
+            serde_json::from_slice::<PeerMessage>(&frame.payload),
+            Ok(PeerMessage::Hello { .. })
+        );
+        let mut out: Vec<Frame> = self.handle(frame).into_iter().collect();
+        let accepted = out.iter().any(|f| {
+            matches!(
+                serde_json::from_slice::<PeerMessage>(&f.payload),
+                Ok(PeerMessage::Accepted { .. })
+            )
+        });
+        if greet
+            && accepted
+            && let Some(network) = &self.network
+            && let Some(list) = network.greeting(&peer)
+        {
+            out.push(list);
+        }
+        out
     }
 
     /// Answer one frame from `frame.peer`. `None` means nothing to send back.
@@ -265,7 +308,10 @@ impl Peers {
             // Only this machine answers; a peer cannot send us answers or verdicts.
             PeerMessage::Accepted { .. }
             | PeerMessage::Rejected { .. }
-            | PeerMessage::Response { .. } => None,
+            | PeerMessage::Response { .. }
+            | PeerMessage::Join { .. }
+            | PeerMessage::Joined { .. }
+            | PeerMessage::Membership { .. } => None,
         }
     }
 }
@@ -320,7 +366,7 @@ mod tests {
 
     #[test]
     fn nothing_runs_before_the_handshake() {
-        let mut peers = Peers::new(None);
+        let mut peers = Peers::new(None, None);
         let reply = decode(peers.handle(frame(&request(list()))));
         assert!(matches!(
             reply,
@@ -332,7 +378,7 @@ mod tests {
 
     #[test]
     fn after_the_handshake_only_agreed_operations_pass() {
-        let mut peers = Peers::new(None);
+        let mut peers = Peers::new(None, None);
         let hello = PeerMessage::Hello {
             offer: Offer::local(),
         };
@@ -367,7 +413,7 @@ mod tests {
 
     #[test]
     fn an_incompatible_peer_is_diagnosed_and_stays_without_access() {
-        let mut peers = Peers::new(None);
+        let mut peers = Peers::new(None, None);
         let offer = Offer {
             versions: vec![9],
             capabilities: vec!["apply".into()],
@@ -388,7 +434,7 @@ mod tests {
 
     #[test]
     fn garbage_and_peer_verdicts_are_handled_safely() {
-        let mut peers = Peers::new(None);
+        let mut peers = Peers::new(None, None);
         let junk = Frame {
             peer: "peer-a".into(),
             payload: b"{\"type\":\"hello\"".to_vec(),
@@ -417,13 +463,16 @@ mod tests {
 
     #[test]
     fn an_agreed_request_reaches_the_server_and_an_oversized_answer_is_replaced() {
-        let mut peers = Peers::new(Some(Box::new(|peer, _| {
-            assert_eq!(peer, "peer-a");
-            v2::Reply::Error {
-                code: "big".into(),
-                message: "x".repeat(70_000),
-            }
-        })));
+        let mut peers = Peers::new(
+            Some(Box::new(|peer, _| {
+                assert_eq!(peer, "peer-a");
+                v2::Reply::Error {
+                    code: "big".into(),
+                    message: "x".repeat(70_000),
+                }
+            })),
+            None,
+        );
         let hello = PeerMessage::Hello {
             offer: Offer::local(),
         };
@@ -438,7 +487,7 @@ mod tests {
             other => panic!("{other:?}"),
         }
         // Without a server there is nothing to run: not implemented, never an execution.
-        let mut bare = Peers::new(None);
+        let mut bare = Peers::new(None, None);
         bare.handle(frame(&hello));
         match decode(bare.handle(frame(&request(list())))) {
             PeerMessage::Response { response } => assert!(

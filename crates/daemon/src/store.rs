@@ -35,6 +35,7 @@ pub(crate) mod evidence;
 pub use effects::{Receipt, ResourceCommand};
 mod journal;
 mod lifecycle;
+mod mesh_state;
 pub(crate) mod patterns;
 pub mod peers;
 use journal::Journal;
@@ -201,6 +202,7 @@ impl Store {
             }
         }
         conn.execute_batch(peers::SCHEMA).map_err(db_err)?;
+        conn.execute_batch(mesh_state::SCHEMA).map_err(db_err)?;
         conn.install_journal().map_err(db_err)?;
         conn.execute_batch("PRAGMA user_version=1; COMMIT;")
             .map_err(db_err)

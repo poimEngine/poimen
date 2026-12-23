@@ -56,12 +56,17 @@ pub trait Transport: Send + 'static {
     fn revoke(&self, _peer: &str) -> impl Future<Output = ()> + Send {
         async {}
     }
+    /// Remember where `peer` can be reached (`host:port` addresses). Only a hint for dialing.
+    fn hint(&self, _peer: &str, _addresses: &[String]) -> impl Future<Output = ()> + Send {
+        async {}
+    }
 }
 
 /// Changes to the peer list, applied by the bridge in the order they were queued.
 enum Control {
     Allow(String),
     Revoke(String),
+    Hint(String, Vec<String>),
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -96,6 +101,8 @@ pub enum SendError {
 
 #[derive(Debug, Default)]
 struct Counters {
+    control_queued: AtomicU64,
+    control_applied: AtomicU64,
     sent: AtomicU64,
     received: AtomicU64,
     link_errors: AtomicU64,
@@ -220,16 +227,42 @@ impl Net {
 
     /// Admit `peer` for new connections. `Err` means the bridge is busy or stopped.
     pub fn allow(&self, peer: &str) -> Result<(), Closed> {
-        self.control
-            .try_send(Control::Allow(peer.to_owned()))
-            .map_err(|_| Closed)
+        self.queue_control(Control::Allow(peer.to_owned()))
+    }
+
+    /// Tell the link where `peer` can be reached. `Err` means the bridge is busy or stopped.
+    pub fn hint(&self, peer: &str, addresses: Vec<String>) -> Result<(), Closed> {
+        self.queue_control(Control::Hint(peer.to_owned(), addresses))
     }
 
     /// Stop admitting `peer` and close its connection. `Err` means the bridge is busy or stopped.
     pub fn revoke(&self, peer: &str) -> Result<(), Closed> {
-        self.control
-            .try_send(Control::Revoke(peer.to_owned()))
-            .map_err(|_| Closed)
+        self.queue_control(Control::Revoke(peer.to_owned()))
+    }
+
+    fn queue_control(&self, change: Control) -> Result<(), Closed> {
+        self.counters.control_queued.fetch_add(1, Ordering::SeqCst);
+        self.control.try_send(change).map_err(|_| {
+            self.counters.control_queued.fetch_sub(1, Ordering::SeqCst);
+            Closed
+        })
+    }
+
+    /// Wait until every peer-list change queued so far has been applied, or `timeout` passes.
+    /// Frames and changes travel on different queues, so a caller that needs an `allow` or a
+    /// `hint` in force before it sends must settle first.
+    pub fn settle(&self, timeout: Duration) -> bool {
+        let deadline = Instant::now() + timeout;
+        loop {
+            let applied = self.counters.control_applied.load(Ordering::SeqCst);
+            if applied >= self.counters.control_queued.load(Ordering::SeqCst) {
+                return true;
+            }
+            if Instant::now() >= deadline {
+                return false;
+            }
+            thread::sleep(RETRY);
+        }
     }
 
     pub fn stats(&self) -> Stats {
@@ -290,7 +323,7 @@ async fn bridge<T: Transport>(
     tokio::select! {
         _ = send_loop(&link, outbound, stop.clone(), &counters) => {}
         _ = receive_loop(&link, inbound, stop.clone(), &counters) => {}
-        _ = control_loop(&link, control, stop) => {}
+        _ = control_loop(&link, control, stop, &counters) => {}
     }
 }
 
@@ -299,6 +332,7 @@ async fn control_loop<T: Transport>(
     link: &T,
     mut control: queue::Receiver<Control>,
     mut stop: watch::Receiver<bool>,
+    counters: &Counters,
 ) {
     while let Some(change) = tokio::select! {
         biased;
@@ -308,7 +342,9 @@ async fn control_loop<T: Transport>(
         match change {
             Control::Allow(peer) => link.allow(&peer).await,
             Control::Revoke(peer) => link.revoke(&peer).await,
+            Control::Hint(peer, addresses) => link.hint(&peer, &addresses).await,
         }
+        counters.control_applied.fetch_add(1, Ordering::SeqCst);
     }
 }
 

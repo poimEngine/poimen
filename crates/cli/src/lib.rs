@@ -1007,7 +1007,7 @@ fn mesh_config() -> Option<poimen_config::Mesh> {
     cfg.enabled.then_some(cfg)
 }
 
-const MESH_USAGE: &str = "usage: poimen mesh id | grant PEER WORKSPACE [--kind KIND]... | revoke PEER [WORKSPACE] | grants [PEER]";
+const MESH_USAGE: &str = "usage: poimen mesh id | grant PEER WORKSPACE [--kind KIND]... | revoke PEER [WORKSPACE] | grants [PEER] | create NETWORK | invite MEMBER | join INVITATION [--wait SECS] | remove MEMBER | members";
 
 fn run_mesh(runtime_dir: &Path, args: &[String]) -> Result<(), String> {
     match args.first().map(String::as_str) {
@@ -1023,7 +1023,74 @@ fn run_mesh(runtime_dir: &Path, args: &[String]) -> Result<(), String> {
             Err("this build has no network support (build with --features iroh)".into())
         }
         Some("grant" | "revoke" | "grants") => mesh_access(runtime_dir, args),
+        Some("create" | "invite" | "join" | "remove" | "members") => {
+            mesh_network(runtime_dir, args)
+        }
         _ => Err(MESH_USAGE.into()),
+    }
+}
+
+/// Create a network, invite a machine, join one, remove a member, or show the network. Like the
+/// access commands they go through the daemon and the daemon refuses them from an agent's pane.
+fn mesh_network(runtime_dir: &Path, args: &[String]) -> Result<(), String> {
+    let usage = || MESH_USAGE.to_string();
+    let request = match args {
+        [cmd, id] if cmd == "create" => RequestBody::MeshCreate {
+            network_id: id.clone(),
+        },
+        [cmd, member] if cmd == "invite" => RequestBody::MeshInvite {
+            member: member.clone(),
+        },
+        [cmd, member] if cmd == "remove" => RequestBody::MeshRemove {
+            member: member.clone(),
+        },
+        [cmd] if cmd == "members" => RequestBody::MeshStatus,
+        [cmd, invitation, rest @ ..] if cmd == "join" => {
+            let wait = match rest {
+                [] => 30,
+                [flag, secs] if flag == "--wait" => secs.parse::<u32>().map_err(|_| usage())?,
+                _ => return Err(usage()),
+            };
+            RequestBody::MeshJoin {
+                invitation: invitation.clone(),
+                wait_ms: wait.saturating_mul(1000),
+            }
+        }
+        _ => return Err(usage()),
+    };
+    let mut client = DaemonClient::connect(runtime_dir)?;
+    match client.call(request)? {
+        ResponseBody::MeshNetwork {
+            role,
+            network_id,
+            epoch,
+            authority,
+            members,
+            invitation,
+        } => {
+            if let Some(text) = invitation {
+                println!("{text}");
+                eprintln!(
+                    "give this line to the invited machine by a channel you trust; it works once, for 15 minutes"
+                );
+                return Ok(());
+            }
+            match network_id {
+                None => println!("no network"),
+                Some(id) => {
+                    println!("network {id} role {role} epoch {epoch}");
+                    if let Some(a) = authority {
+                        println!("authority {a}");
+                    }
+                    for m in members {
+                        println!("member {m}");
+                    }
+                }
+            }
+            Ok(())
+        }
+        ResponseBody::Error { code, message } => Err(fmt_daemon_error(code, &message)),
+        other => Err(format!("unexpected reply: {other:?}")),
     }
 }
 

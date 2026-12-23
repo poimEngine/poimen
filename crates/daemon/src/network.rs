@@ -1,0 +1,780 @@
+//! The network this machine belongs to (#241): creating it, inviting, joining, removing, and
+//! keeping every peer's list current. The rules live in `poimen_net::membership`; this module adds
+//! what they leave out: persistence, the live peer list of the link, and the messages that carry
+//! lists between machines.
+//!
+//! A machine is in one of four states: in no network, the authority of one, a member of one, or
+//! waiting for the authority to answer a join. The state is saved after every change and its signed
+//! lists are checked again when it is loaded.
+use crate::net::iroh_transport::SecretKey;
+use crate::net::membership::{Authority, AuthorityState, Invitation, Registry, Signed};
+use crate::net::{Frame, Net};
+use poimen_protocol::peer::{PeerMessage, Rejection};
+use serde::{Deserialize, Serialize};
+use std::io;
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+pub type Persist = Box<dyn Fn(&str) -> io::Result<()> + Send + Sync>;
+
+#[derive(Serialize, Deserialize)]
+#[serde(tag = "role", rename_all = "snake_case")]
+enum Saved {
+    Authority { state: AuthorityState },
+    Member { registry: Registry },
+}
+
+enum Role {
+    None,
+    Authority(Authority),
+    Member(Registry),
+    /// An invitation was used and the authority has not answered yet.
+    Joining(Invitation),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Status {
+    pub role: &'static str,
+    pub network_id: Option<String>,
+    pub epoch: u64,
+    pub authority: Option<String>,
+    pub members: Vec<String>,
+}
+
+pub struct Network {
+    me: String,
+    key: [u8; 32],
+    relays: Vec<String>,
+    role: Mutex<Role>,
+    changed: Condvar,
+    persist: Persist,
+    link: OnceLock<(Arc<Net>, Vec<String>)>,
+}
+
+fn now() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+fn other(message: impl std::fmt::Display) -> io::Error {
+    io::Error::other(message.to_string())
+}
+
+impl Network {
+    /// Load the saved state (checking its signatures again) or start in no network.
+    pub fn open(
+        key: SecretKey,
+        saved: Option<&str>,
+        relays: Vec<String>,
+        persist: Persist,
+    ) -> io::Result<Arc<Self>> {
+        let me = key.public().to_string();
+        let role = match saved {
+            None => Role::None,
+            Some(text) => match serde_json::from_str::<Saved>(text).map_err(other)? {
+                Saved::Authority { state } => Role::Authority(
+                    Authority::restore(SecretKey::from_bytes(&key.to_bytes()), state)
+                        .map_err(|e| other(format!("{e:?}")))?,
+                ),
+                Saved::Member { registry } => {
+                    Role::Member(registry.restore().map_err(|e| other(format!("{e:?}")))?)
+                }
+            },
+        };
+        Ok(Arc::new(Self {
+            me,
+            key: key.to_bytes(),
+            relays,
+            role: Mutex::new(role),
+            changed: Condvar::new(),
+            persist,
+            link: OnceLock::new(),
+        }))
+    }
+
+    fn lock(&self) -> MutexGuard<'_, Role> {
+        self.role.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn save(&self, role: &Role) -> io::Result<()> {
+        let saved = match role {
+            Role::Authority(a) => Saved::Authority { state: a.state() },
+            Role::Member(r) => Saved::Member {
+                registry: r.clone(),
+            },
+            Role::None | Role::Joining(_) => return Ok(()),
+        };
+        (self.persist)(&serde_json::to_string(&saved).map_err(other)?)
+    }
+
+    /// Machines that belong to the network now, this one apart. The link admits exactly these
+    /// (plus whoever holds a grant or is listed in the configuration).
+    pub fn peers(&self) -> Vec<String> {
+        match &*self.lock() {
+            Role::Authority(a) => a.members().into_iter().filter(|m| *m != self.me).collect(),
+            Role::Member(r) => r
+                .members()
+                .iter()
+                .filter(|m| **m != self.me)
+                .cloned()
+                .collect(),
+            Role::None | Role::Joining(_) => vec![],
+        }
+    }
+
+    /// Connect to the running link: admit every current member and remember where to find us.
+    pub fn attach(&self, net: Arc<Net>, listen: Vec<String>) {
+        for peer in self.peers() {
+            let _ = net.allow(&peer);
+        }
+        let _ = self.link.set((net, listen));
+    }
+
+    pub fn status(&self) -> Status {
+        match &*self.lock() {
+            Role::None => Status {
+                role: "none",
+                network_id: None,
+                epoch: 0,
+                authority: None,
+                members: vec![],
+            },
+            Role::Joining(i) => Status {
+                role: "joining",
+                network_id: Some(i.network_id.clone()),
+                epoch: 0,
+                authority: Some(i.authority.clone()),
+                members: vec![],
+            },
+            Role::Authority(a) => {
+                let s = a.state().current;
+                Status {
+                    role: "authority",
+                    network_id: Some(s.network_id),
+                    epoch: s.epoch,
+                    authority: Some(s.authority),
+                    members: s.members,
+                }
+            }
+            Role::Member(r) => {
+                let list: Vec<String> = r.members().to_vec();
+                let payload: serde_json::Value =
+                    serde_json::from_str(&r.latest().payload).unwrap_or_default();
+                Status {
+                    role: "member",
+                    network_id: payload["network_id"].as_str().map(str::to_owned),
+                    epoch: r.epoch(),
+                    authority: payload["authority"].as_str().map(str::to_owned),
+                    members: list,
+                }
+            }
+        }
+    }
+
+    pub fn create(&self, network_id: &str) -> io::Result<Status> {
+        {
+            let mut role = self.lock();
+            if !matches!(*role, Role::None) {
+                return Err(other("this machine is already in a network"));
+            }
+            let (authority, _first) =
+                Authority::create(SecretKey::from_bytes(&self.key), network_id)
+                    .map_err(|e| other(format!("{e:?}")))?;
+            let next = Role::Authority(authority);
+            self.save(&next)?;
+            *role = next;
+        }
+        Ok(self.status())
+    }
+
+    /// An invitation for `member`, to hand over by another channel. Admits the key to connect.
+    pub fn invite(&self, member: &str) -> io::Result<String> {
+        let mut invitation = {
+            let role = self.lock();
+            let Role::Authority(authority) = &*role else {
+                return Err(other(
+                    "only the machine that created the network can invite",
+                ));
+            };
+            let invitation = authority
+                .invite(member, now())
+                .map_err(|e| other(format!("{e:?}")))?;
+            self.save(&role)?;
+            invitation
+        };
+        invitation.relays = self.relays.clone();
+        invitation.addresses = self.link.get().map(|(_, a)| a.clone()).unwrap_or_default();
+        if let Some((net, _)) = self.link.get() {
+            let _ = net.allow(member);
+        }
+        Ok(invitation.encode())
+    }
+
+    /// Use an invitation: ask the authority to add this machine and wait for its answer.
+    pub fn join(&self, encoded: &str, wait: Duration) -> io::Result<Status> {
+        let invitation = Invitation::decode(encoded).ok_or_else(|| other("not an invitation"))?;
+        if invitation.member != self.me {
+            return Err(other("this invitation is for another machine"));
+        }
+        let (net, _) = self
+            .link
+            .get()
+            .ok_or_else(|| other("the network link is off"))?;
+        {
+            let mut role = self.lock();
+            if !matches!(*role, Role::None) {
+                return Err(other("this machine is already in a network"));
+            }
+            *role = Role::Joining(invitation.clone());
+        }
+        let _ = net.allow(&invitation.authority);
+        let _ = net.hint(&invitation.authority, invitation.addresses.clone());
+        // The send below must find the authority admitted and its address known.
+        net.settle(Duration::from_secs(5));
+        let frame = frame(
+            &invitation.authority,
+            &PeerMessage::Join {
+                token: invitation.token.clone(),
+                member: self.me.clone(),
+            },
+        )?;
+        if net.send_timeout(frame, Duration::from_secs(5)).is_err() {
+            *self.lock() = Role::None;
+            return Err(other("could not send the join request"));
+        }
+        let deadline = std::time::Instant::now() + wait;
+        let mut role = self.lock();
+        while matches!(*role, Role::Joining(_)) {
+            let left = deadline.saturating_duration_since(std::time::Instant::now());
+            if left.is_zero() {
+                *role = Role::None;
+                return Err(other("the authority did not answer in time"));
+            }
+            role = self
+                .changed
+                .wait_timeout(role, left)
+                .unwrap_or_else(|e| e.into_inner())
+                .0;
+        }
+        drop(role);
+        if matches!(*self.lock(), Role::None) {
+            return Err(other("the authority refused the join"));
+        }
+        Ok(self.status())
+    }
+
+    /// Remove a machine for good, close its connection and tell the others.
+    pub fn remove(&self, member: &str) -> io::Result<Status> {
+        let signed = {
+            let role = self.lock();
+            let Role::Authority(authority) = &*role else {
+                return Err(other(
+                    "only the machine that created the network can remove members",
+                ));
+            };
+            let signed = authority
+                .revoke(member)
+                .map_err(|e| other(format!("{e:?}")))?;
+            self.save(&role)?;
+            signed
+        };
+        if let Some((net, _)) = self.link.get() {
+            let _ = net.revoke(member);
+        }
+        self.broadcast(&signed, Some(member));
+        Ok(self.status())
+    }
+
+    fn broadcast(&self, signed: &Signed, skip: Option<&str>) {
+        let Some((net, _)) = self.link.get() else {
+            return;
+        };
+        for peer in self.peers() {
+            if Some(peer.as_str()) == skip {
+                continue;
+            }
+            if let Ok(f) = frame(&peer, &membership_message(signed)) {
+                let _ = net.send(f);
+            }
+        }
+    }
+
+    /// Our newest list for a peer that has just said hello.
+    pub fn greeting(&self, peer: &str) -> Option<Frame> {
+        let latest = match &*self.lock() {
+            Role::Authority(a) => a.current(),
+            Role::Member(r) => r.latest().clone(),
+            Role::None | Role::Joining(_) => return None,
+        };
+        frame(peer, &membership_message(&latest)).ok()
+    }
+
+    /// Handle a membership message from `peer`. Returns what to send back.
+    pub fn handle(&self, peer: &str, message: PeerMessage) -> Vec<Frame> {
+        match message {
+            PeerMessage::Join { token, member } => self.handle_join(peer, &token, &member),
+            PeerMessage::Joined { payload, signature } => {
+                self.handle_joined(peer, Signed { payload, signature });
+                vec![]
+            }
+            PeerMessage::Membership { payload, signature } => {
+                self.handle_list(peer, Signed { payload, signature })
+            }
+            _ => vec![],
+        }
+    }
+
+    fn handle_join(&self, peer: &str, token: &str, member: &str) -> Vec<Frame> {
+        let refuse = |detail: &str| {
+            frame(
+                peer,
+                &PeerMessage::Rejected {
+                    rejection: Rejection::Join {
+                        detail: detail.into(),
+                    },
+                },
+            )
+            .into_iter()
+            .collect::<Vec<_>>()
+        };
+        // A machine joins as itself: the key on the connection is the key it asks to add.
+        if member != peer {
+            return refuse("the member is not the machine on this connection");
+        }
+        let signed = {
+            let role = self.lock();
+            let Role::Authority(authority) = &*role else {
+                return refuse("this machine is not the authority of a network");
+            };
+            match authority.join(token, member, now()) {
+                Ok(signed) => {
+                    if self.save(&role).is_err() {
+                        return refuse("the authority could not save its state");
+                    }
+                    signed
+                }
+                Err(e) => {
+                    // An invitation that ran out also stops admitting the machine it was for.
+                    if matches!(e, poimen_net::membership::JoinError::Expired)
+                        && let Some((net, _)) = self.link.get()
+                    {
+                        let _ = net.revoke(member);
+                    }
+                    return refuse(&format!("{e:?}"));
+                }
+            }
+        };
+        let mut out: Vec<Frame> = frame(
+            peer,
+            &PeerMessage::Joined {
+                payload: signed.payload.clone(),
+                signature: signed.signature.clone(),
+            },
+        )
+        .into_iter()
+        .collect();
+        if let Some((net, _)) = self.link.get() {
+            let _ = net.allow(member);
+        }
+        // The other members learn of the new one now.
+        for member in self.peers() {
+            if member != peer
+                && let Ok(f) = frame(&member, &membership_message(&signed))
+            {
+                out.push(f);
+            }
+        }
+        out
+    }
+
+    fn handle_joined(&self, peer: &str, signed: Signed) {
+        let mut role = self.lock();
+        let Role::Joining(invitation) = &*role else {
+            return;
+        };
+        if peer != invitation.authority {
+            return;
+        }
+        match Registry::join(&signed, &invitation.authority, &invitation.network_id) {
+            Ok(registry) if registry.is_member(&self.me) => {
+                let next = Role::Member(registry);
+                if self.save(&next).is_ok() {
+                    *role = next;
+                } else {
+                    *role = Role::None;
+                }
+            }
+            _ => *role = Role::None,
+        }
+        drop(role);
+        if let Some((net, _)) = self.link.get() {
+            for p in self.peers() {
+                let _ = net.allow(&p);
+            }
+        }
+        self.changed.notify_all();
+    }
+
+    fn handle_list(&self, peer: &str, signed: Signed) -> Vec<Frame> {
+        let mut role = self.lock();
+        let before: Vec<String>;
+        let outcome = match &mut *role {
+            Role::Member(registry) => {
+                before = registry.members().to_vec();
+                match registry.accept(&signed) {
+                    Ok(o) => Some((o, registry.members().to_vec(), registry.latest().clone())),
+                    Err(_) => {
+                        // We hold something the sender does not, or it sent junk: tell it ours if newer.
+                        let ours = registry.latest().clone();
+                        drop(role);
+                        return frame(peer, &membership_message(&ours))
+                            .into_iter()
+                            .collect();
+                    }
+                }
+            }
+            // The authority is the source of truth: it never takes a list from a peer. A peer that
+            // holds an older one gets the current list back.
+            Role::Authority(authority) => {
+                let ours = authority.current();
+                drop(role);
+                return if ours.payload == signed.payload {
+                    vec![]
+                } else {
+                    frame(peer, &membership_message(&ours))
+                        .into_iter()
+                        .collect()
+                };
+            }
+            Role::None | Role::Joining(_) => return vec![],
+        };
+        let Some((poimen_net::membership::Outcome::Updated, members, latest)) = outcome else {
+            return vec![];
+        };
+        let saved = self.save(&role);
+        drop(role);
+        if saved.is_err() {
+            return vec![];
+        }
+        // Whoever left the list loses their connection and their place; whoever joined is admitted.
+        if let Some((net, _)) = self.link.get() {
+            for gone in before
+                .iter()
+                .filter(|m| !members.contains(m) && **m != self.me)
+            {
+                let _ = net.revoke(gone);
+            }
+            for new in members
+                .iter()
+                .filter(|m| !before.contains(m) && **m != self.me)
+            {
+                let _ = net.allow(new);
+            }
+        }
+        // Pass it on, so a list reaches machines the authority cannot reach right now.
+        let mut out = vec![];
+        for member in self.peers().into_iter().filter(|p| p != peer) {
+            if let Ok(f) = frame(&member, &membership_message(&latest)) {
+                out.push(f);
+            }
+        }
+        out
+    }
+}
+
+fn membership_message(signed: &Signed) -> PeerMessage {
+    PeerMessage::Membership {
+        payload: signed.payload.clone(),
+        signature: signed.signature.clone(),
+    }
+}
+
+fn frame(peer: &str, message: &PeerMessage) -> io::Result<Frame> {
+    Ok(Frame {
+        peer: peer.to_owned(),
+        payload: serde_json::to_vec(message).map_err(other)?,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn id(key: &SecretKey) -> String {
+        key.public().to_string()
+    }
+
+    fn open(key: &SecretKey, saved: Option<&str>) -> (Arc<Network>, Arc<Mutex<Vec<String>>>) {
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let sink = log.clone();
+        let persist: Persist = Box::new(move |state| {
+            sink.lock().unwrap().push(state.to_owned());
+            Ok(())
+        });
+        let key = SecretKey::from_bytes(&key.to_bytes());
+        (Network::open(key, saved, vec![], persist).unwrap(), log)
+    }
+
+    fn decode(frames: &[Frame]) -> Vec<PeerMessage> {
+        frames
+            .iter()
+            .map(|f| serde_json::from_slice(&f.payload).unwrap())
+            .collect()
+    }
+
+    /// An authority with one invitation made for `member`, and the encoded text of it.
+    fn authority_inviting(
+        member: &SecretKey,
+    ) -> (Arc<Network>, SecretKey, String, Arc<Mutex<Vec<String>>>) {
+        let key = SecretKey::generate();
+        let (net, log) = open(&key, None);
+        net.create("net-1").unwrap();
+        let text = net.invite(&id(member)).unwrap();
+        (net, key, text, log)
+    }
+
+    #[test]
+    fn a_join_must_come_from_the_machine_it_names_and_does_not_burn_the_invitation() {
+        let (bob, mallory) = (SecretKey::generate(), SecretKey::generate());
+        let (net, _, text, _) = authority_inviting(&bob);
+        let token = Invitation::decode(&text).unwrap().token;
+        // Mallory's connection asks to add Bob: refused, nothing changes.
+        let out = net.handle(
+            &id(&mallory),
+            PeerMessage::Join {
+                token: token.clone(),
+                member: id(&bob),
+            },
+        );
+        assert!(matches!(
+            decode(&out).as_slice(),
+            [PeerMessage::Rejected {
+                rejection: Rejection::Join { .. }
+            }]
+        ));
+        // Mallory cannot use Bob's token for herself either.
+        let out = net.handle(
+            &id(&mallory),
+            PeerMessage::Join {
+                token: token.clone(),
+                member: id(&mallory),
+            },
+        );
+        assert!(matches!(
+            decode(&out).as_slice(),
+            [PeerMessage::Rejected { .. }]
+        ));
+        assert_eq!(net.status().members.len(), 1);
+        // Bob, from his own connection, still can.
+        let out = net.handle(
+            &id(&bob),
+            PeerMessage::Join {
+                token,
+                member: id(&bob),
+            },
+        );
+        assert!(matches!(
+            decode(&out).first(),
+            Some(PeerMessage::Joined { .. })
+        ));
+        assert_eq!(net.status().members.len(), 2);
+    }
+
+    #[test]
+    fn only_the_authority_can_answer_a_join_and_only_while_joining() {
+        let bob = SecretKey::generate();
+        let (authority, auth_key, text, _) = authority_inviting(&bob);
+        let invitation = Invitation::decode(&text).unwrap();
+        let (b, _) = open(&bob, None);
+        // Not in a network: an unsolicited "joined" does nothing.
+        let Some(PeerMessage::Joined { payload, signature }) = decode(&authority.handle(
+            &id(&bob),
+            PeerMessage::Join {
+                token: invitation.token.clone(),
+                member: id(&bob),
+            },
+        ))
+        .into_iter()
+        .next() else {
+            panic!("expected joined")
+        };
+        b.handle(
+            &id(&auth_key),
+            PeerMessage::Joined {
+                payload: payload.clone(),
+                signature: signature.clone(),
+            },
+        );
+        assert_eq!(b.status().role, "none");
+        // Joining, but the answer arrives from someone who is not the authority.
+        *b.lock() = Role::Joining(invitation.clone());
+        b.handle(
+            &id(&SecretKey::generate()),
+            PeerMessage::Joined {
+                payload: payload.clone(),
+                signature: signature.clone(),
+            },
+        );
+        assert_eq!(b.status().role, "joining");
+        // The authority's answer works, and a list not signed by it would not.
+        b.handle(&id(&auth_key), PeerMessage::Joined { payload, signature });
+        assert_eq!(b.status().role, "member");
+        assert_eq!(b.status().epoch, 2);
+    }
+
+    #[test]
+    fn a_forged_or_old_list_changes_nothing_and_a_stale_peer_is_told_the_current_one() {
+        let bob = SecretKey::generate();
+        let (authority, auth_key, text, _) = authority_inviting(&bob);
+        let invitation = Invitation::decode(&text).unwrap();
+        let joined = authority.handle(
+            &id(&bob),
+            PeerMessage::Join {
+                token: invitation.token.clone(),
+                member: id(&bob),
+            },
+        );
+        let Some(PeerMessage::Joined { payload, signature }) = decode(&joined).into_iter().next()
+        else {
+            panic!()
+        };
+        let (b, _) = open(&bob, None);
+        *b.lock() = Role::Joining(invitation);
+        b.handle(
+            &id(&auth_key),
+            PeerMessage::Joined {
+                payload: payload.clone(),
+                signature: signature.clone(),
+            },
+        );
+        // A list signed by a stranger is ignored.
+        let stranger = SecretKey::generate();
+        let (other, _) = open(&stranger, None);
+        other.create("net-1").unwrap();
+        let Some(PeerMessage::Membership {
+            payload: fp,
+            signature: fs,
+        }) = other
+            .greeting(&id(&bob))
+            .and_then(|f| serde_json::from_slice::<PeerMessage>(&f.payload).ok())
+        else {
+            panic!()
+        };
+        let answer = b.handle(
+            &id(&stranger),
+            PeerMessage::Membership {
+                payload: fp,
+                signature: fs,
+            },
+        );
+        // The member answers a bad list with its own newest one; its state did not move.
+        assert!(matches!(
+            decode(&answer).as_slice(),
+            [PeerMessage::Membership { .. }]
+        ));
+        assert_eq!(b.status().epoch, 2);
+        // The authority never takes a list from a peer; a stale peer gets the current one back.
+        let first = {
+            let (a2, _) = open(&auth_key, None);
+            a2.create("net-1").unwrap();
+            let Some(PeerMessage::Membership { payload, signature }) =
+                serde_json::from_slice::<PeerMessage>(&a2.greeting(&id(&bob)).unwrap().payload)
+                    .ok()
+            else {
+                panic!()
+            };
+            PeerMessage::Membership { payload, signature }
+        };
+        let reply = authority.handle(&id(&bob), first);
+        let Some(PeerMessage::Membership { payload: now, .. }) = decode(&reply).into_iter().next()
+        else {
+            panic!("the stale peer was not answered")
+        };
+        assert!(now.contains("\"epoch\":2"));
+    }
+
+    #[test]
+    fn state_is_saved_on_every_change_and_checked_again_when_loaded() {
+        let key = SecretKey::generate();
+        let (net, log) = open(&key, None);
+        net.create("net-1").unwrap();
+        let bob = SecretKey::generate();
+        let text = net.invite(&id(&bob)).unwrap();
+        let token = Invitation::decode(&text).unwrap().token;
+        net.handle(
+            &id(&bob),
+            PeerMessage::Join {
+                token,
+                member: id(&bob),
+            },
+        );
+        net.remove(&id(&bob)).unwrap();
+        let saved = log.lock().unwrap().clone();
+        assert!(saved.len() >= 4, "saved {} times", saved.len());
+        let last = saved.last().unwrap().clone();
+        // Reopening gives the same network.
+        let (again, _) = open(&key, Some(&last));
+        assert_eq!(again.status(), net.status());
+        assert_eq!(again.status().epoch, 3);
+        // Another machine's key cannot load the authority's state.
+        let wrong = Network::open(
+            SecretKey::generate(),
+            Some(&last),
+            vec![],
+            Box::new(|_| Ok(())),
+        );
+        assert!(wrong.is_err());
+    }
+
+    #[test]
+    fn a_members_saved_list_is_verified_again_so_an_edited_file_is_refused() {
+        let bob = SecretKey::generate();
+        let (authority, auth_key, text, _) = authority_inviting(&bob);
+        let invitation = Invitation::decode(&text).unwrap();
+        let joined = authority.handle(
+            &id(&bob),
+            PeerMessage::Join {
+                token: invitation.token.clone(),
+                member: id(&bob),
+            },
+        );
+        let Some(PeerMessage::Joined { payload, signature }) = decode(&joined).into_iter().next()
+        else {
+            panic!()
+        };
+        let (b, log) = open(&bob, None);
+        *b.lock() = Role::Joining(invitation);
+        b.handle(&id(&auth_key), PeerMessage::Joined { payload, signature });
+        let saved = log
+            .lock()
+            .unwrap()
+            .last()
+            .cloned()
+            .expect("the member state was saved");
+        let (again, _) = open(&bob, Some(&saved));
+        assert_eq!(again.status(), b.status());
+        // An edited list in the file breaks its signature, so the daemon refuses to load it.
+        let mut value: serde_json::Value = serde_json::from_str(&saved).unwrap();
+        let payload = value["registry"]["latest"]["payload"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        for edited in [
+            payload.replace("\"epoch\":2", "\"epoch\":7"),
+            payload.replace("\"revoked\":[]", "\"revoked\":[\"00\"]"),
+        ] {
+            assert_ne!(edited, payload);
+            value["registry"]["latest"]["payload"] = serde_json::Value::String(edited);
+            let text = value.to_string();
+            let reopened = Network::open(
+                SecretKey::from_bytes(&bob.to_bytes()),
+                Some(&text),
+                vec![],
+                Box::new(|_| Ok(())),
+            );
+            assert!(reopened.is_err());
+        }
+    }
+}
