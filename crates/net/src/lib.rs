@@ -56,6 +56,11 @@ pub trait Transport: Send + 'static {
     fn revoke(&self, _peer: &str) -> impl Future<Output = ()> + Send {
         async {}
     }
+    /// While a pairing is open, let machines that are not listed connect, only so they can ask to
+    /// join. Closing it disconnects the guests that were not admitted meanwhile.
+    fn guests(&self, _on: bool) -> impl Future<Output = ()> + Send {
+        async {}
+    }
     /// The path to `peer` in use, or `None` when there is no connection or the transport cannot say.
     fn path(&self, _peer: &str) -> impl Future<Output = Option<PathInfo>> + Send {
         async { None }
@@ -83,6 +88,7 @@ pub struct PathInfo {
 
 /// Changes to the peer list, applied by the bridge in the order they were queued.
 enum Control {
+    Guests(bool),
     /// Ask how `peer` is reached; the answer goes back on the channel.
     Path(String, mpsc::SyncSender<Option<PathInfo>>),
     Allow(String),
@@ -278,6 +284,12 @@ impl Net {
         self.queue_control(Control::Hint(peer.to_owned(), addresses))
     }
 
+    /// Open or close the pairing door for machines that are not listed. `Err` means the bridge is
+    /// busy or stopped.
+    pub fn guests(&self, on: bool) -> Result<(), Closed> {
+        self.queue_control(Control::Guests(on))
+    }
+
     /// Stop admitting `peer` and close its connection. `Err` means the bridge is busy or stopped.
     pub fn revoke(&self, peer: &str) -> Result<(), Closed> {
         self.queue_control(Control::Revoke(peer.to_owned()))
@@ -395,6 +407,7 @@ async fn control_loop<T: Transport>(
             Control::Allow(peer) => link.allow(&peer).await,
             Control::Revoke(peer) => link.revoke(&peer).await,
             Control::Hint(peer, addresses) => link.hint(&peer, &addresses).await,
+            Control::Guests(on) => link.guests(on).await,
             Control::Path(peer, answer) => {
                 let _ = answer.try_send(link.path(&peer).await);
             }

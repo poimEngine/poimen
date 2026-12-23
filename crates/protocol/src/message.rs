@@ -221,6 +221,18 @@ pub enum RequestBody {
     MeshStatus,
     /// The other machines of the network: presence, how each is reached, how old the last signal is.
     MeshFleet,
+    /// Make an open invitation and let machines that are not listed ask to join. Authority only.
+    MeshPair,
+    /// Requests to join that wait for a person. Authority only.
+    MeshPending,
+    /// Approve a request to join, by the pairing code or by the start of the machine's id.
+    MeshApprove {
+        who: String,
+    },
+    /// Refuse a request to join, by the pairing code or by the start of the machine's id.
+    MeshDeny {
+        who: String,
+    },
     /// Send a structured message from one agent pane to another pane (or broadcast to workspace when `to` is `None`).
     SendMessage {
         #[serde(with = "workspace_id")]
@@ -393,6 +405,10 @@ pub enum ResponseBody {
     },
     AccessList {
         grants: Vec<GrantInfo>,
+    },
+    /// Answer to `MeshPending`.
+    MeshPending {
+        rows: Vec<PendingJoinInfo>,
     },
     /// Answer to `MeshFleet`: one row per other member, in a stable order.
     MeshFleet {
@@ -568,6 +584,14 @@ pub struct WaitInfo {
 pub enum AccessRoleInfo {
     Observer,
     Writer,
+}
+
+/// A machine asking to join, and the code to compare with the one on its own screen.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PendingJoinInfo {
+    pub member: String,
+    pub code: String,
+    pub age_secs: u64,
 }
 
 /// One machine of the network as this machine sees it. `state` is `online`, `unknown` (no signal

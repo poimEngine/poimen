@@ -303,6 +303,20 @@ mod network {
         let o = run(&root, &["fleet"]);
         assert!(!o.status.success());
         assert!(err(&o).contains("no network support"), "{}", err(&o));
+        for args in [
+            vec!["pair"],
+            vec!["pending"],
+            vec!["approve", "123-456"],
+            vec!["deny", "123-456"],
+        ] {
+            let o = run(&root, &args);
+            assert!(!o.status.success(), "{args:?}");
+            assert!(
+                err(&o).contains("no network support"),
+                "{args:?}: {}",
+                err(&o)
+            );
+        }
         let _ = fs::remove_dir_all(&root);
     }
 
@@ -317,6 +331,11 @@ mod network {
             vec!["join", "x", "--wait", "soon"],
             vec!["remove"],
             vec!["members", "extra"],
+            vec!["pair", "extra"],
+            vec!["pending", "extra"],
+            vec!["approve"],
+            vec!["deny"],
+            vec!["approve", "a", "b"],
             vec!["fleet", "--yaml"],
             vec!["fleet", "--json", "x"],
         ] {
@@ -329,6 +348,79 @@ mod network {
             );
         }
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[cfg(feature = "iroh")]
+    #[test]
+    fn a_new_machine_pairs_by_comparing_a_code_without_knowing_any_id() {
+        use std::io::{BufRead, BufReader};
+        let (a, b) = (sandbox("pair-a"), sandbox("pair-b"));
+        enable_mesh(&a);
+        enable_mesh(&b);
+        let (_da, _db) = (start(&a), start(&b));
+        assert!(run(&a, &["create", "net-1"]).status.success());
+        let line = {
+            let o = run(&a, &["pair"]);
+            assert!(o.status.success(), "{}", err(&o));
+            assert!(err(&o).contains("poimen mesh pending"), "{}", err(&o));
+            out(&o).trim().to_string()
+        };
+        assert!(line.starts_with("poimen-invite-1:"));
+
+        // B uses the line; it prints the code it will compare and then waits for approval.
+        let runtime = b.join("run");
+        let mut joiner = cmd(&b)
+            .args([
+                "--runtime-dir",
+                &runtime.display().to_string(),
+                "mesh",
+                "join",
+                &line,
+                "--wait",
+                "60",
+            ])
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut lines = BufReader::new(joiner.stdout.take().unwrap()).lines();
+        let first = lines.next().unwrap().unwrap();
+        let code = first
+            .strip_prefix("pairing code: ")
+            .and_then(|r| r.split_whitespace().next())
+            .unwrap_or_else(|| panic!("no code in {first:?}"))
+            .to_string();
+
+        // A lists the request with the same code, and approves it by that code.
+        let deadline = Instant::now() + Duration::from_secs(20);
+        loop {
+            let shown = out(&run(&a, &["pending"]));
+            if shown.contains(&code) {
+                assert!(shown.contains("approve <code>"), "{shown}");
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "the request never showed: {shown}"
+            );
+            thread::sleep(Duration::from_millis(200));
+        }
+        assert!(
+            !out(&run(&a, &["members"])).contains("epoch 2"),
+            "joined before approval"
+        );
+        let approved = run(&a, &["approve", &code]);
+        assert!(approved.status.success(), "{}", err(&approved));
+        let status = joiner.wait().unwrap();
+        let rest: String = lines.map(|l| l.unwrap()).collect::<Vec<_>>().join("\n");
+        assert!(status.success(), "{rest}");
+        assert!(
+            rest.contains("role member") && rest.contains("epoch 2"),
+            "{rest}"
+        );
+        assert!(out(&run(&a, &["pending"])).contains("no requests waiting"));
+        let _ = fs::remove_dir_all(&a);
+        let _ = fs::remove_dir_all(&b);
     }
 
     #[cfg(feature = "iroh")]

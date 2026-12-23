@@ -315,3 +315,141 @@ fn three_machines_form_a_network_lose_a_member_and_survive_a_restart() {
     b.stop();
     let _ = std::fs::remove_dir_all(&root);
 }
+
+fn pending(node: &Node) -> Vec<poimen_protocol::PendingJoinInfo> {
+    match node.call(RequestBody::MeshPending) {
+        ResponseBody::MeshPending { rows } => rows,
+        other => panic!("{other:?}"),
+    }
+}
+
+fn pair_line(node: &Node) -> String {
+    match node.call(RequestBody::MeshPair) {
+        ResponseBody::MeshNetwork {
+            invitation: Some(text),
+            ..
+        } => text,
+        other => panic!("{other:?}"),
+    }
+}
+
+fn wait_for_requests(a: &Node, n: usize) -> Vec<poimen_protocol::PendingJoinInfo> {
+    let deadline = Instant::now() + Duration::from_secs(20);
+    loop {
+        let rows = pending(a);
+        if rows.len() >= n {
+            return rows;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "requests never arrived: {rows:?}"
+        );
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}
+
+#[test]
+fn pairing_without_knowing_the_id_needs_a_person_to_compare_a_code_and_approve() {
+    use poimen_daemon::net::membership::{Invitation, pairing_code};
+    let root = std::env::temp_dir().join(format!("mesh-pairing-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    let (a, b, c) = (
+        Node::new(root.join("a")),
+        Node::new(root.join("b")),
+        Node::new(root.join("c")),
+    );
+    // Only the authority of a network can pair, and nobody is waiting yet.
+    assert!(refused(&a.call(RequestBody::MeshPair)));
+    assert!(matches!(
+        a.call(RequestBody::MeshCreate {
+            network_id: "net-1".into()
+        }),
+        ResponseBody::MeshNetwork { .. }
+    ));
+    assert!(pending(&a).is_empty());
+
+    // A makes an invitation that is not for any key. Whoever holds the line can ask, no more.
+    let line = pair_line(&a);
+    let invitation = Invitation::decode(&line).expect("an invitation");
+    assert!(invitation.is_open());
+    let b_screen = pairing_code(&invitation.token, &invitation.authority, &b.id);
+    let c_screen = pairing_code(&invitation.token, &invitation.authority, &c.id);
+    assert_ne!(b_screen, c_screen);
+
+    std::thread::scope(|scope| {
+        // B holds the line and so does a stranger C that got a copy of it.
+        let b_join = scope.spawn(|| join_waiting(&b, &line, 40_000));
+        let c_join = scope.spawn(|| join_waiting(&c, &line, 40_000));
+        let rows = wait_for_requests(&a, 2);
+        // The authority shows each request with the code that machine shows on its own screen.
+        let code_of = |id: &str| rows.iter().find(|r| r.member == id).map(|r| r.code.clone());
+        assert_eq!(code_of(&b.id).as_deref(), Some(b_screen.as_str()));
+        assert_eq!(code_of(&c.id).as_deref(), Some(c_screen.as_str()));
+        // Nothing has been added: waiting is not joining.
+        assert_eq!(a.status().2, vec![a.id.clone()]);
+        // A codes that matches nothing, and an id prefix too short to be one, approve nothing.
+        assert!(refused(&a.call(RequestBody::MeshApprove {
+            who: "000-000".into()
+        })));
+        assert!(refused(&a.call(RequestBody::MeshApprove {
+            who: b.id[..3].to_string()
+        })));
+        assert_eq!(a.status().1, 1);
+
+        // The person at A compares and approves the code that B shows.
+        let approved = a.call(RequestBody::MeshApprove {
+            who: b_screen.clone(),
+        });
+        assert!(
+            matches!(approved, ResponseBody::MeshNetwork { epoch: 2, .. }),
+            "{approved:?}"
+        );
+        let b_answer = b_join.join().unwrap();
+        assert!(
+            matches!(b_answer, ResponseBody::MeshNetwork { ref role, epoch: 2, .. } if role == "member"),
+            "{b_answer:?}"
+        );
+        // C, with the same line, is told the invitation went to someone else.
+        match c_join.join().unwrap() {
+            ResponseBody::Error { message, .. } => {
+                assert!(message.contains("another machine"), "{message}")
+            }
+            other => panic!("{other:?}"),
+        }
+    });
+    a.until("B is a member", |v| {
+        v.2.contains(&b.id) && !v.2.contains(&c.id)
+    });
+    assert!(pending(&a).is_empty());
+
+    // A second round: a person can also say no, and the line stays good for the right machine.
+    let line2 = pair_line(&a);
+    std::thread::scope(|scope| {
+        let c_join = scope.spawn(|| join_waiting(&c, &line2, 40_000));
+        let rows = wait_for_requests(&a, 1);
+        assert_eq!(rows[0].member, c.id);
+        let denied = a.call(RequestBody::MeshDeny {
+            who: c.id[..10].to_string(),
+        });
+        assert!(
+            matches!(denied, ResponseBody::MeshNetwork { epoch: 2, .. }),
+            "{denied:?}"
+        );
+        match c_join.join().unwrap() {
+            ResponseBody::Error { message, .. } => assert!(message.contains("denied"), "{message}"),
+            other => panic!("{other:?}"),
+        }
+    });
+    assert!(!a.status().2.contains(&c.id));
+    // The spent line from the first round is refused, not answered with a membership.
+    assert!(refused(&join_waiting(&c, &line, 10_000)));
+
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+fn join_waiting(node: &Node, invitation: &str, wait_ms: u32) -> ResponseBody {
+    node.call(RequestBody::MeshJoin {
+        invitation: invitation.to_owned(),
+        wait_ms,
+    })
+}

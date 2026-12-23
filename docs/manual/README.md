@@ -281,6 +281,24 @@ poimen mesh doctor                                     # qué falta, paso a paso
 - `mesh relay` imprime la configuración de un relay solo para tus equipos: si el daemon está en marcha y ya tienes una red, incluye en la lista de permitidos el id de cada miembro.
 - `mesh doctor` revisa en orden: el binario, tu configuración, los relays, el daemon, la red y cada equipo. Cada fallo dice qué comando ejecutar; un equipo callado es un aviso y no un fallo.
 
+### Emparejar un equipo nuevo sin conocer su id (`poimen mesh pair`)
+
+```bash
+# En la autoridad
+poimen mesh pair            # imprime una línea poimen-invite-1:... que sirve una vez y 15 minutos
+# En el equipo nuevo, con esa línea (por un canal que controles)
+poimen mesh join poimen-invite-1:...     # muestra un código como 482-913 y espera la aprobación
+# En la autoridad, mientras tanto
+poimen mesh pending         # lista las peticiones con su código
+poimen mesh approve 482-913 # tras comprobar que es el mismo código que muestra el equipo nuevo
+poimen mesh deny 482-913    # o rechazarla; la línea sigue valiendo para la máquina correcta
+```
+
+- La línea no es para una clave concreta: sirve a quien la tenga, por eso **nadie entra sin que una persona apruebe**. El código de seis cifras sale del secreto de la invitación, de la autoridad y de la clave del equipo que pide entrar: comparar el de la pantalla del equipo nuevo con el de `pending` por otro canal (en voz alta, por mensaje) demuestra que quien pide entrar es la máquina que tienes delante y no alguien que copió la línea; si no coincide, `deny`.
+- Se aprueba por el código o por el principio del id (al menos 6 caracteres, sin ambigüedad). Aprobar gasta la invitación: cualquier otra petición hecha con la misma línea se rechaza y avisa de que la usó otro equipo. Hasta 16 peticiones esperan a la vez; una sin atender caduca con la invitación.
+- Mientras hay una invitación abierta sin usar, la autoridad deja conectar a equipos que no están en la lista, solo para que pidan entrar (el resto de lo que hagan se rechaza como siempre). La puerta se cierra sola al gastar o caducar la invitación, y echa a los que seguían dentro.
+- `mesh invite <id>` sigue existiendo cuando ya conoces el id del otro equipo: entra sin aprobación porque la invitación es para esa clave.
+
 ### Crear una red de equipos (`poimen mesh create|invite|join|remove|members`)
 
 Varios equipos tuyos pueden formar una red. Hace falta el enlace encendido (`[mesh] enabled = true` y un binario con `--features iroh`) en todos. El equipo que crea la red es su **autoridad**: solo él puede invitar y retirar.
@@ -692,6 +710,7 @@ chmod 600 ~/.config/poimen/config.toml ~/.config/poimen/init.lua 2>/dev/null || 
 | 2026-12-23 | Issue #241 (red de equipos) | `poimen mesh create`, `invite`, `join`, `remove` y `members`: una red con una autoridad, invitaciones de un solo uso ligadas a un equipo y una lista firmada con época que los equipos se pasan entre sí. |
 | 2026-12-23 | Issue #158 (flota y señal) | `poimen mesh fleet [--json]`: presencia de los otros equipos de la red (`online`, `unknown` a los 75 s, `offline` a los 300 s), ruta (`direct` o `relay`), latencia, edad de la última señal y carga (sesiones y memoria), con una señal de vida cada 15 s que no lleva contenido. |
 | 2026-12-23 | Issue #158 (Hosts de la TUI) | El modal Hosts (`M`, `Space m`, `:hosts`) muestra debajo de las máquinas WireGuard una sección NETWORK, de solo lectura, con los demás equipos de la red: huella, estado, ruta (`direct`/`relay`), latencia, edad de la señal, sesiones y memoria libre, con las mismas cifras que `poimen mesh fleet`. |
+| 2026-12-23 | Red fácil (paso 3) | `poimen mesh pair`, `pending`, `approve` y `deny`: se empareja un equipo nuevo sin conocer su id; la invitación abierta no entra sola, una persona compara un código de seis cifras y aprueba. |
 | 2026-12-23 | Red fácil (plan) | `poimen mesh enable [--relay URL]...` y `disable` escriben `[mesh]` en tu configuración, `mesh relay` genera la configuración de un relay propio con la lista de equipos permitidos y `mesh doctor` explica en orden por qué dos equipos no conectan. |
 | 2026-12-23 | Issue #240 (relay) | Política de relay: sin relay por defecto, aviso si se usa el público de n0, guía `relay.md` para montar uno propio con lista de equipos, y anuncio de ruta entre miembros para encontrar a un equipo que cambia de relay. |
 
