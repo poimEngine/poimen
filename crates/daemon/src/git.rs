@@ -59,6 +59,9 @@ pub(crate) struct Service {
     freed: Condvar,
     jobs: Mutex<BTreeMap<Uuid, writes::Job>>,
     ended: Condvar,
+    // ponytail: one save at a time in the whole daemon. Lock by directory if
+    // slow disks make clients wait for each other.
+    saving: Mutex<()>,
 }
 
 /// Git stops when the client waiting for it leaves, or when the flag is set.

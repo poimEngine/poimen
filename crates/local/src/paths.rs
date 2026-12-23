@@ -60,12 +60,12 @@ pub fn open_dir(path: &Path) -> io::Result<File> {
         .open(path)
 }
 
-fn component(name: &OsStr) -> io::Result<CString> {
+pub(crate) fn component(name: &OsStr) -> io::Result<CString> {
     CString::new(name.as_bytes()).map_err(|_| io::ErrorKind::InvalidInput.into())
 }
 
-fn open_child(parent: &File, name: &CStr, flags: i32) -> io::Result<File> {
-    let flags = flags | libc::O_RDONLY | libc::O_CLOEXEC | libc::O_NOFOLLOW | libc::O_NONBLOCK;
+pub(crate) fn open_child(parent: &File, name: &CStr, flags: i32) -> io::Result<File> {
+    let flags = flags | libc::O_CLOEXEC | libc::O_NOFOLLOW | libc::O_NONBLOCK;
     // SAFETY: name is a single NUL-terminated component, parent is live, and
     // flags never request file creation.
     let fd = unsafe { libc::openat(parent.as_raw_fd(), name.as_ptr(), flags) };

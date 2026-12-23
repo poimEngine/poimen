@@ -268,6 +268,9 @@ fn an_agent_reads_its_own_worktree_and_a_plain_panel_reads_none() {
                     }
                 };
                 note(format!("{} {}", read("tracked"), read(".env")));
+                let path = git::GitPath::new(b"tracked");
+                let save = files::save(&mut c, "w1", own, &path, "", b"no", soon(5000));
+                note(code(save));
             }
             error => note(code(error)),
         }
@@ -332,7 +335,7 @@ fn an_agent_reads_its_own_worktree_and_a_plain_panel_reads_none() {
     );
     assert_eq!(
         read("agent"),
-        "forbidden\nnot_found\nforbidden\nfalse\n1 main\nforbidden\none forbidden\n"
+        "forbidden\nnot_found\nforbidden\nfalse\n1 main\nforbidden\none forbidden\nmissing capability files_save\n"
     );
 }
 

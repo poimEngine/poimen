@@ -277,6 +277,36 @@
       ],
       "type": "object"
     },
+    "FileSaved": {
+      "properties": {
+        "next": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/GitPage"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Where the next part goes. Absent once the file is saved."
+        },
+        "root": {
+          "format": "uuid",
+          "type": "string"
+        },
+        "version": {
+          "description": "The version of the saved file. Absent while more parts are expected.",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "root"
+      ],
+      "type": "object"
+    },
     "Frame": {
       "properties": {
         "change": {
@@ -971,6 +1001,22 @@
           "required": [
             "type",
             "content"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "saved": {
+              "$ref": "#/$defs/FileSaved"
+            },
+            "type": {
+              "const": "files_saved",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "saved"
           ],
           "type": "object"
         },

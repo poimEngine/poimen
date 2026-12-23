@@ -446,7 +446,15 @@ Los comandos de `control` son de consulta. El [SDK v2](../protocol/schema/README
 
 Usa `poimen pane resolve w1:p2` para obtener el ID de la sesión en ejecución, su estado y el espacio, pestaña y máquina del panel. Desde una shell administrada puedes usar `poimen pane resolve --current`. Si has cerrado el panel, la orden devuelve `unknown_pane`. Para descubrir los paneles disponibles, usa `poimen pane list`.
 
-El SDK también permite listar carpetas, buscar por nombre y leer archivos de un proyecto con `poimen_sdk::files` (`open`, `list`, `find` y `read`). Aún no hay comando de CLI ni vista para esto. La lectura se corta a los 4 MiB, no sigue enlaces y no entra en `.git`. Los archivos que Git ignora salen marcados en las listas y no aparecen en las búsquedas. Un agente gestionado solo puede abrir su worktree y no puede leer por esta vía los archivos ignorados, como `.env`.
+El SDK también permite listar carpetas, buscar por nombre y leer archivos de un proyecto con `poimen_sdk::files` (`open`, `list`, `find`, `read` y `save`). Aún no hay comando de CLI ni vista para esto. La lectura se corta a los 4 MiB, no sigue enlaces y no entra en `.git`. Los archivos que Git ignora salen marcados en las listas y no aparecen en las búsquedas. Un agente gestionado solo puede abrir su worktree y no puede leer por esta vía los archivos ignorados, como `.env`.
+
+`save` reemplaza un archivo existente de hasta 4 MiB y solo está disponible para el operador:
+
+- Necesita la huella (`version`) que devolvió `read`. Si el archivo cambió desde entonces responde `conflict` y no lo toca: vuelve a leerlo antes de guardar.
+- `unwritable_file` indica que no se puede reemplazar. Revisa si es de solo lectura, de otro usuario, un enlace o tiene varios enlaces duros.
+- Conserva permisos, dueño y atributos. No crea archivos ni carpetas nuevas.
+- Si otro programa guarda justo antes del reemplazo, su cambio puede perderse. Esa ventana es muy corta, pero existe.
+- Si el daemon se interrumpe durante un guardado puede quedar un archivo `.poimen-save-*.tmp`. Puedes borrarlo.
 
 La CLI usa `PoimenClient::resolve_pane` del SDK. Con un daemon actualizado consulta directamente el panel por su ID. Si el daemon v1 carece de esa capacidad, conserva la compatibilidad leyendo la lista. Un rechazo de permisos se entrega al llamante sin hacer otra consulta.
 
@@ -675,6 +683,7 @@ chmod 600 ~/.config/poimen/config.toml ~/.config/poimen/init.lua 2>/dev/null || 
 | 2026-12-23 | Issue #295 (PR #301) | El historial guardado en disco bajo presión de memoria se restaura aunque la terminal haya cambiado de ancho: se rellena o se recorta cada línea sin reflujo, y un carácter ancho cortado se descarta. |
 | 2026-12-23 | Issue #331 (lectura de Git en el daemon) | La lista y el diff de Git Changes los lee el daemon, con límite de tiempo y sin seguir enlaces. Las teclas y la pantalla no cambian. `s`, `u` y `:commit` siguen ejecutándose desde la TUI. |
 | 2026-12-23 | Issue #331 (escritura de Git en el daemon) | `s`, `u` y `:commit` los ejecuta el daemon. Si el índice cambió fuera de la vista, no se toca nada y la lista se actualiza. `:commit` ya no bloquea la pantalla mientras corren los hooks. |
+| 2026-12-23 | Issue #332 (guardado de archivos en el daemon) | El SDK puede reemplazar un archivo si no cambió desde que se leyó. Si cambió, responde `conflict` y no lo toca. |
 | 2026-12-23 | Issue #332 (lectura de archivos en el daemon) | El SDK puede listar carpetas, buscar por nombre y leer archivos de un proyecto. No cambia ninguna tecla ni comando. |
 | 2026-12-23 | Issue #302 (PR #303) | Si `poimen spawn`, `:spawn`, un patrón o MCP fallan antes de arrancar, se retiran el worktree y la rama recién creados, salvo que contengan trabajo (Git se niega y quedan conservados, con aviso). La pestaña vacía no se cierra sola. |
 | 2026-12-23 | Issue #238 (PR #309) | Nuevo crate interno `poimen-net` (puente asíncrono aislado para el transporte entre equipos). Sin efecto para el usuario: la característica `net` del daemon está apagada por defecto y no hay red ni tokio en el binario habitual. |

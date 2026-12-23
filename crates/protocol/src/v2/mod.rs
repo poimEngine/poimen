@@ -3,7 +3,7 @@
 use crate::watch::{Frame, Page};
 pub mod files;
 pub mod git;
-use files::{FileContent, FileList, FileMatches};
+use files::{FileContent, FileList, FileMatches, FileSaved};
 use git::{GitCommitState, GitDiff, GitPage, GitPath, GitSection, GitStatus, GitWorktree};
 pub use poimen_domain::{
     lifecycle::{Dependency, Node, Plan},
@@ -41,6 +41,7 @@ pub const CAPABILITIES: &[&str] = &[
     "files_list",
     "files_find",
     "files_read",
+    "files_save",
 ];
 pub const MAX_WAIT_MS: u32 = 15_000;
 pub const MAX_DEADLINE_MS: u64 = 60_000;
@@ -246,6 +247,19 @@ pub enum Operation {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         page: Option<GitPage>,
     },
+    /// Replace an existing file. `version` is the one that was read. The parts
+    /// go in order on one connection, and only the `last` one touches the file.
+    FilesSave {
+        workspace: String,
+        root: Uuid,
+        path: GitPath,
+        version: String,
+        /// Base64, at most `FILE_PAGE_BYTES` once decoded.
+        data: String,
+        last: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        page: Option<GitPage>,
+    },
 }
 
 impl Operation {
@@ -278,6 +292,7 @@ impl Operation {
             Self::FilesList { .. } => "files_list",
             Self::FilesFind { .. } => "files_find",
             Self::FilesRead { .. } => "files_read",
+            Self::FilesSave { .. } => "files_save",
         }
     }
 }
@@ -361,6 +376,9 @@ pub enum Reply {
     },
     FilesContent {
         content: FileContent,
+    },
+    FilesSaved {
+        saved: FileSaved,
     },
     Error {
         code: String,

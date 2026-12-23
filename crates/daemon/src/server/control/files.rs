@@ -2,7 +2,8 @@
 use super::*;
 use crate::git::{Content, Found, Listing};
 use poimen_protocol::v2::files::{
-    FILE_PAGE_BYTES, FileContent, FileEntry, FileList, FileMatches, MAX_QUERY_BYTES,
+    FILE_PAGE_BYTES, FileContent, FileEntry, FileList, FileMatches, FileSaved, MAX_FILE_BYTES,
+    MAX_QUERY_BYTES,
 };
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::path::{Path, PathBuf};
@@ -14,6 +15,8 @@ pub(super) enum Files {
     List(PathBuf, Listing),
     Found(String, Found),
     Content(PathBuf, Content),
+    /// Parts of a save, with the version they replace.
+    Draft(PathBuf, String, Vec<u8>),
 }
 
 /// How many of these encoded names fit in one page. At least one always does.
@@ -220,5 +223,60 @@ impl Session<'_> {
             self.git = None;
         }
         Ok(Reply::FilesContent { content })
+    }
+
+    pub(super) fn files_save(
+        &mut self,
+        workspace: &str,
+        root: Uuid,
+        path: &git::GitPath,
+        version: String,
+        (data, last): (String, bool),
+        page: Option<git::GitPage>,
+    ) -> Outcome<Reply> {
+        self.operator(workspace)?;
+        let opened = self.shared.git.root(&self.principal, workspace, root)?;
+        let path = crate::git::relative(path)?;
+        let data = FileContent::decode(&data).ok_or("invalid_request")?;
+        if data.len() > FILE_PAGE_BYTES || (data.is_empty() && !last) {
+            return Err("invalid_request");
+        }
+        let page = match page {
+            Some(page) => page,
+            None => {
+                let draft = Files::Draft(path.clone(), version.clone(), Vec::new());
+                self.keep(root, KeptBody::Files(draft))
+            }
+        };
+        self.kept(page, root)?;
+        // Any mistake below ends this save. The client starts again.
+        let Some(mut kept) = self.git.take() else {
+            return Err("cursor_expired");
+        };
+        let KeptBody::Files(Files::Draft(asked, expected, bytes)) = &mut kept.body else {
+            return Err("cursor_expired");
+        };
+        if *asked != path || *expected != version {
+            return Err("cursor_expired");
+        }
+        if page.offset as usize != bytes.len() || bytes.len() + data.len() > MAX_FILE_BYTES {
+            return Err("invalid_request");
+        }
+        bytes.extend(data);
+        let mut saved = FileSaved {
+            root,
+            version: None,
+            next: None,
+        };
+        if last {
+            saved.version = Some(self.shared.git.save(&opened, &path, &version, bytes)?);
+        } else {
+            saved.next = Some(git::GitPage {
+                snapshot: page.snapshot,
+                offset: bytes.len() as u32,
+            });
+            self.git = Some(kept);
+        }
+        Ok(Reply::FilesSaved { saved })
     }
 }

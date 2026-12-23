@@ -70,11 +70,26 @@ pub struct FileContent {
     pub next: Option<GitPage>,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct FileSaved {
+    pub root: Uuid,
+    /// The version of the saved file. Absent while more parts are expected.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub version: Option<String>,
+    /// Where the next part goes. Absent once the file is saved.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next: Option<GitPage>,
+}
+
 impl FileContent {
     pub fn encode(bytes: &[u8]) -> String {
         STANDARD.encode(bytes)
     }
+    pub fn decode(data: &str) -> Option<Vec<u8>> {
+        STANDARD.decode(data).ok()
+    }
     pub fn bytes(&self) -> Option<Vec<u8>> {
-        STANDARD.decode(&self.data).ok()
+        Self::decode(&self.data)
     }
 }

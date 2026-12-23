@@ -1,7 +1,7 @@
 //! Reading project files below an opened root. Every directory on the way is
 //! held open without following links, so replacing one cannot redirect a read.
 use super::*;
-use poimen_local::{directory_names, entry_at, open_beneath, open_dir};
+use poimen_local::{Target, directory_names, entry_at, open_beneath, open_dir};
 use poimen_protocol::v2::files::{FileKind, MAX_FILE_BYTES};
 use std::ffi::OsString;
 use std::fs::File;
@@ -277,6 +277,43 @@ fn kind(mode: u32) -> FileKind {
     }
 }
 
+fn unwritable(error: io::Error) -> &'static str {
+    match error.kind() {
+        io::ErrorKind::NotFound => "not_found",
+        io::ErrorKind::StorageFull | io::ErrorKind::QuotaExceeded => "storage_full",
+        _ => "unwritable_file",
+    }
+}
+
+fn digest(bytes: &[u8]) -> String {
+    format!("{:x}", Sha256::digest(bytes))
+}
+
+impl Service {
+    /// Replace a file that still has `version`, and return the new one.
+    pub(crate) fn save(
+        &self,
+        root: &Root,
+        path: &Path,
+        version: &str,
+        bytes: &[u8],
+    ) -> Outcome<String> {
+        let _saving = lock(&self.saving);
+        let target = Target::open(&root.dir, path).map_err(unwritable)?;
+        let now = target.read(MAX_FILE_BYTES as u64 + 1).map_err(unwritable)?;
+        let new = digest(bytes);
+        let current = digest(&now);
+        // The same save again, after an answer that was lost.
+        if current == new {
+            return Ok(new);
+        }
+        if current != version || !target.replace(bytes).map_err(unwritable)? {
+            return Err("conflict");
+        }
+        Ok(new)
+    }
+}
+
 impl Root {
     pub(crate) fn read(&self, path: &Path) -> Outcome<Content> {
         let file = open_beneath(&self.dir, path, false).map_err(denied)?;
@@ -289,7 +326,7 @@ impl Root {
         bytes.truncate(MAX_FILE_BYTES);
         Ok(Content {
             // The version names the bytes we send, even if the file moves on.
-            version: (!truncated).then(|| format!("{:x}", Sha256::digest(&bytes))),
+            version: (!truncated).then(|| digest(&bytes)),
             size: if truncated { size } else { bytes.len() as u64 },
             binary: bytes.contains(&0),
             truncated,
