@@ -72,6 +72,7 @@ COMMANDS:
                                Manage 3-tier agent skills (project > user > built-in)
   machine <list>               List local and configured private WireGuard machines
   mesh id                      Print this machine's peer id for the network link (needs the iroh build)
+  mesh fleet [--json]          Show the other machines of the network: state, route, latency and load
   mesh grant PEER WORKSPACE [--kind KIND]...  Let a remote machine observe a workspace (all kinds by default)
   mesh revoke PEER [WORKSPACE] Withdraw a remote machine's access, effective on its next read
   mesh grants [PEER]           List what remote machines may observe
@@ -1008,7 +1009,7 @@ fn mesh_config() -> Option<poimen_config::Mesh> {
     cfg.enabled.then_some(cfg)
 }
 
-const MESH_USAGE: &str = "usage: poimen mesh id | grant PEER WORKSPACE [--kind KIND]... | revoke PEER [WORKSPACE] | grants [PEER] | create NETWORK | invite MEMBER | join INVITATION [--wait SECS] | remove MEMBER | members";
+const MESH_USAGE: &str = "usage: poimen mesh id | grant PEER WORKSPACE [--kind KIND]... | revoke PEER [WORKSPACE] | grants [PEER] | create NETWORK | invite MEMBER | join INVITATION [--wait SECS] | remove MEMBER | members | fleet [--json]";
 
 fn run_mesh(runtime_dir: &Path, args: &[String]) -> Result<(), String> {
     match args.first().map(String::as_str) {
@@ -1024,10 +1025,59 @@ fn run_mesh(runtime_dir: &Path, args: &[String]) -> Result<(), String> {
             Err("this build has no network support (build with --features iroh)".into())
         }
         Some("grant" | "revoke" | "grants") => mesh_access(runtime_dir, args),
+        Some("fleet") => mesh_fleet(runtime_dir, args),
         Some("create" | "invite" | "join" | "remove" | "members") => {
             mesh_network(runtime_dir, args)
         }
         _ => Err(MESH_USAGE.into()),
+    }
+}
+
+/// The other machines of the network: state, how each is reached and how old its last signal is.
+/// Plain ASCII, one line per machine, so it reads in 80 columns and in a script.
+fn mesh_fleet(runtime_dir: &Path, args: &[String]) -> Result<(), String> {
+    let json = match args {
+        [_] => false,
+        [_, flag] if flag == "--json" => true,
+        _ => return Err(MESH_USAGE.to_string()),
+    };
+    let mut client = DaemonClient::connect(runtime_dir)?;
+    match client.call(RequestBody::MeshFleet)? {
+        ResponseBody::MeshFleet { rows } => {
+            if json {
+                for row in &rows {
+                    println!("{}", serde_json::to_string(row).map_err(|e| e.to_string())?);
+                }
+                return Ok(());
+            }
+            if rows.is_empty() {
+                println!("no other machines");
+                return Ok(());
+            }
+            println!(
+                "{:<12} {:<8} {:<7} {:>7} {:>7} {:>8} {:>13}",
+                "MACHINE", "STATE", "VIA", "RTT", "AGE", "SESSIONS", "MEM FREE/ALL"
+            );
+            for r in rows {
+                let dash = || "-".to_string();
+                println!(
+                    "{:<12} {:<8} {:<7} {:>7} {:>7} {:>8} {:>13}",
+                    &r.id[..12.min(r.id.len())],
+                    r.state,
+                    r.transport.clone().unwrap_or_else(dash),
+                    r.rtt_ms.map_or_else(dash, |v| format!("{v} ms")),
+                    r.age_secs.map_or_else(dash, |v| format!("{v} s")),
+                    r.sessions.map_or_else(dash, |v| v.to_string()),
+                    match (r.mem_available_mib, r.mem_total_mib) {
+                        (Some(a), Some(t)) => format!("{a}/{t} MiB"),
+                        _ => dash(),
+                    },
+                );
+            }
+            Ok(())
+        }
+        ResponseBody::Error { code, message } => Err(fmt_daemon_error(code, &message)),
+        other => Err(format!("unexpected reply: {other:?}")),
     }
 }
 

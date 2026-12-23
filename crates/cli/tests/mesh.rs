@@ -300,6 +300,9 @@ mod network {
         let o = run(&root, &["create", "net-1"]);
         assert!(!o.status.success());
         assert!(err(&o).contains("no network support"), "{}", err(&o));
+        let o = run(&root, &["fleet"]);
+        assert!(!o.status.success());
+        assert!(err(&o).contains("no network support"), "{}", err(&o));
         let _ = fs::remove_dir_all(&root);
     }
 
@@ -314,6 +317,8 @@ mod network {
             vec!["join", "x", "--wait", "soon"],
             vec!["remove"],
             vec!["members", "extra"],
+            vec!["fleet", "--yaml"],
+            vec!["fleet", "--json", "x"],
         ] {
             let o = run(&root, &args);
             assert!(!o.status.success(), "{args:?}");
@@ -364,6 +369,34 @@ mod network {
         assert!(
             seen.contains(&format!("member {b_id}")) && seen.contains("epoch 2"),
             "{seen}"
+        );
+        // After a heartbeat the authority shows B alive, with how it is reached and its load.
+        let deadline = Instant::now() + Duration::from_secs(45);
+        let row = loop {
+            let fleet = run(&a, &["fleet", "--json"]);
+            let line = out(&fleet).lines().next().unwrap_or("").to_string();
+            if line.contains("\"state\":\"online\"") {
+                break line;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "no heartbeat from B: {line:?} {}",
+                err(&fleet)
+            );
+            thread::sleep(Duration::from_millis(500));
+        };
+        assert!(
+            row.contains(&b_id) && row.contains("\"transport\":\"direct\""),
+            "{row}"
+        );
+        let table = out(&run(&a, &["fleet"]));
+        assert!(
+            table.contains("MACHINE") && table.contains(&b_id[..12]) && table.contains("online"),
+            "{table}"
+        );
+        assert!(
+            table.lines().all(|l| l.is_ascii() && l.len() <= 80),
+            "{table}"
         );
         // Removing it takes it out of the authority's list for good.
         assert!(run(&a, &["remove", &b_id]).status.success());
