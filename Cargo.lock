@@ -2752,6 +2752,9 @@ name = "poimen-net"
 version = "0.0.0"
 dependencies = [
  "iroh",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
  "tokio",
 ]
 
