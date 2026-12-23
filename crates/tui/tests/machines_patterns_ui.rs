@@ -2,12 +2,12 @@ use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use poimen_config::{KeymapConfig, MachinePresence, ThemeConfig, TuiConfig, builtin_patterns};
 use poimen_domain::session::SessionId;
 use poimen_domain::topology::{TabId, WorkspaceId};
-use poimen_protocol::StateInfo;
+use poimen_protocol::{FleetRowInfo, StateInfo};
 use poimen_tui::activity::AgentActivity;
 use poimen_tui::commands::{PaletteCommand, parse_command};
 use poimen_tui::focus::{Action, FocusMode, InputRouter};
 use poimen_tui::layout::{
-    HitAction, LayoutMetrics, MachineOverlayRow, OverlayMode, SessionSummary, ViewState,
+    FleetView, HitAction, LayoutMetrics, MachineOverlayRow, OverlayMode, SessionSummary, ViewState,
     render_with_layout,
 };
 use poimen_tui::split::PaneLayout;
@@ -134,6 +134,7 @@ fn renders_wireguard_machines_and_patterns_modals_at_80x24_and_140x40() {
         read_only_panes: BTreeSet::new(),
         change_groups: Vec::new(),
         selected_diff_lines: Vec::new(),
+        fleet: Default::default(),
         machine_rows: vec![
             MachineOverlayRow {
                 name: "local".into(),
@@ -179,6 +180,91 @@ fn renders_wireguard_machines_and_patterns_modals_at_80x24_and_140x40() {
                 .iter()
                 .any(|r| r.action == HitAction::AttachMachineIndex(1))
         );
+
+        // The network under the WireGuard machines (#158): presence, route, latency, age, load.
+        let row = |id: &str, st: &str, via: Option<&str>, age: Option<u64>, mem: Option<u64>| {
+            FleetRowInfo {
+                id: id.into(),
+                state: st.into(),
+                transport: via.map(str::to_owned),
+                rtt_ms: via.map(|_| 12),
+                age_secs: age,
+                sessions: mem.map(|_| 3),
+                mem_total_mib: mem.map(|m| m * 2),
+                mem_available_mib: mem,
+            }
+        };
+        state.fleet = FleetView {
+            rows: vec![
+                row(
+                    "3e09b428403e09b428",
+                    "online",
+                    Some("direct"),
+                    Some(4),
+                    Some(9216),
+                ),
+                row(
+                    "a1b2c3d4e5f6a7b8c9",
+                    "unknown",
+                    Some("relay"),
+                    Some(80),
+                    Some(4096),
+                ),
+                row("ffeeddccbbaa998877", "offline", None, Some(900), Some(2048)),
+                row("0011223344556677aa", "unknown", None, None, None),
+            ],
+            note: None,
+        };
+        let (_, out_f) = render_metrics(&state, w, h);
+        assert!(out_f.contains("NETWORK (poimen mesh)"), "fleet:\n{out_f}");
+        assert!(
+            out_f.contains("hetzner-wg"),
+            "the WireGuard rows stayed:\n{out_f}"
+        );
+        for line in ["3e09b428403e", "[online]", "direct", "12ms", "4s", "9.0G"] {
+            assert!(out_f.contains(line), "{line} missing:\n{out_f}");
+        }
+        assert!(
+            out_f.contains("[unknown]") && out_f.contains("[offline]") && out_f.contains("relay"),
+            "fleet:\n{out_f}"
+        );
+        // Last valid sample and its age stay for an offline machine; a never-heard one shows dashes.
+        assert!(
+            out_f.contains("900s") && out_f.contains("2.0G"),
+            "fleet:\n{out_f}"
+        );
+        assert!(
+            out_f
+                .lines()
+                .any(|l| l.contains("0011223344") && l.contains(" - ")),
+            "fleet:\n{out_f}"
+        );
+        if ascii {
+            // The modal title already carries a dash of its own; the fleet section is plain ASCII.
+            let section: String = out_f
+                .lines()
+                .skip_while(|l| !l.contains("NETWORK (poimen mesh)"))
+                .take(6)
+                .collect::<Vec<_>>()
+                .join("\n");
+            assert!(
+                section.is_ascii(),
+                "non-ASCII in the fleet section:\n{section}"
+            );
+        }
+        assert!(out_f.lines().all(|l| l.chars().count() <= w as usize));
+
+        // Without a network the modal says what to do instead of staying empty or failing.
+        state.fleet = FleetView {
+            rows: vec![],
+            note: Some("the network link is off: set [mesh] enabled = true".into()),
+        };
+        let (_, out_n) = render_metrics(&state, w, h);
+        assert!(
+            out_n.contains("NETWORK (poimen mesh)") && out_n.contains("link is off"),
+            "{out_n}"
+        );
+        state.fleet = FleetView::default();
 
         state.overlay = OverlayMode::Patterns;
         let (mp, out_p) = render_metrics(&state, w, h);

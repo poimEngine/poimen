@@ -109,6 +109,7 @@ fn split_state() -> (ViewState, SessionId, SessionId) {
         read_only_panes: Default::default(),
         change_groups: Vec::new(),
         selected_diff_lines: Vec::new(),
+        fleet: Default::default(),
         machine_rows: Vec::new(),
         work: Default::default(),
         catalog_lines: Vec::new(),

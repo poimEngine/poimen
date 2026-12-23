@@ -58,6 +58,14 @@ pub struct MachineOverlayRow {
     pub is_local: bool,
 }
 
+/// The network fleet as the daemon reports it: one row per other machine, or a note saying why
+/// there are none (link off, no network yet). Read only: nothing here can be attached.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct FleetView {
+    pub rows: Vec<poimen_protocol::FleetRowInfo>,
+    pub note: Option<String>,
+}
+
 /// Summary row displayed in the interactive Roles overlay.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RoleOverlayRow {
@@ -152,6 +160,8 @@ pub struct ViewState {
     pub selected_diff_lines: Vec<String>,
     /// Local + configured private WireGuard machines for `OverlayMode::Machines` (`12`).
     pub machine_rows: Vec<MachineOverlayRow>,
+    /// The other machines of the poimen network, shown under the WireGuard ones (`12`, #158).
+    pub fleet: FleetView,
     /// Built-in + custom multi-role Patterns for `OverlayMode::Patterns` (`11 §8`).
     pub pattern_rows: Vec<PatternSpec>,
     pub work: crate::work::Display,
@@ -168,7 +178,7 @@ const HELP_ROWS: &[&str] = &[
     "  R Roles | S Skills | G Git Diff | T Tasks | M Hosts (WG) | P Patterns | ? Help",
     "  F2 / Space r r Rename selected item | Ctrl-u clear | Enter save | Esc cancel",
     "  Space r s/n/l  Roles | Space s n/a/l Skills | Space g d Diff | Space l Tasks",
-    "  Space m        WireGuard Remote Machines (:hosts) — private VPN IPs only",
+    "  Space m        Hosts (:hosts): WireGuard machines + the poimen network",
     "  Space p        Multi-Role Patterns (:patterns / :pattern run <name> [task])",
     "  :work [workspace] | :work submit FILE REV GOAL  Follow runs and answer",
     "  :catalog list | show KIND NAME | import | copy | assign | export",
@@ -2279,13 +2289,79 @@ fn render_machines_modal_body(
         });
         lines.push(Line::from(Span::styled(row, st)));
     }
-    if (state.machine_rows.len() as u16 + 2) < area.height {
+    render_fleet(&mut lines, area, state);
+    if (state.machine_rows.len() as u16 + 2 + fleet_height(&state.fleet)) < area.height {
         lines.push(Line::default());
         lines.push(Line::from(
             " Configure WireGuard peers under [machines.<name>] in ~/.config/poimen/config.toml (private VPN IPs only).",
         ));
     }
     frame.render_widget(Paragraph::new(lines), area);
+}
+
+/// Lines the fleet section needs: a blank, a title, and a header plus a row each (or one note).
+fn fleet_height(fleet: &FleetView) -> u16 {
+    let body = match &fleet.note {
+        Some(_) => 1,
+        None => 1 + fleet.rows.len(),
+    };
+    (2 + body) as u16
+}
+
+fn fleet_presence(state: &str) -> &'static str {
+    match state {
+        "online" => MachinePresence::Online,
+        "offline" => MachinePresence::Offline,
+        _ => MachinePresence::Unknown,
+    }
+    .badge()
+}
+
+/// The network machines under the WireGuard table. ASCII only and within 60 columns, so it reads
+/// the same at 80x24, in a plain terminal and over SSH (`09`).
+fn render_fleet(lines: &mut Vec<Line<'static>>, area: Rect, state: &ViewState) {
+    // The network section comes after the machine rows that fit; never push them out of the modal.
+    let used = lines.len() as u16;
+    if used + 3 > area.height {
+        return;
+    }
+    lines.push(Line::default());
+    lines.push(Line::from(Span::styled(
+        " NETWORK (poimen mesh) - read only".to_string(),
+        Style::default().add_modifier(Modifier::BOLD),
+    )));
+    if let Some(note) = &state.fleet.note {
+        lines.push(Line::from(format!(
+            " {}",
+            truncate_chars(note, area.width.saturating_sub(2) as usize)
+        )));
+        return;
+    }
+    lines.push(Line::from(Span::styled(
+        format!(
+            " {:<12} {:<10} {:<7} {:>6} {:>6} {:>4} {:>8}",
+            "MACHINE", "STATE", "VIA", "RTT", "AGE", "SESS", "FREE"
+        ),
+        Style::default().add_modifier(Modifier::BOLD),
+    )));
+    let room = area.height.saturating_sub(lines.len() as u16) as usize;
+    for r in state.fleet.rows.iter().take(room) {
+        let dash = || "-".to_string();
+        let free = r
+            .mem_available_mib
+            .map_or_else(dash, |m| format!("{:.1}G", m as f64 / 1024.0));
+        lines.push(Line::from(format!(
+            " {:<12} {:<10} {:<7} {:>6} {:>6} {:>4} {:>8}",
+            // The fingerprint: the first 12 characters of the id, the same as `poimen mesh fleet`.
+            r.id.chars().take(12).collect::<String>(),
+            fleet_presence(&r.state),
+            r.transport.clone().unwrap_or_else(dash),
+            r.rtt_ms.map_or_else(dash, |v| format!("{v}ms")),
+            r.age_secs.map_or_else(dash, |v| format!("{v}s")),
+            r.sessions.map_or_else(dash, |v| v.to_string()),
+            free,
+        )));
+    }
 }
 
 fn render_patterns_modal_body(

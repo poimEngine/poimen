@@ -125,6 +125,7 @@ fn sample_overlay_state(overlay: OverlayMode, ascii_only: bool) -> ViewState {
         read_only_panes: BTreeSet::new(),
         change_groups: Vec::new(),
         selected_diff_lines: Vec::new(),
+        fleet: Default::default(),
         machine_rows: Vec::new(),
         work: Default::default(),
         catalog_lines: Vec::new(),
