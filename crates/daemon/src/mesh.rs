@@ -10,7 +10,7 @@ use crate::net::iroh_transport::{self, EndpointId, IrohConfig, IrohTransport, Re
 use crate::net::{Frame, Limits, Net};
 use std::collections::{BTreeSet, HashMap};
 use std::io;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread::{self, JoinHandle};
@@ -108,4 +108,27 @@ impl Drop for Mesh {
     fn drop(&mut self) {
         self.stop();
     }
+}
+
+/// `$XDG_STATE_HOME/poimen/mesh.key` (or `~/.local/state/poimen/mesh.key`). The directory is
+/// created private; the key lives outside the runtime directory so it survives a logout.
+pub fn default_key_path() -> io::Result<PathBuf> {
+    let abs = |name: &str| {
+        std::env::var_os(name)
+            .map(PathBuf::from)
+            .filter(|p| p.is_absolute())
+    };
+    let state = abs("XDG_STATE_HOME")
+        .or_else(|| abs("HOME").map(|h| h.join(".local").join("state")))
+        .ok_or_else(|| io::Error::other("neither XDG_STATE_HOME nor HOME is an absolute path"))?
+        .join("poimen");
+    crate::ensure_owned_dir(&state, crate::current_uid()?)?;
+    Ok(state.join("mesh.key"))
+}
+
+/// This machine's id for `key_path`, creating the key (mode 0600) on first use.
+pub fn identity(key_path: &Path) -> io::Result<String> {
+    Ok(iroh_transport::load_or_create_key(key_path)?
+        .public()
+        .to_string())
 }
