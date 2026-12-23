@@ -17,8 +17,7 @@ use poimen_config::{
     write_default_user_config, write_default_user_lua,
 };
 use poimen_daemon::{
-    Config as DaemonConfig, current_uid, default_runtime_dir, read_meta, serve_until_with_governor,
-    session_dir, socket_path,
+    Config as DaemonConfig, current_uid, default_runtime_dir, read_meta, session_dir, socket_path,
 };
 use poimen_domain::session::SessionId;
 use poimen_domain::topology::{MachineId, PaneContext, PaneId, TabId, WorkspaceId};
@@ -369,7 +368,6 @@ fn parse_session_arg(args: &[String], cmd: &str) -> Result<SessionId, String> {
 }
 
 fn run_daemon(runtime_dir: &Path, governor: Box<dyn ResourceGovernor>) -> Result<(), String> {
-    let _mesh = start_mesh();
     let exe = std::env::current_exe().map_err(|e| format!("cannot locate poimen binary: {e}"))?;
     let owner_uid = current_uid().map_err(|e| format!("cannot determine uid: {e}"))?;
     eprintln!(
@@ -377,17 +375,21 @@ fn run_daemon(runtime_dir: &Path, governor: Box<dyn ResourceGovernor>) -> Result
         socket_path(runtime_dir).display(),
         std::process::id()
     );
-    serve_until_with_governor(
-        DaemonConfig {
-            runtime_dir: runtime_dir.to_path_buf(),
-            holder_program: exe,
-            holder_args: vec!["holder".to_string()],
-            owner_uid,
-        },
-        Arc::new(AtomicBool::new(false)),
-        governor,
-    )
-    .map_err(|e| format!("daemon exited with error: {e}"))
+    let config = DaemonConfig {
+        runtime_dir: runtime_dir.to_path_buf(),
+        holder_program: exe,
+        holder_args: vec!["holder".to_string()],
+        owner_uid,
+    };
+    let shutdown = Arc::new(AtomicBool::new(false));
+    #[cfg(feature = "iroh")]
+    let served = poimen_daemon::serve_until_with_mesh(config, shutdown, governor, mesh_settings());
+    #[cfg(not(feature = "iroh"))]
+    let served = {
+        warn_if_mesh_enabled();
+        poimen_daemon::serve_until_with_governor(config, shutdown, governor)
+    };
+    served.map_err(|e| format!("daemon exited with error: {e}"))
 }
 
 fn run_holder(args: &[String], governor: &dyn ResourceGovernor) -> Result<(), String> {
@@ -958,7 +960,34 @@ pub fn main_with_governor(governor: Box<dyn ResourceGovernor>) -> ExitCode {
 
 /// The network link: off unless the user's `[mesh] enabled = true` and this build has iroh.
 /// A problem here never stops the local daemon; it is reported and the daemon runs without a network.
-fn start_mesh() -> Option<MeshGuard> {
+#[cfg(feature = "iroh")]
+fn mesh_settings() -> Option<poimen_daemon::mesh::MeshSettings> {
+    let cfg = mesh_config()?;
+    match poimen_daemon::mesh::default_key_path() {
+        Ok(key_path) => Some(poimen_daemon::mesh::MeshSettings {
+            key_path,
+            relays: cfg.relays,
+            allowed: cfg.allowed,
+            addresses: Vec::new(),
+        }),
+        Err(e) => {
+            eprintln!("poimen network link not started: {e}");
+            None
+        }
+    }
+}
+
+#[cfg(not(feature = "iroh"))]
+fn warn_if_mesh_enabled() {
+    if mesh_config().is_some() {
+        eprintln!(
+            "poimen: [mesh] enabled = true, but this build has no network support (build with --features iroh)"
+        );
+    }
+}
+
+/// The user's `[mesh]` section when it is enabled.
+fn mesh_config() -> Option<poimen_config::Mesh> {
     let cfg = poimen_config::config_root(
         std::env::var_os("XDG_CONFIG_HOME").as_deref(),
         std::env::var_os("HOME").as_deref(),
@@ -967,43 +996,8 @@ fn start_mesh() -> Option<MeshGuard> {
     .and_then(|root| poimen_config::load(&root, None, current_uid().ok()?).ok())?
     .config
     .mesh;
-    if !cfg.enabled {
-        return None;
-    }
-    #[cfg(feature = "iroh")]
-    {
-        use poimen_daemon::mesh::{Mesh, MeshSettings, default_key_path};
-        let started = default_key_path().and_then(|key_path| {
-            Mesh::start(MeshSettings {
-                key_path,
-                relays: cfg.relays,
-                allowed: cfg.allowed,
-            })
-        });
-        match started {
-            Ok(mesh) => {
-                eprintln!("poimen network link on, peer id {}", mesh.id());
-                Some(MeshGuard(mesh))
-            }
-            Err(e) => {
-                eprintln!("poimen network link not started: {e}");
-                None
-            }
-        }
-    }
-    #[cfg(not(feature = "iroh"))]
-    {
-        eprintln!(
-            "poimen: [mesh] enabled = true, but this build has no network support (build with --features iroh)"
-        );
-        None
-    }
+    cfg.enabled.then_some(cfg)
 }
-
-#[cfg(feature = "iroh")]
-struct MeshGuard(#[allow(dead_code)] poimen_daemon::mesh::Mesh);
-#[cfg(not(feature = "iroh"))]
-struct MeshGuard;
 
 fn run_mesh(args: &[String]) -> Result<(), String> {
     match args {

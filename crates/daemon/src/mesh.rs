@@ -6,8 +6,8 @@
 //! and its single SQLite writer, and talks to the network only through two bounded queues, so no
 //! lock is ever held across a network wait. The worker speaks the common peer protocol (#153): it
 //! negotiates version, operations and frame limit first, and refuses anything outside the agreement.
-//! Serving the agreed read operations is the next step (#155); until then a valid request gets a
-//! `not_implemented` answer, never an execution.
+//! An agreed request goes to the `Serve` function the daemon supplies (reads under the peer's grant,
+//! #155); without one the answer is `not_implemented`, never an execution.
 use crate::net::iroh_transport::{self, EndpointId, IrohConfig, IrohTransport, RelayUrl};
 use crate::net::{Frame, Limits, Net};
 use poimen_protocol::peer::{self, Agreement, Offer, PeerMessage, Rejection};
@@ -20,6 +20,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
+/// Answers one agreed request from a peer (an id of 64 hex characters).
+pub type Serve = Box<dyn FnMut(&str, v2::Operation) -> v2::Reply + Send>;
+
 #[derive(Debug, Clone, Default)]
 pub struct MeshSettings {
     /// Where the 32-byte secret key lives (created with mode 0600).
@@ -28,17 +31,20 @@ pub struct MeshSettings {
     pub relays: Vec<String>,
     /// Peer ids that may connect. Empty admits nobody.
     pub allowed: Vec<String>,
+    /// Known direct addresses of peers (`id`, `host:port`), for peers on a LAN and for tests.
+    pub addresses: Vec<(String, std::net::SocketAddr)>,
 }
 
 pub struct Mesh {
     net: Arc<Net>,
     id: EndpointId,
+    local: Vec<std::net::SocketAddr>,
     stop: Arc<AtomicBool>,
     worker: Option<JoinHandle<()>>,
 }
 
 impl Mesh {
-    pub fn start(settings: MeshSettings) -> io::Result<Self> {
+    pub fn start(settings: MeshSettings, serve: Option<Serve>) -> io::Result<Self> {
         let secret = iroh_transport::load_or_create_key(&settings.key_path)?;
         let id = secret.public();
         let relays = settings
@@ -61,10 +67,15 @@ impl Mesh {
             secret,
             relays,
             allowed,
-            addresses: HashMap::new(),
+            addresses: addresses_by_peer(&settings.addresses)?,
         };
+        let (local_tx, local_rx) = std::sync::mpsc::channel();
         let (net, inbox) = Net::start_with(
-            move || async move { IrohTransport::bind(cfg).await },
+            move || async move {
+                let transport = IrohTransport::bind(cfg).await?;
+                let _ = local_tx.send(transport.local_addrs());
+                Ok(transport)
+            },
             Limits::default(),
         )?;
         let net = Arc::new(net);
@@ -72,7 +83,7 @@ impl Mesh {
         let worker = thread::Builder::new().name("poimen-mesh".into()).spawn({
             let (net, stop) = (net.clone(), stop.clone());
             move || {
-                let mut peers = Peers::new();
+                let mut peers = Peers::new(serve);
                 while !stop.load(Ordering::Relaxed) {
                     match inbox.recv_timeout(Duration::from_millis(200)) {
                         Ok(Some(frame)) => {
@@ -89,9 +100,15 @@ impl Mesh {
         Ok(Self {
             net,
             id,
+            local: local_rx.recv().unwrap_or_default(),
             stop,
             worker: Some(worker),
         })
+    }
+
+    /// Sockets this machine listens on, with loopback in place of unspecified addresses.
+    pub fn local_addrs(&self) -> &[std::net::SocketAddr] {
+        &self.local
     }
 
     /// This machine's public identity: what other machines put in their allow list.
@@ -140,6 +157,7 @@ pub fn identity(key_path: &Path) -> io::Result<String> {
 /// What each connected peer agreed to. The peer list itself is closed by the transport, so only
 /// allowed machines get here; the map is still bounded.
 struct Peers {
+    serve: Option<Serve>,
     local: Offer,
     agreed: HashMap<String, Agreement>,
 }
@@ -147,8 +165,9 @@ struct Peers {
 const MAX_PEERS: usize = 256;
 
 impl Peers {
-    fn new() -> Self {
+    fn new(serve: Option<Serve>) -> Self {
         Self {
+            serve,
             local: Offer::local(),
             agreed: HashMap::new(),
         }
@@ -203,18 +222,35 @@ impl Peers {
                 };
                 match allowed {
                     Err(rejection) => Self::refuse(peer, rejection),
-                    Ok(()) => Self::reply(
-                        peer,
-                        &PeerMessage::Response {
+                    Ok(()) => {
+                        let max = self.agreed.get(&peer).map_or(0, |a| a.max_frame) as usize;
+                        let result = match self.serve.as_mut() {
+                            Some(serve) => serve(&peer, request.operation),
+                            None => v2::Reply::Error {
+                                code: "not_implemented".into(),
+                                message: "this machine does not serve peer requests".into(),
+                            },
+                        };
+                        let mut message = PeerMessage::Response {
                             response: v2::Response {
                                 id: request.id,
-                                result: v2::Reply::Error {
-                                    code: "not_implemented".into(),
-                                    message: "serving peer requests arrives with #155".into(),
-                                },
+                                result,
                             },
-                        },
-                    ),
+                        };
+                        // An answer that does not fit the agreed frame is replaced, never cut.
+                        if serde_json::to_vec(&message).map_or(true, |b| b.len() > max) {
+                            message = PeerMessage::Response {
+                                response: v2::Response {
+                                    id: request.id,
+                                    result: v2::Reply::Error {
+                                        code: "frame_too_large".into(),
+                                        message: "the answer does not fit the agreed frame".into(),
+                                    },
+                                },
+                            };
+                        }
+                        Self::reply(peer, &message)
+                    }
                 }
             }
             // Only this machine answers; a peer cannot send us answers or verdicts.
@@ -223,6 +259,19 @@ impl Peers {
             | PeerMessage::Response { .. } => None,
         }
     }
+}
+
+fn addresses_by_peer(
+    list: &[(String, std::net::SocketAddr)],
+) -> io::Result<HashMap<EndpointId, Vec<std::net::SocketAddr>>> {
+    let mut out: HashMap<EndpointId, Vec<std::net::SocketAddr>> = HashMap::new();
+    for (id, addr) in list {
+        let id = id
+            .parse::<EndpointId>()
+            .map_err(|e| io::Error::other(e.to_string()))?;
+        out.entry(id).or_default().push(*addr);
+    }
+    Ok(out)
 }
 
 #[cfg(test)]
@@ -262,7 +311,7 @@ mod tests {
 
     #[test]
     fn nothing_runs_before_the_handshake() {
-        let mut peers = Peers::new();
+        let mut peers = Peers::new(None);
         let reply = decode(peers.handle(frame(&request(list()))));
         assert!(matches!(
             reply,
@@ -274,7 +323,7 @@ mod tests {
 
     #[test]
     fn after_the_handshake_only_agreed_operations_pass() {
-        let mut peers = Peers::new();
+        let mut peers = Peers::new(None);
         let hello = PeerMessage::Hello {
             offer: Offer::local(),
         };
@@ -309,7 +358,7 @@ mod tests {
 
     #[test]
     fn an_incompatible_peer_is_diagnosed_and_stays_without_access() {
-        let mut peers = Peers::new();
+        let mut peers = Peers::new(None);
         let offer = Offer {
             versions: vec![9],
             capabilities: vec!["apply".into()],
@@ -330,7 +379,7 @@ mod tests {
 
     #[test]
     fn garbage_and_peer_verdicts_are_handled_safely() {
-        let mut peers = Peers::new();
+        let mut peers = Peers::new(None);
         let junk = Frame {
             peer: "peer-a".into(),
             payload: b"{\"type\":\"hello\"".to_vec(),
@@ -355,5 +404,38 @@ mod tests {
             decode(peers.handle(frame(&request(list())))),
             PeerMessage::Rejected { .. }
         ));
+    }
+
+    #[test]
+    fn an_agreed_request_reaches_the_server_and_an_oversized_answer_is_replaced() {
+        let mut peers = Peers::new(Some(Box::new(|peer, _| {
+            assert_eq!(peer, "peer-a");
+            v2::Reply::Error {
+                code: "big".into(),
+                message: "x".repeat(70_000),
+            }
+        })));
+        let hello = PeerMessage::Hello {
+            offer: Offer::local(),
+        };
+        assert!(matches!(
+            decode(peers.handle(frame(&hello))),
+            PeerMessage::Accepted { .. }
+        ));
+        match decode(peers.handle(frame(&request(list())))) {
+            PeerMessage::Response { response } => assert!(
+                matches!(response.result, v2::Reply::Error { ref code, .. } if code == "frame_too_large")
+            ),
+            other => panic!("{other:?}"),
+        }
+        // Without a server there is nothing to run: not implemented, never an execution.
+        let mut bare = Peers::new(None);
+        bare.handle(frame(&hello));
+        match decode(bare.handle(frame(&request(list())))) {
+            PeerMessage::Response { response } => assert!(
+                matches!(response.result, v2::Reply::Error { ref code, .. } if code == "not_implemented")
+            ),
+            other => panic!("{other:?}"),
+        }
     }
 }
