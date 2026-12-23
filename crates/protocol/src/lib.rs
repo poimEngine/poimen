@@ -11,6 +11,7 @@ pub mod netd;
 mod pages;
 pub use pages::collect_pages;
 pub mod peer;
+pub mod terminal;
 pub mod v2;
 pub mod watch;
 
