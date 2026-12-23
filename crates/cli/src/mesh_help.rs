@@ -50,7 +50,7 @@ pub struct DaemonView {
 }
 
 pub struct Inputs<'a> {
-    pub build_has_network: bool,
+    pub helper_found: bool,
     /// The user's `[mesh]` section: whether it is on and the relays configured.
     pub enabled: bool,
     pub relays: &'a [String],
@@ -61,7 +61,7 @@ pub struct Inputs<'a> {
 /// The checks, in the order a person would try them: build, configuration, daemon, network, peers.
 pub fn diagnose(i: &Inputs<'_>) -> Vec<Check> {
     let mut out = Vec::new();
-    if i.build_has_network {
+    if i.helper_found {
         out.push(Check::new(
             Level::Ok,
             "this build has network support",
@@ -276,7 +276,7 @@ mod tests {
     #[test]
     fn a_build_without_the_network_stops_the_diagnosis_at_once() {
         let checks = run(Inputs {
-            build_has_network: false,
+            helper_found: false,
             enabled: true,
             relays: &[],
             daemon: None,
@@ -290,7 +290,7 @@ mod tests {
     fn each_missing_step_says_what_to_run() {
         // Switched off: the fix is the next command.
         let off = run(Inputs {
-            build_has_network: true,
+            helper_found: true,
             enabled: false,
             relays: &[],
             daemon: None,
@@ -304,7 +304,7 @@ mod tests {
         assert!(off.iter().any(|c| c.what == "the daemon is not running"));
         // Switched on after the daemon started: tell the person to restart it.
         let stale = run(Inputs {
-            build_has_network: true,
+            helper_found: true,
             enabled: true,
             relays: &["https://relay.example.com".into()],
             daemon: Some(DaemonView {
@@ -316,7 +316,7 @@ mod tests {
         assert!(fail.fix.as_deref().unwrap().contains("restart the daemon"));
         // Linked but in no network yet.
         let alone = run(Inputs {
-            build_has_network: true,
+            helper_found: true,
             enabled: true,
             relays: &["https://relay.example.com".into()],
             daemon: Some(DaemonView {
@@ -335,7 +335,7 @@ mod tests {
     #[test]
     fn relays_are_judged_as_policy_says() {
         let none = run(Inputs {
-            build_has_network: true,
+            helper_found: true,
             enabled: true,
             relays: &[],
             daemon: None,
@@ -345,7 +345,7 @@ mod tests {
                 .any(|c| c.level == Level::Warn && c.what.contains("no relay"))
         );
         let public = run(Inputs {
-            build_has_network: true,
+            helper_found: true,
             enabled: true,
             relays: &["https://use1-1.relay.n0.iroh.link./".into()],
             daemon: None,
@@ -356,7 +356,7 @@ mod tests {
                 .any(|c| c.level == Level::Warn && c.what.contains("public test relay"))
         );
         let own = run(Inputs {
-            build_has_network: true,
+            helper_found: true,
             enabled: true,
             relays: &["https://r.example.com".into()],
             daemon: None,
@@ -371,7 +371,7 @@ mod tests {
     fn every_machine_state_has_its_own_explanation() {
         let base = |fleet| {
             run(Inputs {
-                build_has_network: true,
+                helper_found: true,
                 enabled: true,
                 relays: &["https://relay.example.com".into()],
                 daemon: Some(DaemonView {
@@ -411,7 +411,7 @@ mod tests {
             row("online", Some("relay"), Some(1)),
         ];
         let checks = run(Inputs {
-            build_has_network: true,
+            helper_found: true,
             enabled: false,
             relays: &[],
             daemon: Some(DaemonView {

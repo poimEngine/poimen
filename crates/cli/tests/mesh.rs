@@ -21,6 +21,11 @@ fn sandbox(label: &str) -> PathBuf {
 }
 
 fn cmd(root: &Path) -> Command {
+    // The network tests need the helper next to `poimen`: `cargo test --workspace` builds it.
+    assert!(
+        Path::new(BIN).with_file_name("poimen-net").is_file(),
+        "poimen-net is not built next to poimen: run these tests with `cargo test --workspace`"
+    );
     let mut c = Command::new(BIN);
     c.env("XDG_STATE_HOME", root.join("state"))
         .env("XDG_CONFIG_HOME", root.join("config"))
@@ -88,7 +93,6 @@ fn daemon_says(root: &Path, needle: &str) -> bool {
     false
 }
 
-#[cfg(feature = "iroh")]
 mod with_network {
     use super::*;
 
@@ -135,18 +139,35 @@ mod with_network {
     }
 }
 
-#[cfg(not(feature = "iroh"))]
-mod without_network {
+mod without_helper {
     use super::*;
 
     #[test]
-    fn a_build_without_the_network_says_so_and_still_runs() {
+    fn without_the_helper_the_network_commands_say_so_and_the_daemon_still_runs() {
         let root = sandbox("none");
-        let out = cmd(&root).args(["mesh", "id"]).output().unwrap();
+        // A copy of `poimen` alone in a directory: no poimen-net beside it, none on the PATH.
+        let alone = root.join("alone");
+        fs::create_dir_all(&alone).unwrap();
+        let exe = alone.join("poimen");
+        fs::copy(env!("CARGO_BIN_EXE_poimen"), &exe).unwrap();
+        let out = std::process::Command::new(&exe)
+            .env_clear()
+            .env("HOME", &root)
+            .env("XDG_STATE_HOME", root.join("state"))
+            .args([
+                "--runtime-dir",
+                &root.join("run").display().to_string(),
+                "mesh",
+                "id",
+            ])
+            .output()
+            .unwrap();
         assert!(!out.status.success());
-        assert!(String::from_utf8_lossy(&out.stderr).contains("no network support"));
-        enable_mesh(&root);
-        assert!(daemon_says(&root, "no network support"));
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            stderr.contains("helper poimen-net was not found"),
+            "{stderr}"
+        );
         let _ = fs::remove_dir_all(&root);
     }
 }
@@ -283,41 +304,12 @@ mod network {
         guard
     }
 
-    #[cfg_attr(not(feature = "iroh"), allow(dead_code))]
     fn out(o: &std::process::Output) -> String {
         String::from_utf8_lossy(&o.stdout).to_string()
     }
 
     fn err(o: &std::process::Output) -> String {
         String::from_utf8_lossy(&o.stderr).to_string()
-    }
-
-    #[cfg(not(feature = "iroh"))]
-    #[test]
-    fn a_build_without_the_network_refuses_network_commands_clearly() {
-        let root = sandbox("net-none");
-        let _daemon = start(&root);
-        let o = run(&root, &["create", "net-1"]);
-        assert!(!o.status.success());
-        assert!(err(&o).contains("no network support"), "{}", err(&o));
-        let o = run(&root, &["fleet"]);
-        assert!(!o.status.success());
-        assert!(err(&o).contains("no network support"), "{}", err(&o));
-        for args in [
-            vec!["pair"],
-            vec!["pending"],
-            vec!["approve", "123-456"],
-            vec!["deny", "123-456"],
-        ] {
-            let o = run(&root, &args);
-            assert!(!o.status.success(), "{args:?}");
-            assert!(
-                err(&o).contains("no network support"),
-                "{args:?}: {}",
-                err(&o)
-            );
-        }
-        let _ = fs::remove_dir_all(&root);
     }
 
     #[test]
@@ -350,7 +342,6 @@ mod network {
         let _ = fs::remove_dir_all(&root);
     }
 
-    #[cfg(feature = "iroh")]
     #[test]
     fn a_new_machine_pairs_by_comparing_a_code_without_knowing_any_id() {
         use std::io::{BufRead, BufReader};
@@ -423,7 +414,6 @@ mod network {
         let _ = fs::remove_dir_all(&b);
     }
 
-    #[cfg(feature = "iroh")]
     #[test]
     fn two_machines_form_a_network_from_the_command_line() {
         let (a, b) = (sandbox("net-a"), sandbox("net-b"));
@@ -613,21 +603,6 @@ mod easy {
         let _ = fs::remove_dir_all(&root);
     }
 
-    #[cfg(not(feature = "iroh"))]
-    #[test]
-    fn doctor_in_a_build_without_the_network_says_so_and_fails() {
-        let root = sandbox("easy-doctor-none");
-        let o = run(&root, &["doctor"]);
-        assert!(!o.status.success());
-        assert!(
-            out(&o).contains("[FAIL] this build has no network support"),
-            "{}",
-            out(&o)
-        );
-        let _ = fs::remove_dir_all(&root);
-    }
-
-    #[cfg(feature = "iroh")]
     #[test]
     fn doctor_walks_from_switched_off_to_a_healthy_daemon() {
         let root = sandbox("easy-doctor");
@@ -675,7 +650,6 @@ mod easy {
         let _ = fs::remove_dir_all(&root);
     }
 
-    #[cfg(feature = "iroh")]
     fn daemon(root: &Path) -> Daemon {
         let runtime = root.join("run");
         let child = cmd(root)

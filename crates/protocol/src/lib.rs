@@ -7,6 +7,7 @@ pub mod coordination;
 mod frame;
 pub mod holder;
 mod message;
+pub mod netd;
 mod pages;
 pub use pages::collect_pages;
 pub mod peer;

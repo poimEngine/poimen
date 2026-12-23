@@ -243,7 +243,7 @@ poimen.setup({
 ```
 ### Enlace entre equipos (`[mesh]`, experimental)
 
-El enlace con otros equipos (ADR-0017) está **apagado por defecto** y solo existe en binarios compilados con `--features iroh`. Sin esa característica el binario no contiene código de red; si activas `[mesh]` en uno de esos binarios, el daemon lo avisa en el arranque y sigue funcionando en local.
+El enlace con otros equipos (ADR-0017) está **apagado por defecto** y lo ejecuta un programa aparte, `poimen-net`, que va junto a `poimen` (o en el `PATH`). El binario `poimen` no contiene código de red, así que apagado no cuesta memoria. Si activas `[mesh]` y `poimen-net` no está, el daemon lo avisa en el arranque y sigue funcionando en local; `poimen mesh doctor` te lo dice. Si `poimen-net` se detiene, el daemon lo arranca de nuevo.
 
 ```toml
 # ~/.config/poimen/config.toml (solo ámbito de usuario: .poimen/config.toml de un proyecto lo rechaza)
@@ -301,7 +301,7 @@ poimen mesh deny 482-913    # o rechazarla; la línea sigue valiendo para la má
 
 ### Crear una red de equipos (`poimen mesh create|invite|join|remove|members`)
 
-Varios equipos tuyos pueden formar una red. Hace falta el enlace encendido (`[mesh] enabled = true` y un binario con `--features iroh`) en todos. El equipo que crea la red es su **autoridad**: solo él puede invitar y retirar.
+Varios equipos tuyos pueden formar una red. Hace falta el enlace encendido (`[mesh] enabled = true` y `poimen-net` instalado junto a `poimen`) en todos. El equipo que crea la red es su **autoridad**: solo él puede invitar y retirar.
 
 ```bash
 # En cada equipo: su identificador
@@ -815,3 +815,4 @@ Los lanzadores del mismo usuario con el mismo `XDG_RUNTIME_DIR` comparten la col
 - El programa recibe `POIMEN_VALIDATION_WORKERS`, `CARGO_BUILD_JOBS` y `RUST_TEST_THREADS`. El número de trabajadores es una indicación para herramientas compatibles. Las órdenes ejecutadas fuera de `poimen validate` no participan en la cola.
 
 La salida estándar contiene un informe JSON. `queue_ms` mide la espera, `workers` informa del límite solicitado, `outcome` resume el resultado y `exit_code` conserva el código de la orden si lo hay. Por ejemplo, `failed` con `exit_code` igual a `17` significa que la orden terminó con ese código. Poimen devuelve un estado distinto de cero si falla la validación. La orden se ejecuta sin entrada interactiva y su salida se descarta. Si necesitas un diagnóstico, configura la herramienta para escribir en un archivo privado.
+| 2026-12-23 | Red en un proceso aparte | La red (iroh, relays, pertenencia, emparejamiento) vive en `poimen-net`, un programa aparte que arranca el daemon solo si activas `[mesh]`. `poimen` ya no incluye código de red: memoria apagada igual que antes (6 sesiones + cliente, objetivo 118,66 MiB: cumple). `poimen mesh id`, el código de emparejamiento y `mesh doctor` usan ese programa; sin él lo dicen claro. |

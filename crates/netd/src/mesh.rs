@@ -1,13 +1,9 @@
-//! Optional link to other machines. Nothing here runs unless the caller starts it: with the
-//! `iroh` feature off the code is absent, and with it on the daemon behaves exactly as before
-//! until [`Mesh::start`] is called.
-//!
-//! The network lives in `poimen-net`, on its own thread. The daemon keeps its threads, its locks
-//! and its single SQLite writer, and talks to the network only through two bounded queues, so no
-//! lock is ever held across a network wait. The worker speaks the common peer protocol (#153): it
+//! The link to other machines, inside the network helper. It lives in `poimen-net`, on its own
+//! thread, and talks to the rest of the helper only through two bounded queues, so nothing ever
+//! waits on the network while holding a lock. The worker speaks the common peer protocol (#153): it
 //! negotiates version, operations and frame limit first, and refuses anything outside the agreement.
-//! An agreed request goes to the `Serve` function the daemon supplies (reads under the peer's grant,
-//! #155); without one the answer is `not_implemented`, never an execution.
+//! An agreed request goes to the `Serve` function (which asks the daemon, reads under the peer's
+//! grant, #155); without one the answer is `not_implemented`, never an execution.
 use crate::net::iroh_transport::{self, EndpointId, IrohConfig, IrohTransport, RelayUrl};
 use crate::net::{Frame, Limits, Net};
 use crate::network::Network;
@@ -189,22 +185,6 @@ impl Drop for Mesh {
     fn drop(&mut self) {
         self.stop();
     }
-}
-
-/// `$XDG_STATE_HOME/poimen/mesh.key` (or `~/.local/state/poimen/mesh.key`). The directory is
-/// created private; the key lives outside the runtime directory so it survives a logout.
-pub fn default_key_path() -> io::Result<PathBuf> {
-    let abs = |name: &str| {
-        std::env::var_os(name)
-            .map(PathBuf::from)
-            .filter(|p| p.is_absolute())
-    };
-    let state = abs("XDG_STATE_HOME")
-        .or_else(|| abs("HOME").map(|h| h.join(".local").join("state")))
-        .ok_or_else(|| io::Error::other("neither XDG_STATE_HOME nor HOME is an absolute path"))?
-        .join("poimen");
-    crate::ensure_owned_dir(&state, crate::current_uid()?)?;
-    Ok(state.join("mesh.key"))
 }
 
 /// This machine's id for `key_path`, creating the key (mode 0600) on first use.

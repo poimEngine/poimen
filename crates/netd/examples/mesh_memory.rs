@@ -1,7 +1,7 @@
 //! Measures the resident memory of a real daemon with the network off and on.
-//! `cargo run --release -p poimen-daemon --features iroh --example mesh_memory -- off|on|relay` (relay uses the public n0 relay: synthetic key, no data)
-use poimen_daemon::mesh::{Mesh, MeshSettings};
+//! `cargo run --release -p poimen-netd --example mesh_memory -- off|on|relay` (relay uses the public n0 relay: synthetic key, no data)
 use poimen_daemon::{Config, current_uid, serve_until};
+use poimen_netd::mesh::{Mesh, MeshSettings};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;

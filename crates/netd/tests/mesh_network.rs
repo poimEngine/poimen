@@ -1,10 +1,9 @@
 //! Three real daemons form a network over QUIC on loopback: one creates it, invites the others,
 //! they join, one is removed, and a restart keeps what was agreed (#241).
-#![cfg(feature = "iroh")]
-use poimen_daemon::mesh::MeshSettings;
-use poimen_daemon::net::iroh_transport::load_or_create_key;
-use poimen_daemon::{Config, current_uid, serve_until_with_mesh, socket_path};
+use poimen_daemon::NetSettings;
+use poimen_daemon::{Config, current_uid, serve_until_with_net, socket_path};
 use poimen_local::write_request;
+use poimen_netd::net::iroh_transport::load_or_create_key;
 use poimen_protocol::{Request, RequestBody, Response, ResponseBody, read_frame};
 use poimen_sdk::CommunityGovernor;
 use std::os::unix::fs::PermissionsExt;
@@ -62,17 +61,18 @@ impl Node {
             holder_args: vec![],
             owner_uid: current_uid().unwrap(),
         };
-        let settings = MeshSettings {
+        let settings = NetSettings {
+            program: env!("CARGO_BIN_EXE_poimen-net").into(),
             key_path: self.dir.join("mesh.key"),
+            state_path: self.dir.join("mesh-network.json"),
             relays: vec![],
             allowed: vec![],
-            addresses: vec![],
             port: Some(self.port),
             announce_secs: Some(1),
         };
         let flag = self.shutdown.clone();
         self.daemon = Some(std::thread::spawn(move || {
-            serve_until_with_mesh(
+            serve_until_with_net(
                 cfg,
                 flag,
                 Box::new(CommunityGovernor::default()),
@@ -350,7 +350,7 @@ fn wait_for_requests(a: &Node, n: usize) -> Vec<poimen_protocol::PendingJoinInfo
 
 #[test]
 fn pairing_without_knowing_the_id_needs_a_person_to_compare_a_code_and_approve() {
-    use poimen_daemon::net::membership::{Invitation, pairing_code};
+    use poimen_netd::net::membership::{Invitation, pairing_code};
     let root = std::env::temp_dir().join(format!("mesh-pairing-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&root);
     let (a, b, c) = (

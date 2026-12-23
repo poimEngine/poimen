@@ -113,12 +113,8 @@ struct Shared {
     stops: Mutex<BTreeSet<SessionId>>,
     creates: Mutex<BTreeMap<String, Weak<Mutex<()>>>>,
     governor: Arc<dyn ResourceGovernor>,
-    /// The running network link, when there is one: peer-access changes reach its live peer list.
-    #[cfg(feature = "iroh")]
-    link: std::sync::OnceLock<Arc<crate::net::Net>>,
-    /// The network this machine belongs to, once the link is up.
-    #[cfg(feature = "iroh")]
-    network: std::sync::OnceLock<Arc<crate::network::Network>>,
+    /// The network helper, when the link is on: peer-access changes and `mesh` requests reach it.
+    netd: std::sync::OnceLock<Arc<crate::netd_client::Netd>>,
 }
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -136,32 +132,26 @@ pub fn serve_until_with_governor(
     shutdown: Arc<AtomicBool>,
     governor: Box<dyn ResourceGovernor>,
 ) -> io::Result<()> {
-    serve_inner(
-        cfg,
-        shutdown,
-        governor,
-        #[cfg(feature = "iroh")]
-        None,
-    )
+    serve_inner(cfg, shutdown, governor, None)
 }
 
-/// Like [`serve_until_with_governor`], and starts the network link when `mesh` is given. The link
-/// answers peers' read requests from this daemon's store, under each peer's grant.
-#[cfg(feature = "iroh")]
-pub fn serve_until_with_mesh(
+/// Like [`serve_until_with_governor`], and starts the network helper when `net` is given. The
+/// helper holds the network; this daemon answers, from its store and under each peer's grant, the
+/// reads that peers make through it.
+pub fn serve_until_with_net(
     cfg: Config,
     shutdown: Arc<AtomicBool>,
     governor: Box<dyn ResourceGovernor>,
-    mesh: Option<crate::mesh::MeshSettings>,
+    net: Option<crate::netd_client::NetSettings>,
 ) -> io::Result<()> {
-    serve_inner(cfg, shutdown, governor, mesh)
+    serve_inner(cfg, shutdown, governor, net)
 }
 
 fn serve_inner(
     cfg: Config,
     shutdown: Arc<AtomicBool>,
     governor: Box<dyn ResourceGovernor>,
-    #[cfg(feature = "iroh")] mesh: Option<crate::mesh::MeshSettings>,
+    net: Option<crate::netd_client::NetSettings>,
 ) -> io::Result<()> {
     let owned = OwnedSocket::bind(&cfg.runtime_dir, cfg.owner_uid)?;
     let store = Store::open(&cfg.runtime_dir)?;
@@ -233,108 +223,13 @@ fn serve_inner(
         stops: Mutex::default(),
         creates: Mutex::default(),
         governor,
-        #[cfg(feature = "iroh")]
-        link: std::sync::OnceLock::new(),
-        #[cfg(feature = "iroh")]
-        network: std::sync::OnceLock::new(),
+        netd: std::sync::OnceLock::new(),
     });
 
     recovery::start(Arc::downgrade(&shared))?;
     patterns::start(Arc::downgrade(&shared), wake)?;
-    // Held until the function returns: dropping it stops the link and joins its thread, which
-    // releases the clone of `shared` it serves from.
-    #[cfg(feature = "iroh")]
-    let _mesh = mesh.and_then(|mut settings| {
-        // Peers that already hold a grant may connect again after a restart.
-        if let Ok(grants) = lock(&shared.store).peer_grants_all(None) {
-            for g in grants {
-                if !settings.allowed.contains(&g.peer) {
-                    settings.allowed.push(g.peer);
-                }
-            }
-        }
-        let mut reads =
-            crate::PeerReads::new(&poimen_domain::topology::MachineId::local().to_string());
-        let store = Arc::clone(&shared);
-        let serve: crate::mesh::Serve =
-            Box::new(move |peer, operation| reads.handle(&store.store, peer, operation));
-        // Public relays are run by someone else and carry no promise of service: say so.
-        for relay in settings
-            .relays
-            .iter()
-            .filter(|r| r.contains(".n0.iroh.link"))
-        {
-            eprintln!(
-                "poimen: relay {relay} is a public relay for tests; run your own for real use"
-            );
-        }
-        // The network this machine belongs to, loaded with its signed lists checked again. A state
-        // that does not verify is reported and left alone, and the link runs without a network.
-        let network = crate::net::iroh_transport::load_or_create_key(&settings.key_path)
-            .map_err(|e| e.to_string())
-            .and_then(|key| {
-                let saved = lock(&shared.store)
-                    .mesh_network()
-                    .map_err(|e| e.to_string())?;
-                let weak = Arc::downgrade(&shared);
-                let persist: crate::network::Persist = Box::new(move |state| {
-                    let shared = weak
-                        .upgrade()
-                        .ok_or_else(|| io::Error::other("daemon is stopping"))?;
-                    lock(&shared.store).set_mesh_network(state)
-                });
-                crate::network::Network::open(
-                    key,
-                    saved.as_deref(),
-                    settings.relays.clone(),
-                    persist,
-                )
-                .map_err(|e| e.to_string())
-            });
-        let network = match network {
-            Ok(network) => {
-                for peer in network.peers() {
-                    if !settings.allowed.contains(&peer) {
-                        settings.allowed.push(peer);
-                    }
-                }
-                Some(network)
-            }
-            Err(e) => {
-                eprintln!("poimen network membership not loaded: {e}");
-                None
-            }
-        };
-        match crate::mesh::Mesh::start(settings, Some(serve), network.clone()) {
-            Ok(mesh) => {
-                eprintln!("poimen network link on, peer id {}", mesh.id());
-                let _ = shared.link.set(mesh.handle());
-                if let Some(network) = network {
-                    // What a heartbeat tells the others: how many sessions and how much memory.
-                    let weak = Arc::downgrade(&shared);
-                    network.set_sample(Box::new(move || {
-                        let sessions = weak
-                            .upgrade()
-                            .map_or(0, |s| lock(&s.registry).sessions.len() as u32);
-                        let (total, available) = host_memory_mib();
-                        crate::network::Metrics {
-                            sessions,
-                            mem_total_mib: total,
-                            mem_available_mib: available,
-                        }
-                    }));
-                    let listen = mesh.local_addrs().iter().map(|a| a.to_string()).collect();
-                    network.attach(mesh.handle(), listen);
-                    let _ = shared.network.set(network);
-                }
-                Some(mesh)
-            }
-            Err(e) => {
-                eprintln!("poimen network link not started: {e}");
-                None
-            }
-        }
-    });
+    // The network helper, stopped when this function returns however it returns.
+    let _net = net.and_then(|mut settings| start_net(&shared, &mut settings));
     let mut next_reap = std::time::Instant::now();
     while !shutdown.load(Ordering::SeqCst) {
         // Keep ownership of our child handles. Never wait for external holders
@@ -591,21 +486,16 @@ fn handle_client(shared: Arc<Shared>, mut conn: UnixStream, client_id: ClientId)
                 handle_peer_revoke(&shared, &peer, workspace.as_deref())
             }
             RequestBody::PeerGrants { peer } => handle_peer_grants(&shared, peer.as_deref(), 0),
-            RequestBody::MeshCreate { network_id } => {
-                handle_mesh(&shared, MeshCall::Create(network_id))
-            }
-            RequestBody::MeshInvite { member } => handle_mesh(&shared, MeshCall::Invite(member)),
-            RequestBody::MeshJoin {
-                invitation,
-                wait_ms,
-            } => handle_mesh(&shared, MeshCall::Join(invitation, wait_ms)),
-            RequestBody::MeshRemove { member } => handle_mesh(&shared, MeshCall::Remove(member)),
-            RequestBody::MeshStatus => handle_mesh(&shared, MeshCall::Status),
-            RequestBody::MeshFleet => handle_mesh_fleet(&shared),
-            RequestBody::MeshPair => handle_mesh(&shared, MeshCall::Pair),
-            RequestBody::MeshPending => handle_mesh_pending(&shared),
-            RequestBody::MeshApprove { who } => handle_mesh(&shared, MeshCall::Approve(who)),
-            RequestBody::MeshDeny { who } => handle_mesh(&shared, MeshCall::Deny(who)),
+            request @ (RequestBody::MeshCreate { .. }
+            | RequestBody::MeshInvite { .. }
+            | RequestBody::MeshJoin { .. }
+            | RequestBody::MeshRemove { .. }
+            | RequestBody::MeshStatus
+            | RequestBody::MeshFleet
+            | RequestBody::MeshPair
+            | RequestBody::MeshPending
+            | RequestBody::MeshApprove { .. }
+            | RequestBody::MeshDeny { .. }) => forward_to_net(&shared, request),
             RequestBody::GrantAccess {
                 session,
                 actor,
@@ -1323,135 +1213,85 @@ fn handle_revoke_access(shared: &Shared, session: SessionId, grant_id: &str) -> 
     }
 }
 
-#[cfg_attr(not(feature = "iroh"), allow(dead_code))]
-enum MeshCall {
-    Create(String),
-    Invite(String),
-    Join(String, u32),
-    Remove(String),
-    Pair,
-    Approve(String),
-    Deny(String),
-    Status,
-}
-
-#[cfg(feature = "iroh")]
-fn handle_mesh(shared: &Shared, call: MeshCall) -> ResponseBody {
-    let Some(network) = shared.network.get() else {
+/// An operator's `mesh` request goes to the network helper, which holds the network; its answer
+/// comes back as it is. Without a helper there is nothing to ask.
+fn forward_to_net(shared: &Shared, request: RequestBody) -> ResponseBody {
+    let Some(netd) = shared.netd.get() else {
         return err(
             ErrorCode::InvalidState,
-            "the network link is off: set [mesh] enabled = true and restart the daemon",
+            "the network link is off: run `poimen mesh enable` (and keep poimen-net next to poimen), then restart the daemon",
         );
     };
-    let mut invitation = None;
-    let done = match call {
-        MeshCall::Create(id) => network.create(&id).map(|_| ()),
-        MeshCall::Invite(member) => network.invite(&member).map(|text| invitation = Some(text)),
-        MeshCall::Join(text, wait_ms) => network
-            .join(
-                &text,
-                Duration::from_millis(u64::from(wait_ms.clamp(1, 120_000))),
-            )
-            .map(|_| ()),
-        MeshCall::Remove(member) => network.remove(&member).map(|_| ()),
-        MeshCall::Pair => network.pair().map(|text| invitation = Some(text)),
-        MeshCall::Approve(who) => network.approve(&who).map(|_| ()),
-        MeshCall::Deny(who) => network.deny(&who).map(|_| ()),
-        MeshCall::Status => Ok(()),
+    // A join waits for another machine, up to what the operator allowed.
+    let wait = match &request {
+        RequestBody::MeshJoin { wait_ms, .. } => Duration::from_millis(u64::from(*wait_ms)),
+        _ => Duration::ZERO,
     };
-    match done {
-        Ok(()) => {
-            let s = network.status();
-            ResponseBody::MeshNetwork {
-                role: s.role.into(),
-                network_id: s.network_id,
-                epoch: s.epoch,
-                authority: s.authority,
-                members: s.members,
-                invitation,
+    netd.call(request, wait + Duration::from_secs(15))
+        .unwrap_or_else(|message| err(ErrorCode::InvalidState, message))
+}
+
+/// Start the network helper for this daemon. The helper starts with the machines that already
+/// hold a grant admitted, and the daemon answers peers' reads from its store.
+fn start_net(
+    shared: &Arc<Shared>,
+    settings: &mut crate::netd_client::NetSettings,
+) -> Option<NetGuard> {
+    if let Ok(grants) = lock(&shared.store).peer_grants_all(None) {
+        for g in grants {
+            if !settings.allowed.contains(&g.peer) {
+                settings.allowed.push(g.peer);
             }
         }
-        Err(e) => err(ErrorCode::InvalidRequest, e.to_string()),
     }
-}
-
-#[cfg(feature = "iroh")]
-fn handle_mesh_pending(shared: &Shared) -> ResponseBody {
-    let Some(network) = shared.network.get() else {
-        return err(
-            ErrorCode::InvalidState,
-            "the network link is off: set [mesh] enabled = true and restart the daemon",
-        );
-    };
-    ResponseBody::MeshPending {
-        rows: network
-            .pending()
-            .into_iter()
-            .map(|p| poimen_protocol::PendingJoinInfo {
-                age_secs: p.at_age().as_secs(),
-                member: p.member,
-                code: p.code,
-            })
-            .collect(),
+    // Public relays are run by someone else and carry no promise of service: say so.
+    for relay in settings
+        .relays
+        .iter()
+        .filter(|r| r.contains(".n0.iroh.link"))
+    {
+        eprintln!("poimen: relay {relay} is a public relay for tests; run your own for real use");
     }
-}
-
-#[cfg(not(feature = "iroh"))]
-fn handle_mesh_pending(_shared: &Shared) -> ResponseBody {
-    err(
-        ErrorCode::InvalidState,
-        "this build has no network support (build with --features iroh)",
-    )
-}
-
-#[cfg(feature = "iroh")]
-fn handle_mesh_fleet(shared: &Shared) -> ResponseBody {
-    let Some(network) = shared.network.get() else {
-        return err(
-            ErrorCode::InvalidState,
-            "the network link is off: set [mesh] enabled = true and restart the daemon",
-        );
-    };
-    let rows = network
-        .fleet()
-        .into_iter()
-        .map(|row| {
-            let path = network.path(&row.id);
-            poimen_protocol::FleetRowInfo {
-                transport: path.map(|p| {
-                    match p.kind {
-                        crate::net::PathKind::Direct => "direct",
-                        crate::net::PathKind::Relay => "relay",
-                    }
-                    .to_string()
-                }),
-                rtt_ms: path.map(|p| p.rtt.as_millis() as u64),
-                age_secs: row.age.map(|a| a.as_secs()),
-                sessions: row.metrics.map(|m| m.sessions),
-                mem_total_mib: row.metrics.map(|m| m.mem_total_mib),
-                mem_available_mib: row.metrics.map(|m| m.mem_available_mib),
-                state: row.presence.to_string(),
-                id: row.id,
-            }
+    let weak = Arc::downgrade(shared);
+    let reads = Mutex::new(crate::PeerReads::new(
+        &poimen_domain::topology::MachineId::local().to_string(),
+    ));
+    let answer: crate::netd_client::Answer = {
+        let weak = weak.clone();
+        Box::new(move |peer, operation| match weak.upgrade() {
+            Some(shared) => lock(&reads).handle(&shared.store, peer, operation),
+            None => poimen_protocol::v2::Reply::Error {
+                code: "internal".into(),
+                message: "the daemon is stopping".into(),
+            },
         })
-        .collect();
-    ResponseBody::MeshFleet { rows }
+    };
+    let load: crate::netd_client::Load = Box::new(move || {
+        let sessions = weak
+            .upgrade()
+            .map_or(0, |s| lock(&s.registry).sessions.len() as u32);
+        let (total, available) = host_memory_mib();
+        (sessions, total, available)
+    });
+    match crate::netd_client::Netd::start(settings.clone(), answer, load) {
+        Ok(netd) => {
+            let _ = shared.netd.set(netd.clone());
+            Some(NetGuard(netd))
+        }
+        Err(e) => {
+            eprintln!("poimen network link not started: {e}");
+            None
+        }
+    }
 }
 
-#[cfg(not(feature = "iroh"))]
-fn handle_mesh_fleet(_shared: &Shared) -> ResponseBody {
-    err(
-        ErrorCode::InvalidState,
-        "this build has no network support (build with --features iroh)",
-    )
-}
+/// Stops the helper when the daemon's loop ends, however it ends.
+struct NetGuard(Arc<crate::netd_client::Netd>);
 
-#[cfg(not(feature = "iroh"))]
-fn handle_mesh(_shared: &Shared, _call: MeshCall) -> ResponseBody {
-    err(
-        ErrorCode::InvalidState,
-        "this build has no network support (build with --features iroh)",
-    )
+impl Drop for NetGuard {
+    fn drop(&mut self) {
+        self.0.stop();
+    }
 }
 
 fn peer_access(shared: &Shared, peer: Option<&str>, changed: u64) -> ResponseBody {
@@ -1493,9 +1333,8 @@ fn handle_peer_grant(
         Ok(()) => {
             eprintln!("poimen peer access granted peer={peer} workspace={workspace}");
             // A granted peer may connect now, not only after a restart.
-            #[cfg(feature = "iroh")]
-            if let Some(link) = shared.link.get() {
-                let _ = link.allow(peer);
+            if let Some(netd) = shared.netd.get() {
+                netd.allow(peer);
             }
             peer_access(shared, Some(peer), 1)
         }
@@ -1518,13 +1357,12 @@ fn handle_peer_revoke(shared: &Shared, peer: &str, workspace: Option<&str>) -> R
         Ok(removed) => {
             eprintln!("poimen peer access revoked peer={peer} removed={removed}");
             // A peer with nothing left to see is disconnected and no longer admitted.
-            #[cfg(feature = "iroh")]
             if lock(&shared.store)
                 .peer_grants(peer)
                 .is_ok_and(|g| g.is_empty())
-                && let Some(link) = shared.link.get()
+                && let Some(netd) = shared.netd.get()
             {
-                let _ = link.revoke(peer);
+                netd.revoke(peer);
             }
             peer_access(shared, Some(peer), removed as u64)
         }
@@ -1536,7 +1374,6 @@ fn handle_peer_revoke(shared: &Shared, peer: &str, workspace: Option<&str>) -> R
 }
 
 /// (total, available) memory of the machine in MiB, from `/proc/meminfo`; zeros where it cannot be read.
-#[cfg(feature = "iroh")]
 fn host_memory_mib() -> (u64, u64) {
     let Ok(text) = std::fs::read_to_string("/proc/meminfo") else {
         return (0, 0);
