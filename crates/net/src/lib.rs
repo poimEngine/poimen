@@ -56,14 +56,35 @@ pub trait Transport: Send + 'static {
     fn revoke(&self, _peer: &str) -> impl Future<Output = ()> + Send {
         async {}
     }
+    /// The path to `peer` in use, or `None` when there is no connection or the transport cannot say.
+    fn path(&self, _peer: &str) -> impl Future<Output = Option<PathInfo>> + Send {
+        async { None }
+    }
     /// Remember where `peer` can be reached (`host:port` addresses). Only a hint for dialing.
     fn hint(&self, _peer: &str, _addresses: &[String]) -> impl Future<Output = ()> + Send {
         async {}
     }
 }
 
+/// How a peer is reached right now, as the transport sees it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PathKind {
+    /// Straight between the two machines.
+    Direct,
+    /// Through a relay.
+    Relay,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PathInfo {
+    pub kind: PathKind,
+    pub rtt: Duration,
+}
+
 /// Changes to the peer list, applied by the bridge in the order they were queued.
 enum Control {
+    /// Ask how `peer` is reached; the answer goes back on the channel.
+    Path(String, mpsc::SyncSender<Option<PathInfo>>),
     Allow(String),
     Revoke(String),
     Hint(String, Vec<String>),
@@ -270,6 +291,15 @@ impl Net {
         })
     }
 
+    /// How `peer` is reached right now (direct or through a relay) and its round-trip time.
+    /// `None` when there is no connection, the transport cannot say, or `timeout` passes.
+    pub fn path(&self, peer: &str, timeout: Duration) -> Option<PathInfo> {
+        let (answer, reply) = mpsc::sync_channel(1);
+        self.queue_control(Control::Path(peer.to_owned(), answer))
+            .ok()?;
+        reply.recv_timeout(timeout).ok().flatten()
+    }
+
     /// Wait until every peer-list change queued so far has been applied, or `timeout` passes.
     /// Frames and changes travel on different queues, so a caller that needs an `allow` or a
     /// `hint` in force before it sends must settle first.
@@ -365,6 +395,9 @@ async fn control_loop<T: Transport>(
             Control::Allow(peer) => link.allow(&peer).await,
             Control::Revoke(peer) => link.revoke(&peer).await,
             Control::Hint(peer, addresses) => link.hint(&peer, &addresses).await,
+            Control::Path(peer, answer) => {
+                let _ = answer.try_send(link.path(&peer).await);
+            }
         }
         counters.control_applied.fetch_add(1, Ordering::SeqCst);
     }

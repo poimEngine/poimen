@@ -17,6 +17,29 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 pub type Persist = Box<dyn Fn(&str) -> io::Result<()> + Send + Sync>;
 
+/// A machine with no signal for this long is `unknown`, and for [`OFFLINE_AFTER`] `offline` (A25).
+pub const UNKNOWN_AFTER: Duration = Duration::from_secs(75);
+pub const OFFLINE_AFTER: Duration = Duration::from_secs(300);
+
+/// What a machine tells its peers about itself: load and nothing else.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Metrics {
+    pub sessions: u32,
+    pub mem_total_mib: u64,
+    pub mem_available_mib: u64,
+}
+
+pub type Sample = Box<dyn Fn() -> Metrics + Send + Sync>;
+
+/// One other machine of the network: whether it is alive, how it is reached and its last sample.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FleetRow {
+    pub id: String,
+    pub presence: &'static str,
+    pub age: Option<Duration>,
+    pub metrics: Option<Metrics>,
+}
+
 #[derive(Serialize, Deserialize)]
 #[serde(tag = "role", rename_all = "snake_case")]
 enum Saved {
@@ -62,6 +85,8 @@ pub struct Network {
     persist: Persist,
     link: OnceLock<(Arc<Net>, Vec<String>)>,
     hints: Mutex<Vec<String>>,
+    fleet: Mutex<std::collections::HashMap<String, (std::time::Instant, Metrics)>>,
+    sample: OnceLock<Sample>,
     backoff: Mutex<std::collections::HashMap<String, (std::time::Instant, u32)>>,
 }
 
@@ -119,6 +144,8 @@ impl Network {
             persist,
             link: OnceLock::new(),
             hints: Mutex::new(hints),
+            fleet: Mutex::new(Default::default()),
+            sample: OnceLock::new(),
             backoff: Mutex::new(Default::default()),
         }))
     }
@@ -361,14 +388,29 @@ impl Network {
     /// A member that does not answer is left alone for longer each time (30 s up to 10 minutes),
     /// and the sends are one at a time, so an unreachable machine costs at most one dial timeout.
     pub fn announce(&self) {
-        let Some((net, _)) = self.link.get() else {
+        if self.link.get().is_none() {
             return;
-        };
+        }
         let Some(list) = (match &*self.lock() {
             Role::Authority(a) => Some(a.current()),
             Role::Member(r) => Some(r.latest().clone()),
             Role::None | Role::Joining(_) | Role::Removed(_) => None,
         }) else {
+            return;
+        };
+        self.deliver(|peer| {
+            // Our route goes first, so a peer that has to dial us back already knows how.
+            [self.route_message(), membership_message(&list)]
+                .iter()
+                .filter_map(|m| frame(peer, m).ok())
+                .collect()
+        });
+    }
+
+    /// Send `build(peer)` to every member, one at a time. A member that does not take it is left
+    /// alone for longer each time, so an unreachable machine costs at most one dial timeout a round.
+    fn deliver(&self, build: impl Fn(&str) -> Vec<Frame>) {
+        let Some((net, _)) = self.link.get() else {
             return;
         };
         for peer in self.peers() {
@@ -382,15 +424,11 @@ impl Network {
             {
                 continue;
             }
-            let Ok(f) = frame(&peer, &membership_message(&list)) else {
-                continue;
-            };
             let errors = net.stats().link_errors;
-            // Our route goes first, so a peer that has to dial us back already knows how.
-            if let Ok(route) = frame(&peer, &self.route_message()) {
-                let _ = net.send(route);
-            }
-            let sent = net.send(f).is_ok() && net.drain(Duration::from_secs(8));
+            let frames = build(&peer);
+            let sent = !frames.is_empty()
+                && frames.into_iter().all(|f| net.send(f).is_ok())
+                && net.drain(Duration::from_secs(8));
             let failed = !sent || net.stats().link_errors > errors;
             let mut backoff = self.backoff.lock().unwrap_or_else(|e| e.into_inner());
             if failed {
@@ -400,6 +438,89 @@ impl Network {
                 backoff.remove(&peer);
             }
         }
+    }
+
+    /// Where the load figures that go out in a heartbeat come from. Set once by the daemon.
+    pub fn set_sample(&self, sample: Sample) {
+        let _ = self.sample.set(sample);
+    }
+
+    /// Tell every member that we are alive and how loaded we are.
+    pub fn heartbeat(&self) {
+        let Some(sample) = self.sample.get() else {
+            return;
+        };
+        let m = sample();
+        self.deliver(|peer| {
+            frame(
+                peer,
+                &PeerMessage::Signal {
+                    sessions: m.sessions,
+                    mem_total_mib: m.mem_total_mib,
+                    mem_available_mib: m.mem_available_mib,
+                },
+            )
+            .into_iter()
+            .collect()
+        });
+    }
+
+    /// A member's heartbeat. Only members are believed, and the figures are kept as they come:
+    /// they are a report, not an instruction.
+    fn handle_signal(&self, peer: &str, metrics: Metrics) {
+        if !self.peers().iter().any(|p| p == peer) {
+            return;
+        }
+        self.fleet
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(peer.to_owned(), (std::time::Instant::now(), metrics));
+    }
+
+    /// One row per other member, ordered by id, as of `now`. The row of a machine that went quiet
+    /// keeps its last sample and says how old it is; there is exactly one row per machine however
+    /// often it comes and goes.
+    pub fn fleet_at(&self, now: std::time::Instant) -> Vec<FleetRow> {
+        let seen = self.fleet.lock().unwrap_or_else(|e| e.into_inner());
+        let mut rows: Vec<FleetRow> = self
+            .peers()
+            .into_iter()
+            .map(|id| match seen.get(&id) {
+                None => FleetRow {
+                    id,
+                    presence: "unknown",
+                    age: None,
+                    metrics: None,
+                },
+                Some((at, metrics)) => {
+                    let age = now.saturating_duration_since(*at);
+                    let presence = if age < UNKNOWN_AFTER {
+                        "online"
+                    } else if age < OFFLINE_AFTER {
+                        "unknown"
+                    } else {
+                        "offline"
+                    };
+                    FleetRow {
+                        id,
+                        presence,
+                        age: Some(age),
+                        metrics: Some(*metrics),
+                    }
+                }
+            })
+            .collect();
+        rows.sort_by(|a, b| a.id.cmp(&b.id));
+        rows
+    }
+
+    pub fn fleet(&self) -> Vec<FleetRow> {
+        self.fleet_at(std::time::Instant::now())
+    }
+
+    /// How a member is reached right now. Asked of the link, with a short wait.
+    pub fn path(&self, peer: &str) -> Option<crate::net::PathInfo> {
+        self.link.get()?.0.path(peer, Duration::from_millis(500))
     }
 
     /// This machine's route: the relays it is configured with and the addresses it listens on.
@@ -459,6 +580,21 @@ impl Network {
             }
             PeerMessage::Route { relays, addresses } => {
                 self.handle_route(peer, relays, addresses);
+                vec![]
+            }
+            PeerMessage::Signal {
+                sessions,
+                mem_total_mib,
+                mem_available_mib,
+            } => {
+                self.handle_signal(
+                    peer,
+                    Metrics {
+                        sessions,
+                        mem_total_mib,
+                        mem_available_mib,
+                    },
+                );
                 vec![]
             }
             _ => vec![],
@@ -999,6 +1135,7 @@ mod tests {
             let kind = match serde_json::from_slice::<PeerMessage>(&frame.payload) {
                 Ok(PeerMessage::Route { .. }) => "route",
                 Ok(PeerMessage::Membership { .. }) => "membership",
+                Ok(PeerMessage::Signal { .. }) => "signal",
                 _ => "other",
             };
             self.sent.lock().unwrap().push((frame.peer, kind.into()));
@@ -1124,6 +1261,96 @@ mod tests {
             sent.lock().unwrap().len(),
             after_failure,
             "a silent member was announced to again at once"
+        );
+    }
+
+    fn signal(sessions: u32) -> PeerMessage {
+        PeerMessage::Signal {
+            sessions,
+            mem_total_mib: 16_000,
+            mem_available_mib: 9_000,
+        }
+    }
+
+    #[test]
+    fn a_quiet_member_goes_unknown_then_offline_and_keeps_its_last_sample_with_its_age() {
+        let (net, bob, _, _, _) = authority_with_member_and_spy();
+        // Never heard from: unknown, with nothing to show.
+        let row = net.fleet().remove(0);
+        assert_eq!(
+            (row.id.as_str(), row.presence, row.age, row.metrics),
+            (bob.as_str(), "unknown", None, None)
+        );
+
+        net.handle(&bob, signal(3));
+        let t0 = std::time::Instant::now();
+        let at = |secs: u64| net.fleet_at(t0 + Duration::from_secs(secs)).remove(0);
+        assert_eq!(at(0).presence, "online");
+        assert_eq!(at(74).presence, "online");
+        // 75 seconds without a signal: unknown, but the last sample and its age stay.
+        let quiet = at(75);
+        assert_eq!(quiet.presence, "unknown");
+        assert!(quiet.age.unwrap() >= Duration::from_secs(75));
+        assert_eq!(quiet.metrics.unwrap().sessions, 3);
+        assert_eq!(at(299).presence, "unknown");
+        // 300 seconds: offline, still with the last valid sample and a growing age.
+        let gone = at(300);
+        assert_eq!(gone.presence, "offline");
+        assert!(gone.age.unwrap() >= Duration::from_secs(300));
+        assert_eq!(gone.metrics.unwrap().mem_available_mib, 9_000);
+        assert!(at(900).age.unwrap() > gone.age.unwrap());
+    }
+
+    #[test]
+    fn a_member_that_comes_back_replaces_its_row_instead_of_adding_one() {
+        let (net, bob, _, _, _) = authority_with_member_and_spy();
+        for round in 0..50 {
+            net.handle(&bob, signal(round));
+            // Cut: it goes quiet for a long while.
+            let later = std::time::Instant::now() + Duration::from_secs(400);
+            assert_eq!(net.fleet_at(later).len(), 1);
+            assert_eq!(net.fleet_at(later)[0].presence, "offline");
+        }
+        // Recover: one row, online, with the newest sample.
+        net.handle(&bob, signal(99));
+        let rows = net.fleet();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(
+            (rows[0].presence, rows[0].metrics.unwrap().sessions),
+            ("online", 99)
+        );
+    }
+
+    #[test]
+    fn only_members_are_believed_and_a_removed_member_leaves_the_fleet() {
+        let (net, bob, _, _, _) = authority_with_member_and_spy();
+        let stranger = id(&SecretKey::generate());
+        net.handle(&stranger, signal(7));
+        net.handle(&bob, signal(1));
+        let rows = net.fleet();
+        assert_eq!(rows.len(), 1, "a stranger got a row");
+        assert_eq!(rows[0].id, bob);
+        net.remove(&bob).unwrap();
+        assert!(net.fleet().is_empty());
+        // Its old sample is not shown again if it were re-added: removed ids never return.
+        assert!(net.invite(&bob).is_err());
+    }
+
+    #[test]
+    fn a_heartbeat_carries_only_load_and_goes_to_every_member() {
+        let (net, bob, sent, _, _) = authority_with_member_and_spy();
+        // Without a source of figures nothing is sent.
+        net.heartbeat();
+        assert!(sent.lock().unwrap().is_empty());
+        net.set_sample(Box::new(|| Metrics {
+            sessions: 2,
+            mem_total_mib: 8_000,
+            mem_available_mib: 5_000,
+        }));
+        net.heartbeat();
+        assert_eq!(
+            sent.lock().unwrap().clone(),
+            vec![(bob, "signal".to_string())]
         );
     }
 }

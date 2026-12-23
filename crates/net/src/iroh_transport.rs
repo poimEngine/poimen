@@ -382,6 +382,27 @@ impl Transport for IrohTransport {
         Ok(self.inbox.lock().await.recv().await)
     }
 
+    async fn path(&self, peer: &str) -> Option<crate::PathInfo> {
+        let id: EndpointId = peer.parse().ok()?;
+        let conn = self.shared.peers.lock().await.get(&id)?.conn.clone();
+        if conn.close_reason().is_some() {
+            return None;
+        }
+        let paths = conn.paths();
+        let selected = paths.iter().find(|p| p.is_selected())?;
+        let kind = if selected.is_ip() {
+            crate::PathKind::Direct
+        } else if selected.is_relay() {
+            crate::PathKind::Relay
+        } else {
+            return None;
+        };
+        Some(crate::PathInfo {
+            kind,
+            rtt: selected.rtt(),
+        })
+    }
+
     async fn allow(&self, peer: &str) {
         if let Ok(id) = peer.parse() {
             IrohTransport::allow(self, id);
