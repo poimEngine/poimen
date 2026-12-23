@@ -25,6 +25,8 @@ use tokio::sync::{mpsc as queue, watch};
 /// Largest payload accepted from the daemon or from a peer (the local frame budget).
 pub const MAX_FRAME_BYTES: usize = 64 * 1024;
 const RETRY: Duration = Duration::from_millis(1);
+/// Pending peer-list changes. They are rare; a full queue is reported, not waited for.
+const CONTROL_QUEUE: usize = 16;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Frame {
@@ -43,6 +45,20 @@ pub trait Transport: Send + 'static {
     fn send(&self, frame: Frame) -> impl Future<Output = io::Result<()>> + Send;
     /// `Ok(None)` means the peer closed the link.
     fn recv(&self) -> impl Future<Output = io::Result<Option<Frame>>> + Send;
+    /// Admit `peer` for new connections. Transports with a fixed peer list may ignore it.
+    fn allow(&self, _peer: &str) -> impl Future<Output = ()> + Send {
+        async {}
+    }
+    /// Stop admitting `peer` and close its connection now.
+    fn revoke(&self, _peer: &str) -> impl Future<Output = ()> + Send {
+        async {}
+    }
+}
+
+/// Changes to the peer list, applied by the bridge in the order they were queued.
+enum Control {
+    Allow(String),
+    Revoke(String),
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -95,6 +111,7 @@ pub struct Stats {
 /// Handle used by the daemon to send frames and to stop the bridge.
 pub struct Net {
     outbound: queue::Sender<Frame>,
+    control: queue::Sender<Control>,
     stop: watch::Sender<bool>,
     counters: Arc<Counters>,
     worker: Mutex<Option<JoinHandle<()>>>,
@@ -124,6 +141,7 @@ impl Net {
             inbound: limits.inbound.max(1),
         };
         let (out_tx, out_rx) = queue::channel(limits.outbound);
+        let (control_tx, control_rx) = queue::channel(CONTROL_QUEUE);
         let (in_tx, in_rx) = mpsc::sync_channel(limits.inbound);
         let (stop_tx, stop_rx) = watch::channel(false);
         let counters = Arc::new(Counters::default());
@@ -138,7 +156,7 @@ impl Net {
                     match init().await {
                         Ok(transport) => {
                             let _ = ready_tx.send(Ok(()));
-                            bridge(transport, out_rx, in_tx, stop_rx, counters).await;
+                            bridge(transport, out_rx, control_rx, in_tx, stop_rx, counters).await;
                         }
                         Err(e) => {
                             let _ = ready_tx.send(Err(e));
@@ -163,6 +181,7 @@ impl Net {
         Ok((
             Net {
                 outbound: out_tx,
+                control: control_tx,
                 stop: stop_tx,
                 counters,
                 worker: Mutex::new(Some(worker)),
@@ -194,6 +213,20 @@ impl Net {
                 other => return other,
             }
         }
+    }
+
+    /// Admit `peer` for new connections. `Err` means the bridge is busy or stopped.
+    pub fn allow(&self, peer: &str) -> Result<(), Closed> {
+        self.control
+            .try_send(Control::Allow(peer.to_owned()))
+            .map_err(|_| Closed)
+    }
+
+    /// Stop admitting `peer` and close its connection. `Err` means the bridge is busy or stopped.
+    pub fn revoke(&self, peer: &str) -> Result<(), Closed> {
+        self.control
+            .try_send(Control::Revoke(peer.to_owned()))
+            .map_err(|_| Closed)
     }
 
     pub fn stats(&self) -> Stats {
@@ -246,13 +279,33 @@ async fn unless_stopped<F: Future>(stop: &mut watch::Receiver<bool>, work: F) ->
 async fn bridge<T: Transport>(
     link: T,
     outbound: queue::Receiver<Frame>,
+    control: queue::Receiver<Control>,
     inbound: mpsc::SyncSender<Frame>,
     stop: watch::Receiver<bool>,
     counters: Arc<Counters>,
 ) {
     tokio::select! {
         _ = send_loop(&link, outbound, stop.clone(), &counters) => {}
-        _ = receive_loop(&link, inbound, stop, &counters) => {}
+        _ = receive_loop(&link, inbound, stop.clone(), &counters) => {}
+        _ = control_loop(&link, control, stop) => {}
+    }
+}
+
+/// Peer-list changes run on their own future, so a slow send never delays a revocation.
+async fn control_loop<T: Transport>(
+    link: &T,
+    mut control: queue::Receiver<Control>,
+    mut stop: watch::Receiver<bool>,
+) {
+    while let Some(change) = tokio::select! {
+        biased;
+        _ = stop.changed() => None,
+        change = control.recv() => change,
+    } {
+        match change {
+            Control::Allow(peer) => link.allow(&peer).await,
+            Control::Revoke(peer) => link.revoke(&peer).await,
+        }
     }
 }
 
