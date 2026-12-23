@@ -129,6 +129,33 @@ pub fn serve_until_with_governor(
     shutdown: Arc<AtomicBool>,
     governor: Box<dyn ResourceGovernor>,
 ) -> io::Result<()> {
+    serve_inner(
+        cfg,
+        shutdown,
+        governor,
+        #[cfg(feature = "iroh")]
+        None,
+    )
+}
+
+/// Like [`serve_until_with_governor`], and starts the network link when `mesh` is given. The link
+/// answers peers' read requests from this daemon's store, under each peer's grant.
+#[cfg(feature = "iroh")]
+pub fn serve_until_with_mesh(
+    cfg: Config,
+    shutdown: Arc<AtomicBool>,
+    governor: Box<dyn ResourceGovernor>,
+    mesh: Option<crate::mesh::MeshSettings>,
+) -> io::Result<()> {
+    serve_inner(cfg, shutdown, governor, mesh)
+}
+
+fn serve_inner(
+    cfg: Config,
+    shutdown: Arc<AtomicBool>,
+    governor: Box<dyn ResourceGovernor>,
+    #[cfg(feature = "iroh")] mesh: Option<crate::mesh::MeshSettings>,
+) -> io::Result<()> {
     let owned = OwnedSocket::bind(&cfg.runtime_dir, cfg.owner_uid)?;
     let store = Store::open(&cfg.runtime_dir)?;
     let (sessions, next_id, topology, report) =
@@ -201,6 +228,26 @@ pub fn serve_until_with_governor(
 
     recovery::start(Arc::downgrade(&shared))?;
     patterns::start(Arc::downgrade(&shared), wake)?;
+    // Held until the function returns: dropping it stops the link and joins its thread, which
+    // releases the clone of `shared` it serves from.
+    #[cfg(feature = "iroh")]
+    let _mesh = mesh.and_then(|settings| {
+        let mut reads =
+            crate::PeerReads::new(&poimen_domain::topology::MachineId::local().to_string());
+        let store = Arc::clone(&shared);
+        let serve: crate::mesh::Serve =
+            Box::new(move |peer, operation| reads.handle(&store.store, peer, operation));
+        match crate::mesh::Mesh::start(settings, Some(serve)) {
+            Ok(mesh) => {
+                eprintln!("poimen network link on, peer id {}", mesh.id());
+                Some(mesh)
+            }
+            Err(e) => {
+                eprintln!("poimen network link not started: {e}");
+                None
+            }
+        }
+    });
     let mut next_reap = std::time::Instant::now();
     while !shutdown.load(Ordering::SeqCst) {
         // Keep ownership of our child handles. Never wait for external holders

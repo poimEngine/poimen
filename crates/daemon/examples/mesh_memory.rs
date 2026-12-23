@@ -37,15 +37,19 @@ fn main() {
     let mut mesh = None;
     if mode != "off" {
         mesh = Some(
-            Mesh::start(MeshSettings {
-                key_path: dir.join("mesh.key"),
-                relays: if mode == "relay" {
-                    vec!["https://use1-1.relay.n0.iroh.link./".into()]
-                } else {
-                    vec![]
+            Mesh::start(
+                MeshSettings {
+                    key_path: dir.join("mesh.key"),
+                    relays: if mode == "relay" {
+                        vec!["https://use1-1.relay.n0.iroh.link./".into()]
+                    } else {
+                        vec![]
+                    },
+                    allowed: vec![],
+                    addresses: vec![],
                 },
-                allowed: vec![],
-            })
+                None,
+            )
             .expect("mesh"),
         );
     }

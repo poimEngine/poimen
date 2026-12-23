@@ -19,7 +19,7 @@ Each side sends an `Offer { versions, capabilities, max_frame }` and the receive
 
 ## Enforcement
 
-`Agreement::gate` checks every `request` against the agreement before anything runs it; an operation outside it gets `NotAllowed`. Before an agreement exists nothing is allowed. A peer cannot send `accepted`, `rejected` or `response` messages that change anything: the daemon ignores them. Serving the agreed reads is #155; until then an allowed request gets a `not_implemented` error.
+`Agreement::gate` checks every `request` against the agreement before anything runs it; an operation outside it gets `NotAllowed`. Before an agreement exists nothing is allowed. A peer cannot send `accepted`, `rejected` or `response` messages that change anything: the daemon ignores them. An allowed request goes to the function the daemon supplies (`PeerReads`, below); without one it gets a `not_implemented` error.
 
 ## Compatibility
 
@@ -34,3 +34,13 @@ Being in `[mesh] allowed` only lets a machine connect. What it may see is a per-
 - A grant with no kinds covers the workspace.
 
 The scope carries the principal (the peer id) and `peer_epoch`, a counter that goes up on every grant, narrowing or revocation (also when a revocation removes nothing) and never goes down, including across restarts. A cursor or an open reader made under an older epoch fails at once: a revoked peer gets `Forbidden`, its local view is cleared, and a cursor issued to one peer does not work for another. Narrowing a grant cuts off readers of the removed kind, and content of that kind created later never reaches the narrower scope. Granting and revoking have no command yet; that is P14 (#157).
+
+## Serving reads (P12, #155)
+
+`PeerReads` (`crates/daemon/src/peer_reads.rs`) answers `list_resources`, `get_resource`, `watch` and `cancel_watch` from the daemon's own store, under the scope of the peer's grant. Everything else is refused. Details that matter:
+
+- `watch` is one read with no waiting. A write the peer may not see only moves its cursor (a bookmark carrying no document, name or kind).
+- `get_resource` answers `not_found` for a resource that is missing, in another workspace or machine, or of a kind outside the grant, with the same message, so a peer cannot probe for what exists.
+- Paged lists keep up to four open readers per peer; a reader made under an older grant epoch is dropped, so a continuation after a narrowing fails.
+- An answer that does not fit the agreed frame is replaced by `frame_too_large`, never cut.
+- `daemon::serve_until_with_mesh` (with `--features iroh`) starts the link and gives it `PeerReads` over the daemon's store. The network thread talks to the daemon only through the bridge queues and the store's mutex, taken for the duration of one read.

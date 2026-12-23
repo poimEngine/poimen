@@ -6,6 +6,8 @@ mod admission;
 mod cleanup;
 pub mod controllers;
 mod holder_client;
+mod peer_reads;
+pub use peer_reads::PeerReads;
 mod queue;
 mod reconcile;
 mod server;
@@ -20,6 +22,8 @@ pub mod watch;
 
 pub use holder_client::{HolderMeta, probe_holder, query_status, read_meta};
 pub use reconcile::{ReconcileReport, reconcile};
+#[cfg(feature = "iroh")]
+pub use server::serve_until_with_mesh;
 pub use server::{Config, serve, serve_until, serve_until_with_governor};
 pub use store::peers::{Denied, PeerDenied, PeerGrant, valid_peer};
 pub use store::{RequestOutcome, RequestReconcileReport, Store, state_db_path};
