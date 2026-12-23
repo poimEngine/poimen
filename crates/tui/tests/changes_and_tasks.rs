@@ -7,8 +7,8 @@ use poimen_tui::activity::AgentActivity;
 use poimen_tui::commands::{PaletteCommand, parse_command};
 use poimen_tui::focus::{Action, FocusMode, InputRouter};
 use poimen_tui::git_changes::{
-    ChangeSection, collect_worktree_changes, commit_worktree, flatten_change_items, load_file_diff,
-    stage_file, unstage_file,
+    ChangeSection, GitChangeItem, WorktreeChangesGroup, collect_worktree_changes, commit_worktree,
+    flatten_change_items, load_file_diff, stage_file, unstage_file,
 };
 use poimen_tui::layout::{
     HitAction, LayoutMetrics, OverlayMode, SessionSummary, ViewState, render_with_layout,
@@ -20,7 +20,11 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, AtomicU64, Ordering},
+};
+use std::time::{Duration, Instant};
 
 static COUNTER: AtomicU64 = AtomicU64::new(0);
 
@@ -64,6 +68,66 @@ fn render_metrics(state: &ViewState, width: u16, height: u16) -> (LayoutMetrics,
     (metrics, out)
 }
 
+/// The view reads Git through a real daemon, so these tests do too.
+struct Daemon {
+    root: PathBuf,
+    socket: PathBuf,
+    stop: Arc<AtomicBool>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+impl Daemon {
+    fn start() -> Self {
+        use poimen_protocol::{Request, RequestBody, Response, ResponseBody, read_frame};
+        let root = temp_dir("daemon");
+        let stop = Arc::new(AtomicBool::new(false));
+        let cfg = poimen_daemon::Config {
+            runtime_dir: root.join("run"),
+            holder_program: "/bin/false".into(),
+            holder_args: Vec::new(),
+            owner_uid: poimen_daemon::current_uid().unwrap(),
+        };
+        let socket = poimen_daemon::socket_path(&cfg.runtime_dir);
+        let flag = stop.clone();
+        let thread = std::thread::spawn(move || poimen_daemon::serve_until(cfg, flag).unwrap());
+        let end = Instant::now() + Duration::from_secs(5);
+        let mut conn = loop {
+            if let Ok(conn) = std::os::unix::net::UnixStream::connect(&socket) {
+                break conn;
+            }
+            assert!(Instant::now() < end, "daemon did not start");
+            std::thread::sleep(Duration::from_millis(10));
+        };
+        let mut call = |id, body| {
+            poimen_local::write_request(&mut conn, &Request { id, body }).unwrap();
+            read_frame::<_, Response>(&mut conn).unwrap().body
+        };
+        call(1, RequestBody::Hello { versions: vec![1] });
+        assert!(matches!(
+            call(2, RequestBody::CreateWorkspace),
+            ResponseBody::WorkspaceCreated { .. }
+        ));
+        Self {
+            root,
+            socket,
+            stop,
+            thread: Some(thread),
+        }
+    }
+    fn collect(&self, dir: &Path) -> Vec<WorktreeChangesGroup> {
+        collect_worktree_changes(&self.socket, "w1", dir).unwrap()
+    }
+    fn load(&self, item: &GitChangeItem) -> Vec<String> {
+        load_file_diff(&self.socket, "w1", item)
+    }
+}
+impl Drop for Daemon {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::SeqCst);
+        let _ = self.thread.take().unwrap().join();
+        let _ = fs::remove_dir_all(&self.root);
+    }
+}
+
 #[test]
 fn git_changes_groups_by_worktree_handles_binary_and_stages_unstages_commits() {
     let root = temp_dir("wt");
@@ -100,7 +164,8 @@ fn git_changes_groups_by_worktree_handles_binary_and_stages_unstages_commits() {
     fs::write(wt2.join("worker.rs"), "fn main() {}\n").unwrap();
     git(&wt2, &["add", "worker.rs"]);
 
-    let groups = collect_worktree_changes(&repo);
+    let daemon = Daemon::start();
+    let groups = daemon.collect(&repo);
     assert_eq!(groups.len(), 2, "expected main + linked worktree groups");
     let flat = flatten_change_items(&groups);
     assert!(flat.iter().any(|i| i.path == "app.txt"
@@ -114,7 +179,7 @@ fn git_changes_groups_by_worktree_handles_binary_and_stages_unstages_commits() {
         .find(|i| i.path == "blob.bin")
         .expect("binary untracked item");
     assert!(bin_item.binary);
-    let bin_diff = load_file_diff(bin_item);
+    let bin_diff = daemon.load(bin_item);
     assert!(bin_diff[0].contains("Binary file"));
 
     let mod_item = flat
@@ -123,12 +188,12 @@ fn git_changes_groups_by_worktree_handles_binary_and_stages_unstages_commits() {
         .copied()
         .unwrap()
         .clone();
-    let diff_lines = load_file_diff(&mod_item);
+    let diff_lines = daemon.load(&mod_item);
     assert!(diff_lines.iter().any(|l| l.starts_with("+world")));
 
     // Stage -> Unstage -> Stage + Commit inside main worktree.
     stage_file(&mod_item).unwrap();
-    let after_stage = collect_worktree_changes(&repo);
+    let after_stage = daemon.collect(&repo);
     assert!(
         flatten_change_items(&after_stage)
             .iter()
@@ -138,6 +203,10 @@ fn git_changes_groups_by_worktree_handles_binary_and_stages_unstages_commits() {
     stage_file(&mod_item).unwrap();
     let summary = commit_worktree(&repo, "update app.txt").unwrap();
     assert!(!summary.is_empty());
+
+    // Outside a repository the view stays empty. Without a daemon it says why.
+    assert!(daemon.collect(&root).is_empty());
+    assert!(collect_worktree_changes(&root.join("absent.sock"), "w1", &repo).is_err());
 
     let _ = fs::remove_dir_all(&root);
 }
@@ -249,6 +318,7 @@ fn renders_changes_and_tasks_modals_with_clickable_regions_at_80x24_and_140x40()
             detached_head: false,
             truncated: false,
             items: vec![poimen_tui::git_changes::GitChangeItem {
+                worktree: Default::default(),
                 worktree_path: PathBuf::from("/tmp/poimen"),
                 repo_name: "poimen".into(),
                 branch: "main".into(),
@@ -341,6 +411,7 @@ fn renders_changes_and_tasks_modals_with_clickable_regions_at_80x24_and_140x40()
 
 #[test]
 fn literal_names_survive_status_stage_and_unstage_before_the_first_commit() {
+    let daemon = Daemon::start();
     let dir = temp_dir("literal");
     git(&dir, &["init", "-b", "main"]);
     for name in [
@@ -353,7 +424,7 @@ fn literal_names_survive_status_stage_and_unstage_before_the_first_commit() {
     ] {
         fs::write(dir.join(name), "one\n").unwrap();
     }
-    let groups = collect_worktree_changes(&dir);
+    let groups = daemon.collect(&dir);
     let entries = flatten_change_items(&groups);
     for name in [
         "informe -> final",
@@ -388,6 +459,7 @@ fn literal_names_survive_status_stage_and_unstage_before_the_first_commit() {
 #[test]
 fn preview_refuses_symlinks_and_replaced_parent_directories() {
     use std::os::unix::fs::symlink;
+    let daemon = Daemon::start();
     let root = temp_dir("links");
     let dir = root.join("repo");
     fs::create_dir(&dir).unwrap();
@@ -396,25 +468,26 @@ fn preview_refuses_symlinks_and_replaced_parent_directories() {
     symlink("../private", dir.join("link")).unwrap();
     fs::create_dir(dir.join("nested")).unwrap();
     fs::write(dir.join("nested/private"), "inside").unwrap();
-    let groups = collect_worktree_changes(&dir);
+    let groups = daemon.collect(&dir);
     let entries = flatten_change_items(&groups);
     let direct = entries.iter().find(|i| i.path == "link").unwrap();
-    assert!(!load_file_diff(direct).join("").contains("outside-worktree"));
+    assert!(!daemon.load(direct).join("").contains("outside-worktree"));
     let nested = entries.iter().find(|i| i.path == "nested/private").unwrap();
     fs::remove_dir_all(dir.join("nested")).unwrap();
     symlink("..", dir.join("nested")).unwrap();
-    assert!(!load_file_diff(nested).join("").contains("outside-worktree"));
+    assert!(!daemon.load(nested).join("").contains("outside-worktree"));
     fs::remove_dir_all(root).unwrap();
 }
 
 #[test]
 fn single_long_line_preview_is_bounded_even_without_a_newline() {
+    let daemon = Daemon::start();
     let dir = temp_dir("one-line");
     git(&dir, &["init", "-b", "main"]);
     fs::write(dir.join("huge"), vec![b'q'; 2 * 1024 * 1024]).unwrap();
-    let groups = collect_worktree_changes(&dir);
+    let groups = daemon.collect(&dir);
     let item = &groups[0].items[0];
-    let diff = load_file_diff(item).join("\n");
+    let diff = daemon.load(item).join("\n");
     assert!(diff.len() <= 66 * 1024, "{} bytes", diff.len());
     assert!(diff.contains("truncated"));
     fs::remove_dir_all(dir).unwrap();
@@ -422,6 +495,7 @@ fn single_long_line_preview_is_bounded_even_without_a_newline() {
 
 #[test]
 fn rename_fields_keep_both_paths_and_do_not_consume_the_following_record() {
+    let daemon = Daemon::start();
     let dir = temp_dir("rename");
     git(&dir, &["init", "-b", "main"]);
     git(&dir, &["config", "user.email", "test@example.com"]);
@@ -434,7 +508,7 @@ fn rename_fields_keep_both_paths_and_do_not_consume_the_following_record() {
     git(&dir, &["commit", "-m", "original"]);
     git(&dir, &["mv", "--", old, new]);
     fs::write(dir.join("z"), "extra").unwrap();
-    let groups = collect_worktree_changes(&dir);
+    let groups = daemon.collect(&dir);
     let entries = flatten_change_items(&groups);
     assert_eq!(entries.len(), 2);
     let renamed = entries.iter().find(|i| i.path == new).unwrap();
@@ -454,15 +528,16 @@ fn rename_fields_keep_both_paths_and_do_not_consume_the_following_record() {
 fn git_diff_output_is_limited_before_buffering_and_non_utf8_names_stay_distinct() {
     use std::ffi::OsStr;
     use std::os::unix::ffi::OsStrExt;
+    let daemon = Daemon::start();
     let dir = temp_dir("raw");
     git(&dir, &["init", "-b", "main"]);
     let bad = OsStr::from_bytes(b"raw-\xff");
     fs::write(dir.join(bad), vec![b'a'; 512 * 1024]).unwrap();
     fs::write(dir.join("raw-�"), "different").unwrap();
-    let entries = collect_worktree_changes(&dir);
+    let entries = daemon.collect(&dir);
     let raw = entries[0].items.iter().find(|i| i.path == bad).unwrap();
     stage_file(raw).unwrap();
-    let groups = collect_worktree_changes(&dir);
+    let groups = daemon.collect(&dir);
     let entries = flatten_change_items(&groups);
     let staged = entries
         .iter()
@@ -473,7 +548,7 @@ fn git_diff_output_is_limited_before_buffering_and_non_utf8_names_stay_distinct(
             .iter()
             .any(|i| i.path == "raw-�" && i.section == ChangeSection::Untracked)
     );
-    let diff = load_file_diff(staged).join("\n");
+    let diff = daemon.load(staged).join("\n");
     assert!(diff.contains("truncated") && diff.len() < 66 * 1024);
     fs::remove_dir_all(dir).unwrap();
 }
@@ -481,6 +556,7 @@ fn git_diff_output_is_limited_before_buffering_and_non_utf8_names_stay_distinct(
 #[test]
 fn untracked_prefix_does_not_scan_a_sparse_file_or_a_changed_symlink() {
     use std::os::unix::fs::symlink;
+    let daemon = Daemon::start();
     let dir = temp_dir("sparse");
     git(&dir, &["init", "-b", "main"]);
     let file = dir.join("huge");
@@ -491,15 +567,15 @@ fn untracked_prefix_does_not_scan_a_sparse_file_or_a_changed_symlink() {
         .unwrap()
         .set_len(4u64 << 30)
         .unwrap();
-    let groups = collect_worktree_changes(&dir);
+    let groups = daemon.collect(&dir);
     let item = &groups[0].items[0];
     assert!(!item.binary);
-    let lines = load_file_diff(item);
+    let lines = daemon.load(item);
     assert!(lines[0].contains("truncated"));
     assert_eq!(lines.last().unwrap().len(), 65537);
     fs::remove_file(&file).unwrap();
     symlink("/dev/null", &file).unwrap();
-    assert!(load_file_diff(item)[0].contains("cannot read"));
+    assert!(daemon.load(item)[0].contains("cannot read"));
     fs::remove_dir_all(dir).unwrap();
 }
 
@@ -520,12 +596,13 @@ fn preview_requires_a_relative_regular_file() {
 
 #[test]
 fn long_status_is_marked_partial() {
+    let daemon = Daemon::start();
     let dir = temp_dir("long-status");
     git(&dir, &["init", "-b", "main"]);
     for i in 0..4097 {
         fs::write(dir.join(i.to_string()), "").unwrap();
     }
-    let groups = collect_worktree_changes(&dir);
+    let groups = daemon.collect(&dir);
     assert_eq!(groups[0].items.len(), 4096);
     assert!(groups[0].truncated);
     fs::remove_dir_all(dir).unwrap();

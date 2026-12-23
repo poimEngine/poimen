@@ -5,6 +5,7 @@ pub mod adapters;
 mod admission;
 mod cleanup;
 pub mod controllers;
+mod git;
 mod holder_client;
 mod peer_reads;
 pub use peer_reads::PeerReads;

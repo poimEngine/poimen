@@ -75,6 +75,39 @@
       ],
       "type": "object"
     },
+    "GitPage": {
+      "additionalProperties": false,
+      "description": "Continue a snapshot held by this connection.",
+      "properties": {
+        "offset": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "snapshot": {
+          "format": "uuid",
+          "type": "string"
+        }
+      },
+      "required": [
+        "snapshot",
+        "offset"
+      ],
+      "type": "object"
+    },
+    "GitPath": {
+      "description": "A Unix path in standard base64. Git does not require UTF-8 names.",
+      "type": "string"
+    },
+    "GitSection": {
+      "enum": [
+        "conflicts",
+        "staged",
+        "unstaged",
+        "untracked"
+      ],
+      "type": "string"
+    },
     "Input": {
       "additionalProperties": false,
       "properties": {
@@ -562,6 +595,123 @@
           "required": [
             "method",
             "pane"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "description": "List the worktrees around an absolute directory. A managed agent omits\n`root` and gets only its own worktree.",
+          "properties": {
+            "method": {
+              "const": "git_open",
+              "type": "string"
+            },
+            "root": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/GitPath"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "workspace": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "method",
+            "workspace"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "method": {
+              "const": "git_status",
+              "type": "string"
+            },
+            "page": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/GitPage"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "workspace": {
+              "type": "string"
+            },
+            "worktree": {
+              "format": "uuid",
+              "type": "string"
+            }
+          },
+          "required": [
+            "method",
+            "workspace",
+            "worktree"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "description": "`max_bytes` bounds the work, not only the reply.",
+          "properties": {
+            "max_bytes": {
+              "format": "uint32",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "method": {
+              "const": "git_diff",
+              "type": "string"
+            },
+            "page": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/GitPage"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "path": {
+              "$ref": "#/$defs/GitPath"
+            },
+            "renamed_from": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/GitPath"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "section": {
+              "$ref": "#/$defs/GitSection"
+            },
+            "workspace": {
+              "type": "string"
+            },
+            "worktree": {
+              "format": "uuid",
+              "type": "string"
+            }
+          },
+          "required": [
+            "method",
+            "workspace",
+            "worktree",
+            "path",
+            "section",
+            "max_bytes"
           ],
           "type": "object"
         }

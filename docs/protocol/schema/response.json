@@ -129,6 +129,180 @@
       ],
       "type": "object"
     },
+    "GitDiff": {
+      "properties": {
+        "binary": {
+          "description": "No text to show. `data` is empty.",
+          "type": "boolean"
+        },
+        "data": {
+          "description": "Base64. An untracked file is sent as its content.",
+          "type": "string"
+        },
+        "next": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/GitPage"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "truncated": {
+          "description": "The diff is longer than the requested limit.",
+          "type": "boolean"
+        },
+        "worktree": {
+          "format": "uuid",
+          "type": "string"
+        }
+      },
+      "required": [
+        "worktree",
+        "binary",
+        "truncated",
+        "data"
+      ],
+      "type": "object"
+    },
+    "GitEntry": {
+      "properties": {
+        "binary": {
+          "description": "Known for untracked files only. A tracked binary shows up in its diff.",
+          "type": "boolean"
+        },
+        "letter": {
+          "description": "`!` conflict, `U` untracked, otherwise Git's own letter.",
+          "maxLength": 1,
+          "minLength": 1,
+          "type": "string"
+        },
+        "path": {
+          "$ref": "#/$defs/GitPath"
+        },
+        "renamed_from": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/GitPath"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "section": {
+          "$ref": "#/$defs/GitSection"
+        }
+      },
+      "required": [
+        "path",
+        "section",
+        "letter",
+        "binary"
+      ],
+      "type": "object"
+    },
+    "GitPage": {
+      "additionalProperties": false,
+      "description": "Continue a snapshot held by this connection.",
+      "properties": {
+        "offset": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "snapshot": {
+          "format": "uuid",
+          "type": "string"
+        }
+      },
+      "required": [
+        "snapshot",
+        "offset"
+      ],
+      "type": "object"
+    },
+    "GitPath": {
+      "description": "A Unix path in standard base64. Git does not require UTF-8 names.",
+      "type": "string"
+    },
+    "GitSection": {
+      "enum": [
+        "conflicts",
+        "staged",
+        "unstaged",
+        "untracked"
+      ],
+      "type": "string"
+    },
+    "GitStatus": {
+      "properties": {
+        "branch": {
+          "type": "string"
+        },
+        "detached": {
+          "type": "boolean"
+        },
+        "entries": {
+          "items": {
+            "$ref": "#/$defs/GitEntry"
+          },
+          "type": "array"
+        },
+        "next": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/GitPage"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "truncated": {
+          "description": "The worktree has more changes than the daemon reports.",
+          "type": "boolean"
+        },
+        "version": {
+          "description": "Digest of HEAD and the index, read before the status itself.",
+          "type": "string"
+        },
+        "worktree": {
+          "format": "uuid",
+          "type": "string"
+        }
+      },
+      "required": [
+        "worktree",
+        "branch",
+        "detached",
+        "version",
+        "truncated",
+        "entries"
+      ],
+      "type": "object"
+    },
+    "GitWorktree": {
+      "properties": {
+        "path": {
+          "$ref": "#/$defs/GitPath"
+        },
+        "repository": {
+          "type": "string"
+        },
+        "worktree": {
+          "format": "uuid",
+          "type": "string"
+        }
+      },
+      "required": [
+        "worktree",
+        "repository",
+        "path"
+      ],
+      "type": "object"
+    },
     "Next": {
       "oneOf": [
         {
@@ -429,6 +603,57 @@
             "tab",
             "workspace",
             "machine"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "type": {
+              "const": "git_worktrees",
+              "type": "string"
+            },
+            "worktrees": {
+              "items": {
+                "$ref": "#/$defs/GitWorktree"
+              },
+              "type": "array"
+            }
+          },
+          "required": [
+            "type",
+            "worktrees"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "status": {
+              "$ref": "#/$defs/GitStatus"
+            },
+            "type": {
+              "const": "git_status",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "status"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "diff": {
+              "$ref": "#/$defs/GitDiff"
+            },
+            "type": {
+              "const": "git_diff",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "diff"
           ],
           "type": "object"
         },

@@ -12,7 +12,7 @@ use poimen_domain::{
 use poimen_local::deadline::monotonic_ms;
 use poimen_protocol::{
     ErrorCode, FrameError, HelloResponse, ResponseBody, read_frame,
-    v2::{self, Operation, Reply, Response, Selector},
+    v2::{self, Operation, Reply, Response, Selector, git},
     write_frame,
 };
 use std::{
@@ -140,7 +140,21 @@ struct Session<'a> {
     principal: String,
     machine: MachineId,
     reader: Option<(Scope, watch::Reader)>,
+    git: Option<Kept>,
 }
+
+/// One Git answer kept between pages. A new request replaces it.
+struct Kept {
+    id: Uuid,
+    since: Instant,
+    worktree: Uuid,
+    body: KeptBody,
+}
+enum KeptBody {
+    Status(crate::git::Status),
+    Diff(Box<DiffKey>, crate::git::Diff),
+}
+type DiffKey = (git::GitPath, Option<git::GitPath>, git::GitSection, u32);
 
 impl Session<'_> {
     fn authorize(&self, workspace: &str) -> Outcome<()> {
@@ -163,6 +177,179 @@ impl Session<'_> {
             return Err("not_found");
         }
         Ok(())
+    }
+
+    /// The daemon chose this directory at launch. An agent cannot name another.
+    fn agent_root(&self, pane: PaneId) -> Outcome<std::path::PathBuf> {
+        let (session, attempt) = lock(&self.shared.registry)
+            .sessions
+            .iter()
+            .find_map(|(&id, e)| {
+                e.topology
+                    .as_ref()
+                    .filter(|t| t.pane == pane && !e.session.state().is_final())
+                    .and_then(|_| e.attempt.map(|attempt| (id, attempt)))
+            })
+            .ok_or("forbidden")?;
+        let scope = lock(&self.shared.store)
+            .scope(pane, session, attempt)
+            .map_err(|_| "internal")?
+            .ok_or("forbidden")?;
+        Ok(scope.policy.worktree_path.unwrap_or(scope.cwd).into())
+    }
+
+    fn git_call<'b>(&self, conn: &'b UnixStream, deadline: u64) -> Outcome<crate::git::Call<'b>>
+    where
+        Self: 'b,
+    {
+        Ok(crate::git::Call {
+            service: &self.shared.git,
+            conn,
+            until: Instant::now() + Duration::from_millis(deadline.saturating_sub(now()?)),
+        })
+    }
+
+    fn kept(&self, page: git::GitPage, worktree: Uuid) -> Outcome<&Kept> {
+        self.git
+            .as_ref()
+            .filter(|k| {
+                k.id == page.snapshot
+                    && k.worktree == worktree
+                    && k.since.elapsed() < Duration::from_secs(30)
+            })
+            .ok_or("cursor_expired")
+    }
+
+    fn git_status(
+        &mut self,
+        conn: &UnixStream,
+        deadline: u64,
+        workspace: &str,
+        worktree: Uuid,
+        page: Option<git::GitPage>,
+    ) -> Outcome<Reply> {
+        self.authorize(workspace)?;
+        let root = self
+            .shared
+            .git
+            .locate(&self.principal, workspace, worktree)?;
+        let page = match page {
+            Some(page) => page,
+            None => {
+                self.git = None;
+                let status = self.git_call(conn, deadline)?.status(&root)?;
+                self.keep(worktree, KeptBody::Status(status))
+            }
+        };
+        let kept = self.kept(page, worktree)?;
+        let KeptBody::Status(status) = &kept.body else {
+            return Err("cursor_expired");
+        };
+        let rest = status
+            .entries
+            .get(page.offset as usize..)
+            .ok_or("invalid_request")?;
+        // Leave room for the header, whose branch name is bounded below.
+        let mut room = 48 * 1024usize;
+        let count = rest
+            .iter()
+            .take_while(|e| {
+                let size = 128
+                    + e.path.encoded_len()
+                    + e.renamed_from.as_ref().map_or(0, |p| p.encoded_len());
+                let fits = size <= room;
+                room = room.saturating_sub(size);
+                fits
+            })
+            .count();
+        let reply = git::GitStatus {
+            worktree,
+            branch: status.branch.chars().take(512).collect(),
+            detached: status.detached,
+            version: status.version.clone(),
+            truncated: status.truncated,
+            entries: rest[..count].to_vec(),
+            next: (count < rest.len()).then_some(git::GitPage {
+                snapshot: page.snapshot,
+                offset: page.offset + count as u32,
+            }),
+        };
+        if reply.next.is_none() {
+            self.git = None;
+        }
+        Ok(Reply::GitStatus { status: reply })
+    }
+
+    fn git_diff(
+        &mut self,
+        conn: &UnixStream,
+        deadline: u64,
+        workspace: &str,
+        worktree: Uuid,
+        key: DiffKey,
+        page: Option<git::GitPage>,
+    ) -> Outcome<Reply> {
+        self.authorize(workspace)?;
+        let root = self
+            .shared
+            .git
+            .locate(&self.principal, workspace, worktree)?;
+        let page = match page {
+            Some(page) => page,
+            None => {
+                self.git = None;
+                let (path, old, section, max) = &key;
+                let path = crate::git::relative(path)?;
+                let old = old.as_ref().map(crate::git::relative).transpose()?;
+                let limit = (*max).clamp(1, git::MAX_DIFF_BYTES) as usize;
+                let diff = self.git_call(conn, deadline)?.diff(
+                    &root,
+                    &path,
+                    old.as_deref(),
+                    *section,
+                    limit,
+                )?;
+                self.keep(worktree, KeptBody::Diff(Box::new(key.clone()), diff))
+            }
+        };
+        let kept = self.kept(page, worktree)?;
+        let KeptBody::Diff(asked, diff) = &kept.body else {
+            return Err("cursor_expired");
+        };
+        if **asked != key {
+            return Err("cursor_expired");
+        }
+        let start = page.offset as usize;
+        let rest = diff.bytes.get(start..).ok_or("invalid_request")?;
+        let count = rest.len().min(git::DIFF_PAGE_BYTES);
+        let reply = git::GitDiff {
+            worktree,
+            binary: diff.binary,
+            truncated: diff.truncated,
+            data: git::GitDiff::encode(&rest[..count]),
+            next: (count < rest.len()).then_some(git::GitPage {
+                snapshot: page.snapshot,
+                offset: (start + count) as u32,
+            }),
+        };
+        if reply.next.is_none() {
+            self.git = None;
+        }
+        Ok(Reply::GitDiff { diff: reply })
+    }
+
+    fn keep(&mut self, worktree: Uuid, body: KeptBody) -> git::GitPage {
+        let id = Uuid::now_v7();
+        self.git = Some(Kept {
+            id,
+            since: Instant::now(),
+            worktree,
+            body,
+        });
+        git::GitPage {
+            snapshot: id,
+            offset: 0,
+        }
     }
 
     fn select(&mut self, selector: Selector) -> Outcome<(&Scope, &mut watch::Reader)> {
@@ -536,6 +723,44 @@ impl Session<'_> {
                         .cancel(&(self.principal.clone(), workspace, watch_id)),
                 })
             }
+            Operation::GitOpen { workspace, root } => {
+                self.authorize(&workspace)?;
+                let (root, own) = match (self.pane, root) {
+                    (Some(pane), None) => (self.agent_root(pane)?, true),
+                    (Some(_), Some(_)) => return Err("forbidden"),
+                    (None, None) => return Err("invalid_request"),
+                    (None, Some(root)) => {
+                        use std::os::unix::ffi::OsStringExt;
+                        let bytes = root.bytes().ok_or("invalid_request")?;
+                        (std::ffi::OsString::from_vec(bytes).into(), false)
+                    }
+                };
+                let worktrees =
+                    self.git_call(conn, deadline)?
+                        .open(&self.principal, &workspace, &root, own)?;
+                Ok(Reply::GitWorktrees { worktrees })
+            }
+            Operation::GitStatus {
+                workspace,
+                worktree,
+                page,
+            } => self.git_status(conn, deadline, &workspace, worktree, page),
+            Operation::GitDiff {
+                workspace,
+                worktree,
+                path,
+                renamed_from,
+                section,
+                max_bytes,
+                page,
+            } => self.git_diff(
+                conn,
+                deadline,
+                &workspace,
+                worktree,
+                (path, renamed_from, section, max_bytes),
+                page,
+            ),
             Operation::ResolvePane { pane } => {
                 let target = pane.parse::<PaneId>().map_err(|_| "invalid_request")?;
                 self.authorize(&target.workspace().to_string())?;
@@ -565,6 +790,9 @@ fn error(code: &str) -> Reply {
         "conflict" => "read the current version before retrying",
         "frame_too_large" => "control frame exceeds 65536 bytes",
         "not_found" => "workspace or resource not found",
+        "git_unavailable" => "the daemon cannot run Git",
+        "git_failed" => "Git reported an error for this worktree",
+        "unreadable_file" => "not a readable regular file inside the worktree",
         "idempotency_conflict" => "request ID already used with different arguments",
         _ => code,
     };
@@ -635,6 +863,7 @@ pub(super) fn serve(shared: &Shared, conn: &mut UnixStream, lineage: &[u32], id:
         principal,
         machine: lock(&shared.registry).topology.machine().clone(),
         reader: None,
+        git: None,
     };
     loop {
         let incoming: Envelope = match read_frame(conn) {

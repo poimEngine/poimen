@@ -207,6 +207,149 @@
       }
     }
   },
+  "git_diff": {
+    "invalid_request": {
+      "deadline_ms": 800000,
+      "id": 19,
+      "operation": {
+        "max_bytes": 65536,
+        "method": "git_diff",
+        "path": "c3JjL2xpYi5ycw==",
+        "principal": "untrusted",
+        "section": "unstaged",
+        "workspace": "w1",
+        "worktree": "01990402-0000-7000-8000-00000000000f"
+      }
+    },
+    "rejection": {
+      "id": 19,
+      "result": {
+        "code": "invalid_request",
+        "message": "invalid_request",
+        "type": "error"
+      }
+    },
+    "request": {
+      "deadline_ms": 800000,
+      "id": 19,
+      "operation": {
+        "max_bytes": 65536,
+        "method": "git_diff",
+        "path": "c3JjL2xpYi5ycw==",
+        "section": "unstaged",
+        "workspace": "w1",
+        "worktree": "01990402-0000-7000-8000-00000000000f"
+      }
+    },
+    "response": {
+      "id": 19,
+      "result": {
+        "diff": {
+          "binary": false,
+          "data": "LW9sZAorbmV3Cg==",
+          "next": {
+            "offset": 10,
+            "snapshot": "01990402-0000-7000-8000-000000000010"
+          },
+          "truncated": true,
+          "worktree": "01990402-0000-7000-8000-00000000000f"
+        },
+        "type": "git_diff"
+      }
+    }
+  },
+  "git_open": {
+    "invalid_request": {
+      "deadline_ms": 800000,
+      "id": 17,
+      "operation": {
+        "method": "git_open",
+        "principal": "untrusted",
+        "root": "L3dvcmsvcHJvamVjdA==",
+        "workspace": "w1"
+      }
+    },
+    "rejection": {
+      "id": 17,
+      "result": {
+        "code": "invalid_request",
+        "message": "invalid_request",
+        "type": "error"
+      }
+    },
+    "request": {
+      "deadline_ms": 800000,
+      "id": 17,
+      "operation": {
+        "method": "git_open",
+        "root": "L3dvcmsvcHJvamVjdA==",
+        "workspace": "w1"
+      }
+    },
+    "response": {
+      "id": 17,
+      "result": {
+        "type": "git_worktrees",
+        "worktrees": [
+          {
+            "path": "L3dvcmsvcHJvamVjdA==",
+            "repository": "project",
+            "worktree": "01990402-0000-7000-8000-00000000000f"
+          }
+        ]
+      }
+    }
+  },
+  "git_status": {
+    "invalid_request": {
+      "deadline_ms": 800000,
+      "id": 18,
+      "operation": {
+        "method": "git_status",
+        "principal": "untrusted",
+        "workspace": "w1",
+        "worktree": "01990402-0000-7000-8000-00000000000f"
+      }
+    },
+    "rejection": {
+      "id": 18,
+      "result": {
+        "code": "invalid_request",
+        "message": "invalid_request",
+        "type": "error"
+      }
+    },
+    "request": {
+      "deadline_ms": 800000,
+      "id": 18,
+      "operation": {
+        "method": "git_status",
+        "workspace": "w1",
+        "worktree": "01990402-0000-7000-8000-00000000000f"
+      }
+    },
+    "response": {
+      "id": 18,
+      "result": {
+        "status": {
+          "branch": "main",
+          "detached": false,
+          "entries": [
+            {
+              "binary": false,
+              "letter": "M",
+              "path": "c3JjL2xpYi5ycw==",
+              "section": "unstaged"
+            }
+          ],
+          "truncated": false,
+          "version": "0000000000000000000000000000000000000000000000000000000000000000",
+          "worktree": "01990402-0000-7000-8000-00000000000f"
+        },
+        "type": "git_status"
+      }
+    }
+  },
   "list_resources": {
     "invalid_request": {
       "deadline_ms": 800000,

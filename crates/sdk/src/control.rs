@@ -211,6 +211,13 @@ fn matches_request(op: &Operation, reply: &Reply) -> bool {
                 })
                 && session.parse::<crate::SessionId>().is_ok()
         }
+        (Operation::GitOpen { .. }, Reply::GitWorktrees { .. }) => true,
+        (Operation::GitStatus { worktree, .. }, Reply::GitStatus { status }) => {
+            *worktree == status.worktree
+        }
+        (Operation::GitDiff { worktree, .. }, Reply::GitDiff { diff }) => {
+            *worktree == diff.worktree
+        }
         _ => false,
     }
 }
