@@ -72,6 +72,7 @@ COMMANDS:
   skill <list|show|create|attach|global|disable|reset|explain>
                                Manage 3-tier agent skills (project > user > built-in)
   machine <list>               List local and configured private WireGuard machines
+  mesh id                      Print this machine's peer id for the network link (needs the iroh build)
   work submit FILE|@NAME --workspace W --revision REV [--request-id UUIDv7] -- GOAL...
   work list W | show/cancel/resume W RUN | wait W RUN [--timeout-ms N]
   work ask [--request-id UUIDv7] -- QUESTION... | question W UID [--wait-ms N]
@@ -256,6 +257,7 @@ where
             json_cli::run_agent(&runtime, &rest)
         }
         "catalog" => roles_cli::run_catalog(&rest, false),
+        "mesh" => run_mesh(&rest).map_err(CliError::Message),
         "vendor" => roles_cli::run_vendor(&rest),
         "role" => roles_cli::run_role(&rest),
         "skill" => roles_cli::run_skill(&rest),
@@ -367,6 +369,7 @@ fn parse_session_arg(args: &[String], cmd: &str) -> Result<SessionId, String> {
 }
 
 fn run_daemon(runtime_dir: &Path, governor: Box<dyn ResourceGovernor>) -> Result<(), String> {
+    let _mesh = start_mesh();
     let exe = std::env::current_exe().map_err(|e| format!("cannot locate poimen binary: {e}"))?;
     let owner_uid = current_uid().map_err(|e| format!("cannot determine uid: {e}"))?;
     eprintln!(
@@ -950,5 +953,71 @@ pub fn main_with_governor(governor: Box<dyn ResourceGovernor>) -> ExitCode {
             eprintln!("usage: {message}");
             ExitCode::from(2)
         }
+    }
+}
+
+/// The network link: off unless the user's `[mesh] enabled = true` and this build has iroh.
+/// A problem here never stops the local daemon; it is reported and the daemon runs without a network.
+fn start_mesh() -> Option<MeshGuard> {
+    let cfg = poimen_config::config_root(
+        std::env::var_os("XDG_CONFIG_HOME").as_deref(),
+        std::env::var_os("HOME").as_deref(),
+    )
+    .ok()
+    .and_then(|root| poimen_config::load(&root, None, current_uid().ok()?).ok())?
+    .config
+    .mesh;
+    if !cfg.enabled {
+        return None;
+    }
+    #[cfg(feature = "iroh")]
+    {
+        use poimen_daemon::mesh::{Mesh, MeshSettings, default_key_path};
+        let started = default_key_path().and_then(|key_path| {
+            Mesh::start(MeshSettings {
+                key_path,
+                relays: cfg.relays,
+                allowed: cfg.allowed,
+            })
+        });
+        match started {
+            Ok(mesh) => {
+                eprintln!("poimen network link on, peer id {}", mesh.id());
+                Some(MeshGuard(mesh))
+            }
+            Err(e) => {
+                eprintln!("poimen network link not started: {e}");
+                None
+            }
+        }
+    }
+    #[cfg(not(feature = "iroh"))]
+    {
+        eprintln!(
+            "poimen: [mesh] enabled = true, but this build has no network support (build with --features iroh)"
+        );
+        None
+    }
+}
+
+#[cfg(feature = "iroh")]
+struct MeshGuard(#[allow(dead_code)] poimen_daemon::mesh::Mesh);
+#[cfg(not(feature = "iroh"))]
+struct MeshGuard;
+
+fn run_mesh(args: &[String]) -> Result<(), String> {
+    match args {
+        [id] if id == "id" => {
+            #[cfg(feature = "iroh")]
+            {
+                use poimen_daemon::mesh::{default_key_path, identity};
+                let key = default_key_path().map_err(|e| e.to_string())?;
+                println!("{}", identity(&key).map_err(|e| e.to_string())?);
+                Ok(())
+            }
+            #[cfg(not(feature = "iroh"))]
+            Err("this build has no network support (build with --features iroh)".into())
+        }
+        _ => Err("usage: poimen mesh id".into()),
     }
 }

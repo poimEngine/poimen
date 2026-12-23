@@ -31,8 +31,8 @@ pub use roles::{
     resolve_vendor_for_role_with_capabilities, upsert_role_in_toml, validate_roles_and_vendors,
 };
 pub use schema::{
-    Agents, BorderStyle, Config, ConfigError, KeymapConfig, RgbColor, SCHEMA_VERSION, Session,
-    ShellProfile, Terminal, ThemeConfig, ThemePreset, TuiConfig, default_template,
+    Agents, BorderStyle, Config, ConfigError, KeymapConfig, Mesh, RgbColor, SCHEMA_VERSION,
+    Session, ShellProfile, Terminal, ThemeConfig, ThemePreset, TuiConfig, default_template,
 };
 pub use skills::{
     SkillDoc, SkillTier, SkillsConfig, builtin_skills, create_skill_file,

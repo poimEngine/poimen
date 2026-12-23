@@ -22,6 +22,8 @@ const MAX_PASTE_BYTES: u32 = 16 * 1024 * 1024;
 const MAX_CONCURRENT_SESSIONS: u32 = 256;
 const MIN_SIDEBAR_WIDTH: u16 = 16;
 const MAX_SIDEBAR_WIDTH: u16 = 60;
+const MAX_MESH_RELAYS: usize = 8;
+const MAX_MESH_PEERS: usize = 256;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Config {
@@ -38,6 +40,17 @@ pub struct Config {
     pub skills: SkillsConfig,
     pub machines: BTreeMap<String, MachineSpec>,
     pub patterns: BTreeMap<String, PatternSpec>,
+    pub mesh: Mesh,
+}
+
+/// Link to other machines (ADR-0017). Off by default; user scope only.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Mesh {
+    pub enabled: bool,
+    /// Relay URLs (`https://...`). Empty means no relay: only direct addresses work.
+    pub relays: Vec<String>,
+    /// Peer ids (64 hex characters) allowed to connect. Empty admits nobody.
+    pub allowed: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -363,6 +376,8 @@ pub(crate) mod raw {
         pub machines: BTreeMap<String, RawMachine>,
         #[serde(default)]
         pub patterns: BTreeMap<String, RawPattern>,
+        #[serde(default)]
+        pub mesh: RawMesh,
     }
 
     impl From<Root> for Patch {
@@ -381,6 +396,7 @@ pub(crate) mod raw {
                 skills: r.skills,
                 machines: r.machines,
                 patterns: r.patterns,
+                mesh: r.mesh,
             }
         }
     }
@@ -414,6 +430,8 @@ pub(crate) mod raw {
         pub machines: BTreeMap<String, RawMachine>,
         #[serde(default)]
         pub patterns: BTreeMap<String, RawPattern>,
+        #[serde(default)]
+        pub mesh: RawMesh,
     }
 
     #[derive(Deserialize, Default)]
@@ -429,6 +447,14 @@ pub(crate) mod raw {
     pub struct RawSession {
         pub default_shell_profile: Option<String>,
         pub max_concurrent: Option<u32>,
+    }
+
+    #[derive(Deserialize, Default)]
+    #[serde(deny_unknown_fields)]
+    pub struct RawMesh {
+        pub enabled: Option<bool>,
+        pub relays: Option<Vec<String>>,
+        pub allowed: Option<Vec<String>>,
     }
 
     #[derive(Deserialize, Default)]
@@ -593,6 +619,7 @@ impl Default for Config {
             skills: SkillsConfig::default(),
             machines: BTreeMap::new(),
             patterns: builtin_patterns(),
+            mesh: Mesh::default(),
         }
     }
 }
@@ -617,6 +644,12 @@ max_concurrent = 32
 
 [agents]
 # default_provider = "claude"
+
+# Link to other machines (ADR-0017). Off by default; user file only.
+# [mesh]
+# enabled = false
+# relays = ["https://relay.example.com"]
+# allowed = []   # peer ids (64 hex characters) that may connect; empty admits nobody
 
 [terminal]
 scrollback_lines = 10000
@@ -816,6 +849,20 @@ pub(crate) struct Partial {
     pub skills: PartialSkills,
     pub machines: BTreeMap<String, MachineSpec>,
     pub patterns: BTreeMap<String, PatternSpec>,
+    pub mesh: PartialMesh,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct PartialMesh {
+    pub enabled: Option<bool>,
+    pub relays: Option<Vec<String>>,
+    pub allowed: Option<Vec<String>>,
+}
+
+impl PartialMesh {
+    pub(crate) fn is_set(&self) -> bool {
+        self.enabled.is_some() || self.relays.is_some() || self.allowed.is_some()
+    }
 }
 
 fn parse_opt_hex(
@@ -1118,6 +1165,54 @@ impl Partial {
             auto_detect_language: root.skills.auto_detect_language,
         };
 
+        let mesh = PartialMesh {
+            enabled: root.mesh.enabled,
+            relays: match root.mesh.relays {
+                None => None,
+                Some(list) => {
+                    if list.len() > MAX_MESH_RELAYS {
+                        return Err(err(
+                            Some("mesh.relays"),
+                            format!("at most {MAX_MESH_RELAYS} relays"),
+                        ));
+                    }
+                    for r in &list {
+                        if !r.starts_with("https://")
+                            || r.len() > 256
+                            || r.chars().any(|c| c.is_whitespace() || c.is_control())
+                        {
+                            return Err(err(
+                                Some("mesh.relays"),
+                                format!("relay {r:?} must be an https:// URL without spaces"),
+                            ));
+                        }
+                    }
+                    Some(list)
+                }
+            },
+            allowed: match root.mesh.allowed {
+                None => None,
+                Some(list) => {
+                    if list.len() > MAX_MESH_PEERS {
+                        return Err(err(
+                            Some("mesh.allowed"),
+                            format!("at most {MAX_MESH_PEERS} peers"),
+                        ));
+                    }
+                    let mut out = Vec::with_capacity(list.len());
+                    for id in list {
+                        if id.len() != 64 || !id.bytes().all(|b| b.is_ascii_hexdigit()) {
+                            return Err(err(
+                                Some("mesh.allowed"),
+                                format!("peer id {id:?} must be 64 hexadecimal characters"),
+                            ));
+                        }
+                        out.push(id.to_ascii_lowercase());
+                    }
+                    Some(out)
+                }
+            },
+        };
         let mut machines = BTreeMap::new();
         for (name, rm) in root.machines {
             validate_slug(&name).map_err(|m| err(Some("machines"), m))?;
@@ -1229,6 +1324,7 @@ impl Partial {
             skills,
             machines,
             patterns,
+            mesh,
         })
     }
 
@@ -1440,6 +1536,15 @@ impl Partial {
         for (k, v) in other.patterns {
             self.patterns.insert(k, v);
         }
+        if other.mesh.enabled.is_some() {
+            self.mesh.enabled = other.mesh.enabled;
+        }
+        if other.mesh.relays.is_some() {
+            self.mesh.relays = other.mesh.relays;
+        }
+        if other.mesh.allowed.is_some() {
+            self.mesh.allowed = other.mesh.allowed;
+        }
         self
     }
 
@@ -1633,6 +1738,11 @@ impl Partial {
             skills,
             machines: base.machines,
             patterns: base.patterns,
+            mesh: Mesh {
+                enabled: self.mesh.enabled.unwrap_or(base.mesh.enabled),
+                relays: self.mesh.relays.unwrap_or(base.mesh.relays),
+                allowed: self.mesh.allowed.unwrap_or(base.mesh.allowed),
+            },
         }
     }
 }

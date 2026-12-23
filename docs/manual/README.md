@@ -241,6 +241,23 @@ poimen.setup({
   },
 })
 ```
+### Enlace entre equipos (`[mesh]`, experimental)
+
+El enlace con otros equipos (ADR-0017) está **apagado por defecto** y solo existe en binarios compilados con `--features iroh`. Sin esa característica el binario no contiene código de red; si activas `[mesh]` en uno de esos binarios, el daemon lo avisa en el arranque y sigue funcionando en local.
+
+```toml
+# ~/.config/poimen/config.toml (solo ámbito de usuario: .poimen/config.toml de un proyecto lo rechaza)
+[mesh]
+enabled = true
+relays  = ["https://relay.example.com"]   # vacío: solo direcciones directas
+allowed = ["<id de 64 caracteres hexadecimales>"]   # vacío: no admite a nadie
+```
+
+- `poimen mesh id` imprime el id de este equipo (su clave pública). La clave privada se crea al primer uso en `$XDG_STATE_HOME/poimen/mesh.key` (`~/.local/state/poimen/mesh.key`) con modo `0600`; el directorio es `0700`. Copia el id en el `allowed` del otro equipo.
+- Toda conexión va cifrada de extremo a extremo (QUIC con TLS 1.3 entre claves públicas); el relay solo ve direcciones, ids y volumen. Una conexión de un id que no esté en `allowed` se cierra justo después del saludo, antes de entregar datos.
+- Al arrancar con `enabled = true`, el daemon imprime `poimen network link on, peer id ...`. Con `enabled = false` (o sin sección) no crea clave, hilo ni conexión. Retirada: `enabled = false` y reiniciar el daemon.
+- Medido: unos 11 MiB más de memoria en el daemon con el enlace conectado a un relay. Por ahora el enlace solo responde a un `ping`; el control de sesiones entre equipos llega con #153.
+
 > **Seguridad y rendimiento de Lua:** los archivos de proyecto (`.poimen/config.toml`) **nunca ejecutan Lua**; `init.lua` solo se evalúa en `~/.config/poimen/init.lua` propiedad del usuario (`0600`). Además, la VM de Lua solo se crea si existe `init.lua` y se destruye al terminar de leer la configuración (coste `0` en tiempo de ejecución del PTY/TUI). Si un cambio tiene un error de sintaxis, `Ctrl-b r` mantiene la configuración anterior funcionando.
 
 ---
@@ -601,6 +618,7 @@ chmod 600 ~/.config/poimen/config.toml ~/.config/poimen/init.lua 2>/dev/null || 
 | 2026-12-23 | Issue #295 (PR #301) | El historial guardado en disco bajo presión de memoria se restaura aunque la terminal haya cambiado de ancho: se rellena o se recorta cada línea sin reflujo, y un carácter ancho cortado se descarta. |
 | 2026-12-23 | Issue #302 (PR #303) | Si `poimen spawn`, `:spawn`, un patrón o MCP fallan antes de arrancar, se retiran el worktree y la rama recién creados, salvo que contengan trabajo (Git se niega y quedan conservados, con aviso). La pestaña vacía no se cierra sola. |
 | 2026-12-23 | Issue #238 (PR #309) | Nuevo crate interno `poimen-net` (puente asíncrono aislado para el transporte entre equipos). Sin efecto para el usuario: la característica `net` del daemon está apagada por defecto y no hay red ni tokio en el binario habitual. |
+| 2026-12-23 | Issue #238 (arranque desde la configuración) | Sección `[mesh]` (apagada por defecto, solo ámbito de usuario), `poimen mesh id` y arranque opcional del enlace entre equipos con iroh en binarios compilados con `--features iroh`. |
 
 ## Consultar la política de recursos
 
