@@ -311,36 +311,3 @@ fn killing_the_supervisor_leaves_no_plugin_behind() {
     supervisor.wait().unwrap();
     assert!(gone(pid));
 }
-
-/// `cargo test --release -p poimen-cli --test plugin_host -- --ignored --nocapture cost`
-#[cfg(target_os = "linux")]
-#[test]
-#[ignore = "measurement"]
-fn cost_of_one_plugin() {
-    let mut starts = Vec::new();
-    let mut calls = Vec::new();
-    let mut memory = Vec::new();
-    for _ in 0..50 {
-        let at = Instant::now();
-        let mut h = handler("local x = event.uid");
-        starts.push(at.elapsed().as_micros() as u64);
-        for _ in 0..100 {
-            let at = Instant::now();
-            h.call(EVENT, &json!({ "uid": "s1" })).unwrap();
-            calls.push(at.elapsed().as_micros() as u64);
-        }
-        let rollup = fs::read_to_string(format!("/proc/{}/smaps_rollup", h.pid())).unwrap();
-        let kib = |key: &str| -> u64 {
-            let line = rollup.lines().find(|l| l.starts_with(key)).unwrap();
-            line.split_whitespace().nth(1).unwrap().parse().unwrap()
-        };
-        memory.push((kib("Rss:"), kib("Pss:"), kib("Private_Dirty:")));
-    }
-    for (name, v) in [("start", &mut starts), ("call", &mut calls)] {
-        v.sort();
-        let at = |p: usize| v[(v.len() - 1) * p / 100];
-        println!("{name} us: p50 {} p95 {} max {}", at(50), at(95), at(100));
-    }
-    memory.sort();
-    println!("memory KiB (rss, pss, private dirty): {:?}", memory[25]);
-}

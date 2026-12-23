@@ -64,7 +64,7 @@ Measured on Linux x86-64 with a release build, 50 plugins and 5,000 calls. "Busy
 | Call, p95 and maximum | 0.04 and 1.7 ms | 0.03 and 15 ms |
 | Memory per process, median | 6.3 MiB RSS, 4.2 MiB PSS | the same |
 
-Repeat with `cargo test --release -p poimen-cli --test plugin_host -- --ignored --nocapture cost`. macOS has not been measured.
+Repeat it with `crates/cli/examples/plugin_cost.rs`. macOS has not been measured.
 
 ## Using the crate
 
