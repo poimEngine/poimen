@@ -33,6 +33,8 @@ pub struct MeshSettings {
     pub allowed: Vec<String>,
     /// Known direct addresses of peers (`id`, `host:port`), for peers on a LAN and for tests.
     pub addresses: Vec<(String, std::net::SocketAddr)>,
+    /// Fixed UDP port to listen on. `None` picks a free one.
+    pub port: Option<u16>,
 }
 
 pub struct Mesh {
@@ -68,6 +70,7 @@ impl Mesh {
             relays,
             allowed,
             addresses: addresses_by_peer(&settings.addresses)?,
+            port: settings.port,
         };
         let (local_tx, local_rx) = std::sync::mpsc::channel();
         let (net, inbox) = Net::start_with(
@@ -104,6 +107,11 @@ impl Mesh {
             stop,
             worker: Some(worker),
         })
+    }
+
+    /// Handle to change the peer list of the running link (admit or close a peer).
+    pub fn handle(&self) -> Arc<Net> {
+        self.net.clone()
     }
 
     /// Sockets this machine listens on, with loopback in place of unspecified addresses.

@@ -266,7 +266,7 @@ poimen mesh grants [<id-del-par>]                                      # qué pu
 poimen mesh revoke <id-del-par> [<workspace>]                          # sin workspace: todo
 ```
 
-La revocación y el estrechamiento valen en la siguiente lectura del par, aunque siga conectado. Estos tres comandos los rechaza el daemon si vienen del panel de un agente: solo el operador concede acceso.
+Conceder acceso admite al equipo a conectar de inmediato, sin reiniciar; al arrancar, el daemon admite también a todos los que ya tienen una concesión. La revocación y el estrechamiento valen en la siguiente lectura del par, aunque siga conectado, y si a un equipo no le queda ninguna concesión el daemon cierra su conexión y deja de admitirlo hasta que vuelvas a concederle acceso. Estos tres comandos los rechaza el daemon si vienen del panel de un agente: solo el operador concede acceso.
 
 > **Seguridad y rendimiento de Lua:** los archivos de proyecto (`.poimen/config.toml`) **nunca ejecutan Lua**; `init.lua` solo se evalúa en `~/.config/poimen/init.lua` propiedad del usuario (`0600`). Además, la VM de Lua solo se crea si existe `init.lua` y se destruye al terminar de leer la configuración (coste `0` en tiempo de ejecución del PTY/TUI). Si un cambio tiene un error de sintaxis, `Ctrl-b r` mantiene la configuración anterior funcionando.
 
@@ -629,7 +629,7 @@ chmod 600 ~/.config/poimen/config.toml ~/.config/poimen/init.lua 2>/dev/null || 
 | 2026-12-23 | Issue #302 (PR #303) | Si `poimen spawn`, `:spawn`, un patrón o MCP fallan antes de arrancar, se retiran el worktree y la rama recién creados, salvo que contengan trabajo (Git se niega y quedan conservados, con aviso). La pestaña vacía no se cierra sola. |
 | 2026-12-23 | Issue #238 (PR #309) | Nuevo crate interno `poimen-net` (puente asíncrono aislado para el transporte entre equipos). Sin efecto para el usuario: la característica `net` del daemon está apagada por defecto y no hay red ni tokio en el binario habitual. |
 | 2026-12-23 | Issue #238 (arranque desde la configuración) | Sección `[mesh]` (apagada por defecto, solo ámbito de usuario), `poimen mesh id` y arranque opcional del enlace entre equipos con iroh en binarios compilados con `--features iroh`. |
-| 2026-12-23 | Issue #157 (acceso de pares) | `poimen mesh grant`, `mesh grants` y `mesh revoke`: qué puede observar cada equipo remoto, por workspace y tipo de recurso, con efecto en su siguiente lectura. Solo el operador, nunca un agente. |
+| 2026-12-23 | Issue #157 (acceso de pares) | `poimen mesh grant`, `mesh grants` y `mesh revoke`: qué puede observar cada equipo remoto, por workspace y tipo de recurso, con efecto en su siguiente lectura. Solo el operador, nunca un agente. Conceder admite al equipo en vivo; retirar la última concesión cierra su conexión. |
 
 ## Consultar la política de recursos
 

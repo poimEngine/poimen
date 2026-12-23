@@ -29,6 +29,7 @@ fn node(
         relays: vec![],
         allowed: allowed.iter().copied().collect::<BTreeSet<_>>(),
         addresses: peers.iter().cloned().collect::<HashMap<_, _>>(),
+        port: None,
     };
     let (net, inbox) = Net::start_with(
         move || async move {
@@ -108,6 +109,7 @@ async fn revoking_a_peer_closes_its_link_and_refuses_it_again() {
         relays: vec![],
         allowed: allowed.into_iter().collect(),
         addresses: peers,
+        port: None,
     };
     let a = IrohTransport::bind(cfg(ka, vec![idb], HashMap::new()))
         .await
@@ -117,7 +119,7 @@ async fn revoking_a_peer_closes_its_link_and_refuses_it_again() {
         .unwrap();
     b.send(frame(ida, b"one")).await.unwrap();
     assert_eq!(a.recv().await.unwrap().unwrap().payload, b"one");
-    a.revoke(idb).await;
+    a.revoke_peer(idb).await;
     // B's old connection is closed; a fresh dial is turned away at the handshake.
     tokio::time::sleep(Duration::from_millis(300)).await;
     let _ = b.send(frame(ida, b"two")).await;
@@ -169,4 +171,37 @@ fn shutdown_returns_promptly_and_closes_the_inbox() {
     b.net.shutdown();
     assert!(t.elapsed() < Duration::from_secs(5));
     assert!(a.net.send(frame(b.id, b"late")).is_err());
+}
+
+#[test]
+fn revoking_through_the_bridge_closes_the_link_and_allowing_readmits() {
+    let (a, b) = pair(Limits::default());
+    b.net.send_timeout(frame(a.id, b"before"), WAIT).unwrap();
+    assert_eq!(
+        a.inbox.recv_timeout(WAIT).unwrap().unwrap().payload,
+        b"before"
+    );
+
+    a.net.revoke(&b.id.to_string()).unwrap();
+    std::thread::sleep(Duration::from_millis(500));
+    // B keeps trying; nothing may arrive while it is revoked, new dials included.
+    for _ in 0..3 {
+        let _ = b.net.send_timeout(frame(a.id, b"while revoked"), WAIT);
+        std::thread::sleep(Duration::from_millis(300));
+    }
+    assert!(
+        a.inbox
+            .recv_timeout(Duration::from_secs(2))
+            .unwrap()
+            .is_none()
+    );
+
+    a.net.allow(&b.id.to_string()).unwrap();
+    let deadline = std::time::Instant::now() + WAIT;
+    let mut got = None;
+    while got.is_none() && std::time::Instant::now() < deadline {
+        let _ = b.net.send_timeout(frame(a.id, b"after"), WAIT);
+        got = a.inbox.recv_timeout(Duration::from_secs(1)).unwrap();
+    }
+    assert_eq!(got.expect("readmitted").payload, b"after");
 }

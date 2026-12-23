@@ -112,6 +112,9 @@ struct Shared {
     stops: Mutex<BTreeSet<SessionId>>,
     creates: Mutex<BTreeMap<String, Weak<Mutex<()>>>>,
     governor: Arc<dyn ResourceGovernor>,
+    /// The running network link, when there is one: peer-access changes reach its live peer list.
+    #[cfg(feature = "iroh")]
+    link: std::sync::OnceLock<Arc<crate::net::Net>>,
 }
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -224,6 +227,8 @@ fn serve_inner(
         stops: Mutex::default(),
         creates: Mutex::default(),
         governor,
+        #[cfg(feature = "iroh")]
+        link: std::sync::OnceLock::new(),
     });
 
     recovery::start(Arc::downgrade(&shared))?;
@@ -231,7 +236,15 @@ fn serve_inner(
     // Held until the function returns: dropping it stops the link and joins its thread, which
     // releases the clone of `shared` it serves from.
     #[cfg(feature = "iroh")]
-    let _mesh = mesh.and_then(|settings| {
+    let _mesh = mesh.and_then(|mut settings| {
+        // Peers that already hold a grant may connect again after a restart.
+        if let Ok(grants) = lock(&shared.store).peer_grants_all(None) {
+            for g in grants {
+                if !settings.allowed.contains(&g.peer) {
+                    settings.allowed.push(g.peer);
+                }
+            }
+        }
         let mut reads =
             crate::PeerReads::new(&poimen_domain::topology::MachineId::local().to_string());
         let store = Arc::clone(&shared);
@@ -240,6 +253,7 @@ fn serve_inner(
         match crate::mesh::Mesh::start(settings, Some(serve)) {
             Ok(mesh) => {
                 eprintln!("poimen network link on, peer id {}", mesh.id());
+                let _ = shared.link.set(mesh.handle());
                 Some(mesh)
             }
             Err(e) => {
@@ -1259,6 +1273,11 @@ fn handle_peer_grant(
     match granted {
         Ok(()) => {
             eprintln!("poimen peer access granted peer={peer} workspace={workspace}");
+            // A granted peer may connect now, not only after a restart.
+            #[cfg(feature = "iroh")]
+            if let Some(link) = shared.link.get() {
+                let _ = link.allow(peer);
+            }
             peer_access(shared, Some(peer), 1)
         }
         Err(e) if e.kind() == io::ErrorKind::InvalidInput => {
@@ -1279,6 +1298,15 @@ fn handle_peer_revoke(shared: &Shared, peer: &str, workspace: Option<&str>) -> R
     match revoked {
         Ok(removed) => {
             eprintln!("poimen peer access revoked peer={peer} removed={removed}");
+            // A peer with nothing left to see is disconnected and no longer admitted.
+            #[cfg(feature = "iroh")]
+            if lock(&shared.store)
+                .peer_grants(peer)
+                .is_ok_and(|g| g.is_empty())
+                && let Some(link) = shared.link.get()
+            {
+                let _ = link.revoke(peer);
+            }
             peer_access(shared, Some(peer), removed as u64)
         }
         Err(e) => err(

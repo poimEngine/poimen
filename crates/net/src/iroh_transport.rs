@@ -35,6 +35,8 @@ pub struct IrohConfig {
     pub allowed: BTreeSet<EndpointId>,
     /// Known direct addresses, for tests and for peers that publish one.
     pub addresses: HashMap<EndpointId, Vec<SocketAddr>>,
+    /// Fixed UDP port to listen on (for a firewall rule or a test). `None` picks a free one.
+    pub port: Option<u16>,
 }
 
 /// The live allow list. Removing a key closes nothing by itself; [`IrohTransport::revoke`] does.
@@ -146,7 +148,14 @@ impl IrohTransport {
         } else {
             RelayMode::custom(cfg.relays.clone())
         };
-        let endpoint = Endpoint::builder(presets::Minimal)
+        let mut builder = Endpoint::builder(presets::Minimal);
+        if let Some(port) = cfg.port {
+            builder = builder
+                .clear_ip_transports()
+                .bind_addr(SocketAddr::from(([0, 0, 0, 0], port)))
+                .map_err(other)?;
+        }
+        let endpoint = builder
             .secret_key(cfg.secret)
             .alpns(vec![ALPN.to_vec()])
             .relay_mode(mode)
@@ -209,7 +218,7 @@ impl IrohTransport {
     }
 
     /// Remove a peer from the list and close its connection now.
-    pub async fn revoke(&self, id: EndpointId) {
+    pub async fn revoke_peer(&self, id: EndpointId) {
         self.allowed
             .write()
             .unwrap_or_else(|e| e.into_inner())
@@ -282,6 +291,18 @@ impl Transport for IrohTransport {
 
     async fn recv(&self) -> io::Result<Option<Frame>> {
         Ok(self.inbox.lock().await.recv().await)
+    }
+
+    async fn allow(&self, peer: &str) {
+        if let Ok(id) = peer.parse() {
+            IrohTransport::allow(self, id);
+        }
+    }
+
+    async fn revoke(&self, peer: &str) {
+        if let Ok(id) = peer.parse() {
+            self.revoke_peer(id).await;
+        }
     }
 }
 

@@ -34,6 +34,7 @@ impl Client {
             relays: vec![],
             allowed: BTreeSet::from([id]),
             addresses: HashMap::from([(id, addrs.to_vec())]),
+            port: None,
         };
         let (net, inbox) = Net::start_with(
             move || async move { IrohTransport::bind(cfg).await },
@@ -126,6 +127,7 @@ fn a_granted_peer_reads_over_quic_and_loses_access_when_revoked() {
             relays: vec![],
             allowed: vec![client_id.clone()],
             addresses: vec![],
+            port: None,
         },
         Some(serve),
     )
@@ -212,6 +214,7 @@ fn a_machine_outside_the_list_gets_no_answer() {
             relays: vec![],
             allowed: vec![],
             addresses: vec![],
+            port: None,
         },
         Some(serve),
     )
