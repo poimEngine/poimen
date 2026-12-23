@@ -149,7 +149,14 @@ mod without_helper {
         let alone = root.join("alone");
         fs::create_dir_all(&alone).unwrap();
         let exe = alone.join("poimen");
-        fs::copy(env!("CARGO_BIN_EXE_poimen"), &exe).unwrap();
+        // Another process writes the copy. A parallel test that forks would
+        // inherit our descriptor, and running the copy would fail with ETXTBSY.
+        let copied = std::process::Command::new("cp")
+            .arg(env!("CARGO_BIN_EXE_poimen"))
+            .arg(&exe)
+            .status()
+            .unwrap();
+        assert!(copied.success());
         let out = std::process::Command::new(&exe)
             .env_clear()
             .env("HOME", &root)
