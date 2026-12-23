@@ -4,10 +4,14 @@
 //!
 //! The network lives in `poimen-net`, on its own thread. The daemon keeps its threads, its locks
 //! and its single SQLite writer, and talks to the network only through two bounded queues, so no
-//! lock is ever held across a network wait. For now the worker answers `ping` with `pong`; the
-//! real control protocol is P11 (#153) and the daemon authorises and executes whatever it carries.
+//! lock is ever held across a network wait. The worker speaks the common peer protocol (#153): it
+//! negotiates version, operations and frame limit first, and refuses anything outside the agreement.
+//! Serving the agreed read operations is the next step (#155); until then a valid request gets a
+//! `not_implemented` answer, never an execution.
 use crate::net::iroh_transport::{self, EndpointId, IrohConfig, IrohTransport, RelayUrl};
 use crate::net::{Frame, Limits, Net};
+use poimen_protocol::peer::{self, Agreement, Offer, PeerMessage, Rejection};
+use poimen_protocol::v2;
 use std::collections::{BTreeSet, HashMap};
 use std::io;
 use std::path::{Path, PathBuf};
@@ -68,15 +72,15 @@ impl Mesh {
         let worker = thread::Builder::new().name("poimen-mesh".into()).spawn({
             let (net, stop) = (net.clone(), stop.clone());
             move || {
+                let mut peers = Peers::new();
                 while !stop.load(Ordering::Relaxed) {
                     match inbox.recv_timeout(Duration::from_millis(200)) {
-                        Ok(Some(frame)) if frame.payload == b"ping" => {
-                            let _ = net.send(Frame {
-                                peer: frame.peer,
-                                payload: b"pong".to_vec(),
-                            });
+                        Ok(Some(frame)) => {
+                            if let Some(reply) = peers.handle(frame) {
+                                let _ = net.send(reply);
+                            }
                         }
-                        Ok(_) => {}
+                        Ok(None) => {}
                         Err(_) => return,
                     }
                 }
@@ -131,4 +135,225 @@ pub fn identity(key_path: &Path) -> io::Result<String> {
     Ok(iroh_transport::load_or_create_key(key_path)?
         .public()
         .to_string())
+}
+
+/// What each connected peer agreed to. The peer list itself is closed by the transport, so only
+/// allowed machines get here; the map is still bounded.
+struct Peers {
+    local: Offer,
+    agreed: HashMap<String, Agreement>,
+}
+
+const MAX_PEERS: usize = 256;
+
+impl Peers {
+    fn new() -> Self {
+        Self {
+            local: Offer::local(),
+            agreed: HashMap::new(),
+        }
+    }
+
+    fn reply(peer: String, message: &PeerMessage) -> Option<Frame> {
+        serde_json::to_vec(message)
+            .ok()
+            .map(|payload| Frame { peer, payload })
+    }
+
+    fn refuse(peer: String, rejection: Rejection) -> Option<Frame> {
+        Self::reply(peer, &PeerMessage::Rejected { rejection })
+    }
+
+    /// Answer one frame from `frame.peer`. `None` means nothing to send back.
+    fn handle(&mut self, frame: Frame) -> Option<Frame> {
+        let peer = frame.peer;
+        let Ok(message) = serde_json::from_slice::<PeerMessage>(&frame.payload) else {
+            return Self::refuse(
+                peer,
+                Rejection::Malformed {
+                    detail: "not a peer message".into(),
+                },
+            );
+        };
+        match message {
+            PeerMessage::Hello { offer } => match peer::negotiate(&self.local, &offer) {
+                Ok(agreement) => {
+                    if self.agreed.len() >= MAX_PEERS && !self.agreed.contains_key(&peer) {
+                        return Self::refuse(
+                            peer,
+                            Rejection::Malformed {
+                                detail: "too many peers".into(),
+                            },
+                        );
+                    }
+                    self.agreed.insert(peer.clone(), agreement.clone());
+                    Self::reply(peer, &PeerMessage::Accepted { agreement })
+                }
+                Err(rejection) => {
+                    self.agreed.remove(&peer);
+                    Self::refuse(peer, rejection)
+                }
+            },
+            PeerMessage::Request { request } => {
+                let capability = request.operation.capability().to_string();
+                let allowed = match self.agreed.get(&peer) {
+                    // No agreement yet: nothing is allowed.
+                    None => Err(Rejection::NotAllowed { capability }),
+                    Some(agreement) => agreement.gate(&request.operation),
+                };
+                match allowed {
+                    Err(rejection) => Self::refuse(peer, rejection),
+                    Ok(()) => Self::reply(
+                        peer,
+                        &PeerMessage::Response {
+                            response: v2::Response {
+                                id: request.id,
+                                result: v2::Reply::Error {
+                                    code: "not_implemented".into(),
+                                    message: "serving peer requests arrives with #155".into(),
+                                },
+                            },
+                        },
+                    ),
+                }
+            }
+            // Only this machine answers; a peer cannot send us answers or verdicts.
+            PeerMessage::Accepted { .. }
+            | PeerMessage::Rejected { .. }
+            | PeerMessage::Response { .. } => None,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn frame(message: &PeerMessage) -> Frame {
+        Frame {
+            peer: "peer-a".into(),
+            payload: serde_json::to_vec(message).unwrap(),
+        }
+    }
+
+    fn decode(reply: Option<Frame>) -> PeerMessage {
+        serde_json::from_slice(&reply.expect("a reply").payload).unwrap()
+    }
+
+    fn request(operation: v2::Operation) -> PeerMessage {
+        PeerMessage::Request {
+            request: v2::Request {
+                id: 7,
+                deadline_ms: 0,
+                operation,
+            },
+        }
+    }
+
+    fn list() -> v2::Operation {
+        v2::Operation::ListResources {
+            selector: v2::Selector {
+                workspace: "w1".into(),
+                ..Default::default()
+            },
+            continuation: None,
+        }
+    }
+
+    #[test]
+    fn nothing_runs_before_the_handshake() {
+        let mut peers = Peers::new();
+        let reply = decode(peers.handle(frame(&request(list()))));
+        assert!(matches!(
+            reply,
+            PeerMessage::Rejected {
+                rejection: Rejection::NotAllowed { .. }
+            }
+        ));
+    }
+
+    #[test]
+    fn after_the_handshake_only_agreed_operations_pass() {
+        let mut peers = Peers::new();
+        let hello = PeerMessage::Hello {
+            offer: Offer::local(),
+        };
+        assert!(matches!(
+            decode(peers.handle(frame(&hello))),
+            PeerMessage::Accepted { .. }
+        ));
+        // An allowed read gets an answer (not executed yet).
+        match decode(peers.handle(frame(&request(list())))) {
+            PeerMessage::Response { response } => {
+                assert_eq!(response.id, 7);
+                assert!(
+                    matches!(response.result, v2::Reply::Error { ref code, .. } if code == "not_implemented")
+                );
+            }
+            other => panic!("{other:?}"),
+        }
+        // A mutation is refused by the gate, whatever the peer offered.
+        let cancel = v2::Operation::Cancel {
+            workspace: "w1".into(),
+            request_id: v2::Uuid::nil(),
+            run_uid: v2::Uuid::nil(),
+            expected_version: 1,
+        };
+        assert!(matches!(
+            decode(peers.handle(frame(&request(cancel)))),
+            PeerMessage::Rejected {
+                rejection: Rejection::NotAllowed { .. }
+            }
+        ));
+    }
+
+    #[test]
+    fn an_incompatible_peer_is_diagnosed_and_stays_without_access() {
+        let mut peers = Peers::new();
+        let offer = Offer {
+            versions: vec![9],
+            capabilities: vec!["apply".into()],
+            max_frame: 65536,
+        };
+        let reply = decode(peers.handle(frame(&PeerMessage::Hello { offer })));
+        assert!(matches!(
+            reply,
+            PeerMessage::Rejected {
+                rejection: Rejection::NoCommonVersion { .. }
+            }
+        ));
+        assert!(matches!(
+            decode(peers.handle(frame(&request(list())))),
+            PeerMessage::Rejected { .. }
+        ));
+    }
+
+    #[test]
+    fn garbage_and_peer_verdicts_are_handled_safely() {
+        let mut peers = Peers::new();
+        let junk = Frame {
+            peer: "peer-a".into(),
+            payload: b"{\"type\":\"hello\"".to_vec(),
+        };
+        assert!(matches!(
+            decode(peers.handle(junk)),
+            PeerMessage::Rejected {
+                rejection: Rejection::Malformed { .. }
+            }
+        ));
+        let forged = PeerMessage::Accepted {
+            agreement: Agreement {
+                version: 1,
+                capabilities: vec!["apply".into()],
+                ignored: vec![],
+                max_frame: 65536,
+            },
+        };
+        assert!(peers.handle(frame(&forged)).is_none());
+        // The forged agreement did not enable anything.
+        assert!(matches!(
+            decode(peers.handle(frame(&request(list())))),
+            PeerMessage::Rejected { .. }
+        ));
+    }
 }

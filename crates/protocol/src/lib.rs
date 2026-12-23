@@ -9,6 +9,7 @@ pub mod holder;
 mod message;
 mod pages;
 pub use pages::collect_pages;
+pub mod peer;
 pub mod v2;
 pub mod watch;
 
