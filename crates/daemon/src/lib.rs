@@ -15,6 +15,7 @@ mod queue;
 mod reconcile;
 mod server;
 mod store;
+mod terminal_host;
 mod topology_state;
 mod transport;
 pub mod watch;

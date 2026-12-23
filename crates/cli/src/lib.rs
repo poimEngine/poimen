@@ -997,6 +997,7 @@ fn net_settings() -> Option<poimen_daemon::NetSettings> {
             allowed: cfg.allowed,
             port: None,
             announce_secs: None,
+            door: None,
         }),
         Err(e) => {
             eprintln!("poimen network link not started: {e}");

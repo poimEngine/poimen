@@ -6,6 +6,27 @@ use crate::v2;
 use crate::{RequestBody, ResponseBody};
 use serde::{Deserialize, Serialize};
 
+/// The daemon's door for terminals that peers watch: a Unix socket only this user can open, and a
+/// secret that exists only in the memory of the daemon and of the helper it started. Another
+/// process of the same user (an agent in a pane, say) can find the socket but not the secret, so it
+/// cannot present itself as a peer.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DoorConfig {
+    pub path: String,
+    pub token: String,
+}
+
+/// The first frame the helper sends on the door for each terminal a peer opens; after it the
+/// stream is `crate::terminal` messages, in both directions.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DoorHello {
+    pub token: String,
+    /// The machine on the other end, as the transport authenticated it.
+    pub peer: String,
+}
+
 /// What the helper needs to start. Paths are the daemon's private state directory; nothing here is
 /// a secret.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -22,6 +43,9 @@ pub struct NetdConfig {
     pub port: Option<u16>,
     /// Seconds between announcements (60 when unset). Tests make it shorter.
     pub announce_secs: Option<u64>,
+    /// Where the daemon serves terminals that peers watch. None: terminals are not served.
+    #[serde(default)]
+    pub door: Option<DoorConfig>,
 }
 
 /// Daemon to helper.

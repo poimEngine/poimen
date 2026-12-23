@@ -94,7 +94,7 @@ fn frame_to_io(e: FrameError) -> io::Error {
     }
 }
 
-fn connect_and_hello(
+pub(crate) fn connect_and_hello(
     session_dir: &Path,
     expected_session: SessionId,
 ) -> io::Result<(UnixStream, u32)> {

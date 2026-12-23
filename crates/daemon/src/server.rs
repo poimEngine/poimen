@@ -1278,10 +1278,13 @@ fn start_net(
         let (total, available) = host_memory_mib();
         (sessions, total, available)
     });
+    // The door for terminals that peers watch, opened before the helper so it can use it at once.
+    let door = open_terminal_door(shared, &shared.cfg.runtime_dir.clone());
+    settings.door = door.as_ref().map(|d| d.config.clone());
     match crate::netd_client::Netd::start(settings.clone(), answer, load) {
         Ok(netd) => {
             let _ = shared.netd.set(netd.clone());
-            Some(NetGuard(netd))
+            Some(NetGuard { netd, door })
         }
         Err(e) => {
             eprintln!("poimen network link not started: {e}");
@@ -1290,13 +1293,176 @@ fn start_net(
     }
 }
 
-/// Stops the helper when the daemon's loop ends, however it ends.
-struct NetGuard(Arc<crate::netd_client::Netd>);
+/// Stops the helper and closes the terminal door when the daemon's loop ends, however it ends.
+struct NetGuard {
+    netd: Arc<crate::netd_client::Netd>,
+    door: Option<Door>,
+}
 
 impl Drop for NetGuard {
     fn drop(&mut self) {
-        self.0.stop();
+        self.netd.stop();
+        if let Some(door) = self.door.take() {
+            door.close();
+        }
     }
+}
+
+/// The daemon's side of terminals that peers watch: what `terminal_host` asks of the daemon.
+struct DaemonTerminals {
+    shared: Weak<Shared>,
+}
+
+impl crate::terminal_host::Env for DaemonTerminals {
+    fn access(
+        &self,
+        peer: &str,
+        workspace: &str,
+    ) -> io::Result<Option<poimen_protocol::terminal::Access>> {
+        let shared = self
+            .shared
+            .upgrade()
+            .ok_or_else(|| io::Error::other("stopping"))?;
+        lock(&shared.store).peer_terminal_access(peer, workspace)
+    }
+
+    fn epoch(&self) -> io::Result<u64> {
+        let shared = self
+            .shared
+            .upgrade()
+            .ok_or_else(|| io::Error::other("stopping"))?;
+        lock(&shared.store).peer_epoch()
+    }
+
+    fn resolve(&self, target: &str) -> Option<crate::terminal_host::Target> {
+        let shared = self.shared.upgrade()?;
+        let session: SessionId = target.parse().ok()?;
+        let reg = lock(&shared.registry);
+        let entry = reg.sessions.get(&session)?;
+        if entry.child_pid.is_none() || entry.session.state().is_final() {
+            return None;
+        }
+        Some(crate::terminal_host::Target {
+            session,
+            dir: entry.dir.clone(),
+            workspace: entry.topology.as_ref()?.workspace.to_string(),
+        })
+    }
+
+    fn grant_writer(&self, session: SessionId, peer: &str) -> io::Result<String> {
+        let shared = self
+            .shared
+            .upgrade()
+            .ok_or_else(|| io::Error::other("stopping"))?;
+        match handle_grant_access(
+            &shared,
+            session,
+            &format!("peer:{peer}"),
+            AccessRoleInfo::Writer,
+        ) {
+            ResponseBody::AccessGranted { grant } => Ok(grant.grant_id),
+            ResponseBody::Error { message, .. } => Err(io::Error::other(message)),
+            other => Err(io::Error::other(format!("unexpected: {other:?}"))),
+        }
+    }
+
+    fn revoke_writer(&self, session: SessionId, grant_id: &str) {
+        if let Some(shared) = self.shared.upgrade() {
+            let _ = handle_revoke_access(&shared, session, grant_id);
+        }
+    }
+}
+
+/// The socket peers' terminals come in through, and what stops it.
+struct Door {
+    config: poimen_protocol::netd::DoorConfig,
+    stop: Arc<AtomicBool>,
+    path: PathBuf,
+}
+
+impl Door {
+    fn close(self) {
+        self.stop.store(true, Ordering::SeqCst);
+        let _ = std::fs::remove_file(&self.path);
+    }
+}
+
+/// Open `terminals.sock` in the runtime directory, with a secret only the helper is told. Each
+/// connection starts with the secret and the peer's id, and then is one terminal's conversation.
+fn open_terminal_door(shared: &Arc<Shared>, runtime_dir: &std::path::Path) -> Option<Door> {
+    use poimen_protocol::netd::DoorHello;
+    use std::io::Read;
+    let path = runtime_dir.join("terminals.sock");
+    let _ = std::fs::remove_file(&path);
+    let listener = match std::os::unix::net::UnixListener::bind(&path) {
+        Ok(l) => l,
+        Err(e) => {
+            eprintln!("poimen: terminals from other machines are off: {e}");
+            return None;
+        }
+    };
+    let mut secret = [0u8; 32];
+    if std::fs::File::open("/dev/urandom")
+        .and_then(|mut f| f.read_exact(&mut secret))
+        .is_err()
+        || std::fs::set_permissions(&path, std::os::unix::fs::PermissionsExt::from_mode(0o600))
+            .is_err()
+        || listener.set_nonblocking(true).is_err()
+    {
+        let _ = std::fs::remove_file(&path);
+        return None;
+    }
+    let token: String = secret.iter().map(|b| format!("{b:02x}")).collect();
+    let stop = Arc::new(AtomicBool::new(false));
+    let host = crate::terminal_host::Host::new(Arc::new(DaemonTerminals {
+        shared: Arc::downgrade(shared),
+    }));
+    let (expected, flag) = (token.clone(), stop.clone());
+    let spawned = thread::Builder::new()
+        .name("poimen-terminals".into())
+        .spawn(move || {
+            while !flag.load(Ordering::SeqCst) {
+                match listener.accept() {
+                    Ok((conn, _)) => {
+                        let (host, expected) = (host.clone(), expected.clone());
+                        thread::spawn(move || {
+                            let _ = conn.set_nonblocking(false);
+                            let _ = conn.set_read_timeout(Some(Duration::from_secs(10)));
+                            let mut reader = match conn.try_clone() {
+                                Ok(r) => r,
+                                Err(_) => return,
+                            };
+                            let hello: DoorHello = match read_frame(&mut reader) {
+                                Ok(h) => h,
+                                Err(_) => return,
+                            };
+                            // The secret, then a peer id that looks like one: nothing else gets in.
+                            if hello.token != expected || !crate::valid_peer(&hello.peer) {
+                                return;
+                            }
+                            let _ = conn.set_read_timeout(None);
+                            host.serve(&hello.peer, conn);
+                        });
+                    }
+                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                        thread::sleep(Duration::from_millis(100));
+                    }
+                    Err(_) => thread::sleep(Duration::from_millis(100)),
+                }
+            }
+        });
+    if spawned.is_err() {
+        let _ = std::fs::remove_file(&path);
+        return None;
+    }
+    Some(Door {
+        config: poimen_protocol::netd::DoorConfig {
+            path: path.display().to_string(),
+            token,
+        },
+        stop,
+        path,
+    })
 }
 
 fn peer_access(shared: &Shared, peer: Option<&str>, changed: u64) -> ResponseBody {
