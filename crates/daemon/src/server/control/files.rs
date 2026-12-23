@@ -95,7 +95,7 @@ impl Session<'_> {
         let count = fitting(rest.iter().map(|(name, ..)| name.len().div_ceil(3) * 4));
         let names: Vec<_> = rest[..count].iter().map(|(n, ..)| n.as_os_str()).collect();
         // Browsing must work even where Git does not.
-        let marks = match call.ignored(&opened.path.join(&path), &names) {
+        let marks = match call.ignored_labels(&opened.path.join(&path), &names) {
             Err("git_failed" | "git_unavailable") => None,
             other => other?,
         };
