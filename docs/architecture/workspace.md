@@ -27,6 +27,7 @@ The core is a Cargo workspace under `crates/`.
 - The **`poimen` binary** (`cli`) links both `daemon` and `holder` solely to dispatch its `poimen daemon` and `poimen holder` subcommands from one executable; client subcommands (`start`, `list`, `inspect`, `attach`, `stop`) talk to the daemon and holder using `local` and `protocol`.
 - External clients can use the SDK for authenticated access.
 - The **daemon** runs Git for the `git_*` methods, so clients do not need the repository or Git themselves.
+- The **daemon** replaces a project file with `files_save` only while it still has the version that the client read, and only for an operator. The new content goes to a private file in the same directory, with the same mode, owner and attributes, and is renamed over the old one. A file with several hard links is refused. A write by another program between the last check and the rename is lost. A daemon killed while saving can leave a `.poimen-save-*.tmp` file.
 - The **daemon** also lists, finds and reads project files for the `files_*` methods. Clients open a root once and then send only relative paths. Every directory is opened without following links and held until the read ends. `.git` is never served. A file is cut at 4 MiB, and then it has no version. Git-ignored files are marked in lists and left out of searches. An operator can read them, but a managed agent cannot, because they often hold secrets. This limits the API only: an agent's own shell keeps the access of its user.
 
 ## Planned crates

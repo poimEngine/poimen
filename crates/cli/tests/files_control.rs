@@ -5,7 +5,7 @@ use std::{
     ffi::OsStr,
     fs,
     os::unix::ffi::OsStrExt,
-    os::unix::fs::symlink,
+    os::unix::fs::{PermissionsExt, symlink},
     path::Path,
     process::Command,
     sync::atomic::{AtomicBool, Ordering},
@@ -258,4 +258,188 @@ fn nothing_outside_the_root_can_be_read_even_while_it_is_replaced() {
     assert_eq!(code(read), "not_found");
     fs::remove_file(&lab.repo).unwrap();
     fs::rename(lab.root.join("moved"), &lab.repo).unwrap();
+}
+
+#[test]
+fn a_save_needs_the_version_that_was_read() {
+    let lab = Lab::start();
+    let mut c = lab.client();
+    let root = files::open(&mut c, "w1", Some(raw(&lab.repo)), soon(5000)).unwrap();
+    let file = lab.repo.join("tracked");
+    fs::set_permissions(&file, fs::Permissions::from_mode(0o750)).unwrap();
+    let name = path(b"tracked");
+    let (_, read) = files::read(&mut c, "w1", root, &name, soon(5000)).unwrap();
+    let first = read.version.unwrap();
+
+    // Several parts, and nothing on disk until the last one.
+    let big = vec![b'a'; 100_000];
+    let part = |data: &[u8], last, page| Operation::FilesSave {
+        workspace: "w1".into(),
+        root,
+        path: name.clone(),
+        version: first.clone(),
+        data: files::FileContent::encode(data),
+        last,
+        page,
+    };
+    let old = fs::read(&file).unwrap();
+    let Reply::FilesSaved { saved } = c
+        .call_until(part(b"half", false, None), soon(5000))
+        .unwrap()
+    else {
+        panic!()
+    };
+    assert!(saved.version.is_none() && fs::read(&file).unwrap() == old);
+    let mut wrong = saved.next.unwrap();
+    wrong.offset += 1;
+    let skipped = c.call_until(part(b"x", true, Some(wrong)), soon(5000));
+    assert_eq!(code(skipped), "invalid_request");
+    assert_eq!(fs::read(&file).unwrap(), old);
+
+    let mut save = |version: &str, bytes: &[u8]| {
+        files::save(&mut c, "w1", root, &name, version, bytes, soon(5000))
+    };
+    let second = save(&first, &big).unwrap();
+    assert_eq!(fs::read(&file).unwrap(), big);
+    let mode = fs::metadata(&file).unwrap().permissions().mode();
+    assert_eq!(mode & 0o7777, 0o750);
+    // A repeated save is not a conflict. A different one with the old version is.
+    assert_eq!(save(&first, &big).unwrap(), second);
+    assert_eq!(code(save(&first, b"late")), "conflict");
+    fs::write(&file, "from an editor").unwrap();
+    assert_eq!(code(save(&second, b"late")), "conflict");
+    assert_eq!(fs::read(&file).unwrap(), b"from an editor");
+    assert_eq!(code(save("", b"late")), "conflict");
+    let huge = vec![0; files::MAX_FILE_BYTES + 1];
+    assert_eq!(code(save(&second, &huge)), "invalid_request");
+
+    // Two clients with the same version: exactly one wins.
+    let (_, now) = files::read(&mut c, "w1", root, &name, soon(5000)).unwrap();
+    let version = now.version.unwrap();
+    let results: Vec<_> = thread::scope(|scope| {
+        let start = |text: String| {
+            let (lab, name, version) = (&lab, &name, &version);
+            scope.spawn(move || {
+                let mut c = lab.client();
+                let root = files::open(&mut c, "w1", Some(raw(&lab.repo)), soon(5000)).unwrap();
+                let done = files::save(
+                    &mut c,
+                    "w1",
+                    root,
+                    name,
+                    version,
+                    text.as_bytes(),
+                    soon(5000),
+                );
+                (text, done)
+            })
+        };
+        let all: Vec<_> = (0..4).map(|i| start(format!("writer {i}"))).collect();
+        all.into_iter().map(|t| t.join().unwrap()).collect()
+    });
+    let mut won = Vec::new();
+    for (text, done) in results {
+        if done.is_ok() {
+            won.push(text);
+        } else {
+            assert_eq!(code(done), "conflict");
+        }
+    }
+    assert_eq!(won.len(), 1);
+    assert_eq!(fs::read(&file).unwrap(), won[0].as_bytes());
+    assert!(no_drafts(&lab.repo));
+}
+
+fn no_drafts(dir: &Path) -> bool {
+    let mut names = fs::read_dir(dir).unwrap().map(|e| e.unwrap().file_name());
+    !names.any(|n| n.to_string_lossy().starts_with(".poimen-save"))
+}
+
+#[test]
+fn a_save_cannot_leave_the_root_or_replace_a_special_file() {
+    let lab = Lab::start();
+    let mut c = lab.client();
+    let secret = lab.root.join("secret");
+    fs::create_dir(&secret).unwrap();
+    // The same content, so that only the path can stop the save.
+    fs::write(secret.join("file"), "same").unwrap();
+    symlink(secret.join("file"), lab.repo.join("link")).unwrap();
+    symlink(&secret, lab.repo.join("dirlink")).unwrap();
+    fs::create_dir(lab.repo.join("dir")).unwrap();
+    for name in ["dir/file", "twin", "locked"] {
+        fs::write(lab.repo.join(name), "same").unwrap();
+    }
+    fs::hard_link(lab.repo.join("twin"), lab.root.join("other-twin")).unwrap();
+    fs::set_permissions(lab.repo.join("locked"), fs::Permissions::from_mode(0o444)).unwrap();
+    let root = files::open(&mut c, "w1", Some(raw(&lab.repo)), soon(5000)).unwrap();
+    let (_, read) = files::read(&mut c, "w1", root, &path(b"dir/file"), soon(5000)).unwrap();
+    let version = read.version.unwrap();
+    for (name, expected) in [
+        (&b"../secret/file"[..], "invalid_request"),
+        (b".git/config", "invalid_request"),
+        (b"link", "unwritable_file"),
+        (b"dirlink/file", "unwritable_file"),
+        (b"twin", "unwritable_file"),
+        (b"locked", "unwritable_file"),
+        (b"dir", "unwritable_file"),
+        (b"absent", "not_found"),
+    ] {
+        let saved = files::save(
+            &mut c,
+            "w1",
+            root,
+            &path(name),
+            &version,
+            b"new",
+            soon(5000),
+        );
+        assert_eq!(code(saved), expected, "{}", String::from_utf8_lossy(name));
+    }
+
+    let done = AtomicBool::new(false);
+    let (dir, held) = (lab.repo.join("dir"), lab.repo.join("held"));
+    let (mut good, mut bad) = (0, 0);
+    thread::scope(|scope| {
+        scope.spawn(|| {
+            while !done.load(Ordering::SeqCst) {
+                fs::rename(&dir, &held).unwrap();
+                symlink(&secret, &dir).unwrap();
+                fs::remove_file(&dir).unwrap();
+                fs::rename(&held, &dir).unwrap();
+            }
+        });
+        let mut version = version;
+        for i in 0..600 {
+            let text = format!("save {i}");
+            let name = path(b"dir/file");
+            let saved = files::save(
+                &mut c,
+                "w1",
+                root,
+                &name,
+                &version,
+                text.as_bytes(),
+                soon(5000),
+            );
+            match saved {
+                Ok(new) => {
+                    version = new;
+                    good += 1;
+                }
+                Err(ControlError::Rejected { .. }) => bad += 1,
+                Err(other) => {
+                    done.store(true, Ordering::SeqCst);
+                    panic!("{other:?}");
+                }
+            }
+        }
+        done.store(true, Ordering::SeqCst);
+    });
+    assert!(
+        good > 0 && bad > 0,
+        "no race happened: {good} saved, {bad} refused"
+    );
+    assert_eq!(fs::read(secret.join("file")).unwrap(), b"same");
+    assert_eq!(fs::read_dir(&secret).unwrap().count(), 1);
+    assert!(no_drafts(&dir));
 }

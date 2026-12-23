@@ -409,6 +409,26 @@ fn examples() -> Vec<(Operation, Reply)> {
                 },
             },
         ),
+        (
+            Operation::FilesSave {
+                workspace: "w1".into(),
+                root: uid(18),
+                path: git::GitPath::new(b"src/lib.rs"),
+                version: "536e506bb90914c243a12b397b9a998f85ae2cbd9ba02dfd03a9e155ca5ca0f4".into(),
+                data: files::FileContent::encode(b"fn main() {}\n"),
+                last: true,
+                page: None,
+            },
+            Reply::FilesSaved {
+                saved: files::FileSaved {
+                    root: uid(18),
+                    version: Some(
+                        "536e506bb90914c243a12b397b9a998f85ae2cbd9ba02dfd03a9e155ca5ca0f4".into(),
+                    ),
+                    next: None,
+                },
+            },
+        ),
     ]
 }
 

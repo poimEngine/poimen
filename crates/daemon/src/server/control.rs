@@ -999,6 +999,15 @@ impl Session<'_> {
                 path,
                 page,
             } => self.files_read((conn, deadline), &workspace, root, &path, page),
+            Operation::FilesSave {
+                workspace,
+                root,
+                path,
+                version,
+                data,
+                last,
+                page,
+            } => self.files_save(&workspace, root, &path, version, (data, last), page),
             Operation::ResolvePane { pane } => {
                 let target = pane.parse::<PaneId>().map_err(|_| "invalid_request")?;
                 self.authorize(&target.workspace().to_string())?;
@@ -1032,6 +1041,10 @@ fn error(code: &str) -> Reply {
         "git_unavailable" => "the daemon cannot run Git",
         "git_failed" => "Git reported an error for this worktree",
         "unreadable_file" => "not a readable regular file inside the worktree",
+        "unwritable_file" => {
+            "not a file that can be replaced: check its permissions, owner and hard links"
+        }
+        "storage_full" => "no space left to save, the file was not changed",
         "idempotency_conflict" => "request ID already used with different arguments",
         _ => code,
     };
@@ -1076,6 +1089,7 @@ pub(super) fn serve(shared: &Arc<Shared>, conn: &mut UnixStream, lineage: &[u32]
                         | "git_commit"
                         | "git_commit_status"
                         | "git_commit_cancel"
+                        | "files_save"
                 )
         })
         .map(str::to_string)

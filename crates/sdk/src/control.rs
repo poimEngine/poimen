@@ -234,6 +234,7 @@ fn matches_request(op: &Operation, reply: &Reply) -> bool {
         (Operation::FilesRead { root, .. }, Reply::FilesContent { content }) => {
             *root == content.root
         }
+        (Operation::FilesSave { root, .. }, Reply::FilesSaved { saved }) => *root == saved.root,
         _ => false,
     }
 }

@@ -1031,6 +1031,56 @@
             "path"
           ],
           "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "description": "Replace an existing file. `version` is the one that was read. The parts\ngo in order on one connection, and only the `last` one touches the file.",
+          "properties": {
+            "data": {
+              "description": "Base64, at most `FILE_PAGE_BYTES` once decoded.",
+              "type": "string"
+            },
+            "last": {
+              "type": "boolean"
+            },
+            "method": {
+              "const": "files_save",
+              "type": "string"
+            },
+            "page": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/GitPage"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "path": {
+              "$ref": "#/$defs/GitPath"
+            },
+            "root": {
+              "format": "uuid",
+              "type": "string"
+            },
+            "version": {
+              "type": "string"
+            },
+            "workspace": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "method",
+            "workspace",
+            "root",
+            "path",
+            "version",
+            "data",
+            "last"
+          ],
+          "type": "object"
         }
       ]
     },

@@ -1,7 +1,8 @@
 //! Project files through the daemon, with pages already joined.
 use crate::{ControlClient, ControlError, control::Uuid};
+use poimen_protocol::v2::files::FILE_PAGE_BYTES;
 pub use poimen_protocol::v2::files::{
-    FileContent, FileEntry, FileKind, FileList, FileMatches, MAX_FILE_BYTES,
+    FileContent, FileEntry, FileKind, FileList, FileMatches, FileSaved, MAX_FILE_BYTES,
 };
 use poimen_protocol::v2::{Operation, Reply, git::GitPath};
 use std::time::Instant;
@@ -119,5 +120,43 @@ pub fn read(
         if page.is_none() {
             return Ok((bytes, content));
         }
+    }
+}
+
+/// Replace a file and return its new version. `version` comes from `read`. If
+/// the file changed since then the daemon answers `conflict` and keeps it.
+/// Repeating a save whose answer was lost is safe.
+pub fn save(
+    client: &mut ControlClient,
+    workspace: &str,
+    root: Uuid,
+    path: &GitPath,
+    version: &str,
+    bytes: &[u8],
+    deadline: Instant,
+) -> Result<String, ControlError> {
+    let mut page = None;
+    let mut rest = bytes;
+    loop {
+        let (part, after) = rest.split_at(rest.len().min(FILE_PAGE_BYTES));
+        let last = after.is_empty();
+        let operation = Operation::FilesSave {
+            workspace: workspace.into(),
+            root,
+            path: path.clone(),
+            version: version.into(),
+            data: FileContent::encode(part),
+            last,
+            page,
+        };
+        let Reply::FilesSaved { saved } = client.call_until(operation, deadline)? else {
+            return Err(ControlError::InvalidReply);
+        };
+        match (last, saved.version, saved.next) {
+            (true, Some(version), None) => return Ok(version),
+            (false, None, Some(next)) => page = Some(next),
+            _ => return Err(ControlError::InvalidReply),
+        }
+        rest = after;
     }
 }
