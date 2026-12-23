@@ -26,3 +26,7 @@ Access can be revoked while a stream is open. The host closes it and says why (`
 ## Bounds
 
 A terminal is 1 to 500 columns and 1 to 200 rows. A peer holds at most 4 terminals open (`TooMany`). A malformed first message is `Malformed`. `ToHost::check` holds the checks that need no state.
+
+## Granting access (the daemon)
+
+The grant is stored apart from the resource grant (`peer_terminals`: peer, workspace, `observe` or `write`), so a machine can have either or both, and a terminals-only grant never opens the reads (the read path still answers `NoGrant`). The operator sets it with `poimen mesh terminals PEER WORKSPACE observe|write|off`; an agent's pane can never do it. Every change, including taking it back, moves `peer_epoch`, which is what an open stream will check to close itself with `access_revoked` or `write_revoked`. A machine with a terminal grant is admitted to connect like one with a read grant, and `poimen mesh revoke PEER` takes both grants away and disconnects it when nothing is left.

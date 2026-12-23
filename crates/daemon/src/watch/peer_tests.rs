@@ -214,3 +214,72 @@ fn invalid_grants_are_refused_and_change_nothing() {
     assert_eq!(store.peer_epoch().unwrap(), epoch);
     assert!(store.peer_grants(B).unwrap().is_empty());
 }
+
+#[test]
+fn terminal_access_is_its_own_grant_and_never_opens_the_reads() {
+    use poimen_protocol::terminal::Access;
+    let dir = Fixture::new();
+    let store = dir.open();
+    assert_eq!(store.peer_terminal_access(B, "w1").unwrap(), None);
+    assert!(!store.peer_has_access(B).unwrap());
+
+    let before = store.peer_epoch().unwrap();
+    store
+        .set_peer_terminals(B, "w1", Some(Access::Observe))
+        .unwrap();
+    assert!(store.peer_epoch().unwrap() > before, "the epoch must move");
+    assert_eq!(
+        store.peer_terminal_access(B, "w1").unwrap(),
+        Some(Access::Observe)
+    );
+    // Another workspace and another peer have nothing.
+    assert_eq!(store.peer_terminal_access(B, "w2").unwrap(), None);
+    assert_eq!(store.peer_terminal_access(C, "w1").unwrap(), None);
+    // Watching terminals is not reading resources: the read path still says no grant.
+    assert_eq!(scope(&store, B, Some("Task")), Err(Denied::NoGrant));
+    assert!(store.peer_has_access(B).unwrap());
+    assert_eq!(store.peers_with_access().unwrap(), vec![B.to_string()]);
+
+    // The listing shows the terminal-only row without claiming it can read.
+    let rows = store.peer_access_rows(None).unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(
+        (rows[0].reads.clone(), rows[0].terminals),
+        (None, Some(Access::Observe))
+    );
+
+    // Typing replaces watching, and both grants of one workspace share a row.
+    store.grant_peer(B, "w1", &kinds(&["Task"])).unwrap();
+    store
+        .set_peer_terminals(B, "w1", Some(Access::Write))
+        .unwrap();
+    let rows = store.peer_access_rows(Some(B)).unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(
+        (rows[0].reads.clone(), rows[0].terminals),
+        (Some(kinds(&["Task"])), Some(Access::Write))
+    );
+
+    // Taking one back leaves the other; revoking the peer takes both and moves the epoch.
+    store.set_peer_terminals(B, "w1", None).unwrap();
+    assert_eq!(store.peer_terminal_access(B, "w1").unwrap(), None);
+    assert!(scope(&store, B, Some("Task")).is_ok());
+    store
+        .set_peer_terminals(B, "w1", Some(Access::Write))
+        .unwrap();
+    let before = store.peer_epoch().unwrap();
+    assert_eq!(store.revoke_peer(B, None).unwrap(), 2);
+    assert!(store.peer_epoch().unwrap() > before);
+    assert_eq!(store.peer_terminal_access(B, "w1").unwrap(), None);
+    assert!(!store.peer_has_access(B).unwrap());
+
+    // Bad input is refused and stores nothing.
+    for (peer, workspace) in [("short", "w1"), (B, "bad workspace")] {
+        assert!(
+            store
+                .set_peer_terminals(peer, workspace, Some(Access::Write))
+                .is_err()
+        );
+    }
+    assert!(store.peer_access_rows(None).unwrap().is_empty());
+}

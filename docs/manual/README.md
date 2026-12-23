@@ -263,6 +263,7 @@ Para dar acceso a un equipo remoto hay dos pasos: estar en `allowed` solo le dej
 
 ```bash
 poimen mesh grant <id-del-par> <workspace> [--kind Task --kind Run]   # sin --kind: todo el workspace
+poimen mesh terminals <id-del-par> <workspace> observe|write|off       # terminales: ver, ver y escribir, o quitar
 poimen mesh grants [<id-del-par>]                                      # qué puede ver cada par
 poimen mesh revoke <id-del-par> [<workspace>]                          # sin workspace: todo
 ```
@@ -826,3 +827,4 @@ Los lanzadores del mismo usuario con el mismo `XDG_RUNTIME_DIR` comparten la col
 La salida estándar contiene un informe JSON. `queue_ms` mide la espera, `workers` informa del límite solicitado, `outcome` resume el resultado y `exit_code` conserva el código de la orden si lo hay. Por ejemplo, `failed` con `exit_code` igual a `17` significa que la orden terminó con ese código. Poimen devuelve un estado distinto de cero si falla la validación. La orden se ejecuta sin entrada interactiva y su salida se descarta. Si necesitas un diagnóstico, configura la herramienta para escribir en un archivo privado.
 | 2026-12-23 | Red en un proceso aparte | La red (iroh, relays, pertenencia, emparejamiento) vive en `poimen-net`, un programa aparte que arranca el daemon solo si activas `[mesh]`. `poimen` ya no incluye código de red: memoria apagada igual que antes (6 sesiones + cliente, objetivo 118,66 MiB: cumple). `poimen mesh id`, el código de emparejamiento y `mesh doctor` usan ese programa; sin él lo dicen claro. |
 | 2026-12-23 | Red fácil, paso 6 (Hosts de la TUI) | En el modal Hosts, una sección "WAITING TO JOIN" lista las máquinas que piden unirse, con el código para comparar con la otra pantalla (`poimen mesh pending`). `a` y luego `y` aprueban la primera (pide confirmación; `n` cancela) y `d` la deniega. Solo se actúa sobre la primera de la lista, así que el código en pantalla es el código aprobado. Retirar un equipo sigue siendo `poimen mesh remove`. |
+| 2026-12-23 | Terminales de otras máquinas, permiso (PR siguiente al #363) | `poimen mesh terminals PAR WORKSPACE observe\|write\|off` da o quita a un par el permiso sobre los terminales de un workspace, aparte de lo que lee: `observe` solo ve, `write` ve y escribe. `mesh grants` añade `terminals:observe\|write\|-` y un `-` donde no lee nada. `mesh revoke` quita los dos permisos. Un agente no puede darlo. Aún no hay forma de abrir un terminal remoto: este paso solo guarda el permiso. |

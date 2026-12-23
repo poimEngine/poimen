@@ -7,6 +7,7 @@
 //! view and cannot keep reading from a cursor it already holds.
 use super::{Store, db_err};
 use crate::watch::Scope;
+use poimen_protocol::terminal::Access;
 use poimen_protocol::v2::Selector;
 use rusqlite::params;
 use std::io;
@@ -34,6 +35,16 @@ pub struct PeerGrant {
     pub kinds: Vec<String>,
 }
 
+/// One line of what a peer may do in a workspace: read its resources, use its terminals, or both.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PeerAccessRow {
+    pub peer: String,
+    pub workspace: String,
+    /// `Some(kinds)` when the peer may read (an empty list means every kind); `None` when it may not.
+    pub reads: Option<Vec<String>>,
+    pub terminals: Option<Access>,
+}
+
 #[derive(Debug, PartialEq, Eq)]
 pub enum Denied {
     /// No grant for this peer and workspace.
@@ -45,6 +56,11 @@ pub enum Denied {
 pub(crate) const SCHEMA: &str = "
     CREATE TABLE IF NOT EXISTS peer_grants (
         peer TEXT NOT NULL, workspace TEXT NOT NULL, kinds TEXT NOT NULL,
+        PRIMARY KEY (peer, workspace)
+    ) WITHOUT ROWID;
+    CREATE TABLE IF NOT EXISTS peer_terminals (
+        peer TEXT NOT NULL, workspace TEXT NOT NULL,
+        access TEXT NOT NULL CHECK (access IN ('observe','write')),
         PRIMARY KEY (peer, workspace)
     ) WITHOUT ROWID;
     CREATE TABLE IF NOT EXISTS peer_epoch (id INTEGER PRIMARY KEY CHECK(id=1), epoch INTEGER NOT NULL);
@@ -82,9 +98,15 @@ impl Store {
     /// grants went away. The epoch goes up even when nothing matched: a revoke is never silent.
     pub fn revoke_peer(&self, peer: &str, workspace: Option<&str>) -> io::Result<usize> {
         let tx = self.conn.unchecked_transaction().map_err(db_err)?;
-        let gone = tx
+        let mut gone = tx
             .execute(
                 "DELETE FROM peer_grants WHERE peer=?1 AND (?2 IS NULL OR workspace=?2)",
+                params![peer, workspace],
+            )
+            .map_err(db_err)?;
+        gone += tx
+            .execute(
+                "DELETE FROM peer_terminals WHERE peer=?1 AND (?2 IS NULL OR workspace=?2)",
                 params![peer, workspace],
             )
             .map_err(db_err)?;
@@ -92,6 +114,138 @@ impl Store {
             .map_err(db_err)?;
         tx.commit().map_err(db_err)?;
         Ok(gone)
+    }
+
+    /// Set what `peer` may do in the terminals of `workspace`, or take it back with `None`.
+    /// Bumps the epoch, also when nothing changed: a change is never silent.
+    pub fn set_peer_terminals(
+        &self,
+        peer: &str,
+        workspace: &str,
+        access: Option<Access>,
+    ) -> io::Result<()> {
+        if !valid_peer(peer) || !valid_name(workspace) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "invalid peer terminal access",
+            ));
+        }
+        let tx = self.conn.unchecked_transaction().map_err(db_err)?;
+        match access {
+            Some(access) => {
+                let name = match access {
+                    Access::Observe => "observe",
+                    Access::Write => "write",
+                };
+                tx.execute(
+                    "INSERT OR REPLACE INTO peer_terminals VALUES(?1,?2,?3)",
+                    params![peer, workspace, name],
+                )
+            }
+            None => tx.execute(
+                "DELETE FROM peer_terminals WHERE peer=?1 AND workspace=?2",
+                params![peer, workspace],
+            ),
+        }
+        .map_err(db_err)?;
+        tx.execute("UPDATE peer_epoch SET epoch=epoch+1", [])
+            .map_err(db_err)?;
+        tx.commit().map_err(db_err)
+    }
+
+    /// What `peer` may do in the terminals of `workspace`; `None` when nothing.
+    pub fn peer_terminal_access(&self, peer: &str, workspace: &str) -> io::Result<Option<Access>> {
+        let name: Option<String> = self
+            .conn
+            .query_row(
+                "SELECT access FROM peer_terminals WHERE peer=?1 AND workspace=?2",
+                params![peer, workspace],
+                |r| r.get(0),
+            )
+            .map(Some)
+            .or_else(|e| match e {
+                rusqlite::Error::QueryReturnedNoRows => Ok(None),
+                e => Err(e),
+            })
+            .map_err(db_err)?;
+        Ok(name.and_then(|n| match n.as_str() {
+            "observe" => Some(Access::Observe),
+            "write" => Some(Access::Write),
+            _ => None,
+        }))
+    }
+
+    /// Whether `peer` holds any access at all, to read or to use terminals.
+    pub fn peer_has_access(&self, peer: &str) -> io::Result<bool> {
+        let any: i64 = self
+            .conn
+            .query_row(
+                "SELECT (SELECT COUNT(*) FROM peer_grants WHERE peer=?1) + (SELECT COUNT(*) FROM peer_terminals WHERE peer=?1)",
+                [peer],
+                |r| r.get(0),
+            )
+            .map_err(db_err)?;
+        Ok(any > 0)
+    }
+
+    /// Every peer with any access, to read or to use terminals: the machines admitted at start.
+    pub fn peers_with_access(&self) -> io::Result<Vec<String>> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT peer FROM peer_grants UNION SELECT peer FROM peer_terminals")
+            .map_err(db_err)?;
+        let rows = stmt.query_map([], |r| r.get(0)).map_err(db_err)?;
+        rows.collect::<Result<_, _>>().map_err(db_err)
+    }
+
+    /// What each peer may do in each workspace, or only `peer`: one row per peer and workspace,
+    /// joining the resource grant and the terminal grant.
+    pub fn peer_access_rows(&self, peer: Option<&str>) -> io::Result<Vec<PeerAccessRow>> {
+        let mut rows: std::collections::BTreeMap<(String, String), PeerAccessRow> =
+            std::collections::BTreeMap::new();
+        for g in self.peer_grants_all(peer)? {
+            rows.insert(
+                (g.peer.clone(), g.workspace.clone()),
+                PeerAccessRow {
+                    peer: g.peer,
+                    workspace: g.workspace,
+                    reads: Some(g.kinds),
+                    terminals: None,
+                },
+            );
+        }
+        let mut stmt = self
+            .conn
+            .prepare(
+                "SELECT peer,workspace,access FROM peer_terminals WHERE (?1 IS NULL OR peer=?1)",
+            )
+            .map_err(db_err)?;
+        let found = stmt
+            .query_map([peer], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                ))
+            })
+            .map_err(db_err)?;
+        for row in found {
+            let (p, w, a) = row.map_err(db_err)?;
+            let access = if a == "write" {
+                Access::Write
+            } else {
+                Access::Observe
+            };
+            rows.entry((p.clone(), w.clone()))
+                .or_insert(PeerAccessRow {
+                    peer: p,
+                    workspace: w,
+                    reads: None,
+                    terminals: None,
+                })
+                .terminals = Some(access);
+        }
+        Ok(rows.into_values().collect())
     }
 
     pub fn peer_grants(&self, peer: &str) -> io::Result<Vec<PeerGrant>> {
