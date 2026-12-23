@@ -18,8 +18,10 @@ use std::time::{Duration, Instant};
 use uuid::Uuid;
 
 mod files;
+mod pulls;
 mod writes;
 pub(crate) use files::{Content, Found, Listing};
+pub(crate) use pulls::{Suggestion, link, text};
 pub(crate) use writes::{Changed, Commit};
 
 const BINARY_BYTES: usize = 4096;

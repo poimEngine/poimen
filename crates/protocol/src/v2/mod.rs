@@ -3,12 +3,14 @@
 use crate::watch::{Frame, Page};
 pub mod files;
 pub mod git;
+pub mod pulls;
 use files::{FileContent, FileList, FileMatches, FileSaved};
 use git::{GitCommitState, GitDiff, GitPage, GitPath, GitSection, GitStatus, GitWorktree};
 pub use poimen_domain::{
     lifecycle::{Dependency, Node, Plan},
     resource::Resource,
 };
+use pulls::{PullDraft, RepoLink};
 use serde::{Deserialize, Serialize};
 pub use uuid::Uuid;
 
@@ -42,6 +44,9 @@ pub const CAPABILITIES: &[&str] = &[
     "files_find",
     "files_read",
     "files_save",
+    "pull_prepare",
+    "pull_propose",
+    "pull_links",
 ];
 pub const MAX_WAIT_MS: u32 = 15_000;
 pub const MAX_DEADLINE_MS: u64 = 60_000;
@@ -260,6 +265,37 @@ pub enum Operation {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         page: Option<GitPage>,
     },
+    /// Show what a pull request from this branch would publish. Sends nothing.
+    PullPrepare {
+        workspace: String,
+        worktree: Uuid,
+        /// Without it, the branch's own remote and then `origin`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        remote: Option<String>,
+        /// Without it, the repository's default branch.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        base: Option<String>,
+        #[serde(default)]
+        env: std::collections::BTreeMap<String, String>,
+    },
+    /// Suggest the text for the current branch. An agent can do this in its
+    /// own worktree. It replaces the previous suggestion.
+    PullPropose {
+        workspace: String,
+        worktree: Uuid,
+        title: String,
+        description: String,
+    },
+    /// The pull requests and issues linked to the current branch, after adding
+    /// `add` and dropping `remove`. Both are web addresses.
+    PullLinks {
+        workspace: String,
+        worktree: Uuid,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        add: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        remove: Option<String>,
+    },
 }
 
 impl Operation {
@@ -293,6 +329,9 @@ impl Operation {
             Self::FilesFind { .. } => "files_find",
             Self::FilesRead { .. } => "files_read",
             Self::FilesSave { .. } => "files_save",
+            Self::PullPrepare { .. } => "pull_prepare",
+            Self::PullPropose { .. } => "pull_propose",
+            Self::PullLinks { .. } => "pull_links",
         }
     }
 }
@@ -379,6 +418,16 @@ pub enum Reply {
     },
     FilesSaved {
         saved: FileSaved,
+    },
+    PullDraft {
+        draft: Box<PullDraft>,
+    },
+    PullProposed {
+        worktree: Uuid,
+    },
+    PullLinks {
+        worktree: Uuid,
+        links: Vec<RepoLink>,
     },
     Error {
         code: String,

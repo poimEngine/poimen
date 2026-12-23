@@ -594,6 +594,116 @@
       ],
       "type": "object"
     },
+    "PullCommit": {
+      "properties": {
+        "commit": {
+          "type": "string"
+        },
+        "subject": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "commit",
+        "subject"
+      ],
+      "type": "object"
+    },
+    "PullDraft": {
+      "description": "What publishing this branch would send. Nothing has been sent yet.",
+      "properties": {
+        "base": {
+          "type": "string"
+        },
+        "branch": {
+          "type": "string"
+        },
+        "commits": {
+          "description": "Newest first, against the base as this clone last fetched it.",
+          "items": {
+            "$ref": "#/$defs/PullCommit"
+          },
+          "type": "array"
+        },
+        "commits_total": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "description": {
+          "type": "string"
+        },
+        "existing": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/RepoLink"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "The open pull request of this branch."
+        },
+        "head": {
+          "type": "string"
+        },
+        "host": {
+          "type": "string"
+        },
+        "links": {
+          "items": {
+            "$ref": "#/$defs/RepoLink"
+          },
+          "type": "array"
+        },
+        "proposed_by": {
+          "description": "The panel whose agent proposed the text, or `operator`.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "remote": {
+          "type": "string"
+        },
+        "repository": {
+          "description": "`owner/name`.",
+          "type": "string"
+        },
+        "title": {
+          "type": "string"
+        },
+        "uncommitted": {
+          "description": "The worktree has changes that no commit includes.",
+          "type": "boolean"
+        },
+        "version": {
+          "description": "Digest of everything below, except `uncommitted` and `links`.",
+          "type": "string"
+        },
+        "worktree": {
+          "format": "uuid",
+          "type": "string"
+        }
+      },
+      "required": [
+        "worktree",
+        "version",
+        "remote",
+        "host",
+        "repository",
+        "branch",
+        "base",
+        "head",
+        "commits",
+        "commits_total",
+        "title",
+        "description",
+        "uncommitted",
+        "links"
+      ],
+      "type": "object"
+    },
     "Question": {
       "properties": {
         "answer": {
@@ -1022,6 +1132,63 @@
         },
         {
           "properties": {
+            "draft": {
+              "$ref": "#/$defs/PullDraft"
+            },
+            "type": {
+              "const": "pull_draft",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "draft"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "type": {
+              "const": "pull_proposed",
+              "type": "string"
+            },
+            "worktree": {
+              "format": "uuid",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "worktree"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "links": {
+              "items": {
+                "$ref": "#/$defs/RepoLink"
+              },
+              "type": "array"
+            },
+            "type": {
+              "const": "pull_links",
+              "type": "string"
+            },
+            "worktree": {
+              "format": "uuid",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "worktree",
+            "links"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
             "code": {
               "type": "string"
             },
@@ -1041,6 +1208,54 @@
           "type": "object"
         }
       ]
+    },
+    "RepoLink": {
+      "description": "A pull request or an issue, whatever provider hosts it.",
+      "properties": {
+        "host": {
+          "type": "string"
+        },
+        "kind": {
+          "$ref": "#/$defs/RepoLinkKind"
+        },
+        "number": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "provider": {
+          "$ref": "#/$defs/RepoProvider"
+        },
+        "repository": {
+          "description": "`owner/name`.",
+          "type": "string"
+        },
+        "url": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "provider",
+        "host",
+        "repository",
+        "kind",
+        "number",
+        "url"
+      ],
+      "type": "object"
+    },
+    "RepoLinkKind": {
+      "enum": [
+        "pull_request",
+        "issue"
+      ],
+      "type": "string"
+    },
+    "RepoProvider": {
+      "enum": [
+        "github"
+      ],
+      "type": "string"
     },
     "Resource": {
       "properties": {

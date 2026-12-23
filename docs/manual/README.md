@@ -432,6 +432,24 @@ Pulsa `Ctrl-\` para entrar en navegación y `G` para abrir Git Changes. Seleccio
 - Los hooks y la firma usan el entorno del daemon. De tu terminal reciben solo `PATH`, `GPG_TTY`, `SSH_AUTH_SOCK` y el nombre y correo de autor y de quien confirma.
 - Para un archivo sin seguimiento, Poimen examina los primeros 4 KiB al detectar binarios. La vista previa solo abre archivos regulares dentro del worktree, sin seguir enlaces simbólicos.
 
+### Preparar un pull request (`poimen pr`)
+
+Desde un worktree con commits, en una terminal fuera de Poimen y con el daemon en marcha:
+
+```bash
+poimen pr show                    # qué se publicaría: repositorio, rama, commits, título y descripción
+poimen pr show --base develop     # comparar con otra base (también --remote NOMBRE y --json)
+poimen pr link https://github.com/acme/tool/issues/12   # vincular un issue o un pull request a la rama
+poimen pr link                    # ver los vínculos (--remove URL quita uno)
+```
+
+- `pr show` no publica nada. Necesita la CLI de GitHub (`gh`) instalada y con sesión (`gh auth login`). Poimen no lee ni guarda el token, y tampoco usa `GH_TOKEN`.
+- Los commits se comparan con la base según tu último `git fetch`.
+- Un agente puede sugerir el texto desde su worktree con `poimen pr propose --title "..." --description-file -`. No puede ver el borrador ni cambiar los vínculos. `pr show` indica qué panel lo propuso.
+- Los paneles de la TUI no actúan como operador: `pr show` y `pr link` se rechazan ahí.
+- Los vínculos y las propuestas pertenecen a la rama y se conservan al reiniciar el daemon.
+- Solo funciona con GitHub y con remotos `https://` o SSH que nombren el host real, no un alias de `~/.ssh/config`.
+
 ### Contrato de salida de la CLI JSON
 Todos los subcomandos bajo `workspace`, `tab`, `pane` y `agent` siguen un contrato estricto:
 - **Código `0`:** éxito, JSON en `stdout`.
@@ -686,6 +704,7 @@ chmod 600 ~/.config/poimen/config.toml ~/.config/poimen/init.lua 2>/dev/null || 
 
 | Fecha | Issues / PRs | Cambios reflejados en este manual |
 |---|---|---|
+| 2026-12-23 | Issue #344 (pull requests, primera parte) | Nuevo `poimen pr show`, `propose` y `link`: revisar qué publicaría un pull request, sugerir su texto y vincular issues o pull requests a la rama. Todavía no publica. |
 | 2026-12-19 | Issue #132 (Skill global `poimen-comms`, paridad funcional 100% y suite E2E real) | Nueva skill built-in global **`poimen-comms`** (17 skills built-in) entregada por defecto a todo agente con el protocolo completo de autoidentificación (`POIMEN_*`), descubrimiento de compañeros (`poimen agent whoami`, `agent/workspace/tab/pane/machine list`), bus durable por nombre/`@nombre` o pane y `waits`; autodetección de daemon vía `$POIMEN_SOCKET`; CLI `poimen pattern run` + broadcast automático de equipo al bus; paridad total en TUI (worktrees reales en `:spawn`, RAM real en todas las filas de `Tasks`, atajo `c` en `Git Changes`, `Ctrl+\` `0x1c` en terminales estándar y Kitty) y suite `full_e2e` contra el binario real. |
 | 2026-12-19 | Issue #128 (T3: selector TUI `Remote Machines` WireGuard + `Patterns` multi-rol) | Secciones TOML/Lua `[machines.<name>]` (solo ámbito usuario e IPs privadas WireGuard/VPN, rechazando IPs públicas) y `[patterns.<name>]` (3 patrones built-in `feature-flow`/`bugfix-fast`/`audit-hardening`), CLI `poimen machine list` / `poimen pattern list|show`, modal TUI **Hosts (`M`, `Space m`, `:hosts`)** con `[online]`/`[offline]` y `[Attach]` remoto, y modal **Patterns (`P`, `Space p`, `:pattern run`)** con árbol ASCII (`11 §8` / `12` / `09`). |
 | 2026-12-19 | Issue #127 (T2: modales TUI `Changes / Diff` por worktree y `Tasks / lowmem`) | Nuevo módulo `git_changes` + modal **Git Changes / Diff** (`G`, `Space g d`, `:diff`, `:commit <msg>`) agrupado por repositorio → worktree (`06.1`: `!` conflictos, `U` untracked, `detached HEAD`, binarios, diff ANSI unificado, stage `s` / unstage `u`) y modal **Tasks / `lowmem`** (`T`, `Space l`, `:tasks`, tabla `htop`/`k9s` con PID/RAM/estado/`[RO]`/`[Focus]`/`[Stop]`, `06.7`). |

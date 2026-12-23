@@ -8,6 +8,7 @@ pub mod client;
 pub mod control;
 pub mod files;
 pub mod git;
+pub mod pulls;
 pub use control::{ControlClient, ControlError};
 pub mod output;
 pub mod policy;

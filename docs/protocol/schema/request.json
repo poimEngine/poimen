@@ -1081,6 +1081,116 @@
             "last"
           ],
           "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "description": "Show what a pull request from this branch would publish. Sends nothing.",
+          "properties": {
+            "base": {
+              "description": "Without it, the repository's default branch.",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "env": {
+              "additionalProperties": {
+                "type": "string"
+              },
+              "default": {},
+              "type": "object"
+            },
+            "method": {
+              "const": "pull_prepare",
+              "type": "string"
+            },
+            "remote": {
+              "description": "Without it, the branch's own remote and then `origin`.",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "workspace": {
+              "type": "string"
+            },
+            "worktree": {
+              "format": "uuid",
+              "type": "string"
+            }
+          },
+          "required": [
+            "method",
+            "workspace",
+            "worktree"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "description": "Suggest the text for the current branch. An agent can do this in its\nown worktree. It replaces the previous suggestion.",
+          "properties": {
+            "description": {
+              "type": "string"
+            },
+            "method": {
+              "const": "pull_propose",
+              "type": "string"
+            },
+            "title": {
+              "type": "string"
+            },
+            "workspace": {
+              "type": "string"
+            },
+            "worktree": {
+              "format": "uuid",
+              "type": "string"
+            }
+          },
+          "required": [
+            "method",
+            "workspace",
+            "worktree",
+            "title",
+            "description"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "description": "The pull requests and issues linked to the current branch, after adding\n`add` and dropping `remove`. Both are web addresses.",
+          "properties": {
+            "add": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "method": {
+              "const": "pull_links",
+              "type": "string"
+            },
+            "remove": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "workspace": {
+              "type": "string"
+            },
+            "worktree": {
+              "format": "uuid",
+              "type": "string"
+            }
+          },
+          "required": [
+            "method",
+            "workspace",
+            "worktree"
+          ],
+          "type": "object"
         }
       ]
     },

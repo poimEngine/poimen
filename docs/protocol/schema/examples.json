@@ -1208,6 +1208,168 @@
       }
     }
   },
+  "pull_links": {
+    "invalid_request": {
+      "deadline_ms": 800000,
+      "id": 32,
+      "operation": {
+        "add": "https://github.com/acme/tool/issues/12",
+        "method": "pull_links",
+        "principal": "untrusted",
+        "workspace": "w1",
+        "worktree": "01990402-0000-7000-8000-00000000000f"
+      }
+    },
+    "rejection": {
+      "id": 32,
+      "result": {
+        "code": "invalid_request",
+        "message": "invalid_request",
+        "type": "error"
+      }
+    },
+    "request": {
+      "deadline_ms": 800000,
+      "id": 32,
+      "operation": {
+        "add": "https://github.com/acme/tool/issues/12",
+        "method": "pull_links",
+        "workspace": "w1",
+        "worktree": "01990402-0000-7000-8000-00000000000f"
+      }
+    },
+    "response": {
+      "id": 32,
+      "result": {
+        "links": [
+          {
+            "host": "github.com",
+            "kind": "issue",
+            "number": 12,
+            "provider": "github",
+            "repository": "acme/tool",
+            "url": "https://github.com/acme/tool/issues/12"
+          }
+        ],
+        "type": "pull_links",
+        "worktree": "01990402-0000-7000-8000-00000000000f"
+      }
+    }
+  },
+  "pull_prepare": {
+    "invalid_request": {
+      "deadline_ms": 800000,
+      "id": 30,
+      "operation": {
+        "base": "main",
+        "env": {
+          "PATH": "/usr/bin:/bin"
+        },
+        "method": "pull_prepare",
+        "principal": "untrusted",
+        "workspace": "w1",
+        "worktree": "01990402-0000-7000-8000-00000000000f"
+      }
+    },
+    "rejection": {
+      "id": 30,
+      "result": {
+        "code": "invalid_request",
+        "message": "invalid_request",
+        "type": "error"
+      }
+    },
+    "request": {
+      "deadline_ms": 800000,
+      "id": 30,
+      "operation": {
+        "base": "main",
+        "env": {
+          "PATH": "/usr/bin:/bin"
+        },
+        "method": "pull_prepare",
+        "workspace": "w1",
+        "worktree": "01990402-0000-7000-8000-00000000000f"
+      }
+    },
+    "response": {
+      "id": 30,
+      "result": {
+        "draft": {
+          "base": "main",
+          "branch": "feat/parser",
+          "commits": [
+            {
+              "commit": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+              "subject": "Fix the parser"
+            }
+          ],
+          "commits_total": 1,
+          "description": "It lost the last line.",
+          "head": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "host": "github.com",
+          "links": [
+            {
+              "host": "github.com",
+              "kind": "issue",
+              "number": 12,
+              "provider": "github",
+              "repository": "acme/tool",
+              "url": "https://github.com/acme/tool/issues/12"
+            }
+          ],
+          "proposed_by": "w1:p2",
+          "remote": "origin",
+          "repository": "acme/tool",
+          "title": "Fix the parser",
+          "uncommitted": false,
+          "version": "2222222222222222222222222222222222222222222222222222222222222222",
+          "worktree": "01990402-0000-7000-8000-00000000000f"
+        },
+        "type": "pull_draft"
+      }
+    }
+  },
+  "pull_propose": {
+    "invalid_request": {
+      "deadline_ms": 800000,
+      "id": 31,
+      "operation": {
+        "description": "It lost the last line.",
+        "method": "pull_propose",
+        "principal": "untrusted",
+        "title": "Fix the parser",
+        "workspace": "w1",
+        "worktree": "01990402-0000-7000-8000-00000000000f"
+      }
+    },
+    "rejection": {
+      "id": 31,
+      "result": {
+        "code": "invalid_request",
+        "message": "invalid_request",
+        "type": "error"
+      }
+    },
+    "request": {
+      "deadline_ms": 800000,
+      "id": 31,
+      "operation": {
+        "description": "It lost the last line.",
+        "method": "pull_propose",
+        "title": "Fix the parser",
+        "workspace": "w1",
+        "worktree": "01990402-0000-7000-8000-00000000000f"
+      }
+    },
+    "response": {
+      "id": 31,
+      "result": {
+        "type": "pull_proposed",
+        "worktree": "01990402-0000-7000-8000-00000000000f"
+      }
+    }
+  },
   "resolve_pane": {
     "invalid_request": {
       "deadline_ms": 800000,
