@@ -101,6 +101,8 @@ pub enum SendError {
 
 #[derive(Debug, Default)]
 struct Counters {
+    enqueued: AtomicU64,
+    finished: AtomicU64,
     control_queued: AtomicU64,
     control_applied: AtomicU64,
     sent: AtomicU64,
@@ -205,10 +207,30 @@ impl Net {
         if frame.payload.len() > MAX_FRAME_BYTES {
             return Err(SendError::TooLarge);
         }
-        self.outbound.try_send(frame).map_err(|e| match e {
-            queue::error::TrySendError::Full(frame) => SendError::Full(frame),
-            queue::error::TrySendError::Closed(_) => SendError::Closed,
+        self.counters.enqueued.fetch_add(1, Ordering::SeqCst);
+        self.outbound.try_send(frame).map_err(|e| {
+            self.counters.enqueued.fetch_sub(1, Ordering::SeqCst);
+            match e {
+                queue::error::TrySendError::Full(frame) => SendError::Full(frame),
+                queue::error::TrySendError::Closed(_) => SendError::Closed,
+            }
         })
+    }
+
+    /// Wait until every frame queued so far has left (sent or failed), or `timeout` passes.
+    /// A caller that closes a link right after a last message uses this to let it go first.
+    pub fn drain(&self, timeout: Duration) -> bool {
+        let deadline = Instant::now() + timeout;
+        loop {
+            let done = self.counters.finished.load(Ordering::SeqCst);
+            if done >= self.counters.enqueued.load(Ordering::SeqCst) {
+                return true;
+            }
+            if *self.stop.borrow() || Instant::now() >= deadline {
+                return false;
+            }
+            thread::sleep(RETRY);
+        }
     }
 
     /// Queue a frame, waiting up to `timeout` for room. Returns the frame on timeout.
@@ -410,4 +432,5 @@ fn count_send(sent: io::Result<()>, counters: &Counters) {
         Ok(()) => counters.sent.fetch_add(1, Ordering::Relaxed),
         Err(_) => counters.link_errors.fetch_add(1, Ordering::Relaxed),
     };
+    counters.finished.fetch_add(1, Ordering::SeqCst);
 }

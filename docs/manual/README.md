@@ -257,6 +257,7 @@ allowed = ["<id de 64 caracteres hexadecimales>"]   # vacío: no admite a nadie
 - Toda conexión va cifrada de extremo a extremo (QUIC con TLS 1.3 entre claves públicas); el relay solo ve direcciones, ids y volumen. Una conexión de un id que no esté en `allowed` se cierra justo después del saludo, antes de entregar datos.
 - Al arrancar con `enabled = true`, el daemon imprime `poimen network link on, peer id ...`. Con `enabled = false` (o sin sección) no crea clave, hilo ni conexión. Retirada: `enabled = false` y reiniciar el daemon.
 - Medido: unos 11 MiB más de memoria en el daemon con el enlace conectado a un relay. El enlace sirve lecturas (listar, leer y vigilar recursos) a los pares con concesión; no ejecuta nada en tu máquina.
+- Relay: para uso real monta uno propio; el público de n0 es solo para pruebas y el daemon avisa si lo usas. Guía completa en [relay.md](relay.md): qué ve el relay (direcciones, ids y volumen, nunca el contenido), cómo montarlo con una lista de equipos permitidos y qué pasa si un equipo cambia de relay.
 
 Para dar acceso a un equipo remoto hay dos pasos: estar en `allowed` solo le deja conectar; lo que puede ver lo fija una concesión que decide el operador desde esta máquina:
 
@@ -291,7 +292,7 @@ poimen mesh remove <id>                       # solo la autoridad: baja definiti
 - Ser miembro admite al equipo a conectar. Lo que puede **ver** lo siguen decidiendo las concesiones de `poimen mesh grant`.
 - La lista de miembros va firmada por la autoridad y con una época que solo sube. Los equipos se la pasan entre sí; un equipo da de baja a quien la lista da de baja aunque la autoridad esté apagada, y rechaza listas viejas, falsas o que devuelvan a alguien dado de baja. Un equipo dado de baja no vuelve: necesita una clave nueva.
 - Si la autoridad se pierde la red sigue como estaba, sin altas ni bajas. Con su clave se puede mover a otra máquina; sin ella hay que crear una red nueva (detalle en `docs/protocol/membership.md`).
-- Un equipo que estuvo apagado se pone al día cuando alguien le habla; no hay sondeo periódico todavía.
+- Cada miembro anuncia su lista más reciente a los demás al arrancar y cada minuto, así que un equipo que estuvo apagado se pone al día solo; un miembro que no contesta se deja en paz 30 segundos, y luego más (hasta 10 minutos). Si te dan de baja, tu equipo lo sabe: pasa a `removed`, cierra sus conexiones y puedes crear o unirte a otra red.
 
 > **Seguridad y rendimiento de Lua:** los archivos de proyecto (`.poimen/config.toml`) **nunca ejecutan Lua**; `init.lua` solo se evalúa en `~/.config/poimen/init.lua` propiedad del usuario (`0600`). Además, la VM de Lua solo se crea si existe `init.lua` y se destruye al terminar de leer la configuración (coste `0` en tiempo de ejecución del PTY/TUI). Si un cambio tiene un error de sintaxis, `Ctrl-b r` mantiene la configuración anterior funcionando.
 
@@ -663,6 +664,7 @@ chmod 600 ~/.config/poimen/config.toml ~/.config/poimen/init.lua 2>/dev/null || 
 | 2026-12-23 | Issue #241 (red de equipos) | `poimen mesh create`, `invite`, `join`, `remove` y `members`: una red con una autoridad, invitaciones de un solo uso ligadas a un equipo y una lista firmada con época que los equipos se pasan entre sí. |
 | 2026-12-23 | Issue #331 (lectura de Git en el daemon) | La lista y el diff de Git Changes los lee el daemon, con límite de tiempo y sin seguir enlaces. Las teclas y la pantalla no cambian. `s`, `u` y `:commit` siguen ejecutándose desde la TUI. |
 | 2026-12-23 | Issue #331 (escritura de Git en el daemon) | `s`, `u` y `:commit` los ejecuta el daemon. Si el índice cambió fuera de la vista, no se toca nada y la lista se actualiza. `:commit` ya no bloquea la pantalla mientras corren los hooks. |
+| 2026-12-23 | Issue #240 (relay) | Política de relay: sin relay por defecto, aviso si se usa el público de n0, guía `relay.md` para montar uno propio con lista de equipos, y anuncio de ruta entre miembros para encontrar a un equipo que cambia de relay. |
 
 ## Consultar la política de recursos
 

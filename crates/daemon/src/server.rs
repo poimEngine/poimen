@@ -258,6 +258,16 @@ fn serve_inner(
         let store = Arc::clone(&shared);
         let serve: crate::mesh::Serve =
             Box::new(move |peer, operation| reads.handle(&store.store, peer, operation));
+        // Public relays are run by someone else and carry no promise of service: say so.
+        for relay in settings
+            .relays
+            .iter()
+            .filter(|r| r.contains(".n0.iroh.link"))
+        {
+            eprintln!(
+                "poimen: relay {relay} is a public relay for tests; run your own for real use"
+            );
+        }
         // The network this machine belongs to, loaded with its signed lists checked again. A state
         // that does not verify is reported and left alone, and the link runs without a network.
         let network = crate::net::iroh_transport::load_or_create_key(&settings.key_path)
