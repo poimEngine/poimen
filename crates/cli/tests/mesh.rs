@@ -248,6 +248,64 @@ mod access {
     }
 
     #[test]
+    fn an_operator_gives_and_takes_back_terminal_access_apart_from_reads() {
+        let root = sandbox("terminals");
+        let _daemon = start(&root);
+        // Terminals alone: the listing says it reads nothing and may only watch.
+        let o = run(&root, &["terminals", PEER, "w1", "observe"]);
+        assert!(o.status.success(), "{o:?}");
+        assert!(
+            out(&o).contains(&format!("{PEER} w1 - terminals:observe")),
+            "{}",
+            out(&o)
+        );
+        // Typing, then reads on top of it: one row for the workspace.
+        assert!(
+            run(&root, &["terminals", PEER, "w1", "write"])
+                .status
+                .success()
+        );
+        assert!(
+            run(&root, &["grant", PEER, "w1", "--kind", "Task"])
+                .status
+                .success()
+        );
+        let listed = out(&run(&root, &["grants", PEER]));
+        assert!(
+            listed.contains(&format!("{PEER} w1 Task terminals:write")),
+            "{listed}"
+        );
+        // Reads alone say so too.
+        assert!(
+            run(&root, &["terminals", PEER, "w1", "off"])
+                .status
+                .success()
+        );
+        assert!(out(&run(&root, &["grants"])).contains(&format!("{PEER} w1 Task terminals:-")));
+        // A level that does not exist, and a bad peer, never reach the store.
+        assert!(
+            !run(&root, &["terminals", PEER, "w1", "root"])
+                .status
+                .success()
+        );
+        assert!(
+            !run(&root, &["terminals", "short", "w1", "write"])
+                .status
+                .success()
+        );
+        // Revoking the peer takes both.
+        assert!(
+            run(&root, &["terminals", PEER, "w2", "write"])
+                .status
+                .success()
+        );
+        let all = run(&root, &["revoke", PEER]);
+        assert!(out(&all).contains("revoked 2 grant(s)"), "{}", out(&all));
+        assert!(out(&run(&root, &["grants"])).contains("no peer grants"));
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
     fn bad_input_is_refused_and_nothing_is_stored() {
         let root = sandbox("access-bad");
         let _daemon = start(&root);

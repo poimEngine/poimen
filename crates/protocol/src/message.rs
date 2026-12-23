@@ -191,6 +191,14 @@ pub enum RequestBody {
         workspace: String,
         kinds: Vec<String>,
     },
+    /// Let a remote machine watch (`observe`) or watch and type in (`write`) the terminals of a
+    /// workspace, or take that back with `None`. Separate from reading resources: a machine can have
+    /// either or both. Operator only: never allowed from inside a pane.
+    PeerTerminals {
+        peer: String,
+        workspace: String,
+        access: Option<crate::terminal::Access>,
+    },
     /// Withdraw one workspace, or every workspace when `workspace` is `None`. Operator only.
     PeerRevoke {
         peer: String,
@@ -615,6 +623,17 @@ pub struct PeerGrantInfo {
     pub peer: String,
     pub workspace: String,
     pub kinds: Vec<String>,
+    /// Whether the machine may read the workspace's resources. Without it `kinds` says nothing
+    /// (an empty list otherwise means every kind). Older daemons did not say: they always meant yes.
+    #[serde(default = "yes")]
+    pub reads: bool,
+    /// What it may do in the workspace's terminals, if anything.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub terminals: Option<crate::terminal::Access>,
+}
+
+fn yes() -> bool {
+    true
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

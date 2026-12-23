@@ -482,6 +482,11 @@ fn handle_client(shared: Arc<Shared>, mut conn: UnixStream, client_id: ClientId)
                 workspace,
                 kinds,
             } => handle_peer_grant(&shared, &peer, &workspace, &kinds),
+            RequestBody::PeerTerminals {
+                peer,
+                workspace,
+                access,
+            } => handle_peer_terminals(&shared, &peer, &workspace, access),
             RequestBody::PeerRevoke { peer, workspace } => {
                 handle_peer_revoke(&shared, &peer, workspace.as_deref())
             }
@@ -1237,10 +1242,10 @@ fn start_net(
     shared: &Arc<Shared>,
     settings: &mut crate::netd_client::NetSettings,
 ) -> Option<NetGuard> {
-    if let Ok(grants) = lock(&shared.store).peer_grants_all(None) {
-        for g in grants {
-            if !settings.allowed.contains(&g.peer) {
-                settings.allowed.push(g.peer);
+    if let Ok(peers) = lock(&shared.store).peers_with_access() {
+        for peer in peers {
+            if !settings.allowed.contains(&peer) {
+                settings.allowed.push(peer);
             }
         }
     }
@@ -1300,14 +1305,16 @@ fn peer_access(shared: &Shared, peer: Option<&str>, changed: u64) -> ResponseBod
         Ok(epoch) => epoch,
         Err(e) => return err(ErrorCode::Internal, format!("cannot read peer access: {e}")),
     };
-    match store.peer_grants_all(peer) {
-        Ok(grants) => ResponseBody::PeerAccess {
-            grants: grants
+    match store.peer_access_rows(peer) {
+        Ok(rows) => ResponseBody::PeerAccess {
+            grants: rows
                 .into_iter()
                 .map(|g| PeerGrantInfo {
                     peer: g.peer,
                     workspace: g.workspace,
-                    kinds: g.kinds,
+                    reads: g.reads.is_some(),
+                    kinds: g.reads.unwrap_or_default(),
+                    terminals: g.terminals,
                 })
                 .collect(),
             epoch,
@@ -1348,6 +1355,43 @@ fn handle_peer_grant(
     }
 }
 
+/// Give a remote machine the terminals of a workspace, or take them back. Admits the machine now,
+/// and a machine left with nothing is disconnected, as for a resource grant.
+fn handle_peer_terminals(
+    shared: &Shared,
+    peer: &str,
+    workspace: &str,
+    access: Option<poimen_protocol::terminal::Access>,
+) -> ResponseBody {
+    let set = lock(&shared.store).set_peer_terminals(peer, workspace, access);
+    match set {
+        Ok(()) => {
+            eprintln!("poimen peer terminals peer={peer} workspace={workspace} access={access:?}");
+            if let Some(netd) = shared.netd.get() {
+                match access {
+                    Some(_) => netd.allow(peer),
+                    None => {
+                        if lock(&shared.store)
+                            .peer_has_access(peer)
+                            .is_ok_and(|any| !any)
+                        {
+                            netd.revoke(peer);
+                        }
+                    }
+                }
+            }
+            peer_access(shared, Some(peer), 1)
+        }
+        Err(e) if e.kind() == io::ErrorKind::InvalidInput => {
+            err(ErrorCode::InvalidRequest, e.to_string())
+        }
+        Err(e) => err(
+            ErrorCode::Internal,
+            format!("cannot set terminal access: {e}"),
+        ),
+    }
+}
+
 fn handle_peer_revoke(shared: &Shared, peer: &str, workspace: Option<&str>) -> ResponseBody {
     if !crate::valid_peer(peer) {
         return err(ErrorCode::InvalidRequest, "invalid peer id");
@@ -1358,8 +1402,8 @@ fn handle_peer_revoke(shared: &Shared, peer: &str, workspace: Option<&str>) -> R
             eprintln!("poimen peer access revoked peer={peer} removed={removed}");
             // A peer with nothing left to see is disconnected and no longer admitted.
             if lock(&shared.store)
-                .peer_grants(peer)
-                .is_ok_and(|g| g.is_empty())
+                .peer_has_access(peer)
+                .is_ok_and(|any| !any)
                 && let Some(netd) = shared.netd.get()
             {
                 netd.revoke(peer);
@@ -1790,6 +1834,7 @@ fn allowed_for_pane(
         | RequestBody::RevokeAccess { .. }
         // Giving a remote machine access is the operator's call, never an agent's.
         | RequestBody::PeerGrant { .. }
+        | RequestBody::PeerTerminals { .. }
         | RequestBody::PeerRevoke { .. }
         | RequestBody::PeerGrants { .. }
         | RequestBody::MeshCreate { .. }
@@ -1831,6 +1876,11 @@ mod tests {
             RequestBody::PeerRevoke {
                 peer: peer.clone(),
                 workspace: None,
+            },
+            RequestBody::PeerTerminals {
+                peer: peer.clone(),
+                workspace: "w1".into(),
+                access: Some(poimen_protocol::terminal::Access::Write),
             },
             RequestBody::PeerGrants { peer: None },
         ] {

@@ -32,6 +32,8 @@ fn peer_access_messages_round_trip() {
             peer: "a".repeat(64),
             workspace: "w1".into(),
             kinds: vec![],
+            reads: true,
+            terminals: Some(poimen_protocol::terminal::Access::Write),
         }],
         epoch: 3,
         changed: 1,
@@ -44,6 +46,39 @@ fn peer_access_messages_round_trip() {
             ..
         }
     ));
+}
+
+#[test]
+fn terminal_access_travels_and_an_older_listing_still_reads() {
+    use poimen_protocol::terminal::Access;
+    let set = RequestBody::PeerTerminals {
+        peer: "a".repeat(64),
+        workspace: "w1".into(),
+        access: Some(Access::Observe),
+    };
+    assert!(matches!(
+        round(&set),
+        RequestBody::PeerTerminals {
+            access: Some(Access::Observe),
+            ..
+        }
+    ));
+    let off = RequestBody::PeerTerminals {
+        peer: "a".repeat(64),
+        workspace: "w1".into(),
+        access: None,
+    };
+    assert!(matches!(
+        round(&off),
+        RequestBody::PeerTerminals { access: None, .. }
+    ));
+    // A daemon that predates terminals lists `peer`, `workspace` and `kinds` only: that is a read grant.
+    let old: PeerGrantInfo =
+        serde_json::from_str(r#"{"peer":"p","workspace":"w1","kinds":["Task"]}"#).unwrap();
+    assert!(old.reads && old.terminals.is_none());
+    // A listing with no terminal access does not mention the field at all.
+    let text = serde_json::to_string(&old).unwrap();
+    assert!(!text.contains("terminals"), "{text}");
 }
 
 #[test]
