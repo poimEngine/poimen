@@ -1,0 +1,305 @@
+//! Peer-to-peer [`Transport`] over iroh: QUIC with TLS 1.3 between public keys, relays for
+//! machines without a public address, and NAT hole punching (ADR-0017).
+//!
+//! Each peer is an `EndpointId` (its Ed25519 public key). Frames travel length-prefixed on one
+//! long-lived unidirectional stream per direction, so they stay in order. The list of allowed
+//! peers is closed: a connection from any other key is rejected right after the handshake,
+//! before it can deliver a single frame. An empty list admits nobody.
+use crate::{Frame, MAX_FRAME_BYTES, Transport};
+use iroh::endpoint::{AfterHandshakeOutcome, Connection, EndpointHooks, SendStream, presets};
+use iroh::protocol::{AcceptError, ProtocolHandler, Router};
+use iroh::{Endpoint, EndpointAddr, RelayMode};
+pub use iroh::{EndpointId, RelayUrl, SecretKey};
+use std::collections::{BTreeSet, HashMap};
+use std::io;
+use std::net::SocketAddr;
+use std::os::unix::fs::OpenOptionsExt;
+use std::path::Path;
+use std::sync::{Arc, RwLock};
+use std::time::Duration;
+use tokio::sync::{Mutex, mpsc};
+
+pub const ALPN: &[u8] = b"poimen/control/v2";
+/// Frames waiting between the QUIC readers and the bridge. Full means the readers stop reading,
+/// and QUIC flow control slows the sender.
+const READ_AHEAD: usize = 16;
+/// `ponytail:` one dial at a time, so an unreachable peer delays sends to others by this much.
+/// Per-peer dial tasks if that matters.
+const DIAL_TIMEOUT: Duration = Duration::from_secs(10);
+
+pub struct IrohConfig {
+    pub secret: SecretKey,
+    /// Relays used by this machine and put in every dial hint. Empty means no relay.
+    pub relays: Vec<RelayUrl>,
+    /// The only peers that may connect or be dialed.
+    pub allowed: BTreeSet<EndpointId>,
+    /// Known direct addresses, for tests and for peers that publish one.
+    pub addresses: HashMap<EndpointId, Vec<SocketAddr>>,
+}
+
+/// The live allow list. Removing a key closes nothing by itself; [`IrohTransport::revoke`] does.
+type Allowed = Arc<RwLock<BTreeSet<EndpointId>>>;
+
+#[derive(Debug)]
+struct Gate(Allowed);
+
+impl EndpointHooks for Gate {
+    async fn after_handshake<'a>(&'a self, conn: &'a Connection) -> AfterHandshakeOutcome {
+        let ok = self
+            .0
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains(&conn.remote_id());
+        if ok {
+            AfterHandshakeOutcome::accept()
+        } else {
+            AfterHandshakeOutcome::accept().reject(7u32.into(), b"not authorised")
+        }
+    }
+}
+
+struct Peer {
+    conn: Connection,
+    out: Option<SendStream>,
+}
+
+struct Shared {
+    peers: Mutex<HashMap<EndpointId, Peer>>,
+    inbound: mpsc::Sender<Frame>,
+}
+
+pub struct IrohTransport {
+    endpoint: Endpoint,
+    _router: Router,
+    shared: Arc<Shared>,
+    inbox: Mutex<mpsc::Receiver<Frame>>,
+    allowed: Allowed,
+    relays: Vec<RelayUrl>,
+    addresses: HashMap<EndpointId, Vec<SocketAddr>>,
+}
+
+#[derive(Clone)]
+struct Control {
+    shared: Arc<Shared>,
+}
+
+impl std::fmt::Debug for Control {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Control")
+    }
+}
+
+impl ProtocolHandler for Control {
+    async fn accept(&self, conn: Connection) -> Result<(), AcceptError> {
+        let id = conn.remote_id();
+        self.shared.peers.lock().await.insert(
+            id,
+            Peer {
+                conn: conn.clone(),
+                out: None,
+            },
+        );
+        read_frames(conn, id, self.shared.inbound.clone()).await;
+        Ok(())
+    }
+}
+
+/// Read frames until the peer goes away. A frame over the limit closes the connection.
+async fn read_frames(conn: Connection, id: EndpointId, inbound: mpsc::Sender<Frame>) {
+    let peer = id.to_string();
+    while let Ok(mut rx) = conn.accept_uni().await {
+        loop {
+            let mut len = [0u8; 4];
+            if rx.read_exact(&mut len).await.is_err() {
+                break;
+            }
+            let n = u32::from_be_bytes(len) as usize;
+            if n > MAX_FRAME_BYTES {
+                conn.close(2u32.into(), b"frame too large");
+                return;
+            }
+            let mut payload = vec![0u8; n];
+            if rx.read_exact(&mut payload).await.is_err() {
+                break;
+            }
+            let frame = Frame {
+                peer: peer.clone(),
+                payload,
+            };
+            if inbound.send(frame).await.is_err() {
+                return;
+            }
+        }
+    }
+}
+
+fn other(e: impl std::fmt::Display) -> io::Error {
+    io::Error::other(e.to_string())
+}
+
+impl IrohTransport {
+    /// Bind the endpoint. Must run inside the bridge runtime ([`crate::Net::start_with`]).
+    pub async fn bind(cfg: IrohConfig) -> io::Result<Self> {
+        let allowed: Allowed = Arc::new(RwLock::new(cfg.allowed));
+        let mode = if cfg.relays.is_empty() {
+            RelayMode::Disabled
+        } else {
+            RelayMode::custom(cfg.relays.clone())
+        };
+        let endpoint = Endpoint::builder(presets::Minimal)
+            .secret_key(cfg.secret)
+            .alpns(vec![ALPN.to_vec()])
+            .relay_mode(mode)
+            .hooks(Gate(allowed.clone()))
+            .bind()
+            .await
+            .map_err(other)?;
+        let (tx, rx) = mpsc::channel(READ_AHEAD);
+        let shared = Arc::new(Shared {
+            peers: Mutex::new(HashMap::new()),
+            inbound: tx,
+        });
+        let router = Router::builder(endpoint.clone())
+            .accept(
+                ALPN,
+                Control {
+                    shared: shared.clone(),
+                },
+            )
+            .spawn();
+        Ok(Self {
+            endpoint,
+            _router: router,
+            shared,
+            inbox: Mutex::new(rx),
+            allowed,
+            relays: cfg.relays,
+            addresses: cfg.addresses,
+        })
+    }
+
+    pub fn id(&self) -> EndpointId {
+        self.endpoint.id()
+    }
+
+    /// Local sockets, with unspecified addresses replaced by loopback.
+    pub fn local_addrs(&self) -> Vec<SocketAddr> {
+        self.endpoint
+            .bound_sockets()
+            .into_iter()
+            .map(|mut a| {
+                if a.ip().is_unspecified() {
+                    a.set_ip(if a.is_ipv4() {
+                        [127, 0, 0, 1].into()
+                    } else {
+                        std::net::Ipv6Addr::LOCALHOST.into()
+                    });
+                }
+                a
+            })
+            .collect()
+    }
+
+    /// Admit a peer for new connections.
+    pub fn allow(&self, id: EndpointId) {
+        self.allowed
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(id);
+    }
+
+    /// Remove a peer from the list and close its connection now.
+    pub async fn revoke(&self, id: EndpointId) {
+        self.allowed
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&id);
+        if let Some(peer) = self.shared.peers.lock().await.remove(&id) {
+            peer.conn.close(7u32.into(), b"revoked");
+        }
+    }
+
+    async fn dial(&self, id: EndpointId) -> io::Result<Connection> {
+        let mut addr = EndpointAddr::new(id);
+        for relay in &self.relays {
+            addr = addr.with_relay_url(relay.clone());
+        }
+        for ip in self.addresses.get(&id).into_iter().flatten() {
+            addr = addr.with_ip_addr(*ip);
+        }
+        let conn = tokio::time::timeout(DIAL_TIMEOUT, self.endpoint.connect(addr, ALPN))
+            .await
+            .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "dial timed out"))?
+            .map_err(other)?;
+        let reader = conn.clone();
+        let inbound = self.shared.inbound.clone();
+        tokio::spawn(read_frames(reader, id, inbound));
+        Ok(conn)
+    }
+
+    pub async fn shutdown(&self) {
+        self.endpoint.close().await;
+    }
+}
+
+impl Transport for IrohTransport {
+    async fn send(&self, frame: Frame) -> io::Result<()> {
+        let id: EndpointId = frame.peer.parse().map_err(other)?;
+        if !self
+            .allowed
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains(&id)
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "peer is not allowed",
+            ));
+        }
+        let mut peers = self.shared.peers.lock().await;
+        if peers
+            .get(&id)
+            .is_none_or(|p| p.conn.close_reason().is_some())
+        {
+            peers.remove(&id);
+            let conn = self.dial(id).await?;
+            peers.insert(id, Peer { conn, out: None });
+        }
+        let peer = peers.get_mut(&id).ok_or_else(|| other("peer vanished"))?;
+        if peer.out.is_none() {
+            peer.out = Some(peer.conn.open_uni().await.map_err(other)?);
+        }
+        let out = peer.out.as_mut().ok_or_else(|| other("no stream"))?;
+        let mut buf = Vec::with_capacity(4 + frame.payload.len());
+        buf.extend_from_slice(&(frame.payload.len() as u32).to_be_bytes());
+        buf.extend_from_slice(&frame.payload);
+        let sent = out.write_all(&buf).await.map_err(other);
+        if sent.is_err() {
+            peers.remove(&id);
+        }
+        sent
+    }
+
+    async fn recv(&self) -> io::Result<Option<Frame>> {
+        Ok(self.inbox.lock().await.recv().await)
+    }
+}
+
+/// Read the secret key at `path`, or create it with mode 0600.
+pub fn load_or_create_key(path: &Path) -> io::Result<SecretKey> {
+    if let Ok(raw) = std::fs::read(path) {
+        let bytes: [u8; 32] = raw
+            .as_slice()
+            .try_into()
+            .map_err(|_| other("key file must hold 32 bytes"))?;
+        return Ok(SecretKey::from_bytes(&bytes));
+    }
+    let key = SecretKey::generate();
+    let mut f = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(path)?;
+    io::Write::write_all(&mut f, &key.to_bytes())?;
+    Ok(key)
+}

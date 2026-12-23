@@ -11,6 +11,8 @@ mod reconcile;
 mod server;
 #[cfg(feature = "net")]
 pub use poimen_net as net;
+#[cfg(feature = "iroh")]
+pub mod mesh;
 mod store;
 mod topology_state;
 mod transport;
