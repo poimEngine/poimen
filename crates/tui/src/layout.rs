@@ -2001,7 +2001,11 @@ fn render_changes_modal_body(
     let mut skip = window_start(total_rows, selected_row, list_area.height);
     let mut row_y: u16 = 0;
     if state.change_groups.is_empty() {
-        list_lines.push(Line::from(" (not inside a git repository)"));
+        list_lines.push(Line::from(if state.selected_diff_lines.is_empty() {
+            " (not inside a git repository)"
+        } else {
+            " (cannot read Git changes)"
+        }));
     } else {
         for grp in &state.change_groups {
             if row_y >= list_area.height {

@@ -3,6 +3,7 @@
 
 pub mod cgroup;
 pub mod cleanup;
+pub mod command;
 pub mod deadline;
 pub mod history;
 mod paste;

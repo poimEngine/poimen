@@ -1299,7 +1299,7 @@ pub fn run_tui(runtime_dir: &Path, poimen_exe: &Path, ascii_only: bool) -> Resul
                                 None
                             }
                             KeyCode::Char('G') => {
-                                refresh_changes_modal(&mut state, true);
+                                refresh_changes_modal(&runtime_dir, &mut state, true);
                                 state.overlay = OverlayMode::Changes;
                                 None
                             }
@@ -1336,6 +1336,7 @@ pub fn run_tui(runtime_dir: &Path, poimen_exe: &Path, ascii_only: bool) -> Resul
                             | KeyCode::Char('k')
                             | KeyCode::Up => {
                                 move_overlay(
+                                    &runtime_dir,
                                     &mut state,
                                     matches!(key.code, KeyCode::Down | KeyCode::Char('j')),
                                     true,
@@ -1350,7 +1351,7 @@ pub fn run_tui(runtime_dir: &Path, poimen_exe: &Path, ascii_only: bool) -> Resul
                                 {
                                     match stage_file(&item) {
                                         Ok(()) => {
-                                            refresh_changes_modal(&mut state, false);
+                                            refresh_changes_modal(&runtime_dir, &mut state, false);
                                             state.status_message =
                                                 Some(format!("staged {}", item.display_path()));
                                         }
@@ -1367,7 +1368,7 @@ pub fn run_tui(runtime_dir: &Path, poimen_exe: &Path, ascii_only: bool) -> Resul
                                 {
                                     match unstage_file(&item) {
                                         Ok(()) => {
-                                            refresh_changes_modal(&mut state, false);
+                                            refresh_changes_modal(&runtime_dir, &mut state, false);
                                             state.status_message =
                                                 Some(format!("unstaged {}", item.display_path()));
                                         }
@@ -1377,7 +1378,7 @@ pub fn run_tui(runtime_dir: &Path, poimen_exe: &Path, ascii_only: bool) -> Resul
                                 None
                             }
                             KeyCode::Char('r') if state.overlay == OverlayMode::Changes => {
-                                refresh_changes_modal(&mut state, false);
+                                refresh_changes_modal(&runtime_dir, &mut state, false);
                                 state.status_message = Some("refreshed git changes".into());
                                 None
                             }
@@ -1767,7 +1768,7 @@ pub fn run_tui(runtime_dir: &Path, poimen_exe: &Path, ascii_only: bool) -> Resul
                                 }
                                 Some(HitAction::SelectChangeIndex(idx)) => {
                                     state.overlay_selected = idx;
-                                    refresh_selected_diff(&mut state);
+                                    refresh_selected_diff(&runtime_dir, &mut state);
                                     needs_draw = true;
                                     None
                                 }
@@ -1874,6 +1875,7 @@ pub fn run_tui(runtime_dir: &Path, poimen_exe: &Path, ascii_only: bool) -> Resul
                             if state.overlay != OverlayMode::None =>
                         {
                             move_overlay(
+                                &runtime_dir,
                                 &mut state,
                                 mouse.kind == MouseEventKind::ScrollDown,
                                 false,
@@ -2043,7 +2045,7 @@ pub fn run_tui(runtime_dir: &Path, poimen_exe: &Path, ascii_only: bool) -> Resul
                             if let Some(wt) = target_wt {
                                 match commit_worktree(&wt, &message) {
                                     Ok(summary) => {
-                                        refresh_changes_modal(&mut state, false);
+                                        refresh_changes_modal(&runtime_dir, &mut state, false);
                                         state.status_message =
                                             Some(format!("git commit: {summary}"));
                                     }
@@ -2683,7 +2685,7 @@ pub fn run_tui(runtime_dir: &Path, poimen_exe: &Path, ascii_only: bool) -> Resul
                         if state.overlay == OverlayMode::Changes {
                             state.overlay = OverlayMode::None;
                         } else {
-                            refresh_changes_modal(&mut state, true);
+                            refresh_changes_modal(&runtime_dir, &mut state, true);
                             state.overlay = OverlayMode::Changes;
                         }
                     }
@@ -3250,19 +3252,33 @@ fn run_pattern_in_tui(
     ));
 }
 
-fn refresh_changes_modal(state: &mut ViewState, reset_selection: bool) {
+/// `git_open` needs a workspace that exists, even when none is focused yet.
+fn git_workspace(state: &ViewState) -> String {
+    state
+        .active_workspace
+        .or_else(|| state.sessions.iter().find_map(|s| s.workspace))
+        .map(|w| w.to_string())
+        .unwrap_or_default()
+}
+
+fn refresh_changes_modal(runtime_dir: &Path, state: &mut ViewState, reset_selection: bool) {
     let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
-    state.change_groups = collect_worktree_changes(&cwd);
+    let found = collect_worktree_changes(&socket_path(runtime_dir), &git_workspace(state), &cwd);
+    let error = found.as_ref().err().cloned();
+    state.change_groups = found.unwrap_or_default();
     let total = flatten_change_items(&state.change_groups).len();
     if reset_selection || total == 0 {
         state.overlay_selected = 0;
     } else if state.overlay_selected >= total {
         state.overlay_selected = total - 1;
     }
-    refresh_selected_diff(state);
+    refresh_selected_diff(runtime_dir, state);
+    if let Some(error) = error {
+        state.selected_diff_lines = vec![error];
+    }
 }
 
-fn move_overlay(state: &mut ViewState, down: bool, wrap: bool) {
+fn move_overlay(runtime_dir: &Path, state: &mut ViewState, down: bool, wrap: bool) {
     let len = state.overlay_len();
     if len == 0 {
         return;
@@ -3275,14 +3291,15 @@ fn move_overlay(state: &mut ViewState, down: bool, wrap: bool) {
         (false, _) => old.saturating_sub(1),
     };
     if old != state.overlay_selected && state.overlay == OverlayMode::Changes {
-        refresh_selected_diff(state);
+        refresh_selected_diff(runtime_dir, state);
     }
 }
 
-fn refresh_selected_diff(state: &mut ViewState) {
+fn refresh_selected_diff(runtime_dir: &Path, state: &mut ViewState) {
     let items = flatten_change_items(&state.change_groups);
     if let Some(item) = items.get(state.overlay_selected) {
-        state.selected_diff_lines = load_file_diff(item);
+        state.selected_diff_lines =
+            load_file_diff(&socket_path(runtime_dir), &git_workspace(state), item);
     } else {
         state.selected_diff_lines.clear();
     }

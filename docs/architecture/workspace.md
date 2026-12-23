@@ -22,10 +22,11 @@ The core is a Cargo workspace under `crates/`.
 
 ## Process ownership
 
-- The **holder** is the only process that owns a PTY and its children. The `local` crate also uses `libc` for peer credentials, Unix session IDs and private file opens. The `config` crate uses `libc` for no-follow, nonblocking file flags and the effective UID. PTY access stays inside `holder`.
+- The **holder** is the only process that owns a PTY and its children. The `local` crate also uses `libc` for peer credentials, Unix session IDs, private file opens and stopping the process group of a short-lived tool such as Git. The `config` crate uses `libc` for no-follow, nonblocking file flags and the effective UID. PTY access stays inside `holder`.
 - The **daemon** starts a holder as a separate process through an executable path and never links the `holder` crate, so a daemon restart does not end sessions.
 - The **`poimen` binary** (`cli`) links both `daemon` and `holder` solely to dispatch its `poimen daemon` and `poimen holder` subcommands from one executable; client subcommands (`start`, `list`, `inspect`, `attach`, `stop`) talk to the daemon and holder using `local` and `protocol`.
 - External clients can use the SDK for authenticated access.
+- The **daemon** runs Git for `git_open`, `git_status` and `git_diff`, so clients do not need the repository or Git themselves. Staging and committing from the TUI still run in its own process.
 
 ## Planned crates
 

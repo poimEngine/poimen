@@ -1,6 +1,8 @@
 //! Authenticated local resource control. The v1 session and holder APIs
 //! continue to use their existing negotiations and their own connections.
 use crate::watch::{Frame, Page};
+pub mod git;
+use git::{GitDiff, GitPage, GitPath, GitSection, GitStatus, GitWorktree};
 pub use poimen_domain::{
     lifecycle::{Dependency, Node, Plan},
     resource::Resource,
@@ -25,6 +27,9 @@ pub const CAPABILITIES: &[&str] = &[
     "work_ask",
     "work_question",
     "work_answer",
+    "git_open",
+    "git_status",
+    "git_diff",
 ];
 pub const MAX_WAIT_MS: u32 = 15_000;
 pub const MAX_DEADLINE_MS: u64 = 60_000;
@@ -139,6 +144,31 @@ pub enum Operation {
     ResolvePane {
         pane: String,
     },
+    /// List the worktrees around an absolute directory. A managed agent omits
+    /// `root` and gets only its own worktree.
+    GitOpen {
+        workspace: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        root: Option<GitPath>,
+    },
+    GitStatus {
+        workspace: String,
+        worktree: Uuid,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        page: Option<GitPage>,
+    },
+    /// `max_bytes` bounds the work, not only the reply.
+    GitDiff {
+        workspace: String,
+        worktree: Uuid,
+        path: GitPath,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        renamed_from: Option<GitPath>,
+        section: GitSection,
+        max_bytes: u32,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        page: Option<GitPage>,
+    },
 }
 
 impl Operation {
@@ -159,6 +189,9 @@ impl Operation {
             Self::WorkQuestion { .. } => "work_question",
             Self::WorkAnswer { .. } => "work_answer",
             Self::ResolvePane { .. } => crate::RESOLVE_PANE,
+            Self::GitOpen { .. } => "git_open",
+            Self::GitStatus { .. } => "git_status",
+            Self::GitDiff { .. } => "git_diff",
         }
     }
 }
@@ -213,6 +246,15 @@ pub enum Reply {
         tab: String,
         workspace: String,
         machine: String,
+    },
+    GitWorktrees {
+        worktrees: Vec<GitWorktree>,
+    },
+    GitStatus {
+        status: GitStatus,
+    },
+    GitDiff {
+        diff: GitDiff,
     },
     Error {
         code: String,

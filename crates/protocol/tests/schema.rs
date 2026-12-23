@@ -3,7 +3,7 @@
 
 use poimen_domain::resource::{Spec, Status};
 use poimen_protocol::{
-    v2::{self, Node, Operation, Plan, Reply, Request, Resource, Response, Selector, Uuid},
+    v2::{self, Node, Operation, Plan, Reply, Request, Resource, Response, Selector, Uuid, git},
     watch::{Change, Frame, Next, Page},
 };
 use serde_json::{Value, json};
@@ -228,6 +228,66 @@ fn examples() -> Vec<(Operation, Reply)> {
                 text: "Use release A".into(),
             },
             committed(8),
+        ),
+        (
+            Operation::GitOpen {
+                workspace: "w1".into(),
+                root: Some(git::GitPath::new(b"/work/project")),
+            },
+            Reply::GitWorktrees {
+                worktrees: vec![git::GitWorktree {
+                    worktree: uid(15),
+                    repository: "project".into(),
+                    path: git::GitPath::new(b"/work/project"),
+                }],
+            },
+        ),
+        (
+            Operation::GitStatus {
+                workspace: "w1".into(),
+                worktree: uid(15),
+                page: None,
+            },
+            Reply::GitStatus {
+                status: git::GitStatus {
+                    worktree: uid(15),
+                    branch: "main".into(),
+                    detached: false,
+                    version: "0".repeat(64),
+                    truncated: false,
+                    entries: vec![git::GitEntry {
+                        path: git::GitPath::new(b"src/lib.rs"),
+                        renamed_from: None,
+                        section: git::GitSection::Unstaged,
+                        letter: 'M',
+                        binary: false,
+                    }],
+                    next: None,
+                },
+            },
+        ),
+        (
+            Operation::GitDiff {
+                workspace: "w1".into(),
+                worktree: uid(15),
+                path: git::GitPath::new(b"src/lib.rs"),
+                renamed_from: None,
+                section: git::GitSection::Unstaged,
+                max_bytes: 65_536,
+                page: None,
+            },
+            Reply::GitDiff {
+                diff: git::GitDiff {
+                    worktree: uid(15),
+                    binary: false,
+                    truncated: true,
+                    data: git::GitDiff::encode(b"-old\n+new\n"),
+                    next: Some(git::GitPage {
+                        snapshot: uid(16),
+                        offset: 10,
+                    }),
+                },
+            },
         ),
     ]
 }

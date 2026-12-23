@@ -392,6 +392,7 @@ Pulsa `Ctrl-\` para entrar en navegación y `G` para abrir Git Changes. Seleccio
 
 - `[partial]` indica que la lista superó 4096 filas o 1 MiB de salida de Git en ese worktree. Consulta `git status --short --untracked-files=all` para ver el resto.
 - `[preview truncated]` indica una vista recortada. Poimen muestra hasta 64 KiB de entrada y hasta 180 líneas de archivos nuevos o 200 de un diff. Revisa `git diff` y `git diff --cached` antes de confirmar. El límite de la vista no limita lo que añades al índice con `s`.
+- La lista y el diff los lee el daemon, con un máximo de 15 segundos por consulta. Si Git no responde a tiempo, el modal lo indica y puedes repetir con `r`. Si pide reiniciar el daemon, el que está en marcha es de una versión anterior a la TUI.
 - Para un archivo sin seguimiento, Poimen examina los primeros 4 KiB al detectar binarios. La vista previa solo abre archivos regulares dentro del worktree, sin seguir enlaces simbólicos.
 
 ### Contrato de salida de la CLI JSON
@@ -656,6 +657,7 @@ chmod 600 ~/.config/poimen/config.toml ~/.config/poimen/init.lua 2>/dev/null || 
 | 2026-12-23 | Issue #238 (arranque desde la configuración) | Sección `[mesh]` (apagada por defecto, solo ámbito de usuario), `poimen mesh id` y arranque opcional del enlace entre equipos con iroh en binarios compilados con `--features iroh`. |
 | 2026-12-23 | Issue #157 (acceso de pares) | `poimen mesh grant`, `mesh grants` y `mesh revoke`: qué puede observar cada equipo remoto, por workspace y tipo de recurso, con efecto en su siguiente lectura. Solo el operador, nunca un agente. Conceder admite al equipo en vivo; retirar la última concesión cierra su conexión. |
 | 2026-12-23 | Issue #241 (red de equipos) | `poimen mesh create`, `invite`, `join`, `remove` y `members`: una red con una autoridad, invitaciones de un solo uso ligadas a un equipo y una lista firmada con época que los equipos se pasan entre sí. |
+| 2026-12-23 | Issue #331 (lectura de Git en el daemon) | La lista y el diff de Git Changes los lee el daemon, con límite de tiempo y sin seguir enlaces. Las teclas y la pantalla no cambian. `s`, `u` y `:commit` siguen ejecutándose desde la TUI. |
 
 ## Consultar la política de recursos
 
