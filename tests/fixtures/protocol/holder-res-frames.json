@@ -1,0 +1,9 @@
+{
+  "id": 14,
+  "type": "frames",
+  "first_seq": 7,
+  "next_seq": 9,
+  "pending_bytes": 40000,
+  "stall": "full",
+  "closed": false
+}

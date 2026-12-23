@@ -129,6 +129,28 @@ pub enum HolderRequestBody {
     Subscribe {
         from: Option<u64>,
     },
+    /// The next requests need the `frames` capability: a session without a terminal.
+    /// Up to `MAX_CHUNK_BYTES` of frame `seq` from `offset`. Waits for it to
+    /// arrive. Answers `frames` when it did not.
+    ReadFrame {
+        seq: u64,
+        offset: u64,
+        wait_ms: u32,
+    },
+    /// Every frame up to `seq` is stored elsewhere. Release their space.
+    ConfirmFrames {
+        seq: u64,
+    },
+    /// One line for the agent, without its newline, in consecutive parts on one
+    /// connection. Nothing is queued until `last`. `input_seq` works as in `write`.
+    WriteFrame {
+        input_seq: u64,
+        offset: u64,
+        #[serde(with = "bytes")]
+        data: Vec<u8>,
+        last: bool,
+    },
+    FrameStatus,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -172,6 +194,26 @@ pub enum HolderResponseBody {
         #[serde(with = "bytes")]
         data: Vec<u8>,
     },
+    Frame {
+        seq: u64,
+        kind: FrameKind,
+        /// Bytes that the agent sent in this frame.
+        size: u64,
+        offset: u64,
+        #[serde(with = "bytes")]
+        data: Vec<u8>,
+    },
+    /// Frames from `first_seq` to before `next_seq` are held.
+    Frames {
+        first_seq: u64,
+        next_seq: u64,
+        pending_bytes: u64,
+        /// Why the holder stopped reading from the agent.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        stall: Option<FrameStall>,
+        /// The agent will send no more frames.
+        closed: bool,
+    },
     /// The child ended. Sent after all of its output.
     Exited {
         exit: ExitInfo,
@@ -180,6 +222,25 @@ pub enum HolderResponseBody {
         code: ErrorCode,
         message: String,
     },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FrameKind {
+    Complete,
+    /// The agent's output ended before the newline.
+    Partial,
+    /// Over the limit. Only its size was kept.
+    TooLarge,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FrameStall {
+    /// Waiting for `confirm_frames`.
+    Full,
+    StorageFull,
+    StorageFailed,
 }
 
 /// Honest capability level of process-tree cleanup on the holder's host.
@@ -315,4 +376,8 @@ pub struct ScreenSnapshot {
 }
 
 pub const WAIT_REVISION: &str = "wait_revision";
+/// The session has no terminal. Its agent exchanges lines.
+pub const FRAMES: &str = "frames";
+/// Largest message to an agent, without its newline.
+pub const MAX_INPUT_FRAME_BYTES: usize = 1024 * 1024 - 1;
 pub const MAX_REVISION_WAIT_MS: u32 = 30_000;

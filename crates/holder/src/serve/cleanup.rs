@@ -89,6 +89,12 @@ pub(super) fn terminate(shared: &Shared) -> HolderResponseBody {
     if !stop.started() {
         // The normal reaper may have won the race during the linger period.
         if lock(&shared.state).exit.is_some() {
+            if shared.frames.is_some() {
+                // It only waits for its frames to be confirmed, maybe for days.
+                // Its PID may belong to someone else, so signal the cgroup alone.
+                shared.scope.retry_kill_cgroup();
+                return HolderResponseBody::Done;
+            }
             return super::error(
                 poimen_protocol::ErrorCode::InvalidState,
                 "child already exited",

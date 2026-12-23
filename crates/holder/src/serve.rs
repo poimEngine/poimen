@@ -1,11 +1,12 @@
 //! One holder serves one session over a Unix socket (see `docs/protocol/holder.md`).
 
 mod cleanup;
+mod frames;
 mod identity;
 mod input;
 mod subscription;
 use crate::process_scope::{ProcessScope, ScopeMode};
-use crate::pty::{Pty, Size};
+use crate::pty::{Input, Pty, Readiness, Size};
 use poimen_domain::session::SessionId;
 use poimen_domain::topology::PaneContext;
 use poimen_protocol::holder::*;
@@ -15,6 +16,7 @@ use poimen_protocol::{
 use poimen_vt::{Color as VtColor, Screen as VtScreen};
 use std::collections::BTreeMap;
 use std::io::{self, Read};
+use std::os::fd::AsFd;
 use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -74,14 +76,18 @@ impl State {
     fn append(&mut self, data: &[u8]) {
         self.history.touch();
         self.screen.feed(data);
+        self.keep(data);
+        for subscriber in &self.subscribers {
+            subscriber.push(data);
+        }
+    }
+
+    fn keep(&mut self, data: &[u8]) {
         self.ring.extend_from_slice(data);
         if self.ring.len() > RING_BYTES {
             let drop = self.ring.len() - RING_BYTES;
             self.ring.drain(..drop);
             self.ring_start += drop as u64;
-        }
-        for subscriber in &self.subscribers {
-            subscriber.push(data);
         }
     }
 }
@@ -92,6 +98,8 @@ struct Shared {
     identity: identity::Identity,
     state: Mutex<State>,
     pty: Mutex<Pty>,
+    /// Present when the session has no terminal.
+    frames: Option<frames::Frames>,
     input: input::Ingress,
     scope: ProcessScope,
     session: SessionId,
@@ -178,12 +186,48 @@ pub fn serve_with_history(
     cfg: Config,
     store: Option<Box<dyn poimen_local::history::HistoryStore>>,
 ) -> io::Result<()> {
-    serve_with_publisher(cfg, store, write_meta)
+    serve_with_publisher(cfg, store, None, write_meta)
+}
+
+/// Run an agent on pipes instead of a PTY and keep what it sends in `journal`,
+/// a private directory outside the runtime directory, which is often in memory.
+pub fn serve_frames(cfg: Config, journal: &std::path::Path) -> io::Result<()> {
+    serve_with_publisher(cfg, None, Some(journal), write_meta)
+}
+
+/// Read until the end, a shutdown or, once `ended`, until nothing is left.
+fn pump(
+    shared: &Shared,
+    mut reader: impl Read,
+    readiness: &Readiness,
+    ended: impl Fn() -> bool,
+    mut sink: impl FnMut(&[u8]),
+) {
+    let mut buf = [0u8; 8192];
+    loop {
+        // Look first: output written just before the exit is then still read.
+        let last = ended();
+        match reader.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => sink(&buf[..n]),
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                if last
+                    || shared.shutdown.load(Ordering::Acquire)
+                    || readiness.wait(libc::POLLIN).is_err()
+                {
+                    break;
+                }
+            }
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(_) => break,
+        }
+    }
 }
 
 fn serve_with_publisher(
     cfg: Config,
     store: Option<Box<dyn poimen_local::history::HistoryStore>>,
+    journal: Option<&std::path::Path>,
     publish: impl FnOnce(&mut poimen_local::RuntimeFile, &Config, u32) -> io::Result<()>,
 ) -> io::Result<()> {
     if fit_geometry(cfg.size.rows, cfg.size.cols) != (cfg.size.rows, cfg.size.cols) {
@@ -215,14 +259,40 @@ fn serve_with_publisher(
         let _ = libc::prctl(libc::PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0);
     }
 
-    let (pty, mut reader, input) = Pty::spawn_with_context_and_env(
-        &cfg.program,
-        &cfg.args,
-        cfg.cwd.as_deref(),
-        cfg.size,
-        cfg.context.as_ref(),
-        &cfg.extra_env,
-    )?;
+    let frames = journal.map(frames::Frames::create).transpose()?;
+    // Reader, writer and, without a terminal, the agent's own log.
+    let (pty, reader, input, log): (Pty, Box<dyn Read + Send>, Input, _) = if frames.is_some() {
+        let (pty, pipes) = Pty::spawn_piped(
+            &cfg.program,
+            &cfg.args,
+            cfg.cwd.as_deref(),
+            cfg.context.as_ref(),
+            &cfg.extra_env,
+        )?;
+        let ready = (|| {
+            Ok::<_, io::Error>((
+                Readiness::of(pipes.stdout.as_fd())?,
+                Readiness::of(pipes.stdin.as_fd())?,
+                Readiness::of(pipes.stderr.as_fd())?,
+            ))
+        })();
+        (
+            pty,
+            Box::new(pipes.stdout),
+            Box::new(pipes.stdin),
+            Some((pipes.stderr, ready)),
+        )
+    } else {
+        let (pty, reader, input) = Pty::spawn_with_context_and_env(
+            &cfg.program,
+            &cfg.args,
+            cfg.cwd.as_deref(),
+            cfg.size,
+            cfg.context.as_ref(),
+            &cfg.extra_env,
+        )?;
+        (pty, reader, input, None)
+    };
     let child_pid = pty.pid();
     let scope = ProcessScope::attach(cfg.session, child_pid, ScopeMode::Auto);
 
@@ -241,6 +311,7 @@ fn serve_with_publisher(
             subscribers: Vec::new(),
         }),
         pty: Mutex::new(pty),
+        frames,
         input: input::Ingress::default(),
         scope,
         session: cfg.session,
@@ -254,38 +325,57 @@ fn serve_with_publisher(
     // Until the listener is serving, this function owns rollback of the
     // freshly attached scope. A late daemon probe timeout is a different case.
     let abort = |error| rollback_start(&shared, error);
-    let readiness = lock(&shared.pty).nonblocking();
-    let readiness = Arc::new(readiness.map_err(abort)?);
-    let writer = input::start(shared.clone(), input, readiness.clone()).map_err(abort)?;
+    let (readable, writable, log) = match log {
+        Some((stderr, ready)) => {
+            let (stdout, stdin, log) = ready.map_err(abort)?;
+            (Arc::new(stdout), Arc::new(stdin), Some((stderr, log)))
+        }
+        None => {
+            let both = Arc::new(lock(&shared.pty).nonblocking().map_err(abort)?);
+            (both.clone(), both, None)
+        }
+    };
+    let writer = input::start(shared.clone(), input, writable).map_err(abort)?;
     // Drain the PTY into the ring no matter who is listening, so a slow client never blocks the child.
     let (eof_tx, eof_rx) = mpsc::channel::<()>();
     let s = shared.clone();
     thread::Builder::new()
         .spawn(move || {
-            let mut buf = [0u8; 8192];
-            loop {
-                match reader.read(&mut buf) {
-                    Ok(0) => break,
-                    Ok(n) => {
+            let ended = || lock(&s.state).exit.is_some();
+            match &s.frames {
+                Some(frames) => {
+                    pump(&s, reader, &readable, ended, |data| frames.append(&s, data));
+                    frames.close();
+                }
+                None => pump(
+                    &s,
+                    reader,
+                    &readable,
+                    || false,
+                    |data| {
                         let mut state = lock(&s.state);
-                        state.append(&buf[..n]);
+                        state.append(data);
                         state.output_revision += 1;
                         s.output_changed.notify_all();
-                    }
-                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
-                        if s.shutdown.load(Ordering::Acquire)
-                            || readiness.wait(libc::POLLIN).is_err()
-                        {
-                            break;
-                        }
-                    }
-                    Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
-                    Err(_) => break,
-                }
+                    },
+                ),
             }
             let _ = eof_tx.send(());
         })
         .map_err(abort)?;
+
+    // Its last bytes are available as a snapshot. It is never read as frames.
+    if let Some((stderr, readiness)) = log {
+        let s = shared.clone();
+        thread::Builder::new()
+            .spawn(move || {
+                let ended = || lock(&s.state).exit.is_some();
+                pump(&s, stderr, &readiness, ended, |data| {
+                    lock(&s.state).keep(data)
+                });
+            })
+            .map_err(abort)?;
+    }
 
     publish(&mut metadata, &cfg, child_pid).map_err(abort)?;
     let s = shared.clone();
@@ -330,6 +420,9 @@ fn serve_with_publisher(
                 record_exit(&shared, exit_info(e));
                 ended_at = Some(Instant::now());
             }
+        } else if shared.frames.as_ref().is_some_and(|f| !f.drained()) {
+            // The daemon may be down. Only this process has the last frames.
+            ended_at = Some(Instant::now());
         } else if ended_at.is_some_and(|t| t.elapsed() >= cfg.linger) {
             break;
         }
@@ -394,6 +487,7 @@ fn handle(shared: Arc<Shared>, conn: UnixStream) {
     let w = Arc::new(Mutex::new(conn));
     let mut subscription = None;
     let mut greeted = false;
+    let mut draft = frames::Draft::default();
     loop {
         let envelope: poimen_local::Envelope<HolderRequest> = match read_frame(&mut r) {
             Ok(r) => r,
@@ -455,7 +549,48 @@ fn handle(shared: Arc<Shared>, conn: UnixStream) {
                     "PTY child cannot act as holder owner",
                 )
             }
+            HolderRequestBody::ReadFrame { .. }
+            | HolderRequestBody::ConfirmFrames { .. }
+            | HolderRequestBody::WriteFrame { .. }
+            | HolderRequestBody::FrameStatus
+            | HolderRequestBody::Snapshot
+                if confined
+                    && (shared.frames.is_some()
+                        || !matches!(req.body, HolderRequestBody::Snapshot)) =>
+            {
+                error(
+                    ErrorCode::PermissionDenied,
+                    "a managed process cannot read or answer an agent's messages",
+                )
+            }
+            HolderRequestBody::Write { .. }
+            | HolderRequestBody::TerminalReply { .. }
+            | HolderRequestBody::GrantAccess { .. }
+            | HolderRequestBody::Resize { .. }
+            | HolderRequestBody::Screen
+            | HolderRequestBody::Subscribe { .. }
+            | HolderRequestBody::ReclaimHistory { .. }
+            | HolderRequestBody::RestoreHistory
+                if shared.frames.is_some() =>
+            {
+                error(ErrorCode::InvalidState, "the session has no terminal")
+            }
             HolderRequestBody::Status => status(&shared),
+            HolderRequestBody::FrameStatus => with_frames(&shared, |f| f.status()),
+            HolderRequestBody::ConfirmFrames { seq } => with_frames(&shared, |f| f.confirm(seq)),
+            HolderRequestBody::ReadFrame {
+                seq,
+                offset,
+                wait_ms,
+            } => with_frames(&shared, |f| f.read(&r, seq, offset, wait_ms)),
+            HolderRequestBody::WriteFrame {
+                input_seq,
+                offset,
+                data,
+                last,
+            } => with_frames(&shared, |_| {
+                draft.add(&shared, input_seq, offset, data, last)
+            }),
             HolderRequestBody::ReclaimHistory {
                 generation,
                 revision,
@@ -552,9 +687,29 @@ fn handle(shared: Arc<Shared>, conn: UnixStream) {
                 continue;
             }
         };
-        if reply(&w, id, body).is_err() {
+        let sent = match body {
+            HolderResponseBody::HelloOk { .. } if shared.frames.is_some() => write_frame(
+                &mut *lock(&w),
+                &poimen_protocol::HelloResponse {
+                    capabilities: vec![WAIT_REVISION.into(), FRAMES.into()],
+                    response: HolderResponse { id, body },
+                },
+            ),
+            body => reply(&w, id, body),
+        };
+        if sent.is_err() {
             return;
         }
+    }
+}
+
+fn with_frames(
+    shared: &Shared,
+    act: impl FnOnce(&frames::Frames) -> HolderResponseBody,
+) -> HolderResponseBody {
+    match &shared.frames {
+        Some(frames) => act(frames),
+        None => error(ErrorCode::InvalidState, "the session has a terminal"),
     }
 }
 
@@ -674,6 +829,7 @@ fn build_screen_response(shared: &Shared, id: u64) -> HolderResponseBody {
 fn status(shared: &Shared) -> HolderResponseBody {
     let size = match lock(&shared.pty).size() {
         Ok(s) => s,
+        Err(_) if shared.frames.is_some() => Size { rows: 0, cols: 0 },
         Err(e) => return error(ErrorCode::Internal, e.to_string()),
     };
     let (output_offset, last_input_seq, exit, scrollback_bytes, history) = {
@@ -691,7 +847,8 @@ fn status(shared: &Shared) -> HolderResponseBody {
     let tel = shared.scope.telemetry(scrollback_bytes);
     HolderResponseBody::Status {
         status: HolderStatus {
-            history: Some(Box::new(history)),
+            // Without it no policy tries to compact a terminal that is not there.
+            history: shared.frames.is_none().then(|| Box::new(history)),
             child_pid: shared.child_pid,
             rows: size.rows,
             cols: size.cols,
@@ -726,7 +883,7 @@ fn metadata_collision_after_spawn_reaps_the_child_and_preserves_the_new_file() {
     };
     let mut child = None;
     let path = dir.join("meta.json");
-    let result = serve_with_publisher(cfg, None, |file, cfg, pid| {
+    let result = serve_with_publisher(cfg, None, None, |file, cfg, pid| {
         child = Some(pid);
         fs::write(&path, "other")?;
         write_meta(file, cfg, pid)
