@@ -888,6 +888,149 @@
             "request_id"
           ],
           "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "description": "Name an absolute directory, inside a repository or not. A managed agent\nomits `root` and gets its own worktree.",
+          "properties": {
+            "method": {
+              "const": "files_open",
+              "type": "string"
+            },
+            "root": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/GitPath"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "workspace": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "method",
+            "workspace"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "description": "One directory. Without `path`, the root.",
+          "properties": {
+            "method": {
+              "const": "files_list",
+              "type": "string"
+            },
+            "page": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/GitPage"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "path": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/GitPath"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "root": {
+              "format": "uuid",
+              "type": "string"
+            },
+            "workspace": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "method",
+            "workspace",
+            "root"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "method": {
+              "const": "files_find",
+              "type": "string"
+            },
+            "page": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/GitPage"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "query": {
+              "type": "string"
+            },
+            "root": {
+              "format": "uuid",
+              "type": "string"
+            },
+            "workspace": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "method",
+            "workspace",
+            "root",
+            "query"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "method": {
+              "const": "files_read",
+              "type": "string"
+            },
+            "page": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/GitPage"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "path": {
+              "$ref": "#/$defs/GitPath"
+            },
+            "root": {
+              "format": "uuid",
+              "type": "string"
+            },
+            "workspace": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "method",
+            "workspace",
+            "root",
+            "path"
+          ],
+          "type": "object"
         }
       ]
     },

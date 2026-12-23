@@ -1,133 +1,19 @@
 //! Git through the real daemon: who may ask, for which path, and what happens
 //! when Git hangs, the caller leaves or two of them write at once.
-use poimen_sdk::{ControlClient, ControlError, control::*, git};
+use poimen_sdk::{ControlClient, ControlError, control::*, files, git};
 use std::{
     ffi::OsStr,
     fs,
     os::unix::ffi::OsStrExt,
     os::unix::fs::{PermissionsExt, symlink},
     path::{Path, PathBuf},
-    process::{Child, Command, Stdio},
+    process::{Command, Stdio},
     thread,
     time::{Duration, Instant},
 };
 
-const BIN: &str = env!("CARGO_BIN_EXE_poimen");
-
-fn soon(ms: u64) -> Instant {
-    Instant::now() + Duration::from_millis(ms)
-}
-fn until(what: &str, mut done: impl FnMut() -> bool) {
-    let end = soon(8000);
-    while !done() {
-        assert!(Instant::now() < end, "{what}");
-        thread::sleep(Duration::from_millis(10));
-    }
-}
-fn raw(path: &Path) -> git::GitPath {
-    git::GitPath::new(path.as_os_str().as_bytes())
-}
-fn code<T: std::fmt::Debug>(result: Result<T, ControlError>) -> String {
-    match result.unwrap_err() {
-        ControlError::Rejected { code, .. } => code,
-        other => other.to_string(),
-    }
-}
-
-struct Lab {
-    root: PathBuf,
-    repo: PathBuf,
-    child: Child,
-}
-impl Lab {
-    fn command(root: &Path) -> Command {
-        let mut cmd = Command::new(BIN);
-        cmd.env_clear()
-            .env("PATH", "/usr/bin:/bin")
-            .env("HOME", root)
-            .env("XDG_STATE_HOME", root.join("state"))
-            .current_dir(root.join("repo"))
-            .arg("--runtime-dir")
-            .arg(root.join("run"));
-        cmd
-    }
-    fn daemon(root: &Path) -> Child {
-        Self::command(root)
-            .arg("daemon")
-            // A commit must not inherit the identity of whoever started us.
-            .env("GIT_AUTHOR_NAME", "Daemon Owner")
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .unwrap()
-    }
-    fn start() -> Self {
-        let root = std::env::temp_dir().join(format!("git-v2-{}", Uuid::now_v7()));
-        let repo = root.join("repo");
-        fs::create_dir_all(&repo).unwrap();
-        let root = root.canonicalize().unwrap();
-        let repo = root.join("repo");
-        let child = Self::daemon(&root);
-        let lab = Self { root, repo, child };
-        lab.git(&["init", "-q", "-b", "main"]);
-        lab.git(&["config", "user.email", "test@example.com"]);
-        lab.git(&["config", "user.name", "Test"]);
-        fs::write(lab.repo.join("tracked"), "one\n").unwrap();
-        lab.git(&["add", "tracked"]);
-        lab.git(&["commit", "-qm", "first"]);
-        until("daemon did not start", || {
-            ControlClient::connect_until(&lab.socket(), soon(500)).is_ok()
-        });
-        lab.cli(&["workspace", "new"]);
-        lab
-    }
-    fn cli(&self, args: &[&str]) {
-        let out = Self::command(&self.root).args(args).output().unwrap();
-        assert!(out.status.success(), "{out:?}");
-    }
-    fn git(&self, args: &[&str]) {
-        let out = Command::new("git")
-            .current_dir(&self.repo)
-            .args(args)
-            .output()
-            .unwrap();
-        assert!(out.status.success(), "{out:?}");
-    }
-    fn socket(&self) -> PathBuf {
-        self.root.join("run/daemon.sock")
-    }
-    fn ask(&self, args: &[&str]) -> String {
-        let out = Command::new("git")
-            .current_dir(&self.repo)
-            .args(args)
-            .output()
-            .unwrap();
-        String::from_utf8(out.stdout).unwrap().trim().to_owned()
-    }
-    fn hook(&self, name: &str, body: &str) {
-        let path = self.repo.join(".git/hooks").join(name);
-        fs::create_dir_all(path.parent().unwrap()).unwrap();
-        fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
-        fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
-    }
-    fn client(&self) -> ControlClient {
-        ControlClient::connect_until(&self.socket(), soon(5000)).unwrap()
-    }
-    fn open(&self, client: &mut ControlClient) -> Vec<git::GitWorktree> {
-        git::open(client, "w1", Some(raw(&self.repo)), soon(5000)).unwrap()
-    }
-}
-impl Drop for Lab {
-    fn drop(&mut self) {
-        for session in ["s1", "s2"] {
-            let _ = Self::command(&self.root).args(["stop", session]).output();
-        }
-        let _ = self.child.kill();
-        let _ = self.child.wait();
-        let _ = fs::remove_dir_all(&self.root);
-    }
-}
+mod lab;
+use lab::*;
 
 fn entry(path: &[u8], section: git::GitSection) -> git::GitEntry {
     git::GitEntry {
@@ -366,6 +252,25 @@ fn an_agent_reads_its_own_worktree_and_a_plain_panel_reads_none() {
             }
             error => note(code(error)),
         }
+        note(code(files::open(
+            &mut c,
+            "w1",
+            Some(raw(&root)),
+            soon(5000),
+        )));
+        match files::open(&mut c, "w1", None, soon(5000)) {
+            Ok(own) => {
+                let mut read = |name: &str| {
+                    let path = git::GitPath::new(name.as_bytes());
+                    match files::read(&mut c, "w1", own, &path, soon(5000)) {
+                        Ok((bytes, _)) => String::from_utf8(bytes).unwrap().trim().to_owned(),
+                        error => code(error),
+                    }
+                };
+                note(format!("{} {}", read("tracked"), read(".env")));
+            }
+            error => note(code(error)),
+        }
         let name = std::env::var("POIMEN_GIT_OUT").unwrap();
         fs::write(root.join("temp"), out).unwrap();
         fs::rename(root.join("temp"), root.join(name)).unwrap();
@@ -375,6 +280,8 @@ fn an_agent_reads_its_own_worktree_and_a_plain_panel_reads_none() {
     }
     let lab = Lab::start();
     lab.cli(&["workspace", "new"]);
+    fs::write(lab.repo.join(".gitignore"), ".env\n").unwrap();
+    fs::write(lab.repo.join(".env"), "TOKEN=1").unwrap();
     let linked = lab.root.join("other");
     lab.git(&[
         "worktree",
@@ -421,11 +328,11 @@ fn an_agent_reads_its_own_worktree_and_a_plain_panel_reads_none() {
     };
     assert_eq!(
         read("panel"),
-        "forbidden\nnot_found\nforbidden\nfalse\nforbidden\n"
+        "forbidden\nnot_found\nforbidden\nfalse\nforbidden\nforbidden\nforbidden\n"
     );
     assert_eq!(
         read("agent"),
-        "forbidden\nnot_found\nforbidden\nfalse\n1 main\n"
+        "forbidden\nnot_found\nforbidden\nfalse\n1 main\nforbidden\none forbidden\n"
     );
 }
 

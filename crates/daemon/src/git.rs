@@ -1,7 +1,7 @@
 //! Git reads for local clients. A caller opens a directory once and then names
 //! worktrees by an ID bound to that caller, so later requests carry no root.
 //! IDs live in memory: after a restart the client opens the directory again.
-use poimen_local::command::run_piped;
+use poimen_local::command::{run_fed, run_piped};
 use poimen_protocol::v2::git::{GitEntry, GitPath, GitSection, GitWorktree};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
@@ -17,7 +17,9 @@ use std::sync::{Condvar, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 use uuid::Uuid;
 
+mod files;
 mod writes;
+pub(crate) use files::{Content, Found, Listing};
 pub(crate) use writes::{Changed, Commit};
 
 const BINARY_BYTES: usize = 4096;
@@ -223,17 +225,19 @@ impl Call<'_> {
 
     /// `Ok(false)` when Git ran and reported a failure.
     fn run(&self, command: &mut Command, sink: &mut dyn FnMut(&[u8]) -> bool) -> Outcome<bool> {
-        self.run_with(command, false, sink)
+        self.run_with(command, None, false, sink)
     }
 
     fn run_with(
         &self,
         command: &mut Command,
+        input: Option<Vec<u8>>,
         errors: bool,
         sink: &mut dyn FnMut(&[u8]) -> bool,
     ) -> Outcome<bool> {
         let _slot = self.slot()?;
-        run_piped(command, errors, self.until, &mut || self.gone(), sink)
+        let mut gone = || self.gone();
+        run_fed(command, input, errors, self.until, &mut gone, sink)
             .map(|f| f.success || f.stopped)
             .map_err(|e| match e.kind() {
                 io::ErrorKind::TimedOut => "deadline_expired",

@@ -1,7 +1,9 @@
 //! Authenticated local resource control. The v1 session and holder APIs
 //! continue to use their existing negotiations and their own connections.
 use crate::watch::{Frame, Page};
+pub mod files;
 pub mod git;
+use files::{FileContent, FileList, FileMatches};
 use git::{GitCommitState, GitDiff, GitPage, GitPath, GitSection, GitStatus, GitWorktree};
 pub use poimen_domain::{
     lifecycle::{Dependency, Node, Plan},
@@ -35,6 +37,10 @@ pub const CAPABILITIES: &[&str] = &[
     "git_commit",
     "git_commit_status",
     "git_commit_cancel",
+    "files_open",
+    "files_list",
+    "files_find",
+    "files_read",
 ];
 pub const MAX_WAIT_MS: u32 = 15_000;
 pub const MAX_DEADLINE_MS: u64 = 60_000;
@@ -210,6 +216,36 @@ pub enum Operation {
         workspace: String,
         request_id: Uuid,
     },
+    /// Name an absolute directory, inside a repository or not. A managed agent
+    /// omits `root` and gets its own worktree.
+    FilesOpen {
+        workspace: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        root: Option<GitPath>,
+    },
+    /// One directory. Without `path`, the root.
+    FilesList {
+        workspace: String,
+        root: Uuid,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        path: Option<GitPath>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        page: Option<GitPage>,
+    },
+    FilesFind {
+        workspace: String,
+        root: Uuid,
+        query: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        page: Option<GitPage>,
+    },
+    FilesRead {
+        workspace: String,
+        root: Uuid,
+        path: GitPath,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        page: Option<GitPage>,
+    },
 }
 
 impl Operation {
@@ -238,6 +274,10 @@ impl Operation {
             Self::GitCommit { .. } => "git_commit",
             Self::GitCommitStatus { .. } => "git_commit_status",
             Self::GitCommitCancel { .. } => "git_commit_cancel",
+            Self::FilesOpen { .. } => "files_open",
+            Self::FilesList { .. } => "files_list",
+            Self::FilesFind { .. } => "files_find",
+            Self::FilesRead { .. } => "files_read",
         }
     }
 }
@@ -309,6 +349,18 @@ pub enum Reply {
     },
     GitCommit {
         commit: GitCommitState,
+    },
+    FilesRoot {
+        root: Uuid,
+    },
+    FilesList {
+        files: FileList,
+    },
+    FilesFound {
+        matches: FileMatches,
+    },
+    FilesContent {
+        content: FileContent,
     },
     Error {
         code: String,

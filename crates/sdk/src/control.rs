@@ -228,6 +228,12 @@ fn matches_request(op: &Operation, reply: &Reply) -> bool {
             | Operation::GitCommitCancel { request_id, .. },
             Reply::GitCommit { commit },
         ) => *request_id == commit.request_id,
+        (Operation::FilesOpen { .. }, Reply::FilesRoot { .. }) => true,
+        (Operation::FilesList { root, .. }, Reply::FilesList { files }) => *root == files.root,
+        (Operation::FilesFind { root, .. }, Reply::FilesFound { matches }) => *root == matches.root,
+        (Operation::FilesRead { root, .. }, Reply::FilesContent { content }) => {
+            *root == content.root
+        }
         _ => false,
     }
 }

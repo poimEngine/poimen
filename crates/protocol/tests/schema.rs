@@ -3,7 +3,9 @@
 
 use poimen_domain::resource::{Spec, Status};
 use poimen_protocol::{
-    v2::{self, Node, Operation, Plan, Reply, Request, Resource, Response, Selector, Uuid, git},
+    v2::{
+        self, Node, Operation, Plan, Reply, Request, Resource, Response, Selector, Uuid, files, git,
+    },
     watch::{Change, Frame, Next, Page},
 };
 use serde_json::{Value, json};
@@ -340,6 +342,72 @@ fn examples() -> Vec<(Operation, Reply)> {
                 request_id: uid(17),
             },
             git_commit(git::GitCommitPhase::Cancelled, None),
+        ),
+        (
+            Operation::FilesOpen {
+                workspace: "w1".into(),
+                root: Some(git::GitPath::new(b"/work/project")),
+            },
+            Reply::FilesRoot { root: uid(18) },
+        ),
+        (
+            Operation::FilesList {
+                workspace: "w1".into(),
+                root: uid(18),
+                path: Some(git::GitPath::new(b"src")),
+                page: None,
+            },
+            Reply::FilesList {
+                files: files::FileList {
+                    root: uid(18),
+                    entries: vec![files::FileEntry {
+                        name: git::GitPath::new(b"lib.rs"),
+                        kind: files::FileKind::File,
+                        size: 12,
+                        ignored: false,
+                    }],
+                    ignored_known: true,
+                    truncated: false,
+                    next: None,
+                },
+            },
+        ),
+        (
+            Operation::FilesFind {
+                workspace: "w1".into(),
+                root: uid(18),
+                query: "lib".into(),
+                page: None,
+            },
+            Reply::FilesFound {
+                matches: files::FileMatches {
+                    root: uid(18),
+                    paths: vec![git::GitPath::new(b"src/lib.rs")],
+                    truncated: false,
+                    next: None,
+                },
+            },
+        ),
+        (
+            Operation::FilesRead {
+                workspace: "w1".into(),
+                root: uid(18),
+                path: git::GitPath::new(b"src/lib.rs"),
+                page: None,
+            },
+            Reply::FilesContent {
+                content: files::FileContent {
+                    root: uid(18),
+                    size: 13,
+                    version: Some(
+                        "536e506bb90914c243a12b397b9a998f85ae2cbd9ba02dfd03a9e155ca5ca0f4".into(),
+                    ),
+                    binary: false,
+                    truncated: false,
+                    data: files::FileContent::encode(b"fn main() {}\n"),
+                    next: None,
+                },
+            },
         ),
     ]
 }
