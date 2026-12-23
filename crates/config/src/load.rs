@@ -12,7 +12,7 @@ use std::path::{Path, PathBuf};
 /// Configuration files are small; anything bigger is a mistake or an attack.
 pub(crate) const MAX_FILE_BYTES: u64 = 64 * 1024;
 
-fn err(path: &Path, message: impl Into<String>) -> ConfigError {
+pub(crate) fn err(path: &Path, message: impl Into<String>) -> ConfigError {
     ConfigError {
         file: path.display().to_string(),
         key: None,
@@ -120,21 +120,17 @@ pub fn write_default_user_lua(root: &Path, force: bool) -> Result<PathBuf, Confi
     write_template(user_lua_file(root), default_lua_template(), force)
 }
 
-fn not_found(e: &std::io::Error) -> bool {
+pub(crate) fn not_found(e: &std::io::Error) -> bool {
     matches!(e.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory)
 }
 
-/// Read optional user TOML and optional user `init.lua`, both enforcing strict private ownership.
-#[allow(clippy::type_complexity)]
-pub(crate) fn read_user_files(
-    root: &Path,
-    euid: u32,
-) -> Result<(Option<(String, String)>, Option<(String, String)>), ConfigError> {
+/// `<root>/poimen` once it is known to be safe, or `None` when it does not exist.
+pub(crate) fn user_dir(root: &Path, euid: u32) -> Result<Option<PathBuf>, ConfigError> {
     // The configuration root is chosen by the user and may be a symlink. Its mode is not checked: on systems
     // with user-private groups a plain `mkdir` yields 775 and that is normal. It must be ours.
     let meta = match fs::metadata(root) {
         Ok(m) => m,
-        Err(e) if not_found(&e) => return Ok((None, None)),
+        Err(e) if not_found(&e) => return Ok(None),
         Err(e) => return Err(err(root, e.to_string())),
     };
     if !meta.is_dir() || meta.uid() != euid {
@@ -147,9 +143,20 @@ pub(crate) fn read_user_files(
     // Below the root, everything that can define an executable or execute Lua must be ours and closed to group and others.
     let dir = root.join("poimen");
     match fs::symlink_metadata(&dir) {
-        Ok(m) => check_private(&dir, &m, true, euid)?,
-        Err(e) if not_found(&e) => return Ok((None, None)),
-        Err(e) => return Err(err(&dir, e.to_string())),
+        Ok(m) => check_private(&dir, &m, true, euid).map(|()| Some(dir)),
+        Err(e) if not_found(&e) => Ok(None),
+        Err(e) => Err(err(&dir, e.to_string())),
+    }
+}
+
+/// Read optional user TOML and optional user `init.lua`, both enforcing strict private ownership.
+#[allow(clippy::type_complexity)]
+pub(crate) fn read_user_files(
+    root: &Path,
+    euid: u32,
+) -> Result<(Option<(String, String)>, Option<(String, String)>), ConfigError> {
+    if user_dir(root, euid)?.is_none() {
+        return Ok((None, None));
     }
 
     let toml_file = user_file(root);
@@ -181,7 +188,12 @@ pub(crate) fn read_user_files(
     Ok((toml, lua))
 }
 
-fn check_private(path: &Path, m: &fs::Metadata, dir: bool, euid: u32) -> Result<(), ConfigError> {
+pub(crate) fn check_private(
+    path: &Path,
+    m: &fs::Metadata,
+    dir: bool,
+    euid: u32,
+) -> Result<(), ConfigError> {
     let kind = if dir { "directory" } else { "regular file" };
     if m.file_type().is_symlink() || m.is_dir() != dir || (!dir && !m.is_file()) {
         return Err(err(
@@ -238,7 +250,7 @@ pub(crate) fn read_limited(path: &Path, limit: u64, owner: Option<u32>) -> io::R
     Ok(text)
 }
 
-fn read_text(path: &Path, owner: Option<u32>) -> Result<String, ConfigError> {
+pub(crate) fn read_text(path: &Path, owner: Option<u32>) -> Result<String, ConfigError> {
     read_limited(path, MAX_FILE_BYTES, owner).map_err(|e| err(path, e.to_string()))
 }
 

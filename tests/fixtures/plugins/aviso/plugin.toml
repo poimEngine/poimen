@@ -1,0 +1,5 @@
+id = "aviso"
+version = "1.0.0"
+api = 1
+entry = "main.lua"
+permissions = ["sessions.read", "ui.notify"]

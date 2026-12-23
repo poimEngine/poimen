@@ -6,10 +6,10 @@ Poimen loads four layers in order. Built-in defaults come first, followed by use
 | --- | --- | --- |
 | Defaults | built in | everything |
 | User | `$XDG_CONFIG_HOME/poimen/config.toml`, or `~/.config/poimen/config.toml` when `XDG_CONFIG_HOME` is unset or not absolute | everything, including `shell_profiles`, `tui`, `theme` and `keymap` |
-| User Lua | `<root>/poimen/init.lua` | dynamic user-only overrides (`poimen.setup({ ... })` or returned table) on top of `config.toml` |
+| User Lua | `<root>/poimen/init.lua` | dynamic user-only overrides (`poimen.setup({ ... })` or returned table) on top of `config.toml`, except `plugins` |
 | Project | `<workspace>/.poimen/config.toml` | `session.default_shell_profile`, `agents.default_provider`, lower values for `session.max_concurrent`, `terminal.scrollback_lines` and `terminal.max_paste_bytes`, scoped role and skill settings, and new pattern names |
 
-A project file can tighten a limit but not raise it above the user value (or the built-in default when the user sets none). It cannot define shell profiles, cannot execute Lua, and cannot override `tui`, `theme` or `keymap`: executables, scripts, UI presentation and keybindings are trusted at user scope only, and a project may only select a profile the user already approved. Anything else is rejected with the file, the key and the reason.
+A project file can tighten a limit but not raise it above the user value (or the built-in default when the user sets none). It cannot define shell profiles, cannot execute Lua, cannot configure `plugins`, and cannot override `tui`, `theme` or `keymap`: executables, scripts, UI presentation and keybindings are trusted at user scope only, and a project may only select a profile the user already approved. Anything else is rejected with the file, the key and the reason.
 
 `resolve` returns the final values and, for each key, the source that won (`Default`, `User(file)` or `Project(file)`). `shell_profiles` records the last user file that contributed profiles.
 

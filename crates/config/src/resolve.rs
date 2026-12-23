@@ -19,7 +19,7 @@ pub struct Resolved {
     pub sources: BTreeMap<&'static str, Source>,
 }
 
-const KEYS: [&str; 16] = [
+const KEYS: [&str; 17] = [
     "validation",
     "session.default_shell_profile",
     "session.max_concurrent",
@@ -36,6 +36,7 @@ const KEYS: [&str; 16] = [
     "roles",
     "skills",
     "mesh",
+    "plugins",
 ];
 
 fn set_keys(p: &Partial) -> Vec<&'static str> {
@@ -56,6 +57,7 @@ fn set_keys(p: &Partial) -> Vec<&'static str> {
         !p.roles.is_empty(),
         p.skills.is_set(),
         p.mesh.is_set(),
+        !p.plugins.is_empty(),
     ];
     KEYS.iter()
         .zip(flags)
@@ -165,6 +167,13 @@ pub fn resolve_with_lua(
             return Err(err(
                 "mesh",
                 "project files cannot configure the network link; it is trusted at user scope only"
+                    .into(),
+            ));
+        }
+        if !p.plugins.is_empty() {
+            return Err(err(
+                "plugins",
+                "project files cannot configure plugins; they are trusted at user scope only"
                     .into(),
             ));
         }

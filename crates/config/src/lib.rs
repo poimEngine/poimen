@@ -7,6 +7,7 @@ mod lua;
 pub mod machines_patterns;
 pub mod mesh;
 pub mod patterns;
+pub mod plugins;
 mod resolve;
 pub mod roles;
 mod schema;

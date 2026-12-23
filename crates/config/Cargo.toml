@@ -7,6 +7,7 @@ publish.workspace = true
 
 [dependencies]
 poimen-providers = { path = "../providers" }
+semver = "1.0.28"
 sha2 = "0.10"
 libc = "0.2"
 mlua = { version = "0.10", features = ["lua54", "vendored", "serialize"] }

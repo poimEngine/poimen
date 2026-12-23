@@ -41,6 +41,9 @@ pub struct Config {
     pub machines: BTreeMap<String, MachineSpec>,
     pub patterns: BTreeMap<String, PatternSpec>,
     pub mesh: Mesh,
+    /// Plugins the user file asks to turn on, by id; absent means off. User TOML only.
+    /// This is a preference, not an approval: see [`crate::plugins`].
+    pub plugins: BTreeMap<String, bool>,
 }
 
 /// Link to other machines (ADR-0017). Off by default; user scope only.
@@ -378,6 +381,9 @@ pub(crate) mod raw {
         pub patterns: BTreeMap<String, RawPattern>,
         #[serde(default)]
         pub mesh: RawMesh,
+        /// Not in `Patch`, so `init.lua` cannot set it.
+        #[serde(default)]
+        pub plugins: BTreeMap<String, RawPlugin>,
     }
 
     impl From<Root> for Patch {
@@ -447,6 +453,13 @@ pub(crate) mod raw {
     pub struct RawSession {
         pub default_shell_profile: Option<String>,
         pub max_concurrent: Option<u32>,
+    }
+
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    pub struct RawPlugin {
+        #[serde(default)]
+        pub enabled: bool,
     }
 
     #[derive(Deserialize, Default)]
@@ -620,6 +633,7 @@ impl Default for Config {
             machines: BTreeMap::new(),
             patterns: builtin_patterns(),
             mesh: Mesh::default(),
+            plugins: BTreeMap::new(),
         }
     }
 }
@@ -850,6 +864,7 @@ pub(crate) struct Partial {
     pub machines: BTreeMap<String, MachineSpec>,
     pub patterns: BTreeMap<String, PatternSpec>,
     pub mesh: PartialMesh,
+    pub plugins: BTreeMap<String, bool>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -908,8 +923,15 @@ impl Partial {
             }
         }
 
-        let root: raw::Root = toml::from_str(text).map_err(|e| err(None, e.to_string()))?;
-        Self::from_raw_patch(root.into(), file)
+        let mut root: raw::Root = toml::from_str(text).map_err(|e| err(None, e.to_string()))?;
+        let mut plugins = BTreeMap::new();
+        for (id, p) in std::mem::take(&mut root.plugins) {
+            validate_slug(&id).map_err(|m| err(Some("plugins"), m))?;
+            plugins.insert(id, p.enabled);
+        }
+        let mut partial = Self::from_raw_patch(root.into(), file)?;
+        partial.plugins = plugins;
+        Ok(partial)
     }
 
     /// Validate a deserialized patch (shared by both TOML and Lua configuration loaders).
@@ -1325,6 +1347,7 @@ impl Partial {
             machines,
             patterns,
             mesh,
+            plugins: BTreeMap::new(),
         })
     }
 
@@ -1654,6 +1677,7 @@ impl Partial {
         }
         // Replace a named profile as a unit so arguments never leak to a new program.
         base.shell_profiles.extend(self.shell_profiles);
+        base.plugins.extend(self.plugins);
         let skills = SkillsConfig {
             global: self.skills.global.unwrap_or(base.skills.global),
             disabled: self.skills.disabled.unwrap_or(base.skills.disabled),
@@ -1743,6 +1767,7 @@ impl Partial {
                 relays: self.mesh.relays.unwrap_or(base.mesh.relays),
                 allowed: self.mesh.allowed.unwrap_or(base.mesh.allowed),
             },
+            plugins: base.plugins,
         }
     }
 }
