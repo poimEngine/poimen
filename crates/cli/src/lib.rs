@@ -995,7 +995,7 @@ fn mesh_settings() -> Option<poimen_daemon::mesh::MeshSettings> {
 fn warn_if_mesh_enabled() {
     if mesh_config().is_some() {
         eprintln!(
-            "poimen: [mesh] enabled = true, but this build has no network support (build with --features iroh)"
+            "poimen: [mesh] enabled = true, but this build has no network support (built with --no-default-features)"
         );
     }
 }
@@ -1026,7 +1026,7 @@ fn run_mesh(runtime_dir: &Path, args: &[String]) -> Result<(), String> {
                 Ok(())
             }
             #[cfg(not(feature = "iroh"))]
-            Err("this build has no network support (build with --features iroh)".into())
+            Err("this build has no network support (built with --no-default-features)".into())
         }
         Some("grant" | "revoke" | "grants") => mesh_access(runtime_dir, args),
         Some("fleet") => mesh_fleet(runtime_dir, args),

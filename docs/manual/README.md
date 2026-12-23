@@ -243,7 +243,7 @@ poimen.setup({
 ```
 ### Enlace entre equipos (`[mesh]`, experimental)
 
-El enlace con otros equipos (ADR-0017) está **apagado por defecto** y solo existe en binarios compilados con `--features iroh`. Sin esa característica el binario no contiene código de red; si activas `[mesh]` en uno de esos binarios, el daemon lo avisa en el arranque y sigue funcionando en local.
+El enlace con otros equipos (ADR-0017) viene dentro del binario `poimen` y está **apagado por defecto**: no hay hilo, clave ni conexión hasta que lo enciendes con `poimen mesh enable`. Quien compile con `--no-default-features` obtiene un binario sin código de red (unos 12 MB menos); si activas `[mesh]` en uno de esos, el daemon lo avisa en el arranque y sigue funcionando en local.
 
 ```toml
 # ~/.config/poimen/config.toml (solo ámbito de usuario: .poimen/config.toml de un proyecto lo rechaza)
@@ -301,7 +301,7 @@ poimen mesh deny 482-913    # o rechazarla; la línea sigue valiendo para la má
 
 ### Crear una red de equipos (`poimen mesh create|invite|join|remove|members`)
 
-Varios equipos tuyos pueden formar una red. Hace falta el enlace encendido (`[mesh] enabled = true` y un binario con `--features iroh`) en todos. El equipo que crea la red es su **autoridad**: solo él puede invitar y retirar.
+Varios equipos tuyos pueden formar una red. Hace falta el enlace encendido (`poimen mesh enable`, o `[mesh] enabled = true`) en todos. El equipo que crea la red es su **autoridad**: solo él puede invitar y retirar.
 
 ```bash
 # En cada equipo: su identificador
@@ -698,6 +698,7 @@ chmod 600 ~/.config/poimen/config.toml ~/.config/poimen/init.lua 2>/dev/null || 
 | 2026-12-23 | Issue #241 (red de equipos) | `poimen mesh create`, `invite`, `join`, `remove` y `members`: una red con una autoridad, invitaciones de un solo uso ligadas a un equipo y una lista firmada con época que los equipos se pasan entre sí. |
 | 2026-12-23 | Issue #158 (flota y señal) | `poimen mesh fleet [--json]`: presencia de los otros equipos de la red (`online`, `unknown` a los 75 s, `offline` a los 300 s), ruta (`direct` o `relay`), latencia, edad de la última señal y carga (sesiones y memoria), con una señal de vida cada 15 s que no lleva contenido. |
 | 2026-12-23 | Issue #158 (Hosts de la TUI) | El modal Hosts (`M`, `Space m`, `:hosts`) muestra debajo de las máquinas WireGuard una sección NETWORK, de solo lectura, con los demás equipos de la red: huella, estado, ruta (`direct`/`relay`), latencia, edad de la señal, sesiones y memoria libre, con las mismas cifras que `poimen mesh fleet`. |
+| 2026-12-23 | Red fácil (paso 1) | El binario `poimen` incluye el enlace entre equipos por defecto (la característica `iroh` pasa a ser de serie), apagado hasta `poimen mesh enable`; `--no-default-features` lo quita. |
 | 2026-12-23 | Red fácil (paso 3) | `poimen mesh pair`, `pending`, `approve` y `deny`: se empareja un equipo nuevo sin conocer su id; la invitación abierta no entra sola, una persona compara un código de seis cifras y aprueba. |
 | 2026-12-23 | Red fácil (plan) | `poimen mesh enable [--relay URL]...` y `disable` escriben `[mesh]` en tu configuración, `mesh relay` genera la configuración de un relay propio con la lista de equipos permitidos y `mesh doctor` explica en orden por qué dos equipos no conectan. |
 | 2026-12-23 | Issue #240 (relay) | Política de relay: sin relay por defecto, aviso si se usa el público de n0, guía `relay.md` para montar uno propio con lista de equipos, y anuncio de ruta entre miembros para encontrar a un equipo que cambia de relay. |

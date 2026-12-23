@@ -71,7 +71,7 @@ pub fn diagnose(i: &Inputs<'_>) -> Vec<Check> {
         out.push(Check::new(
             Level::Fail,
             "this build has no network support",
-            Some("install a poimen built with the iroh feature (cargo build --features iroh)"),
+            Some("install the standard poimen: this build was made with --no-default-features"),
         ));
         return out;
     }

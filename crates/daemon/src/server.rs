@@ -1400,7 +1400,7 @@ fn handle_mesh_pending(shared: &Shared) -> ResponseBody {
 fn handle_mesh_pending(_shared: &Shared) -> ResponseBody {
     err(
         ErrorCode::InvalidState,
-        "this build has no network support (build with --features iroh)",
+        "this build has no network support (built with --no-default-features)",
     )
 }
 
@@ -1442,7 +1442,7 @@ fn handle_mesh_fleet(shared: &Shared) -> ResponseBody {
 fn handle_mesh_fleet(_shared: &Shared) -> ResponseBody {
     err(
         ErrorCode::InvalidState,
-        "this build has no network support (build with --features iroh)",
+        "this build has no network support (built with --no-default-features)",
     )
 }
 
@@ -1450,7 +1450,7 @@ fn handle_mesh_fleet(_shared: &Shared) -> ResponseBody {
 fn handle_mesh(_shared: &Shared, _call: MeshCall) -> ResponseBody {
     err(
         ErrorCode::InvalidState,
-        "this build has no network support (build with --features iroh)",
+        "this build has no network support (built with --no-default-features)",
     )
 }
 

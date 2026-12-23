@@ -23,7 +23,10 @@ regex-automata = "0.4.19"
 toml = "1.2.3"
 
 [features]
-# Link the peer-to-peer transport (iroh). Off by default: the network is opt-in at build and at run time.
+# The peer-to-peer transport (iroh) is part of the binary and on by default, so one `poimen` can join a
+# network. It does nothing until the user switches `[mesh] enabled = true`: no thread, key or
+# connection. `--no-default-features` builds a binary without it.
+default = ["iroh"]
 iroh = ["poimen-daemon/iroh"]
 
 [[bin]]
