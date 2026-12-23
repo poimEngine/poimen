@@ -20,14 +20,26 @@ pub type Persist = Box<dyn Fn(&str) -> io::Result<()> + Send + Sync>;
 #[derive(Serialize, Deserialize)]
 #[serde(tag = "role", rename_all = "snake_case")]
 enum Saved {
-    Authority { state: AuthorityState },
-    Member { registry: Registry },
+    Authority {
+        state: AuthorityState,
+    },
+    Member {
+        registry: Registry,
+        /// Where the authority was last reachable, so a restart can find it again.
+        #[serde(default)]
+        hints: Vec<String>,
+    },
+    /// This machine was removed: it keeps the list that says so and talks to nobody.
+    Removed {
+        registry: Registry,
+    },
 }
 
 enum Role {
     None,
     Authority(Authority),
     Member(Registry),
+    Removed(Registry),
     /// An invitation was used and the authority has not answered yet.
     Joining(Invitation),
 }
@@ -49,6 +61,13 @@ pub struct Network {
     changed: Condvar,
     persist: Persist,
     link: OnceLock<(Arc<Net>, Vec<String>)>,
+    hints: Mutex<Vec<String>>,
+    backoff: Mutex<std::collections::HashMap<String, (std::time::Instant, u32)>>,
+}
+
+/// How long to leave a machine alone after a failed announcement: 30 s, doubling, up to 10 minutes.
+fn backoff_for(failures: u32) -> Duration {
+    Duration::from_secs((30u64 << failures.min(5)).min(600))
 }
 
 fn now() -> u64 {
@@ -71,6 +90,7 @@ impl Network {
         persist: Persist,
     ) -> io::Result<Arc<Self>> {
         let me = key.public().to_string();
+        let mut hints = Vec::new();
         let role = match saved {
             None => Role::None,
             Some(text) => match serde_json::from_str::<Saved>(text).map_err(other)? {
@@ -78,8 +98,15 @@ impl Network {
                     Authority::restore(SecretKey::from_bytes(&key.to_bytes()), state)
                         .map_err(|e| other(format!("{e:?}")))?,
                 ),
-                Saved::Member { registry } => {
+                Saved::Member {
+                    registry,
+                    hints: saved,
+                } => {
+                    hints = saved;
                     Role::Member(registry.restore().map_err(|e| other(format!("{e:?}")))?)
+                }
+                Saved::Removed { registry } => {
+                    Role::Removed(registry.restore().map_err(|e| other(format!("{e:?}")))?)
                 }
             },
         };
@@ -91,6 +118,8 @@ impl Network {
             changed: Condvar::new(),
             persist,
             link: OnceLock::new(),
+            hints: Mutex::new(hints),
+            backoff: Mutex::new(Default::default()),
         }))
     }
 
@@ -102,6 +131,10 @@ impl Network {
         let saved = match role {
             Role::Authority(a) => Saved::Authority { state: a.state() },
             Role::Member(r) => Saved::Member {
+                registry: r.clone(),
+                hints: self.hints.lock().unwrap_or_else(|e| e.into_inner()).clone(),
+            },
+            Role::Removed(r) => Saved::Removed {
                 registry: r.clone(),
             },
             Role::None | Role::Joining(_) => return Ok(()),
@@ -120,7 +153,7 @@ impl Network {
                 .filter(|m| **m != self.me)
                 .cloned()
                 .collect(),
-            Role::None | Role::Joining(_) => vec![],
+            Role::None | Role::Joining(_) | Role::Removed(_) => vec![],
         }
     }
 
@@ -128,6 +161,13 @@ impl Network {
     pub fn attach(&self, net: Arc<Net>, listen: Vec<String>) {
         for peer in self.peers() {
             let _ = net.allow(&peer);
+        }
+        // After a restart the authority's address is not in the link: put it back.
+        if let Role::Member(r) = &*self.lock() {
+            let hints = self.hints.lock().unwrap_or_else(|e| e.into_inner()).clone();
+            if !hints.is_empty() {
+                let _ = net.hint(r.authority(), hints);
+            }
         }
         let _ = self.link.set((net, listen));
     }
@@ -158,6 +198,17 @@ impl Network {
                     members: s.members,
                 }
             }
+            Role::Removed(r) => {
+                let payload: serde_json::Value =
+                    serde_json::from_str(&r.latest().payload).unwrap_or_default();
+                Status {
+                    role: "removed",
+                    network_id: payload["network_id"].as_str().map(str::to_owned),
+                    epoch: r.epoch(),
+                    authority: payload["authority"].as_str().map(str::to_owned),
+                    members: r.members().to_vec(),
+                }
+            }
             Role::Member(r) => {
                 let list: Vec<String> = r.members().to_vec();
                 let payload: serde_json::Value =
@@ -176,7 +227,7 @@ impl Network {
     pub fn create(&self, network_id: &str) -> io::Result<Status> {
         {
             let mut role = self.lock();
-            if !matches!(*role, Role::None) {
+            if !matches!(*role, Role::None | Role::Removed(_)) {
                 return Err(other("this machine is already in a network"));
             }
             let (authority, _first) =
@@ -224,7 +275,7 @@ impl Network {
             .ok_or_else(|| other("the network link is off"))?;
         {
             let mut role = self.lock();
-            if !matches!(*role, Role::None) {
+            if !matches!(*role, Role::None | Role::Removed(_)) {
                 return Err(other("this machine is already in a network"));
             }
             *role = Role::Joining(invitation.clone());
@@ -281,6 +332,11 @@ impl Network {
             signed
         };
         if let Some((net, _)) = self.link.get() {
+            // The removed machine hears of it before its connection closes, so it knows why.
+            if let Ok(f) = frame(member, &membership_message(&signed)) {
+                let _ = net.send(f);
+                net.drain(Duration::from_secs(6));
+            }
             let _ = net.revoke(member);
         }
         self.broadcast(&signed, Some(member));
@@ -301,12 +357,91 @@ impl Network {
         }
     }
 
+    /// Send our newest list to every member, so a machine that missed an update catches up.
+    /// A member that does not answer is left alone for longer each time (30 s up to 10 minutes),
+    /// and the sends are one at a time, so an unreachable machine costs at most one dial timeout.
+    pub fn announce(&self) {
+        let Some((net, _)) = self.link.get() else {
+            return;
+        };
+        let Some(list) = (match &*self.lock() {
+            Role::Authority(a) => Some(a.current()),
+            Role::Member(r) => Some(r.latest().clone()),
+            Role::None | Role::Joining(_) | Role::Removed(_) => None,
+        }) else {
+            return;
+        };
+        for peer in self.peers() {
+            let now = std::time::Instant::now();
+            if let Some((until, _)) = self
+                .backoff
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .get(&peer)
+                && *until > now
+            {
+                continue;
+            }
+            let Ok(f) = frame(&peer, &membership_message(&list)) else {
+                continue;
+            };
+            let errors = net.stats().link_errors;
+            // Our route goes first, so a peer that has to dial us back already knows how.
+            if let Ok(route) = frame(&peer, &self.route_message()) {
+                let _ = net.send(route);
+            }
+            let sent = net.send(f).is_ok() && net.drain(Duration::from_secs(8));
+            let failed = !sent || net.stats().link_errors > errors;
+            let mut backoff = self.backoff.lock().unwrap_or_else(|e| e.into_inner());
+            if failed {
+                let failures = backoff.get(&peer).map_or(0, |(_, n)| *n);
+                backoff.insert(peer, (now + backoff_for(failures), failures + 1));
+            } else {
+                backoff.remove(&peer);
+            }
+        }
+    }
+
+    /// This machine's route: the relays it is configured with and the addresses it listens on.
+    /// Sent with every announcement, so a member that changes relay is found at the new one.
+    fn route_message(&self) -> PeerMessage {
+        PeerMessage::Route {
+            relays: self.relays.clone(),
+            addresses: self.link.get().map(|(_, a)| a.clone()).unwrap_or_default(),
+        }
+    }
+
+    /// A member says where it can be reached. Only members are believed, the lists are bounded and
+    /// only well-formed entries are kept: a relay must be an `https://` URL, an address a socket address.
+    fn handle_route(&self, peer: &str, relays: Vec<String>, addresses: Vec<String>) {
+        if !self.peers().iter().any(|p| p == peer) {
+            return;
+        }
+        let Some((net, _)) = self.link.get() else {
+            return;
+        };
+        let relays = relays
+            .into_iter()
+            .filter(|r| {
+                r.starts_with("https://") && r.len() <= 256 && !r.chars().any(char::is_whitespace)
+            })
+            .take(4);
+        let addresses = addresses
+            .into_iter()
+            .filter(|a| a.parse::<std::net::SocketAddr>().is_ok())
+            .take(8);
+        let hints: Vec<String> = relays.chain(addresses).collect();
+        if !hints.is_empty() {
+            let _ = net.hint(peer, hints);
+        }
+    }
+
     /// Our newest list for a peer that has just said hello.
     pub fn greeting(&self, peer: &str) -> Option<Frame> {
         let latest = match &*self.lock() {
             Role::Authority(a) => a.current(),
             Role::Member(r) => r.latest().clone(),
-            Role::None | Role::Joining(_) => return None,
+            Role::None | Role::Joining(_) | Role::Removed(_) => return None,
         };
         frame(peer, &membership_message(&latest)).ok()
     }
@@ -321,6 +456,10 @@ impl Network {
             }
             PeerMessage::Membership { payload, signature } => {
                 self.handle_list(peer, Signed { payload, signature })
+            }
+            PeerMessage::Route { relays, addresses } => {
+                self.handle_route(peer, relays, addresses);
+                vec![]
             }
             _ => vec![],
         }
@@ -399,6 +538,8 @@ impl Network {
         }
         match Registry::join(&signed, &invitation.authority, &invitation.network_id) {
             Ok(registry) if registry.is_member(&self.me) => {
+                *self.hints.lock().unwrap_or_else(|e| e.into_inner()) =
+                    invitation.addresses.clone();
                 let next = Role::Member(registry);
                 if self.save(&next).is_ok() {
                     *role = next;
@@ -448,17 +589,31 @@ impl Network {
                         .collect()
                 };
             }
-            Role::None | Role::Joining(_) => return vec![],
+            Role::None | Role::Joining(_) | Role::Removed(_) => return vec![],
         };
         let Some((poimen_net::membership::Outcome::Updated, members, latest)) = outcome else {
             return vec![];
         };
+        // A list that no longer names this machine is the news that it was removed.
+        let removed = !members.contains(&self.me);
+        if removed && let Role::Member(registry) = std::mem::replace(&mut *role, Role::None) {
+            *role = Role::Removed(registry);
+        }
         let saved = self.save(&role);
         drop(role);
         if saved.is_err() {
             return vec![];
         }
         // Whoever left the list loses their connection and their place; whoever joined is admitted.
+        // A machine that was removed closes every network connection and admits none.
+        if removed {
+            if let Some((net, _)) = self.link.get() {
+                for gone in before.iter().filter(|m| **m != self.me) {
+                    let _ = net.revoke(gone);
+                }
+            }
+            return vec![];
+        }
         if let Some((net, _)) = self.link.get() {
             for gone in before
                 .iter()
@@ -776,5 +931,199 @@ mod tests {
             );
             assert!(reopened.is_err());
         }
+    }
+
+    #[test]
+    fn a_member_that_hears_it_was_removed_goes_quiet_keeps_the_news_and_can_start_again() {
+        let bob = SecretKey::generate();
+        let (authority, auth_key, text, _) = authority_inviting(&bob);
+        let invitation = Invitation::decode(&text).unwrap();
+        let joined = authority.handle(
+            &id(&bob),
+            PeerMessage::Join {
+                token: invitation.token.clone(),
+                member: id(&bob),
+            },
+        );
+        let Some(PeerMessage::Joined { payload, signature }) = decode(&joined).into_iter().next()
+        else {
+            panic!()
+        };
+        let (b, log) = open(&bob, None);
+        *b.lock() = Role::Joining(invitation);
+        b.handle(&id(&auth_key), PeerMessage::Joined { payload, signature });
+        assert_eq!(b.status().role, "member");
+        assert_eq!(b.peers(), vec![id(&auth_key)]);
+
+        authority.remove(&id(&bob)).unwrap();
+        let Some(PeerMessage::Membership { payload, signature }) = authority
+            .greeting(&id(&bob))
+            .and_then(|f| serde_json::from_slice::<PeerMessage>(&f.payload).ok())
+        else {
+            panic!()
+        };
+        let out = b.handle(
+            &id(&auth_key),
+            PeerMessage::Membership { payload, signature },
+        );
+        assert!(out.is_empty(), "a removed machine passes nothing on");
+        let status = b.status();
+        assert_eq!((status.role, status.epoch), ("removed", 3));
+        assert!(b.peers().is_empty());
+        assert!(b.greeting(&id(&auth_key)).is_none());
+
+        // The news survives a restart, and the machine can then make or join another network.
+        let saved = log.lock().unwrap().last().cloned().unwrap();
+        assert!(saved.contains("\"role\":\"removed\""));
+        let (again, _) = open(&bob, Some(&saved));
+        assert_eq!(again.status().role, "removed");
+        assert_eq!(again.create("net-2").unwrap().role, "authority");
+    }
+
+    /// A link that records what the network asks of it, so routes and announcements are observable.
+    type Sent = Arc<Mutex<Vec<(String, String)>>>;
+    type Hints = Arc<Mutex<Vec<(String, Vec<String>)>>>;
+
+    #[derive(Default)]
+    struct Spy {
+        sent: Sent,
+        hints: Hints,
+        fail: Arc<std::sync::atomic::AtomicBool>,
+    }
+
+    impl crate::net::Transport for Spy {
+        async fn send(&self, frame: Frame) -> io::Result<()> {
+            if self.fail.load(std::sync::atomic::Ordering::SeqCst) {
+                return Err(io::Error::other("unreachable"));
+            }
+            let kind = match serde_json::from_slice::<PeerMessage>(&frame.payload) {
+                Ok(PeerMessage::Route { .. }) => "route",
+                Ok(PeerMessage::Membership { .. }) => "membership",
+                _ => "other",
+            };
+            self.sent.lock().unwrap().push((frame.peer, kind.into()));
+            Ok(())
+        }
+        async fn recv(&self) -> io::Result<Option<Frame>> {
+            std::future::pending().await
+        }
+        async fn hint(&self, peer: &str, addresses: &[String]) {
+            self.hints
+                .lock()
+                .unwrap()
+                .push((peer.into(), addresses.to_vec()));
+        }
+    }
+
+    /// An authority with one member, bob, and a spy link attached.
+    fn authority_with_member_and_spy() -> (
+        Arc<Network>,
+        String,
+        Sent,
+        Hints,
+        Arc<std::sync::atomic::AtomicBool>,
+    ) {
+        let bob = SecretKey::generate();
+        let key = SecretKey::generate();
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let sink = log.clone();
+        let persist: Persist = Box::new(move |state| {
+            sink.lock().unwrap().push(state.to_owned());
+            Ok(())
+        });
+        let net = Network::open(
+            SecretKey::from_bytes(&key.to_bytes()),
+            None,
+            vec!["https://relay.example.com".into()],
+            persist,
+        )
+        .unwrap();
+        net.create("net-1").unwrap();
+        let text = net.invite(&id(&bob)).unwrap();
+        let token = Invitation::decode(&text).unwrap().token;
+        net.handle(
+            &id(&bob),
+            PeerMessage::Join {
+                token,
+                member: id(&bob),
+            },
+        );
+        let spy = Spy::default();
+        let (sent, hints, fail) = (spy.sent.clone(), spy.hints.clone(), spy.fail.clone());
+        let (link, _inbox) = Net::start(spy, crate::net::Limits::default()).unwrap();
+        net.attach(Arc::new(link), vec!["10.0.0.1:7000".into()]);
+        (net, id(&bob), sent, hints, fail)
+    }
+
+    #[test]
+    fn a_member_that_changes_relay_is_found_at_the_new_one() {
+        let (net, bob, _, hints, _) = authority_with_member_and_spy();
+        let link = net.link.get().unwrap().0.clone();
+        // A member says where it is now: relays and addresses are taken, junk is not.
+        net.handle(
+            &bob,
+            PeerMessage::Route {
+                relays: vec![
+                    "https://new-relay.example.com".into(),
+                    "http://plain.example.com".into(),
+                    "https://a b".into(),
+                    "https://x1".into(),
+                    "https://x2".into(),
+                    "https://x3".into(),
+                    "https://x4".into(),
+                ],
+                addresses: vec!["192.168.1.9:7000".into(), "not-an-address".into()],
+            },
+        );
+        link.settle(Duration::from_secs(5));
+        let seen = hints.lock().unwrap().clone();
+        assert_eq!(seen.len(), 1);
+        assert_eq!(seen[0].0, bob);
+        // Four relays at most, all https and well formed, then the good address.
+        assert_eq!(
+            seen[0].1,
+            vec![
+                "https://new-relay.example.com",
+                "https://x1",
+                "https://x2",
+                "https://x3",
+                "192.168.1.9:7000"
+            ]
+        );
+        // A machine that is not a member is not believed.
+        let stranger = id(&SecretKey::generate());
+        net.handle(
+            &stranger,
+            PeerMessage::Route {
+                relays: vec!["https://evil.example.com".into()],
+                addresses: vec![],
+            },
+        );
+        link.settle(Duration::from_secs(5));
+        assert_eq!(hints.lock().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn an_announcement_sends_the_route_before_the_list_and_leaves_a_silent_member_alone() {
+        let (net, bob, sent, _, fail) = authority_with_member_and_spy();
+        net.announce();
+        assert_eq!(
+            sent.lock().unwrap().clone(),
+            vec![
+                (bob.clone(), "route".to_string()),
+                (bob.clone(), "membership".to_string())
+            ]
+        );
+        // The member stops answering: the next round tries once, then leaves it alone for a while.
+        fail.store(true, std::sync::atomic::Ordering::SeqCst);
+        net.announce();
+        fail.store(false, std::sync::atomic::Ordering::SeqCst);
+        let after_failure = sent.lock().unwrap().len();
+        net.announce();
+        assert_eq!(
+            sent.lock().unwrap().len(),
+            after_failure,
+            "a silent member was announced to again at once"
+        );
     }
 }

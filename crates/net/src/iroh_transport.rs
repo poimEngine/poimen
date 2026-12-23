@@ -27,7 +27,7 @@ pub const ALPN: &[u8] = b"poimen/control/v2";
 const READ_AHEAD: usize = 16;
 /// `ponytail:` one dial at a time, so an unreachable peer delays sends to others by this much.
 /// Per-peer dial tasks if that matters.
-const DIAL_TIMEOUT: Duration = Duration::from_secs(10);
+const DIAL_TIMEOUT: Duration = Duration::from_secs(5);
 
 pub struct IrohConfig {
     pub secret: SecretKey,
@@ -84,6 +84,8 @@ pub struct IrohTransport {
     strangers: Arc<std::sync::atomic::AtomicU64>,
     relays: Vec<RelayUrl>,
     addresses: std::sync::Mutex<HashMap<EndpointId, Vec<SocketAddr>>>,
+    /// Relays a peer told us it uses, besides the ones this machine is configured with.
+    peer_relays: std::sync::Mutex<HashMap<EndpointId, Vec<RelayUrl>>>,
 }
 
 #[derive(Clone)]
@@ -212,6 +214,7 @@ impl IrohTransport {
             strangers,
             relays: cfg.relays,
             addresses: std::sync::Mutex::new(cfg.addresses),
+            peer_relays: std::sync::Mutex::new(HashMap::new()),
         })
     }
 
@@ -219,6 +222,26 @@ impl IrohTransport {
     /// Each one cost the full TLS work before it was refused, which is what the limits bound.
     pub fn stranger_handshakes(&self) -> u64 {
         self.strangers.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// What this machine would use to reach `peer` besides its own relays: the relays and
+    /// addresses the peer announced or the invitation carried.
+    pub fn known_route(&self, peer: EndpointId) -> (Vec<RelayUrl>, Vec<SocketAddr>) {
+        let relays = self
+            .peer_relays
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&peer)
+            .cloned()
+            .unwrap_or_default();
+        let addresses = self
+            .addresses
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&peer)
+            .cloned()
+            .unwrap_or_default();
+        (relays, addresses)
     }
 
     pub fn id(&self) -> EndpointId {
@@ -267,6 +290,15 @@ impl IrohTransport {
         for relay in &self.relays {
             addr = addr.with_relay_url(relay.clone());
         }
+        let told = self
+            .peer_relays
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&id)
+            .cloned();
+        for relay in told.into_iter().flatten() {
+            addr = addr.with_relay_url(relay);
+        }
         let known = self
             .addresses
             .lock()
@@ -305,26 +337,43 @@ impl Transport for IrohTransport {
                 "peer is not allowed",
             ));
         }
-        let mut peers = self.shared.peers.lock().await;
-        if peers
-            .get(&id)
-            .is_none_or(|p| p.conn.close_reason().is_some())
-        {
-            peers.remove(&id);
+        // Never hold the peer table across a wait: a dial or a slow write would otherwise block
+        // a revocation and the registration of incoming connections.
+        let stale = {
+            let peers = self.shared.peers.lock().await;
+            peers
+                .get(&id)
+                .is_none_or(|p| p.conn.close_reason().is_some())
+        };
+        if stale {
             let conn = self.dial(id).await?;
-            peers.insert(id, Peer { conn, out: None });
+            self.shared
+                .peers
+                .lock()
+                .await
+                .insert(id, Peer { conn, out: None });
         }
-        let peer = peers.get_mut(&id).ok_or_else(|| other("peer vanished"))?;
-        if peer.out.is_none() {
-            peer.out = Some(peer.conn.open_uni().await.map_err(other)?);
-        }
-        let out = peer.out.as_mut().ok_or_else(|| other("no stream"))?;
+        let (conn, stream) = {
+            let mut peers = self.shared.peers.lock().await;
+            let peer = peers.get_mut(&id).ok_or_else(|| other("peer vanished"))?;
+            (peer.conn.clone(), peer.out.take())
+        };
+        let mut out = match stream {
+            Some(out) => out,
+            None => conn.open_uni().await.map_err(other)?,
+        };
         let mut buf = Vec::with_capacity(4 + frame.payload.len());
         buf.extend_from_slice(&(frame.payload.len() as u32).to_be_bytes());
         buf.extend_from_slice(&frame.payload);
         let sent = out.write_all(&buf).await.map_err(other);
-        if sent.is_err() {
-            peers.remove(&id);
+        let mut peers = self.shared.peers.lock().await;
+        match (sent.is_ok(), peers.get_mut(&id)) {
+            // Keep the stream for the next frame, unless the peer was revoked meanwhile.
+            (true, Some(peer)) if peer.conn.stable_id() == conn.stable_id() => peer.out = Some(out),
+            (false, _) => {
+                peers.remove(&id);
+            }
+            _ => {}
         }
         sent
     }
@@ -343,6 +392,19 @@ impl Transport for IrohTransport {
         let Ok(id) = peer.parse::<EndpointId>() else {
             return;
         };
+        // A hint is a socket address or an `https://` relay URL: where a peer says it can be reached.
+        let relays: Vec<RelayUrl> = addresses
+            .iter()
+            .filter(|a| a.starts_with("https://"))
+            .filter_map(|a| a.parse().ok())
+            .take(4)
+            .collect();
+        if !relays.is_empty() {
+            self.peer_relays
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(id, relays);
+        }
         let parsed: Vec<SocketAddr> = addresses
             .iter()
             .filter_map(|a| a.parse().ok())

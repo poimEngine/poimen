@@ -50,4 +50,10 @@ Three peer messages carry it (`poimen-protocol::peer`): `join` (a machine asks t
 - The invitation also admits its machine to connect, and an invitation that expires unused stops admitting it. A removed machine is never invited again.
 - Membership admits a machine to connect; what it may read is still decided by its grants.
 
-Limits today: a machine that was off learns the newest list when a peer next talks to it (a hello or a pushed list); there is no periodic poll. The removed machine is not told that it was removed.
+Catching up and removal notices:
+
+- Every member announces its newest list to the others at start-up (after 3 seconds) and every 60 seconds. A machine that was off therefore learns what changed without waiting for someone to speak to it: it sends its old list to a peer that knows better, and that peer (the authority always) answers with the current one. A member keeps where the authority was last reachable (the invitation's addresses) in its saved state, so it finds the authority again after a restart.
+- Announcing is one machine at a time and bounded: a send waits at most one dial timeout (5 seconds), and a member that does not answer is left alone for 30 seconds, doubling up to 10 minutes.
+- Before the authority closes a removed machine's connection it sends it the new list, so the machine learns why. A machine that hears it was removed keeps that list (role `removed`), closes every network connection, admits nobody and passes nothing on; it can then create or join another network with a new invitation.
+
+Limit today: a removed machine that was offline when it was removed learns it the next time it announces to a machine that still talks to it; the authority no longer admits it, so in practice it learns from a member that still has a path to it. Handing the authority over has no command yet.
