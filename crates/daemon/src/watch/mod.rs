@@ -275,4 +275,6 @@ impl Source for Reader {
 }
 
 #[cfg(test)]
+mod peer_tests;
+#[cfg(test)]
 mod tests;
