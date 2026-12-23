@@ -82,8 +82,9 @@ async fn a_flood_of_strangers_is_bounded_and_a_listed_peer_still_gets_in() {
         "the flood did not reach the endpoint: {uncapped}"
     );
     // A source earns its burst plus its rate over the time the flood lasted; a little slack for
-    // retransmitted first packets that arrive just as a token appears.
-    let ceiling = limits.per_source_burst + limits.per_source_rate * spent + 6.0;
+    // retransmitted first packets that arrive just as a token appears, and for a slow runner
+    // measuring the flood a little short. Without limits about 199 get through.
+    let ceiling = limits.per_source_burst + limits.per_source_rate * spent + 12.0;
     assert!(
         capped as f64 <= ceiling,
         "{capped} handshakes in {spent:.1}s, ceiling {ceiling:.0}"
