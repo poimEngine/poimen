@@ -30,3 +30,16 @@ A terminal is 1 to 500 columns and 1 to 200 rows. A peer holds at most 4 termina
 ## Granting access (the daemon)
 
 The grant is stored apart from the resource grant (`peer_terminals`: peer, workspace, `observe` or `write`), so a machine can have either or both, and a terminals-only grant never opens the reads (the read path still answers `NoGrant`). The operator sets it with `poimen mesh terminals PEER WORKSPACE observe|write|off`; an agent's pane can never do it. Every change, including taking it back, moves `peer_epoch`, which is what an open stream will check to close itself with `access_revoked` or `write_revoked`. A machine with a terminal grant is admitted to connect like one with a read grant, and `poimen mesh revoke PEER` takes both grants away and disconnects it when nothing is left.
+
+## The host (the daemon)
+
+`crates/daemon/src/terminal_host.rs` serves one conversation per stream and decides everything; the transport only carries bytes. When the network helper is on, the daemon opens a door for it, `terminals.sock` in the runtime directory (mode 0600), and tells the helper a secret that exists only in memory. Each connection on the door starts with `{token, peer}` (`netd::DoorHello`) and then is the stream's messages; a wrong secret or a peer id that is not a peer id gets silence. Another process of the same user, such as an agent in a pane, can find the socket but cannot present itself as a peer.
+
+- The first message must be `open`; the terminal is looked up by the session id it names. A terminal that does not exist and one the peer has no access to give the same refusal.
+- The peer's access is read when the terminal opens and again whenever `peer_epoch` moves, so taking it back cuts the stream within a fraction of a second, also when the terminal is quiet: `access_revoked` if nothing is left, `write_revoked` if only watching is.
+- Typing goes to the holder under a writer grant of the peer's own (`peer:<id>`, the same grants local clients use). The holder itself refuses input from a revoked grant, so keys sent after the revocation never reach the terminal even if the stream has not noticed yet. The grant is given back when the stream ends, however it ends.
+- An observer never types (that is a `violation`) and never resizes: the terminal is somebody else's. A writer's `resize` is applied.
+- The first bytes sent are the recent output the holder keeps, so the watcher starts from where the terminal is. When the program ends the stream closes with `exited`.
+- A peer holds at most four terminals open (`too_many`).
+
+Not done yet: carrying the stream over iroh (the helper does not open the door yet), the client side, and the TUI.

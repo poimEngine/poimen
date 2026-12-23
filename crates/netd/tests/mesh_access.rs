@@ -169,6 +169,7 @@ fn granting_admits_a_peer_live_and_revoking_disconnects_it() {
             allowed: vec![],
             port: Some(port),
             announce_secs: None,
+            door: None,
         };
         std::thread::spawn(move || {
             serve_until_with_net(

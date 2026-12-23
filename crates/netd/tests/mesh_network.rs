@@ -69,6 +69,7 @@ impl Node {
             allowed: vec![],
             port: Some(self.port),
             announce_secs: Some(1),
+            door: None,
         };
         let flag = self.shutdown.clone();
         self.daemon = Some(std::thread::spawn(move || {
