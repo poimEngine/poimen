@@ -3,6 +3,7 @@
 mod access;
 pub mod adapters;
 mod admission;
+pub mod agent_channel;
 mod cleanup;
 pub mod controllers;
 mod git;
