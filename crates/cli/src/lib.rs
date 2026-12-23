@@ -24,7 +24,7 @@ use poimen_daemon::{
 use poimen_domain::session::SessionId;
 use poimen_domain::topology::{MachineId, PaneContext, PaneId, TabId, WorkspaceId};
 use poimen_holder::pty::Size;
-use poimen_holder::{Config as HolderConfig, serve_with_history as serve_holder};
+use poimen_holder::{Config as HolderConfig, serve_frames, serve_with_history as serve_holder};
 use poimen_protocol::{ExitInfo, RequestBody, ResponseBody, StateInfo};
 use poimen_sdk::{CommunityGovernor, ResourceGovernor};
 use std::path::{Path, PathBuf};
@@ -422,6 +422,7 @@ fn run_holder(args: &[String], governor: &dyn ResourceGovernor) -> Result<(), St
     let mut cols: u16 = 80;
     let mut linger_ms: u64 = 2000;
     let mut env_stdin = false;
+    let mut frames = false;
     let mut cmd_slice: &[String] = &[];
 
     let mut i = 0;
@@ -510,6 +511,11 @@ fn run_holder(args: &[String], governor: &dyn ResourceGovernor) -> Result<(), St
                     .map_err(|_| format!("invalid --linger-ms value {v:?}"))?;
                 i += 2;
             }
+            // An agent on pipes instead of a terminal.
+            "--frames" => {
+                frames = true;
+                i += 1;
+            }
             "--env-stdin" if !env_stdin => {
                 env_stdin = true;
                 i += 1;
@@ -550,24 +556,32 @@ fn run_holder(args: &[String], governor: &dyn ResourceGovernor) -> Result<(), St
         }
     };
 
-    let history = dir.parent().and_then(Path::parent).and_then(|runtime| {
-        let path = poimen_daemon::state_db_path(runtime).with_file_name("history");
-        governor.history_store(&path, session)
-    });
-    serve_holder(
-        HolderConfig {
-            session,
-            dir,
-            program: program.clone(),
-            args: prog_args.to_vec(),
-            cwd,
-            size: Size { rows, cols },
-            linger: Duration::from_millis(linger_ms),
-            context,
-            extra_env,
-        },
-        history,
-    )
+    let runtime = dir.parent().and_then(Path::parent).map(Path::to_owned);
+    let state = |name| {
+        runtime
+            .as_deref()
+            .map(|r| poimen_daemon::state_db_path(r).with_file_name(name))
+    };
+    let config = HolderConfig {
+        session,
+        dir,
+        program: program.clone(),
+        args: prog_args.to_vec(),
+        cwd,
+        size: Size { rows, cols },
+        linger: Duration::from_millis(linger_ms),
+        context,
+        extra_env,
+    };
+    if frames {
+        let journal = state("frames").ok_or("holder --frames needs a session directory")?;
+        poimen_daemon::current_uid()
+            .and_then(|uid| poimen_daemon::ensure_owned_dir(&journal, uid))
+            .and_then(|()| serve_frames(config, &journal))
+    } else {
+        let history = state("history").and_then(|path| governor.history_store(&path, session));
+        serve_holder(config, history)
+    }
     .map_err(|e| format!("holder error: {e}"))
 }
 
