@@ -2667,6 +2667,7 @@ dependencies = [
  "poimen-tui",
  "regex-automata",
  "serde_json",
+ "toml",
  "uuid",
 ]
 

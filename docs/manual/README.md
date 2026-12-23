@@ -269,6 +269,18 @@ poimen mesh revoke <id-del-par> [<workspace>]                          # sin wor
 
 Conceder acceso admite al equipo a conectar de inmediato, sin reiniciar; al arrancar, el daemon admite también a todos los que ya tienen una concesión. La revocación y el estrechamiento valen en la siguiente lectura del par, aunque siga conectado, y si a un equipo no le queda ninguna concesión el daemon cierra su conexión y deja de admitirlo hasta que vuelvas a concederle acceso. Estos tres comandos los rechaza el daemon si vienen del panel de un agente: solo el operador concede acceso.
 
+### Poner la red en marcha en pocos pasos
+
+```bash
+poimen mesh enable --relay https://relay.ejemplo.com   # enciende el enlace y fija tu relay; reinicia el daemon
+poimen mesh relay --host relay.ejemplo.com --contact tu@correo > relay.toml   # configuración del relay propio
+poimen mesh doctor                                     # qué falta, paso a paso
+```
+
+- `mesh enable` escribe `[mesh] enabled = true` (y los relays que pases con `--relay`, uno por cada uno; sin `--relay` conserva los que ya hubiera) en tu archivo de usuario, con permisos `0600`, y rechaza lo que rechazaría una edición a mano (un relay que no sea `https://`). Vuelve a escribir el archivo a partir de su contenido: los comentarios no se conservan. Después reinicia el daemon; tus terminales siguen vivas. `mesh disable` lo apaga.
+- `mesh relay` imprime la configuración de un relay solo para tus equipos: si el daemon está en marcha y ya tienes una red, incluye en la lista de permitidos el id de cada miembro.
+- `mesh doctor` revisa en orden: el binario, tu configuración, los relays, el daemon, la red y cada equipo. Cada fallo dice qué comando ejecutar; un equipo callado es un aviso y no un fallo.
+
 ### Crear una red de equipos (`poimen mesh create|invite|join|remove|members`)
 
 Varios equipos tuyos pueden formar una red. Hace falta el enlace encendido (`[mesh] enabled = true` y un binario con `--features iroh`) en todos. El equipo que crea la red es su **autoridad**: solo él puede invitar y retirar.
@@ -663,6 +675,7 @@ chmod 600 ~/.config/poimen/config.toml ~/.config/poimen/init.lua 2>/dev/null || 
 | 2026-12-23 | Issue #241 (red de equipos) | `poimen mesh create`, `invite`, `join`, `remove` y `members`: una red con una autoridad, invitaciones de un solo uso ligadas a un equipo y una lista firmada con época que los equipos se pasan entre sí. |
 | 2026-12-23 | Issue #158 (flota y señal) | `poimen mesh fleet [--json]`: presencia de los otros equipos de la red (`online`, `unknown` a los 75 s, `offline` a los 300 s), ruta (`direct` o `relay`), latencia, edad de la última señal y carga (sesiones y memoria), con una señal de vida cada 15 s que no lleva contenido. |
 | 2026-12-23 | Issue #158 (Hosts de la TUI) | El modal Hosts (`M`, `Space m`, `:hosts`) muestra debajo de las máquinas WireGuard una sección NETWORK, de solo lectura, con los demás equipos de la red: huella, estado, ruta (`direct`/`relay`), latencia, edad de la señal, sesiones y memoria libre, con las mismas cifras que `poimen mesh fleet`. |
+| 2026-12-23 | Red fácil (plan) | `poimen mesh enable [--relay URL]...` y `disable` escriben `[mesh]` en tu configuración, `mesh relay` genera la configuración de un relay propio con la lista de equipos permitidos y `mesh doctor` explica en orden por qué dos equipos no conectan. |
 | 2026-12-23 | Issue #240 (relay) | Política de relay: sin relay por defecto, aviso si se usa el público de n0, guía `relay.md` para montar uno propio con lista de equipos, y anuncio de ruta entre miembros para encontrar a un equipo que cambia de relay. |
 
 ## Consultar la política de recursos

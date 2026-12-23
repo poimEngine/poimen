@@ -4,6 +4,7 @@ mod attach;
 mod client;
 mod commands;
 pub mod json_cli;
+mod mesh_help;
 mod pattern_control;
 pub mod roles_cli;
 mod validation;
@@ -73,6 +74,9 @@ COMMANDS:
   machine <list>               List local and configured private WireGuard machines
   mesh id                      Print this machine's peer id for the network link (needs the iroh build)
   mesh fleet [--json]          Show the other machines of the network: state, route, latency and load
+  mesh enable [--relay URL]... | disable   Switch the network link on or off in your configuration
+  mesh relay --host HOST [--contact EMAIL]   Print the configuration of a relay for your own machines
+  mesh doctor                  Say why two machines do not connect, step by step
   mesh grant PEER WORKSPACE [--kind KIND]...  Let a remote machine observe a workspace (all kinds by default)
   mesh revoke PEER [WORKSPACE] Withdraw a remote machine's access, effective on its next read
   mesh grants [PEER]           List what remote machines may observe
@@ -1009,7 +1013,7 @@ fn mesh_config() -> Option<poimen_config::Mesh> {
     cfg.enabled.then_some(cfg)
 }
 
-const MESH_USAGE: &str = "usage: poimen mesh id | grant PEER WORKSPACE [--kind KIND]... | revoke PEER [WORKSPACE] | grants [PEER] | create NETWORK | invite MEMBER | join INVITATION [--wait SECS] | remove MEMBER | members | fleet [--json]";
+const MESH_USAGE: &str = "usage: poimen mesh id | grant PEER WORKSPACE [--kind KIND]... | revoke PEER [WORKSPACE] | grants [PEER] | create NETWORK | invite MEMBER | join INVITATION [--wait SECS] | remove MEMBER | members | fleet [--json] | enable [--relay URL]... | disable | relay --host HOST [--contact EMAIL] | doctor";
 
 fn run_mesh(runtime_dir: &Path, args: &[String]) -> Result<(), String> {
     match args.first().map(String::as_str) {
@@ -1026,10 +1030,125 @@ fn run_mesh(runtime_dir: &Path, args: &[String]) -> Result<(), String> {
         }
         Some("grant" | "revoke" | "grants") => mesh_access(runtime_dir, args),
         Some("fleet") => mesh_fleet(runtime_dir, args),
+        Some("enable" | "disable") => mesh_switch(args),
+        Some("relay") => mesh_relay(runtime_dir, args),
+        Some("doctor") if args.len() == 1 => mesh_doctor(runtime_dir),
         Some("create" | "invite" | "join" | "remove" | "members") => {
             mesh_network(runtime_dir, args)
         }
         _ => Err(MESH_USAGE.into()),
+    }
+}
+
+/// `poimen mesh enable [--relay URL]...` and `disable`: switch the link on or off in the user's
+/// configuration, which the daemon reads when it starts.
+fn mesh_switch(args: &[String]) -> Result<(), String> {
+    let on = args.first().is_some_and(|c| c == "enable");
+    let mut relays: Option<Vec<String>> = None;
+    let mut rest = args[1..].iter();
+    while let Some(flag) = rest.next() {
+        match (on, flag.as_str(), rest.next()) {
+            (true, "--relay", Some(url)) => relays.get_or_insert_with(Vec::new).push(url.clone()),
+            _ => return Err(MESH_USAGE.to_string()),
+        }
+    }
+    let root = config_root(
+        std::env::var_os("XDG_CONFIG_HOME").as_deref(),
+        std::env::var_os("HOME").as_deref(),
+    )
+    .map_err(|e| e.to_string())?;
+    let path = user_file(&root);
+    let (enabled, relays) =
+        poimen_config::mesh::set_mesh_in_toml(&path, on, relays).map_err(|e| e.to_string())?;
+    println!(
+        "network link {} in {}",
+        if enabled {
+            "switched on"
+        } else {
+            "switched off"
+        },
+        path.display()
+    );
+    if enabled {
+        if relays.is_empty() {
+            println!("no relay set: only machines that reach each other directly will connect");
+            println!(
+                "  to set one: poimen mesh enable --relay https://<your relay host>  (see: poimen mesh relay)"
+            );
+        } else if relays
+            .iter()
+            .any(|r| r.contains(mesh_help::PUBLIC_RELAY_MARK))
+        {
+            println!("warning: that relay is a public one for tests; run your own for real use");
+        }
+    }
+    println!("restart the daemon to apply it; your terminals keep running");
+    Ok(())
+}
+
+/// `poimen mesh relay --host H [--contact E]`: the configuration of a relay for your own machines.
+fn mesh_relay(runtime_dir: &Path, args: &[String]) -> Result<(), String> {
+    let (mut host, mut contact) = (None, None);
+    let mut it = args[1..].iter();
+    while let Some(flag) = it.next() {
+        match (flag.as_str(), it.next()) {
+            ("--host", Some(v)) => host = Some(v.clone()),
+            ("--contact", Some(v)) => contact = Some(v.clone()),
+            _ => return Err(MESH_USAGE.to_string()),
+        }
+    }
+    let host = host.ok_or_else(|| MESH_USAGE.to_string())?;
+    // The members of the network, when the daemon is there to say: their ids go in the allow list.
+    let members = DaemonClient::connect(runtime_dir)
+        .ok()
+        .and_then(|mut c| c.call(RequestBody::MeshStatus).ok())
+        .map(|r| match r {
+            ResponseBody::MeshNetwork { members, .. } => members,
+            _ => Vec::new(),
+        })
+        .unwrap_or_default();
+    print!(
+        "{}",
+        mesh_help::relay_config(&host, contact.as_deref(), &members)?
+    );
+    Ok(())
+}
+
+/// `poimen mesh doctor`: why two machines might not connect, in the order a person would check.
+fn mesh_doctor(runtime_dir: &Path) -> Result<(), String> {
+    let mesh = config_root(
+        std::env::var_os("XDG_CONFIG_HOME").as_deref(),
+        std::env::var_os("HOME").as_deref(),
+    )
+    .ok()
+    .and_then(|root| load_config(&root, None, current_uid().ok()?).ok())
+    .map(|r| r.config.mesh)
+    .unwrap_or_default();
+    let daemon = DaemonClient::connect(runtime_dir).ok().map(|mut c| {
+        let network = match c.call(RequestBody::MeshStatus) {
+            Ok(ResponseBody::MeshNetwork { role, members, .. }) => Ok((role, members.len())),
+            Ok(ResponseBody::Error { message, .. }) => Err(message),
+            _ => Err("no answer about the network".to_string()),
+        };
+        let fleet = match (&network, c.call(RequestBody::MeshFleet)) {
+            (Ok(_), Ok(ResponseBody::MeshFleet { rows })) => rows,
+            _ => Vec::new(),
+        };
+        mesh_help::DaemonView { network, fleet }
+    });
+    let checks = mesh_help::diagnose(&mesh_help::Inputs {
+        build_has_network: cfg!(feature = "iroh"),
+        enabled: mesh.enabled,
+        relays: &mesh.relays,
+        daemon,
+    });
+    for check in &checks {
+        println!("{}", check.line());
+    }
+    if mesh_help::healthy(&checks) {
+        Ok(())
+    } else {
+        Err("some checks failed: fix them in the order shown".into())
     }
 }
 

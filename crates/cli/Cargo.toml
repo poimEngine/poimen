@@ -19,6 +19,9 @@ poimen-sdk = { path = "../sdk" }
 serde_json = "1.0.157"
 regex-automata = "0.4.19"
 
+[dev-dependencies]
+toml = "1.2.3"
+
 [features]
 # Link the peer-to-peer transport (iroh). Off by default: the network is opt-in at build and at run time.
 iroh = ["poimen-daemon/iroh"]

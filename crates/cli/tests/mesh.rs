@@ -413,3 +413,191 @@ mod network {
         let _ = fs::remove_dir_all(&b);
     }
 }
+
+/// The easy path: switch the link on, generate a relay's configuration, and ask what is wrong.
+mod easy {
+    use super::*;
+
+    fn run(root: &Path, args: &[&str]) -> std::process::Output {
+        let runtime = root.join("run");
+        cmd(root)
+            .args(["--runtime-dir", &runtime.display().to_string(), "mesh"])
+            .args(args)
+            .output()
+            .unwrap()
+    }
+
+    fn out(o: &std::process::Output) -> String {
+        String::from_utf8_lossy(&o.stdout).to_string()
+    }
+
+    fn err(o: &std::process::Output) -> String {
+        String::from_utf8_lossy(&o.stderr).to_string()
+    }
+
+    fn config_text(root: &Path) -> String {
+        fs::read_to_string(root.join("config/poimen/config.toml")).unwrap_or_default()
+    }
+
+    #[test]
+    fn enable_and_disable_edit_only_the_user_file_and_say_to_restart() {
+        let root = sandbox("easy-switch");
+        let on = run(&root, &["enable", "--relay", "https://relay.example.com"]);
+        assert!(on.status.success(), "{}", err(&on));
+        assert!(
+            out(&on).contains("switched on") && out(&on).contains("restart the daemon"),
+            "{}",
+            out(&on)
+        );
+        let text = config_text(&root);
+        assert!(
+            text.contains("enabled = true") && text.contains("https://relay.example.com"),
+            "{text}"
+        );
+        let mode = fs::metadata(root.join("config/poimen/config.toml"))
+            .unwrap()
+            .permissions()
+            .mode();
+        assert_eq!(mode & 0o777, 0o600);
+
+        // Without a relay it says what that costs; with the public test relay it warns.
+        let again = run(&root, &["enable"]);
+        assert!(out(&again).contains("restart the daemon"));
+        let public = run(
+            &root,
+            &["enable", "--relay", "https://use1-1.relay.n0.iroh.link./"],
+        );
+        assert!(
+            out(&public).contains("public one for tests"),
+            "{}",
+            out(&public)
+        );
+
+        let off = run(&root, &["disable"]);
+        assert!(out(&off).contains("switched off"));
+        assert!(config_text(&root).contains("enabled = false"));
+
+        // Mistakes change nothing.
+        let before = config_text(&root);
+        for args in [
+            vec!["enable", "--relay", "http://plain.example.com"],
+            vec!["enable", "--relay"],
+            vec!["disable", "--relay", "https://x.example.com"],
+            vec!["enable", "--wat"],
+        ] {
+            assert!(!run(&root, &args).status.success(), "{args:?}");
+        }
+        assert_eq!(config_text(&root), before);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn the_relay_command_prints_a_valid_configuration_and_refuses_a_bad_host() {
+        let root = sandbox("easy-relay");
+        let o = run(
+            &root,
+            &[
+                "relay",
+                "--host",
+                "relay.example.com",
+                "--contact",
+                "me@example.com",
+            ],
+        );
+        assert!(o.status.success(), "{}", err(&o));
+        let parsed: toml::Table = toml::from_str(&out(&o)).expect("valid TOML");
+        assert_eq!(
+            parsed["tls"]["hostname"].as_str(),
+            Some("relay.example.com")
+        );
+        assert!(parsed["access"]["allowlist"].as_array().unwrap().is_empty());
+        for args in [
+            vec!["relay"],
+            vec!["relay", "--host", "nodot"],
+            vec!["relay", "--host", "a.b", "--contact", "x"],
+        ] {
+            assert!(!run(&root, &args).status.success(), "{args:?}");
+        }
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[cfg(not(feature = "iroh"))]
+    #[test]
+    fn doctor_in_a_build_without_the_network_says_so_and_fails() {
+        let root = sandbox("easy-doctor-none");
+        let o = run(&root, &["doctor"]);
+        assert!(!o.status.success());
+        assert!(
+            out(&o).contains("[FAIL] this build has no network support"),
+            "{}",
+            out(&o)
+        );
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[cfg(feature = "iroh")]
+    #[test]
+    fn doctor_walks_from_switched_off_to_a_healthy_daemon() {
+        let root = sandbox("easy-doctor");
+        // 1. Nothing set up: it says to switch the link on and that no daemon runs.
+        let first = run(&root, &["doctor"]);
+        assert!(!first.status.success());
+        let text = out(&first);
+        assert!(
+            text.contains("switched off") && text.contains("poimen mesh enable"),
+            "{text}"
+        );
+        assert!(text.contains("the daemon is not running"), "{text}");
+
+        // 2. A daemon that started before the link was switched on has to be restarted.
+        let _early = daemon(&root);
+        assert!(
+            run(&root, &["enable", "--relay", "https://relay.example.com"])
+                .status
+                .success()
+        );
+        let stale = out(&run(&root, &["doctor"]));
+        assert!(
+            stale.contains("[FAIL]") && stale.contains("restart the daemon"),
+            "{stale}"
+        );
+        drop(_early);
+
+        // 3. Restarted with the link on: healthy, with a hint to create or join a network.
+        let _daemon = daemon(&root);
+        let ok = run(&root, &["doctor"]);
+        assert!(ok.status.success(), "{}{}", out(&ok), err(&ok));
+        assert!(
+            out(&ok).contains("not in a network yet") && out(&ok).contains("poimen mesh create"),
+            "{}",
+            out(&ok)
+        );
+
+        // 4. After creating a network and nobody else in it, it says whom to invite.
+        assert!(run(&root, &["create", "net-1"]).status.success());
+        let alone = out(&run(&root, &["doctor"]));
+        assert!(
+            alone.contains("in a network as authority") && alone.contains("no other machine yet"),
+            "{alone}"
+        );
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[cfg(feature = "iroh")]
+    fn daemon(root: &Path) -> Daemon {
+        let runtime = root.join("run");
+        let child = cmd(root)
+            .args(["--runtime-dir", &runtime.display().to_string(), "daemon"])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        let guard = Daemon(child);
+        let deadline = Instant::now() + Duration::from_secs(15);
+        while !run(root, &["grants"]).status.success() {
+            assert!(Instant::now() < deadline, "daemon did not start");
+            thread::sleep(Duration::from_millis(50));
+        }
+        guard
+    }
+}
