@@ -35,6 +35,7 @@ impl Client {
             allowed: BTreeSet::from([id]),
             addresses: HashMap::from([(id, addrs.to_vec())]),
             port: None,
+            limits: Default::default(),
         };
         let (net, inbox) = Net::start_with(
             move || async move { IrohTransport::bind(cfg).await },

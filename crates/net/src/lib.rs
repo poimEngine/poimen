@@ -8,6 +8,7 @@
 //! Callers never touch `tokio`: [`Net::send`], [`Net::send_timeout`] and [`Inbox::recv_timeout`]
 //! are plain blocking-free or timed calls.
 
+pub mod accept_limit;
 pub mod sim;
 
 #[cfg(feature = "iroh")]
