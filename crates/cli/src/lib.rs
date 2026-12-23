@@ -72,6 +72,9 @@ COMMANDS:
                                Manage 3-tier agent skills (project > user > built-in)
   machine <list>               List local and configured private WireGuard machines
   mesh id                      Print this machine's peer id for the network link (needs the iroh build)
+  mesh grant PEER WORKSPACE [--kind KIND]...  Let a remote machine observe a workspace (all kinds by default)
+  mesh revoke PEER [WORKSPACE] Withdraw a remote machine's access, effective on its next read
+  mesh grants [PEER]           List what remote machines may observe
   work submit FILE|@NAME --workspace W --revision REV [--request-id UUIDv7] -- GOAL...
   work list W | show/cancel/resume W RUN | wait W RUN [--timeout-ms N]
   work ask [--request-id UUIDv7] -- QUESTION... | question W UID [--wait-ms N]
@@ -256,7 +259,11 @@ where
             json_cli::run_agent(&runtime, &rest)
         }
         "catalog" => roles_cli::run_catalog(&rest, false),
-        "mesh" => run_mesh(&rest).map_err(CliError::Message),
+        "mesh" => {
+            let (runtime, rest) =
+                extract_runtime_dir(runtime_override, rest).map_err(CliError::Message)?;
+            run_mesh(&runtime, &rest).map_err(CliError::Message)
+        }
         "vendor" => roles_cli::run_vendor(&rest),
         "role" => roles_cli::run_role(&rest),
         "skill" => roles_cli::run_skill(&rest),
@@ -999,9 +1006,11 @@ fn mesh_config() -> Option<poimen_config::Mesh> {
     cfg.enabled.then_some(cfg)
 }
 
-fn run_mesh(args: &[String]) -> Result<(), String> {
-    match args {
-        [id] if id == "id" => {
+const MESH_USAGE: &str = "usage: poimen mesh id | grant PEER WORKSPACE [--kind KIND]... | revoke PEER [WORKSPACE] | grants [PEER]";
+
+fn run_mesh(runtime_dir: &Path, args: &[String]) -> Result<(), String> {
+    match args.first().map(String::as_str) {
+        Some("id") if args.len() == 1 => {
             #[cfg(feature = "iroh")]
             {
                 use poimen_daemon::mesh::{default_key_path, identity};
@@ -1012,6 +1021,72 @@ fn run_mesh(args: &[String]) -> Result<(), String> {
             #[cfg(not(feature = "iroh"))]
             Err("this build has no network support (build with --features iroh)".into())
         }
-        _ => Err("usage: poimen mesh id".into()),
+        Some("grant" | "revoke" | "grants") => mesh_access(runtime_dir, args),
+        _ => Err(MESH_USAGE.into()),
+    }
+}
+
+/// Operator commands for what remote machines may observe. They go through the daemon, which owns
+/// the store, and the daemon refuses them when they come from inside an agent's pane.
+fn mesh_access(runtime_dir: &Path, args: &[String]) -> Result<(), String> {
+    let usage = || MESH_USAGE.to_string();
+    let request = match args {
+        [cmd, peer, workspace, rest @ ..] if cmd == "grant" => {
+            let mut kinds = Vec::new();
+            let mut it = rest.iter();
+            while let Some(flag) = it.next() {
+                match (flag.as_str(), it.next()) {
+                    ("--kind", Some(kind)) => kinds.push(kind.clone()),
+                    _ => return Err(usage()),
+                }
+            }
+            RequestBody::PeerGrant {
+                peer: peer.clone(),
+                workspace: workspace.clone(),
+                kinds,
+            }
+        }
+        [cmd, peer] if cmd == "revoke" => RequestBody::PeerRevoke {
+            peer: peer.clone(),
+            workspace: None,
+        },
+        [cmd, peer, workspace] if cmd == "revoke" => RequestBody::PeerRevoke {
+            peer: peer.clone(),
+            workspace: Some(workspace.clone()),
+        },
+        [cmd] if cmd == "grants" => RequestBody::PeerGrants { peer: None },
+        [cmd, peer] if cmd == "grants" => RequestBody::PeerGrants {
+            peer: Some(peer.clone()),
+        },
+        _ => return Err(usage()),
+    };
+    let revoking = matches!(request, RequestBody::PeerRevoke { .. });
+    let granting = matches!(request, RequestBody::PeerGrant { .. });
+    let mut client = DaemonClient::connect(runtime_dir)?;
+    match client.call(request)? {
+        ResponseBody::PeerAccess {
+            grants, changed, ..
+        } => {
+            if revoking {
+                println!("revoked {changed} grant(s)");
+            } else if granting {
+                println!("granted");
+            } else if grants.is_empty() {
+                println!("no peer grants");
+            }
+            if !revoking {
+                for g in grants {
+                    let kinds = if g.kinds.is_empty() {
+                        "all".to_string()
+                    } else {
+                        g.kinds.join(",")
+                    };
+                    println!("{} {} {}", g.peer, g.workspace, kinds);
+                }
+            }
+            Ok(())
+        }
+        ResponseBody::Error { code, message } => Err(fmt_daemon_error(code, &message)),
+        other => Err(format!("unexpected reply: {other:?}")),
     }
 }

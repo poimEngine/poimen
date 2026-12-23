@@ -118,6 +118,29 @@ impl Store {
         rows.collect::<Result<_, _>>().map_err(db_err)
     }
 
+    /// Every grant, or only those of `peer`.
+    pub fn peer_grants_all(&self, peer: Option<&str>) -> io::Result<Vec<PeerGrant>> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT peer,workspace,kinds FROM peer_grants WHERE (?1 IS NULL OR peer=?1) ORDER BY peer,workspace")
+            .map_err(db_err)?;
+        let rows = stmt
+            .query_map([peer], |r| {
+                let kinds: String = r.get(2)?;
+                Ok(PeerGrant {
+                    peer: r.get(0)?,
+                    workspace: r.get(1)?,
+                    kinds: kinds
+                        .split(',')
+                        .filter(|k| !k.is_empty())
+                        .map(str::to_owned)
+                        .collect(),
+                })
+            })
+            .map_err(db_err)?;
+        rows.collect::<Result<_, _>>().map_err(db_err)
+    }
+
     pub fn peer_epoch(&self) -> io::Result<u64> {
         self.conn
             .query_row("SELECT epoch FROM peer_epoch WHERE id=1", [], |r| r.get(0))
