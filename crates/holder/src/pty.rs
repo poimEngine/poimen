@@ -1,4 +1,4 @@
-//! A child process running on a PTY that this process owns.
+//! A child process that this process owns, on a PTY or on plain pipes.
 
 use crate::env::apply_pane_context;
 use poimen_domain::topology::{POIMEN_ENV_VARS, PaneContext};
@@ -6,6 +6,7 @@ use portable_pty::{Child, CommandBuilder, MasterPty, PtySize, native_pty_system}
 use std::collections::BTreeMap;
 use std::io::{self, Read, Write};
 use std::path::Path;
+use std::process::{ChildStderr, ChildStdin, ChildStdout, Command, Stdio};
 
 pub type Output = Box<dyn Read + Send>;
 pub type Input = Box<dyn Write + Send>;
@@ -14,6 +15,12 @@ pub type Input = Box<dyn Write + Send>;
 pub struct Size {
     pub rows: u16,
     pub cols: u16,
+}
+
+pub(crate) struct Pipes {
+    pub stdin: ChildStdin,
+    pub stdout: ChildStdout,
+    pub stderr: ChildStderr,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -26,7 +33,8 @@ pub struct ExitInfo {
 }
 
 pub struct Pty {
-    master: Box<dyn MasterPty + Send>,
+    /// `None` when the child runs on pipes.
+    master: Option<Box<dyn MasterPty + Send>>,
     child: Box<dyn Child + Send + Sync>,
     pid: u32,
 }
@@ -121,7 +129,7 @@ impl Pty {
         };
         Ok((
             Pty {
-                master: pair.master,
+                master: Some(pair.master),
                 child,
                 pid,
             },
@@ -130,13 +138,77 @@ impl Pty {
         ))
     }
 
+    /// Start `program` without a terminal. Like a PTY child it leads its own
+    /// session, so the same process scope finds and stops its descendants.
+    pub(crate) fn spawn_piped(
+        program: &str,
+        args: &[String],
+        cwd: Option<&Path>,
+        context: Option<&PaneContext>,
+        extra_env: &BTreeMap<String, String>,
+    ) -> io::Result<(Pty, Pipes)> {
+        use std::os::unix::process::CommandExt;
+        if !poimen_domain::session::valid_environment(extra_env) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "invalid session environment",
+            ));
+        }
+        let mut cmd = Command::new(program);
+        cmd.args(args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        if let Some(dir) = cwd {
+            cmd.current_dir(dir);
+        }
+        for (key, value) in extra_env {
+            if !POIMEN_ENV_VARS.contains(&key.as_str()) {
+                cmd.env(key, value);
+            }
+        }
+        if let Some(ctx) = context {
+            for name in POIMEN_ENV_VARS {
+                cmd.env_remove(name);
+            }
+            cmd.envs(ctx.to_env_pairs());
+        }
+        // SAFETY: setsid is async-signal-safe and touches no memory.
+        unsafe {
+            cmd.pre_exec(|| match libc::setsid() {
+                -1 => Err(io::Error::last_os_error()),
+                _ => Ok(()),
+            })
+        };
+        let mut child = cmd.spawn()?;
+        let missing = || io::Error::other("missing agent pipe");
+        let pipes = Pipes {
+            stdin: child.stdin.take().ok_or_else(missing)?,
+            stdout: child.stdout.take().ok_or_else(missing)?,
+            stderr: child.stderr.take().ok_or_else(missing)?,
+        };
+        let pid = child.id();
+        let pty = Pty {
+            master: None,
+            child: Box::new(child),
+            pid,
+        };
+        Ok((pty, pipes))
+    }
+
+    fn terminal(&self) -> io::Result<&(dyn MasterPty + Send)> {
+        self.master
+            .as_deref()
+            .ok_or_else(|| io::Error::other("the session has no terminal"))
+    }
+
     pub fn pid(&self) -> u32 {
         self.pid
     }
 
     /// Change the terminal size through the master side; the child receives SIGWINCH.
     pub fn resize(&self, size: Size) -> io::Result<()> {
-        self.master
+        self.terminal()?
             .resize(PtySize {
                 rows: size.rows,
                 cols: size.cols,
@@ -147,7 +219,7 @@ impl Pty {
     }
 
     pub fn size(&self) -> io::Result<Size> {
-        let s = self.master.get_size().map_err(io_err)?;
+        let s = self.terminal()?.get_size().map_err(io_err)?;
         Ok(Size {
             rows: s.rows,
             cols: s.cols,
@@ -191,12 +263,21 @@ impl Pty {
     pub(crate) fn nonblocking(&self) -> io::Result<Readiness> {
         use std::os::fd::BorrowedFd;
         let fd = self
-            .master
+            .terminal()?
             .as_raw_fd()
             .ok_or_else(|| io::Error::other("missing PTY descriptor"))?;
         // SAFETY: the live master owns fd throughout the borrow. Duplicate it
         // so the polling workers cannot observe a recycled descriptor.
-        let owned = unsafe { BorrowedFd::borrow_raw(fd) }.try_clone_to_owned()?;
+        Readiness::of(unsafe { BorrowedFd::borrow_raw(fd) })
+    }
+}
+
+impl Readiness {
+    /// Make `fd` nonblocking, together with every duplicate of it.
+    pub(crate) fn of(fd: std::os::fd::BorrowedFd<'_>) -> io::Result<Readiness> {
+        use std::os::fd::AsRawFd;
+        let owned = fd.try_clone_to_owned()?;
+        let fd = fd.as_raw_fd();
         // SAFETY: F_GETFL takes only this live descriptor. F_SETFL takes integer flags.
         let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
         if flags < 0 || unsafe { libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) } < 0 {
@@ -204,9 +285,7 @@ impl Pty {
         }
         Ok(Readiness(owned))
     }
-}
 
-impl Readiness {
     pub(crate) fn wait(&self, events: libc::c_short) -> io::Result<()> {
         use std::os::fd::AsRawFd;
         let mut poll = libc::pollfd {

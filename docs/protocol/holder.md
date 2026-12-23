@@ -89,12 +89,37 @@ If the queue fills or a socket write fails, the holder closes that connection. R
 
 Run `cargo test --locked -p poimen-cli --test holder_pressure` on Linux for stopped-child, saturation, resubscription, descriptor and replay checks against a real PTY.
 
+## Sessions without a terminal
+
+`poimen holder --frames` runs an agent with its standard input and output on pipes. `hello_ok.capabilities` then contains `frames`. The process leads its own session, so the scope, the memory accounting and `terminate` are those of a PTY. No client starts this mode yet.
+
+A frame is one line. The holder numbers each line from 1 and never interprets it.
+
+| Request | Reply | Effect |
+| --- | --- | --- |
+| `read_frame` | `frame` or `frames` | Up to 32 KiB of a frame. Waits up to 30,000 ms for it. `frames` means that it has not arrived |
+| `confirm_frames` | `done` | Release every frame up to `seq`. Store them first |
+| `write_frame` | `done` or `duplicate` | Send one line in consecutive parts on one connection. Nothing is queued until `last` |
+| `frame_status` | `frames` | The range held, its size, why reading stopped and whether the agent ended |
+
+Read from the frame after the last one stored. After a crash of the daemon, the holder still has everything that was not confirmed.
+
+- **Storage:** 32 MiB and 65,536 frames per session, in `frames/` beside the state database, because the runtime directory is often in memory. The file has no name after it is created. It disappears with the holder, so a crash of the holder loses the unconfirmed frames.
+- **Full journal or disk:** the holder stops reading and the agent waits. `stall` is `full`, `storage_full` or `storage_failed`. Reading resumes after a confirmation or when space returns.
+- **`kind`:** `complete`, `partial` when the output ended before a newline, or `too_large` over 8 MiB. The last one keeps its number and size without its content.
+- **Input:** a message has at most 1 MiB, counting the newline that the holder adds. `input_seq` follows the rules of [`write`](#input-ordering). `done` means queued, not read by the agent.
+- **Agent's log:** `snapshot` returns the last bytes of its standard error. It is never read as frames.
+- **End:** once the agent has ended, the holder stays until every frame is confirmed or `terminate` arrives.
+
+Requests about the terminal answer `invalid_state`. No process managed by Poimen can use these requests or the log, not even the agent itself, because they carry a conversation.
+
 ## What can be repeated
 
 | Request | Safe to repeat |
 | --- | --- |
 | `hello`, `status`, `snapshot`, `subscribe`, `resize`, `terminate` | Yes |
-| `write` | Yes, with the same `input_seq` |
+| `write`, `write_frame` | Yes, with the same `input_seq` |
+| `read_frame`, `confirm_frames`, `frame_status` | Yes |
 
 ## Not covered yet
 

@@ -74,6 +74,8 @@ pub struct NetSettings {
     pub allowed: Vec<String>,
     pub port: Option<u16>,
     pub announce_secs: Option<u64>,
+    /// Set by the daemon when it starts the helper; callers leave it `None`.
+    pub door: Option<poimen_protocol::netd::DoorConfig>,
 }
 
 /// Answers a read that a machine with an agreement makes: `(peer id, operation)`.
@@ -304,6 +306,7 @@ fn run_generation(
         allowed: settings.allowed.clone(),
         port: settings.port,
         announce_secs: settings.announce_secs,
+        door: settings.door.clone(),
     };
     if link.send(&ToNetd::Start { config }).is_err() {
         return false;

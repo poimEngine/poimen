@@ -60,6 +60,37 @@ fn requests() -> Vec<(&'static str, HolderRequest)> {
             "holder-req-subscribe-latest",
             r(8, HolderRequestBody::Subscribe { from: None }),
         ),
+        (
+            "holder-req-read-frame",
+            r(
+                11,
+                HolderRequestBody::ReadFrame {
+                    seq: 7,
+                    offset: 32768,
+                    wait_ms: 10_000,
+                },
+            ),
+        ),
+        (
+            "holder-req-confirm-frames",
+            r(12, HolderRequestBody::ConfirmFrames { seq: 7 }),
+        ),
+        (
+            "holder-req-write-frame",
+            r(
+                13,
+                HolderRequestBody::WriteFrame {
+                    input_seq: 6,
+                    offset: 0,
+                    data: b"{\"id\":1}".to_vec(),
+                    last: true,
+                },
+            ),
+        ),
+        (
+            "holder-req-frame-status",
+            r(14, HolderRequestBody::FrameStatus),
+        ),
     ]
 }
 
@@ -105,6 +136,32 @@ fn responses() -> Vec<(&'static str, HolderResponse)> {
             r(2, HolderResponseBody::Status { status }),
         ),
         ("holder-res-done", r(4, HolderResponseBody::Done)),
+        (
+            "holder-res-frame",
+            r(
+                11,
+                HolderResponseBody::Frame {
+                    seq: 7,
+                    kind: FrameKind::Complete,
+                    size: 32770,
+                    offset: 32768,
+                    data: b"\xff}".to_vec(),
+                },
+            ),
+        ),
+        (
+            "holder-res-frames",
+            r(
+                14,
+                HolderResponseBody::Frames {
+                    first_seq: 7,
+                    next_seq: 9,
+                    pending_bytes: 40000,
+                    stall: Some(FrameStall::Full),
+                    closed: false,
+                },
+            ),
+        ),
         ("holder-res-duplicate", r(3, HolderResponseBody::Duplicate)),
         (
             "holder-res-snapshot",
