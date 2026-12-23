@@ -207,3 +207,46 @@ fn revoking_through_the_bridge_closes_the_link_and_allowing_readmits() {
     }
     assert_eq!(got.expect("readmitted").payload, b"after");
 }
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_peer_route_keeps_relays_and_addresses_and_ignores_the_rest() {
+    use poimen_net::Transport;
+    let (ka, kb) = (SecretKey::generate(), SecretKey::generate());
+    let a = IrohTransport::bind(IrohConfig {
+        secret: ka,
+        relays: vec![],
+        allowed: BTreeSet::from([kb.public()]),
+        addresses: HashMap::new(),
+        port: None,
+        limits: Default::default(),
+    })
+    .await
+    .unwrap();
+    let peer = kb.public();
+    assert_eq!(a.known_route(peer), (vec![], vec![]));
+    let many: Vec<String> = (0..9)
+        .map(|i| format!("https://relay{i}.example.com"))
+        .collect();
+    let mut hints = many.clone();
+    hints.extend([
+        "10.1.2.3:4000".to_string(),
+        "nonsense".to_string(),
+        "http://insecure.example.com".to_string(),
+    ]);
+    a.hint(&peer.to_string(), &hints).await;
+    let (relays, addresses) = a.known_route(peer);
+    assert_eq!(relays.len(), 4, "relays are bounded");
+    assert_eq!(
+        addresses,
+        vec!["10.1.2.3:4000".parse::<std::net::SocketAddr>().unwrap()]
+    );
+    // A new announcement replaces the old route instead of piling up.
+    a.hint(
+        &peer.to_string(),
+        &["https://relay-b.example.com".to_string()],
+    )
+    .await;
+    assert_eq!(a.known_route(peer).0.len(), 1);
+    // A hint for a key that is not valid is dropped.
+    a.hint("nope", &["https://x.example.com".to_string()]).await;
+}

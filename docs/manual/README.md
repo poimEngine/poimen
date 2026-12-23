@@ -257,6 +257,7 @@ allowed = ["<id de 64 caracteres hexadecimales>"]   # vacío: no admite a nadie
 - Toda conexión va cifrada de extremo a extremo (QUIC con TLS 1.3 entre claves públicas); el relay solo ve direcciones, ids y volumen. Una conexión de un id que no esté en `allowed` se cierra justo después del saludo, antes de entregar datos.
 - Al arrancar con `enabled = true`, el daemon imprime `poimen network link on, peer id ...`. Con `enabled = false` (o sin sección) no crea clave, hilo ni conexión. Retirada: `enabled = false` y reiniciar el daemon.
 - Medido: unos 11 MiB más de memoria en el daemon con el enlace conectado a un relay. El enlace sirve lecturas (listar, leer y vigilar recursos) a los pares con concesión; no ejecuta nada en tu máquina.
+- Relay: para uso real monta uno propio; el público de n0 es solo para pruebas y el daemon avisa si lo usas. Guía completa en [relay.md](relay.md): qué ve el relay (direcciones, ids y volumen, nunca el contenido), cómo montarlo con una lista de equipos permitidos y qué pasa si un equipo cambia de relay.
 
 Para dar acceso a un equipo remoto hay dos pasos: estar en `allowed` solo le deja conectar; lo que puede ver lo fija una concesión que decide el operador desde esta máquina:
 
@@ -656,6 +657,7 @@ chmod 600 ~/.config/poimen/config.toml ~/.config/poimen/init.lua 2>/dev/null || 
 | 2026-12-23 | Issue #238 (arranque desde la configuración) | Sección `[mesh]` (apagada por defecto, solo ámbito de usuario), `poimen mesh id` y arranque opcional del enlace entre equipos con iroh en binarios compilados con `--features iroh`. |
 | 2026-12-23 | Issue #157 (acceso de pares) | `poimen mesh grant`, `mesh grants` y `mesh revoke`: qué puede observar cada equipo remoto, por workspace y tipo de recurso, con efecto en su siguiente lectura. Solo el operador, nunca un agente. Conceder admite al equipo en vivo; retirar la última concesión cierra su conexión. |
 | 2026-12-23 | Issue #241 (red de equipos) | `poimen mesh create`, `invite`, `join`, `remove` y `members`: una red con una autoridad, invitaciones de un solo uso ligadas a un equipo y una lista firmada con época que los equipos se pasan entre sí. |
+| 2026-12-23 | Issue #240 (relay) | Política de relay: sin relay por defecto, aviso si se usa el público de n0, guía `relay.md` para montar uno propio con lista de equipos, y anuncio de ruta entre miembros para encontrar a un equipo que cambia de relay. |
 
 ## Consultar la política de recursos
 
