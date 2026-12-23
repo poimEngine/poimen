@@ -4,7 +4,7 @@
 use poimen_local::command::run_piped;
 use poimen_protocol::v2::git::{GitEntry, GitPath, GitSection, GitWorktree};
 use sha2::{Digest, Sha256};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsStr;
 use std::io::{self, Read};
 use std::os::unix::ffi::OsStrExt;
@@ -12,9 +12,13 @@ use std::os::unix::fs::MetadataExt;
 use std::os::unix::net::UnixStream;
 use std::path::{Component, Path, PathBuf};
 use std::process::Command;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Condvar, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 use uuid::Uuid;
+
+mod writes;
+pub(crate) use writes::{Changed, Commit};
 
 const BINARY_BYTES: usize = 4096;
 const STATUS_BYTES: usize = 1024 * 1024;
@@ -40,16 +44,30 @@ struct Known {
 }
 
 #[derive(Default)]
-pub(crate) struct Service {
-    known: Mutex<BTreeMap<Uuid, Known>>,
-    running: Mutex<usize>,
-    freed: Condvar,
+struct Load {
+    running: usize,
+    /// Worktrees with a change in progress, by device and inode.
+    writing: BTreeSet<(u64, u64)>,
 }
 
-/// The client waiting for this answer. Git stops when it leaves or expires.
+#[derive(Default)]
+pub(crate) struct Service {
+    known: Mutex<BTreeMap<Uuid, Known>>,
+    load: Mutex<Load>,
+    freed: Condvar,
+    jobs: Mutex<BTreeMap<Uuid, writes::Job>>,
+    ended: Condvar,
+}
+
+/// Git stops when the client waiting for it leaves, or when the flag is set.
+pub(crate) enum Stop<'a> {
+    Client(&'a UnixStream),
+    Flag(&'a AtomicBool),
+}
+
 pub(crate) struct Call<'a> {
     pub service: &'a Service,
-    pub conn: &'a UnixStream,
+    pub stop: Stop<'a>,
     pub until: Instant,
 }
 
@@ -71,8 +89,8 @@ pub(crate) struct Diff {
 struct Slot<'a>(&'a Service);
 impl Drop for Slot<'_> {
     fn drop(&mut self) {
-        *lock(&self.0.running) -= 1;
-        self.0.freed.notify_one();
+        lock(&self.0.load).running -= 1;
+        self.0.freed.notify_all();
     }
 }
 
@@ -129,15 +147,19 @@ pub(crate) fn relative(path: &GitPath) -> Outcome<PathBuf> {
 }
 
 fn git(worktree: &Path) -> Command {
-    let mut command = Command::new("git");
+    let mut command = plain(worktree);
     command
-        .arg("-C")
-        .arg(worktree)
         // Reading must not run the program a repository names as its monitor.
         .args(["--literal-pathspecs", "-c", "core.fsmonitor=false"])
         .env("LC_ALL", "C")
         // `status` would otherwise rewrite the index to refresh its cache.
         .env("GIT_OPTIONAL_LOCKS", "0");
+    command
+}
+
+fn plain(worktree: &Path) -> Command {
+    let mut command = Command::new("git");
+    command.arg("-C").arg(worktree);
     // The daemon may have been started from a hook of some other repository.
     for name in [
         "GIT_DIR",
@@ -168,12 +190,21 @@ fn printable(text: &str) -> String {
 
 impl Call<'_> {
     fn gone(&self) -> bool {
-        poimen_local::disconnected(self.conn).unwrap_or(true)
+        match self.stop {
+            Stop::Client(conn) => poimen_local::disconnected(conn).unwrap_or(true),
+            Stop::Flag(flag) => flag.load(Ordering::SeqCst),
+        }
     }
 
     fn slot(&self) -> Outcome<Slot<'_>> {
-        let mut running = lock(&self.service.running);
-        while *running >= MAX_RUNNING {
+        let mut load = self.wait(|load| load.running < MAX_RUNNING)?;
+        load.running += 1;
+        Ok(Slot(self.service))
+    }
+
+    fn wait(&self, mut ready: impl FnMut(&mut Load) -> bool) -> Outcome<MutexGuard<'_, Load>> {
+        let mut load = lock(&self.service.load);
+        while !ready(&mut load) {
             if self.gone() {
                 return Err("cancelled");
             }
@@ -181,20 +212,28 @@ impl Call<'_> {
             if left.is_zero() {
                 return Err("deadline_expired");
             }
-            (running, _) = self
+            (load, _) = self
                 .service
                 .freed
-                .wait_timeout(running, left.min(Duration::from_millis(100)))
+                .wait_timeout(load, left.min(Duration::from_millis(100)))
                 .unwrap_or_else(|e| e.into_inner());
         }
-        *running += 1;
-        Ok(Slot(self.service))
+        Ok(load)
     }
 
     /// `Ok(false)` when Git ran and reported a failure.
     fn run(&self, command: &mut Command, sink: &mut dyn FnMut(&[u8]) -> bool) -> Outcome<bool> {
+        self.run_with(command, false, sink)
+    }
+
+    fn run_with(
+        &self,
+        command: &mut Command,
+        errors: bool,
+        sink: &mut dyn FnMut(&[u8]) -> bool,
+    ) -> Outcome<bool> {
         let _slot = self.slot()?;
-        run_piped(command, self.until, &mut || self.gone(), sink)
+        run_piped(command, errors, self.until, &mut || self.gone(), sink)
             .map(|f| f.success || f.stopped)
             .map_err(|e| match e.kind() {
                 io::ErrorKind::TimedOut => "deadline_expired",

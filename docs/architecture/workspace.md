@@ -26,7 +26,7 @@ The core is a Cargo workspace under `crates/`.
 - The **daemon** starts a holder as a separate process through an executable path and never links the `holder` crate, so a daemon restart does not end sessions.
 - The **`poimen` binary** (`cli`) links both `daemon` and `holder` solely to dispatch its `poimen daemon` and `poimen holder` subcommands from one executable; client subcommands (`start`, `list`, `inspect`, `attach`, `stop`) talk to the daemon and holder using `local` and `protocol`.
 - External clients can use the SDK for authenticated access.
-- The **daemon** runs Git for `git_open`, `git_status` and `git_diff`, so clients do not need the repository or Git themselves. Staging and committing from the TUI still run in its own process.
+- The **daemon** runs Git for the `git_*` methods, so clients do not need the repository or Git themselves.
 
 ## Planned crates
 

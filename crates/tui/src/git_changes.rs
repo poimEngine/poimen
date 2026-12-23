@@ -1,15 +1,14 @@
 //! Git-only Changes & Diff inspection grouped by repository and worktree (aligned with `poimen-context` `06.1`).
 
-use poimen_sdk::git::{Diff, GitEntry, GitPath, GitSection, MAX_DIFF_BYTES};
+use poimen_sdk::git::{Diff, GitCommitPhase, GitEntry, GitPath, GitSection, MAX_DIFF_BYTES};
 use poimen_sdk::{
     ControlClient, ControlError,
-    control::Uuid,
-    git::{diff, open, status},
+    control::{Operation, Uuid},
+    git::{change, commit, commit_env, diff, open, status},
 };
 use std::ffi::OsString;
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::path::{Path, PathBuf};
-use std::process::Command;
 use std::time::{Duration, Instant};
 
 const PREVIEW_BYTES: u32 = 64 * 1024;
@@ -66,6 +65,9 @@ pub struct GitChangeItem {
 /// One worktree group with its inline repository + branch header (`06.1` PR #9).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WorktreeChangesGroup {
+    pub worktree: Uuid,
+    /// HEAD and index as shown. A change against any other version is refused.
+    pub version: String,
     pub repo_name: String,
     pub worktree_path: PathBuf,
     pub branch: String,
@@ -91,6 +93,10 @@ fn explain(error: ControlError) -> String {
             "the running daemon is older than this TUI: restart it to view Git changes".into()
         }
         ControlError::DeadlineExpired => "Git did not answer in time".into(),
+        ControlError::Rejected { code, .. } if code == "conflict" => {
+            "the index changed outside this view: review the list and repeat".into()
+        }
+        ControlError::Rejected { code, message } if code == "git_failed" => message,
         other => other.to_string(),
     }
 }
@@ -136,6 +142,8 @@ pub fn collect_worktree_changes(
                 })
                 .collect::<Result<_, ControlError>>()?;
             groups.push(WorktreeChangesGroup {
+                worktree: tree.worktree,
+                version: found.version,
                 repo_name: tree.repository,
                 worktree_path,
                 branch: found.branch,
@@ -179,10 +187,16 @@ impl GitChangeItem {
             .unwrap_or_else(|| format!("{:?}", self.path))
     }
 
-    fn paths(&self, command: &mut Command) {
-        command.arg("--").arg(&self.path);
-        if let Some(old) = &self.renamed_from {
-            command.arg(old);
+    fn entry(&self) -> GitEntry {
+        GitEntry {
+            path: GitPath::new(self.path.as_bytes()),
+            renamed_from: self
+                .renamed_from
+                .as_ref()
+                .map(|p| GitPath::new(p.as_bytes())),
+            section: self.section.into(),
+            letter: self.status_letter,
+            binary: self.binary,
         }
     }
 }
@@ -199,16 +213,6 @@ fn printable(text: &str) -> String {
     out
 }
 
-fn git(worktree: &Path) -> Command {
-    let mut command = Command::new("git");
-    command
-        .arg("-C")
-        .arg(worktree)
-        .arg("--literal-pathspecs")
-        .env("LC_ALL", "C");
-    command
-}
-
 /// Only preview a bounded prefix. The daemon checks the path again on every read.
 pub fn load_file_diff(socket: &Path, workspace: &str, item: &GitChangeItem) -> Vec<String> {
     let label = item.display_path();
@@ -218,22 +222,12 @@ pub fn load_file_diff(socket: &Path, workspace: &str, item: &GitChangeItem) -> V
     }
     let untracked = item.section == ChangeSection::Untracked;
     let until = Instant::now() + PATIENCE;
-    let entry = GitEntry {
-        path: GitPath::new(item.path.as_bytes()),
-        renamed_from: item
-            .renamed_from
-            .as_ref()
-            .map(|p| GitPath::new(p.as_bytes())),
-        section: item.section.into(),
-        letter: item.status_letter,
-        binary: item.binary,
-    };
     let read = ControlClient::connect_until(socket, until).and_then(|mut client| {
         diff(
             &mut client,
             workspace,
             item.worktree,
-            &entry,
+            &item.entry(),
             PREVIEW_BYTES,
             until,
         )
@@ -270,55 +264,88 @@ pub fn load_file_diff(socket: &Path, workspace: &str, item: &GitChangeItem) -> V
     out
 }
 
-fn change_index(item: &GitChangeItem, args: &[&str]) -> Result<(), String> {
-    let mut command = git(&item.worktree_path);
-    command.args(args);
-    item.paths(&mut command);
-    let out = command
-        .output()
-        .map_err(|e| format!("git {} failed: {e}", args[0]))?;
-    if out.status.success() {
-        Ok(())
-    } else {
-        Err(String::from_utf8_lossy(&out.stderr).trim().to_string())
-    }
+/// Stage or unstage what the view shows. The working copy is left intact.
+pub fn change_file(
+    socket: &Path,
+    workspace: &str,
+    groups: &[WorktreeChangesGroup],
+    item: &GitChangeItem,
+    stage: bool,
+) -> Result<(), String> {
+    let until = Instant::now() + PATIENCE;
+    let version = groups
+        .iter()
+        .find(|g| g.worktree == item.worktree)
+        .map_or("", |g| g.version.as_str());
+    ControlClient::connect_until(socket, until)
+        .and_then(|mut client| {
+            change(
+                &mut client,
+                workspace,
+                item.worktree,
+                version,
+                &item.entry(),
+                stage,
+                until,
+            )
+        })
+        .map(|_| ())
+        .map_err(explain)
 }
 
-pub fn stage_file(item: &GitChangeItem) -> Result<(), String> {
-    change_index(item, &["add"])
-}
-
-/// Omitting a revision lets Git reset the path against the empty tree on
-/// an unborn branch. The working copy is left intact in either case.
-pub fn unstage_file(item: &GitChangeItem) -> Result<(), String> {
-    change_index(item, &["reset", "-q"])
-}
-
-/// Commit staged changes in `worktree_path` with explicit `message`.
-pub fn commit_worktree(worktree_path: &Path, message: &str) -> Result<String, String> {
-    let trimmed = message.trim();
-    if trimmed.is_empty() {
+/// Commit what is staged and wait for the hooks. Run it outside the UI loop.
+pub fn commit_worktree(
+    socket: &Path,
+    workspace: &str,
+    group: &WorktreeChangesGroup,
+    message: &str,
+) -> Result<String, String> {
+    if message.trim().is_empty() {
         return Err("commit message must not be empty".to_string());
     }
-    let out = Command::new("git")
-        .arg("-C")
-        .arg(worktree_path)
-        .args(["commit", "-m", trimmed])
-        .output()
-        .map_err(|e| format!("git commit failed: {e}"))?;
-    if out.status.success() {
-        let first = String::from_utf8_lossy(&out.stdout)
-            .lines()
-            .next()
-            .unwrap_or("committed")
-            .to_string();
-        Ok(first)
-    } else {
-        let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
-        if err.is_empty() {
-            Err(String::from_utf8_lossy(&out.stdout).trim().to_string())
-        } else {
-            Err(err)
+    let request_id = Uuid::now_v7();
+    let mut operation = Operation::GitCommit {
+        workspace: workspace.into(),
+        worktree: group.worktree,
+        version: group.version.clone(),
+        request_id,
+        message: message.into(),
+        env: commit_env(),
+    };
+    let mut started = false;
+    let end = loop {
+        let until = Instant::now() + PATIENCE;
+        let state = ControlClient::connect_until(socket, until)
+            .and_then(|mut client| commit(&mut client, operation, until));
+        match state {
+            Ok(state) if state.phase == GitCommitPhase::Running => started = true,
+            Ok(state) => break state,
+            // Git keeps going without us. Do not call that a failure.
+            Err(e @ (ControlError::Transport(_) | ControlError::DeadlineExpired)) => {
+                return Err(format!("outcome unknown, check git log: {}", explain(e)));
+            }
+            Err(e) if started => {
+                return Err(format!("outcome unknown, check git log: {}", explain(e)));
+            }
+            Err(e) => return Err(explain(e)),
         }
+        operation = Operation::GitCommitStatus {
+            workspace: workspace.into(),
+            request_id,
+            wait_ms: 10_000,
+        };
+    };
+    let said = end.output.unwrap_or_default();
+    match end.phase {
+        // Git's own summary comes after whatever the hooks wrote.
+        GitCommitPhase::Committed => Ok(said
+            .lines()
+            .rfind(|l| l.starts_with('[') && l.contains("] "))
+            .map(str::to_owned)
+            .or(end.commit)
+            .unwrap_or_else(|| "committed".into())),
+        GitCommitPhase::Unknown => Err("outcome unknown, check git log".into()),
+        _ if said.is_empty() => Err("Git gave no reason".into()),
+        _ => Err(said),
     }
 }

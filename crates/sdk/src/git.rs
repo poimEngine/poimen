@@ -1,8 +1,9 @@
-//! Git reads through the daemon, with pages already joined. Keep one client
+//! Git through the daemon, with pages already joined. Keep one client
 //! for a whole read: the daemon ties each snapshot to its connection.
 use crate::{ControlClient, ControlError, control::Uuid};
 pub use poimen_protocol::v2::git::{
-    GitDiff, GitEntry, GitPath, GitSection, GitStatus, GitWorktree, MAX_DIFF_BYTES,
+    COMMIT_ENV, GitCommitPhase, GitCommitState, GitDiff, GitEntry, GitPath, GitSection, GitStatus,
+    GitWorktree, MAX_DIFF_BYTES,
 };
 use poimen_protocol::v2::{Operation, Reply};
 use std::time::Instant;
@@ -102,5 +103,61 @@ pub fn diff(
                 bytes,
             });
         }
+    }
+}
+
+/// Stage or unstage one entry. `version` comes from the status that showed it.
+/// Returns the new version. `conflict` means someone else changed the index.
+pub fn change(
+    client: &mut ControlClient,
+    workspace: &str,
+    worktree: Uuid,
+    version: &str,
+    entry: &GitEntry,
+    stage: bool,
+    deadline: Instant,
+) -> Result<String, ControlError> {
+    let (workspace, version) = (workspace.into(), version.into());
+    let (path, renamed_from) = (entry.path.clone(), entry.renamed_from.clone());
+    let operation = if stage {
+        Operation::GitStage {
+            workspace,
+            worktree,
+            version,
+            path,
+            renamed_from,
+        }
+    } else {
+        Operation::GitUnstage {
+            workspace,
+            worktree,
+            version,
+            path,
+            renamed_from,
+        }
+    };
+    match client.call_until(operation, deadline)? {
+        Reply::GitChanged { version, .. } => Ok(version),
+        _ => Err(ControlError::InvalidReply),
+    }
+}
+
+/// This process's values for the variables a commit accepts.
+pub fn commit_env() -> std::collections::BTreeMap<String, String> {
+    COMMIT_ENV
+        .iter()
+        .filter_map(|name| Some((name.to_string(), std::env::var(name).ok()?)))
+        .collect()
+}
+
+/// Send `git_commit`, `git_commit_status` or `git_commit_cancel`.
+pub fn commit(
+    client: &mut ControlClient,
+    operation: Operation,
+    deadline: Instant,
+) -> Result<GitCommitState, ControlError> {
+    match client.call_until(operation, deadline)? {
+        Reply::GitCommit { commit } => Ok(commit),
+        _ => Err(ControlError::InvalidReply),
     }
 }

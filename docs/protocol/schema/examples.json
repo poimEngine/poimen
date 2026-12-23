@@ -207,6 +207,138 @@
       }
     }
   },
+  "git_commit": {
+    "invalid_request": {
+      "deadline_ms": 800000,
+      "id": 22,
+      "operation": {
+        "env": {
+          "PATH": "/usr/bin:/bin"
+        },
+        "message": "Fix the parser",
+        "method": "git_commit",
+        "principal": "untrusted",
+        "request_id": "01990402-0000-7000-8000-000000000011",
+        "version": "1111111111111111111111111111111111111111111111111111111111111111",
+        "workspace": "w1",
+        "worktree": "01990402-0000-7000-8000-00000000000f"
+      }
+    },
+    "rejection": {
+      "id": 22,
+      "result": {
+        "code": "invalid_request",
+        "message": "invalid_request",
+        "type": "error"
+      }
+    },
+    "request": {
+      "deadline_ms": 800000,
+      "id": 22,
+      "operation": {
+        "env": {
+          "PATH": "/usr/bin:/bin"
+        },
+        "message": "Fix the parser",
+        "method": "git_commit",
+        "request_id": "01990402-0000-7000-8000-000000000011",
+        "version": "1111111111111111111111111111111111111111111111111111111111111111",
+        "workspace": "w1",
+        "worktree": "01990402-0000-7000-8000-00000000000f"
+      }
+    },
+    "response": {
+      "id": 22,
+      "result": {
+        "commit": {
+          "phase": "running",
+          "request_id": "01990402-0000-7000-8000-000000000011"
+        },
+        "type": "git_commit"
+      }
+    }
+  },
+  "git_commit_cancel": {
+    "invalid_request": {
+      "deadline_ms": 800000,
+      "id": 24,
+      "operation": {
+        "method": "git_commit_cancel",
+        "principal": "untrusted",
+        "request_id": "01990402-0000-7000-8000-000000000011",
+        "workspace": "w1"
+      }
+    },
+    "rejection": {
+      "id": 24,
+      "result": {
+        "code": "invalid_request",
+        "message": "invalid_request",
+        "type": "error"
+      }
+    },
+    "request": {
+      "deadline_ms": 800000,
+      "id": 24,
+      "operation": {
+        "method": "git_commit_cancel",
+        "request_id": "01990402-0000-7000-8000-000000000011",
+        "workspace": "w1"
+      }
+    },
+    "response": {
+      "id": 24,
+      "result": {
+        "commit": {
+          "phase": "cancelled",
+          "request_id": "01990402-0000-7000-8000-000000000011"
+        },
+        "type": "git_commit"
+      }
+    }
+  },
+  "git_commit_status": {
+    "invalid_request": {
+      "deadline_ms": 800000,
+      "id": 23,
+      "operation": {
+        "method": "git_commit_status",
+        "principal": "untrusted",
+        "request_id": "01990402-0000-7000-8000-000000000011",
+        "wait_ms": 10000,
+        "workspace": "w1"
+      }
+    },
+    "rejection": {
+      "id": 23,
+      "result": {
+        "code": "invalid_request",
+        "message": "invalid_request",
+        "type": "error"
+      }
+    },
+    "request": {
+      "deadline_ms": 800000,
+      "id": 23,
+      "operation": {
+        "method": "git_commit_status",
+        "request_id": "01990402-0000-7000-8000-000000000011",
+        "wait_ms": 10000,
+        "workspace": "w1"
+      }
+    },
+    "response": {
+      "id": 23,
+      "result": {
+        "commit": {
+          "commit": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "phase": "committed",
+          "request_id": "01990402-0000-7000-8000-000000000011"
+        },
+        "type": "git_commit"
+      }
+    }
+  },
   "git_diff": {
     "invalid_request": {
       "deadline_ms": 800000,
@@ -300,6 +432,47 @@
       }
     }
   },
+  "git_stage": {
+    "invalid_request": {
+      "deadline_ms": 800000,
+      "id": 20,
+      "operation": {
+        "method": "git_stage",
+        "path": "c3JjL2xpYi5ycw==",
+        "principal": "untrusted",
+        "version": "0000000000000000000000000000000000000000000000000000000000000000",
+        "workspace": "w1",
+        "worktree": "01990402-0000-7000-8000-00000000000f"
+      }
+    },
+    "rejection": {
+      "id": 20,
+      "result": {
+        "code": "invalid_request",
+        "message": "invalid_request",
+        "type": "error"
+      }
+    },
+    "request": {
+      "deadline_ms": 800000,
+      "id": 20,
+      "operation": {
+        "method": "git_stage",
+        "path": "c3JjL2xpYi5ycw==",
+        "version": "0000000000000000000000000000000000000000000000000000000000000000",
+        "workspace": "w1",
+        "worktree": "01990402-0000-7000-8000-00000000000f"
+      }
+    },
+    "response": {
+      "id": 20,
+      "result": {
+        "type": "git_changed",
+        "version": "1111111111111111111111111111111111111111111111111111111111111111",
+        "worktree": "01990402-0000-7000-8000-00000000000f"
+      }
+    }
+  },
   "git_status": {
     "invalid_request": {
       "deadline_ms": 800000,
@@ -347,6 +520,47 @@
           "worktree": "01990402-0000-7000-8000-00000000000f"
         },
         "type": "git_status"
+      }
+    }
+  },
+  "git_unstage": {
+    "invalid_request": {
+      "deadline_ms": 800000,
+      "id": 21,
+      "operation": {
+        "method": "git_unstage",
+        "path": "c3JjL2xpYi5ycw==",
+        "principal": "untrusted",
+        "version": "1111111111111111111111111111111111111111111111111111111111111111",
+        "workspace": "w1",
+        "worktree": "01990402-0000-7000-8000-00000000000f"
+      }
+    },
+    "rejection": {
+      "id": 21,
+      "result": {
+        "code": "invalid_request",
+        "message": "invalid_request",
+        "type": "error"
+      }
+    },
+    "request": {
+      "deadline_ms": 800000,
+      "id": 21,
+      "operation": {
+        "method": "git_unstage",
+        "path": "c3JjL2xpYi5ycw==",
+        "version": "1111111111111111111111111111111111111111111111111111111111111111",
+        "workspace": "w1",
+        "worktree": "01990402-0000-7000-8000-00000000000f"
+      }
+    },
+    "response": {
+      "id": 21,
+      "result": {
+        "type": "git_changed",
+        "version": "0000000000000000000000000000000000000000000000000000000000000000",
+        "worktree": "01990402-0000-7000-8000-00000000000f"
       }
     }
   },

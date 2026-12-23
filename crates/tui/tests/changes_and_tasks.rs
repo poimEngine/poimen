@@ -7,8 +7,8 @@ use poimen_tui::activity::AgentActivity;
 use poimen_tui::commands::{PaletteCommand, parse_command};
 use poimen_tui::focus::{Action, FocusMode, InputRouter};
 use poimen_tui::git_changes::{
-    ChangeSection, GitChangeItem, WorktreeChangesGroup, collect_worktree_changes, commit_worktree,
-    flatten_change_items, load_file_diff, stage_file, unstage_file,
+    ChangeSection, GitChangeItem, WorktreeChangesGroup, change_file, collect_worktree_changes,
+    commit_worktree, flatten_change_items, load_file_diff,
 };
 use poimen_tui::layout::{
     HitAction, LayoutMetrics, OverlayMode, SessionSummary, ViewState, render_with_layout,
@@ -116,6 +116,11 @@ impl Daemon {
     fn collect(&self, dir: &Path) -> Vec<WorktreeChangesGroup> {
         collect_worktree_changes(&self.socket, "w1", dir).unwrap()
     }
+    /// Act on a fresh status, as the view does after every change.
+    fn change(&self, item: &GitChangeItem, stage: bool) -> Result<(), String> {
+        let groups = self.collect(&item.worktree_path);
+        change_file(&self.socket, "w1", &groups, item, stage)
+    }
     fn load(&self, item: &GitChangeItem) -> Vec<String> {
         load_file_diff(&self.socket, "w1", item)
     }
@@ -192,17 +197,30 @@ fn git_changes_groups_by_worktree_handles_binary_and_stages_unstages_commits() {
     assert!(diff_lines.iter().any(|l| l.starts_with("+world")));
 
     // Stage -> Unstage -> Stage + Commit inside main worktree.
-    stage_file(&mod_item).unwrap();
+    daemon.change(&mod_item, true).unwrap();
     let after_stage = daemon.collect(&repo);
     assert!(
         flatten_change_items(&after_stage)
             .iter()
             .any(|i| i.path == "app.txt" && i.section == ChangeSection::Staged)
     );
-    unstage_file(&mod_item).unwrap();
-    stage_file(&mod_item).unwrap();
-    let summary = commit_worktree(&repo, "update app.txt").unwrap();
-    assert!(!summary.is_empty());
+    daemon.change(&mod_item, false).unwrap();
+    daemon.change(&mod_item, true).unwrap();
+    // The first view is outdated by now, so acting on it must be refused.
+    let stale = change_file(&daemon.socket, "w1", &groups, &mod_item, false).unwrap_err();
+    assert!(stale.contains("index changed"), "{stale}");
+    let commit =
+        |message| commit_worktree(&daemon.socket, "w1", &daemon.collect(&repo)[0], message);
+    let summary = commit("update app.txt").unwrap();
+    assert!(
+        summary.starts_with("[main ") && summary.ends_with("] update app.txt"),
+        "{summary}"
+    );
+    let nothing = commit("again").unwrap_err();
+    assert!(
+        nothing.contains("no changes added") || nothing.contains("nothing"),
+        "{nothing}"
+    );
 
     // Outside a repository the view stays empty. Without a daemon it says why.
     assert!(daemon.collect(&root).is_empty());
@@ -312,6 +330,8 @@ fn renders_changes_and_tasks_modals_with_clickable_regions_at_80x24_and_140x40()
         skill_rows: Vec::new(),
         read_only_panes: BTreeSet::new(),
         change_groups: vec![poimen_tui::git_changes::WorktreeChangesGroup {
+            worktree: Default::default(),
+            version: String::new(),
             repo_name: "poimen".into(),
             worktree_path: PathBuf::from("/tmp/poimen"),
             branch: "main".into(),
@@ -436,14 +456,14 @@ fn literal_names_survive_status_stage_and_unstage_before_the_first_commit() {
             .iter()
             .find(|i| i.path == name)
             .unwrap_or_else(|| panic!("missing {name:?}"));
-        stage_file(item).unwrap();
+        daemon.change(item, true).unwrap();
         let cached = Command::new("git")
             .current_dir(&dir)
             .args(["ls-files", "-z"])
             .output()
             .unwrap();
         assert_eq!(cached.stdout, format!("{name}\0").as_bytes());
-        unstage_file(item).unwrap();
+        daemon.change(item, false).unwrap();
         let cached = Command::new("git")
             .current_dir(&dir)
             .args(["ls-files", "-z"])
@@ -517,7 +537,7 @@ fn rename_fields_keep_both_paths_and_do_not_consume_the_following_record() {
         Some(std::ffi::OsStr::new(old))
     );
     assert!(entries.iter().any(|i| i.path == "z"));
-    unstage_file(renamed).unwrap();
+    daemon.change(renamed, false).unwrap();
     git(&dir, &["diff", "--cached", "--quiet"]);
     assert_eq!(fs::read_to_string(dir.join(new)).unwrap(), "unchanged\n");
     fs::remove_dir_all(dir).unwrap();
@@ -535,7 +555,7 @@ fn git_diff_output_is_limited_before_buffering_and_non_utf8_names_stay_distinct(
     fs::write(dir.join("raw-�"), "different").unwrap();
     let entries = daemon.collect(&dir);
     let raw = entries[0].items.iter().find(|i| i.path == bad).unwrap();
-    stage_file(raw).unwrap();
+    daemon.change(raw, true).unwrap();
     let groups = daemon.collect(&dir);
     let entries = flatten_change_items(&groups);
     let staged = entries

@@ -28,6 +28,44 @@ impl GitPath {
     }
 }
 
+/// Commit messages travel in one frame together with the environment.
+pub const MAX_COMMIT_MESSAGE: usize = 16 * 1024;
+/// The only variables a client can hand to a commit, its hooks and its signing.
+pub const COMMIT_ENV: [&str; 7] = [
+    "PATH",
+    "GPG_TTY",
+    "SSH_AUTH_SOCK",
+    "GIT_AUTHOR_NAME",
+    "GIT_AUTHOR_EMAIL",
+    "GIT_COMMITTER_NAME",
+    "GIT_COMMITTER_EMAIL",
+];
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum GitCommitPhase {
+    Running,
+    Committed,
+    /// Git or a hook refused. HEAD did not move.
+    Failed,
+    Cancelled,
+    /// The commit was interrupted and may exist. Read HEAD before trying again.
+    Unknown,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct GitCommitState {
+    pub request_id: Uuid,
+    pub phase: GitCommitPhase,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub commit: Option<String>,
+    /// The end of what Git and its hooks wrote. Lost when the daemon restarts.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output: Option<String>,
+}
+
 /// Continue a snapshot held by this connection.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]

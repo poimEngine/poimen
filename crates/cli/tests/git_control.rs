@@ -1,5 +1,5 @@
-//! Git reads through the real daemon: who may ask, for which path, and what
-//! happens when Git hangs or the caller leaves.
+//! Git through the real daemon: who may ask, for which path, and what happens
+//! when Git hangs, the caller leaves or two of them write at once.
 use poimen_sdk::{ControlClient, ControlError, control::*, git};
 use std::{
     ffi::OsStr,
@@ -51,19 +51,24 @@ impl Lab {
             .arg(root.join("run"));
         cmd
     }
+    fn daemon(root: &Path) -> Child {
+        Self::command(root)
+            .arg("daemon")
+            // A commit must not inherit the identity of whoever started us.
+            .env("GIT_AUTHOR_NAME", "Daemon Owner")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap()
+    }
     fn start() -> Self {
         let root = std::env::temp_dir().join(format!("git-v2-{}", Uuid::now_v7()));
         let repo = root.join("repo");
         fs::create_dir_all(&repo).unwrap();
         let root = root.canonicalize().unwrap();
         let repo = root.join("repo");
-        let child = Self::command(&root)
-            .arg("daemon")
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .unwrap();
+        let child = Self::daemon(&root);
         let lab = Self { root, repo, child };
         lab.git(&["init", "-q", "-b", "main"]);
         lab.git(&["config", "user.email", "test@example.com"]);
@@ -91,6 +96,20 @@ impl Lab {
     }
     fn socket(&self) -> PathBuf {
         self.root.join("run/daemon.sock")
+    }
+    fn ask(&self, args: &[&str]) -> String {
+        let out = Command::new("git")
+            .current_dir(&self.repo)
+            .args(args)
+            .output()
+            .unwrap();
+        String::from_utf8(out.stdout).unwrap().trim().to_owned()
+    }
+    fn hook(&self, name: &str, body: &str) {
+        let path = self.repo.join(".git/hooks").join(name);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
     }
     fn client(&self) -> ControlClient {
         ControlClient::connect_until(&self.socket(), soon(5000)).unwrap()
@@ -328,6 +347,18 @@ fn an_agent_reads_its_own_worktree_and_a_plain_panel_reads_none() {
         )));
         note(code(git::status(&mut c, "w1", foreign, soon(5000))));
         note(code(git::open(&mut c, "w2", None, soon(5000))));
+        note(
+            [
+                "git_stage",
+                "git_unstage",
+                "git_commit",
+                "git_commit_status",
+                "git_commit_cancel",
+            ]
+            .iter()
+            .any(|m| c.supports(m))
+            .to_string(),
+        );
         match git::open(&mut c, "w1", None, soon(5000)) {
             Ok(own) => {
                 let status = git::status(&mut c, "w1", own[0].worktree, soon(5000)).unwrap();
@@ -390,7 +421,234 @@ fn an_agent_reads_its_own_worktree_and_a_plain_panel_reads_none() {
     };
     assert_eq!(
         read("panel"),
-        "forbidden\nnot_found\nforbidden\nforbidden\n"
+        "forbidden\nnot_found\nforbidden\nfalse\nforbidden\n"
     );
-    assert_eq!(read("agent"), "forbidden\nnot_found\nforbidden\n1 main\n");
+    assert_eq!(
+        read("agent"),
+        "forbidden\nnot_found\nforbidden\nfalse\n1 main\n"
+    );
+}
+
+fn commit(tree: Uuid, version: &str, request_id: Uuid, message: &str) -> Operation {
+    Operation::GitCommit {
+        workspace: "w1".into(),
+        worktree: tree,
+        version: version.into(),
+        request_id,
+        message: message.into(),
+        env: Default::default(),
+    }
+}
+fn finish(c: &mut ControlClient, request_id: Uuid) -> git::GitCommitState {
+    loop {
+        let wait = Operation::GitCommitStatus {
+            workspace: "w1".into(),
+            request_id,
+            wait_ms: 5000,
+        };
+        let state = git::commit(c, wait, soon(8000)).unwrap();
+        if state.phase != git::GitCommitPhase::Running {
+            return state;
+        }
+    }
+}
+fn version(c: &mut ControlClient, tree: Uuid) -> String {
+    git::status(c, "w1", tree, soon(5000)).unwrap().version
+}
+
+#[test]
+fn writers_take_turns_and_an_outdated_view_changes_nothing() {
+    let lab = Lab::start();
+    let mut c = lab.client();
+    let tree = lab.open(&mut c)[0].worktree;
+    for i in 0..6 {
+        fs::write(lab.repo.join(format!("new-{i}")), "x").unwrap();
+    }
+    let seen = version(&mut c, tree);
+    // Everyone saw the same index, so exactly one of them can win.
+    let writers: Vec<_> = (0..6)
+        .map(|i| {
+            let (mut c, seen) = (lab.client(), seen.clone());
+            thread::spawn(move || {
+                let new = entry(format!("new-{i}").as_bytes(), git::GitSection::Untracked);
+                git::change(&mut c, "w1", tree, &seen, &new, true, soon(8000))
+                    .map_err(|e| code::<()>(Err(e)))
+            })
+        })
+        .collect();
+    let ends: Vec<_> = writers.into_iter().map(|w| w.join().unwrap()).collect();
+    assert_eq!(ends.iter().filter(|e| e.is_ok()).count(), 1, "{ends:?}");
+    assert!(
+        ends.iter()
+            .all(|e| e.as_ref().is_ok_and(|_| true) || *e == Err("conflict".into()))
+    );
+    assert_eq!(
+        lab.ask(&["diff", "--cached", "--name-only"])
+            .lines()
+            .count(),
+        1
+    );
+    let next = ends.into_iter().find_map(Result::ok).unwrap();
+    assert_eq!(next, version(&mut c, tree));
+
+    // The reply's version chains, until something outside the daemon moves it.
+    let tracked = entry(b"tracked", git::GitSection::Unstaged);
+    fs::write(lab.repo.join("tracked"), "two\n").unwrap();
+    let next = git::change(&mut c, "w1", tree, &next, &tracked, true, soon(5000)).unwrap();
+    lab.git(&["reset", "-q"]);
+    let stale = git::change(&mut c, "w1", tree, &next, &tracked, false, soon(5000));
+    assert_eq!(code(stale), "conflict");
+    let stale = git::commit(
+        &mut c,
+        commit(tree, &next, Uuid::now_v7(), "no"),
+        soon(5000),
+    );
+    assert_eq!(code(stale), "conflict");
+
+    let now = version(&mut c, tree);
+    for (path, expected) in [
+        (&b"../repo/tracked"[..], "invalid_request"),
+        (b"absent", "git_failed"),
+    ] {
+        let bad = entry(path, git::GitSection::Untracked);
+        let refused = git::change(&mut c, "w1", tree, &now, &bad, true, soon(5000));
+        assert_eq!(code(refused), expected);
+    }
+    assert_eq!(version(&mut c, tree), now);
+}
+
+#[test]
+fn a_commit_is_recorded_once_and_survives_its_daemon() {
+    let mut lab = Lab::start();
+    let mut c = lab.client();
+    let tree = lab.open(&mut c)[0].worktree;
+    fs::write(lab.repo.join("tracked"), "two\n").unwrap();
+    lab.git(&["add", "tracked"]);
+    let seen = version(&mut c, tree);
+    let request = Uuid::now_v7();
+    let ask = || commit(tree, &seen, request, "second");
+    git::commit(&mut c, ask(), soon(5000)).unwrap();
+    let done = finish(&mut c, request);
+    assert_eq!(done.phase, git::GitCommitPhase::Committed);
+    assert_eq!(
+        done.commit.as_deref(),
+        Some(lab.ask(&["rev-parse", "HEAD"]).as_str())
+    );
+    assert_eq!(lab.ask(&["log", "-1", "--format=%an %s"]), "Test second");
+    // The view is outdated now, but this is the same request and not a new one.
+    let again = git::commit(&mut c, ask(), soon(5000)).unwrap();
+    assert_eq!(again, done);
+    let other = commit(tree, &seen, request, "another message");
+    assert_eq!(
+        code(git::commit(&mut c, other, soon(5000))),
+        "idempotency_conflict"
+    );
+
+    // Stop the daemon while a hook holds the commit open.
+    lab.hook("pre-commit", "echo $$ > \"$PWD/../held\"; exec sleep 5");
+    fs::write(lab.repo.join("tracked"), "three\n").unwrap();
+    lab.git(&["add", "tracked"]);
+    let lost = Uuid::now_v7();
+    let staged = version(&mut c, tree);
+    let held = || commit(tree, &staged, lost, "third");
+    git::commit(&mut c, held(), soon(5000)).unwrap();
+    until("hook did not start", || lab.root.join("held").exists());
+    lab.child.kill().unwrap();
+    lab.child.wait().unwrap();
+    lab.child = Lab::daemon(&lab.root);
+    until("daemon did not return", || {
+        ControlClient::connect_until(&lab.socket(), soon(500)).is_ok()
+    });
+    let mut c = lab.client();
+    for again in [held(), commit_status(lost)] {
+        let state = git::commit(&mut c, again, soon(5000)).unwrap();
+        assert_eq!(state.phase, git::GitCommitPhase::Unknown);
+    }
+    let known = git::commit(&mut c, ask(), soon(5000)).unwrap();
+    assert_eq!((known.phase, known.commit), (done.phase, done.commit));
+}
+fn commit_status(request_id: Uuid) -> Operation {
+    Operation::GitCommitStatus {
+        workspace: "w1".into(),
+        request_id,
+        wait_ms: 0,
+    }
+}
+
+#[test]
+fn hooks_get_the_callers_environment_can_refuse_and_can_be_cancelled() {
+    let lab = Lab::start();
+    let mut c = lab.client();
+    let tree = lab.open(&mut c)[0].worktree;
+    fs::write(lab.repo.join("tracked"), "two\n").unwrap();
+    lab.git(&["add", "tracked"]);
+    let first = lab.ask(&["rev-parse", "HEAD"]);
+    let seen = version(&mut c, tree);
+    let run = |c: &mut ControlClient, env: &[(&str, &str)]| {
+        let request = Uuid::now_v7();
+        let mut ask = commit(tree, &seen, request, "second");
+        if let Operation::GitCommit { env: e, .. } = &mut ask {
+            *e = env
+                .iter()
+                .map(|(k, v)| (k.to_string(), v.to_string()))
+                .collect();
+        }
+        git::commit(c, ask, soon(5000)).map(|_| request)
+    };
+    assert_eq!(
+        code(run(&mut c, &[("LD_PRELOAD", "/tmp/x.so")])),
+        "invalid_request"
+    );
+
+    // The end of a long output is kept, and it still fits one frame.
+    lab.hook(
+        "pre-commit",
+        "seq 1 20000; echo \"why $GPG_TTY\" >&2; exit 1",
+    );
+    let request = run(&mut c, &[("GPG_TTY", "/dev/pts/77")]).unwrap();
+    let refused = finish(&mut c, request);
+    assert_eq!(refused.phase, git::GitCommitPhase::Failed);
+    let said = refused.output.unwrap();
+    assert!(
+        said.ends_with("why /dev/pts/77") && said.len() <= 8192,
+        "{said}"
+    );
+
+    lab.hook("pre-commit", "echo $$ > \"$PWD/../pid\"; sleep 60");
+    let request = run(&mut c, &[]).unwrap();
+    let pid = lab.root.join("pid");
+    until("hook did not start", || {
+        fs::read_to_string(&pid).is_ok_and(|s| s.ends_with('\n'))
+    });
+    // Reads go on during a slow hook. Another change waits for its own deadline.
+    assert_eq!(version(&mut c, tree), seen);
+    let change = entry(b"tracked", git::GitSection::Staged);
+    let mut other = lab.client();
+    let blocked = git::change(&mut other, "w1", tree, &seen, &change, false, soon(600));
+    assert!(matches!(blocked, Err(ControlError::DeadlineExpired)));
+    let cancel = Operation::GitCommitCancel {
+        workspace: "w1".into(),
+        request_id: request,
+    };
+    git::commit(&mut c, cancel, soon(5000)).unwrap();
+    assert_eq!(
+        finish(&mut c, request).phase,
+        git::GitCommitPhase::Cancelled
+    );
+    assert_eq!(lab.ask(&["rev-parse", "HEAD"]), first);
+    let hook = fs::read_to_string(&pid).unwrap();
+    until("the hook survived", || {
+        fs::read_to_string(format!("/proc/{}/stat", hook.trim()))
+            .map_or(true, |s| s.contains(") Z "))
+    });
+    // Nothing is left behind: what was staged is still there and can be committed.
+    assert!(!lab.repo.join(".git/index.lock").exists());
+    assert_eq!(version(&mut c, tree), seen);
+    fs::remove_file(lab.repo.join(".git/hooks/pre-commit")).unwrap();
+    let request = run(&mut c, &[("GIT_AUTHOR_NAME", "Caller")]).unwrap();
+    assert_eq!(
+        finish(&mut c, request).phase,
+        git::GitCommitPhase::Committed
+    );
+    assert_eq!(lab.ask(&["log", "-1", "--format=%an"]), "Caller");
 }

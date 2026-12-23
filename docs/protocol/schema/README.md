@@ -34,12 +34,24 @@ Each request has a numeric correlation `id`, an absolute `deadline_ms` and an `o
 | `git_open` | Workspace and `root`, an absolute directory in base64. The operator gets every worktree of the repository around it. A managed agent omits `root` and gets only the worktree it was launched in. | `git_worktrees`. Outside a repository the list is empty. |
 | `git_status` | Workspace and a worktree ID from `git_open`. Repeat with `page` while `next` is present. | `git_status` with the branch, changes and a `version` of HEAD and the index |
 | `git_diff` | Worktree ID, relative path in base64, section and `max_bytes` (up to 4 MiB). Repeat the same arguments with `page` while `next` is present. | `git_diff` with up to 32 KiB of base64 data per page |
+| `git_stage`, `git_unstage` | Operator. Worktree ID, the `version` from the status being acted on, relative path and optional `renamed_from`. | `git_changed` with the new version |
+| `git_commit` | Operator. Worktree ID, `version`, UUIDv7 `request_id`, message (up to 16 KiB) and `env`. Answers once Git starts. | `git_commit` with phase `running` |
+| `git_commit_status` | Operator. `request_id` and `wait_ms` from 0 to 15,000. | `git_commit` with the current phase |
+| `git_commit_cancel` | Operator. `request_id`. Ask for the status to learn how it ended. | `git_commit` |
 
 ## Git reads
 
 Paths are base64 because Git accepts names that are not UTF-8. A worktree ID belongs to the principal and workspace that opened it, and stops working if its directory is replaced. IDs live in memory: on `not_found`, for example after a daemon restart, call `git_open` again. The daemon refuses absolute paths, `..` and anything under `.git`. It opens untracked files without following symbolic links and does not return ignored files.
 
 Pages come from one snapshot, kept on its connection for up to 30 seconds. A status lists at most 4096 changes. `truncated` marks a list or a diff that was cut. At most four Git processes run at a time. Each one is killed, along with its helpers, when the deadline passes or the client disconnects. A plain panel receives `forbidden`, and remote peers cannot call these methods.
+
+## Git writes
+
+Only the operator can write. The daemon runs one change at a time per worktree. If HEAD or the index is not at the `version` sent, it answers `conflict` and changes nothing: read the status again before deciding. Another program can still run Git between that check and the change. Git's own `index.lock` keeps the index whole in that case.
+
+A commit runs apart from the request because a hook can take longer than a request may last. It ends as `committed`, `failed`, `cancelled` or `unknown`, and is stopped after 10 minutes. `unknown` means that it was interrupted, for example by a daemon restart, and may exist: read HEAD before trying again. Repeating a `request_id` with the same worktree, version and message returns the same commit. With other arguments it fails with `idempotency_conflict`. The daemon keeps the last 1024 requests in `state.db` without their messages. `output` holds the last 8 KiB from Git and its hooks and is lost on restart.
+
+Hooks and signing run in the daemon's environment. `env` can replace only `PATH`, `GPG_TTY`, `SSH_AUTH_SOCK` and the author and committer names and emails. Any other name is rejected.
 
 Questions and answers have a limit of 8192 UTF-8 bytes each. The private payload and the public `Consultation` status share a single SQLite transaction. Workspace List and Watch expose a reference and the phase (`waiting`, `satisfied` or `cancelled`). The bound agent retrieves the private text separately. An unanswered question blocks that attempt's result. It consumes one of the node's three consultation rounds. A replay with the same principal, request ID and arguments reuses the original receipt.
 

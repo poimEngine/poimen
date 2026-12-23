@@ -1,5 +1,7 @@
 //! Run a short-lived tool with a deadline, without trusting it to exit or to
 //! stop writing. The child leads its own process group so helpers go with it.
+//! A group is asked to stop before it is killed: Git removes its lock files
+//! on SIGTERM, and a stale `index.lock` would block the repository.
 use std::io::{self, Read};
 use std::os::fd::AsRawFd;
 use std::os::unix::process::CommandExt;
@@ -7,6 +9,7 @@ use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
 const TICK: Duration = Duration::from_millis(50);
+const GRACE: Duration = Duration::from_secs(2);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Finished {
@@ -21,29 +24,61 @@ struct Group(Option<Child>);
 impl Drop for Group {
     fn drop(&mut self) {
         if let Some(mut child) = self.0.take() {
+            let group = child.id() as libc::pid_t;
             // SAFETY: the unreaped child keeps this process group ID reserved.
-            unsafe { libc::killpg(child.id() as libc::pid_t, libc::SIGKILL) };
+            unsafe { libc::killpg(group, libc::SIGTERM) };
+            let end = Instant::now() + GRACE;
+            while !exited(group) && Instant::now() < end {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            // SAFETY: as above. `exited` did not reap the leader. This reaches
+            // the helpers that outlived it.
+            unsafe { libc::killpg(group, libc::SIGKILL) };
             let _ = child.wait();
         }
     }
 }
 
-/// Feed stdout to `sink` until it returns `false`, the tool ends, `until`
+/// Whether our child ended, leaving it unreaped.
+fn exited(pid: libc::pid_t) -> bool {
+    let mut info = std::mem::MaybeUninit::<libc::siginfo_t>::zeroed();
+    // SAFETY: info is writable, and WNOWAIT keeps the child waitable.
+    let found = unsafe {
+        libc::waitid(
+            libc::P_PID,
+            pid as libc::id_t,
+            info.as_mut_ptr(),
+            libc::WEXITED | libc::WNOHANG | libc::WNOWAIT,
+        )
+    };
+    // SAFETY: zeroed is a valid siginfo_t, and waitid only fills it in. With
+    // no change of state the signal number stays zero.
+    found != 0 || unsafe { info.assume_init() }.si_signo != 0
+}
+
+/// Feed stdout, and stderr with `errors`, to `sink` until it returns `false`, the tool ends, `until`
 /// passes (`TimedOut`) or `cancelled` is true (`ConnectionAborted`).
 pub fn run_piped(
     command: &mut Command,
+    errors: bool,
     until: Instant,
     cancelled: &mut dyn FnMut() -> bool,
     sink: &mut dyn FnMut(&[u8]) -> bool,
 ) -> io::Result<Finished> {
-    let mut child = command
+    let (mut out, into) = io::pipe()?;
+    let second = match errors {
+        true => into.try_clone()?.into(),
+        false => Stdio::null(),
+    };
+    let child = command
         .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
+        .stdout(into)
+        .stderr(second)
         .process_group(0)
-        .spawn()?;
-    let mut out = child.stdout.take().ok_or(io::ErrorKind::BrokenPipe)?;
-    let mut group = Group(Some(child));
+        .spawn();
+    // The command keeps its ends open, and the pipe would never finish.
+    command.stdout(Stdio::null()).stderr(Stdio::null());
+    let mut group = Group(Some(child?));
     let mut check = || {
         if cancelled() {
             Err(io::Error::from(io::ErrorKind::ConnectionAborted))
@@ -121,6 +156,7 @@ mod tests {
         let mut seen = Vec::new();
         let done = run_piped(
             &mut sh("printf abc; exit 3"),
+            false,
             soon(5000),
             &mut || false,
             &mut |b| {
@@ -139,6 +175,7 @@ mod tests {
         let mut pid = Vec::new();
         let error = run_piped(
             &mut sh("sleep 60 & echo $!; wait"),
+            false,
             soon(300),
             &mut || false,
             &mut |b| {
@@ -164,21 +201,66 @@ mod tests {
         let start = Instant::now();
         let error = run_piped(
             &mut sh("exec sleep 60"),
+            false,
             soon(30_000),
             &mut || true,
             &mut |_| true,
         )
         .unwrap_err();
         assert_eq!(error.kind(), io::ErrorKind::ConnectionAborted);
-        let done = run_piped(&mut sh("yes"), soon(30_000), &mut || false, &mut |_| false).unwrap();
+        let done = run_piped(
+            &mut sh("yes"),
+            false,
+            soon(30_000),
+            &mut || false,
+            &mut |_| false,
+        )
+        .unwrap();
         assert!(done.stopped);
         let closed = run_piped(
             &mut sh("exec >&-; exec sleep 60"),
+            false,
             soon(200),
             &mut || false,
             &mut |_| true,
         );
         assert_eq!(closed.unwrap_err().kind(), io::ErrorKind::TimedOut);
         assert!(start.elapsed() < Duration::from_secs(10));
+    }
+
+    #[test]
+    fn a_tool_can_clean_up_but_not_refuse_to_stop() {
+        let dir = std::env::temp_dir().join(format!("term-{}", std::process::id()));
+        let clean = format!(
+            "trap 'echo x > {}; exit' TERM; sleep 60 & wait",
+            dir.display()
+        );
+        let run = |script: &str| {
+            run_piped(
+                &mut sh(script),
+                false,
+                soon(300),
+                &mut || false,
+                &mut |_| true,
+            )
+        };
+        assert!(run(&clean).is_err());
+        assert!(std::fs::remove_file(&dir).is_ok());
+        let start = Instant::now();
+        assert!(run("trap '' TERM; while :; do sleep 1; done").is_err());
+        assert!(start.elapsed() < Duration::from_secs(10));
+        let mut both = Vec::new();
+        run_piped(
+            &mut sh("echo a; echo b >&2"),
+            true,
+            soon(5000),
+            &mut || false,
+            &mut |b| {
+                both.extend_from_slice(b);
+                true
+            },
+        )
+        .unwrap();
+        assert_eq!(both, b"a\nb\n");
     }
 }

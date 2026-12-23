@@ -18,7 +18,7 @@ use poimen_protocol::{
 use std::{
     collections::BTreeMap,
     os::unix::net::UnixStream,
-    sync::{Condvar, Mutex},
+    sync::{Arc, Condvar, Mutex},
     time::{Duration, Instant},
 };
 use uuid::Uuid;
@@ -134,7 +134,7 @@ fn check(deadline: u64) -> Outcome<()> {
 }
 
 struct Session<'a> {
-    shared: &'a Shared,
+    shared: &'a Arc<Shared>,
     lineage: &'a [u32],
     pane: Option<PaneId>,
     principal: String,
@@ -204,7 +204,7 @@ impl Session<'_> {
     {
         Ok(crate::git::Call {
             service: &self.shared.git,
-            conn,
+            stop: crate::git::Stop::Client(conn),
             until: Instant::now() + Duration::from_millis(deadline.saturating_sub(now()?)),
         })
     }
@@ -336,6 +336,148 @@ impl Session<'_> {
             self.git = None;
         }
         Ok(Reply::GitDiff { diff: reply })
+    }
+
+    fn operator(&self, workspace: &str) -> Outcome<()> {
+        if self.pane.is_some() {
+            return Err("forbidden");
+        }
+        self.authorize(workspace)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn git_change(
+        &self,
+        conn: &UnixStream,
+        deadline: u64,
+        stage: bool,
+        workspace: &str,
+        worktree: Uuid,
+        version: &str,
+        path: &git::GitPath,
+        renamed_from: Option<&git::GitPath>,
+    ) -> Outcome<Reply> {
+        self.operator(workspace)?;
+        let service = &self.shared.git;
+        let root = service.locate(&self.principal, workspace, worktree)?;
+        let path = crate::git::relative(path)?;
+        let old = renamed_from.map(crate::git::relative).transpose()?;
+        let call = self.git_call(conn, deadline)?;
+        let writing = call.write(service, &root, version)?;
+        Ok(
+            match call.change(&writing, &root, stage, &path, old.as_deref())? {
+                crate::git::Changed::Done(version) => Reply::GitChanged { worktree, version },
+                crate::git::Changed::Refused(message) => Reply::Error {
+                    code: "git_failed".into(),
+                    message,
+                },
+            },
+        )
+    }
+
+    /// What is known about a commit, in memory first because it has the output.
+    fn git_commit_known(
+        &self,
+        workspace: &str,
+        request: Uuid,
+        digest: Option<&str>,
+        wait: (Instant, &UnixStream),
+    ) -> Outcome<Option<Reply>> {
+        let found = lock(&self.shared.store)
+            .git_commit(&request.to_string())
+            .map_err(|_| "internal")?;
+        let Some(found) = found else {
+            return Ok(None);
+        };
+        let own = found.principal == self.principal && found.workspace == workspace;
+        match digest {
+            Some(d) if !own || found.digest != d => return Err("idempotency_conflict"),
+            None if !own => return Ok(None),
+            _ => {}
+        }
+        let gone = || poimen_local::disconnected(wait.1).unwrap_or(true);
+        let live = self
+            .shared
+            .git
+            .follow(&self.principal, workspace, request, wait.0, &gone);
+        let commit = live.unwrap_or(git::GitCommitState {
+            request_id: request,
+            phase: match found.phase.as_str() {
+                "running" => git::GitCommitPhase::Running,
+                "committed" => git::GitCommitPhase::Committed,
+                "failed" => git::GitCommitPhase::Failed,
+                "cancelled" => git::GitCommitPhase::Cancelled,
+                _ => git::GitCommitPhase::Unknown,
+            },
+            commit: found.oid,
+            output: None,
+        });
+        Ok(Some(Reply::GitCommit { commit }))
+    }
+
+    fn git_commit(
+        &self,
+        conn: &UnixStream,
+        deadline: u64,
+        workspace: String,
+        worktree: Uuid,
+        version: String,
+        asked: crate::git::Commit,
+    ) -> Outcome<Reply> {
+        use sha2::Digest;
+        self.operator(&workspace)?;
+        if !asked.valid() {
+            return Err("invalid_request");
+        }
+        let request = asked.request;
+        // The environment is left out: a retry can come from another terminal.
+        let bytes = serde_json::to_vec(&(worktree, &version, asked.message.trim()))
+            .map_err(|_| "internal")?;
+        let digest = format!("{:x}", sha2::Sha256::digest(bytes));
+        let known =
+            || self.git_commit_known(&workspace, request, Some(&digest), (Instant::now(), conn));
+        // Before the worktree: its ID does not survive a restart, a retry does.
+        if let Some(reply) = known()? {
+            return Ok(reply);
+        }
+        let service = &self.shared.git;
+        let root = service.locate(&self.principal, &workspace, worktree)?;
+        let writing = self
+            .git_call(conn, deadline)?
+            .write(service, &root, &version);
+        // The same request may have been the writer we waited for.
+        if let Some(reply) = known()? {
+            return Ok(reply);
+        }
+        let writing = writing?;
+        check(deadline)?;
+        service.admit(&self.principal, &workspace, request)?;
+        let key = request.to_string();
+        let begun =
+            lock(&self.shared.store).begin_git_commit(&key, &self.principal, &workspace, &digest);
+        if begun.is_err() {
+            service.forget(request);
+            return Err("internal");
+        }
+        let shared = Arc::clone(self.shared);
+        let record = move |state: &git::GitCommitState| {
+            let phase = match state.phase {
+                git::GitCommitPhase::Committed => "committed",
+                git::GitCommitPhase::Failed => "failed",
+                git::GitCommitPhase::Cancelled => "cancelled",
+                git::GitCommitPhase::Running | git::GitCommitPhase::Unknown => "unknown",
+            };
+            let saved = lock(&shared.store).end_git_commit(&key, phase, state.commit.as_deref());
+            if let Err(e) = saved {
+                eprintln!("poimen could not record the end of a commit: {e}");
+            }
+        };
+        if service.start(writing, root, asked, record).is_err() {
+            service.forget(request);
+            let _ = lock(&self.shared.store).end_git_commit(&request.to_string(), "failed", None);
+            return Err("internal");
+        }
+        known()?.ok_or("internal")
     }
 
     fn keep(&mut self, worktree: Uuid, body: KeptBody) -> git::GitPage {
@@ -761,6 +903,80 @@ impl Session<'_> {
                 (path, renamed_from, section, max_bytes),
                 page,
             ),
+            Operation::GitStage {
+                workspace,
+                worktree,
+                version,
+                path,
+                renamed_from,
+            } => self.git_change(
+                conn,
+                deadline,
+                true,
+                &workspace,
+                worktree,
+                &version,
+                &path,
+                renamed_from.as_ref(),
+            ),
+            Operation::GitUnstage {
+                workspace,
+                worktree,
+                version,
+                path,
+                renamed_from,
+            } => self.git_change(
+                conn,
+                deadline,
+                false,
+                &workspace,
+                worktree,
+                &version,
+                &path,
+                renamed_from.as_ref(),
+            ),
+            Operation::GitCommit {
+                workspace,
+                worktree,
+                version,
+                request_id,
+                message,
+                env,
+            } => self.git_commit(
+                conn,
+                deadline,
+                workspace,
+                worktree,
+                version,
+                crate::git::Commit {
+                    request: request_id,
+                    message,
+                    env,
+                },
+            ),
+            Operation::GitCommitStatus {
+                workspace,
+                request_id,
+                wait_ms,
+            } => {
+                self.operator(&workspace)?;
+                if wait_ms > v2::MAX_WAIT_MS {
+                    return Err("invalid_request");
+                }
+                let wait = (wait_ms as u64).min(deadline.saturating_sub(now()?));
+                let until = Instant::now() + Duration::from_millis(wait);
+                self.git_commit_known(&workspace, request_id, None, (until, conn))?
+                    .ok_or("not_found")
+            }
+            Operation::GitCommitCancel {
+                workspace,
+                request_id,
+            } => {
+                self.operator(&workspace)?;
+                shared.git.cancel(&self.principal, &workspace, request_id);
+                self.git_commit_known(&workspace, request_id, None, (Instant::now(), conn))?
+                    .ok_or("not_found")
+            }
             Operation::ResolvePane { pane } => {
                 let target = pane.parse::<PaneId>().map_err(|_| "invalid_request")?;
                 self.authorize(&target.workspace().to_string())?;
@@ -790,6 +1006,7 @@ fn error(code: &str) -> Reply {
         "conflict" => "read the current version before retrying",
         "frame_too_large" => "control frame exceeds 65536 bytes",
         "not_found" => "workspace or resource not found",
+        "resource_capacity" => "too many operations in progress, try again later",
         "git_unavailable" => "the daemon cannot run Git",
         "git_failed" => "Git reported an error for this worktree",
         "unreadable_file" => "not a readable regular file inside the worktree",
@@ -810,7 +1027,7 @@ struct Envelope {
     operation: serde_json::Value,
 }
 
-pub(super) fn serve(shared: &Shared, conn: &mut UnixStream, lineage: &[u32], id: u64) {
+pub(super) fn serve(shared: &Arc<Shared>, conn: &mut UnixStream, lineage: &[u32], id: u64) {
     let Ok(pane) = peer_pane(shared, lineage) else {
         let _ = super::send(
             conn,
@@ -832,6 +1049,11 @@ pub(super) fn serve(shared: &Shared, conn: &mut UnixStream, lineage: &[u32], id:
                         | "pattern_resume"
                         | "pattern_output"
                         | "work_answer"
+                        | "git_stage"
+                        | "git_unstage"
+                        | "git_commit"
+                        | "git_commit_status"
+                        | "git_commit_cancel"
                 )
         })
         .map(str::to_string)
