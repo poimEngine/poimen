@@ -257,6 +257,10 @@ impl Peers {
                     | PeerMessage::Membership { .. }
                     | PeerMessage::Route { .. }
                     | PeerMessage::Signal { .. }
+                    | PeerMessage::Pending { .. }
+                    | PeerMessage::Rejected {
+                        rejection: Rejection::Join { .. }
+                    }
             )
         {
             return network.handle(&frame.peer, message);
@@ -361,7 +365,8 @@ impl Peers {
             | PeerMessage::Joined { .. }
             | PeerMessage::Membership { .. }
             | PeerMessage::Route { .. }
-            | PeerMessage::Signal { .. } => None,
+            | PeerMessage::Signal { .. }
+            | PeerMessage::Pending { .. } => None,
         }
     }
 }

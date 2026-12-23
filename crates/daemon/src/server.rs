@@ -602,6 +602,10 @@ fn handle_client(shared: Arc<Shared>, mut conn: UnixStream, client_id: ClientId)
             RequestBody::MeshRemove { member } => handle_mesh(&shared, MeshCall::Remove(member)),
             RequestBody::MeshStatus => handle_mesh(&shared, MeshCall::Status),
             RequestBody::MeshFleet => handle_mesh_fleet(&shared),
+            RequestBody::MeshPair => handle_mesh(&shared, MeshCall::Pair),
+            RequestBody::MeshPending => handle_mesh_pending(&shared),
+            RequestBody::MeshApprove { who } => handle_mesh(&shared, MeshCall::Approve(who)),
+            RequestBody::MeshDeny { who } => handle_mesh(&shared, MeshCall::Deny(who)),
             RequestBody::GrantAccess {
                 session,
                 actor,
@@ -1325,6 +1329,9 @@ enum MeshCall {
     Invite(String),
     Join(String, u32),
     Remove(String),
+    Pair,
+    Approve(String),
+    Deny(String),
     Status,
 }
 
@@ -1347,6 +1354,9 @@ fn handle_mesh(shared: &Shared, call: MeshCall) -> ResponseBody {
             )
             .map(|_| ()),
         MeshCall::Remove(member) => network.remove(&member).map(|_| ()),
+        MeshCall::Pair => network.pair().map(|text| invitation = Some(text)),
+        MeshCall::Approve(who) => network.approve(&who).map(|_| ()),
+        MeshCall::Deny(who) => network.deny(&who).map(|_| ()),
         MeshCall::Status => Ok(()),
     };
     match done {
@@ -1363,6 +1373,35 @@ fn handle_mesh(shared: &Shared, call: MeshCall) -> ResponseBody {
         }
         Err(e) => err(ErrorCode::InvalidRequest, e.to_string()),
     }
+}
+
+#[cfg(feature = "iroh")]
+fn handle_mesh_pending(shared: &Shared) -> ResponseBody {
+    let Some(network) = shared.network.get() else {
+        return err(
+            ErrorCode::InvalidState,
+            "the network link is off: set [mesh] enabled = true and restart the daemon",
+        );
+    };
+    ResponseBody::MeshPending {
+        rows: network
+            .pending()
+            .into_iter()
+            .map(|p| poimen_protocol::PendingJoinInfo {
+                age_secs: p.at_age().as_secs(),
+                member: p.member,
+                code: p.code,
+            })
+            .collect(),
+    }
+}
+
+#[cfg(not(feature = "iroh"))]
+fn handle_mesh_pending(_shared: &Shared) -> ResponseBody {
+    err(
+        ErrorCode::InvalidState,
+        "this build has no network support (build with --features iroh)",
+    )
 }
 
 #[cfg(feature = "iroh")]
@@ -1922,6 +1961,10 @@ fn allowed_for_pane(
         | RequestBody::MeshRemove { .. }
         | RequestBody::MeshStatus
         | RequestBody::MeshFleet
+        | RequestBody::MeshPair
+        | RequestBody::MeshPending
+        | RequestBody::MeshApprove { .. }
+        | RequestBody::MeshDeny { .. }
         | RequestBody::SetLabel { .. }
         | RequestBody::CreateWorkspace => false,
         // Handshake and authenticated coordination have separate checks.

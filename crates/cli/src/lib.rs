@@ -1013,7 +1013,7 @@ fn mesh_config() -> Option<poimen_config::Mesh> {
     cfg.enabled.then_some(cfg)
 }
 
-const MESH_USAGE: &str = "usage: poimen mesh id | grant PEER WORKSPACE [--kind KIND]... | revoke PEER [WORKSPACE] | grants [PEER] | create NETWORK | invite MEMBER | join INVITATION [--wait SECS] | remove MEMBER | members | fleet [--json] | enable [--relay URL]... | disable | relay --host HOST [--contact EMAIL] | doctor";
+const MESH_USAGE: &str = "usage: poimen mesh id | grant PEER WORKSPACE [--kind KIND]... | revoke PEER [WORKSPACE] | grants [PEER] | create NETWORK | invite MEMBER | join INVITATION [--wait SECS] | remove MEMBER | members | fleet [--json] | enable [--relay URL]... | disable | relay --host HOST [--contact EMAIL] | doctor | pair | pending | approve CODE|ID | deny CODE|ID";
 
 fn run_mesh(runtime_dir: &Path, args: &[String]) -> Result<(), String> {
     match args.first().map(String::as_str) {
@@ -1033,6 +1033,8 @@ fn run_mesh(runtime_dir: &Path, args: &[String]) -> Result<(), String> {
         Some("enable" | "disable") => mesh_switch(args),
         Some("relay") => mesh_relay(runtime_dir, args),
         Some("doctor") if args.len() == 1 => mesh_doctor(runtime_dir),
+        Some("pair" | "approve" | "deny") => mesh_network(runtime_dir, args),
+        Some("pending") if args.len() == 1 => mesh_pending(runtime_dir),
         Some("create" | "invite" | "join" | "remove" | "members") => {
             mesh_network(runtime_dir, args)
         }
@@ -1152,6 +1154,70 @@ fn mesh_doctor(runtime_dir: &Path) -> Result<(), String> {
     }
 }
 
+/// For an open invitation, print the code this machine will show to the person at the other
+/// one, before waiting. The authority shows the same code next to the request. Returns whether
+/// the invitation was open.
+fn announce_pairing_code(invitation: &str) -> bool {
+    #[cfg(feature = "iroh")]
+    {
+        use poimen_daemon::mesh::{default_key_path, identity};
+        use poimen_daemon::net::membership::{Invitation, pairing_code};
+        let Some(inv) = Invitation::decode(invitation) else {
+            return false;
+        };
+        if !inv.is_open() {
+            return false;
+        }
+        let me = default_key_path().and_then(|k| identity(&k));
+        match me {
+            Ok(me) => {
+                println!(
+                    "pairing code: {}   compare it with the one the other machine shows, then approve it there",
+                    pairing_code(&inv.token, &inv.authority, &me)
+                );
+                println!(
+                    "waiting for approval (poimen mesh pending / approve on the other machine)..."
+                );
+            }
+            Err(e) => eprintln!("could not work out the pairing code here: {e}"),
+        }
+        true
+    }
+    #[cfg(not(feature = "iroh"))]
+    {
+        let _ = invitation;
+        false
+    }
+}
+
+/// The requests to join that wait for a person, with the code to compare for each.
+fn mesh_pending(runtime_dir: &Path) -> Result<(), String> {
+    let mut client = DaemonClient::connect(runtime_dir)?;
+    match client.call(RequestBody::MeshPending)? {
+        ResponseBody::MeshPending { rows } => {
+            if rows.is_empty() {
+                println!("no requests waiting");
+                return Ok(());
+            }
+            println!("{:<12} {:<8} {:>6}", "MACHINE", "CODE", "AGE");
+            for r in rows {
+                println!(
+                    "{:<12} {:<8} {:>5}s",
+                    &r.member[..12.min(r.member.len())],
+                    r.code,
+                    r.age_secs
+                );
+            }
+            println!(
+                "compare the code with the one on that machine, then: poimen mesh approve <code>"
+            );
+            Ok(())
+        }
+        ResponseBody::Error { code, message } => Err(fmt_daemon_error(code, &message)),
+        other => Err(format!("unexpected reply: {other:?}")),
+    }
+}
+
 /// The other machines of the network: state, how each is reached and how old its last signal is.
 /// Plain ASCII, one line per machine, so it reads in 80 columns and in a script.
 fn mesh_fleet(runtime_dir: &Path, args: &[String]) -> Result<(), String> {
@@ -1215,8 +1281,14 @@ fn mesh_network(runtime_dir: &Path, args: &[String]) -> Result<(), String> {
             member: member.clone(),
         },
         [cmd] if cmd == "members" => RequestBody::MeshStatus,
+        [cmd] if cmd == "pair" => RequestBody::MeshPair,
+        [cmd, who] if cmd == "approve" => RequestBody::MeshApprove { who: who.clone() },
+        [cmd, who] if cmd == "deny" => RequestBody::MeshDeny { who: who.clone() },
         [cmd, invitation, rest @ ..] if cmd == "join" => {
+            // An open invitation waits for a person on the other side: say which code to compare, now.
+            let open = announce_pairing_code(invitation);
             let wait = match rest {
+                [] if open => 120,
                 [] => 30,
                 [flag, secs] if flag == "--wait" => secs.parse::<u32>().map_err(|_| usage())?,
                 _ => return Err(usage()),
@@ -1240,9 +1312,18 @@ fn mesh_network(runtime_dir: &Path, args: &[String]) -> Result<(), String> {
         } => {
             if let Some(text) = invitation {
                 println!("{text}");
-                eprintln!(
-                    "give this line to the invited machine by a channel you trust; it works once, for 15 minutes"
-                );
+                if args.first().is_some_and(|c| c == "pair") {
+                    eprintln!(
+                        "give this line to the new machine by a channel you trust; it works once, for 15 minutes"
+                    );
+                    eprintln!(
+                        "when it asks to join, run: poimen mesh pending   and compare the code, then: poimen mesh approve <code>"
+                    );
+                } else {
+                    eprintln!(
+                        "give this line to the invited machine by a channel you trust; it works once, for 15 minutes"
+                    );
+                }
                 return Ok(());
             }
             match network_id {
