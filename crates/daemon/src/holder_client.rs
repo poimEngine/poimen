@@ -338,6 +338,21 @@ pub(crate) fn retry_withdrawal(
     )
 }
 
+pub(crate) fn call(
+    stream: &mut UnixStream,
+    body: HolderRequestBody,
+) -> io::Result<HolderResponseBody> {
+    write_request(stream, &HolderRequest { id: 2, body }).map_err(frame_to_io)?;
+    let response: HolderResponse = read_frame(stream).map_err(frame_to_io)?;
+    if response.id != 2 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "wrong holder response id",
+        ));
+    }
+    Ok(response.body)
+}
+
 fn access_call(mut stream: UnixStream, body: HolderRequestBody) -> io::Result<()> {
     write_request(&mut stream, &HolderRequest { id: 2, body }).map_err(frame_to_io)?;
     let response: HolderResponse = read_frame(&mut stream).map_err(frame_to_io)?;
