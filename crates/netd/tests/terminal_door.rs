@@ -107,7 +107,6 @@ use poimen_netd::net::iroh_transport::{TERMINAL_ALPN, load_or_create_key};
 use poimen_protocol::terminal::{Access, FromHost, Refusal};
 use poimen_protocol::{Request as Wire, RequestBody, Response, ResponseBody};
 use std::path::Path;
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 struct Operator(UnixStream, u64);
 
