@@ -10,6 +10,9 @@
 
 pub mod sim;
 
+#[cfg(feature = "iroh")]
+pub mod iroh_transport;
+
 use std::future::Future;
 use std::io;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -105,6 +108,17 @@ pub struct Inbox {
 impl Net {
     /// Start the runtime thread and run the bridge over `transport`.
     pub fn start<T: Transport>(transport: T, limits: Limits) -> io::Result<(Net, Inbox)> {
+        Self::start_with(move || async move { Ok(transport) }, limits)
+    }
+
+    /// Like [`Net::start`], but builds the transport inside the bridge runtime. A transport that
+    /// spawns tasks (iroh) must be created there. Returns the error of `init` if it fails.
+    pub fn start_with<T, F, Fut>(init: F, limits: Limits) -> io::Result<(Net, Inbox)>
+    where
+        T: Transport,
+        F: FnOnce() -> Fut + Send + 'static,
+        Fut: Future<Output = io::Result<T>>,
+    {
         let limits = Limits {
             outbound: limits.outbound.max(1),
             inbound: limits.inbound.max(1),
@@ -114,12 +128,38 @@ impl Net {
         let (stop_tx, stop_rx) = watch::channel(false);
         let counters = Arc::new(Counters::default());
         let runtime = tokio::runtime::Builder::new_current_thread()
-            .enable_time()
+            .enable_all()
             .build()?;
+        let (ready_tx, ready_rx) = mpsc::sync_channel::<io::Result<()>>(1);
         let worker = thread::Builder::new().name("poimen-net".into()).spawn({
             let counters = counters.clone();
-            move || runtime.block_on(bridge(transport, out_rx, in_tx, stop_rx, counters))
+            move || {
+                runtime.block_on(async move {
+                    match init().await {
+                        Ok(transport) => {
+                            let _ = ready_tx.send(Ok(()));
+                            bridge(transport, out_rx, in_tx, stop_rx, counters).await;
+                        }
+                        Err(e) => {
+                            let _ = ready_tx.send(Err(e));
+                        }
+                    }
+                })
+            }
         })?;
+        match ready_rx.recv() {
+            Ok(Ok(())) => {}
+            Ok(Err(e)) => {
+                let _ = worker.join();
+                return Err(e);
+            }
+            Err(_) => {
+                let _ = worker.join();
+                return Err(io::Error::other(
+                    "the network thread ended before it was ready",
+                ));
+            }
+        }
         Ok((
             Net {
                 outbound: out_tx,

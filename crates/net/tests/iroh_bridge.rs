@@ -1,0 +1,172 @@
+//! Two real iroh endpoints on loopback, each behind its own `Net` bridge. No relay, no Internet.
+#![cfg(feature = "iroh")]
+use iroh::{EndpointId, SecretKey};
+use poimen_net::iroh_transport::{IrohConfig, IrohTransport};
+use poimen_net::{Frame, Inbox, Limits, Net, SendError};
+use std::collections::{BTreeSet, HashMap};
+use std::sync::mpsc;
+use std::time::Duration;
+
+const WAIT: Duration = Duration::from_secs(10);
+
+struct Node {
+    net: Net,
+    inbox: Inbox,
+    id: EndpointId,
+    addrs: Vec<std::net::SocketAddr>,
+}
+
+fn node(
+    secret: SecretKey,
+    allowed: &[EndpointId],
+    peers: &[(EndpointId, Vec<std::net::SocketAddr>)],
+    limits: Limits,
+) -> Node {
+    let id = secret.public();
+    let (info_tx, info_rx) = mpsc::channel();
+    let cfg = IrohConfig {
+        secret,
+        relays: vec![],
+        allowed: allowed.iter().copied().collect::<BTreeSet<_>>(),
+        addresses: peers.iter().cloned().collect::<HashMap<_, _>>(),
+    };
+    let (net, inbox) = Net::start_with(
+        move || async move {
+            let t = IrohTransport::bind(cfg).await?;
+            info_tx.send(t.local_addrs()).unwrap();
+            Ok(t)
+        },
+        limits,
+    )
+    .expect("start");
+    Node {
+        net,
+        inbox,
+        id,
+        addrs: info_rx.recv().unwrap(),
+    }
+}
+
+fn frame(to: EndpointId, body: &[u8]) -> Frame {
+    Frame {
+        peer: to.to_string(),
+        payload: body.to_vec(),
+    }
+}
+
+fn pair(limits: Limits) -> (Node, Node) {
+    let (ka, kb) = (SecretKey::generate(), SecretKey::generate());
+    let (ida, idb) = (ka.public(), kb.public());
+    // B must know A's address to dial; A learns B when B connects, and replies on that link.
+    let a = node(ka, &[idb], &[], limits);
+    let b = node(kb, &[ida], &[(ida, a.addrs.clone())], limits);
+    (a, b)
+}
+
+#[test]
+fn frames_cross_in_both_directions_in_order() {
+    let (a, b) = pair(Limits::default());
+    for i in 0..20u8 {
+        b.net.send_timeout(frame(a.id, &[i]), WAIT).unwrap();
+    }
+    for i in 0..20u8 {
+        let f = a.inbox.recv_timeout(WAIT).unwrap().expect("frame from b");
+        assert_eq!(f.payload, vec![i]);
+        assert_eq!(f.peer, b.id.to_string());
+    }
+    a.net.send_timeout(frame(b.id, b"pong"), WAIT).unwrap();
+    assert_eq!(
+        b.inbox.recv_timeout(WAIT).unwrap().unwrap().payload,
+        b"pong"
+    );
+}
+
+#[test]
+fn a_peer_outside_the_list_never_delivers_a_frame() {
+    // Same setup twice: the only difference is whether A lists C.
+    for (listed, expect_frame) in [(true, true), (false, false)] {
+        let (ka, kc) = (SecretKey::generate(), SecretKey::generate());
+        let (ida, idc) = (ka.public(), kc.public());
+        let allow: Vec<EndpointId> = if listed { vec![idc] } else { vec![] };
+        let a = node(ka, &allow, &[], Limits::default());
+        let c = node(kc, &[ida], &[(ida, a.addrs.clone())], Limits::default());
+        let _ = c.net.send_timeout(frame(a.id, b"let me in"), WAIT);
+        let got = a.inbox.recv_timeout(Duration::from_secs(3)).unwrap();
+        assert_eq!(got.is_some(), expect_frame, "listed={listed}");
+    }
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn revoking_a_peer_closes_its_link_and_refuses_it_again() {
+    use poimen_net::Transport;
+    let (ka, kb) = (SecretKey::generate(), SecretKey::generate());
+    let (ida, idb) = (ka.public(), kb.public());
+    let cfg = |secret,
+               allowed: Vec<EndpointId>,
+               peers: HashMap<EndpointId, Vec<std::net::SocketAddr>>| IrohConfig {
+        secret,
+        relays: vec![],
+        allowed: allowed.into_iter().collect(),
+        addresses: peers,
+    };
+    let a = IrohTransport::bind(cfg(ka, vec![idb], HashMap::new()))
+        .await
+        .unwrap();
+    let b = IrohTransport::bind(cfg(kb, vec![ida], HashMap::from([(ida, a.local_addrs())])))
+        .await
+        .unwrap();
+    b.send(frame(ida, b"one")).await.unwrap();
+    assert_eq!(a.recv().await.unwrap().unwrap().payload, b"one");
+    a.revoke(idb).await;
+    // B's old connection is closed; a fresh dial is turned away at the handshake.
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let _ = b.send(frame(ida, b"two")).await;
+    let late = tokio::time::timeout(Duration::from_secs(2), a.recv()).await;
+    assert!(late.is_err(), "a revoked peer delivered {late:?}");
+    // And A refuses to send to it.
+    assert!(a.send(frame(idb, b"x")).await.is_err());
+}
+
+#[test]
+fn a_slow_receiver_slows_the_sender_without_growing_memory() {
+    let limits = Limits {
+        outbound: 4,
+        inbound: 4,
+    };
+    let (a, b) = pair(limits);
+    let body = vec![7u8; 32 * 1024];
+    let mut refused = 0;
+    let mut sent = 0;
+    for _ in 0..400 {
+        match b.net.send(frame(a.id, &body)) {
+            Ok(()) => sent += 1,
+            Err(SendError::Full(_)) => refused += 1,
+            Err(e) => panic!("{e:?}"),
+        }
+    }
+    // Nobody reads on A: the queues must have refused part of the burst instead of buffering all.
+    assert!(refused > 0, "sent {sent}, refused {refused}");
+    assert!(b.net.stats().sent <= sent);
+    // Once A reads, what was accepted arrives.
+    let mut got = 0;
+    while a
+        .inbox
+        .recv_timeout(Duration::from_secs(3))
+        .unwrap()
+        .is_some()
+    {
+        got += 1;
+    }
+    assert!(got > 0 && got <= sent, "got {got} of {sent}");
+}
+
+#[test]
+fn shutdown_returns_promptly_and_closes_the_inbox() {
+    let (a, b) = pair(Limits::default());
+    b.net.send_timeout(frame(a.id, b"x"), WAIT).unwrap();
+    let t = std::time::Instant::now();
+    a.net.shutdown();
+    b.net.shutdown();
+    assert!(t.elapsed() < Duration::from_secs(5));
+    assert!(a.net.send(frame(b.id, b"late")).is_err());
+}

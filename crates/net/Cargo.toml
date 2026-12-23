@@ -7,3 +7,8 @@ publish.workspace = true
 
 [dependencies]
 tokio = { version = "1", features = ["rt", "sync", "time", "macros"] }
+iroh = { version = "=1.7.0", default-features = false, features = ["tls-ring-ml-kem"], optional = true }
+
+[features]
+# Real peer-to-peer transport (QUIC, relays, NAT traversal). Off by default: it adds about 12 MB.
+iroh = ["dep:iroh", "tokio/net", "tokio/io-util"]
