@@ -562,6 +562,41 @@ fn load_fleet(daemon: &mut DaemonConn) -> FleetView {
     }
 }
 
+/// The machines waiting for a person to let them in; empty when the link is off.
+fn load_pending(daemon: &mut DaemonConn) -> Vec<poimen_protocol::PendingJoinInfo> {
+    match daemon.call(RequestBody::MeshPending) {
+        Ok(ResponseBody::MeshPending { rows }) => rows,
+        _ => Vec::new(),
+    }
+}
+
+/// Approve or deny the request whose code the user confirmed; returns what to tell the user.
+fn answer_pending(daemon: &mut DaemonConn, code: &str, approve: bool) -> String {
+    let body = if approve {
+        RequestBody::MeshApprove {
+            who: code.to_owned(),
+        }
+    } else {
+        RequestBody::MeshDeny {
+            who: code.to_owned(),
+        }
+    };
+    match daemon.call(body) {
+        Ok(ResponseBody::Error { message, .. }) => message,
+        Ok(_) if approve => format!("approved {code}"),
+        Ok(_) => format!("denied {code}"),
+        Err(e) => e.to_string(),
+    }
+}
+
+/// `answer_pending`, then bring the open Hosts modal up to date.
+fn answer_and_refresh(daemon: &mut DaemonConn, state: &mut ViewState, code: &str, approve: bool) {
+    state.status_message = Some(answer_pending(daemon, code, approve));
+    state.pending = load_pending(daemon);
+    state.fleet = load_fleet(daemon);
+    state.pending_confirm = None;
+}
+
 fn load_waits(daemon: &mut DaemonConn, sessions: &[SessionSummary]) -> Vec<WaitInfo> {
     let workspaces: BTreeSet<WorkspaceId> = sessions.iter().filter_map(|s| s.workspace).collect();
     let mut all = Vec::new();
@@ -962,6 +997,8 @@ pub fn run_tui(runtime_dir: &Path, poimen_exe: &Path, ascii_only: bool) -> Resul
         change_groups: Vec::new(),
         selected_diff_lines: Vec::new(),
         fleet: Default::default(),
+        pending: Vec::new(),
+        pending_confirm: None,
         machine_rows: Vec::new(),
         work: Default::default(),
         catalog_lines: Vec::new(),
@@ -1171,6 +1208,11 @@ pub fn run_tui(runtime_dir: &Path, poimen_exe: &Path, ascii_only: bool) -> Resul
                 let fresh = load_fleet(&mut daemon);
                 if fresh != state.fleet {
                     state.fleet = fresh;
+                    needs_draw = true;
+                }
+                let pending = load_pending(&mut daemon);
+                if pending != state.pending {
+                    state.pending = pending;
                     needs_draw = true;
                 }
             }
@@ -1417,6 +1459,31 @@ pub fn run_tui(runtime_dir: &Path, poimen_exe: &Path, ascii_only: bool) -> Resul
                                         &mut tracker,
                                     );
                                     router.focus = FocusMode::Pty;
+                                }
+                                None
+                            }
+                            KeyCode::Char('a') if state.overlay == OverlayMode::Machines => {
+                                // Ask first: approving lets a machine into the network.
+                                state.pending_confirm =
+                                    state.pending.first().map(|p| p.code.clone());
+                                None
+                            }
+                            KeyCode::Char('y') if state.overlay == OverlayMode::Machines => {
+                                // Only the request on screen, and only if it is still the first.
+                                if let Some(code) = state.pending_confirm.clone()
+                                    && state.pending.first().is_some_and(|p| p.code == code)
+                                {
+                                    answer_and_refresh(&mut daemon, &mut state, &code, true);
+                                }
+                                None
+                            }
+                            KeyCode::Char('n') if state.overlay == OverlayMode::Machines => {
+                                state.pending_confirm = None;
+                                None
+                            }
+                            KeyCode::Char('d') if state.overlay == OverlayMode::Machines => {
+                                if let Some(code) = state.pending.first().map(|p| p.code.clone()) {
+                                    answer_and_refresh(&mut daemon, &mut state, &code, false);
                                 }
                                 None
                             }
@@ -2700,6 +2767,8 @@ pub fn run_tui(runtime_dir: &Path, poimen_exe: &Path, ascii_only: bool) -> Resul
                         } else {
                             refresh_machines_modal(&mut state, &active_cfg);
                             state.fleet = load_fleet(&mut daemon);
+                            state.pending = load_pending(&mut daemon);
+                            state.pending_confirm = None;
                             state.overlay_selected = 0;
                             state.overlay = OverlayMode::Machines;
                         }
@@ -3774,6 +3843,52 @@ mod tests {
         let odd = fleet_with(ResponseBody::Sessions { sessions: vec![] });
         assert!(odd.rows.is_empty() && odd.note.is_some());
     }
+    #[test]
+    fn approving_or_denying_names_the_code_and_reports_the_daemon_answer() {
+        let ask = |approve: bool, reply: ResponseBody| {
+            let (client, mut server) = UnixStream::pair().unwrap();
+            let handle = thread::spawn(move || {
+                let request: Request = read_frame(&mut server).unwrap();
+                let who = match request.body {
+                    RequestBody::MeshApprove { who } | RequestBody::MeshDeny { who } => who,
+                    other => panic!("unexpected {other:?}"),
+                };
+                poimen_protocol::write_frame(
+                    &mut server,
+                    &Response {
+                        id: request.id,
+                        body: reply,
+                    },
+                )
+                .unwrap();
+                who
+            });
+            let mut daemon = DaemonConn {
+                stream: client,
+                next_id: 1,
+                pending_directory: None,
+                coordination: false,
+            };
+            let said = answer_pending(&mut daemon, "ABCD-1234", approve);
+            (said, handle.join().unwrap())
+        };
+        let ok = || ResponseBody::MeshPending { rows: vec![] };
+        assert_eq!(
+            ask(true, ok()),
+            ("approved ABCD-1234".into(), "ABCD-1234".into())
+        );
+        assert_eq!(
+            ask(false, ok()),
+            ("denied ABCD-1234".into(), "ABCD-1234".into())
+        );
+        // A refusal from the daemon is shown as it is, never reported as done.
+        let refused = ResponseBody::Error {
+            code: poimen_protocol::ErrorCode::InvalidRequest,
+            message: "no such request".into(),
+        };
+        assert_eq!(ask(true, refused).0, "no such request");
+    }
+
     #[test]
     fn ssh_options_end_before_the_private_address() {
         let mut m = MachineOverlayRow {

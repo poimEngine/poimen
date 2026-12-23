@@ -135,6 +135,8 @@ fn renders_wireguard_machines_and_patterns_modals_at_80x24_and_140x40() {
         change_groups: Vec::new(),
         selected_diff_lines: Vec::new(),
         fleet: Default::default(),
+        pending: Vec::new(),
+        pending_confirm: None,
         machine_rows: vec![
             MachineOverlayRow {
                 name: "local".into(),
@@ -265,6 +267,36 @@ fn renders_wireguard_machines_and_patterns_modals_at_80x24_and_140x40() {
             "{out_n}"
         );
         state.fleet = FleetView::default();
+
+        // A machine asking to join shows the code to compare, and only asks to approve after `a`.
+        state.pending = vec![poimen_protocol::PendingJoinInfo {
+            member: "3e09b428403e09b428".into(),
+            code: "ABCD-1234".into(),
+            age_secs: 7,
+        }];
+        let (_, out_w) = render_metrics(&state, w, h);
+        for line in [
+            "WAITING TO JOIN",
+            "ABCD-1234",
+            "3e09b428403e",
+            "a approve first",
+        ] {
+            assert!(out_w.contains(line), "{line} missing:\n{out_w}");
+        }
+        assert!(!out_w.contains("y = yes"), "asked before `a`:\n{out_w}");
+        state.pending_confirm = Some("ABCD-1234".into());
+        let (_, out_c) = render_metrics(&state, w, h);
+        assert!(
+            out_c.contains("Approve ABCD-1234? y = yes, n = no"),
+            "{out_c}"
+        );
+        // A confirmation for a request that is no longer first is not shown as a question.
+        state.pending_confirm = Some("OLD-0000".into());
+        let (_, out_o) = render_metrics(&state, w, h);
+        assert!(!out_o.contains("y = yes"), "{out_o}");
+        assert!(out_o.lines().all(|l| l.chars().count() <= w as usize));
+        state.pending.clear();
+        state.pending_confirm = None;
 
         state.overlay = OverlayMode::Patterns;
         let (mp, out_p) = render_metrics(&state, w, h);
