@@ -5,6 +5,7 @@ pub mod limits;
 mod load;
 mod lua;
 pub mod machines_patterns;
+pub mod mesh;
 pub mod patterns;
 mod resolve;
 pub mod roles;

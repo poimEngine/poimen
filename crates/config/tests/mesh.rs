@@ -63,3 +63,68 @@ fn lua_follows_the_same_rules() {
     let bad = "poimen.setup({ mesh = { relays = { 'ftp://r' } } })";
     assert!(resolve_with_lua(None, Some((bad, "init.lua")), None).is_err());
 }
+
+mod switching {
+    use poimen_config::mesh::set_mesh_in_toml;
+    use std::os::unix::fs::PermissionsExt;
+
+    fn dir(label: &str) -> std::path::PathBuf {
+        let d =
+            std::env::temp_dir().join(format!("poimen-mesh-edit-{label}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        std::fs::set_permissions(&d, std::fs::Permissions::from_mode(0o700)).unwrap();
+        d
+    }
+
+    #[test]
+    fn switching_on_creates_a_private_valid_file_and_keeps_the_other_sections() {
+        let d = dir("on");
+        let path = d.join("config.toml");
+        let (on, relays) =
+            set_mesh_in_toml(&path, true, Some(vec!["https://relay.example.com".into()])).unwrap();
+        assert!(on && relays == ["https://relay.example.com"]);
+        assert_eq!(
+            std::fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        let c =
+            poimen_config::Config::parse(&std::fs::read_to_string(&path).unwrap(), "t").unwrap();
+        assert!(c.mesh.enabled && c.mesh.relays == ["https://relay.example.com"]);
+
+        // Other sections survive; switching off keeps the relays; a second `enable` without relays keeps them too.
+        let mut text = std::fs::read_to_string(&path).unwrap();
+        text.push_str("\n[agents]\ndefault_provider = \"claude\"\n");
+        std::fs::write(&path, text).unwrap();
+        set_mesh_in_toml(&path, false, None).unwrap();
+        let c =
+            poimen_config::Config::parse(&std::fs::read_to_string(&path).unwrap(), "t").unwrap();
+        assert!(!c.mesh.enabled);
+        assert_eq!(c.agents.default_provider.as_deref(), Some("claude"));
+        assert_eq!(c.mesh.relays, ["https://relay.example.com"]);
+        set_mesh_in_toml(&path, true, None).unwrap();
+        let c =
+            poimen_config::Config::parse(&std::fs::read_to_string(&path).unwrap(), "t").unwrap();
+        assert!(c.mesh.enabled && c.mesh.relays == ["https://relay.example.com"]);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn a_bad_relay_is_refused_and_the_file_is_left_as_it_was() {
+        let d = dir("bad");
+        let path = d.join("config.toml");
+        set_mesh_in_toml(&path, true, Some(vec!["https://relay.example.com".into()])).unwrap();
+        let before = std::fs::read_to_string(&path).unwrap();
+        for bad in ["http://plain.example.com", "https://a b", "ftp://x"] {
+            let err = set_mesh_in_toml(&path, true, Some(vec![bad.into()])).unwrap_err();
+            assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput, "{bad}");
+        }
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), before);
+        // A file that is not a valid configuration is not made worse.
+        let broken = "schema_version = 1\n[mesh]\nrelays = [\"http://plain.example.com\"]\n";
+        std::fs::write(&path, broken).unwrap();
+        assert!(set_mesh_in_toml(&path, true, None).is_err());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), broken);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+}
