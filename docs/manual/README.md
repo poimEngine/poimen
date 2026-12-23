@@ -243,7 +243,7 @@ poimen.setup({
 ```
 ### Plugins locales (`[plugins.<id>]`, en preparación)
 
-Poimen ya define y valida el formato de los plugins, pero **todavía no los ejecuta** ni hay comandos `poimen plugin`. Cada plugin va en `~/.config/poimen/plugins/<id>/`, con `plugin.toml` y `main.lua`. El formato completo está en [plugins.md](../configuration/plugins.md).
+Poimen ya valida el formato de los plugins y tiene el proceso aislado que los ejecutará, pero **el daemon todavía no arranca ninguno** ni hay comandos `poimen plugin`. Cada plugin va en `~/.config/poimen/plugins/<id>/`, con `plugin.toml` y `main.lua`. El formato completo está en [plugins.md](../configuration/plugins.md).
 
 ```toml
 # ~/.config/poimen/config.toml
@@ -253,6 +253,8 @@ enabled = true
 
 - Sin esa entrada, el plugin está desactivado. `enabled = true` solo lo solicita: seguirá inactivo hasta que lo apruebes en este equipo, cuando exista ese paso.
 - Solo vale en tu `config.toml`. Se rechaza en `init.lua` y en `.poimen/config.toml` de un proyecto.
+- Límites previstos por plugin: 8 MiB de memoria Lua, 500 ms para arrancar y 50 ms por evento. Al superarlos se detiene solo ese plugin y no se reinicia.
+- `poimen plugin-host` es un modo interno, como `holder`. No hace falta ejecutarlo a mano.
 - `poimen config check` valida esta tabla, pero aún no los archivos del plugin.
 - Antes de volver a una versión anterior de Poimen, quita `[plugins]`: las versiones antiguas rechazan tablas que no conocen.
 
@@ -871,3 +873,4 @@ La salida estándar contiene un informe JSON. `queue_ms` mide la espera, `worker
 | 2026-12-23 | Red fácil, paso 6 (Hosts de la TUI) | En el modal Hosts, una sección "WAITING TO JOIN" lista las máquinas que piden unirse, con el código para comparar con la otra pantalla (`poimen mesh pending`). `a` y luego `y` aprueban la primera (pide confirmación; `n` cancela) y `d` la deniega. Solo se actúa sobre la primera de la lista, así que el código en pantalla es el código aprobado. Retirar un equipo sigue siendo `poimen mesh remove`. |
 | 2026-12-23 | Terminales de otras máquinas, permiso (PR siguiente al #363) | `poimen mesh terminals PAR WORKSPACE observe\|write\|off` da o quita a un par el permiso sobre los terminales de un workspace, aparte de lo que lee: `observe` solo ve, `write` ve y escribe. `mesh grants` añade `terminals:observe\|write\|-` y un `-` donde no lee nada. `mesh revoke` quita los dos permisos. Un agente no puede darlo. Aún no hay forma de abrir un terminal remoto: este paso solo guarda el permiso. |
 | 2026-12-23 | Issue #175 (P41, formato de plugins) | Se define `plugins/<id>/plugin.toml` y `[plugins.<id>] enabled` en el `config.toml` de usuario, y Poimen valida ambos. Un proyecto o `init.lua` no pueden activarlos. Los plugins aún no se ejecutan: faltan el proceso aislado (#176), los eventos (#177) y la aprobación con sus comandos (#178). |
+| 2026-12-23 | Issue #176 (P42, proceso aislado de plugins) | Cada plugin se ejecutará en su propio proceso (`poimen plugin-host`), con Lua sin acceso a archivos, red ni comandos y con límites de memoria y tiempo. Si falla, se detiene solo ese plugin y se conserva la causa. Sin efecto todavía para el usuario: el daemon no arranca plugins hasta #177 y #178. |

@@ -40,7 +40,9 @@ const LUA_MEMORY_BYTES: usize = 8 * 1024 * 1024;
 const LUA_INSTRUCTIONS: u32 = 250_000;
 const MAX_SETUP_CALLS: usize = 64;
 
-fn config_runtime() -> mlua::Result<(Lua, Table)> {
+/// A Lua state with an 8 MiB heap and an environment with nothing that reaches outside it.
+/// `init.lua` and the plugin processes share it. The caller limits the time.
+pub fn restricted_lua() -> mlua::Result<(Lua, Table)> {
     let lua = Lua::new_with(
         StdLib::MATH | StdLib::STRING | StdLib::TABLE | StdLib::UTF8,
         LuaOptions::default(),
@@ -55,6 +57,11 @@ fn config_runtime() -> mlua::Result<(Lua, Table)> {
     ] {
         env.set(name, lua.globals().get::<Value>(name)?)?;
     }
+    Ok((lua, env))
+}
+
+fn config_runtime() -> mlua::Result<(Lua, Table)> {
+    let (lua, env) = restricted_lua()?;
     lua.set_hook(
         HookTriggers::new().every_nth_instruction(LUA_INSTRUCTIONS),
         |_, _| Err(mlua::Error::runtime("init.lua instruction limit exceeded")),

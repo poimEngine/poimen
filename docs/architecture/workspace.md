@@ -18,13 +18,14 @@ The core is a Cargo workspace under `crates/`.
 | `daemon` | Per-user process that serves clients | `domain`, `protocol`, `config`, `sdk`, `local`, `providers`, `net` (optional, `net` feature) |
 | `tui` | Interactive keyboard-first TUI workspace (`ratatui` + `crossterm`) | `domain`, `protocol`, `config`, `daemon`, `sdk`, `local` |
 | `mcp` | Scoped coordination tools over local stdio | `protocol`, `sdk` |
-| `cli` | The single `poimen` binary (`daemon`, `holder`, `tui` and CLI client modes) | `domain`, `protocol`, `config`, `daemon`, `holder`, `tui`, `sdk`, `local`, `mcp` |
+| `cli` | The single `poimen` binary (`daemon`, `holder`, `plugin-host`, `tui` and CLI client modes) | `domain`, `protocol`, `config`, `daemon`, `holder`, `tui`, `sdk`, `local`, `mcp` |
 
 ## Process ownership
 
 - The **holder** is the only process that owns a PTY and its children. The `local` crate also uses `libc` for peer credentials, Unix session IDs, private file opens and stopping the process group of a short-lived tool such as Git. The `config` crate uses `libc` for no-follow, nonblocking file flags and the effective UID. PTY access stays inside `holder`.
 - The **daemon** starts a holder as a separate process through an executable path and never links the `holder` crate, so a daemon restart does not end sessions.
 - The **`poimen` binary** (`cli`) links both `daemon` and `holder` solely to dispatch its `poimen daemon` and `poimen holder` subcommands from one executable; client subcommands (`start`, `list`, `inspect`, `attach`, `stop`) talk to the daemon and holder using `local` and `protocol`.
+- A **plugin** runs in its own process, `poimen plugin-host`, over a private socket pair. The supervisor in `daemon::plugins` measures time from outside and kills it. The process ends when the channel closes. The daemon does not start any plugin yet (#177, #178).
 - External clients can use the SDK for authenticated access.
 - The **daemon** runs Git for the `git_*` methods, so clients do not need the repository or Git themselves.
 - The **daemon** runs the user's `gh` for the `pull_*` methods. It is the only process that contacts a code host, and only when an operator asks. It pushes a branch and opens a pull request only for a draft that the operator confirmed. `gh` and Git's credential helpers keep the credentials.

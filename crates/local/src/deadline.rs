@@ -20,9 +20,10 @@ fn remaining(deadline: Instant) -> io::Result<Duration> {
     }
 }
 
-struct Timed<'a> {
-    socket: &'a UnixStream,
-    deadline: Instant,
+/// Reads and writes that end at `deadline`. The socket must be nonblocking.
+pub struct Timed<'a> {
+    pub socket: &'a UnixStream,
+    pub deadline: Instant,
 }
 
 impl Timed<'_> {

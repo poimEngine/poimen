@@ -102,6 +102,7 @@ COMMANDS:
                                Manage and validate user configuration (~/.config/poimen/config.toml)
   holder --session <ID> --dir <DIR> [--cwd <DIR>] [--rows N] [--cols N] -- <CMD> [ARGS...]
                                Internal mode launched by the daemon to own one PTY
+  plugin-host                  Internal mode launched by the daemon to run one plugin
   version                      Print version
   help                         Show this help
 
@@ -172,6 +173,7 @@ where
         }
         "validate" => validation::launch(&rest),
         "holder" => run_holder(&rest, governor.as_ref()).map_err(CliError::Message),
+        "plugin-host" => poimen_daemon::plugins::run_host().map_err(CliError::Message),
         "tui" => {
             let (runtime, rest) =
                 extract_runtime_dir(runtime_override, rest).map_err(CliError::Message)?;

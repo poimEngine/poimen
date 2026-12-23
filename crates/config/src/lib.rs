@@ -18,7 +18,7 @@ pub use load::{
     Current, config_root, load, user_file, user_lua_file, write_default_user_config,
     write_default_user_lua,
 };
-pub use lua::default_lua_template;
+pub use lua::{default_lua_template, restricted_lua};
 pub use machines_patterns::{
     MachinePresence, MachineRole, MachineSpec, PatternSpec, PatternStep, builtin_patterns,
     is_private_vpn_ip, probe_machine_presence, render_pattern_ascii_tree,

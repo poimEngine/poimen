@@ -3,7 +3,7 @@
 //! This module only reads and validates. Nothing here runs plugin code, and a valid plugin that the
 //! user file enables is still inactive until the operator approves it on this machine (#178).
 
-use crate::load::{check_private, err, not_found, read_text, user_dir};
+use crate::load::{MAX_FILE_BYTES, check_private, err, not_found, read_text, user_dir};
 use crate::schema::ConfigError;
 use crate::skills::validate_slug;
 use serde::Deserialize;
@@ -12,6 +12,8 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 pub const API_VERSION: u32 = 1;
+/// The largest `main.lua` that `check` accepts.
+pub const MAX_CODE_BYTES: u64 = MAX_FILE_BYTES;
 const MANIFEST_FILE: &str = "plugin.toml";
 const ENTRY_FILE: &str = "main.lua";
 
