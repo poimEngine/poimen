@@ -4,8 +4,7 @@ use crate::activity::{ActivityTracker, AgentActivity, pane_has_pending_wait};
 use crate::commands::{PaletteCommand, RenameLevel, parse_command};
 use crate::focus::{Action, FocusMode, InputRouter};
 use crate::git_changes::{
-    collect_worktree_changes, commit_worktree, flatten_change_items, load_file_diff, stage_file,
-    unstage_file,
+    change_file, collect_worktree_changes, commit_worktree, flatten_change_items, load_file_diff,
 };
 use crate::layout::{
     FleetView, HitAction, LayoutMetrics, MachineOverlayRow, OverlayMode, RoleOverlayRow,
@@ -981,6 +980,7 @@ pub fn run_tui(runtime_dir: &Path, poimen_exe: &Path, ascii_only: bool) -> Resul
 
     let mut work: Option<crate::work::Console> = None;
     let mut needs_draw = true;
+    let mut committing: Option<Receiver<Result<String, String>>> = None;
     let mut last_refresh = Instant::now() - Duration::from_secs(1);
     let mut last_meta_refresh = Instant::now();
     let mut last_history_focus = None;
@@ -1048,6 +1048,17 @@ pub fn run_tui(runtime_dir: &Path, poimen_exe: &Path, ascii_only: bool) -> Resul
                 dirty_panes.insert(id);
                 needs_draw = true;
             }
+        }
+
+        let committed = committing.as_ref().and_then(|end| end.try_recv().ok());
+        if let Some(end) = committed {
+            committing = None;
+            refresh_changes_modal(&runtime_dir, &mut state, false);
+            state.status_message = Some(match end {
+                Ok(summary) => format!("git commit: {summary}"),
+                Err(e) => format!("commit failed: {e}"),
+            });
+            needs_draw = true;
         }
 
         // Drain holder dirty/exit signals across ALL visible panes so unfocused splits stay live.
@@ -1372,38 +1383,10 @@ pub fn run_tui(runtime_dir: &Path, poimen_exe: &Path, ascii_only: bool) -> Resul
                                 );
                                 None
                             }
-                            KeyCode::Char('s') if state.overlay == OverlayMode::Changes => {
-                                if let Some(item) = flatten_change_items(&state.change_groups)
-                                    .get(state.overlay_selected)
-                                    .copied()
-                                    .cloned()
-                                {
-                                    match stage_file(&item) {
-                                        Ok(()) => {
-                                            refresh_changes_modal(&runtime_dir, &mut state, false);
-                                            state.status_message =
-                                                Some(format!("staged {}", item.display_path()));
-                                        }
-                                        Err(e) => state.status_message = Some(e),
-                                    }
-                                }
-                                None
-                            }
-                            KeyCode::Char('u') if state.overlay == OverlayMode::Changes => {
-                                if let Some(item) = flatten_change_items(&state.change_groups)
-                                    .get(state.overlay_selected)
-                                    .copied()
-                                    .cloned()
-                                {
-                                    match unstage_file(&item) {
-                                        Ok(()) => {
-                                            refresh_changes_modal(&runtime_dir, &mut state, false);
-                                            state.status_message =
-                                                Some(format!("unstaged {}", item.display_path()));
-                                        }
-                                        Err(e) => state.status_message = Some(e),
-                                    }
-                                }
+                            KeyCode::Char(key @ ('s' | 'u'))
+                                if state.overlay == OverlayMode::Changes =>
+                            {
+                                change_selected_file(&runtime_dir, &mut state, key == 's');
                                 None
                             }
                             KeyCode::Char('r') if state.overlay == OverlayMode::Changes => {
@@ -2064,26 +2047,10 @@ pub fn run_tui(runtime_dir: &Path, poimen_exe: &Path, ascii_only: bool) -> Resul
                             Action::None
                         }
                         Ok(PaletteCommand::GitCommit { message }) => {
-                            let target_wt = flatten_change_items(&state.change_groups)
-                                .get(state.overlay_selected)
-                                .map(|i| i.worktree_path.clone())
-                                .or_else(|| {
-                                    state.change_groups.first().map(|g| g.worktree_path.clone())
-                                })
-                                .or_else(|| std::env::current_dir().ok());
-                            if let Some(wt) = target_wt {
-                                match commit_worktree(&wt, &message) {
-                                    Ok(summary) => {
-                                        refresh_changes_modal(&runtime_dir, &mut state, false);
-                                        state.status_message =
-                                            Some(format!("git commit: {summary}"));
-                                    }
-                                    Err(e) => {
-                                        state.status_message = Some(format!("commit failed: {e}"))
-                                    }
-                                }
+                            if committing.is_some() {
+                                state.status_message = Some("a commit is already running".into());
                             } else {
-                                state.status_message = Some("no git worktree found".into());
+                                committing = start_commit(&runtime_dir, &mut state, message);
                             }
                             Action::None
                         }
@@ -3306,6 +3273,64 @@ fn refresh_changes_modal(runtime_dir: &Path, state: &mut ViewState, reset_select
     if let Some(error) = error {
         state.selected_diff_lines = vec![error];
     }
+}
+
+fn change_selected_file(runtime_dir: &Path, state: &mut ViewState, stage: bool) {
+    let items = flatten_change_items(&state.change_groups);
+    let Some(item) = items.get(state.overlay_selected) else {
+        return;
+    };
+    let label = item.display_path();
+    let socket = socket_path(runtime_dir);
+    let done = change_file(
+        &socket,
+        &git_workspace(state),
+        &state.change_groups,
+        item,
+        stage,
+    );
+    // After a refusal too: the list on screen may be the outdated part.
+    refresh_changes_modal(runtime_dir, state, false);
+    state.status_message = Some(match done {
+        Ok(()) if stage => format!("staged {label}"),
+        Ok(()) => format!("unstaged {label}"),
+        Err(e) => e,
+    });
+}
+
+/// Hooks can take minutes, so the commit runs beside the UI loop.
+fn start_commit(
+    runtime_dir: &Path,
+    state: &mut ViewState,
+    message: String,
+) -> Option<Receiver<Result<String, String>>> {
+    let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+    let shown = flatten_change_items(&state.change_groups)
+        .get(state.overlay_selected)
+        .map(|i| i.worktree);
+    let group = if state.change_groups.is_empty() {
+        // `:commit` without opening the view: use the worktree we are in.
+        refresh_changes_modal(runtime_dir, state, true);
+        let around = state.change_groups.iter();
+        around
+            .filter(|g| cwd.starts_with(&g.worktree_path))
+            .max_by_key(|g| g.worktree_path.as_os_str().len())
+    } else {
+        let mut groups = state.change_groups.iter();
+        groups.find(|g| shown.is_none_or(|id| g.worktree == id))
+    };
+    let Some(group) = group.cloned() else {
+        let error = state.selected_diff_lines.first().cloned();
+        state.status_message = Some(error.unwrap_or_else(|| "no git worktree found".into()));
+        return None;
+    };
+    let (socket, workspace) = (socket_path(runtime_dir), git_workspace(state));
+    let (tx, rx) = mpsc::sync_channel(1);
+    thread::spawn(move || {
+        let _ = tx.send(commit_worktree(&socket, &workspace, &group, &message));
+    });
+    state.status_message = Some("committing...".into());
+    Some(rx)
 }
 
 fn move_overlay(runtime_dir: &Path, state: &mut ViewState, down: bool, wrap: bool) {

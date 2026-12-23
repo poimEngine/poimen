@@ -2,7 +2,7 @@
 //! continue to use their existing negotiations and their own connections.
 use crate::watch::{Frame, Page};
 pub mod git;
-use git::{GitDiff, GitPage, GitPath, GitSection, GitStatus, GitWorktree};
+use git::{GitCommitState, GitDiff, GitPage, GitPath, GitSection, GitStatus, GitWorktree};
 pub use poimen_domain::{
     lifecycle::{Dependency, Node, Plan},
     resource::Resource,
@@ -30,6 +30,11 @@ pub const CAPABILITIES: &[&str] = &[
     "git_open",
     "git_status",
     "git_diff",
+    "git_stage",
+    "git_unstage",
+    "git_commit",
+    "git_commit_status",
+    "git_commit_cancel",
 ];
 pub const MAX_WAIT_MS: u32 = 15_000;
 pub const MAX_DEADLINE_MS: u64 = 60_000;
@@ -169,6 +174,42 @@ pub enum Operation {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         page: Option<GitPage>,
     },
+    /// `version` is the one in the status the caller acted on.
+    GitStage {
+        workspace: String,
+        worktree: Uuid,
+        version: String,
+        path: GitPath,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        renamed_from: Option<GitPath>,
+    },
+    GitUnstage {
+        workspace: String,
+        worktree: Uuid,
+        version: String,
+        path: GitPath,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        renamed_from: Option<GitPath>,
+    },
+    /// Answers as soon as Git starts. A repeated `request_id` never commits twice.
+    GitCommit {
+        workspace: String,
+        worktree: Uuid,
+        version: String,
+        request_id: Uuid,
+        message: String,
+        #[serde(default)]
+        env: std::collections::BTreeMap<String, String>,
+    },
+    GitCommitStatus {
+        workspace: String,
+        request_id: Uuid,
+        wait_ms: u32,
+    },
+    GitCommitCancel {
+        workspace: String,
+        request_id: Uuid,
+    },
 }
 
 impl Operation {
@@ -192,6 +233,11 @@ impl Operation {
             Self::GitOpen { .. } => "git_open",
             Self::GitStatus { .. } => "git_status",
             Self::GitDiff { .. } => "git_diff",
+            Self::GitStage { .. } => "git_stage",
+            Self::GitUnstage { .. } => "git_unstage",
+            Self::GitCommit { .. } => "git_commit",
+            Self::GitCommitStatus { .. } => "git_commit_status",
+            Self::GitCommitCancel { .. } => "git_commit_cancel",
         }
     }
 }
@@ -255,6 +301,14 @@ pub enum Reply {
     },
     GitDiff {
         diff: GitDiff,
+    },
+    /// The version after a stage or unstage.
+    GitChanged {
+        worktree: Uuid,
+        version: String,
+    },
+    GitCommit {
+        commit: GitCommitState,
     },
     Error {
         code: String,

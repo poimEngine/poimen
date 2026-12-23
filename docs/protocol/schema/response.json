@@ -129,6 +129,57 @@
       ],
       "type": "object"
     },
+    "GitCommitPhase": {
+      "oneOf": [
+        {
+          "enum": [
+            "running",
+            "committed",
+            "cancelled"
+          ],
+          "type": "string"
+        },
+        {
+          "const": "failed",
+          "description": "Git or a hook refused. HEAD did not move.",
+          "type": "string"
+        },
+        {
+          "const": "unknown",
+          "description": "The commit was interrupted and may exist. Read HEAD before trying again.",
+          "type": "string"
+        }
+      ]
+    },
+    "GitCommitState": {
+      "properties": {
+        "commit": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "output": {
+          "description": "The end of what Git and its hooks wrote. Lost when the daemon restarts.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "phase": {
+          "$ref": "#/$defs/GitCommitPhase"
+        },
+        "request_id": {
+          "format": "uuid",
+          "type": "string"
+        }
+      },
+      "required": [
+        "request_id",
+        "phase"
+      ],
+      "type": "object"
+    },
     "GitDiff": {
       "properties": {
         "binary": {
@@ -654,6 +705,44 @@
           "required": [
             "type",
             "diff"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "The version after a stage or unstage.",
+          "properties": {
+            "type": {
+              "const": "git_changed",
+              "type": "string"
+            },
+            "version": {
+              "type": "string"
+            },
+            "worktree": {
+              "format": "uuid",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "worktree",
+            "version"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "commit": {
+              "$ref": "#/$defs/GitCommitState"
+            },
+            "type": {
+              "const": "git_commit",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "commit"
           ],
           "type": "object"
         },

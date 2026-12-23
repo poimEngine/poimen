@@ -218,6 +218,16 @@ fn matches_request(op: &Operation, reply: &Reply) -> bool {
         (Operation::GitDiff { worktree, .. }, Reply::GitDiff { diff }) => {
             *worktree == diff.worktree
         }
+        (
+            Operation::GitStage { worktree, .. } | Operation::GitUnstage { worktree, .. },
+            Reply::GitChanged { worktree: id, .. },
+        ) => worktree == id,
+        (
+            Operation::GitCommit { request_id, .. }
+            | Operation::GitCommitStatus { request_id, .. }
+            | Operation::GitCommitCancel { request_id, .. },
+            Reply::GitCommit { commit },
+        ) => *request_id == commit.request_id,
         _ => false,
     }
 }

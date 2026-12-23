@@ -714,6 +714,180 @@
             "max_bytes"
           ],
           "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "description": "`version` is the one in the status the caller acted on.",
+          "properties": {
+            "method": {
+              "const": "git_stage",
+              "type": "string"
+            },
+            "path": {
+              "$ref": "#/$defs/GitPath"
+            },
+            "renamed_from": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/GitPath"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "version": {
+              "type": "string"
+            },
+            "workspace": {
+              "type": "string"
+            },
+            "worktree": {
+              "format": "uuid",
+              "type": "string"
+            }
+          },
+          "required": [
+            "method",
+            "workspace",
+            "worktree",
+            "version",
+            "path"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "method": {
+              "const": "git_unstage",
+              "type": "string"
+            },
+            "path": {
+              "$ref": "#/$defs/GitPath"
+            },
+            "renamed_from": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/GitPath"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "version": {
+              "type": "string"
+            },
+            "workspace": {
+              "type": "string"
+            },
+            "worktree": {
+              "format": "uuid",
+              "type": "string"
+            }
+          },
+          "required": [
+            "method",
+            "workspace",
+            "worktree",
+            "version",
+            "path"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "description": "Answers as soon as Git starts. A repeated `request_id` never commits twice.",
+          "properties": {
+            "env": {
+              "additionalProperties": {
+                "type": "string"
+              },
+              "default": {},
+              "type": "object"
+            },
+            "message": {
+              "type": "string"
+            },
+            "method": {
+              "const": "git_commit",
+              "type": "string"
+            },
+            "request_id": {
+              "format": "uuid",
+              "type": "string"
+            },
+            "version": {
+              "type": "string"
+            },
+            "workspace": {
+              "type": "string"
+            },
+            "worktree": {
+              "format": "uuid",
+              "type": "string"
+            }
+          },
+          "required": [
+            "method",
+            "workspace",
+            "worktree",
+            "version",
+            "request_id",
+            "message"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "method": {
+              "const": "git_commit_status",
+              "type": "string"
+            },
+            "request_id": {
+              "format": "uuid",
+              "type": "string"
+            },
+            "wait_ms": {
+              "format": "uint32",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "workspace": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "method",
+            "workspace",
+            "request_id",
+            "wait_ms"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "method": {
+              "const": "git_commit_cancel",
+              "type": "string"
+            },
+            "request_id": {
+              "format": "uuid",
+              "type": "string"
+            },
+            "workspace": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "method",
+            "workspace",
+            "request_id"
+          ],
+          "type": "object"
         }
       ]
     },

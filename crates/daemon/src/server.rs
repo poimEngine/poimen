@@ -101,7 +101,7 @@ struct Shared {
     result_ready: Condvar,
     delegating: Mutex<BTreeMap<String, Weak<Mutex<()>>>>,
     control: control::Hub,
-    git: crate::git::Service,
+    git: Arc<crate::git::Service>,
     patterns: std::sync::mpsc::SyncSender<()>,
     store: Mutex<Store>,
     children: Mutex<Vec<std::process::Child>>,
@@ -165,6 +165,7 @@ fn serve_inner(
 ) -> io::Result<()> {
     let owned = OwnedSocket::bind(&cfg.runtime_dir, cfg.owner_uid)?;
     let store = Store::open(&cfg.runtime_dir)?;
+    store.lose_git_commits()?;
     let (sessions, next_id, topology, report) =
         reconcile_sessions(&cfg.runtime_dir, cfg.owner_uid, &store)?;
     let adopted_set: BTreeSet<SessionId> = report.adopted.iter().copied().collect();

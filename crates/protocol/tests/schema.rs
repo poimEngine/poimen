@@ -289,7 +289,70 @@ fn examples() -> Vec<(Operation, Reply)> {
                 },
             },
         ),
+        (
+            Operation::GitStage {
+                workspace: "w1".into(),
+                worktree: uid(15),
+                version: "0".repeat(64),
+                path: git::GitPath::new(b"src/lib.rs"),
+                renamed_from: None,
+            },
+            Reply::GitChanged {
+                worktree: uid(15),
+                version: "1".repeat(64),
+            },
+        ),
+        (
+            Operation::GitUnstage {
+                workspace: "w1".into(),
+                worktree: uid(15),
+                version: "1".repeat(64),
+                path: git::GitPath::new(b"src/lib.rs"),
+                renamed_from: None,
+            },
+            Reply::GitChanged {
+                worktree: uid(15),
+                version: "0".repeat(64),
+            },
+        ),
+        (
+            Operation::GitCommit {
+                workspace: "w1".into(),
+                worktree: uid(15),
+                version: "1".repeat(64),
+                request_id: uid(17),
+                message: "Fix the parser".into(),
+                env: [("PATH".to_string(), "/usr/bin:/bin".to_string())].into(),
+            },
+            git_commit(git::GitCommitPhase::Running, None),
+        ),
+        (
+            Operation::GitCommitStatus {
+                workspace: "w1".into(),
+                request_id: uid(17),
+                wait_ms: 10_000,
+            },
+            git_commit(git::GitCommitPhase::Committed, Some("a".repeat(40))),
+        ),
+        (
+            Operation::GitCommitCancel {
+                workspace: "w1".into(),
+                request_id: uid(17),
+            },
+            git_commit(git::GitCommitPhase::Cancelled, None),
+        ),
     ]
+}
+
+fn git_commit(phase: git::GitCommitPhase, commit: Option<String>) -> Reply {
+    Reply::GitCommit {
+        commit: git::GitCommitState {
+            request_id: uid(17),
+            phase,
+            commit,
+            output: None,
+        },
+    }
 }
 
 fn check(name: &str, value: Value) {
