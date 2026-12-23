@@ -59,7 +59,7 @@ pub struct MachineOverlayRow {
 }
 
 /// The network fleet as the daemon reports it: one row per other machine, or a note saying why
-/// there are none (link off, no network yet). Read only: nothing here can be attached.
+/// there are none (link off, no network yet). Nothing here can be attached.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct FleetView {
     pub rows: Vec<poimen_protocol::FleetRowInfo>,
@@ -162,6 +162,10 @@ pub struct ViewState {
     pub machine_rows: Vec<MachineOverlayRow>,
     /// The other machines of the poimen network, shown under the WireGuard ones (`12`, #158).
     pub fleet: FleetView,
+    /// Machines waiting to join this network, oldest first (`poimen mesh pending`).
+    pub pending: Vec<poimen_protocol::PendingJoinInfo>,
+    /// The code of the request the user is being asked to approve (`a`, then `y`).
+    pub pending_confirm: Option<String>,
     /// Built-in + custom multi-role Patterns for `OverlayMode::Patterns` (`11 §8`).
     pub pattern_rows: Vec<PatternSpec>,
     pub work: crate::work::Display,
@@ -179,6 +183,7 @@ const HELP_ROWS: &[&str] = &[
     "  F2 / Space r r Rename selected item | Ctrl-u clear | Enter save | Esc cancel",
     "  Space r s/n/l  Roles | Space s n/a/l Skills | Space g d Diff | Space l Tasks",
     "  Space m        Hosts (:hosts): WireGuard machines + the poimen network",
+    "  In Hosts       a then y approve the first machine waiting to join | d deny it",
     "  Space p        Multi-Role Patterns (:patterns / :pattern run <name> [task])",
     "  :work [workspace] | :work submit FILE REV GOAL  Follow runs and answer",
     "  :catalog list | show KIND NAME | import | copy | assign | export",
@@ -2294,7 +2299,14 @@ fn render_machines_modal_body(
         lines.push(Line::from(Span::styled(row, st)));
     }
     render_fleet(&mut lines, area, state);
-    if (state.machine_rows.len() as u16 + 2 + fleet_height(&state.fleet)) < area.height {
+    render_pending(&mut lines, area, state);
+    if (state.machine_rows.len() as u16
+        + 2
+        + fleet_height(&state.fleet)
+        + 2
+        + state.pending.len() as u16)
+        < area.height
+    {
         lines.push(Line::default());
         lines.push(Line::from(
             " Configure WireGuard peers under [machines.<name>] in ~/.config/poimen/config.toml (private VPN IPs only).",
@@ -2331,7 +2343,7 @@ fn render_fleet(lines: &mut Vec<Line<'static>>, area: Rect, state: &ViewState) {
     }
     lines.push(Line::default());
     lines.push(Line::from(Span::styled(
-        " NETWORK (poimen mesh) - read only".to_string(),
+        " NETWORK (poimen mesh)".to_string(),
         Style::default().add_modifier(Modifier::BOLD),
     )));
     if let Some(note) = &state.fleet.note {
@@ -2365,6 +2377,42 @@ fn render_fleet(lines: &mut Vec<Line<'static>>, area: Rect, state: &ViewState) {
             r.sessions.map_or_else(dash, |v| v.to_string()),
             free,
         )));
+    }
+}
+
+/// The machines asking to join, with the code to compare with the one on their own screen. Only the
+/// oldest can be answered (`a` approve, `d` deny), so the code on screen is the code acted on.
+fn render_pending(lines: &mut Vec<Line<'static>>, area: Rect, state: &ViewState) {
+    if state.pending.is_empty() || lines.len() as u16 + 3 > area.height {
+        return;
+    }
+    lines.push(Line::default());
+    lines.push(Line::from(Span::styled(
+        " WAITING TO JOIN - compare the code with the other screen".to_string(),
+        Style::default().add_modifier(Modifier::BOLD),
+    )));
+    let room = area.height.saturating_sub(lines.len() as u16) as usize;
+    for (n, p) in state
+        .pending
+        .iter()
+        .take(room.saturating_sub(1))
+        .enumerate()
+    {
+        let id: String = p.member.chars().take(12).collect();
+        let mark = if n == 0 { ">" } else { " " };
+        lines.push(Line::from(format!(
+            "{mark}{}  {id}  {}s ago",
+            p.code, p.age_secs
+        )));
+    }
+    if lines.len() < area.height as usize {
+        let hint = match (&state.pending_confirm, state.pending.first()) {
+            (Some(code), Some(first)) if *code == first.code => {
+                format!(" Approve {code}? y = yes, n = no")
+            }
+            _ => " a approve first | d deny first".to_string(),
+        };
+        lines.push(Line::from(hint));
     }
 }
 

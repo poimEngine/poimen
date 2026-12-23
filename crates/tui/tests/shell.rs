@@ -130,6 +130,8 @@ fn sample_state(ascii_only: bool) -> ViewState {
         change_groups: Vec::new(),
         selected_diff_lines: Vec::new(),
         fleet: Default::default(),
+        pending: Vec::new(),
+        pending_confirm: None,
         machine_rows: Vec::new(),
         work: Default::default(),
         catalog_lines: Vec::new(),
