@@ -128,6 +128,22 @@ impl PendingJoin {
     }
 }
 
+/// Where a peer says it can be reached, keeping only what is safe to dial: up to four well
+/// formed `https` relay URLs and up to eight socket addresses. Junk is dropped, not trusted.
+fn usable_hints(relays: Vec<String>, addresses: Vec<String>) -> Vec<String> {
+    let relays = relays
+        .into_iter()
+        .filter(|r| {
+            r.starts_with("https://") && r.len() <= 256 && !r.chars().any(char::is_whitespace)
+        })
+        .take(4);
+    let addresses = addresses
+        .into_iter()
+        .filter(|a| a.parse::<std::net::SocketAddr>().is_ok())
+        .take(8);
+    relays.chain(addresses).collect()
+}
+
 impl Network {
     /// Load the saved state (checking its signatures again) or start in no network.
     pub fn open(
@@ -333,7 +349,11 @@ impl Network {
         }
         *self.refusal.lock().unwrap_or_else(|e| e.into_inner()) = None;
         let _ = net.allow(&invitation.authority);
-        let _ = net.hint(&invitation.authority, invitation.addresses.clone());
+        // Its relays too, not only its addresses: behind a NAT the relay is the way in.
+        let hints = usable_hints(invitation.relays.clone(), invitation.addresses.clone());
+        if !hints.is_empty() {
+            let _ = net.hint(&invitation.authority, hints);
+        }
         // The send below must find the authority admitted and its address known.
         net.settle(Duration::from_secs(5));
         let frame = frame(
@@ -576,17 +596,7 @@ impl Network {
         let Some((net, _)) = self.link.get() else {
             return;
         };
-        let relays = relays
-            .into_iter()
-            .filter(|r| {
-                r.starts_with("https://") && r.len() <= 256 && !r.chars().any(char::is_whitespace)
-            })
-            .take(4);
-        let addresses = addresses
-            .into_iter()
-            .filter(|a| a.parse::<std::net::SocketAddr>().is_ok())
-            .take(8);
-        let hints: Vec<String> = relays.chain(addresses).collect();
+        let hints = usable_hints(relays, addresses);
         if !hints.is_empty() {
             let _ = net.hint(peer, hints);
         }
@@ -1760,5 +1770,44 @@ mod tests {
             b.refusal.lock().unwrap().as_deref(),
             Some("denied by the authority")
         );
+    }
+
+    #[test]
+    fn joining_looks_for_the_authority_at_the_relays_of_the_invitation_too() {
+        let (authority, authority_id) = {
+            let key = SecretKey::generate();
+            let id = id(&key);
+            let net = Network::open(
+                key,
+                None,
+                vec![
+                    "https://relay.example.com".into(),
+                    "http://not-https".into(),
+                ],
+                Box::new(|_| Ok(())),
+            )
+            .unwrap();
+            net.create("net-1").unwrap();
+            (net, id)
+        };
+        let bob = SecretKey::generate();
+        let line = authority.invite(&id(&bob)).unwrap();
+        let joiner = Network::open(bob, None, vec![], Box::new(|_| Ok(()))).unwrap();
+        let spy = Spy::default();
+        let hints = spy.hints.clone();
+        let (link, _inbox) = Net::start(spy, crate::net::Limits::default()).unwrap();
+        joiner.attach(Arc::new(link), vec![]);
+        // Nobody answers, so the attempt times out; what matters is where it looked first.
+        assert!(joiner.join(&line, Duration::from_millis(50)).is_err());
+        let seen = hints.lock().unwrap().clone();
+        let at = seen
+            .iter()
+            .find(|(peer, _)| *peer == authority_id)
+            .expect("the authority was never hinted");
+        assert!(
+            at.1.contains(&"https://relay.example.com".to_string()),
+            "{at:?}"
+        );
+        assert!(!at.1.iter().any(|h| h.starts_with("http://")), "{at:?}");
     }
 }
