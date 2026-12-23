@@ -62,7 +62,7 @@ Measured on Linux x86-64 with a release build, 50 plugins and 5,000 calls. "Busy
 | --- | --- | --- |
 | Start, p95 and maximum | 2.4 and 5.3 ms | 12.7 and 23.8 ms |
 | Call, p95 and maximum | 0.04 and 1.7 ms | 0.03 and 15 ms |
-| Memory per process, median | 6.3 MiB RSS, 4.2 MiB PSS | the same |
+| Memory per process, median | 6.3 to 7.2 MiB RSS, 4.2 to 5.0 MiB PSS | the same |
 
 Repeat it with `crates/cli/examples/plugin_cost.rs`. macOS has not been measured.
 

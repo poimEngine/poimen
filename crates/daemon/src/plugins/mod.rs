@@ -103,7 +103,7 @@ pub struct Host {
 }
 
 impl Host {
-    /// Start `plugin` with `program`, a `poimen` binary. This runs the text that was validated and
+    /// Start `plugin` with `program`, the absolute path of a `poimen` binary. This runs the text that was validated and
     /// reads no file. The caller must have checked the operator's approval.
     pub fn start(program: &Path, plugin: &Plugin, limits: Limits) -> Result<Self, Failure> {
         let deadline = Instant::now() + limits.start;

@@ -1,6 +1,6 @@
 //! What one plugin process costs on this Linux machine.
 //!
-//! `cargo build --release -p poimen-cli && cargo run --release -p poimen-cli --example plugin_cost -- target/release/poimen`
+//! `cargo build --release -p poimen-cli && cargo run --release -p poimen-cli --example plugin_cost -- "$PWD/target/release/poimen"`
 use poimen_config::plugins::Plugin;
 use poimen_daemon::plugins::{Host, Limits};
 use serde_json::json;
@@ -9,7 +9,7 @@ use std::{fs, path::Path, time::Instant};
 fn main() {
     let program = std::env::args()
         .nth(1)
-        .expect("usage: plugin_cost PATH-TO-POIMEN");
+        .expect("usage: plugin_cost ABSOLUTE-PATH-TO-POIMEN");
     let plugin = Plugin {
         id: "cost".into(),
         version: "1.0.0".into(),
