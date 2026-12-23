@@ -250,3 +250,32 @@ async fn a_peer_route_keeps_relays_and_addresses_and_ignores_the_rest() {
     // A hint for a key that is not valid is dropped.
     a.hint("nope", &["https://x.example.com".to_string()]).await;
 }
+
+#[test]
+fn the_bridge_reports_how_a_connected_peer_is_reached() {
+    use poimen_net::PathKind;
+    let (a, b) = pair(Limits::default());
+    // No connection yet, or a stranger: nothing to report.
+    assert_eq!(
+        a.net.path(&b.id.to_string(), Duration::from_millis(500)),
+        None
+    );
+    b.net.send_timeout(frame(a.id, b"hello"), WAIT).unwrap();
+    assert_eq!(
+        a.inbox.recv_timeout(WAIT).unwrap().unwrap().payload,
+        b"hello"
+    );
+    // Loopback is a direct path, with a round trip measured in the lab clock, not seconds.
+    let mut seen = None;
+    for _ in 0..20 {
+        seen = a.net.path(&b.id.to_string(), Duration::from_secs(2));
+        if seen.is_some() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    let info = seen.expect("a path for a connected peer");
+    assert_eq!(info.kind, PathKind::Direct);
+    assert!(info.rtt < Duration::from_secs(1), "{:?}", info.rtt);
+    assert_eq!(a.net.path("not-a-key", Duration::from_millis(500)), None);
+}

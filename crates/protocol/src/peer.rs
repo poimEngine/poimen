@@ -208,4 +208,11 @@ pub enum PeerMessage {
         relays: Vec<String>,
         addresses: Vec<String>,
     },
+    /// A heartbeat: the sender is alive and this is how loaded it is. Metadata only, never output
+    /// or file names (A25: a peer is observed without reading its terminals).
+    Signal {
+        sessions: u32,
+        mem_total_mib: u64,
+        mem_available_mib: u64,
+    },
 }

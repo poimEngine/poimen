@@ -227,6 +227,38 @@ fn three_machines_form_a_network_lose_a_member_and_survive_a_restart() {
     b.until("B sees C", |v| v.2.contains(&c.id) && v.1 == 3);
     c.until("C sees everyone", |v| v.2.len() == 3);
 
+    // The authority sees the others: alive, reached directly, with their load and a fresh signal.
+    let fleet = |node: &Node| match node.call(RequestBody::MeshFleet) {
+        ResponseBody::MeshFleet { rows } => rows,
+        other => panic!("{other:?}"),
+    };
+    let deadline = Instant::now() + Duration::from_secs(20);
+    let rows = loop {
+        let rows = fleet(&a);
+        if rows.len() == 2
+            && rows
+                .iter()
+                .all(|r| r.state == "online" && r.transport.is_some())
+        {
+            break rows;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "the fleet never came up: {rows:?}"
+        );
+        std::thread::sleep(Duration::from_millis(200));
+    };
+    for row in &rows {
+        assert!(row.id == b.id || row.id == c.id);
+        assert_eq!(row.transport.as_deref(), Some("direct"));
+        assert!(row.rtt_ms.is_some() && row.age_secs.is_some_and(|s| s < 30));
+        assert_eq!(row.sessions, Some(0));
+        assert!(row.mem_total_mib.is_some_and(|m| m > 0));
+    }
+    // A member sees the authority and the other member too, and never itself.
+    let seen: Vec<String> = fleet(&b).into_iter().map(|r| r.id).collect();
+    assert!(!seen.contains(&b.id) && seen.contains(&a.id));
+
     // Members cannot invite or remove: only the authority can.
     assert!(refused(&b.call(RequestBody::MeshInvite {
         member: c.id.clone()

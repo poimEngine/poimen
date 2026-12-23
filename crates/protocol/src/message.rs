@@ -219,6 +219,8 @@ pub enum RequestBody {
     },
     /// The network this machine belongs to.
     MeshStatus,
+    /// The other machines of the network: presence, how each is reached, how old the last signal is.
+    MeshFleet,
     /// Send a structured message from one agent pane to another pane (or broadcast to workspace when `to` is `None`).
     SendMessage {
         #[serde(with = "workspace_id")]
@@ -392,6 +394,10 @@ pub enum ResponseBody {
     AccessList {
         grants: Vec<GrantInfo>,
     },
+    /// Answer to `MeshFleet`: one row per other member, in a stable order.
+    MeshFleet {
+        rows: Vec<FleetRowInfo>,
+    },
     /// Answer to the mesh requests: the network as this machine sees it. `invitation` is set by
     /// `MeshInvite` and shown once.
     MeshNetwork {
@@ -562,6 +568,22 @@ pub struct WaitInfo {
 pub enum AccessRoleInfo {
     Observer,
     Writer,
+}
+
+/// One machine of the network as this machine sees it. `state` is `online`, `unknown` (no signal
+/// for 75 s) or `offline` (300 s). The load figures are the last valid sample and `age_secs` says how
+/// old it is; a machine never heard from has none.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FleetRowInfo {
+    pub id: String,
+    pub state: String,
+    /// `direct` or `relay`; `None` without a connection.
+    pub transport: Option<String>,
+    pub rtt_ms: Option<u64>,
+    pub age_secs: Option<u64>,
+    pub sessions: Option<u32>,
+    pub mem_total_mib: Option<u64>,
+    pub mem_available_mib: Option<u64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
