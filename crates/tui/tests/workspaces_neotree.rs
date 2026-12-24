@@ -129,6 +129,7 @@ fn multi_workspace_state() -> (ViewState, WorkspaceId, WorkspaceId, TabId, TabId
         directory: Default::default(),
         agent_offset: None,
         tree_selected: 0,
+        remote_tree: Default::default(),
         collapsed_workspaces: BTreeSet::new(),
         collapsed_tabs: BTreeSet::new(),
         unseen_attention: unseen,

@@ -37,6 +37,22 @@ pub enum TreeRow {
         is_focused: bool,
         mark: Option<&'static str>,
     },
+    /// Another machine of the network, below the local workspaces.
+    Machine {
+        id: String,
+        /// How it is reached and what it lets this one open, in a few words (`direct 25ms`).
+        status: String,
+        collapsed: bool,
+    },
+    /// A terminal that machine lets this one open.
+    RemotePane {
+        machine: String,
+        target: String,
+        workspace: String,
+        pane: String,
+        /// `true` when typing is allowed (`[RW]`), `false` when only watching (`[RO]`).
+        write: bool,
+    },
 }
 
 /// One entry in the Herdr-style live Agents panel.
