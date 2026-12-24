@@ -318,6 +318,7 @@ fn renders_changes_and_tasks_modals_with_clickable_regions_at_80x24_and_140x40()
         directory: Default::default(),
         agent_offset: None,
         tree_selected: 0,
+        remote_tree: Default::default(),
         collapsed_workspaces: BTreeSet::new(),
         collapsed_tabs: BTreeSet::new(),
         unseen_attention: BTreeSet::new(),

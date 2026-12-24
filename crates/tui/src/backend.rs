@@ -645,6 +645,116 @@ fn open_remote(
     ))
 }
 
+/// Start the remote terminal modal for `session` on `machine` and say so in `state`.
+fn begin_remote(
+    daemon: &mut DaemonConn,
+    state: &mut ViewState,
+    pending: &mut Option<mpsc::Receiver<Result<crate::remote::RemoteTerm, String>>>,
+    machine: &str,
+    session: &str,
+    write: bool,
+) {
+    match open_remote(daemon, machine, session, write) {
+        Ok((title, rx)) => {
+            state.remote = crate::layout::RemoteView {
+                title,
+                screen: None,
+                note: "connecting...".into(),
+                writable: false,
+            };
+            *pending = Some(rx);
+            state.overlay = OverlayMode::Remote;
+            state.overlay_selected = 0;
+        }
+        Err(e) => state.status_message = Some(e),
+    }
+}
+
+/// What Enter or a click does on a remote row of the sidebar: a machine folds or unfolds; a
+/// terminal asks to be opened (watching, or typing when that machine allows it). Returns the
+/// terminal to open, `(machine, target, write)`.
+fn activate_remote_row(state: &mut ViewState, row: &TreeRow) -> Option<(String, String, bool)> {
+    match row {
+        TreeRow::Machine { id, collapsed, .. } => {
+            if *collapsed {
+                state.remote_tree.collapsed.remove(id);
+            } else {
+                state.remote_tree.collapsed.insert(id.clone());
+            }
+            None
+        }
+        TreeRow::RemotePane {
+            machine,
+            target,
+            write,
+            ..
+        } => Some((machine.clone(), target.clone(), *write)),
+        _ => None,
+    }
+}
+
+/// Keeps the sidebar's remote part current: every few seconds, while the sidebar is open, it looks
+/// at which machines are online and asks each what it lets this one open. The asking happens in
+/// threads; the answers are picked up here.
+struct RemotePoller {
+    answers_tx: mpsc::Sender<crate::remote_tree::Answer>,
+    answers: mpsc::Receiver<crate::remote_tree::Answer>,
+    asking: BTreeSet<String>,
+    last: Option<Instant>,
+}
+
+impl RemotePoller {
+    const EVERY: Duration = Duration::from_secs(5);
+
+    fn new() -> Self {
+        let (answers_tx, answers) = mpsc::channel();
+        Self {
+            answers_tx,
+            answers,
+            asking: BTreeSet::new(),
+            last: None,
+        }
+    }
+
+    /// Returns whether the sidebar changed.
+    fn tick(&mut self, daemon: &mut DaemonConn, state: &mut ViewState) -> bool {
+        let mut changed = false;
+        while let Ok(a) = self.answers.try_recv() {
+            self.asking.remove(&a.0);
+            let (tx, rx) = mpsc::channel();
+            let _ = tx.send(a);
+            changed |= crate::remote_tree::apply(&mut state.remote_tree, &rx);
+        }
+        if !state.sidebar_open || self.last.is_some_and(|t| t.elapsed() < Self::EVERY) {
+            return changed;
+        }
+        self.last = Some(Instant::now());
+        let fleet = load_fleet(daemon);
+        changed |= crate::remote_tree::follow_fleet(&mut state.remote_tree, &fleet.rows);
+        for m in &state.remote_tree.machines {
+            if !self.asking.insert(m.id.clone()) {
+                continue;
+            }
+            let (door, ticket) =
+                match daemon.call(RequestBody::TerminalTicket { peer: m.id.clone() }) {
+                    Ok(ResponseBody::TerminalTicket { path, ticket }) => (path, ticket),
+                    _ => {
+                        self.asking.remove(&m.id);
+                        continue;
+                    }
+                };
+            let (id, tx) = (m.id.clone(), self.answers_tx.clone());
+            thread::spawn(move || {
+                let _ = tx.send((
+                    id,
+                    poimen_daemon::terminal_client::Remote::list(&door, &ticket),
+                ));
+            });
+        }
+        changed
+    }
+}
+
 fn load_waits(daemon: &mut DaemonConn, sessions: &[SessionSummary]) -> Vec<WaitInfo> {
     let workspaces: BTreeSet<WorkspaceId> = sessions.iter().filter_map(|s| s.workspace).collect();
     let mut all = Vec::new();
@@ -1031,6 +1141,7 @@ pub fn run_tui(runtime_dir: &Path, poimen_exe: &Path, ascii_only: bool) -> Resul
         directory: daemon.pending_directory.take().unwrap_or_default(),
         agent_offset: None,
         tree_selected: 0,
+        remote_tree: Default::default(),
         collapsed_workspaces: BTreeSet::new(),
         collapsed_tabs: BTreeSet::new(),
         unseen_attention: BTreeSet::new(),
@@ -1069,6 +1180,8 @@ pub fn run_tui(runtime_dir: &Path, poimen_exe: &Path, ascii_only: bool) -> Resul
     let mut notices = crate::plugins::Notices::default();
     notices.poll(&mut |r| daemon.call(r)); // from here on, everything is news
     let mut remote_term: Option<crate::remote::RemoteTerm> = None;
+    let mut remote_poller = RemotePoller::new();
+    let mut want_remote: Option<(String, String, bool)> = None;
     let mut remote_pending: Option<mpsc::Receiver<Result<crate::remote::RemoteTerm, String>>> =
         None;
     let mut needs_draw = true;
@@ -1258,6 +1371,7 @@ pub fn run_tui(runtime_dir: &Path, poimen_exe: &Path, ascii_only: bool) -> Resul
                 state.sessions = fresh;
                 needs_draw = true;
             }
+            needs_draw |= remote_poller.tick(&mut daemon, &mut state);
             // Presence and age move on their own: keep the open Hosts modal current.
             if state.overlay == OverlayMode::Machines {
                 let fresh = load_fleet(&mut daemon);
@@ -1319,6 +1433,17 @@ pub fn run_tui(runtime_dir: &Path, poimen_exe: &Path, ascii_only: bool) -> Resul
             }
         } else if let Some(console) = &mut work {
             needs_draw |= console.tick(&mut state.work, &mut state.overlay_selected);
+        }
+        if let Some((machine, target, write)) = want_remote.take() {
+            begin_remote(
+                &mut daemon,
+                &mut state,
+                &mut remote_pending,
+                &machine,
+                &target,
+                write,
+            );
+            needs_draw = true;
         }
         if state.overlay != OverlayMode::Remote {
             // Leaving the modal leaves the terminal (it keeps running on its machine).
@@ -1758,6 +1883,14 @@ pub fn run_tui(runtime_dir: &Path, poimen_exe: &Path, ascii_only: bool) -> Resul
                                     needs_draw = true;
                                     Some(Action::ToggleReadOnly)
                                 }
+                                Some(HitAction::ActivateTreeRow(idx)) => {
+                                    state.tree_selected = idx;
+                                    if let Some(row) = state.tree_rows().get(idx).cloned() {
+                                        want_remote = activate_remote_row(&mut state, &row);
+                                    }
+                                    needs_draw = true;
+                                    None
+                                }
                                 Some(HitAction::ToggleWorkspace(ws)) => {
                                     if !state.collapsed_workspaces.remove(&ws) {
                                         state.collapsed_workspaces.insert(ws);
@@ -2187,20 +2320,14 @@ pub fn run_tui(runtime_dir: &Path, poimen_exe: &Path, ascii_only: bool) -> Resul
                             session,
                             write,
                         }) => {
-                            match open_remote(&mut daemon, &machine, &session, write) {
-                                Ok((title, rx)) => {
-                                    state.remote = crate::layout::RemoteView {
-                                        title,
-                                        screen: None,
-                                        note: "connecting...".into(),
-                                        writable: false,
-                                    };
-                                    remote_pending = Some(rx);
-                                    state.overlay = OverlayMode::Remote;
-                                    state.overlay_selected = 0;
-                                }
-                                Err(e) => state.status_message = Some(e),
-                            }
+                            begin_remote(
+                                &mut daemon,
+                                &mut state,
+                                &mut remote_pending,
+                                &machine,
+                                &session,
+                                write,
+                            );
                             Action::None
                         }
                         Ok(PaletteCommand::Work(args)) => {
@@ -2565,6 +2692,10 @@ pub fn run_tui(runtime_dir: &Path, poimen_exe: &Path, ascii_only: bool) -> Resul
                                             &mut tracker,
                                         );
                                     }
+                                    row
+                                    @ (TreeRow::Machine { .. } | TreeRow::RemotePane { .. }) => {
+                                        want_remote = activate_remote_row(&mut state, &row);
+                                    }
                                 }
                             }
                         }
@@ -2630,6 +2761,9 @@ pub fn run_tui(runtime_dir: &Path, poimen_exe: &Path, ascii_only: bool) -> Resul
                                         &mut tracker,
                                     );
                                     router.focus = FocusMode::Pty;
+                                }
+                                row @ (TreeRow::Machine { .. } | TreeRow::RemotePane { .. }) => {
+                                    want_remote = activate_remote_row(&mut state, &row);
                                 }
                             }
                         }

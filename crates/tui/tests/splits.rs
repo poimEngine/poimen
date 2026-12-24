@@ -170,6 +170,7 @@ fn multi_pane_layout_and_zoom_render_cleanly_at_80x24_and_140x40() {
         directory: Default::default(),
         agent_offset: None,
         tree_selected: 0,
+        remote_tree: Default::default(),
         collapsed_workspaces: Default::default(),
         collapsed_tabs: Default::default(),
         unseen_attention: Default::default(),

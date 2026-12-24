@@ -388,7 +388,7 @@ poimen mesh terminal <id-de-A> s1 --write       # mirar y escribir; Ctrl-] sale
 ```
 - `sessions` imprime una línea por terminal: id, workspace, tab, panel y lo permitido (`observe` o `write`). Solo aparecen los de los workspaces con permiso: sin permiso la lista sale vacía, igual que si A no tuviera nada.
 - El terminal sigue corriendo en A cuando sales. Quien solo mira no puede escribir ni cambiar el tamaño.
-- En la TUI: `:remote <principio-del-id-de-A> <sesión> [write]` abre el mismo terminal en un modal; Ctrl-\ sale.
+- En la TUI, la sidebar (`Workspaces`) muestra debajo de los workspaces locales una fila `@ID (n)` por cada equipo `online` de la red, con los terminales que ese equipo te deja abrir: `[RO]` si solo puedes mirar y `[RW]` si también escribir. Enter (o un clic) sobre el equipo pliega o despliega sus terminales; sobre un terminal lo abre en un modal (con `[RW]` puedes escribir, con `[RO]` solo mirar). La lista se refresca sola cada 5 s mientras la sidebar está abierta; mientras se pregunta sale `...`, y `none` si ese equipo no te comparte nada. Con un filtro escrito (`/`) las filas remotas se ocultan. `:remote <principio-del-id-de-A> <sesión> [write]` abre el mismo terminal sin pasar por la sidebar; Ctrl-\ sale.
 
 **8. Quitar a B**
 ```bash
@@ -1003,3 +1003,4 @@ La salida estándar contiene un informe JSON. `queue_ms` mide la espera, `worker
 | 2026-12-24 | Issue #178 (P44, primera parte: aprobación de plugins) | El daemon arranca los plugins solicitados y aprobados, les entrega la salida de las sesiones y guarda sus últimos 64 avisos. Los terminales se publican como recursos `Session`, solo con su nombre y fase. Un permiso de otro equipo solo los incluye con `--kind Session`. Faltan los comandos y la vista de la TUI. |
 | 2026-12-24 | Issue #178 (P44, segunda parte: `poimen plugin`) | `poimen plugin list`, `check`, `enable`, `disable` y `reload` para revisar, aprobar y parar plugins. `poimen --safe-mode` arranca sin plugins ni `init.lua`. Los avisos aún no se ven en la TUI. |
 | 2026-12-24 | Issue #178 (P44, tercera parte: `:plugins`) | La TUI lista los plugins con `:plugins`, permite aprobarlos, recargarlos y pararlos con el teclado, y muestra sus avisos en la línea de estado. |
+| 2026-12-24 | Sidebar con terminales de otros equipos | La sidebar de la TUI muestra los equipos `online` de tu red y los terminales que cada uno te deja abrir (`[RO]` mirar, `[RW]` escribir). Enter o clic pliega el equipo o abre el terminal en el modal remoto. Se refresca cada 5 s en segundo plano y se oculta al filtrar. |

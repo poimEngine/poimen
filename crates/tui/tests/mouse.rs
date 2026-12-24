@@ -96,6 +96,7 @@ fn split_state() -> (ViewState, SessionId, SessionId) {
         directory: Default::default(),
         agent_offset: None,
         tree_selected: 0,
+        remote_tree: Default::default(),
         collapsed_workspaces: Default::default(),
         collapsed_tabs: Default::default(),
         unseen_attention: Default::default(),
