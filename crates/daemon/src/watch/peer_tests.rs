@@ -318,3 +318,38 @@ fn terminal_access_is_its_own_grant_and_never_opens_the_reads() {
     }
     assert!(store.peer_access_rows(None).unwrap().is_empty());
 }
+
+#[test]
+fn ssh_is_its_own_grant_apart_from_reads_and_terminals() {
+    let dir = Fixture::new();
+    let store = dir.open();
+    assert!(!store.peer_ssh(B).unwrap());
+    let before = store.peer_epoch().unwrap();
+    store.set_peer_ssh(B, true).unwrap();
+    assert!(store.peer_epoch().unwrap() > before, "the epoch must move");
+    assert!(store.peer_ssh(B).unwrap());
+    // It admits the machine but opens no read, and other peers have nothing.
+    assert!(store.peer_has_access(B).unwrap());
+    assert_eq!(store.peers_with_access().unwrap(), vec![B.to_string()]);
+    assert_eq!(scope(&store, B, Some("Task")), Err(Denied::NoGrant));
+    assert!(!store.peer_ssh(C).unwrap());
+    assert_eq!(store.peer_ssh_all(None).unwrap(), vec![B.to_string()]);
+    assert!(store.peer_ssh_all(Some(C)).unwrap().is_empty());
+
+    // Taking back one workspace does not touch it; taking everything back does.
+    store.grant_peer(B, "w1", &kinds(&["Task"])).unwrap();
+    store.revoke_peer(B, Some("w1")).unwrap();
+    assert!(store.peer_ssh(B).unwrap());
+    let before = store.peer_epoch().unwrap();
+    assert_eq!(store.revoke_peer(B, None).unwrap(), 1);
+    assert!(store.peer_epoch().unwrap() > before);
+    assert!(!store.peer_ssh(B).unwrap() && !store.peer_has_access(B).unwrap());
+
+    // Switching it off moves the epoch too; bad input stores nothing.
+    store.set_peer_ssh(B, true).unwrap();
+    let before = store.peer_epoch().unwrap();
+    store.set_peer_ssh(B, false).unwrap();
+    assert!(store.peer_epoch().unwrap() > before && !store.peer_ssh(B).unwrap());
+    assert!(store.set_peer_ssh("short", true).is_err());
+    assert!(store.peer_ssh_all(None).unwrap().is_empty());
+}

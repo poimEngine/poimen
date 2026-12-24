@@ -199,6 +199,13 @@ pub enum RequestBody {
         workspace: String,
         access: Option<crate::terminal::Access>,
     },
+    /// Let a remote machine tunnel to this machine's `sshd` (`allow`), or take that back. It is not
+    /// tied to a workspace, and separate from reads and terminals. Operator only: never allowed
+    /// from inside a pane.
+    PeerSsh {
+        peer: String,
+        allow: bool,
+    },
     /// Withdraw one workspace, or every workspace when `workspace` is `None`. Operator only.
     PeerRevoke {
         peer: String,
@@ -477,6 +484,9 @@ pub enum ResponseBody {
         grants: Vec<PeerGrantInfo>,
         epoch: u64,
         changed: u64,
+        /// The machines (all of them, or the one asked about) that may tunnel to this machine's SSH.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        ssh: Vec<String>,
     },
     MessageSent {
         message: AgentMessageInfo,

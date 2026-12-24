@@ -248,6 +248,30 @@ mod access {
     }
 
     #[test]
+    fn an_operator_turns_ssh_on_and_off_for_a_peer() {
+        let root = sandbox("ssh");
+        let _daemon = start(&root);
+        assert!(out(&run(&root, &["grants"])).contains("no peer grants"));
+        let on = run(&root, &["ssh", PEER, "on"]);
+        assert!(on.status.success() && out(&on).contains("ssh on"), "{on:?}");
+        assert!(out(&run(&root, &["grants"])).contains(&format!("{PEER} ssh")));
+        assert!(out(&run(&root, &["grants", PEER])).contains(&format!("{PEER} ssh")));
+        // Taking back a workspace leaves it; revoking the peer takes it.
+        let _ = run(&root, &["revoke", PEER, "w1"]);
+        assert!(out(&run(&root, &["grants"])).contains(&format!("{PEER} ssh")));
+        let all = run(&root, &["revoke", PEER]);
+        assert!(out(&all).contains("revoked 1 grant(s)"), "{}", out(&all));
+        assert!(out(&run(&root, &["grants"])).contains("no peer grants"));
+        // Off, a level that does not exist, and a bad peer.
+        assert!(run(&root, &["ssh", PEER, "on"]).status.success());
+        assert!(out(&run(&root, &["ssh", PEER, "off"])).contains("ssh off"));
+        assert!(out(&run(&root, &["grants"])).contains("no peer grants"));
+        assert!(!run(&root, &["ssh", PEER, "maybe"]).status.success());
+        assert!(!run(&root, &["ssh", "short", "on"]).status.success());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
     fn an_operator_gives_and_takes_back_terminal_access_apart_from_reads() {
         let root = sandbox("terminals");
         let _daemon = start(&root);
