@@ -79,6 +79,9 @@ pub struct NetSettings {
     /// Where the helper opens its door for local clients that want a terminal on another machine.
     /// Set by the daemon too.
     pub client_door: Option<String>,
+    /// The port of this machine's `sshd` on loopback, for peers with the SSH grant (`[mesh]
+    /// ssh_port`). `None`: SSH tunnels are refused as unavailable. Only the daemon reads it.
+    pub ssh_port: Option<u16>,
 }
 
 /// Answers a read that a machine with an agreement makes: `(peer id, operation)`.

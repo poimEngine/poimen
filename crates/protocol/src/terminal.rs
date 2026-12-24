@@ -30,7 +30,7 @@ pub const MAX_LISTED: usize = 256;
 const MAX_TARGET: usize = 128;
 
 /// Terminal bytes inside JSON: standard base64, so any byte value survives.
-mod bytes {
+pub(crate) mod bytes {
     use base64::{Engine, engine::general_purpose::STANDARD};
     use serde::{Deserialize, Deserializer, Serializer, de::Error};
 

@@ -172,6 +172,7 @@ fn granting_admits_a_peer_live_and_revoking_disconnects_it() {
             announce_secs: None,
             door: None,
             client_door: None,
+            ssh_port: None,
         };
         std::thread::spawn(move || {
             serve_until_with_net(

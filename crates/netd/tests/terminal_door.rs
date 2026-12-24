@@ -2,7 +2,7 @@
 //! this user can open it, and it answers nobody who does not hold the secret the helper was given.
 use poimen_daemon::NetSettings;
 use poimen_daemon::{Config, current_uid, serve_until_with_net};
-use poimen_protocol::netd::DoorHello;
+use poimen_protocol::netd::{DoorHello, DoorKind};
 use poimen_protocol::terminal::{Mode, ToHost};
 use poimen_protocol::{read_frame, write_frame};
 use poimen_sdk::CommunityGovernor;
@@ -39,6 +39,7 @@ fn only_the_helper_holding_the_secret_gets_a_terminal_through_the_door() {
             announce_secs: None,
             door: None,
             client_door: None,
+            ssh_port: None,
         };
         let flag = shutdown.clone();
         std::thread::spawn(move || {
@@ -63,7 +64,10 @@ fn only_the_helper_holding_the_secret_gets_a_terminal_through_the_door() {
 
     // Without the secret the door says nothing and closes, whatever the peer id.
     let peer = "a".repeat(64);
-    for token in ["", "0".repeat(64).as_str(), "guess"] {
+    for (token, kind) in ["", "0".repeat(64).as_str(), "guess"]
+        .into_iter()
+        .flat_map(|t| [(t, DoorKind::Terminal), (t, DoorKind::Ssh)])
+    {
         let mut s = UnixStream::connect(&door).unwrap();
         s.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
         write_frame(
@@ -71,6 +75,7 @@ fn only_the_helper_holding_the_secret_gets_a_terminal_through_the_door() {
             &DoorHello {
                 token: token.into(),
                 peer: peer.clone(),
+                kind,
             },
         )
         .unwrap();
@@ -191,6 +196,7 @@ async fn a_peer_with_terminal_access_reaches_the_host_over_iroh_and_loses_it_whe
             announce_secs: None,
             door: None,
             client_door: None,
+            ssh_port: None,
         };
         let flag = shutdown.clone();
         std::thread::spawn(move || {
@@ -223,6 +229,7 @@ async fn a_peer_with_terminal_access_reaches_the_host_over_iroh_and_loses_it_whe
             &DoorHello {
                 token: String::new(),
                 peer: peer_id.clone(),
+                kind: Default::default(),
             },
         )
         .await;

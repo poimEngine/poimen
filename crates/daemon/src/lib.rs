@@ -16,6 +16,7 @@ pub mod plugins;
 mod queue;
 mod reconcile;
 mod server;
+mod ssh_host;
 mod store;
 pub mod terminal_client;
 mod terminal_host;

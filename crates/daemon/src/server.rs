@@ -1309,7 +1309,7 @@ fn start_net(
         (sessions, total, available)
     });
     // The door for terminals that peers watch, opened before the helper so it can use it at once.
-    let door = open_terminal_door(shared, &shared.cfg.runtime_dir.clone());
+    let door = open_terminal_door(shared, &shared.cfg.runtime_dir.clone(), settings.ssh_port);
     settings.door = door.as_ref().map(|d| d.config.clone());
     settings.client_door = Some(
         shared
@@ -1431,6 +1431,34 @@ impl crate::terminal_host::Env for DaemonTerminals {
     }
 }
 
+/// The daemon's side of SSH tunnels that peers open: what `ssh_host` asks of the daemon.
+struct DaemonSsh {
+    shared: Weak<Shared>,
+    port: Option<u16>,
+}
+
+impl crate::ssh_host::Env for DaemonSsh {
+    fn granted(&self, peer: &str) -> io::Result<bool> {
+        let shared = self
+            .shared
+            .upgrade()
+            .ok_or_else(|| io::Error::other("stopping"))?;
+        lock(&shared.store).peer_ssh(peer)
+    }
+
+    fn epoch(&self) -> io::Result<u64> {
+        let shared = self
+            .shared
+            .upgrade()
+            .ok_or_else(|| io::Error::other("stopping"))?;
+        lock(&shared.store).peer_epoch()
+    }
+
+    fn port(&self) -> Option<u16> {
+        self.port
+    }
+}
+
 /// The socket peers' terminals come in through, and what stops it.
 struct Door {
     config: poimen_protocol::netd::DoorConfig,
@@ -1447,8 +1475,12 @@ impl Door {
 
 /// Open `terminals.sock` in the runtime directory, with a secret only the helper is told. Each
 /// connection starts with the secret and the peer's id, and then is one terminal's conversation.
-fn open_terminal_door(shared: &Arc<Shared>, runtime_dir: &std::path::Path) -> Option<Door> {
-    use poimen_protocol::netd::DoorHello;
+fn open_terminal_door(
+    shared: &Arc<Shared>,
+    runtime_dir: &std::path::Path,
+    ssh_port: Option<u16>,
+) -> Option<Door> {
+    use poimen_protocol::netd::{DoorHello, DoorKind};
     let path = runtime_dir.join("terminals.sock");
     let _ = std::fs::remove_file(&path);
     let listener = match std::os::unix::net::UnixListener::bind(&path) {
@@ -1472,6 +1504,10 @@ fn open_terminal_door(shared: &Arc<Shared>, runtime_dir: &std::path::Path) -> Op
     let host = crate::terminal_host::Host::new(Arc::new(DaemonTerminals {
         shared: Arc::downgrade(shared),
     }));
+    let ssh = crate::ssh_host::Host::new(Arc::new(DaemonSsh {
+        shared: Arc::downgrade(shared),
+        port: ssh_port,
+    }));
     let (expected, flag) = (token.clone(), stop.clone());
     let spawned = thread::Builder::new()
         .name("poimen-terminals".into())
@@ -1479,7 +1515,7 @@ fn open_terminal_door(shared: &Arc<Shared>, runtime_dir: &std::path::Path) -> Op
             while !flag.load(Ordering::SeqCst) {
                 match listener.accept() {
                     Ok((conn, _)) => {
-                        let (host, expected) = (host.clone(), expected.clone());
+                        let (host, ssh, expected) = (host.clone(), ssh.clone(), expected.clone());
                         thread::spawn(move || {
                             let _ = conn.set_nonblocking(false);
                             let _ = conn.set_read_timeout(Some(Duration::from_secs(10)));
@@ -1496,7 +1532,10 @@ fn open_terminal_door(shared: &Arc<Shared>, runtime_dir: &std::path::Path) -> Op
                                 return;
                             }
                             let _ = conn.set_read_timeout(None);
-                            host.serve(&hello.peer, conn);
+                            match hello.kind {
+                                DoorKind::Terminal => host.serve(&hello.peer, conn),
+                                DoorKind::Ssh => ssh.serve(&hello.peer, conn),
+                            }
                         });
                     }
                     Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
