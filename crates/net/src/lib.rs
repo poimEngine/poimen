@@ -69,6 +69,16 @@ pub trait Transport: Send + 'static {
     fn hint(&self, _peer: &str, _addresses: &[String]) -> impl Future<Output = ()> + Send {
         async {}
     }
+    /// Open a terminal stream to `peer` and join it, byte for byte, to `local`. An error (the peer
+    /// cannot be reached, is not listed, or the transport has no terminals) drops `local`, which
+    /// its owner sees as the stream ending before it began.
+    fn terminal(
+        &self,
+        _peer: &str,
+        _local: std::os::unix::net::UnixStream,
+    ) -> impl Future<Output = io::Result<()>> + Send {
+        async { Err(io::Error::new(io::ErrorKind::Unsupported, "no terminals")) }
+    }
 }
 
 /// How a peer is reached right now, as the transport sees it.
@@ -94,6 +104,8 @@ enum Control {
     Allow(String),
     Revoke(String),
     Hint(String, Vec<String>),
+    /// A terminal stream to join to `peer`.
+    Terminal(String, std::os::unix::net::UnixStream),
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -290,6 +302,16 @@ impl Net {
         self.queue_control(Control::Guests(on))
     }
 
+    /// Join `local` to a terminal stream on `peer`. `Err` means the bridge is busy or stopped; the
+    /// stream is dropped then, and its owner sees it end.
+    pub fn terminal(
+        &self,
+        peer: &str,
+        local: std::os::unix::net::UnixStream,
+    ) -> Result<(), Closed> {
+        self.queue_control(Control::Terminal(peer.to_owned(), local))
+    }
+
     /// Stop admitting `peer` and close its connection. `Err` means the bridge is busy or stopped.
     pub fn revoke(&self, peer: &str) -> Result<(), Closed> {
         self.queue_control(Control::Revoke(peer.to_owned()))
@@ -408,6 +430,9 @@ async fn control_loop<T: Transport>(
             Control::Revoke(peer) => link.revoke(&peer).await,
             Control::Hint(peer, addresses) => link.hint(&peer, &addresses).await,
             Control::Guests(on) => link.guests(on).await,
+            Control::Terminal(peer, local) => {
+                let _ = link.terminal(&peer, local).await;
+            }
             Control::Path(peer, answer) => {
                 let _ = answer.try_send(link.path(&peer).await);
             }

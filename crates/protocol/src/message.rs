@@ -241,6 +241,10 @@ pub enum RequestBody {
     MeshDeny {
         who: String,
     },
+    /// Ask for a one-use ticket to open a terminal on another machine. Operator only: never from a pane.
+    TerminalTicket {
+        peer: String,
+    },
     /// Send a structured message from one agent pane to another pane (or broadcast to workspace when `to` is `None`).
     SendMessage {
         #[serde(with = "workspace_id")]
@@ -413,6 +417,12 @@ pub enum ResponseBody {
     },
     AccessList {
         grants: Vec<GrantInfo>,
+    },
+    /// Answer to `TerminalTicket`: connect to `path` and start with the `ticket`
+    /// (`netd::ClientHello`); the rest is `terminal` messages.
+    TerminalTicket {
+        path: String,
+        ticket: String,
     },
     /// Answer to `MeshPending`.
     MeshPending {

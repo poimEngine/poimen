@@ -70,6 +70,7 @@ impl Node {
             port: Some(self.port),
             announce_secs: Some(1),
             door: None,
+            client_door: None,
         };
         let flag = self.shutdown.clone();
         self.daemon = Some(std::thread::spawn(move || {

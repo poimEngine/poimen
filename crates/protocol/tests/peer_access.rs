@@ -94,6 +94,7 @@ fn the_daemon_and_the_network_helper_understand_each_other() {
             port: Some(7000),
             announce_secs: None,
             door: None,
+            client_door: None,
         },
     };
     assert!(matches!(round(&start), ToNetd::Start { config } if config.port == Some(7000)));
