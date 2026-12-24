@@ -13,6 +13,7 @@ A TOML document with `schema_version = 1`. The `config` crate parses it and retu
 | `agents.default_provider` | string | 1 to 64 letters, digits, `-` or `_` | none |
 | `terminal.scrollback_lines` | integer | lines per terminal, `0..=1000000` | `10000` |
 | `terminal.max_paste_bytes` | integer | bytes, `1..=16777216` | `262144` |
+| `threads.quota_mib` | integer, user scope only | MiB that all the conversations can take on disk, `1..=1048576`. Read when the daemon starts | `256` |
 | `shell_profiles.<name>.program` | string | non-empty path, no NUL | required |
 | `shell_profiles.<name>.args` | array of strings | passed one by one, never joined into a shell string | `[]` |
 | `tui.sidebar_open` | bool | show sidebar on startup | `true` |

@@ -112,8 +112,9 @@ impl Reader {
             "INSERT INTO temp.snapshot SELECT uid,document FROM resources
             WHERE owner_machine=?1 AND workspace=?2 AND (?3 IS NULL OR kind=?3)
             AND (?4 IS NULL OR (json_type(document,'$.spec.target')='text' AND target=?4))
-            AND (?5 IS NULL OR phase=?5)",
-            params![s.origin, s.workspace, s.kind, s.target, s.phase],
+            AND (?5 IS NULL OR phase=?5)
+            AND (?6 OR json_extract(spec,'$.poimen_thread') IS NULL)",
+            params![s.origin, s.workspace, s.kind, s.target, s.phase, s.threads],
         )
         .map_err(storage)?;
         tx.commit().map_err(storage)?;

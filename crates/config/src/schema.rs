@@ -20,6 +20,7 @@ pub const SCHEMA_VERSION: u32 = 1;
 const MAX_SCROLLBACK_LINES: u32 = 1_000_000;
 const MAX_PASTE_BYTES: u32 = 16 * 1024 * 1024;
 const MAX_CONCURRENT_SESSIONS: u32 = 256;
+const MAX_THREADS_QUOTA_MIB: u32 = 1024 * 1024;
 const MIN_SIDEBAR_WIDTH: u16 = 16;
 const MAX_SIDEBAR_WIDTH: u16 = 60;
 const MAX_MESH_RELAYS: usize = 8;
@@ -41,6 +42,7 @@ pub struct Config {
     pub machines: BTreeMap<String, MachineSpec>,
     pub patterns: BTreeMap<String, PatternSpec>,
     pub mesh: Mesh,
+    pub threads: Threads,
     /// Plugins the user file asks to turn on, by id; absent means off. User TOML only.
     /// This is a preference, not an approval: see [`crate::plugins`].
     pub plugins: BTreeMap<String, bool>,
@@ -54,6 +56,13 @@ pub struct Mesh {
     pub relays: Vec<String>,
     /// Peer ids (64 hex characters) allowed to connect. Empty admits nobody.
     pub allowed: Vec<String>,
+}
+
+/// Conversations with agents. User scope only.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Threads {
+    /// What all of them can take on disk, 1..=1_048_576 MiB.
+    pub quota_mib: u32,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -381,6 +390,8 @@ pub(crate) mod raw {
         pub patterns: BTreeMap<String, RawPattern>,
         #[serde(default)]
         pub mesh: RawMesh,
+        #[serde(default)]
+        pub threads: RawThreads,
         /// Not in `Patch`, so `init.lua` cannot set it.
         #[serde(default)]
         pub plugins: BTreeMap<String, RawPlugin>,
@@ -403,6 +414,7 @@ pub(crate) mod raw {
                 machines: r.machines,
                 patterns: r.patterns,
                 mesh: r.mesh,
+                threads: r.threads,
             }
         }
     }
@@ -438,6 +450,14 @@ pub(crate) mod raw {
         pub patterns: BTreeMap<String, RawPattern>,
         #[serde(default)]
         pub mesh: RawMesh,
+        #[serde(default)]
+        pub threads: RawThreads,
+    }
+
+    #[derive(Deserialize, Default)]
+    #[serde(deny_unknown_fields)]
+    pub struct RawThreads {
+        pub quota_mib: Option<u32>,
     }
 
     #[derive(Deserialize, Default)]
@@ -633,6 +653,7 @@ impl Default for Config {
             machines: BTreeMap::new(),
             patterns: builtin_patterns(),
             mesh: Mesh::default(),
+            threads: Threads { quota_mib: 256 },
             plugins: BTreeMap::new(),
         }
     }
@@ -664,6 +685,10 @@ max_concurrent = 32
 # enabled = false
 # relays = ["https://relay.example.com"]
 # allowed = []   # peer ids (64 hex characters) that may connect; empty admits nobody
+
+# Conversations with agents. User file only.
+# [threads]
+# quota_mib = 256
 
 [terminal]
 scrollback_lines = 10000
@@ -864,6 +889,7 @@ pub(crate) struct Partial {
     pub machines: BTreeMap<String, MachineSpec>,
     pub patterns: BTreeMap<String, PatternSpec>,
     pub mesh: PartialMesh,
+    pub threads_quota_mib: Option<u32>,
     pub plugins: BTreeMap<String, bool>,
 }
 
@@ -965,6 +991,14 @@ impl Partial {
             return Err(err(
                 Some("session.max_concurrent"),
                 format!("{v} is out of range 1..={MAX_CONCURRENT_SESSIONS}"),
+            ));
+        }
+        if let Some(v) = root.threads.quota_mib
+            && !(1..=MAX_THREADS_QUOTA_MIB).contains(&v)
+        {
+            return Err(err(
+                Some("threads.quota_mib"),
+                format!("{v} is out of range 1..={MAX_THREADS_QUOTA_MIB}"),
             ));
         }
         if let Some(v) = root.terminal.scrollback_lines
@@ -1347,6 +1381,7 @@ impl Partial {
             machines,
             patterns,
             mesh,
+            threads_quota_mib: root.threads.quota_mib,
             plugins: BTreeMap::new(),
         })
     }
@@ -1568,6 +1603,9 @@ impl Partial {
         if other.mesh.allowed.is_some() {
             self.mesh.allowed = other.mesh.allowed;
         }
+        if other.threads_quota_mib.is_some() {
+            self.threads_quota_mib = other.threads_quota_mib;
+        }
         self
     }
 
@@ -1766,6 +1804,9 @@ impl Partial {
                 enabled: self.mesh.enabled.unwrap_or(base.mesh.enabled),
                 relays: self.mesh.relays.unwrap_or(base.mesh.relays),
                 allowed: self.mesh.allowed.unwrap_or(base.mesh.allowed),
+            },
+            threads: Threads {
+                quota_mib: self.threads_quota_mib.unwrap_or(base.threads.quota_mib),
             },
             plugins: base.plugins,
         }

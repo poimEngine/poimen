@@ -26,7 +26,9 @@ use uuid::Uuid;
 
 mod files;
 mod pulls;
+mod threads;
 use crate::git::Asked;
+pub(super) use threads::threads_quota;
 
 type Key = (String, String, Uuid);
 #[derive(Default)]
@@ -63,8 +65,8 @@ impl Hub {
         conn: &UnixStream,
         key: Key,
         until: Instant,
-        mut read: impl FnMut() -> Outcome<Option<watch::Frame>>,
-    ) -> Outcome<Reply> {
+        mut read: impl FnMut() -> Outcome<Option<Reply>>,
+    ) -> Outcome<Option<Reply>> {
         let mut state = lock(&self.state);
         if state.active.len() >= 64 {
             return Err("resource_capacity");
@@ -85,11 +87,11 @@ impl Hub {
             }
             match result {
                 Err(code) => break Err(code),
-                Ok(Some(frame)) => break Ok(Reply::Watched { frame: Some(frame) }),
+                Ok(Some(reply)) => break Ok(Some(reply)),
                 Ok(None) => {}
             }
             if Instant::now() >= until {
-                break Ok(Reply::Watched { frame: None });
+                break Ok(None);
             }
             while before == state.generation && !state.active[&key] && Instant::now() < until {
                 if poimen_local::disconnected(conn).unwrap_or(true) {
@@ -541,6 +543,7 @@ impl Session<'_> {
             kind: selector.kind,
             target: selector.target,
             phase: selector.phase,
+            threads: self.pane.is_none(),
             permission_epoch: 0,
             principal: self.principal.clone(),
         };
@@ -854,6 +857,10 @@ impl Session<'_> {
                 let resource = lock(&shared.store).resource(uid).map_err(|e| e.code())?;
                 if resource.workspace != workspace
                     || resource.owner_machine != self.machine.as_str()
+                    || (self.pane.is_some()
+                        && resource
+                            .spec
+                            .contains_key(poimen_domain::thread::THREAD_MARK))
                 {
                     return Err("not_found");
                 }
@@ -884,13 +891,15 @@ impl Session<'_> {
                 let lineage = self.lineage;
                 let pane = self.pane;
                 let (scope, reader) = self.select(selector)?;
-                shared.control.wait(conn, key, until, || {
+                let seen = shared.control.wait(conn, key, until, || {
                     check(deadline)?;
                     if peer_pane(shared, lineage) != Ok(pane) {
                         return Err("forbidden");
                     }
-                    reader.watch(scope, &cursor).map_err(map_read)
-                })
+                    let frame = reader.watch(scope, &cursor).map_err(map_read)?;
+                    Ok(frame.map(|frame| Reply::Watched { frame: Some(frame) }))
+                })?;
+                Ok(seen.unwrap_or(Reply::Watched { frame: None }))
             }
             Operation::CancelWatch {
                 workspace,
@@ -1133,6 +1142,25 @@ impl Session<'_> {
                 add.as_deref(),
                 remove.as_deref(),
             ),
+            Operation::ThreadCreate {
+                workspace,
+                request_id,
+                title,
+                cwd,
+            } => self.thread_create(deadline, &workspace, request_id, &title, &cwd),
+            Operation::ThreadGet { thread } => self.thread_get(thread),
+            Operation::ThreadList { workspace, before } => {
+                self.thread_list(workspace.as_deref(), before)
+            }
+            Operation::ThreadRead {
+                thread,
+                after,
+                wait_ms,
+            } => self.thread_read(conn, deadline, thread, after, wait_ms),
+            Operation::ThreadRename { thread, title } => {
+                self.thread_rename(deadline, thread, &title)
+            }
+            Operation::ThreadDelete { thread } => self.thread_delete(deadline, thread),
             Operation::ResolvePane { pane } => {
                 let target = pane.parse::<PaneId>().map_err(|_| "invalid_request")?;
                 self.authorize(&target.workspace().to_string())?;
@@ -1188,6 +1216,7 @@ fn reason(code: &str) -> &str {
         "invalid_text" => {
             "needs a title of one line up to 256 characters and a plain description up to 16 KiB"
         }
+        "busy" => "deleted, but a reader still uses the old files: repeat the request",
         "already_running" => "this branch is already being published",
         "gh_missing" => "the GitHub CLI `gh` is not on the PATH",
         "gh_signed_out" => "`gh` has no valid session for this host, run `gh auth login`",
@@ -1219,26 +1248,27 @@ pub(super) fn serve(shared: &Arc<Shared>, conn: &mut UnixStream, lineage: &[u32]
         .copied()
         .filter(|m| {
             pane.is_none()
-                || !matches!(
-                    *m,
-                    "apply"
-                        | "cancel"
-                        | "pattern_start"
-                        | "pattern_resume"
-                        | "pattern_output"
-                        | "work_answer"
-                        | "git_stage"
-                        | "git_unstage"
-                        | "git_commit"
-                        | "git_commit_status"
-                        | "git_commit_cancel"
-                        | "files_save"
-                        | "pull_prepare"
-                        | "pull_links"
-                        | "pull_publish"
-                        | "pull_publish_status"
-                        | "pull_publish_cancel"
-                )
+                || !m.starts_with("thread_")
+                    && !matches!(
+                        *m,
+                        "apply"
+                            | "cancel"
+                            | "pattern_start"
+                            | "pattern_resume"
+                            | "pattern_output"
+                            | "work_answer"
+                            | "git_stage"
+                            | "git_unstage"
+                            | "git_commit"
+                            | "git_commit_status"
+                            | "git_commit_cancel"
+                            | "files_save"
+                            | "pull_prepare"
+                            | "pull_links"
+                            | "pull_publish"
+                            | "pull_publish_status"
+                            | "pull_publish_cancel"
+                    )
         })
         .map(str::to_string)
         .collect();

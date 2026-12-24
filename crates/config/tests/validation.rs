@@ -70,3 +70,14 @@ fn invalid_limits_and_mixed_modes_fail_even_across_lua_layers() {
         .is_err()
     );
 }
+
+#[test]
+fn the_quota_of_conversations_is_the_users_and_has_limits() {
+    let read = |text: &str| Config::parse(&format!("schema_version=1\n{text}"), "user");
+    assert_eq!(read("").unwrap().threads.quota_mib, 256);
+    let config = read("[threads]\nquota_mib=1024").unwrap();
+    assert_eq!(config.threads.quota_mib, 1024);
+    for wrong in ["quota_mib=0", "quota_mib=1048577", "quota=1"] {
+        assert!(read(&format!("[threads]\n{wrong}")).is_err(), "{wrong}");
+    }
+}

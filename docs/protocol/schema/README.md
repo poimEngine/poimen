@@ -44,6 +44,29 @@ Each request has a numeric correlation `id`, an absolute `deadline_ms` and an `o
 | `pull_publish_cancel` | Operator. `request_id`. Ask for the status to learn how it ended. | `pull_publication` |
 | `pull_propose` | Worktree ID, title and description. A managed agent can call it for its own worktree. Replaces the branch's previous proposal. | `pull_proposed` |
 | `pull_links` | Operator. Worktree ID and optional web addresses to `add` and `remove`. | `pull_links` with the pull requests and issues linked to the branch |
+| `thread_create` | Operator. Workspace, UUIDv7 `request_id`, absolute `cwd` in base64 and optional `title` (one line, up to 1024 bytes). The request ID is also the thread UID. Repeating it returns the same thread. | `thread` |
+| `thread_get`, `thread_rename` | Operator. Thread UID, and the new `title`. | `thread` with its title, folder, phase, last event number and size |
+| `thread_list` | Operator. Optional `workspace`, and `before` with the `next` of the previous page. | `threads`, newest first, and the storage used by all of them |
+| `thread_read` | Operator. Thread UID, `after` and `wait_ms` from 0 to 15,000. | `thread_events` with the events after that number, or none at the end of a quiet wait |
+| `thread_delete` | Operator. Thread UID. | `thread_deleted` |
+
+## Conversations
+
+A `Thread` is a conversation in a workspace and a `Turn` is one message with everything it causes. Both are resources, so `list_resources` and `watch` show their UID, phase and changes. A `Turn` has its thread in `spec.target`. A thread's UID belongs to Poimen and is never the provider's session ID. Titles, folders and text appear only in the `thread_*` replies.
+
+Phases are `idle` and `working` for a thread, and `working`, `done`, `failed` and `cancelled` for a turn. A thread has at most one turn in progress. An idle thread has in `reason` how its last turn ended.
+
+**Reading.** Each thread numbers its events from 1 without gaps. Send in `after` the number of the last event you saved, starting with 0. The number stays valid after a disconnection or a daemon restart, also in the middle of a message. A long message comes as several `item_text` events: join them in order. While the last number received is lower than `last`, read again. An `item` name is unique in its turn. `cursor_expired` means that `after` is ahead of the thread, which can happen after restoring a backup: read again from 0.
+
+**Order.** The daemon stores each frame of an agent with its number in one transaction. A repeated frame changes nothing, and a frame that arrives before its predecessor is refused until that one comes. A tool result keeps up to 64 KiB, its beginning and its end, with an `item_omitted` event between them.
+
+**Space.** All the threads share a quota, 256 MiB unless [`threads.quota_mib`](../../configuration/schema.md) says otherwise. `nearly_full` is true from 80 %. When it is full no turn starts, the current one can finish, and nothing is deleted on its own.
+
+**Deletion.** `thread_delete` removes the title, the folder and the text from the database and from its write-ahead log. Only the UIDs stay. It answers `conflict` while a turn or an agent process is active. `busy` means that the thread is gone but another reader delayed the cleanup of the log: repeat the request. Otherwise the daemon completes it when it starts. Backups and the provider's own records are not touched. The text is not in the event log either, so a store rebuilt only from that log has no conversations.
+
+**Access.** Only the operator can use these methods, even when the workspace no longer exists. A managed panel and a remote peer do not see conversations, nor in `list_resources` or `watch`.
+
+These methods do not start turns yet: no agent writes to a thread until its adapter exists.
 
 ## Git reads
 

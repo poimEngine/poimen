@@ -1,5 +1,6 @@
 //! Exercise the real authenticated daemon, including mixed client generations.
 use poimen_local::{Envelope, ListenerKey, write_request};
+use poimen_protocol::v2::threads;
 use poimen_protocol::{
     HelloResponse, Request, RequestBody, Response, ResponseBody, SessionInfo, SessionTopology,
     StateInfo, read_frame, v2, write_frame,
@@ -1029,4 +1030,267 @@ fn operator_must_register_the_actual_session_of_a_live_pane() {
         ResponseBody::AgentRegistered { .. }
     ));
     d.run(&["stop", "s2"]);
+}
+
+fn info(reply: Reply) -> threads::ThreadInfo {
+    let Reply::Thread { thread } = reply else {
+        panic!("{reply:?}")
+    };
+    thread
+}
+fn events(c: &mut ControlClient, thread: Uuid, after: u64, wait_ms: u32) -> threads::ThreadEvents {
+    let read = Operation::ThreadRead {
+        thread,
+        after,
+        wait_ms,
+    };
+    let Reply::ThreadEvents { page } = call(c, read) else {
+        panic!()
+    };
+    page
+}
+fn create(thread: Uuid, title: &str) -> Operation {
+    Operation::ThreadCreate {
+        workspace: "w1".into(),
+        request_id: thread,
+        title: title.into(),
+        cwd: v2::git::GitPath::new(b"/work"),
+    }
+}
+/// Every resource of the workspace, and where to watch from.
+fn everything(c: &mut ControlClient, kind: Option<&str>) -> (Vec<Resource>, Selector, String) {
+    let selector = Selector {
+        workspace: "w1".into(),
+        kind: kind.map(str::to_owned),
+        ..Default::default()
+    };
+    let op = Operation::ListResources {
+        selector: selector.clone(),
+        continuation: None,
+    };
+    let Reply::Resources { page } = call(c, op) else {
+        panic!()
+    };
+    let Next::Watch(cursor) = page.next else {
+        panic!()
+    };
+    (page.items, selector, cursor)
+}
+
+/// Stands for the agent of the next issue. Alone, it does nothing.
+#[test]
+fn thread_seeder() {
+    use poimen_daemon::{AgentEvent, Store};
+    use threads::{Ending, ItemKind};
+    let Some(run) = std::env::var_os("POIMEN_TEST_SEED") else {
+        return;
+    };
+    let me = std::env::var("POIMEN_TEST_OWNER").unwrap();
+    let me = &poimen_sdk::MachineId::parse(&me).unwrap();
+    let mut store = Store::open(Path::new(&run)).unwrap();
+    let attempt = store
+        .open_thread_attempt(id(40), SessionId::new(9))
+        .unwrap();
+    store
+        .begin_turn(me, id(40), id(41), "SECRETQUESTION", u64::MAX)
+        .unwrap();
+    let frame = vec![
+        AgentEvent::Open {
+            item: "m1".into(),
+            kind: ItemKind::AgentMessage,
+            of: None,
+        },
+        AgentEvent::Text {
+            item: "m1".into(),
+            text: "0123456789".repeat(20_000),
+        },
+        AgentEvent::EndTurn(Ending::Done),
+    ];
+    store.apply_agent_frame(me, attempt, 1, frame).unwrap();
+    store.close_thread_attempt(me, attempt).unwrap();
+}
+
+#[test]
+fn a_conversation_is_created_read_in_pages_followed_and_deleted() {
+    let mut d = Daemon::start();
+    let mut c = d.client();
+    let thread = id(40);
+    let made = info(call(&mut c, create(thread, "SECRETTITLE")));
+    assert_eq!((made.thread, &*made.title), (thread, "SECRETTITLE"));
+    // A lost reply is repeated without a second conversation.
+    assert_eq!(info(call(&mut c, create(thread, "SECRETTITLE"))), made);
+    rejected(&mut c, create(id(42), "two\nlines"), "invalid_request");
+    let owner = everything(&mut c, None).0[0].owner_machine.clone();
+    drop(c);
+    d.child.kill().unwrap();
+    d.child.wait().unwrap();
+    let seeded = Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", "thread_seeder"])
+        .env("POIMEN_TEST_SEED", d.root.join("run"))
+        .env("POIMEN_TEST_OWNER", owner)
+        .env("XDG_STATE_HOME", d.root.join("state"))
+        .output()
+        .unwrap();
+    assert!(seeded.status.success(), "{seeded:?}");
+    d.child = Daemon::spawn(&d.root);
+    d.ready();
+
+    // Each page comes from another connection, as after a disconnection.
+    let (mut text, mut after) = (String::new(), 0);
+    let last = loop {
+        let page = events(&mut d.client(), thread, after, 0);
+        for event in &page.events {
+            if let threads::ThreadChange::ItemText { item, text: part } = &event.change
+                && item == "m1"
+            {
+                text += part;
+            }
+        }
+        after = page.events.last().unwrap().seq;
+        if after == page.last {
+            break after;
+        }
+    };
+    assert_eq!(text, "0123456789".repeat(20_000));
+    let mut c = d.client();
+    let read = |after, wait_ms| Operation::ThreadRead {
+        thread,
+        after,
+        wait_ms,
+    };
+    rejected(&mut c, read(last + 1, 0), "cursor_expired");
+    rejected(&mut c, read(last, v2::MAX_WAIT_MS + 1), "invalid_request");
+    assert!(events(&mut c, thread, last, 50).events.is_empty());
+
+    // The resources say that something happened, never what.
+    let (rows, selector, cursor) = everything(&mut c, None);
+    let kinds: Vec<_> = rows.iter().map(|r| &*r.kind).collect();
+    assert_eq!(kinds, ["Thread", "Turn"]);
+    assert!(!serde_json::to_string(&rows).unwrap().contains("SECRET"));
+    assert_eq!(rows[1].spec["target"], serde_json::json!(thread));
+    let rename = Operation::ThreadRename {
+        thread,
+        title: "SECRETNAME".into(),
+    };
+    assert_eq!(info(call(&mut d.client(), rename)).title, "SECRETNAME");
+    let watch = Operation::Watch {
+        selector,
+        cursor,
+        watch_id: id(6),
+        wait_ms: 1000,
+    };
+    let Reply::Watched { frame: Some(frame) } = call(&mut c, watch) else {
+        panic!()
+    };
+    assert!(matches!(&frame.change, Change::Modified { resource } if resource.uid == thread));
+    assert!(!serde_json::to_string(&frame).unwrap().contains("SECRET"));
+
+    // A reader that waits gets the event that arrives meanwhile.
+    let socket = d.socket();
+    let waiting = thread::spawn(move || {
+        let mut c = ControlClient::connect_until(&socket, deadline()).unwrap();
+        events(&mut c, thread, last, 4000)
+    });
+    thread::sleep(Duration::from_millis(200));
+    let insert = "import sqlite3,sys; c=sqlite3.connect(sys.argv[1])
+c.execute('UPDATE threads SET seq=seq+1')
+c.execute('INSERT INTO thread_events SELECT uid,seq,uid,? FROM threads',('{\"op\":\"turn_started\"}',))
+c.commit()";
+    let files = fs::read_dir(d.root.join("state/poimen/instances")).unwrap();
+    let state = files.last().unwrap().unwrap().path().join("state.db");
+    let done = Command::new("python3")
+        .args(["-c", insert])
+        .arg(&state)
+        .output()
+        .unwrap();
+    assert!(done.status.success(), "{done:?}");
+    let started = Instant::now();
+    let second = info(call(&mut c, create(id(43), "")));
+    let page = waiting.join().unwrap();
+    assert!(started.elapsed() < Duration::from_secs(2));
+    assert_eq!((page.last, page.events[0].seq), (last + 1, last + 1));
+
+    let list = |workspace: Option<&str>, before| Operation::ThreadList {
+        workspace: workspace.map(str::to_owned),
+        before,
+    };
+    let Reply::Threads { page } = call(&mut c, list(Some("w1"), None)) else {
+        panic!()
+    };
+    let titles: Vec<_> = page.threads.iter().map(|t| &*t.title).collect();
+    assert_eq!(titles, ["", "SECRETNAME"]);
+    assert_eq!(page.storage.quota, 256 << 20);
+    assert!(page.storage.used > 200_000 && !page.storage.nearly_full);
+    let Reply::Threads { page } = call(&mut c, list(None, Some(second.thread))) else {
+        panic!()
+    };
+    assert_eq!(page.threads.len(), 1);
+
+    let delete = Operation::ThreadDelete { thread };
+    assert!(matches!(call(&mut c, delete), Reply::ThreadDeleted { .. }));
+    rejected(&mut c, Operation::ThreadGet { thread }, "not_found");
+    rejected(&mut c, read(0, 0), "not_found");
+    let (rows, ..) = everything(&mut c, None);
+    assert_eq!(rows.len(), 1);
+    for name in ["state.db", "state.db-wal"] {
+        let bytes = fs::read(state.with_file_name(name)).unwrap_or_default();
+        for word in ["SECRET", "0123456789012345"] {
+            assert!(!bytes.windows(word.len()).any(|w| w == word.as_bytes()));
+        }
+    }
+}
+
+#[test]
+fn an_agent_never_sees_a_conversation() {
+    let name = "an_agent_never_sees_a_conversation";
+    let Some(socket) = std::env::var_os("POIMEN_V2_TEST_SOCKET") else {
+        let d = Daemon::start();
+        let mut operator = d.client();
+        call(&mut operator, create(id(40), "private"));
+        call(&mut operator, apply());
+        let env = format!("POIMEN_V2_TEST_SOCKET={}", d.socket().display());
+        let exe = std::env::current_exe().unwrap();
+        let exe = exe.to_str().unwrap();
+        let shell = ["start", "--workspace", "w1", "--", "/usr/bin/env"];
+        d.run(&[&shell[..], &[&env, exe, "--exact", name, "--nocapture"]].concat());
+        let end = deadline();
+        while !d.root.join("agent-done").exists() {
+            assert!(Instant::now() < end, "the agent did not finish");
+            thread::sleep(Duration::from_millis(20));
+        }
+        // The operator sees it, so the agent had something to miss.
+        assert_eq!(everything(&mut operator, Some("Thread")).0.len(), 1);
+        return;
+    };
+    let path = Path::new(&socket);
+    let mut c = ControlClient::connect_until(path, deadline()).unwrap();
+    for method in v2::CAPABILITIES.iter().filter(|m| m.starts_with("thread_")) {
+        assert!(!c.supports(method));
+    }
+    assert!(everything(&mut c, Some("Thread")).0.is_empty());
+    let (rows, ..) = everything(&mut c, None);
+    assert!(rows.len() == 3 && rows.iter().all(|r| r.kind != "Thread"));
+    let get = Operation::GetResource {
+        workspace: "w1".into(),
+        uid: id(40),
+    };
+    rejected(&mut c, get, "not_found");
+    // It sends the request even though the method was not offered.
+    let mut stream = UnixStream::connect(path).unwrap();
+    let hello = RequestBody::Hello { versions: vec![2] };
+    write_request(&mut stream, &Request { id: 1, body: hello }).unwrap();
+    let _: HelloResponse = read_frame(&mut stream).unwrap();
+    let request = v2::Request {
+        id: 2,
+        deadline_ms: poimen_local::deadline::monotonic_ms().unwrap() + 1000,
+        operation: Operation::ThreadGet { thread: id(40) },
+    };
+    write_frame(&mut stream, &request).unwrap();
+    let response: v2::Response = read_frame(&mut stream).unwrap();
+    assert!(matches!(response.result, Reply::Error{code,..} if code=="unsupported_capability"));
+    fs::write(
+        path.parent().unwrap().parent().unwrap().join("agent-done"),
+        "ok",
+    )
+    .unwrap();
 }

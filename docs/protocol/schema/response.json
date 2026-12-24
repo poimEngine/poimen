@@ -114,6 +114,14 @@
       ],
       "type": "string"
     },
+    "Ending": {
+      "enum": [
+        "done",
+        "failed",
+        "cancelled"
+      ],
+      "type": "string"
+    },
     "FileContent": {
       "properties": {
         "binary": {
@@ -546,6 +554,27 @@
         "path"
       ],
       "type": "object"
+    },
+    "ItemKind": {
+      "oneOf": [
+        {
+          "enum": [
+            "user_message",
+            "agent_message",
+            "tool_call",
+            "tool_result",
+            "plan",
+            "request",
+            "error"
+          ],
+          "type": "string"
+        },
+        {
+          "const": "reasoning_summary",
+          "description": "The summary the provider publishes, never the private reasoning.",
+          "type": "string"
+        }
+      ]
     },
     "Next": {
       "oneOf": [
@@ -1273,6 +1302,71 @@
         },
         {
           "properties": {
+            "thread": {
+              "$ref": "#/$defs/ThreadInfo"
+            },
+            "type": {
+              "const": "thread",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "thread"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "page": {
+              "$ref": "#/$defs/ThreadPage"
+            },
+            "type": {
+              "const": "threads",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "page"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "page": {
+              "$ref": "#/$defs/ThreadEvents"
+            },
+            "type": {
+              "const": "thread_events",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "page"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "thread": {
+              "format": "uuid",
+              "type": "string"
+            },
+            "type": {
+              "const": "thread_deleted",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "thread"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
             "code": {
               "type": "string"
             },
@@ -1439,6 +1533,285 @@
         "conditions",
         "reason",
         "updated_at"
+      ],
+      "type": "object"
+    },
+    "ThreadChange": {
+      "description": "`item` is unique in its turn. A result has the item of its call in `of`.",
+      "oneOf": [
+        {
+          "properties": {
+            "op": {
+              "const": "turn_started",
+              "type": "string"
+            }
+          },
+          "required": [
+            "op"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "item": {
+              "type": "string"
+            },
+            "kind": {
+              "$ref": "#/$defs/ItemKind"
+            },
+            "of": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "op": {
+              "const": "item_opened",
+              "type": "string"
+            }
+          },
+          "required": [
+            "op",
+            "item",
+            "kind"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "More text for an open item. It never replaces the text before it.",
+          "properties": {
+            "item": {
+              "type": "string"
+            },
+            "op": {
+              "const": "item_text",
+              "type": "string"
+            },
+            "text": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "op",
+            "item",
+            "text"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "Bytes of a tool result that were not kept, at this place in its text.",
+          "properties": {
+            "bytes": {
+              "format": "uint64",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "item": {
+              "type": "string"
+            },
+            "op": {
+              "const": "item_omitted",
+              "type": "string"
+            }
+          },
+          "required": [
+            "op",
+            "item",
+            "bytes"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "ending": {
+              "$ref": "#/$defs/Ending"
+            },
+            "item": {
+              "type": "string"
+            },
+            "op": {
+              "const": "item_closed",
+              "type": "string"
+            }
+          },
+          "required": [
+            "op",
+            "item",
+            "ending"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "The turn's open items end with it.",
+          "properties": {
+            "ending": {
+              "$ref": "#/$defs/Ending"
+            },
+            "op": {
+              "const": "turn_ended",
+              "type": "string"
+            }
+          },
+          "required": [
+            "op",
+            "ending"
+          ],
+          "type": "object"
+        }
+      ]
+    },
+    "ThreadEvent": {
+      "properties": {
+        "change": {
+          "$ref": "#/$defs/ThreadChange"
+        },
+        "seq": {
+          "description": "Starts at 1 in every thread, without gaps. It is the read cursor.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "turn": {
+          "format": "uuid",
+          "type": "string"
+        }
+      },
+      "required": [
+        "seq",
+        "turn",
+        "change"
+      ],
+      "type": "object"
+    },
+    "ThreadEvents": {
+      "properties": {
+        "events": {
+          "items": {
+            "$ref": "#/$defs/ThreadEvent"
+          },
+          "type": "array"
+        },
+        "last": {
+          "description": "The number of the thread's last event. While the last one of `events`\nis lower, there is more to read now.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "thread": {
+          "format": "uuid",
+          "type": "string"
+        }
+      },
+      "required": [
+        "thread",
+        "last",
+        "events"
+      ],
+      "type": "object"
+    },
+    "ThreadInfo": {
+      "properties": {
+        "bytes": {
+          "description": "What it takes from the quota.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "created_at_ms": {
+          "format": "int64",
+          "type": "integer"
+        },
+        "cwd": {
+          "$ref": "#/$defs/GitPath"
+        },
+        "last": {
+          "description": "The number of its last event.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "phase": {
+          "description": "`idle` or `working`.",
+          "type": "string"
+        },
+        "reason": {
+          "description": "Why it is in that phase: how its last turn ended, for example.",
+          "type": "string"
+        },
+        "thread": {
+          "format": "uuid",
+          "type": "string"
+        },
+        "title": {
+          "description": "Empty until someone names it.",
+          "type": "string"
+        },
+        "workspace": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "thread",
+        "workspace",
+        "title",
+        "cwd",
+        "created_at_ms",
+        "phase",
+        "reason",
+        "last",
+        "bytes"
+      ],
+      "type": "object"
+    },
+    "ThreadPage": {
+      "properties": {
+        "next": {
+          "description": "Pass it as `before` to get older ones.",
+          "format": "uuid",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "storage": {
+          "$ref": "#/$defs/ThreadStorage"
+        },
+        "threads": {
+          "description": "Newest first.",
+          "items": {
+            "$ref": "#/$defs/ThreadInfo"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "threads",
+        "storage"
+      ],
+      "type": "object"
+    },
+    "ThreadStorage": {
+      "description": "What all the conversations of this user take together.",
+      "properties": {
+        "nearly_full": {
+          "description": "80 % or more. At 100 % no turn starts until something is deleted.",
+          "type": "boolean"
+        },
+        "quota": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "used": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "used",
+        "quota",
+        "nearly_full"
       ],
       "type": "object"
     }

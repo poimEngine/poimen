@@ -113,6 +113,8 @@ struct Shared {
     stops: Mutex<BTreeSet<SessionId>>,
     creates: Mutex<BTreeMap<String, Weak<Mutex<()>>>>,
     governor: Arc<dyn ResourceGovernor>,
+    /// Bytes that conversations can take. Read once, when the daemon starts.
+    threads_quota: u64,
     /// The network helper, when the link is on: peer-access changes and `mesh` requests reach it.
     netd: std::sync::OnceLock<Arc<crate::netd_client::Netd>>,
 }
@@ -205,6 +207,7 @@ fn serve_inner(
     let shared = Arc::new(Shared {
         patterns,
         key: Arc::clone(&owned.key),
+        threads_quota: control::threads_quota(cfg.owner_uid),
         cfg,
         identity_ready: Condvar::new(),
         result_ready: Condvar::new(),

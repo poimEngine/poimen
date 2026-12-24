@@ -470,6 +470,7 @@ fn watch_publishes_the_run_after_its_members_and_replay_is_silent() {
         kind: None,
         target: None,
         phase: None,
+        threads: false,
     };
     let mut reader = f.db.watch_reader(scope.clone()).unwrap();
     let Next::Watch(mut cursor) = reader.list(&scope, None).unwrap().next else {
