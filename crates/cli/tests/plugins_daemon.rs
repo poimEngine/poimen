@@ -77,8 +77,8 @@ fn notices(lab: &Lab) -> Vec<PluginNotice> {
     }
 }
 
-/// The pids of the plugin processes of this daemon.
-fn hosts(lab: &Lab) -> Vec<u32> {
+/// The pid and command line of each child process of this daemon.
+fn children(lab: &Lab) -> Vec<(u32, String)> {
     let out = Command::new("ps")
         .args(["-axo", "pid=,ppid=,args="])
         .output()
@@ -86,13 +86,33 @@ fn hosts(lab: &Lab) -> Vec<u32> {
     let text = String::from_utf8_lossy(&out.stdout).into_owned();
     let daemon = lab.child.id().to_string();
     text.lines()
-        .filter(|l| l.contains("plugin-host"))
         .filter_map(|l| {
             let mut words = l.split_whitespace();
             let pid = words.next()?.parse().ok()?;
-            (words.next()? == daemon).then_some(pid)
+            (words.next()? == daemon).then(|| (pid, l.to_owned()))
         })
         .collect()
+}
+
+/// The pids of the plugin processes of this daemon.
+fn hosts(lab: &Lab) -> Vec<u32> {
+    let all = children(lab).into_iter();
+    all.filter(|(_, args)| args.contains("plugin-host"))
+        .map(|(pid, _)| pid)
+        .collect()
+}
+
+/// The processes of session `s1` and what its terminal shows.
+fn screen(lab: &Lab) -> String {
+    let read = |args: &[&str]| {
+        let out = Lab::command(&lab.root).args(args).output().unwrap();
+        assert!(out.status.success(), "{out:?}");
+        String::from_utf8(out.stdout).unwrap()
+    };
+    let pids = read(&["inspect", "s1"]);
+    let pids: Vec<_> = pids.lines().filter(|l| l.contains("_pid")).collect();
+    assert_eq!(pids.len(), 2, "{pids:?}");
+    pids.join(" ") + &read(&["pane", "read", "w1:p1"])
 }
 
 fn shell(lab: &Lab, script: &str) {
@@ -207,24 +227,16 @@ fn changed_files_need_a_new_approval_and_revoking_removes_everything() {
 }
 
 #[test]
-fn a_looping_plugin_is_stopped_and_the_rest_goes_on() {
-    let lab = Lab::start();
+fn a_lua_failure_and_a_lost_daemon_keep_the_session_with_and_without_plugins() {
+    let mut lab = Lab::start();
     write(&lab.root, "aviso", AVISO);
     write(&lab.root, "bucle", LOOP);
     enable(&lab, "aviso").unwrap();
     enable(&lab, "bucle").unwrap();
     assert_eq!(hosts(&lab).len(), 2);
-    shell(&lab, "exec sleep 60");
-    let pid = || {
-        let out = Lab::command(&lab.root)
-            .args(["inspect", "s1"])
-            .output()
-            .unwrap();
-        let text = String::from_utf8(out.stdout).unwrap();
-        let line = text.lines().find(|l| l.starts_with("child_pid"));
-        line.unwrap().to_owned()
-    };
-    let before = pid();
+    shell(&lab, "echo ready; exec sleep 60");
+    until("no output", || screen(&lab).contains("ready"));
+    let before = screen(&lab);
     shell(&lab, "true");
     until("the loop was not stopped", || {
         row(&lab, "bucle").state() == "stopped"
@@ -233,9 +245,29 @@ fn a_looping_plugin_is_stopped_and_the_rest_goes_on() {
     assert!(error.contains("too long"), "{error}");
     until("the other one missed it", || notices(&lab).len() == 1);
     assert_eq!(hosts(&lab).len(), 1);
-    assert_eq!(pid(), before);
+    assert_eq!(screen(&lab), before);
     settle();
     assert_eq!(row(&lab, "bucle").state(), "stopped", "started by itself");
+
+    // The daemon dies too. No network process takes part in the recovery.
+    restart(&mut lab);
+    assert_eq!(screen(&lab), before);
+    assert!(
+        !children(&lab)
+            .iter()
+            .any(|(_, args)| args.contains("poimen-net"))
+    );
+
+    for id in ["aviso", "bucle"] {
+        let plugin = id.into();
+        rows(&lab, RequestBody::PluginDisable { plugin }).unwrap();
+    }
+    assert!(hosts(&lab).is_empty() && notices(&lab).is_empty());
+    restart(&mut lab);
+    assert_eq!(screen(&lab), before);
+    shell(&lab, "true");
+    settle();
+    assert!(hosts(&lab).is_empty() && notices(&lab).is_empty());
 }
 
 #[test]
