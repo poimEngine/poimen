@@ -147,6 +147,7 @@ fn renders_wireguard_machines_and_patterns_modals_at_80x24_and_140x40() {
         directory: Default::default(),
         agent_offset: None,
         tree_selected: 0,
+        remote_tree: Default::default(),
         collapsed_workspaces: BTreeSet::new(),
         collapsed_tabs: BTreeSet::new(),
         unseen_attention: BTreeSet::new(),
@@ -398,4 +399,58 @@ fn renders_wireguard_machines_and_patterns_modals_at_80x24_and_140x40() {
                 .any(|r| r.action == HitAction::RunPatternIndex(0))
         );
     }
+
+    // Other machines in the sidebar: one row per online machine, then the terminals it lets this
+    // one open, `[RO]` to watch and `[RW]` to type. Clicking a row activates it by position.
+    use poimen_protocol::terminal::{Access, Listed};
+    use poimen_tui::layout::{RemoteListing, RemoteMachine};
+    let listed = |target: &str, pane: &str, access| Listed {
+        target: target.into(),
+        workspace: "w1".into(),
+        tab: "w1:t1".into(),
+        pane: pane.into(),
+        access,
+    };
+    state.overlay = OverlayMode::None;
+    state.remote_tree.machines = vec![RemoteMachine {
+        id: "aaaa1111bbbb2222".into(),
+        via: Some("direct".into()),
+        rtt_ms: Some(25),
+        listing: RemoteListing::Ready(vec![
+            listed("s7", "w1:p1", Access::Observe),
+            listed("s8", "w1:p2", Access::Write),
+        ]),
+    }];
+    for (w, h, ascii) in [(80, 24, true), (140, 40, false)] {
+        state.ascii_only = ascii;
+        let (m, out) = render_metrics(&state, w, h);
+        assert!(out.contains("@aaaa1111 (2)"), "sidebar {w}x{h}:\n{out}");
+        assert!(out.contains("[RO] w1:p1 (s7)"), "sidebar {w}x{h}:\n{out}");
+        assert!(out.contains("[RW] w1:p2 (s8)"), "sidebar {w}x{h}:\n{out}");
+        // The local tree has one workspace, one tab and one pane: the machine is row 3.
+        let rows = state.tree_rows();
+        assert_eq!(rows.len(), 6, "{rows:?}");
+        for i in 3..6 {
+            assert!(
+                m.regions
+                    .iter()
+                    .any(|r| r.action == HitAction::ActivateTreeRow(i)),
+                "no hit region for row {i}"
+            );
+        }
+    }
+    // Folded, only the machine remains; a filter hides the remote rows altogether.
+    state
+        .remote_tree
+        .collapsed
+        .insert("aaaa1111bbbb2222".into());
+    assert_eq!(state.tree_rows().len(), 4);
+    state.remote_tree.collapsed.clear();
+    state.filter_input = "w".into();
+    assert!(
+        state
+            .tree_rows()
+            .iter()
+            .all(|r| !matches!(r, poimen_tui::workspace_tree::TreeRow::Machine { .. }))
+    );
 }

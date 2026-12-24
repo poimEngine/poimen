@@ -112,6 +112,7 @@ fn sample_overlay_state(overlay: OverlayMode, ascii_only: bool) -> ViewState {
         directory: Default::default(),
         agent_offset: None,
         tree_selected: 0,
+        remote_tree: Default::default(),
         collapsed_workspaces: BTreeSet::new(),
         collapsed_tabs: BTreeSet::new(),
         unseen_attention: BTreeSet::new(),
