@@ -296,3 +296,97 @@ fn a_broken_user_file_does_not_stop_a_revocation() {
     assert!(row.error.unwrap().contains("user file was not changed"));
     assert_eq!(fs::read_to_string(file).unwrap(), "not toml");
 }
+
+fn plugin(lab: &Lab, args: &[&str]) -> (bool, String) {
+    let out = Lab::command(&lab.root)
+        .arg("plugin")
+        .args(args)
+        .output()
+        .unwrap();
+    let text = [out.stdout, out.stderr].concat();
+    (out.status.success(), String::from_utf8(text).unwrap())
+}
+
+#[test]
+fn the_command_reviews_approves_reloads_and_revokes() {
+    let lab = Lab::start();
+    assert_eq!(plugin(&lab, &["list"]), (true, "no plugins\n".into()));
+    write(&lab.root, "aviso", AVISO);
+    let (ok, text) = plugin(&lab, &["check", "aviso"]);
+    assert!(ok && text.contains("sessions.read, ui.notify"), "{text}");
+    let fingerprint = row(&lab, "aviso").fingerprint.unwrap();
+    assert!(text.contains(&fingerprint), "{text}");
+
+    // Without a terminal to answer, nothing is approved.
+    let (ok, text) = plugin(&lab, &["enable", "aviso"]);
+    assert!(ok && text.contains("Nothing was approved") && text.contains(&fingerprint));
+    assert!(hosts(&lab).is_empty());
+    let (ok, text) = plugin(&lab, &["enable", "aviso", "--yes", "0000"]);
+    assert!(!ok && text.contains("review them again"), "{text}");
+    let (ok, text) = plugin(&lab, &["enable", "aviso", "--yes", &fingerprint]);
+    assert!(ok && text.contains("aviso  running  1.0.0"), "{text}");
+    assert_eq!(hosts(&lab).len(), 1);
+
+    let (ok, text) = plugin(&lab, &["list", "--json"]);
+    let rows: Vec<PluginInfo> = serde_json::from_str(&text).unwrap();
+    assert!(ok && rows == [row(&lab, "aviso")]);
+    write(&lab.root, "aviso", LOOP);
+    let (ok, text) = plugin(&lab, &["reload", "aviso"]);
+    assert!(!ok && text.contains("not approved"), "{text}");
+    let (_, text) = plugin(&lab, &["list"]);
+    assert!(text.contains("running-old"), "{text}");
+
+    assert!(plugin(&lab, &["disable", "aviso"]).0);
+    assert!(hosts(&lab).is_empty());
+    for bad in [
+        &["enable", "../x"][..],
+        &["disable", "../x"],
+        &["what"],
+        &[],
+    ] {
+        assert!(!plugin(&lab, bad).0, "{bad:?}");
+    }
+}
+
+#[test]
+fn safe_mode_starts_no_plugins_and_can_still_revoke() {
+    let mut lab = Lab::start();
+    write(&lab.root, "aviso", AVISO);
+    enable(&lab, "aviso").unwrap();
+    shell(&lab, "exec sleep 60");
+    let init = dir(&lab.root).join("init.lua");
+    fs::write(&init, "error('broken')").unwrap();
+    fs::set_permissions(&init, fs::Permissions::from_mode(0o600)).unwrap();
+    lab.child.kill().unwrap();
+    lab.child.wait().unwrap();
+    let (ok, text) = plugin(&lab, &["disable", "aviso"]);
+    assert!(!ok && text.contains("--safe-mode daemon"), "{text}");
+
+    let mut safe = Command::new(env!("CARGO_BIN_EXE_poimen"));
+    safe.env_clear()
+        .env("PATH", "/usr/bin:/bin")
+        .env("HOME", &lab.root)
+        .env("XDG_STATE_HOME", lab.root.join("state"))
+        .current_dir(&lab.root)
+        .arg("--safe-mode")
+        .arg("--runtime-dir")
+        .arg(lab.root.join("run"))
+        .arg("daemon")
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null());
+    lab.child = safe.spawn().unwrap();
+    until("the safe daemon did not start", || {
+        call(&lab, RequestBody::PluginList).is_ok()
+    });
+    settle();
+    assert!(hosts(&lab).is_empty());
+    // init.lua is not read, so the preference is known; and starting is refused.
+    assert_eq!(row(&lab, "aviso").state(), "stopped");
+    assert!(enable(&lab, "aviso").unwrap_err().contains("safe mode"));
+    let (ok, text) = plugin(&lab, &["disable", "aviso"]);
+    assert!(ok && !text.contains("warning"), "{text}");
+    assert_eq!(row(&lab, "aviso").state(), "off");
+    let out = Lab::command(&lab.root).arg("list").output().unwrap();
+    let text = String::from_utf8(out.stdout).unwrap();
+    assert!(text.contains("s1") && text.contains("running"), "{text}");
+}

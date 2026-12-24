@@ -8,9 +8,21 @@ use std::fs::{self, DirBuilder, OpenOptions};
 use std::io::{self, ErrorKind, Read, Write};
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 
 /// Configuration files are small; anything bigger is a mistake or an attack.
 pub(crate) const MAX_FILE_BYTES: u64 = 64 * 1024;
+
+static SAFE_MODE: AtomicBool = AtomicBool::new(false);
+
+/// For this process only: do not read `init.lua` and do not start plugins (`poimen --safe-mode`).
+pub fn enter_safe_mode() {
+    SAFE_MODE.store(true, Ordering::Relaxed);
+}
+
+pub fn safe_mode() -> bool {
+    SAFE_MODE.load(Ordering::Relaxed)
+}
 
 pub(crate) fn err(path: &Path, message: impl Into<String>) -> ConfigError {
     ConfigError {
@@ -172,6 +184,9 @@ pub(crate) fn read_user_files(
         Err(e) => return Err(err(&toml_file, e.to_string())),
     };
 
+    if safe_mode() {
+        return Ok((toml, None));
+    }
     let lua_file = user_lua_file(root);
     let lua = match fs::symlink_metadata(&lua_file) {
         Ok(m) => {

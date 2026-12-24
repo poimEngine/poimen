@@ -1,6 +1,6 @@
 # Plugin manifest, API 1
 
-Poimen validates local Lua plugins and runs, each in its own process, the ones that the operator approved. **The commands to approve them, `poimen plugin` and `:plugins`, are not there yet** (#178).
+Poimen validates local Lua plugins and runs, each in its own process, the ones that the operator approved. Use `poimen plugin` to review and approve them.
 
 A plugin is a directory next to the user's `config.toml`:
 
@@ -28,6 +28,21 @@ Every key is required and any other key is rejected.
 | `permissions` | a list, possibly empty, of `sessions.read` and `ui.notify`, without repeats |
 
 `plugins/`, the plugin directory and both files follow the rules of [file safety](resolution.md#file-safety): real directories and regular files, no symbolic links, owned by the current user, not writable by group or others, at most 64 KiB per file. `main.lua` must be UTF-8 source, not compiled code. Its syntax is not checked here.
+
+## Commands
+
+| Command | What it does |
+| --- | --- |
+| `poimen plugin check ID` | Validates the files and prints the permissions and the fingerprint. It runs nothing and needs no daemon |
+| `poimen plugin list [--json]` | Shows every plugin with its state, permissions and last error |
+| `poimen plugin enable ID` | Shows what the plugin may do and asks before approving and starting it |
+| `poimen plugin enable ID --yes FINGERPRINT` | The same without a question, for scripts. It only approves that version |
+| `poimen plugin reload ID` | Runs the files as they are now, if they are approved |
+| `poimen plugin disable ID` | Stops the plugin and withdraws its approval |
+
+The states are `off`, `needs-approval`, `running`, `running-old` (the files changed and the approved version is still running), `stopped` (see its error) and `invalid`.
+
+**Safe mode:** `poimen --safe-mode COMMAND` does not read `init.lua` and starts no plugins, for that command only. If a plugin or `init.lua` causes trouble, stop the daemon, start it with `poimen --safe-mode daemon`, and use `poimen plugin disable ID`. The sessions go on. `poimen --safe-mode tui` also starts the daemon in this mode, but does not change one that is already running.
 
 ## Turning a plugin on
 
