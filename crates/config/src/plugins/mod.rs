@@ -41,6 +41,15 @@ impl Permission {
     }
 }
 
+/// What a permission lets a plugin do, in words for the person who approves it.
+pub fn explain(permission: &str) -> &'static str {
+    match Permission::parse(permission) {
+        Some(Permission::SessionsRead) => "know when a session ends (not what it shows or runs)",
+        Some(Permission::UiNotify) => "show you one short notice per event",
+        None => "use a permission that this version does not know",
+    }
+}
+
 /// A plugin whose files passed validation. It says nothing about approval.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Plugin {

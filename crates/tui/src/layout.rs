@@ -38,6 +38,8 @@ pub enum OverlayMode {
     Changes,
     Tasks,
     Machines,
+    /// Local Lua plugins (`:plugins`).
+    Plugins,
     Patterns,
     Catalog,
     Work,
@@ -178,6 +180,8 @@ pub struct ViewState {
     pub pending: Vec<poimen_protocol::PendingJoinInfo>,
     /// The code of the request the user is being asked to approve (`a`, then `y`).
     pub pending_confirm: Option<String>,
+    /// Local plugins for `OverlayMode::Plugins`.
+    pub plugins: crate::plugins::View,
     /// The terminal on another machine being shown, if any.
     pub remote: RemoteView,
     /// Built-in + custom multi-role Patterns for `OverlayMode::Patterns` (`11 §8`).
@@ -199,6 +203,7 @@ const HELP_ROWS: &[&str] = &[
     "  Space m        Hosts (:hosts): WireGuard machines + the poimen network",
     "  In Hosts       a then y approve the first machine waiting to join | d deny it",
     "  :remote ID SESSION [write]   Terminal on another machine (ID: start of its id; Ctrl-\\ leaves)",
+    "  :plugins       Local Lua plugins: e approve | r reload | d stop",
     "  Space p        Multi-Role Patterns (:patterns / :pattern run <name> [task])",
     "  :work [workspace] | :work submit FILE REV GOAL  Follow runs and answer",
     "  :catalog list | show KIND NAME | import | copy | assign | export",
@@ -239,6 +244,7 @@ impl ViewState {
             OverlayMode::Remote => 0,
             OverlayMode::Catalog => self.catalog_lines.len(),
             OverlayMode::Machines => self.machine_rows.len(),
+            OverlayMode::Plugins => self.plugins.rows.len(),
             OverlayMode::Help => HELP_ROWS.len(),
             OverlayMode::None => 0,
         }
@@ -1787,6 +1793,10 @@ fn render_modal_overlay(
             " Remote Machines / WireGuard ({}) — Enter/click [Attach] | Esc close ",
             state.machine_rows.len()
         ),
+        OverlayMode::Plugins => format!(
+            " Plugins ({}) | e enable | r reload | d disable | Esc close ",
+            state.plugins.rows.len()
+        ),
         OverlayMode::Patterns => format!(
             " Multi-Role Patterns ({}) — Enter/click [Run] | Esc close ",
             state.pattern_rows.len()
@@ -2049,6 +2059,21 @@ fn render_modal_overlay(
             return;
         }
         OverlayMode::Work | OverlayMode::Remote => unreachable!(),
+        OverlayMode::Plugins => {
+            let (text, selected) = state.plugins.lines(
+                state.overlay_selected,
+                body_area.width as usize,
+                body_area.height as usize,
+            );
+            for (i, row) in text.into_iter().enumerate() {
+                let st = if i == selected && !state.plugins.rows.is_empty() {
+                    Style::default().add_modifier(Modifier::BOLD | Modifier::REVERSED)
+                } else {
+                    Style::default()
+                };
+                lines.push(Line::from(Span::styled(row, st)));
+            }
+        }
         OverlayMode::Catalog => {
             for (_, _, row) in visible_rows(
                 &state.catalog_lines,

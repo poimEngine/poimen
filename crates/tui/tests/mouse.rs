@@ -112,6 +112,7 @@ fn split_state() -> (ViewState, SessionId, SessionId) {
         fleet: Default::default(),
         pending: Vec::new(),
         pending_confirm: None,
+        plugins: Default::default(),
         remote: Default::default(),
         machine_rows: Vec::new(),
         work: Default::default(),

@@ -49,6 +49,7 @@ pub enum Action {
     OpenChangesOverlay,
     OpenTasksOverlay,
     OpenMachinesOverlay,
+    OpenPluginsOverlay,
     OpenPatternsOverlay,
     OpenHelpOverlay,
     StopSession,

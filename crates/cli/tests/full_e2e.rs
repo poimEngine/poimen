@@ -2385,3 +2385,86 @@ fn work_survives_detach_and_answers_on_an_80_column_terminal() {
     drop(daemon);
     fs::remove_dir_all(root).unwrap();
 }
+
+#[test]
+fn a_plugin_is_approved_in_an_80_column_terminal_and_its_notice_is_shown() {
+    let root = temp_dir("plugins-tui");
+    let runtime = root.join("run");
+    let path = "/usr/bin:/bin";
+    fs::create_dir_all(&runtime).unwrap();
+    let manifest = "id = \"aviso\"\nversion = \"1.0.0\"\napi = 1\nentry = \"main.lua\"\n\
+                    permissions = [\"sessions.read\", \"ui.notify\"]\n";
+    let code = include_str!("../../../tests/fixtures/plugins/aviso/main.lua");
+    write_private(&root.join("poimen/plugins/aviso/plugin.toml"), manifest);
+    write_private(&root.join("poimen/plugins/aviso/main.lua"), code);
+    // This daemon must read this configuration, not that of whoever runs the tests.
+    let child = Command::new(BIN)
+        .args(["--runtime-dir", &runtime.display().to_string(), "daemon"])
+        .env_clear()
+        .env("PATH", path)
+        .env("HOME", &root)
+        .env("XDG_CONFIG_HOME", &root)
+        .env("XDG_STATE_HOME", root.join("state"))
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let daemon = DaemonGuard {
+        child,
+        runtime: runtime.clone(),
+    };
+    let end = Instant::now() + Duration::from_secs(5);
+    while UnixStream::connect(runtime.join("daemon.sock")).is_err() {
+        assert!(Instant::now() < end, "the daemon did not start");
+        thread::sleep(Duration::from_millis(20));
+    }
+    let cli = |args: &[&str]| {
+        let out = run_poimen(&runtime, &root, &root, path, args);
+        assert!(out.status.success(), "{args:?} {out:?}");
+        String::from_utf8(out.stdout).unwrap()
+    };
+    cli(&["workspace", "new"]);
+    let shell = ["start", "--workspace", "w1", "--", "/bin/sh", "-c"];
+    cli(&[&shell[..], &["exec sleep 60"]].concat());
+
+    let (mut tui, rx, mut writer) = ascii_tui(&root, &runtime, path);
+    let mut screen = MiniVtScreen::new(24, 80);
+    let mut send = |keys: &[u8]| {
+        writer.write_all(keys).unwrap();
+        writer.flush().unwrap();
+    };
+    wait_screen_contains(&rx, &mut screen, "Ctrl-b:");
+    send(b"\x1c:plugins\r");
+    wait_screen_contains(&rx, &mut screen, "Plugins (1)");
+    wait_screen_contains(&rx, &mut screen, "sessions.read,ui.notify");
+    send(b"y"); // nothing was asked yet
+    send(b"e");
+    wait_screen_contains(&rx, &mut screen, "Approve this version and start it?");
+    assert!(screen.text().contains("know when a session ends"));
+    assert!(cli(&["plugin", "list"]).contains("aviso  off"));
+    send(b"y");
+    wait_screen_contains(&rx, &mut screen, "aviso: approved");
+    assert!(cli(&["plugin", "list"]).contains("aviso  running"));
+    send(b"\x1b");
+
+    cli(&[&shell[..], &["exit 0"]].concat());
+    wait_screen_contains(&rx, &mut screen, "[aviso s2] ");
+
+    send(b"\x1c:plugins\r");
+    wait_screen_contains(&rx, &mut screen, "Plugins (1)");
+    send(b"d");
+    wait_screen_contains(&rx, &mut screen, "aviso: stopped, not approved");
+    assert!(cli(&["plugin", "list"]).contains("aviso  off"));
+    send(b"\x1b");
+    thread::sleep(Duration::from_millis(200));
+    send(b"\x02d");
+    let end = Instant::now() + Duration::from_secs(5);
+    while tui.try_wait().unwrap().is_none() {
+        assert!(Instant::now() < end, "the TUI did not leave");
+        thread::sleep(Duration::from_millis(20));
+    }
+    cli(&["stop", "s1"]);
+    drop(daemon);
+    fs::remove_dir_all(root).unwrap();
+}

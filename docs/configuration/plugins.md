@@ -44,6 +44,19 @@ The states are `off`, `needs-approval`, `running`, `running-old` (the files chan
 
 **Safe mode:** `poimen --safe-mode COMMAND` does not read `init.lua` and starts no plugins, for that command only. If a plugin or `init.lua` causes trouble, stop the daemon, start it with `poimen --safe-mode daemon`, and use `poimen plugin disable ID`. The sessions go on. `poimen --safe-mode tui` also starts the daemon in this mode, but does not change one that is already running.
 
+## In the TUI
+
+`:plugins` lists the same plugins, with their state, permissions, SHA-256 fingerprint and last error. Move with `j` and `k`.
+
+| Key | What it does |
+| --- | --- |
+| `e` or `Enter` | Shows what the plugin may do and asks. `y` approves and starts it, `n` cancels |
+| `r` | Reloads the plugin |
+| `d` | Stops the plugin and withdraws its approval |
+| `Esc` | Closes the list |
+
+A notice appears in the status line as `[plugin session] text`, for example `[aviso s2] ...`. The TUI shows only the notices that arrive while it is open. If several arrive together, it shows the last one and how many more there were.
+
 ## Turning a plugin on
 
 ```toml
