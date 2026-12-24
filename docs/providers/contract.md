@@ -70,6 +70,10 @@ depend on a particular agent. It cannot run in a terminal.
   a cancellation of the user. Every other reason, an error, or the end of the
   process fails the turn. If the user had already asked for the end, the end of
   the process cancels it.
+* **Corrections.** Not part of version 1. An agent offers the extension with
+  `_meta.steering.supported` in its answer to `initialize`, and gets the text as
+  `_session/steering`. Poimen always asks it not to start a turn of its own. An
+  answer that says it did is a fault.
 * **Process.** One agent serves a thread, turn after turn, and counts for
   admission like any session. After a fault it is stopped before the thread takes
   another turn. It has 60 seconds to get ready. If the daemon restarts, the

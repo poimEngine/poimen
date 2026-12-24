@@ -25,8 +25,10 @@ pub(in crate::server) fn threads_quota(uid: u32) -> u64 {
     u64::from(config.threads.quota_mib) << 20
 }
 
-fn info(record: ThreadRecord) -> ThreadInfo {
+/// Without the lock of the store.
+fn info(shared: &Shared, record: ThreadRecord) -> ThreadInfo {
     ThreadInfo {
+        steering: conversation::steering(shared, record.resource.uid),
         thread: record.resource.uid,
         workspace: record.resource.workspace,
         title: record.title,
@@ -75,14 +77,14 @@ impl Session<'_> {
         drop(store);
         self.shared.control.signal();
         Ok(Reply::Thread {
-            thread: info(thread),
+            thread: info(self.shared, thread),
         })
     }
 
     pub(super) fn thread_get(&self, thread: Uuid) -> Outcome<Reply> {
         let thread = self.threads()?.thread(thread).map_err(|e| e.code())?;
         Ok(Reply::Thread {
-            thread: info(thread),
+            thread: info(self.shared, thread),
         })
     }
 
@@ -110,7 +112,7 @@ impl Session<'_> {
         // Folders can be long, so a page may hold fewer than its maximum.
         let mut room = 60 * 1024usize;
         for row in rows {
-            let row = info(row);
+            let row = info(self.shared, row);
             let size = serde_json::to_vec(&row).map_err(|_| "internal")?.len() + 1;
             if page.threads.len() == PAGE || size > room {
                 page.next = page.threads.last().map(|t| t.thread);
@@ -203,6 +205,20 @@ impl Session<'_> {
         self.thread_operator()?;
         check(deadline)?;
         let message = conversation::interrupt(self.shared, thread, turn)?;
+        Ok(Reply::ThreadMessage { message })
+    }
+
+    pub(super) fn thread_steer(
+        &self,
+        deadline: u64,
+        thread: Uuid,
+        turn: Uuid,
+        request: Uuid,
+        text: &str,
+    ) -> Outcome<Reply> {
+        self.thread_operator()?;
+        check(deadline)?;
+        let message = conversation::steer(self.shared, thread, turn, request, text)?;
         Ok(Reply::ThreadMessage { message })
     }
 

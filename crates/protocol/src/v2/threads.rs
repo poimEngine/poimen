@@ -36,6 +36,9 @@ pub struct ThreadInfo {
     /// An agent process is open. The thread cannot be deleted until it closes.
     #[serde(default)]
     pub agent: bool,
+    /// The open agent takes corrections during a turn.
+    #[serde(default)]
+    pub steering: bool,
 }
 
 /// Longest message, as JSON.
@@ -49,7 +52,8 @@ pub struct SentMessage {
     /// Its `request_id`, and the UID of its turn once it starts.
     pub message: Uuid,
     /// `queued`, `removed`, or the phase of its turn: `working`,
-    /// `cancel_pending`, `done`, `failed` or `cancelled`.
+    /// `cancel_pending`, `done`, `failed` or `cancelled`. A correction is
+    /// `delivering`, `delivered`, `failed` or `cancelled`.
     pub state: String,
     /// Changes with each edit. Pass it to edit the message.
     pub version: u64,

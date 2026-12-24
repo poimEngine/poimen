@@ -1579,7 +1579,7 @@
           "type": "string"
         },
         "state": {
-          "description": "`queued`, `removed`, or the phase of its turn: `working`,\n`cancel_pending`, `done`, `failed` or `cancelled`.",
+          "description": "`queued`, `removed`, or the phase of its turn: `working`,\n`cancel_pending`, `done`, `failed` or `cancelled`. A correction is\n`delivering`, `delivered`, `failed` or `cancelled`.",
           "type": "string"
         },
         "thread": {
@@ -1853,6 +1853,11 @@
         "reason": {
           "description": "Why it is in that phase: how its last turn ended, for example.",
           "type": "string"
+        },
+        "steering": {
+          "default": false,
+          "description": "The open agent takes corrections during a turn.",
+          "type": "boolean"
         },
         "thread": {
           "format": "uuid",

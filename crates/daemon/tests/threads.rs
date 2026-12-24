@@ -562,6 +562,9 @@ fn a_queue_is_edited_only_by_who_saw_it_and_survives_a_restart() {
     let mut store = dir.open();
     assert_eq!(waiting(&store, thread), ["SECRETnew", "SECRET2", "SECRET3"]);
     finish(&mut store, attempt, 1, Ending::Done);
+    // Whoever comes before the next one starts does not overtake it.
+    let hasty = Uuid::now_v7();
+    assert!(!send(&mut store, thread, hasty, "SECRET4").unwrap().1);
     let next = store.next_message(&me(), thread, QUOTA).unwrap();
     assert_eq!(next.as_deref(), Some("SECRETnew"));
     assert!(store.next_message(&me(), thread, QUOTA).unwrap().is_none());

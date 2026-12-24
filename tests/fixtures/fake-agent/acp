@@ -9,7 +9,7 @@ import time
 SECRET = "sk-synthetic-0123456789abcdef"
 SESSION = "fake-session"
 scenario = sys.argv[1] if len(sys.argv) > 1 else "complete"
-if scenario == "stubborn":
+if scenario.startswith("stubborn"):
     signal.signal(signal.SIGTERM, signal.SIG_IGN)
     signal.signal(signal.SIGHUP, signal.SIG_IGN)
 
@@ -88,6 +88,25 @@ def turn():
         say("working")
         while True:
             receive()
+    elif scenario == "steer":
+        say("working")
+        while True:
+            order = receive()
+            if order.get("method") == "session/cancel":
+                return "cancelled"
+            assert order["method"] == "_session/steering", order
+            assert order["params"]["_meta"] == {"steering": {"idleBehavior": "promptRequired"}}
+            text = order["params"]["prompt"][0]["text"]
+            if text == "refuse":
+                send(id=order["id"], error={"code": -32000, "message": SECRET})
+            elif text == "late":
+                # The turn ends first.
+                send(id=prompt["id"], result={"stopReason": "end_turn"})
+                send(id=order["id"], result={"outcome": "promptRequired"})
+                return None
+            elif text != "silent":
+                send(id=order["id"], result={"outcome": "injected"})
+                say(f"<{text}>")
     elif scenario == "steps":
         # Goes on when the test creates a file with the name of the message.
         text = prompt["params"]["prompt"][0]["text"]
@@ -119,7 +138,9 @@ while True:
             time.sleep(0.01)
         assert not any(prompt["params"]["clientCapabilities"].values()), prompt
         version = 2 if scenario == "version" else 1
-        send(id=prompt["id"], result={"protocolVersion": version, "agentCapabilities": {}})
+        meta = {"_meta": {"steering": {"supported": True}}} if scenario == "steer" else {}
+        result = {"protocolVersion": version, "agentCapabilities": {}, **meta}
+        send(id=prompt["id"], result=result)
     elif method == "session/new":
         result = {"sessionId": SESSION}
         if scenario != "no_modes":

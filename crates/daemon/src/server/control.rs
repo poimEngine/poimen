@@ -1192,6 +1192,12 @@ impl Session<'_> {
                 self.thread_interrupt(deadline, thread, turn)
             }
             Operation::ThreadClose { thread } => self.thread_close(deadline, thread),
+            Operation::ThreadSteer {
+                thread,
+                turn,
+                request_id,
+                text,
+            } => self.thread_steer(deadline, thread, turn, request_id, &text),
             Operation::ResolvePane { pane } => {
                 let target = pane.parse::<PaneId>().map_err(|_| "invalid_request")?;
                 self.authorize(&target.workspace().to_string())?;
@@ -1250,6 +1256,8 @@ fn reason(code: &str) -> &str {
         "vendor_required" => "the first message of a conversation has to name its vendor",
         "unknown_vendor" => "no enabled vendor with this name in your configuration",
         "not_structured" => "this vendor has no `acp_mode`, so it only runs in a terminal",
+        "steering_unsupported" => "this agent takes no corrections, so nothing was sent or queued",
+        "not_ready" => "the agent is still starting, so nothing was sent or queued",
         "invalid_config" => "your configuration cannot be read, run `poimen config check`",
         "message_too_large" => "a message takes up to 60 KiB as JSON",
         "queue_full" => "this conversation already has 50 messages waiting",
