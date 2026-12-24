@@ -479,6 +479,230 @@ mod network {
         let _ = fs::remove_dir_all(&b);
     }
 
+    /// A real shell on machine A, watched and typed into from machine B over iroh, through both
+    /// daemons and both network helpers; then A takes the access back and B's terminal ends.
+    #[test]
+    fn a_terminal_on_another_machine_can_be_watched_typed_into_and_taken_back() {
+        use std::io::{Read, Write};
+        use std::sync::{Arc, Mutex};
+        let (a, b) = (sandbox("term-a"), sandbox("term-b"));
+        enable_mesh(&a);
+        enable_mesh(&b);
+        let (_da, _db) = (start(&a), start(&b));
+        let (a_id, b_id) = (
+            out(&run(&a, &["id"])).trim().to_string(),
+            out(&run(&b, &["id"])).trim().to_string(),
+        );
+        assert!(
+            a_id.len() == 64 && b_id.len() == 64,
+            "ids: {a_id:?} {b_id:?}"
+        );
+        assert!(run(&a, &["create", "net-1"]).status.success());
+        let line = out(&run(&a, &["invite", &b_id])).trim().to_string();
+        let joined = run(&b, &["join", &line, "--wait", "20"]);
+        assert!(joined.status.success(), "{}", err(&joined));
+
+        // A real shell on A.
+        let started = cmd(&a)
+            .args(["--runtime-dir", &a.join("run").display().to_string()])
+            .args(["start", "--", "cat"])
+            .output()
+            .unwrap();
+        assert!(started.status.success(), "{}", err(&started));
+        let session = format!("{}{}", out(&started), err(&started));
+        let session = session
+            .split_whitespace()
+            .find(|w| {
+                w.trim_matches(|c: char| !c.is_alphanumeric())
+                    .starts_with('s')
+                    && w.len() < 8
+            })
+            .map(|w| w.trim_matches(|c: char| !c.is_alphanumeric()).to_string())
+            .unwrap_or_else(|| "s1".into());
+
+        let watch = |extra: &[&str]| {
+            cmd(&b)
+                .args(["--runtime-dir", &b.join("run").display().to_string()])
+                .args(["mesh", "terminal", &a_id, &session])
+                .args(extra)
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+                .unwrap()
+        };
+
+        // No access yet: A does not even admit the connection beyond the network, and says no.
+        let none = watch(&["--write"]);
+        let denied = none.wait_with_output().unwrap();
+        assert!(
+            !denied.status.success(),
+            "a machine without access got a terminal"
+        );
+
+        // Watching only: asking to type is refused in words.
+        assert!(
+            run(&a, &["terminals", &b_id, "w1", "observe"])
+                .status
+                .success()
+        );
+        let readonly = watch(&["--write"]).wait_with_output().unwrap();
+        assert!(!readonly.status.success());
+        assert!(
+            err(&readonly).contains("only lets you watch"),
+            "{}",
+            err(&readonly)
+        );
+
+        // Typing granted: what B types reaches the terminal and comes back.
+        assert!(
+            run(&a, &["terminals", &b_id, "w1", "write"])
+                .status
+                .success()
+        );
+        let mut term = watch(&["--write"]);
+        let mut stdin = term.stdin.take().unwrap();
+        stdin.write_all(b"hello-from-b\n").unwrap();
+        let mut stdout = term.stdout.take().unwrap();
+        let seen = Arc::new(Mutex::new(String::new()));
+        let sink = seen.clone();
+        thread::spawn(move || {
+            let mut buf = [0u8; 1024];
+            while let Ok(n) = stdout.read(&mut buf) {
+                if n == 0 {
+                    break;
+                }
+                sink.lock()
+                    .unwrap()
+                    .push_str(&String::from_utf8_lossy(&buf[..n]));
+            }
+        });
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while !seen.lock().unwrap().contains("hello-from-b") {
+            assert!(
+                Instant::now() < deadline,
+                "nothing came back: {:?}",
+                seen.lock().unwrap()
+            );
+            thread::sleep(Duration::from_millis(100));
+        }
+
+        // A takes the access back: B's terminal ends on its own and says why.
+        assert!(run(&a, &["terminals", &b_id, "w1", "off"]).status.success());
+        let end = Instant::now() + Duration::from_secs(20);
+        let status = loop {
+            if let Some(status) = term.try_wait().unwrap() {
+                break status;
+            }
+            assert!(Instant::now() < end, "the terminal survived the revocation");
+            thread::sleep(Duration::from_millis(100));
+        };
+        let _ = status;
+        let mut said = String::new();
+        let _ = term.stderr.take().unwrap().read_to_string(&mut said);
+        assert!(said.contains("took your access"), "{said}");
+        drop(stdin);
+        let _ = fs::remove_dir_all(&a);
+        let _ = fs::remove_dir_all(&b);
+    }
+
+    /// The code the TUI runs for `:remote`, against two real daemons and a real shell: the typed
+    /// keys come back drawn on the emulated screen, and taking access back ends it in words.
+    #[test]
+    fn the_tui_side_of_a_remote_terminal_draws_the_other_machines_screen() {
+        use poimen_protocol::{Request, RequestBody, Response, ResponseBody};
+        let (a, b) = (sandbox("tui-a"), sandbox("tui-b"));
+        enable_mesh(&a);
+        enable_mesh(&b);
+        let (_da, _db) = (start(&a), start(&b));
+        let (a_id, b_id) = (
+            out(&run(&a, &["id"])).trim().to_string(),
+            out(&run(&b, &["id"])).trim().to_string(),
+        );
+        assert!(
+            a_id.len() == 64 && b_id.len() == 64,
+            "ids: {a_id:?} {b_id:?}"
+        );
+        assert!(run(&a, &["create", "net-1"]).status.success());
+        let line = out(&run(&a, &["invite", &b_id])).trim().to_string();
+        assert!(run(&b, &["join", &line, "--wait", "20"]).status.success());
+        let started = cmd(&a)
+            .args(["--runtime-dir", &a.join("run").display().to_string()])
+            .args(["start", "--", "cat"])
+            .output()
+            .unwrap();
+        assert!(started.status.success(), "{}", err(&started));
+        assert!(
+            run(&a, &["terminals", &b_id, "w1", "write"])
+                .status
+                .success()
+        );
+
+        // What the TUI does first: ask its daemon for a ticket.
+        let mut daemon =
+            std::os::unix::net::UnixStream::connect(poimen_daemon::socket_path(&b.join("run")))
+                .unwrap();
+        let mut id = 0u64;
+        let mut call = |body: RequestBody| {
+            id += 1;
+            poimen_local::write_request(&mut daemon, &Request { id, body }).unwrap();
+            poimen_protocol::read_frame::<_, Response>(&mut daemon)
+                .unwrap()
+                .body
+        };
+        assert!(matches!(
+            call(RequestBody::Hello { versions: vec![1] }),
+            ResponseBody::HelloOk { .. }
+        ));
+        let ResponseBody::TerminalTicket { path, ticket } =
+            call(RequestBody::TerminalTicket { peer: a_id.clone() })
+        else {
+            panic!("no ticket");
+        };
+
+        let pending = poimen_tui::remote::start(path, ticket, a_id, "s1".into(), true, 60, 10);
+        let mut term = pending
+            .recv_timeout(Duration::from_secs(30))
+            .expect("no answer")
+            .expect("could not open");
+        assert!(term.writable());
+        term.input(b"typed-in-the-tui\n");
+        let deadline = Instant::now() + Duration::from_secs(30);
+        let drawn = loop {
+            if let Some(screen) = term.take_screen() {
+                let text: String = screen
+                    .lines
+                    .iter()
+                    .flat_map(|l| l.runs.iter().map(|r| r.text.as_str()))
+                    .collect::<Vec<_>>()
+                    .join("|");
+                if text.contains("typed-in-the-tui") {
+                    break text;
+                }
+            }
+            assert!(Instant::now() < deadline, "nothing was drawn");
+            thread::sleep(Duration::from_millis(50));
+        };
+        assert!(drawn.contains("typed-in-the-tui"));
+        assert!(term.ended().is_none());
+
+        assert!(run(&a, &["terminals", &b_id, "w1", "off"]).status.success());
+        let deadline = Instant::now() + Duration::from_secs(20);
+        let why = loop {
+            if let Some(why) = term.ended() {
+                break why;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "the terminal survived the revocation"
+            );
+            thread::sleep(Duration::from_millis(50));
+        };
+        assert!(why.contains("took your access"), "{why}");
+        let _ = fs::remove_dir_all(&a);
+        let _ = fs::remove_dir_all(&b);
+    }
+
     #[test]
     fn two_machines_form_a_network_from_the_command_line() {
         let (a, b) = (sandbox("net-a"), sandbox("net-b"));

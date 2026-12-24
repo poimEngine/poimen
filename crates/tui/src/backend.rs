@@ -597,6 +597,51 @@ fn answer_and_refresh(daemon: &mut DaemonConn, state: &mut ViewState, code: &str
     state.pending_confirm = None;
 }
 
+/// Start opening `session` on the machine whose id starts with `machine` (it must name exactly
+/// one machine of the network). Returns the modal's title and where the result will arrive.
+fn open_remote(
+    daemon: &mut DaemonConn,
+    machine: &str,
+    session: &str,
+    write: bool,
+) -> Result<
+    (
+        String,
+        mpsc::Receiver<Result<crate::remote::RemoteTerm, String>>,
+    ),
+    String,
+> {
+    if machine.len() < 4 {
+        return Err("give at least 4 characters of the machine id (see the Hosts modal)".into());
+    }
+    let fleet = load_fleet(daemon);
+    let mut found = fleet.rows.iter().filter(|r| r.id.starts_with(machine));
+    let (Some(row), None) = (found.next(), found.next()) else {
+        return Err(format!(
+            "{machine} does not name exactly one machine of the network"
+        ));
+    };
+    let peer = row.id.clone();
+    let (door, ticket) = match daemon.call(RequestBody::TerminalTicket { peer: peer.clone() }) {
+        Ok(ResponseBody::TerminalTicket { path, ticket }) => (path, ticket),
+        Ok(ResponseBody::Error { message, .. }) => return Err(message),
+        Ok(other) => return Err(format!("unexpected reply: {other:?}")),
+        Err(e) => return Err(e),
+    };
+    let (w, h) = crossterm::terminal::size().unwrap_or((80, 24));
+    let (cols, rows) = crate::layout::remote_fit(w, h);
+    let title = format!(
+        "{} {} {} - Ctrl-\\ leaves",
+        &peer[..12.min(peer.len())],
+        session,
+        if write { "[WRITE]" } else { "[WATCH]" }
+    );
+    Ok((
+        title,
+        crate::remote::start(door, ticket, peer, session.to_string(), write, cols, rows),
+    ))
+}
+
 fn load_waits(daemon: &mut DaemonConn, sessions: &[SessionSummary]) -> Vec<WaitInfo> {
     let workspaces: BTreeSet<WorkspaceId> = sessions.iter().filter_map(|s| s.workspace).collect();
     let mut all = Vec::new();
@@ -999,6 +1044,7 @@ pub fn run_tui(runtime_dir: &Path, poimen_exe: &Path, ascii_only: bool) -> Resul
         fleet: Default::default(),
         pending: Vec::new(),
         pending_confirm: None,
+        remote: Default::default(),
         machine_rows: Vec::new(),
         work: Default::default(),
         catalog_lines: Vec::new(),
@@ -1016,6 +1062,9 @@ pub fn run_tui(runtime_dir: &Path, poimen_exe: &Path, ascii_only: bool) -> Resul
     let mut guard = TerminalGuard::enter(initial_cfg.tui.mouse)?;
 
     let mut work: Option<crate::work::Console> = None;
+    let mut remote_term: Option<crate::remote::RemoteTerm> = None;
+    let mut remote_pending: Option<mpsc::Receiver<Result<crate::remote::RemoteTerm, String>>> =
+        None;
     let mut needs_draw = true;
     let mut committing: Option<Receiver<Result<String, String>>> = None;
     let mut last_refresh = Instant::now() - Duration::from_secs(1);
@@ -1256,6 +1305,46 @@ pub fn run_tui(runtime_dir: &Path, poimen_exe: &Path, ascii_only: bool) -> Resul
         } else if let Some(console) = &mut work {
             needs_draw |= console.tick(&mut state.work, &mut state.overlay_selected);
         }
+        if state.overlay != OverlayMode::Remote {
+            // Leaving the modal leaves the terminal (it keeps running on its machine).
+            remote_term = None;
+            remote_pending = None;
+        } else {
+            if let Some(rx) = &remote_pending {
+                match rx.try_recv() {
+                    Ok(Ok(term)) => {
+                        state.remote.writable = term.writable();
+                        state.remote.note.clear();
+                        remote_term = Some(term);
+                        remote_pending = None;
+                        needs_draw = true;
+                    }
+                    Ok(Err(e)) => {
+                        state.remote.note = e;
+                        remote_pending = None;
+                        needs_draw = true;
+                    }
+                    Err(mpsc::TryRecvError::Empty) => {}
+                    Err(mpsc::TryRecvError::Disconnected) => remote_pending = None,
+                }
+            }
+            if let Some(term) = &mut remote_term {
+                if let Ok((w, h)) = crossterm::terminal::size() {
+                    let (cols, rows) = crate::layout::remote_fit(w, h);
+                    term.fit(cols, rows);
+                }
+                if let Some(screen) = term.take_screen() {
+                    state.remote.screen = Some(screen);
+                    needs_draw = true;
+                }
+                if let Some(why) = term.ended()
+                    && !state.remote.note.starts_with(&why)
+                {
+                    state.remote.note = format!("{why} - Ctrl-\\ to leave");
+                    needs_draw = true;
+                }
+            }
+        }
         state.focus = router.focus;
         state.prefix_armed = router.prefix_armed;
         state.leader_seq = router.leader_seq.clone();
@@ -1309,6 +1398,21 @@ pub fn run_tui(runtime_dir: &Path, poimen_exe: &Path, ascii_only: bool) -> Resul
                         }) {
                             state.overlay = OverlayMode::None;
                             router.focus = FocusMode::Pty;
+                        }
+                        None
+                    } else if state.overlay == OverlayMode::Remote {
+                        needs_draw = true;
+                        // Ctrl-\ (or Esc, while it is still connecting) leaves; everything else goes
+                        // to the other machine's terminal, which owns the keyboard like any pane.
+                        let ctrl = key.modifiers.contains(event::KeyModifiers::CONTROL);
+                        let leave = ctrl
+                            && matches!(key.code, KeyCode::Char('\\') | KeyCode::Char('4'))
+                            || (remote_term.is_none() && key.code == KeyCode::Esc);
+                        if leave {
+                            state.overlay = OverlayMode::None;
+                            router.focus = FocusMode::Pty;
+                        } else if let Some(term) = remote_term.as_mut() {
+                            term.input(&crate::focus::encode_key_event(key));
                         }
                         None
                     } else if state.overlay != OverlayMode::None {
@@ -2054,6 +2158,27 @@ pub fn run_tui(runtime_dir: &Path, poimen_exe: &Path, ascii_only: bool) -> Resul
                         Ok(PaletteCommand::OpenChangesOverlay) => Action::OpenChangesOverlay,
                         Ok(PaletteCommand::OpenTasksOverlay) => Action::OpenTasksOverlay,
                         Ok(PaletteCommand::OpenMachinesOverlay) => Action::OpenMachinesOverlay,
+                        Ok(PaletteCommand::RemoteTerminal {
+                            machine,
+                            session,
+                            write,
+                        }) => {
+                            match open_remote(&mut daemon, &machine, &session, write) {
+                                Ok((title, rx)) => {
+                                    state.remote = crate::layout::RemoteView {
+                                        title,
+                                        screen: None,
+                                        note: "connecting...".into(),
+                                        writable: false,
+                                    };
+                                    remote_pending = Some(rx);
+                                    state.overlay = OverlayMode::Remote;
+                                    state.overlay_selected = 0;
+                                }
+                                Err(e) => state.status_message = Some(e),
+                            }
+                            Action::None
+                        }
                         Ok(PaletteCommand::Work(args)) => {
                             let active_cwd = active_workspace_cwd(&state);
                             match crate::work::Console::open(

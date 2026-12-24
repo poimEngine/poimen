@@ -303,3 +303,92 @@ pub fn run_attach(runtime_dir: &Path, session: SessionId) -> Result<(), String> 
     }
     Ok(())
 }
+
+/// Watch (or, with `write`, also type in) a terminal on another machine of the network.
+/// `target` is the session id the other machine lists. Ctrl-] leaves; the terminal keeps running.
+pub fn run_remote_terminal(
+    runtime_dir: &Path,
+    peer: &str,
+    target: &str,
+    write: bool,
+) -> Result<(), String> {
+    use poimen_daemon::terminal_client::Remote;
+    use poimen_protocol::terminal::{CloseReason, FromHost, Mode};
+    let mut daemon = DaemonClient::connect(runtime_dir)?;
+    let (door, ticket) = match daemon.call(RequestBody::TerminalTicket {
+        peer: peer.to_owned(),
+    })? {
+        ResponseBody::TerminalTicket { path, ticket } => (path, ticket),
+        ResponseBody::Error { code, message } => return Err(fmt_daemon_error(code, &message)),
+        other => return Err(format!("unexpected daemon reply: {other:?}")),
+    };
+    let (rows, cols) = current_tty_size().unwrap_or((24, 80));
+    let mode = if write { Mode::Write } else { Mode::Observe };
+    let (remote, opened, mut reader) = Remote::connect(&door, &ticket, target, mode, cols, rows)?;
+    if io::stderr().is_terminal() {
+        eprintln!(
+            "{} {target} on {} (press Ctrl-] to leave)",
+            if opened.mode == Mode::Write {
+                "attached to"
+            } else {
+                "watching"
+            },
+            &peer[..12.min(peer.len())]
+        );
+    }
+    let _raw = RawModeGuard::enter_if_tty();
+    let remote = Arc::new(Mutex::new(remote));
+    let typing = opened.mode == Mode::Write;
+    let sender = remote.clone();
+    thread::spawn(move || {
+        let mut stdin = io::stdin();
+        let mut buf = [0u8; 4096];
+        loop {
+            match stdin.read(&mut buf) {
+                Ok(0) | Err(_) => break,
+                Ok(n) => {
+                    let slice = &buf[..n];
+                    let leave = slice.iter().position(|&b| b == DETACH_BYTE);
+                    let keys = &slice[..leave.unwrap_or(n)];
+                    let mut r = sender.lock().unwrap_or_else(|e| e.into_inner());
+                    // A watcher sends no keys: the other machine would end the stream.
+                    if typing && !keys.is_empty() && r.input(keys).is_err() {
+                        break;
+                    }
+                    if leave.is_some() {
+                        r.close();
+                        break;
+                    }
+                }
+            }
+        }
+    });
+    let mut out = io::stdout();
+    let why = loop {
+        match read_frame::<_, FromHost>(&mut reader) {
+            Ok(FromHost::Output { data }) => {
+                let _ = out.write_all(&data);
+                let _ = out.flush();
+            }
+            Ok(FromHost::Closed { reason }) => break Some(reason),
+            Ok(_) => {}
+            Err(_) => break None,
+        }
+    };
+    drop(_raw);
+    let text = match why {
+        Some(CloseReason::Exited) => "the program in that terminal ended",
+        Some(CloseReason::AccessRevoked) => "that machine took your access to terminals back",
+        Some(CloseReason::WriteRevoked) => {
+            "that machine took back your right to type; open it again to watch"
+        }
+        Some(CloseReason::HostStopping) => "that machine stopped serving the terminal",
+        Some(CloseReason::Requested) => "",
+        Some(CloseReason::Violation) => "the other machine ended the terminal (protocol error)",
+        None => "the connection to that machine ended",
+    };
+    if !text.is_empty() {
+        eprintln!("\r\n{text}");
+    }
+    Ok(())
+}

@@ -13,4 +13,5 @@ poimen-config = { path = "../config" }
 poimen-daemon = { path = "../daemon" }
 poimen-domain = { path = "../domain" }
 poimen-protocol = { path = "../protocol" }
+poimen-vt = { path = "../vt" }
 ratatui = { version = "0.30.0", default-features = false, features = ["crossterm"] }

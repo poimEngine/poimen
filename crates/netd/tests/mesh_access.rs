@@ -171,6 +171,7 @@ fn granting_admits_a_peer_live_and_revoking_disconnects_it() {
             port: Some(port),
             announce_secs: None,
             door: None,
+            client_door: None,
         };
         std::thread::spawn(move || {
             serve_until_with_net(
@@ -208,7 +209,9 @@ fn granting_admits_a_peer_live_and_revoking_disconnects_it() {
     );
     assert!(matches!(peer.list(), Some(Reply::Resources { .. })));
 
-    // Revoking everything closes the connection: no more answers, and it cannot come back.
+    // Revoking everything closes the connection: no more answers, and it cannot come back. Reads
+    // are refused at once by the store; the connection itself is cut a second later, so that the
+    // terminals the peer has open can end with their reason first.
     let revoked = operator.call(RequestBody::PeerRevoke {
         peer: peer_id.clone(),
         workspace: None,
@@ -217,7 +220,7 @@ fn granting_admits_a_peer_live_and_revoking_disconnects_it() {
         matches!(revoked, ResponseBody::PeerAccess { changed: 1, .. }),
         "{revoked:?}"
     );
-    std::thread::sleep(Duration::from_millis(500));
+    std::thread::sleep(Duration::from_millis(2000));
     assert!(peer.list().is_none(), "a revoked peer still got an answer");
     assert!(
         !peer.handshake(Duration::from_secs(4)),

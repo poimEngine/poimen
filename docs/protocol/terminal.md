@@ -51,4 +51,16 @@ The grant is stored apart from the resource grant (`peer_terminals`: peer, works
 - Revoking a machine (it has no read grant and no terminal grant left) closes its terminal connections at once, with the streams on them.
 - Without a door the protocol is not offered at all.
 
-Not done yet: the client side (opening a terminal on another machine from this one), the TUI, and SSH over iroh.
+## The client (this machine watching another)
+
+A local client never links the network. It asks the daemon for a one-use ticket (`TerminalTicket { peer }`, never from an agent's pane), takes it to the network helper's client door (`terminal-client.sock`, mode 0600) as `{ticket}` (`netd::ClientHello`), and from there the stream is the messages above, joined by the helper to a terminal stream on the other machine. A ticket works once and for 30 seconds; the helper keeps at most 64. `poimen_daemon::terminal_client::Remote` is the small piece every client uses: open, `input` (in chunks the other side accepts), `resize`, `close`, and a refusal turned into words.
+
+`poimen mesh terminal PEER SESSION [--write]` is the command-line client: without `--write` it watches and sends no keys; Ctrl-] leaves and the terminal keeps running. When the other machine takes access back the command ends and says which part it took.
+
+A machine in the network stays admitted when its grants are taken away: the network decides who is a member, the grants only decide what it may see. A machine that is not a member is disconnected a second after its last grant goes, so that its open terminals can end with their reason first.
+
+## In the TUI
+
+`:remote MACHINE SESSION [write]` opens the terminal in a modal. `MACHINE` is the start of the other machine's id, at least four characters, and must name exactly one machine of the network (the Hosts modal lists them); the modal asks the daemon for a ticket and connects in the background, so the TUI keeps drawing while the other machine is dialed. What the other terminal prints goes through a terminal emulator (`poimen-vt`, already part of the binary) and is drawn like a pane; in write mode the keys go to it as they would to any pane, and the terminal is resized to the modal. Ctrl-\ leaves (Esc too while it is still connecting), and the terminal keeps running on its machine. If the other machine ends or revokes it, the screen stays and a note under it says why. A watcher sends no keys and never resizes the other terminal.
+
+Not done yet: remote workspaces as rows of the sidebar tree (with their panes and agents) and SSH over iroh.

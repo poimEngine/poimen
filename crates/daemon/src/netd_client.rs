@@ -76,6 +76,9 @@ pub struct NetSettings {
     pub announce_secs: Option<u64>,
     /// Set by the daemon when it starts the helper; callers leave it `None`.
     pub door: Option<poimen_protocol::netd::DoorConfig>,
+    /// Where the helper opens its door for local clients that want a terminal on another machine.
+    /// Set by the daemon too.
+    pub client_door: Option<String>,
 }
 
 /// Answers a read that a machine with an agreement makes: `(peer id, operation)`.
@@ -97,6 +100,7 @@ impl Link {
 }
 
 struct Inner {
+    client_door: Option<String>,
     link: Mutex<Option<Arc<Link>>>,
     stop: AtomicBool,
     next: AtomicU64,
@@ -121,6 +125,7 @@ impl Netd {
             ));
         }
         let inner = Arc::new(Inner {
+            client_door: settings.client_door.clone(),
             link: Mutex::new(None),
             stop: AtomicBool::new(false),
             next: AtomicU64::new(1),
@@ -192,6 +197,23 @@ impl Netd {
         })
     }
 
+    /// A one-use ticket for a local client that wants a terminal on `peer`, and the socket to take
+    /// it to. The helper has the ticket before this returns. `None` when the helper is not ready or
+    /// has no client door.
+    pub fn ticket(&self, peer: &str) -> Option<(String, String)> {
+        let path = self.inner.client_door.clone()?;
+        let link = self
+            .link()
+            .filter(|l| l.ready.lock().unwrap_or_else(|e| e.into_inner()).is_some())?;
+        let ticket = random_hex(16).ok()?;
+        link.send(&ToNetd::Ticket {
+            ticket: ticket.clone(),
+            peer: peer.to_owned(),
+        })
+        .ok()?;
+        Some((path, ticket))
+    }
+
     pub fn allow(&self, peer: &str) {
         if let Some(link) = self.link() {
             let _ = link.send(&ToNetd::Allow {
@@ -206,6 +228,23 @@ impl Netd {
                 peer: peer.to_owned(),
             });
         }
+    }
+
+    /// Like `revoke`, a moment later and only if `still_unwanted` says so then. Open terminals of
+    /// the peer end on their own within a fraction of a second, with the reason; cutting the
+    /// connection first would drop that reason on the floor.
+    pub fn revoke_soon(
+        self: &Arc<Self>,
+        peer: &str,
+        still_unwanted: impl FnOnce() -> bool + Send + 'static,
+    ) {
+        let (netd, peer) = (self.clone(), peer.to_owned());
+        thread::spawn(move || {
+            thread::sleep(Duration::from_secs(1));
+            if !netd.inner.stop.load(Ordering::SeqCst) && still_unwanted() {
+                netd.revoke(&peer);
+            }
+        });
     }
 
     /// Stop the helper and wait for it. Safe to call twice.
@@ -307,6 +346,7 @@ fn run_generation(
         port: settings.port,
         announce_secs: settings.announce_secs,
         door: settings.door.clone(),
+        client_door: settings.client_door.clone(),
     };
     if link.send(&ToNetd::Start { config }).is_err() {
         return false;
@@ -396,4 +436,12 @@ fn run_generation(
 /// `Path` for the helper next to a binary under test, used by tests of other crates.
 pub fn helper_beside(exe: &Path) -> Option<PathBuf> {
     exe.parent().map(|d| d.join(HELPER)).filter(|p| p.is_file())
+}
+
+/// `bytes` random bytes from the system, as hex.
+pub fn random_hex(bytes: usize) -> io::Result<String> {
+    use std::io::Read;
+    let mut raw = vec![0u8; bytes];
+    std::fs::File::open("/dev/urandom")?.read_exact(&mut raw)?;
+    Ok(raw.iter().map(|b| format!("{b:02x}")).collect())
 }

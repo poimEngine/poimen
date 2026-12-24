@@ -38,6 +38,7 @@ fn only_the_helper_holding_the_secret_gets_a_terminal_through_the_door() {
             port: None,
             announce_secs: None,
             door: None,
+            client_door: None,
         };
         let flag = shutdown.clone();
         std::thread::spawn(move || {
@@ -189,6 +190,7 @@ async fn a_peer_with_terminal_access_reaches_the_host_over_iroh_and_loses_it_whe
             port: Some(port),
             announce_secs: None,
             door: None,
+            client_door: None,
         };
         let flag = shutdown.clone();
         std::thread::spawn(move || {
