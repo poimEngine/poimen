@@ -56,6 +56,9 @@ pub struct Mesh {
     pub relays: Vec<String>,
     /// Peer ids (64 hex characters) allowed to connect. Empty admits nobody.
     pub allowed: Vec<String>,
+    /// Port of this machine's `sshd` on loopback, which peers with the SSH grant may tunnel to.
+    /// None: the tunnel is off. Never chosen by a peer.
+    pub ssh_port: Option<u16>,
 }
 
 /// Conversations with agents. User scope only.
@@ -488,6 +491,7 @@ pub(crate) mod raw {
         pub enabled: Option<bool>,
         pub relays: Option<Vec<String>>,
         pub allowed: Option<Vec<String>>,
+        pub ssh_port: Option<u16>,
     }
 
     #[derive(Deserialize, Default)]
@@ -686,6 +690,7 @@ max_concurrent = 32
 # enabled = false
 # relays = ["https://relay.example.com"]
 # allowed = []   # peer ids (64 hex characters) that may connect; empty admits nobody
+# ssh_port = 22  # this machine's sshd on loopback, for peers given `poimen mesh ssh PEER on`; unset: off
 
 # Conversations with agents. User file only.
 # [threads]
@@ -900,11 +905,15 @@ pub(crate) struct PartialMesh {
     pub enabled: Option<bool>,
     pub relays: Option<Vec<String>>,
     pub allowed: Option<Vec<String>>,
+    pub ssh_port: Option<u16>,
 }
 
 impl PartialMesh {
     pub(crate) fn is_set(&self) -> bool {
-        self.enabled.is_some() || self.relays.is_some() || self.allowed.is_some()
+        self.enabled.is_some()
+            || self.relays.is_some()
+            || self.allowed.is_some()
+            || self.ssh_port.is_some()
     }
 }
 
@@ -1232,8 +1241,15 @@ impl Partial {
             auto_detect_language: root.skills.auto_detect_language,
         };
 
+        if root.mesh.ssh_port == Some(0) {
+            return Err(err(
+                Some("mesh.ssh_port"),
+                "must be a port from 1 to 65535".to_string(),
+            ));
+        }
         let mesh = PartialMesh {
             enabled: root.mesh.enabled,
+            ssh_port: root.mesh.ssh_port,
             relays: match root.mesh.relays {
                 None => None,
                 Some(list) => {
@@ -1617,6 +1633,9 @@ impl Partial {
         if other.mesh.allowed.is_some() {
             self.mesh.allowed = other.mesh.allowed;
         }
+        if other.mesh.ssh_port.is_some() {
+            self.mesh.ssh_port = other.mesh.ssh_port;
+        }
         if other.threads_quota_mib.is_some() {
             self.threads_quota_mib = other.threads_quota_mib;
         }
@@ -1822,6 +1841,7 @@ impl Partial {
                 enabled: self.mesh.enabled.unwrap_or(base.mesh.enabled),
                 relays: self.mesh.relays.unwrap_or(base.mesh.relays),
                 allowed: self.mesh.allowed.unwrap_or(base.mesh.allowed),
+                ssh_port: self.mesh.ssh_port.or(base.mesh.ssh_port),
             },
             threads: Threads {
                 quota_mib: self.threads_quota_mib.unwrap_or(base.threads.quota_mib),

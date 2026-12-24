@@ -25,6 +25,26 @@ pub struct DoorHello {
     pub token: String,
     /// The machine on the other end, as the transport authenticated it.
     pub peer: String,
+    /// What the stream is for. Absent means a terminal, as before.
+    #[serde(default, skip_serializing_if = "DoorKind::is_terminal")]
+    pub kind: DoorKind,
+}
+
+/// The conversation a door connection carries.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DoorKind {
+    /// `crate::terminal` messages.
+    #[default]
+    Terminal,
+    /// `crate::ssh`: `open`, its answer, then [`crate::ssh::Chunk`]s.
+    Ssh,
+}
+
+impl DoorKind {
+    fn is_terminal(&self) -> bool {
+        *self == DoorKind::Terminal
+    }
 }
 
 /// The first frame a local client sends on the helper's client door. The ticket names the machine;

@@ -22,6 +22,8 @@ use serde::{Deserialize, Serialize};
 pub const ALPN: &str = "poimen/ssh/v1";
 /// Tunnels one peer may hold open at once on this machine.
 pub const MAX_OPEN_PER_PEER: usize = 2;
+/// Most bytes of the SSH connection in one [`Chunk::Data`].
+pub const MAX_CHUNK_BYTES: usize = crate::terminal::MAX_CHUNK_BYTES;
 /// Application error code the host ends a stream with when the peer's grant was taken back.
 pub const STOP_REVOKED: u32 = 21;
 /// Application error code when the host is shutting down or the peer left the network.
@@ -59,6 +61,45 @@ pub enum Refusal {
     Unavailable,
     /// The first message is not a valid one.
     Malformed,
+}
+
+/// What the SSH connection is carried in between the network helper and the daemon's door, after
+/// the `open` and its answer: the peer never sees these. The helper turns them into the raw bytes of
+/// the iroh stream and back, and into a stop code when the host ends it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
+pub enum Chunk {
+    /// Bytes of the SSH connection, at most [`MAX_CHUNK_BYTES`] in one chunk.
+    Data {
+        #[serde(with = "crate::terminal::bytes")]
+        data: Vec<u8>,
+    },
+    /// The host ends the tunnel, and why. Sent by the host only; from the peer's side the end of its
+    /// stream is the end.
+    Stop { reason: Stop },
+}
+
+/// Why the host ended a tunnel.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Stop {
+    /// The `sshd` closed the connection, or the peer did.
+    Ended,
+    /// The peer's SSH grant was taken back ([`STOP_REVOKED`]).
+    Revoked,
+    /// The host is shutting down ([`STOP_HOST_STOPPING`]).
+    HostStopping,
+}
+
+impl Stop {
+    /// The application error code the stream ends with, when it did not end by itself.
+    pub fn code(self) -> Option<u32> {
+        match self {
+            Stop::Ended => None,
+            Stop::Revoked => Some(STOP_REVOKED),
+            Stop::HostStopping => Some(STOP_HOST_STOPPING),
+        }
+    }
 }
 
 /// What to do with a request, given whether the peer is granted SSH.
@@ -100,6 +141,23 @@ mod tests {
         }
         assert_eq!(ALPN, "poimen/ssh/v1");
         assert_ne!(ALPN, crate::terminal::ALPN);
+    }
+
+    #[test]
+    fn chunks_survive_the_wire_and_a_full_one_fits_a_frame() {
+        round(Chunk::Data {
+            data: (0..=255).collect(),
+        });
+        for reason in [Stop::Ended, Stop::Revoked, Stop::HostStopping] {
+            round(Chunk::Stop { reason });
+        }
+        assert_eq!(Stop::Ended.code(), None);
+        assert_eq!(Stop::Revoked.code(), Some(STOP_REVOKED));
+        assert_eq!(Stop::HostStopping.code(), Some(STOP_HOST_STOPPING));
+        let full = Chunk::Data {
+            data: vec![0xff; MAX_CHUNK_BYTES],
+        };
+        assert!(serde_json::to_vec(&full).unwrap().len() <= crate::MAX_FRAME_LEN);
     }
 
     #[test]

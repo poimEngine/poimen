@@ -30,6 +30,15 @@ When the grant is taken back while a tunnel is open, the host ends the stream wi
 
 Stored apart from the resource and terminal grants (`peer_ssh`: one row per peer, not tied to a workspace). The operator sets it with `poimen mesh ssh PEER on|off`; an agent's pane can never do it. Every change, including taking it back, moves `peer_epoch`. A machine with this grant is admitted to connect like one with another grant; `poimen mesh grants` lists it as `PEER ssh`, and `poimen mesh revoke PEER` (without a workspace) takes it away with the rest and disconnects the machine when nothing is left. The answer to the access requests carries the list as `ssh` (absent when empty).
 
+## The host (the daemon)
+
+`crates/daemon/src/ssh_host.rs` serves one conversation per stream and decides everything; the transport only carries bytes. It uses the daemon's door (`terminals.sock`): the hello `{token, peer, kind}` has `kind: "ssh"` (absent means a terminal), and a wrong secret gets silence for either kind. After the hello the stream is the `open` frame, the answer, and then `Chunk`s: `data` (bytes of the SSH connection in base64, at most 32 KiB) and, from the host only, `stop { reason }` with `ended`, `revoked` (stop code 21) or `host_stopping` (22). The network helper turns chunks into the raw bytes of the iroh stream and a `stop` into that code; the peer never sees chunks.
+
+- The port of the `sshd` is `[mesh] ssh_port` in the user's `config.toml` (user file only; a project file cannot set it). The host connects to `127.0.0.1` on that port and nowhere else. Without it, or when nothing answers within 3 seconds, the answer is `unavailable`.
+- The grant is read when the tunnel opens and again whenever `peer_epoch` moves, so taking it back cuts the tunnel within a fraction of a second even when it is quiet (`stop revoked`). A change that leaves the grant alone does not cut it.
+- A peer with no grant gets `no_access` whatever listens on the port. A peer holds at most 2 tunnels (`too_many`); the place is given back when the tunnel ends, however it ends.
+- When the `sshd` closes the connection, or the peer goes away, the tunnel ends (`stop ended`).
+
 ## Not done yet
 
-The host side, the stream over iroh, the client command and tests on real machines.
+The stream over iroh in `poimen-net` (the helper still refuses `poimen/ssh/v1`), the client command and tests on real machines.

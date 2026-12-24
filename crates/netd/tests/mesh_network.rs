@@ -71,6 +71,7 @@ impl Node {
             announce_secs: Some(1),
             door: None,
             client_door: None,
+            ssh_port: None,
         };
         let flag = self.shutdown.clone();
         self.daemon = Some(std::thread::spawn(move || {

@@ -1029,6 +1029,7 @@ fn net_settings() -> Option<poimen_daemon::NetSettings> {
             announce_secs: None,
             door: None,
             client_door: None,
+            ssh_port: cfg.ssh_port,
         }),
         Err(e) => {
             eprintln!("poimen network link not started: {e}");

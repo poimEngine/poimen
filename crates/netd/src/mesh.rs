@@ -202,6 +202,7 @@ fn terminal_connector(
             &poimen_protocol::netd::DoorHello {
                 token: door.token.clone(),
                 peer: peer.to_owned(),
+                kind: Default::default(),
             },
         )
         .map_err(|e| io::Error::other(format!("{e:?}")))?;

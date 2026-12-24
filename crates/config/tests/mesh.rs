@@ -32,6 +32,8 @@ fn bad_values_are_refused_with_the_key_name() {
             "mesh.allowed",
         ),
         ("enabled = \"yes\"", "enabled"),
+        ("ssh_port = 0", "ssh_port"),
+        ("ssh_port = 70000", "ssh_port"),
     ] {
         let toml = format!("schema_version = 1\n[mesh]\n{body}\n");
         let err = resolve(Some((&toml, "user.toml")), None).expect_err(body);
@@ -127,4 +129,14 @@ mod switching {
         assert_eq!(std::fs::read_to_string(&path).unwrap(), broken);
         let _ = std::fs::remove_dir_all(&d);
     }
+}
+
+#[test]
+fn the_ssh_port_is_off_unless_the_user_file_sets_it() {
+    assert_eq!(Config::default().mesh.ssh_port, None);
+    let toml = "schema_version = 1\n[mesh]\nssh_port = 2222\n";
+    let r = resolve(Some((toml, "user.toml")), None).unwrap();
+    assert_eq!(r.config.mesh.ssh_port, Some(2222));
+    // A project file cannot point the tunnel somewhere.
+    assert!(resolve(None, Some((toml, "proj.toml"))).is_err());
 }
