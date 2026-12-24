@@ -402,18 +402,19 @@ impl IrohTransport {
         self.endpoint.id()
     }
 
-    /// Local sockets, with unspecified addresses replaced by loopback.
+    /// Local sockets. A socket on every interface is reported with the address this machine uses
+    /// to reach the outside (what another machine can dial); loopback only when there is no route.
     pub fn local_addrs(&self) -> Vec<SocketAddr> {
         self.endpoint
             .bound_sockets()
             .into_iter()
             .map(|mut a| {
                 if a.ip().is_unspecified() {
-                    a.set_ip(if a.is_ipv4() {
+                    a.set_ip(outbound_ip(a.is_ipv4()).unwrap_or(if a.is_ipv4() {
                         [127, 0, 0, 1].into()
                     } else {
                         std::net::Ipv6Addr::LOCALHOST.into()
-                    });
+                    }));
                 }
                 a
             })
@@ -702,4 +703,18 @@ pub fn load_or_create_key(path: &Path) -> io::Result<SecretKey> {
         .open(path)?;
     io::Write::write_all(&mut f, &key.to_bytes())?;
     Ok(key)
+}
+
+/// The address this machine would use to reach the internet, found by "connecting" a UDP socket
+/// (nothing is sent). ponytail: only the primary route; several interfaces need a real listing.
+fn outbound_ip(v4: bool) -> Option<std::net::IpAddr> {
+    let (bind, probe) = if v4 {
+        ("0.0.0.0:0", "192.0.2.1:9")
+    } else {
+        ("[::]:0", "[2001:db8::1]:9")
+    };
+    let s = std::net::UdpSocket::bind(bind).ok()?;
+    s.connect(probe).ok()?;
+    let ip = s.local_addr().ok()?.ip();
+    (!ip.is_unspecified() && !ip.is_loopback()).then_some(ip)
 }
