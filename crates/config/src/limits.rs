@@ -200,6 +200,7 @@ pub fn explain_key<'a>(resolved: &'a Resolved, key: &str) -> Result<(String, &'a
         "mesh.enabled" => Ok((c.mesh.enabled.to_string(), src("mesh"))),
         "mesh.relays" => Ok((c.mesh.relays.join(","), src("mesh"))),
         "mesh.allowed" => Ok((c.mesh.allowed.join(","), src("mesh"))),
+        "threads.quota_mib" => Ok((c.threads.quota_mib.to_string(), src("threads.quota_mib"))),
         "theme.preset" => Ok((c.theme.preset.as_str().to_string(), src("theme"))),
         "keymap.prefix" => Ok((c.keymap.prefix.clone(), src("keymap"))),
         other => Err(format!("unknown configuration key {other:?}")),

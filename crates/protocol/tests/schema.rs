@@ -5,7 +5,7 @@ use poimen_domain::resource::{Spec, Status};
 use poimen_protocol::{
     v2::{
         self, Node, Operation, Plan, Reply, Request, Resource, Response, Selector, Uuid, files,
-        git, pulls,
+        git, pulls, threads,
     },
     watch::{Change, Frame, Next, Page},
 };
@@ -515,7 +515,132 @@ fn examples() -> Vec<(Operation, Reply)> {
             },
             publication(pulls::PullPublicationPhase::Cancelled),
         ),
+        (
+            Operation::ThreadCreate {
+                workspace: "w1".into(),
+                request_id: uid(20),
+                title: "Fix the parser".into(),
+                cwd: git::GitPath::new(b"/work/project"),
+            },
+            Reply::Thread {
+                thread: thread("Fix the parser", 0),
+            },
+        ),
+        (
+            Operation::ThreadGet { thread: uid(20) },
+            Reply::Thread {
+                thread: thread("Fix the parser", 4),
+            },
+        ),
+        (
+            Operation::ThreadList {
+                workspace: Some("w1".into()),
+                before: None,
+            },
+            Reply::Threads {
+                page: threads::ThreadPage {
+                    threads: vec![thread("Fix the parser", 4)],
+                    next: None,
+                    storage: threads::ThreadStorage {
+                        used: 700,
+                        quota: 256 << 20,
+                        nearly_full: false,
+                    },
+                },
+            },
+        ),
+        (
+            Operation::ThreadRead {
+                thread: uid(20),
+                after: 0,
+                wait_ms: 10_000,
+            },
+            Reply::ThreadEvents {
+                page: threads::ThreadEvents {
+                    thread: uid(20),
+                    last: 9,
+                    events: thread_events(),
+                },
+            },
+        ),
+        (
+            Operation::ThreadRename {
+                thread: uid(20),
+                title: "Parser".into(),
+            },
+            Reply::Thread {
+                thread: thread("Parser", 4),
+            },
+        ),
+        (
+            Operation::ThreadDelete { thread: uid(20) },
+            Reply::ThreadDeleted { thread: uid(20) },
+        ),
     ]
+}
+
+fn thread(title: &str, last: u64) -> threads::ThreadInfo {
+    threads::ThreadInfo {
+        thread: uid(20),
+        workspace: "w1".into(),
+        title: title.into(),
+        cwd: git::GitPath::new(b"/work/project"),
+        created_at_ms: 1_800_000_000_000,
+        phase: "idle".into(),
+        reason: "created".into(),
+        last,
+        bytes: last * 175,
+    }
+}
+
+fn thread_events() -> Vec<threads::ThreadEvent> {
+    use threads::{Ending, ItemKind, ThreadChange as C};
+    let (call, result) = ("call-1", "call-1/result");
+    let changes = [
+        C::TurnStarted,
+        C::ItemOpened {
+            item: call.into(),
+            kind: ItemKind::ToolCall,
+            of: None,
+        },
+        C::ItemOpened {
+            item: result.into(),
+            kind: ItemKind::ToolResult,
+            of: Some(call.into()),
+        },
+        C::ItemText {
+            item: result.into(),
+            text: "the beginning".into(),
+        },
+        C::ItemOmitted {
+            item: result.into(),
+            bytes: 4096,
+        },
+        C::ItemText {
+            item: result.into(),
+            text: "the end".into(),
+        },
+        C::ItemClosed {
+            item: result.into(),
+            ending: Ending::Done,
+        },
+        C::ItemClosed {
+            item: call.into(),
+            ending: Ending::Done,
+        },
+        C::TurnEnded {
+            ending: Ending::Done,
+        },
+    ];
+    changes
+        .into_iter()
+        .zip(1..)
+        .map(|(change, seq)| threads::ThreadEvent {
+            seq,
+            turn: uid(21),
+            change,
+        })
+        .collect()
 }
 
 fn publication(phase: pulls::PullPublicationPhase) -> Reply {

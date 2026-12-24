@@ -115,6 +115,8 @@ struct Shared {
     stops: Mutex<BTreeSet<SessionId>>,
     creates: Mutex<BTreeMap<String, Weak<Mutex<()>>>>,
     governor: Arc<dyn ResourceGovernor>,
+    /// Bytes that conversations can take. Read once, when the daemon starts.
+    threads_quota: u64,
     /// The network helper, when the link is on: peer-access changes and `mesh` requests reach it.
     netd: std::sync::OnceLock<Arc<crate::netd_client::Netd>>,
 }
@@ -214,6 +216,7 @@ fn serve_inner(
         patterns,
         plugins,
         key: Arc::clone(&owned.key),
+        threads_quota: control::threads_quota(cfg.owner_uid),
         cfg,
         identity_ready: Condvar::new(),
         result_ready: Condvar::new(),
@@ -1356,6 +1359,26 @@ impl crate::terminal_host::Env for DaemonTerminals {
             .upgrade()
             .ok_or_else(|| io::Error::other("stopping"))?;
         lock(&shared.store).peer_epoch()
+    }
+
+    fn running(&self) -> Vec<crate::terminal_host::Whereabouts> {
+        let Some(shared) = self.shared.upgrade() else {
+            return Vec::new();
+        };
+        let reg = lock(&shared.registry);
+        reg.sessions
+            .iter()
+            .filter(|(_, e)| e.child_pid.is_some() && !e.session.state().is_final())
+            .filter_map(|(id, e)| {
+                let t = e.topology.as_ref()?;
+                Some(crate::terminal_host::Whereabouts {
+                    target: id.to_string(),
+                    workspace: t.workspace.to_string(),
+                    tab: t.tab.to_string(),
+                    pane: t.pane.to_string(),
+                })
+            })
+            .collect()
     }
 
     fn resolve(&self, target: &str) -> Option<crate::terminal_host::Target> {

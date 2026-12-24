@@ -43,6 +43,7 @@ impl Subscription {
                     kind: Some(SESSION_KIND.into()),
                     target: None,
                     phase: None,
+                    threads: false,
                 },
                 view: View::default(),
                 live: BTreeSet::new(),

@@ -479,6 +479,52 @@ mod network {
         let _ = fs::remove_dir_all(&b);
     }
 
+    /// B asks A which terminals it may open: nothing before access, then only the workspace it was
+    /// granted, with what it may do there.
+    #[test]
+    fn a_machine_lists_only_the_terminals_it_may_open() {
+        let (a, b) = (sandbox("list-a"), sandbox("list-b"));
+        enable_mesh(&a);
+        enable_mesh(&b);
+        let (_da, _db) = (start(&a), start(&b));
+        let (a_id, b_id) = (
+            out(&run(&a, &["id"])).trim().to_string(),
+            out(&run(&b, &["id"])).trim().to_string(),
+        );
+        assert!(run(&a, &["create", "net-1"]).status.success());
+        let line = out(&run(&a, &["invite", &b_id])).trim().to_string();
+        assert!(run(&b, &["join", &line, "--wait", "20"]).status.success());
+        let started = cmd(&a)
+            .args(["--runtime-dir", &a.join("run").display().to_string()])
+            .args(["start", "--", "cat"])
+            .output()
+            .unwrap();
+        assert!(started.status.success(), "{}", err(&started));
+        let sessions = |who: &std::path::Path, peer: &str| {
+            let o = cmd(who)
+                .args(["--runtime-dir", &who.join("run").display().to_string()])
+                .args(["mesh", "sessions", peer])
+                .output()
+                .unwrap();
+            assert!(o.status.success(), "{}", err(&o));
+            out(&o)
+        };
+        let none = sessions(&b, &a_id);
+        assert!(none.contains("lets you open no terminal"), "{none}");
+        assert!(
+            run(&a, &["terminals", &b_id, "w1", "observe"])
+                .status
+                .success()
+        );
+        let seen = sessions(&b, &a_id);
+        let cols: Vec<&str> = seen.trim().split('\t').collect();
+        assert_eq!(cols.len(), 5, "{seen:?}");
+        assert_eq!(&cols[1..], ["w1", "w1:t1", "w1:p1", "observe"], "{seen:?}");
+        assert!(run(&a, &["terminals", &b_id, "w1", "off"]).status.success());
+        let gone = sessions(&b, &a_id);
+        assert!(gone.contains("lets you open no terminal"), "{gone}");
+    }
+
     /// A real shell on machine A, watched and typed into from machine B over iroh, through both
     /// daemons and both network helpers; then A takes the access back and B's terminal ends.
     #[test]

@@ -1,5 +1,5 @@
 //! Internal resource stream. These payloads aren't negotiated on the v1 socket.
-use poimen_domain::resource::Resource;
+use poimen_domain::{resource::Resource, thread::THREAD_MARK};
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -11,6 +11,9 @@ pub struct Scope {
     pub kind: Option<String>,
     pub target: Option<String>,
     pub phase: Option<String>,
+    /// Whether conversations are visible. Only the operator's are.
+    #[serde(skip)]
+    pub threads: bool,
 }
 
 /// The projection of the terminals of this machine. A scope has to name this kind to see it:
@@ -21,6 +24,7 @@ impl Scope {
     pub fn includes(&self, item: &Resource) -> bool {
         item.owner_machine == self.origin
             && item.workspace == self.workspace
+            && (self.threads || !item.spec.contains_key(THREAD_MARK))
             && match &self.kind {
                 Some(kind) => kind == &item.kind,
                 None => item.kind != SESSION_KIND,

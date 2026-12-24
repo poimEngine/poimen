@@ -24,6 +24,8 @@ pub const MAX_COLS: u16 = 500;
 pub const MAX_ROWS: u16 = 200;
 /// Largest chunk of terminal bytes in one message (the same as the local holder's).
 pub const MAX_CHUNK_BYTES: usize = crate::holder::MAX_CHUNK_BYTES;
+/// Most terminals one listing carries; the rest are left out, never cut mid-entry.
+pub const MAX_LISTED: usize = 256;
 /// Longest name of a terminal in `Open::target`.
 const MAX_TARGET: usize = 128;
 
@@ -72,6 +74,9 @@ pub enum ToHost {
         cols: u16,
         rows: u16,
     },
+    /// The first message of a stream that only asks which terminals the peer may open. The host
+    /// answers with one [`FromHost::Listing`] and ends the stream. (A struct variant, like `Close`.)
+    List {},
     /// Keystrokes. Only honoured in `Mode::Write` with `Access::Write` still granted.
     Input {
         #[serde(with = "bytes")]
@@ -105,10 +110,27 @@ pub enum FromHost {
     Refused {
         reason: Refusal,
     },
+    /// The terminals the peer may open, answering [`ToHost::List`]: only those in workspaces it has
+    /// access to, so an empty list tells nothing about what exists.
+    Listing {
+        terminals: Vec<Listed>,
+    },
     /// The stream ends here, and why.
     Closed {
         reason: CloseReason,
     },
+}
+
+/// One terminal a peer may open, with where it sits on the host and what the peer may do in it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Listed {
+    /// What to put in `Open::target`.
+    pub target: String,
+    pub workspace: String,
+    pub tab: String,
+    pub pane: String,
+    pub access: Access,
 }
 
 /// Why a terminal was not opened.
@@ -212,6 +234,17 @@ mod tests {
             rows: 40,
         });
         round(ToHost::Close {});
+        round(ToHost::List {});
+        round(FromHost::Listing {
+            terminals: vec![Listed {
+                target: "s1".into(),
+                workspace: "w1".into(),
+                tab: "t1".into(),
+                pane: "p1".into(),
+                access: Access::Observe,
+            }],
+        });
+        assert!(serde_json::from_str::<ToHost>(r#"{"type":"list","extra":1}"#).is_err());
         round(FromHost::Opened {
             mode: Mode::Observe,
             cols: 80,

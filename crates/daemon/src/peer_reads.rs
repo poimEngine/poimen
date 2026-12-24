@@ -116,7 +116,7 @@ impl PeerReads {
         let Ok(resource) = guard.resource(uid) else {
             return error("not_found", "not found");
         };
-        // A resource outside the workspace, the machine or the granted kinds looks the same as a
+        // A conversation, or a resource outside the workspace, the machine or the granted kinds, looks the same as a
         // missing one: a peer cannot probe for what it may not see.
         let selector = Selector {
             workspace: workspace.clone(),
@@ -125,6 +125,9 @@ impl PeerReads {
         };
         if resource.workspace != workspace
             || resource.owner_machine != self.origin
+            || resource
+                .spec
+                .contains_key(poimen_domain::thread::THREAD_MARK)
             || guard.peer_scope(peer, &self.origin, &selector).is_err()
         {
             return error("not_found", "not found");
@@ -360,6 +363,78 @@ mod tests {
             uid: task,
         };
         assert_eq!(code(&reads.handle(&f.1, B, elsewhere)), "not_found");
+    }
+
+    #[test]
+    fn a_peer_with_the_whole_workspace_still_sees_no_conversations() {
+        let f = Fixture::new();
+        let uid = Uuid::now_v7();
+        let (me, ws) = (MachineId::local(), WorkspaceId::new(1));
+        let make = |f: &Fixture, uid| {
+            let mut store = lock(&f.1);
+            store
+                .create_thread(&me, ws, uid, "", std::path::Path::new("/w"))
+                .unwrap();
+            store
+                .begin_turn(&me, uid, Uuid::now_v7(), "hi", u64::MAX)
+                .unwrap();
+        };
+        make(&f, uid);
+        f.make("Task", "t1");
+        f.grant(B, &[]);
+        f.grant(C, &["Thread", "Turn"]);
+        let mut reads = PeerReads::new("local");
+        for (peer, kinds, seen) in [
+            (B, [None, Some("Thread")], [1, 0]),
+            (C, [Some("Thread"), Some("Turn")], [0, 0]),
+        ] {
+            for (kind, seen) in kinds.into_iter().zip(seen) {
+                let selector = Selector {
+                    workspace: "w1".into(),
+                    kind: kind.map(str::to_owned),
+                    ..Default::default()
+                };
+                let list = Operation::ListResources {
+                    selector: selector.clone(),
+                    continuation: None,
+                };
+                let Reply::Resources { page } = reads.handle(&f.1, peer, list) else {
+                    panic!()
+                };
+                assert_eq!(page.items.len(), seen);
+                let Next::Watch(mut cursor) = page.next else {
+                    panic!()
+                };
+                // Nor in what happens next.
+                make(&f, Uuid::now_v7());
+                for _ in 0..8 {
+                    let watch = Operation::Watch {
+                        selector: selector.clone(),
+                        cursor: cursor.clone(),
+                        watch_id: Uuid::now_v7(),
+                        wait_ms: 0,
+                    };
+                    match reads.handle(&f.1, peer, watch) {
+                        Reply::Watched { frame: Some(frame) } => {
+                            assert!(matches!(frame.change, watch::Change::Bookmark));
+                            cursor = frame.cursor;
+                        }
+                        Reply::Watched { frame: None } => break,
+                        other => panic!("{other:?}"),
+                    }
+                }
+            }
+            let get = Operation::GetResource {
+                workspace: "w1".into(),
+                uid,
+            };
+            assert_eq!(code(&reads.handle(&f.1, peer, get)), "not_found");
+            let read = Operation::ThreadGet { thread: uid };
+            assert_eq!(
+                code(&reads.handle(&f.1, peer, read)),
+                "unsupported_capability"
+            );
+        }
     }
 
     #[test]

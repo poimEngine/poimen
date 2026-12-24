@@ -5,6 +5,7 @@ use crate::controllers::patterns::Frozen;
 use poimen_domain::{
     lifecycle::{Action, Body, Command, Execution, Fault, Record},
     resource::{Mutation, Rejection, Resource, Spec, Status, Transition},
+    thread::THREAD_MARK,
     topology::{MachineId, WorkspaceId},
 };
 use rusqlite::{Transaction, params};
@@ -24,7 +25,7 @@ struct Member {
 }
 
 pub(super) fn check_generic(spec: &Spec) -> Outcome<()> {
-    if spec.contains_key("poimen_lifecycle") {
+    if spec.contains_key("poimen_lifecycle") || spec.contains_key(THREAD_MARK) {
         return Err(ResourceError::Lifecycle(Fault::InvalidTransition));
     }
     Ok(())

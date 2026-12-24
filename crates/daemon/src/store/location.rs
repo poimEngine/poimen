@@ -160,6 +160,10 @@ pub(super) fn open(runtime: &Path) -> io::Result<Store> {
     )
     .map_err(db_err)?;
     Store::initialize(&conn)?;
+    // A daemon that stopped during a deletion may have left text in the log.
+    if let Err(e) = super::threads::empty_wal(&conn) {
+        eprintln!("poimen could not empty the state log: {e}");
+    }
     if !ready {
         private_file(&marker, uid)?.sync_all()?;
         File::open(dir)?.sync_all()?;

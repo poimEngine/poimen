@@ -247,6 +247,26 @@ fn matches_request(op: &Operation, reply: &Reply) -> bool {
             | Operation::PullPublishCancel { request_id, .. },
             Reply::PullPublication { publication },
         ) => *request_id == publication.request_id,
+        (Operation::ThreadCreate { request_id, .. }, Reply::Thread { thread }) => {
+            *request_id == thread.thread
+        }
+        (
+            Operation::ThreadGet { thread } | Operation::ThreadRename { thread, .. },
+            Reply::Thread { thread: info },
+        ) => *thread == info.thread,
+        (Operation::ThreadList { workspace, .. }, Reply::Threads { page }) => workspace
+            .as_ref()
+            .is_none_or(|w| page.threads.iter().all(|t| t.workspace == *w)),
+        // The cursor is only as good as the order of the events after it.
+        (Operation::ThreadRead { thread, after, .. }, Reply::ThreadEvents { page }) => {
+            *thread == page.thread
+                && page
+                    .events
+                    .iter()
+                    .zip(after.saturating_add(1)..)
+                    .all(|(e, seq)| e.seq == seq)
+        }
+        (Operation::ThreadDelete { thread }, Reply::ThreadDeleted { thread: id }) => thread == id,
         (Operation::PullLinks { worktree, .. }, Reply::PullLinks { worktree: id, .. }) => {
             worktree == id
         }

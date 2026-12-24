@@ -331,6 +331,7 @@ impl Store {
             kind: wanted.kind.clone(),
             target: wanted.target.clone(),
             phase: wanted.phase.clone(),
+            threads: false,
         })
     }
 }
