@@ -6,5 +6,6 @@ pub mod flow;
 pub mod lifecycle;
 pub mod resource;
 pub mod session;
+pub mod thread;
 pub mod topology;
 pub mod validation;

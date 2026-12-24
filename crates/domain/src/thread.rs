@@ -1,0 +1,125 @@
+//! A conversation with an agent. A thread holds turns, a turn holds items, and
+//! everything that happens is one event with the next number of its thread.
+use serde::{Deserialize, Serialize};
+use uuid::Uuid;
+
+/// A tool result keeps this many bytes: its beginning and its end.
+pub const MAX_TOOL_RESULT: usize = 64 * 1024;
+/// Longest text in one event. It fits one frame even fully escaped.
+pub const MAX_EVENT_TEXT: usize = 8 * 1024;
+pub const MAX_THREAD_TITLE: usize = 1024;
+/// Bytes in the name of an item. Providers choose some of them.
+pub const MAX_ITEM_NAME: usize = 256;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum ItemKind {
+    UserMessage,
+    AgentMessage,
+    /// The summary the provider publishes, never the private reasoning.
+    ReasoningSummary,
+    ToolCall,
+    ToolResult,
+    Plan,
+    Request,
+    Error,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum Ending {
+    Done,
+    Failed,
+    Cancelled,
+}
+
+impl Ending {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Done => "done",
+            Self::Failed => "failed",
+            Self::Cancelled => "cancelled",
+        }
+    }
+}
+
+/// `item` is unique in its turn. A result has the item of its call in `of`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(tag = "op", rename_all = "snake_case")]
+pub enum ThreadChange {
+    TurnStarted,
+    ItemOpened {
+        item: String,
+        kind: ItemKind,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        of: Option<String>,
+    },
+    /// More text for an open item. It never replaces the text before it.
+    ItemText {
+        item: String,
+        text: String,
+    },
+    /// Bytes of a tool result that were not kept, at this place in its text.
+    ItemOmitted {
+        item: String,
+        bytes: u64,
+    },
+    ItemClosed {
+        item: String,
+        ending: Ending,
+    },
+    /// The turn's open items end with it.
+    TurnEnded {
+        ending: Ending,
+    },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct ThreadEvent {
+    /// Starts at 1 in every thread, without gaps. It is the read cursor.
+    pub seq: u64,
+    pub turn: Uuid,
+    pub change: ThreadChange,
+}
+
+/// Split where a character starts, `size` bytes at most.
+pub fn chunks(mut text: &str, size: usize) -> impl Iterator<Item = &str> {
+    std::iter::from_fn(move || {
+        let (part, rest) = text.split_at(text.floor_char_boundary(size));
+        text = rest;
+        (!part.is_empty()).then_some(part)
+    })
+}
+
+/// The beginning, the bytes left out and the end of a tool result.
+pub fn clip(text: &str) -> (&str, u64, &str) {
+    if text.len() <= MAX_TOOL_RESULT {
+        return (text, 0, "");
+    }
+    let head = text.floor_char_boundary(MAX_TOOL_RESULT / 2);
+    let tail = text.ceil_char_boundary(text.len() - MAX_TOOL_RESULT / 2);
+    (&text[..head], (tail - head) as u64, &text[tail..])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn text_is_cut_only_where_a_character_starts() {
+        let text = "aé€😀".repeat(5_000);
+        assert_eq!(chunks(&text, 7).collect::<String>(), text);
+        assert!(chunks(&text, 7).all(|c| c.len() <= 7));
+        assert_eq!(chunks("", 7).count(), 0);
+        assert_eq!(clip("short"), ("short", 0, ""));
+        let long = "é€😀".repeat(20_000);
+        let (head, omitted, tail) = clip(&long);
+        assert!(long.starts_with(head) && long.ends_with(tail));
+        assert!(head.len() + tail.len() <= MAX_TOOL_RESULT);
+        assert_eq!(head.len() + tail.len() + omitted as usize, long.len());
+    }
+}

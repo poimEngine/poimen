@@ -23,8 +23,11 @@ struct Member {
     body: Body,
 }
 
+/// Marks a thread or a turn. Only `threads.rs` writes them.
+pub(super) const THREAD_MARK: &str = "poimen_thread";
+
 pub(super) fn check_generic(spec: &Spec) -> Outcome<()> {
-    if spec.contains_key("poimen_lifecycle") {
+    if spec.contains_key("poimen_lifecycle") || spec.contains_key(THREAD_MARK) {
         return Err(ResourceError::Lifecycle(Fault::InvalidTransition));
     }
     Ok(())
