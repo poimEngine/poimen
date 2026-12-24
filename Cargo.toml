@@ -8,3 +8,7 @@ version = "0.0.0"
 edition = "2024"
 license = "LicenseRef-Pending"
 publish = false
+
+# Full debuginfo made each test-binary link take ~1.1 GB; keep file:line for backtraces.
+[profile.dev]
+debug = "line-tables-only"
