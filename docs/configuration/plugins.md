@@ -1,6 +1,6 @@
 # Plugin manifest, API 1
 
-Poimen can validate local Lua plugins and has the isolated process that will run them (#176). **The daemon does not start any plugin yet**: events are #177, and approval, `poimen plugin` and `:plugins` are #178.
+Poimen can validate local Lua plugins has the isolated process that will run them (#176) and can turn session changes into events for them (#177). **The daemon does not start any plugin yet**: approval, `poimen plugin` and `:plugins` are #178.
 
 A plugin is a directory next to the user's `config.toml`:
 
@@ -49,7 +49,7 @@ Each running plugin gets its own process: the same binary as `poimen plugin-host
 | Start | 500 ms | the supervisor, which kills the process |
 | One call | 50 ms | the supervisor, which kills the process |
 
-- **Available:** `assert`, `error`, `ipairs`, `next`, `pairs`, `select`, `tonumber`, `tostring`, `type`, `math`, `string`, `table`, `utf8` and `poimen.on(event, handler)`. API 1 has one event, `session.exited`, and one handler per event. `poimen.notify` arrives with #177.
+- **Available:** `assert`, `error`, `ipairs`, `next`, `pairs`, `select`, `tonumber`, `tostring`, `type`, `math`, `string`, `table`, `utf8`, `poimen.on(event, handler)` and `poimen.notify(text)`. API 1 has one event, `session.exited`, and one handler per event.
 - **Not available:** `io`, `os`, `debug`, `package`, `require`, `load`, `pcall`, coroutines and metatables. The process has no environment variables, terminal or open files of the daemon.
 - **Any failure stops the plugin** and keeps the cause: a limit, an error in its code or the end of the process. Nothing starts it again by itself. Other plugins, the daemon and the sessions go on.
 - **No leftovers:** when the channel closes, because the daemon stopped or died, the process ends even in the middle of a loop.
@@ -65,6 +65,24 @@ Measured on Linux x86-64 with a release build, 50 plugins and 5,000 calls. "Busy
 | Memory per process, median | 6.3 to 7.2 MiB RSS, 4.2 to 5.0 MiB PSS | the same |
 
 Repeat it with `crates/cli/examples/plugin_cost.rs`. macOS has not been measured.
+
+## Events
+
+`poimen_daemon::plugins::Subscription` follows the `Session` resources of one workspace of this machine through List and Watch. It needs `sessions.read`.
+
+`session.exited` means that a session was seen in another phase and then changed to `Exited`. The handler gets three strings and nothing else:
+
+| Field | Content |
+| --- | --- |
+| `uid` | the UID of the session resource |
+| `phase` | `Exited` |
+| `key` | an opaque key of the change; do not parse it |
+
+- **At most once:** a repeated change is ignored, and an event is not sent again after a failure.
+- **64 waiting events per plugin.** With one more, or when the cursor is no longer valid, the waiting events are dropped and the view is read again. Exits that happened before that are not announced, so events can be lost but not repeated.
+- **`poimen.notify(text)`** needs `ui.notify`, works only inside a handler and once per event. The text is reduced to its first line, without control characters and with at most 256 characters. Breaking these rules, except the length and the characters, stops the plugin.
+
+Not connected yet: the daemon does not publish its sessions as `Session` resources, nothing reads these events, and no notice is shown. That has to arrive together with the approval in #178.
 
 ## Using the crate
 

@@ -1,6 +1,7 @@
 //! SQLite List + Watch on a dedicated, read-only connection.
 //! The caller supplies the current authorization on every read.
 mod cursor;
+pub(crate) use cursor::change_key;
 
 use cursor::Signer;
 use poimen_domain::resource::Resource;
