@@ -130,11 +130,14 @@ impl DaemonConn {
 }
 
 fn spawn_daemon_detached(poimen_exe: &Path, runtime_dir: &Path) -> Result<(), String> {
-    let args = [
+    let mut args = vec![
         "--runtime-dir".to_string(),
         runtime_dir.display().to_string(),
         "daemon".to_string(),
     ];
+    if poimen_config::safe_mode() {
+        args.insert(0, "--safe-mode".to_string());
+    }
     let mut setsid = Command::new("setsid");
     setsid
         .arg(poimen_exe)

@@ -15,8 +15,8 @@ pub mod skills;
 
 pub use limits::{HistoryRetention, MAX_HISTORY_BYTES, PasteDecision, TerminalLimits, explain_key};
 pub use load::{
-    Current, config_root, load, user_file, user_lua_file, write_default_user_config,
-    write_default_user_lua,
+    Current, config_root, enter_safe_mode, load, safe_mode, user_file, user_lua_file,
+    write_default_user_config, write_default_user_lua,
 };
 pub use lua::{default_lua_template, restricted_lua};
 pub use machines_patterns::{

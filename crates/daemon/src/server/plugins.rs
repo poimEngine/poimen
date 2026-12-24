@@ -83,7 +83,11 @@ fn requested(shared: &Shared) -> Result<BTreeSet<String>, String> {
 pub(super) fn start(weak: Weak<Shared>) -> io::Result<()> {
     thread::Builder::new().spawn(move || {
         let Some(shared) = weak.upgrade() else { return };
-        let ids = requested(&shared).unwrap_or_else(|e| {
+        let wanted = match poimen_config::safe_mode() {
+            true => Ok(BTreeSet::new()),
+            false => requested(&shared),
+        };
+        let ids = wanted.unwrap_or_else(|e| {
             eprintln!("poimen plugins not started: {e}");
             BTreeSet::new()
         });
@@ -254,6 +258,9 @@ fn sync_pids(shared: &Shared, state: &State) {
 
 /// Start these files. The caller has checked the approval.
 fn launch(shared: &Shared, plugin: Plugin, fingerprint: String) -> Result<Running, String> {
+    if poimen_config::safe_mode() {
+        return Err("the daemon runs in safe mode, without plugins".into());
+    }
     let host = Host::start(&shared.cfg.holder_program, &plugin, Limits::default())
         .map_err(|e| e.to_string())?;
     Ok(Running {
