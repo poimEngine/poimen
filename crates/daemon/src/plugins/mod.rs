@@ -5,8 +5,8 @@
 //! function is cut as well as a loop. Any failure stops the plugin for good and keeps the cause:
 //! starting it again is the operator's decision (#178).
 //!
-//! [`Subscription`] turns the local session changes into events for one plugin (#177). Nothing in
-//! the daemon starts a plugin yet: that needs the operator's approval (#178).
+//! [`Subscription`] turns the local session changes into events for one plugin (#177). The daemon
+//! only starts what the operator approved: see `server/plugins.rs` (#178).
 
 mod events;
 mod runtime;
@@ -144,6 +144,14 @@ impl Host {
     }
 
     pub fn failure(&self) -> Option<&Failure> {
+        self.failure.as_ref()
+    }
+
+    /// Notice a process that ended by itself between two events.
+    pub fn check(&mut self) -> Option<&Failure> {
+        if self.failure.is_none() && !matches!(self.child.try_wait(), Ok(None)) {
+            self.failure = Some(Failure::Exited);
+        }
         self.failure.as_ref()
     }
 

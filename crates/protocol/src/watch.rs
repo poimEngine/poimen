@@ -16,12 +16,19 @@ pub struct Scope {
     pub threads: bool,
 }
 
+/// The projection of the terminals of this machine. A scope has to name this kind to see it:
+/// "every kind" leaves it out, for local readers and for other machines.
+pub const SESSION_KIND: &str = "Session";
+
 impl Scope {
     pub fn includes(&self, item: &Resource) -> bool {
         item.owner_machine == self.origin
             && item.workspace == self.workspace
             && (self.threads || !item.spec.contains_key(THREAD_MARK))
-            && self.kind.as_ref().is_none_or(|k| k == &item.kind)
+            && match &self.kind {
+                Some(kind) => kind == &item.kind,
+                None => item.kind != SESSION_KIND,
+            }
             && self.phase.as_ref().is_none_or(|p| p == &item.status.phase)
             && self.target.as_ref().is_none_or(|t| {
                 item.spec.get("target").and_then(|v| v.as_str()) == Some(t.as_str())

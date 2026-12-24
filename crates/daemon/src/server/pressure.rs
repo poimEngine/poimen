@@ -23,6 +23,7 @@ pub(super) fn start(
     registry: Weak<Mutex<Registry>>,
     governor: Arc<dyn ResourceGovernor>,
     adopted: BTreeSet<SessionId>,
+    plugins: Arc<Mutex<BTreeSet<u32>>>,
 ) -> std::io::Result<()> {
     if !governor.live_reclaim() {
         return Ok(());
@@ -31,7 +32,7 @@ pub(super) fn start(
         loop {
             thread::sleep(Duration::from_secs(2));
             let Some(reg) = registry.upgrade() else { break };
-            let _ = tick(&reg, governor.as_ref(), &adopted);
+            let _ = tick(&reg, governor.as_ref(), &adopted, &plugins);
         }
     })?;
     Ok(())
@@ -41,6 +42,7 @@ fn tick(
     registry: &Mutex<Registry>,
     governor: &dyn ResourceGovernor,
     adopted: &BTreeSet<SessionId>,
+    plugins: &Mutex<BTreeSet<u32>>,
 ) -> Option<()> {
     let targets: BTreeMap<_, _> = lock(registry)
         .sessions
@@ -64,6 +66,9 @@ fn tick(
         return None;
     }
     let mut overhead = host::rss(std::process::id())?;
+    for &pid in lock(plugins).iter() {
+        overhead = overhead.checked_add(host::rss(pid).unwrap_or(0))?;
+    }
     let mut samples = Vec::with_capacity(targets.len());
     let mut eligible = BTreeMap::new();
     for (&id, t) in &targets {

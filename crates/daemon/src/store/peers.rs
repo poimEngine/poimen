@@ -9,6 +9,7 @@ use super::{Store, db_err};
 use crate::watch::Scope;
 use poimen_protocol::terminal::Access;
 use poimen_protocol::v2::Selector;
+use poimen_protocol::watch::SESSION_KIND;
 use rusqlite::params;
 use std::io;
 
@@ -31,7 +32,7 @@ fn valid_name(s: &str) -> bool {
 pub struct PeerGrant {
     pub peer: String,
     pub workspace: String,
-    /// Kinds the peer may see. Empty means every kind of the workspace.
+    /// Kinds the peer may see. Empty means every kind of the workspace except `Session`.
     pub kinds: Vec<String>,
 }
 
@@ -313,12 +314,13 @@ impl Store {
             .iter()
             .find(|g| g.workspace == wanted.workspace)
             .ok_or(PeerDenied::Denied(Denied::NoGrant))?;
-        if !grant.kinds.is_empty()
-            && !wanted
-                .kind
-                .as_ref()
-                .is_some_and(|k| grant.kinds.contains(k))
-        {
+        let named = wanted
+            .kind
+            .as_ref()
+            .is_some_and(|k| grant.kinds.contains(k));
+        // "Every kind" does not include the terminals: the operator has to name them.
+        let terminals = wanted.kind.as_deref() == Some(SESSION_KIND);
+        if !named && (terminals || !grant.kinds.is_empty()) {
             return Err(PeerDenied::Denied(Denied::Kind));
         }
         Ok(Scope {

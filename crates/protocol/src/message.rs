@@ -245,6 +245,26 @@ pub enum RequestBody {
     TerminalTicket {
         peer: String,
     },
+    /// The plugins of this machine, with what each one may do and why it is stopped. Operator only,
+    /// like the rest of the plugin requests.
+    PluginList,
+    /// Approve exactly this version of a plugin, start it and turn it on in the user file.
+    PluginEnable {
+        plugin: String,
+        fingerprint: String,
+    },
+    /// Stop a plugin, withdraw its approval and its notices, and turn it off in the user file.
+    PluginDisable {
+        plugin: String,
+    },
+    /// Read the files again and replace the process, if that version is approved.
+    PluginReload {
+        plugin: String,
+    },
+    /// The notices after this number, oldest first and a few at a time.
+    PluginNotices {
+        after: u64,
+    },
     /// Send a structured message from one agent pane to another pane (or broadcast to workspace when `to` is `None`).
     SendMessage {
         #[serde(with = "workspace_id")]
@@ -423,6 +443,16 @@ pub enum ResponseBody {
     TerminalTicket {
         path: String,
         ticket: String,
+    },
+    /// Answer to the plugin requests that change or list them.
+    Plugins {
+        rows: Vec<PluginInfo>,
+    },
+    /// Answer to `PluginNotices`. `last` is the newest number given so far; it starts again with
+    /// the daemon.
+    PluginNotices {
+        notices: Vec<PluginNotice>,
+        last: u64,
     },
     /// Answer to `MeshPending`.
     MeshPending {
@@ -644,6 +674,47 @@ pub struct PeerGrantInfo {
 
 fn yes() -> bool {
     true
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PluginInfo {
+    pub id: String,
+    /// What the files say now. Absent when they are not valid.
+    pub version: Option<String>,
+    pub fingerprint: Option<String>,
+    pub permissions: Vec<String>,
+    /// The user file asks for it.
+    pub enabled: bool,
+    /// The operator approved these same files on this machine.
+    pub approved: bool,
+    /// The fingerprint of the running process, which may be an earlier approved version.
+    pub running: Option<String>,
+    pub error: Option<String>,
+}
+
+impl PluginInfo {
+    /// One word for people, the same in every client.
+    pub fn state(&self) -> &'static str {
+        match (&self.running, &self.fingerprint) {
+            (Some(r), Some(f)) if r == f => "running",
+            (Some(_), _) => "running-old",
+            (None, None) => "invalid",
+            (None, _) if !self.enabled => "off",
+            (None, _) if !self.approved => "needs-approval",
+            _ => "stopped",
+        }
+    }
+}
+
+/// A line of plain text that a plugin asked to show.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PluginNotice {
+    pub seq: u64,
+    pub plugin: String,
+    /// The session the event was about, such as `s1`.
+    #[serde(with = "session_id")]
+    pub session: SessionId,
+    pub text: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

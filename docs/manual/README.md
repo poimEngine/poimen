@@ -246,7 +246,7 @@ poimen.setup({
 ```
 ### Plugins locales (`[plugins.<id>]`, en preparación)
 
-Poimen ya valida el formato de los plugins y tiene el proceso aislado que los ejecutará, pero **el daemon todavía no arranca ninguno** ni hay comandos `poimen plugin`. Cada plugin va en `~/.config/poimen/plugins/<id>/`, con `plugin.toml` y `main.lua`. El formato completo está en [plugins.md](../configuration/plugins.md).
+El daemon ya ejecuta los plugins que apruebes, pero **todavía no hay comandos para aprobarlos** (`poimen plugin` y `:plugins`). Cada plugin va en `~/.config/poimen/plugins/<id>/`, con `plugin.toml` y `main.lua`. El formato completo está en [plugins.md](../configuration/plugins.md).
 
 ```toml
 # ~/.config/poimen/config.toml
@@ -256,7 +256,8 @@ enabled = true
 
 - Sin esa entrada, el plugin está desactivado. `enabled = true` solo lo solicita: seguirá inactivo hasta que lo apruebes en este equipo, cuando exista ese paso.
 - Solo vale en tu `config.toml`. Se rechaza en `init.lua` y en `.poimen/config.toml` de un proyecto.
-- Límites previstos por plugin: 8 MiB de memoria Lua, 500 ms para arrancar y 50 ms por evento. Al superarlos se detiene solo ese plugin y no se reinicia.
+- La aprobación vale para esos archivos exactos, en este usuario y equipo. Si cambias `plugin.toml` o `main.lua`, hay que aprobarlos otra vez.
+- Límites por plugin: 8 MiB de memoria Lua, 500 ms para arrancar y 50 ms por evento. Al superarlos se detiene solo ese plugin y no se reinicia.
 - `poimen plugin-host` es un modo interno, como `holder`. No hace falta ejecutarlo a mano.
 - `poimen config check` valida esta tabla, pero aún no los archivos del plugin.
 - Antes de volver a una versión anterior de Poimen, quita `[plugins]`: las versiones antiguas rechazan tablas que no conocen.
@@ -282,7 +283,7 @@ allowed = ["<id de 64 caracteres hexadecimales>"]   # vacío: no admite a nadie
 Para dar acceso a un equipo remoto hay dos pasos: estar en `allowed` solo le deja conectar; lo que puede ver lo fija una concesión que decide el operador desde esta máquina:
 
 ```bash
-poimen mesh grant <id-del-par> <workspace> [--kind Task --kind Run]   # sin --kind: todo el workspace
+poimen mesh grant <id-del-par> <workspace> [--kind Task --kind Run]   # sin --kind: todo menos Session
 poimen mesh terminals <id-del-par> <workspace> observe|write|off       # terminales: ver, ver y escribir, o quitar
 poimen mesh sessions <id-del-equipo>                                   # qué terminales de ese equipo puedes abrir
 poimen mesh terminal <id-del-equipo> <sesión> [--write]               # ver (y con --write, escribir en) un terminal de otro equipo; Ctrl-] sale
@@ -985,4 +986,5 @@ La salida estándar contiene un informe JSON. `queue_ms` mide la espera, `worker
 | 2026-12-24 | Issue #177 (P43, eventos para plugins) | Un plugin con `sessions.read` podrá saber que terminó una sesión, y con `ui.notify` pedir un aviso de una línea y hasta 256 caracteres. Solo recibe el UID, la fase y una clave del cambio. Sin efecto todavía para el usuario: el daemon no publica sus sesiones ni arranca plugins hasta #178. |
 | 2026-12-24 | Invitaciones que otra máquina puede usar | Las invitaciones (`mesh invite`, `pair`) y las direcciones que un equipo anuncia ya no llevan `127.0.0.1` ni `[::1]` cuando hay ruta de red: llevan la dirección con la que el equipo sale a la red, así que `mesh join` funciona desde otra máquina sin editar la invitación. Sin ruta (equipo sin red) sigue usando loopback, útil solo en la misma máquina. Se vio en una prueba con dos pods del clúster. |
 | 2026-12-24 | Lista de terminales de otro equipo y guía de conexión | `poimen mesh sessions ID` lista los terminales de otro equipo que puedes abrir (id, workspace, tab, panel y `observe` o `write`), solo de los workspaces con permiso. Nueva sección «Guía paso a paso: conectar dos equipos y abrir un terminal del otro», con qué pasa por dentro en cada paso y qué hacer si algo falla. |
+| 2026-12-24 | Issue #178 (P44, primera parte: aprobación de plugins) | El daemon arranca los plugins solicitados y aprobados, les entrega la salida de las sesiones y guarda sus últimos 64 avisos. Los terminales se publican como recursos `Session`, solo con su nombre y fase. Un permiso de otro equipo solo los incluye con `--kind Session`. Faltan los comandos y la vista de la TUI. |
 | 2026-12-24 | Sidebar con terminales de otros equipos | La sidebar de la TUI muestra los equipos `online` de tu red y los terminales que cada uno te deja abrir (`[RO]` mirar, `[RW]` escribir). Enter o clic pliega el equipo o abre el terminal en el modal remoto. Se refresca cada 5 s en segundo plano y se oculta al filtrar. |
