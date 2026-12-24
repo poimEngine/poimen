@@ -70,6 +70,32 @@ pub struct RemoteView {
     pub writable: bool,
 }
 
+/// What one machine answered when asked which terminals it lets this one open.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RemoteListing {
+    Loading,
+    Ready(Vec<poimen_protocol::terminal::Listed>),
+    /// Why it could not be asked (offline, no access at all, timed out).
+    Failed(String),
+}
+
+/// One online machine of the network in the sidebar.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RemoteMachine {
+    pub id: String,
+    /// `direct` or `relay`.
+    pub via: Option<String>,
+    pub rtt_ms: Option<u64>,
+    pub listing: RemoteListing,
+}
+
+/// The sidebar's remote part: machines in the order the fleet lists them, and which are folded.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct RemoteTree {
+    pub machines: Vec<RemoteMachine>,
+    pub collapsed: BTreeSet<String>,
+}
+
 /// The network fleet as the daemon reports it: one row per other machine, or a note saying why
 /// there are none (link off, no network yet). Nothing here can be attached.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -152,6 +178,8 @@ pub struct ViewState {
     pub active_tab: Option<TabId>,
     pub directory: Directory,
     pub tree_selected: usize,
+    /// Other machines of the network and what each lets this one open (the sidebar's lower part).
+    pub remote_tree: RemoteTree,
     /// Manual mouse-wheel position. Keyboard focus changes restore automatic tracking.
     pub agent_offset: Option<usize>,
     pub collapsed_workspaces: BTreeSet<WorkspaceId>,
@@ -276,6 +304,8 @@ impl ViewState {
                 let pane = self.session_by_id(*session)?;
                 Some((pane.pane_id.clone()?, pane.names.pane.clone()))
             }
+            // Another machine's names are not ours to change.
+            TreeRow::Machine { .. } | TreeRow::RemotePane { .. } => None,
         }
     }
 
@@ -289,7 +319,17 @@ impl ViewState {
         }
     }
 
+    /// The local tree, then one row per online machine with the terminals it lets this one open.
+    /// While a filter is typed only local rows stay: the remote ones are not searched.
     pub fn tree_rows(&self) -> Vec<TreeRow> {
+        let mut rows = self.local_tree_rows();
+        if self.filter_input.is_empty() {
+            rows.extend(crate::remote_tree::rows(&self.remote_tree));
+        }
+        rows
+    }
+
+    fn local_tree_rows(&self) -> Vec<TreeRow> {
         workspace_tree(
             &self.sessions,
             &self.directory,
@@ -394,6 +434,8 @@ pub enum HitAction {
     ClosePane(SessionId),
     SelectSession(usize),
     ToggleWorkspace(WorkspaceId),
+    /// A row of the sidebar that belongs to another machine (by its position in the tree).
+    ActivateTreeRow(usize),
     SelectTab(TabId),
     CloseTab(TabId),
     FocusAgent(SessionId),
@@ -1021,6 +1063,39 @@ fn render_workspace_tree_panel(
                         activity_style(*activity, ascii, palette)
                     };
                     (label, HitAction::FocusPane(*session), style)
+                }
+                TreeRow::Machine {
+                    id,
+                    status,
+                    collapsed,
+                } => {
+                    let arrow = if *collapsed {
+                        if ascii { ">" } else { "▸" }
+                    } else if ascii {
+                        "v"
+                    } else {
+                        "▾"
+                    };
+                    let name = &id[..id.len().min(8)];
+                    let text = format!("{arrow} @{name} ({status})");
+                    (
+                        text,
+                        HitAction::ActivateTreeRow(idx),
+                        Style::default().add_modifier(Modifier::BOLD),
+                    )
+                }
+                TreeRow::RemotePane {
+                    target,
+                    pane,
+                    write,
+                    ..
+                } => {
+                    let tag = if *write { "[RW]" } else { "[RO]" };
+                    (
+                        format!("   {tag} {pane} ({target})"),
+                        HitAction::ActivateTreeRow(idx),
+                        Style::default(),
+                    )
                 }
             };
 
