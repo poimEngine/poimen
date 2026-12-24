@@ -66,6 +66,7 @@ pub const CAPABILITIES: &[&str] = &[
     "thread_queue_resume",
     "thread_interrupt",
     "thread_close",
+    "thread_steer",
 ];
 pub const MAX_WAIT_MS: u32 = 15_000;
 pub const MAX_DEADLINE_MS: u64 = 60_000;
@@ -435,6 +436,16 @@ pub enum Operation {
     ThreadClose {
         thread: Uuid,
     },
+    /// Give the agent more text while it works on `turn`. It is never queued:
+    /// without the capability the answer is `steering_unsupported`. In the
+    /// events it is the item `steer:` and `request_id`, open until the agent
+    /// answers and `done` if it took the text.
+    ThreadSteer {
+        thread: Uuid,
+        turn: Uuid,
+        request_id: Uuid,
+        text: String,
+    },
 }
 
 impl Operation {
@@ -488,6 +499,7 @@ impl Operation {
             Self::ThreadQueueResume { .. } => "thread_queue_resume",
             Self::ThreadInterrupt { .. } => "thread_interrupt",
             Self::ThreadClose { .. } => "thread_close",
+            Self::ThreadSteer { .. } => "thread_steer",
         }
     }
 }

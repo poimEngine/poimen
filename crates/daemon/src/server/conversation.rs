@@ -4,7 +4,7 @@ use super::{Shared, capacity, handle_stop, lock, start_reserved};
 use crate::agent_channel::{AgentChannel, Received};
 use crate::transport::session_dir;
 use poimen_domain::session::SessionId;
-use poimen_domain::thread::AgentEvent;
+use poimen_domain::thread::{AgentEvent, STEER_ITEM};
 use poimen_domain::topology::MachineId;
 use poimen_protocol::holder::FrameKind;
 use poimen_protocol::v2::threads::{MAX_MESSAGE, SentMessage};
@@ -230,6 +230,52 @@ pub(super) fn interrupt(
     drop(live);
     shared.control.signal();
     Ok(sent)
+}
+
+/// Give the agent more text for `turn` while it works. It never becomes a
+/// message of the queue.
+pub(super) fn steer(
+    shared: &Shared,
+    thread: Uuid,
+    turn: Uuid,
+    request: Uuid,
+    text: &str,
+) -> Result<SentMessage, &'static str> {
+    check_text(text)?;
+    let owner = owner(shared);
+    let live = lock(&shared.conversations);
+    let mut talk = live.get(&thread).map(|t| lock(t));
+    let mut store = lock(&shared.store);
+    let old = store.sent_correction(thread, turn, request, text);
+    if let Some(old) = old.map_err(|e| e.code())? {
+        return Ok(old);
+    }
+    store.thread(thread).map_err(|e| e.code())?;
+    // Without its agent the turn is about to end.
+    let talk = talk.as_mut().ok_or("conflict")?;
+    if talk.message.is_some() {
+        return Err("not_ready");
+    }
+    if !talk.acp.steering() {
+        return Err("steering_unsupported");
+    }
+    let sent = store
+        .correct_turn(&owner, thread, turn, request, text, shared.threads_quota)
+        .map_err(|e| e.code())?;
+    drop(store);
+    let line = talk.acp.steer(&format!("{STEER_ITEM}{request}"), text);
+    talk.lines.extend(line);
+    // Without a process its reader ends the turn.
+    let _ = talk.flush();
+    shared.control.signal();
+    Ok(sent)
+}
+
+/// Whether the agent of a thread takes corrections, once it is ready. `None`
+/// without an agent. One that is starting counts, before the store knows it.
+pub(super) fn steering(shared: &Shared, thread: Uuid) -> Option<bool> {
+    let live = lock(&shared.conversations);
+    live.get(&thread).map(|t| lock(t).acp.steering())
 }
 
 /// Stop the agent of a thread. It is gone when the thread has no `agent`.

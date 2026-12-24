@@ -275,6 +275,11 @@ fn matches_request(op: &Operation, reply: &Reply) -> bool {
                 request_id: uid,
                 ..
             }
+            | Operation::ThreadSteer {
+                thread,
+                request_id: uid,
+                ..
+            }
             | Operation::ThreadMessageEdit {
                 thread,
                 message: uid,

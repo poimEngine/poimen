@@ -644,6 +644,17 @@ fn examples() -> Vec<(Operation, Reply)> {
             },
         ),
         (
+            Operation::ThreadSteer {
+                thread: uid(20),
+                turn: uid(21),
+                request_id: uid(22),
+                text: "Use the other parser".into(),
+            },
+            Reply::ThreadMessage {
+                message: message("delivering", 1, 0),
+            },
+        ),
+        (
             Operation::ThreadClose { thread: uid(20) },
             Reply::Thread {
                 thread: thread("Parser", 4),
@@ -667,6 +678,7 @@ fn thread(title: &str, last: u64) -> threads::ThreadInfo {
         queued: 0,
         paused: false,
         agent: true,
+        steering: true,
     }
 }
 

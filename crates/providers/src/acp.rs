@@ -114,9 +114,19 @@ pub struct Acp {
     mode: String,
     session: String,
     phase: Phase,
-    /// The last request that was sent. There is never more than one waiting.
+    /// The request that moves the phase. There is never more than one waiting.
     request: u64,
+    /// The number of the last request of any kind.
+    last: u64,
     turn: Turn,
+    /// Whether the agent takes corrections in the middle of a turn.
+    steering: bool,
+    /// Corrections without an answer. `None` once their turn is over.
+    steers: BTreeMap<u64, Option<String>>,
+}
+
+fn request(id: u64, method: &str, params: Value) -> String {
+    json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params}).to_string()
 }
 
 fn text<'a>(value: &'a Value, key: &str) -> Result<&'a str, Fault> {
@@ -161,7 +171,10 @@ impl Acp {
             session: String::new(),
             phase: Phase::Initialize,
             request: 0,
+            last: 0,
             turn: Turn::default(),
+            steering: false,
+            steers: BTreeMap::new(),
         };
         // Neither files nor terminals are offered: the agent uses its own tools.
         let first = acp.ask(
@@ -201,10 +214,51 @@ impl Acp {
         Some(json!({"jsonrpc": "2.0", "method": "session/cancel", "params": params}).to_string())
     }
 
+    /// Whether a correction can be sent now or in the next turn. It is known
+    /// only once the agent is ready.
+    pub fn steering(&self) -> bool {
+        self.steering
+    }
+
+    /// Add `message` to the turn in progress. The agent answers by closing
+    /// `item`, which the caller has opened. `None` when it cannot take it.
+    pub fn steer(&mut self, item: &str, message: &str) -> Option<String> {
+        if !self.steering || self.phase != (Phase::Prompt { cancelled: false }) {
+            return None;
+        }
+        self.last += 1;
+        self.steers.insert(self.last, Some(item.into()));
+        let params = json!({
+            "sessionId": self.session,
+            "prompt": [{"type": "text", "text": message}],
+            // Without a turn it must not start one that nobody follows.
+            "_meta": {"steering": {"idleBehavior": "promptRequired"}},
+        });
+        Some(request(self.last, "_session/steering", params))
+    }
+
     fn ask(&mut self, method: &str, params: Value) -> String {
-        self.request += 1;
-        json!({"jsonrpc": "2.0", "id": self.request, "method": method, "params": params})
-            .to_string()
+        self.last += 1;
+        self.request = self.last;
+        request(self.request, method, params)
+    }
+
+    fn steered(
+        &mut self,
+        id: u64,
+        message: &Value,
+        events: &mut Vec<AgentEvent>,
+    ) -> Result<(), Fault> {
+        let item = self.steers.remove(&id).flatten();
+        let ending = match message["result"]["outcome"].as_str() {
+            Some("injected") => Ending::Done,
+            Some("promptRequired") => Ending::Failed,
+            None if message["error"]["code"].is_i64() => Ending::Failed,
+            // It may have started a turn on its own.
+            _ => return Err(Fault::Message),
+        };
+        events.extend(item.map(|item| AgentEvent::Close { item, ending }));
+        Ok(())
     }
 
     /// Read one line. After a fault nothing more can be read.
@@ -238,6 +292,10 @@ impl Acp {
             (None, Some(id)) if id.as_u64() == Some(self.request) => {
                 self.answered(&message, &mut step)?
             }
+            (None, Some(id)) if id.as_u64().is_some_and(|id| self.steers.contains_key(&id)) => {
+                let id = id.as_u64().unwrap_or_default();
+                self.steered(id, &message, &mut step.events)?
+            }
             _ => return Err(Fault::Message),
         }
         Ok(step)
@@ -264,6 +322,7 @@ impl Acp {
             (Phase::SetMode, Some(_)) => return Err(Fault::Mode),
             (Phase::Prompt { .. }, Some(code)) => {
                 self.phase = Phase::Ready;
+                self.steers.values_mut().for_each(|item| *item = None);
                 step.events
                     .extend(failure(&format!("The agent answered with error {code}.")));
             }
@@ -272,6 +331,7 @@ impl Acp {
                 if result["protocolVersion"].as_u64() != Some(PROTOCOL_VERSION) {
                     return Err(Fault::Version);
                 }
+                self.steering = result["_meta"]["steering"]["supported"] == true;
                 self.phase = Phase::NewSession;
                 let params = json!({"cwd": self.cwd, "mcpServers": []});
                 step.send.push(self.ask("session/new", params));
@@ -308,6 +368,8 @@ impl Acp {
         cancelled: bool,
         events: &mut Vec<AgentEvent>,
     ) -> Result<(), Fault> {
+        // The end of the turn closes them. A late answer changes nothing.
+        let steers: Vec<_> = self.steers.values_mut().filter_map(Option::take).collect();
         let failed = match reason {
             "end_turn" => None,
             "cancelled" if cancelled => {
@@ -324,8 +386,14 @@ impl Acp {
             events.extend(failure(text));
             return Ok(());
         }
-        // A tool that never reported its end did not end well.
+        // Neither a tool that never reported its end nor a correction that the
+        // agent did not confirm ended well.
         let ending = Ending::Failed;
+        events.extend(
+            steers
+                .into_iter()
+                .map(|item| AgentEvent::Close { item, ending }),
+        );
         for (id, tool) in &self.turn.tools {
             if tool.is_some() {
                 let item = format!("tool:{id}");
@@ -590,7 +658,8 @@ mod tests {
     }
     fn ready() -> Acp {
         let (mut acp, _) = Acp::start("/w", "ask");
-        acp.receive(&result(&acp, json!({"protocolVersion": 1})))
+        let meta = json!({"steering": {"supported": true}});
+        acp.receive(&result(&acp, json!({"protocolVersion": 1, "_meta": meta})))
             .unwrap();
         let modes = json!({"currentModeId": "auto", "availableModes": [{"id": "ask"}]});
         let session = result(&acp, json!({"sessionId": "s", "modes": modes}));
@@ -712,6 +781,69 @@ mod tests {
         let mode = json!({"configOptions": [{"category": "mode", "currentValue": "auto"}]});
         let changed = prompted().receive(&update("config_option_update", mode));
         assert_eq!(changed, Err(Fault::Mode));
+    }
+
+    #[test]
+    fn a_correction_ends_as_the_agent_says_and_never_starts_a_turn() {
+        assert_eq!(ready().steer("s", "x"), None);
+        let mut plain = prompted();
+        plain.steering = false;
+        assert_eq!(plain.steer("s", "x"), None);
+        let closed = |ending| AgentEvent::Close {
+            item: "s".into(),
+            ending,
+        };
+        let send = |acp: &mut Acp, item| {
+            let sent = acp.steer(item, "left").unwrap();
+            assert!(sent.contains("promptRequired") && sent.contains("left"));
+            serde_json::from_str::<Value>(&sent).unwrap()["id"].clone()
+        };
+        for (answer, ending) in [
+            (json!({"result": {"outcome": "injected"}}), Ending::Done),
+            (
+                json!({"result": {"outcome": "promptRequired"}}),
+                Ending::Failed,
+            ),
+            (
+                json!({"error": {"code": -32000, "message": "SECRET"}}),
+                Ending::Failed,
+            ),
+        ] {
+            let mut acp = prompted();
+            let mut answer = answer;
+            answer["id"] = send(&mut acp, "s");
+            let step = acp.receive(&line(answer.clone())).unwrap();
+            assert_eq!(step.events, [closed(ending)]);
+            // Only once, and the turn goes on.
+            assert_eq!(acp.receive(&line(answer)), Err(Fault::Message));
+        }
+        let mut acp = prompted();
+        let id = send(&mut acp, "s");
+        let other = json!({"id": id, "result": {"outcome": "startedNewTurn"}});
+        assert_eq!(acp.receive(&line(other)), Err(Fault::Message));
+        // The turn ends before the answer.
+        let mut acp = prompted();
+        let id = send(&mut acp, "s");
+        let end = result(&acp, json!({"stopReason": "end_turn"}));
+        let events = acp.receive(&end).unwrap().events;
+        assert_eq!(
+            events,
+            [closed(Ending::Failed), AgentEvent::EndTurn(Ending::Done)]
+        );
+        assert!(acp.prompt("next").is_some());
+        let late = line(json!({"id": id, "result": {"outcome": "injected"}}));
+        assert_eq!(acp.receive(&late).unwrap(), Step::default());
+        // Also when it ends with an error.
+        let mut acp = prompted();
+        let id = send(&mut acp, "s");
+        let error = line(json!({"id": acp.request, "error": {"code": -1}}));
+        acp.receive(&error).unwrap();
+        let late = line(json!({"id": id, "result": {"outcome": "injected"}}));
+        assert_eq!(acp.receive(&late).unwrap(), Step::default());
+        // After asking for the end there is nothing to correct.
+        acp.prompt("next").unwrap();
+        acp.cancel().unwrap();
+        assert_eq!(acp.steer("s", "x"), None);
     }
 
     #[test]

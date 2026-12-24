@@ -13,6 +13,9 @@ pub const MAX_THREAD_TITLE: usize = 1024;
 /// Bytes in the name of an item. Providers choose some of them.
 pub const MAX_ITEM_NAME: usize = 256;
 
+/// The item of a correction: this and the UID of its request.
+pub const STEER_ITEM: &str = "steer:";
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(rename_all = "snake_case")]

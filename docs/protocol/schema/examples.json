@@ -1561,7 +1561,7 @@
   "thread_close": {
     "invalid_request": {
       "deadline_ms": 800000,
-      "id": 49,
+      "id": 50,
       "operation": {
         "method": "thread_close",
         "principal": "untrusted",
@@ -1569,7 +1569,7 @@
       }
     },
     "rejection": {
-      "id": 49,
+      "id": 50,
       "result": {
         "code": "invalid_request",
         "message": "invalid_request",
@@ -1578,14 +1578,14 @@
     },
     "request": {
       "deadline_ms": 800000,
-      "id": 49,
+      "id": 50,
       "operation": {
         "method": "thread_close",
         "thread": "01990402-0000-7000-8000-000000000014"
       }
     },
     "response": {
-      "id": 49,
+      "id": 50,
       "result": {
         "thread": {
           "agent": true,
@@ -1597,6 +1597,7 @@
           "phase": "idle",
           "queued": 0,
           "reason": "created",
+          "steering": true,
           "thread": "01990402-0000-7000-8000-000000000014",
           "title": "Parser",
           "vendor": "claude-acp",
@@ -1651,6 +1652,7 @@
           "phase": "idle",
           "queued": 0,
           "reason": "created",
+          "steering": true,
           "thread": "01990402-0000-7000-8000-000000000014",
           "title": "Fix the parser",
           "vendor": "claude-acp",
@@ -1733,6 +1735,7 @@
           "phase": "idle",
           "queued": 0,
           "reason": "created",
+          "steering": true,
           "thread": "01990402-0000-7000-8000-000000000014",
           "title": "Fix the parser",
           "vendor": "claude-acp",
@@ -1830,6 +1833,7 @@
               "phase": "idle",
               "queued": 0,
               "reason": "created",
+              "steering": true,
               "thread": "01990402-0000-7000-8000-000000000014",
               "title": "Fix the parser",
               "vendor": "claude-acp",
@@ -2226,6 +2230,7 @@
           "phase": "idle",
           "queued": 0,
           "reason": "created",
+          "steering": true,
           "thread": "01990402-0000-7000-8000-000000000014",
           "title": "Parser",
           "vendor": "claude-acp",
@@ -2274,6 +2279,52 @@
           "ahead": 1,
           "message": "01990402-0000-7000-8000-000000000016",
           "state": "queued",
+          "thread": "01990402-0000-7000-8000-000000000014",
+          "version": 1
+        },
+        "type": "thread_message"
+      }
+    }
+  },
+  "thread_steer": {
+    "invalid_request": {
+      "deadline_ms": 800000,
+      "id": 49,
+      "operation": {
+        "method": "thread_steer",
+        "principal": "untrusted",
+        "request_id": "01990402-0000-7000-8000-000000000016",
+        "text": "Use the other parser",
+        "thread": "01990402-0000-7000-8000-000000000014",
+        "turn": "01990402-0000-7000-8000-000000000015"
+      }
+    },
+    "rejection": {
+      "id": 49,
+      "result": {
+        "code": "invalid_request",
+        "message": "invalid_request",
+        "type": "error"
+      }
+    },
+    "request": {
+      "deadline_ms": 800000,
+      "id": 49,
+      "operation": {
+        "method": "thread_steer",
+        "request_id": "01990402-0000-7000-8000-000000000016",
+        "text": "Use the other parser",
+        "thread": "01990402-0000-7000-8000-000000000014",
+        "turn": "01990402-0000-7000-8000-000000000015"
+      }
+    },
+    "response": {
+      "id": 49,
+      "result": {
+        "message": {
+          "ahead": 0,
+          "message": "01990402-0000-7000-8000-000000000016",
+          "state": "delivering",
           "thread": "01990402-0000-7000-8000-000000000014",
           "version": 1
         },

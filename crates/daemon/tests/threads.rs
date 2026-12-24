@@ -562,8 +562,20 @@ fn a_queue_is_edited_only_by_who_saw_it_and_survives_a_restart() {
     let mut store = dir.open();
     assert_eq!(waiting(&store, thread), ["SECRETnew", "SECRET2", "SECRET3"]);
     finish(&mut store, attempt, 1, Ending::Done);
+    // Whoever comes before the next one starts does not overtake it.
+    let hasty = Uuid::now_v7();
+    assert!(!send(&mut store, thread, hasty, "SECRET4").unwrap().1);
     let next = store.next_message(&me(), thread, QUOTA).unwrap();
     assert_eq!(next.as_deref(), Some("SECRETnew"));
+    // Only the turn in progress can be corrected.
+    let correct = |s: &mut Store, turn| {
+        s.correct_turn(&me(), thread, turn, Uuid::now_v7(), "SECRETfix", QUOTA)
+    };
+    assert!(matches!(
+        correct(&mut store, ids[2]),
+        Err(ThreadError::Conflict)
+    ));
+    assert_eq!(correct(&mut store, ids[1]).unwrap().state, "delivering");
     assert!(store.next_message(&me(), thread, QUOTA).unwrap().is_none());
     let started = store.remove_message(&me(), thread, ids[1]);
     assert!(matches!(started, Err(ThreadError::Conflict)));
@@ -602,6 +614,12 @@ fn a_paused_queue_waits_for_who_saw_the_pause() {
     assert_eq!(sent.state, "cancel_pending");
     let info = store.thread(thread).unwrap();
     assert_eq!(info.resource.status.phase, "cancel_pending");
+    let correct =
+        |s: &mut Store, turn| s.correct_turn(&me(), thread, turn, Uuid::now_v7(), "x", QUOTA);
+    assert!(matches!(
+        correct(&mut store, first),
+        Err(ThreadError::Conflict)
+    ));
     // It had already finished: the user still asked to stop.
     finish(&mut store, attempt, 1, Ending::Done);
     let again = store.cancel_turn(&me(), thread, first, false).unwrap();

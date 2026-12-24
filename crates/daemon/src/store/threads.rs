@@ -6,8 +6,8 @@ use poimen_domain::{
     resource::{Mutation, Rejection, Resource, Spec, Status},
     session::SessionId,
     thread::{
-        AgentEvent, Ending, ItemKind, MAX_EVENT_TEXT, MAX_ITEM_NAME, MAX_THREAD_TITLE, THREAD_MARK,
-        ThreadChange, ThreadEvent, chunks, clip,
+        AgentEvent, Ending, ItemKind, MAX_EVENT_TEXT, MAX_ITEM_NAME, MAX_THREAD_TITLE, STEER_ITEM,
+        THREAD_MARK, ThreadChange, ThreadEvent, chunks, clip,
     },
     topology::{MachineId, WorkspaceId},
 };
@@ -486,9 +486,51 @@ fn message(db: &Connection, thread: Uuid, uid: Uuid) -> Result<Option<Message>> 
         .optional()?)
 }
 
+/// The daemon puts the turn in it, so it only matches the same correction.
+fn steer_digest(turn: Uuid, text: &str) -> String {
+    digest(&format!("{STEER_ITEM}{turn}:{text}"))
+}
+
+/// How a correction ended is only in the events of its turn.
+fn steered(db: &Connection, thread: Uuid, uid: Uuid) -> Result<String> {
+    let item = format!("{STEER_ITEM}{uid}");
+    let ending: Option<String> = db
+        .query_row(
+            "SELECT json_extract(change,'$.ending') FROM thread_events
+             WHERE thread_uid=?1 AND json_extract(change,'$.op')='item_closed'
+             AND json_extract(change,'$.item')=?2",
+            params![thread.to_string(), item],
+            |r| r.get(0),
+        )
+        .optional()?;
+    Ok(match ending.as_deref() {
+        None => "delivering".into(),
+        Some("done") => "delivered".into(),
+        Some(other) => other.into(),
+    })
+}
+
+/// It becomes a resource later or never. Either way nobody else can have it.
+fn unused(tx: &Transaction<'_>, owner: &MachineId, row: &Resource, uid: Uuid) -> Result<()> {
+    let workspace = row.workspace.parse().map_err(|_| ThreadError::Invalid)?;
+    resource(uid, "Turn", owner, workspace, Some(row.uid), WORKING)?;
+    let taken: bool = tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM resources WHERE uid=?1)
+             OR EXISTS(SELECT 1 FROM retired_resources WHERE uid=?1)
+             OR EXISTS(SELECT 1 FROM thread_messages WHERE uid=?1)",
+        [uid.to_string()],
+        |r| r.get(0),
+    )?;
+    if taken {
+        return Err(ThreadError::Conflict);
+    }
+    Ok(())
+}
+
 fn sent(db: &Connection, thread: Uuid, uid: Uuid) -> Result<SentMessage> {
     let found = message(db, thread, uid)?.ok_or(ThreadError::Missing)?;
     let state = match &*found.state {
+        "steered" => steered(db, thread, uid)?,
         "started" => read_kind(db, uid, "Turn")?.status.phase,
         _ => found.state,
     };
@@ -697,18 +739,7 @@ impl Store {
             return Err(ThreadError::QuotaExceeded);
         }
         // Its turn can start much later, and must not fail then.
-        let workspace = row.workspace.parse().map_err(|_| ThreadError::Invalid)?;
-        resource(uid, "Turn", owner, workspace, Some(thread), WORKING)?;
-        let taken: bool = tx.query_row(
-            "SELECT EXISTS(SELECT 1 FROM resources WHERE uid=?1)
-                 OR EXISTS(SELECT 1 FROM retired_resources WHERE uid=?1)
-                 OR EXISTS(SELECT 1 FROM thread_messages WHERE uid=?1)",
-            [uid.to_string()],
-            |r| r.get(0),
-        )?;
-        if taken {
-            return Err(ThreadError::Conflict);
-        }
+        unused(&tx, owner, &row, uid)?;
         let key = thread.to_string();
         let queue: Option<(String, bool)> = tx
             .query_row(
@@ -987,6 +1018,60 @@ impl Store {
         }
         tx.commit()?;
         sent(&self.conn, thread, turn)
+    }
+
+    /// What became of a correction, or `None` when the thread never got it.
+    pub fn sent_correction(
+        &self,
+        thread: Uuid,
+        turn: Uuid,
+        uid: Uuid,
+        text: &str,
+    ) -> Result<Option<SentMessage>> {
+        match message(&self.conn, thread, uid)? {
+            None => Ok(None),
+            Some(old) if old.digest == steer_digest(turn, text) => {
+                sent(&self.conn, thread, uid).map(Some)
+            }
+            Some(_) => Err(ThreadError::Conflict),
+        }
+    }
+
+    /// Save a correction before the agent gets it, as an open item of its turn.
+    /// How the item closes says whether it was delivered.
+    pub fn correct_turn(
+        &mut self,
+        owner: &MachineId,
+        thread: Uuid,
+        turn: Uuid,
+        uid: Uuid,
+        text: &str,
+        quota: u64,
+    ) -> Result<SentMessage> {
+        let tx = self.thread_tx()?;
+        let row = read_kind(&tx, thread, "Thread")?;
+        if row.status.phase != WORKING || active_turn(&tx, thread)? != Some(turn) {
+            return Err(ThreadError::Conflict);
+        }
+        if usage(&tx)? >= quota {
+            return Err(ThreadError::QuotaExceeded);
+        }
+        unused(&tx, owner, &row, uid)?;
+        tx.execute(
+            "INSERT INTO thread_messages SELECT ?1,?2,coalesce(max(place),0)+1,?3,1,NULL,'steered'
+             FROM thread_messages WHERE thread_uid=?2",
+            params![
+                uid.to_string(),
+                thread.to_string(),
+                steer_digest(turn, text)
+            ],
+        )?;
+        let item = format!("{STEER_ITEM}{uid}");
+        open_item(&tx, thread, turn, item.clone(), ItemKind::UserMessage, None)?;
+        write_text(&tx, thread, turn, &item, text)?;
+        let sent = sent(&tx, thread, uid)?;
+        tx.commit()?;
+        Ok(sent)
     }
 
     pub fn active_turn(&self, thread: Uuid) -> Result<Option<Uuid>> {

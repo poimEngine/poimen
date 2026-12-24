@@ -38,8 +38,10 @@ fn config() -> String {
         "wait",
         "deaf",
         "steps",
+        "steer",
         "slow_start",
         "stubborn",
+        "stubborn_too",
         "exit_later",
         "secret",
         "version",
@@ -153,6 +155,14 @@ impl Daemon {
     fn send(&self, thread: Uuid, scenario: &str, text: &str) -> String {
         self.send_as(thread, Uuid::now_v7(), Some(scenario), text)
     }
+    fn steer(&self, thread: Uuid, turn: Uuid, request_id: Uuid, text: &str) -> String {
+        self.message(Operation::ThreadSteer {
+            thread,
+            turn,
+            request_id,
+            text: text.into(),
+        })
+    }
     fn interrupt(&self, thread: Uuid, turn: Uuid) -> String {
         self.message(Operation::ThreadInterrupt { thread, turn })
     }
@@ -186,10 +196,12 @@ impl Daemon {
     fn step(&self, text: &str) {
         fs::write(self.root.join(text), "").unwrap();
     }
-    fn agents(scenario: &str) -> usize {
+    /// The agents of this daemon, by the folder where they work.
+    fn agents(&self, scenario: &str) -> usize {
         let end = format!("fake-agent/acp\0{scenario}\0");
         let all = fs::read_dir("/proc").unwrap().flatten();
-        all.filter_map(|p| fs::read(p.path().join("cmdline")).ok())
+        all.filter(|p| fs::read_link(p.path().join("cwd")).is_ok_and(|d| d == self.root))
+            .filter_map(|p| fs::read(p.path().join("cmdline")).ok())
             .map(|c| String::from_utf8_lossy(&c).into_owned())
             .filter(|c| c.ends_with(&end) && !c.contains("holder"))
             .count()
@@ -425,16 +437,23 @@ fn an_agent_from_before_a_crash_is_gone_before_the_next_one_starts() {
     d.call(Operation::ThreadClose { thread: slow });
     assert_eq!(d.send(slow, "stubborn", "x"), "queued");
     until("not sent after closing", || {
-        assert!(Daemon::agents("stubborn") <= 1);
+        assert!(d.agents("stubborn") <= 1);
         d.endings(slow).len() == 2
     });
+    // What waited for a new agent also stops at a restart.
+    let (closed, _) = d.turn("stubborn_too");
+    d.call(Operation::ThreadClose { thread: closed });
+    assert_eq!(d.send(closed, "stubborn_too", "x"), "queued");
+    assert!(!d.info(closed).paused);
     d.crash(Duration::from_millis(1500));
+    assert!(d.info(closed).paused);
     assert_eq!(d.send(slow, "stubborn", "x"), "queued");
     until("no new turn", || {
-        assert!(Daemon::agents("stubborn") <= 1);
+        assert!(d.agents("stubborn") <= 1);
         d.endings(slow) == [Ending::Done; 3]
     });
     assert_eq!(d.endings(alone), [Ending::Failed]);
+    assert_eq!(d.waiting(closed), ["x"]);
 }
 
 #[test]
@@ -568,6 +587,7 @@ fn a_message_that_did_not_leave_yet_is_not_sent_after_an_interruption() {
         d.send_as(thread, turn, Some("slow_start"), "early"),
         "working"
     );
+    assert!(d.info(thread).agent);
     assert_eq!(d.interrupt(thread, turn), "cancelled");
     assert_eq!(d.send(thread, "slow_start", "second"), "working");
     d.step("start");
@@ -575,6 +595,18 @@ fn a_message_that_did_not_leave_yet_is_not_sent_after_an_interruption() {
     assert_eq!(d.endings(thread), [Ending::Cancelled, Ending::Done]);
     let said = d.text(thread, ItemKind::AgentMessage);
     assert_eq!(said, "Hello secondDone.");
+    // Nor when the agent gets ready with nothing else to do.
+    fs::remove_file(d.root.join("start")).unwrap();
+    let (alone, turn) = (d.thread(), Uuid::now_v7());
+    d.send_as(alone, turn, Some("slow_start"), "early");
+    assert_eq!(d.interrupt(alone, turn), "cancelled");
+    d.step("start");
+    thread::sleep(Duration::from_millis(500));
+    assert!(d.info(alone).agent);
+    assert_eq!(d.send(alone, "slow_start", "third"), "working");
+    until("no third turn", || d.endings(alone).len() == 2);
+    let said = d.text(alone, ItemKind::AgentMessage);
+    assert_eq!(said, "Hello thirdDone.");
     // Closing it while it starts also works.
     let other = d.thread();
     fs::remove_file(d.root.join("start")).unwrap();
@@ -583,7 +615,7 @@ fn a_message_that_did_not_leave_yet_is_not_sent_after_an_interruption() {
     until("not closed", || {
         d.endings(other) == [Ending::Cancelled] && !d.info(other).agent
     });
-    assert_eq!(Daemon::agents("slow_start"), 1);
+    assert_eq!(d.agents("slow_start"), 2);
 }
 
 #[test]
@@ -627,4 +659,60 @@ fn a_failed_turn_pauses_the_queue_and_its_vendor_is_read_again() {
             .ends_with("The vendor of this conversation cannot be used. Check your configuration.")
     );
     assert_eq!(d.processes(), 0);
+}
+
+#[test]
+fn a_correction_reaches_its_turn_once_or_says_that_it_did_not() {
+    let mut d = Daemon::start("steer");
+    let (thread, turn) = (d.thread(), Uuid::now_v7());
+    let ids = [(); 5].map(|_| Uuid::now_v7());
+    assert_eq!(d.steer(thread, turn, ids[0], "x"), "conflict");
+    d.send_as(thread, turn, Some("steer"), "x");
+    d.says(thread, "working");
+    assert!(d.info(thread).steering);
+    for _ in 0..3 {
+        let state = d.steer(thread, turn, ids[0], "left");
+        assert!(["delivering", "delivered"].contains(&&*state), "{state}");
+    }
+    d.says(thread, "working<left>");
+    let state = |d: &Daemon, id, text| d.steer(thread, turn, id, text);
+    assert_eq!(state(&d, ids[0], "left"), "delivered");
+    // The same request cannot say something else, nor become a message.
+    assert_eq!(state(&d, ids[0], "right"), "conflict");
+    assert_eq!(d.send_as(thread, ids[0], None, "left"), "conflict");
+    state(&d, ids[1], "refuse");
+    until("not refused", || state(&d, ids[1], "refuse") == "failed");
+    // An order for another turn, or for one that ended, is not sent.
+    let next = Uuid::now_v7();
+    assert_eq!(d.send_as(thread, next, None, "y"), "queued");
+    assert_eq!(d.steer(thread, next, ids[2], "z"), "conflict");
+    state(&d, ids[2], "late");
+    until("no next turn", || {
+        d.text(thread, ItemKind::AgentMessage) == "working<left>working"
+    });
+    assert_eq!(state(&d, ids[2], "late"), "failed");
+    assert_eq!(state(&d, ids[3], "after"), "conflict");
+    assert!(d.waiting(thread).is_empty());
+    assert_eq!(d.endings(thread), [Ending::Done]);
+    // The answer to this one never comes.
+    assert_eq!(d.steer(thread, next, ids[3], "silent"), "delivering");
+    d.crash(Duration::ZERO);
+    until("not failed", || d.endings(thread).len() == 2);
+    assert_eq!(d.steer(thread, next, ids[3], "silent"), "failed");
+    assert_eq!(
+        d.text(thread, ItemKind::UserMessage),
+        "xleftrefuselateysilent"
+    );
+    until("the secret stayed", || !holds(&d.root, SECRET));
+    // After an interruption there is nothing to correct.
+    let (other, turn) = (d.thread(), Uuid::now_v7());
+    d.send_as(other, turn, Some("deaf"), "x");
+    d.says(other, "working");
+    assert!(!d.info(other).steering);
+    assert_eq!(d.steer(other, turn, ids[4], "x"), "steering_unsupported");
+    assert!(d.waiting(other).is_empty());
+    assert_eq!(d.text(other, ItemKind::UserMessage), "x");
+    let (early, turn) = (d.thread(), Uuid::now_v7());
+    d.send_as(early, turn, Some("slow_start"), "x");
+    assert_eq!(d.steer(early, turn, ids[4], "x"), "not_ready");
 }

@@ -1686,6 +1686,39 @@
             "thread"
           ],
           "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "description": "Give the agent more text while it works on `turn`. It is never queued:\nwithout the capability the answer is `steering_unsupported`. In the\nevents it is the item `steer:` and `request_id`, open until the agent\nanswers and `done` if it took the text.",
+          "properties": {
+            "method": {
+              "const": "thread_steer",
+              "type": "string"
+            },
+            "request_id": {
+              "format": "uuid",
+              "type": "string"
+            },
+            "text": {
+              "type": "string"
+            },
+            "thread": {
+              "format": "uuid",
+              "type": "string"
+            },
+            "turn": {
+              "format": "uuid",
+              "type": "string"
+            }
+          },
+          "required": [
+            "method",
+            "thread",
+            "turn",
+            "request_id",
+            "text"
+          ],
+          "type": "object"
         }
       ]
     },
