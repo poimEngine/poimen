@@ -130,11 +130,14 @@ impl DaemonConn {
 }
 
 fn spawn_daemon_detached(poimen_exe: &Path, runtime_dir: &Path) -> Result<(), String> {
-    let args = [
+    let mut args = vec![
         "--runtime-dir".to_string(),
         runtime_dir.display().to_string(),
         "daemon".to_string(),
     ];
+    if poimen_config::safe_mode() {
+        args.insert(0, "--safe-mode".to_string());
+    }
     let mut setsid = Command::new("setsid");
     setsid
         .arg(poimen_exe)
@@ -655,6 +658,7 @@ fn begin_remote(
         Ok((title, rx)) => {
             state.remote = crate::layout::RemoteView {
                 title,
+                machine: machine.to_string(),
                 screen: None,
                 note: "connecting...".into(),
                 writable: false,
@@ -724,6 +728,12 @@ impl RemotePoller {
         }
         if !state.sidebar_open || self.last.is_some_and(|t| t.elapsed() < Self::EVERY) {
             return changed;
+        }
+        if state.remote_tree.hidden {
+            // Nothing is asked while the machines are hidden; what was known is dropped.
+            let had = !state.remote_tree.machines.is_empty();
+            state.remote_tree.machines.clear();
+            return changed || had;
         }
         self.last = Some(Instant::now());
         let fleet = load_fleet(daemon);
@@ -1155,6 +1165,7 @@ pub fn run_tui(runtime_dir: &Path, poimen_exe: &Path, ascii_only: bool) -> Resul
         fleet: Default::default(),
         pending: Vec::new(),
         pending_confirm: None,
+        plugins: Default::default(),
         remote: Default::default(),
         machine_rows: Vec::new(),
         work: Default::default(),
@@ -1173,6 +1184,8 @@ pub fn run_tui(runtime_dir: &Path, poimen_exe: &Path, ascii_only: bool) -> Resul
     let mut guard = TerminalGuard::enter(initial_cfg.tui.mouse)?;
 
     let mut work: Option<crate::work::Console> = None;
+    let mut notices = crate::plugins::Notices::default();
+    notices.poll(&mut |r| daemon.call(r)); // from here on, everything is news
     let mut remote_term: Option<crate::remote::RemoteTerm> = None;
     let mut remote_poller = RemotePoller::new();
     let mut want_remote: Option<(String, String, bool)> = None;
@@ -1378,6 +1391,15 @@ pub fn run_tui(runtime_dir: &Path, poimen_exe: &Path, ascii_only: bool) -> Resul
                     state.pending = pending;
                     needs_draw = true;
                 }
+            }
+            if state.overlay == OverlayMode::Plugins {
+                let before = state.plugins.clone();
+                state.plugins.refresh(&mut |r| daemon.call(r));
+                needs_draw |= before != state.plugins;
+            }
+            if let Some(notice) = notices.poll(&mut |r| daemon.call(r)) {
+                state.status_message = Some(notice);
+                needs_draw = true;
             }
             let waits = load_waits(&mut daemon, &state.sessions);
             let focused_id = state.panes.focused();
@@ -1691,6 +1713,20 @@ pub fn run_tui(runtime_dir: &Path, poimen_exe: &Path, ascii_only: bool) -> Resul
                                 }
                                 None
                             }
+                            KeyCode::Char('m') if state.overlay == OverlayMode::Machines => {
+                                state.remote_tree.hidden = !state.remote_tree.hidden;
+                                // Looking again right away when they come back.
+                                remote_poller.last = None;
+                                state.status_message = Some(
+                                    if state.remote_tree.hidden {
+                                        "other machines hidden from the sidebar"
+                                    } else {
+                                        "other machines shown in the sidebar"
+                                    }
+                                    .into(),
+                                );
+                                None
+                            }
                             KeyCode::Char('a') if state.overlay == OverlayMode::Machines => {
                                 // Ask first: approving lets a machine into the network.
                                 state.pending_confirm =
@@ -1730,6 +1766,14 @@ pub fn run_tui(runtime_dir: &Path, poimen_exe: &Path, ascii_only: bool) -> Resul
                                         &m,
                                     );
                                 }
+                                None
+                            }
+                            code
+                            @ (KeyCode::Enter | KeyCode::Char('e' | 'y' | 'n' | 'd' | 'r'))
+                                if state.overlay == OverlayMode::Plugins =>
+                            {
+                                let row = state.overlay_selected;
+                                state.plugins.key(code, row, &mut |r| daemon.call(r));
                                 None
                             }
                             KeyCode::Enter if state.overlay == OverlayMode::Patterns => {
@@ -2291,6 +2335,7 @@ pub fn run_tui(runtime_dir: &Path, poimen_exe: &Path, ascii_only: bool) -> Resul
                         Ok(PaletteCommand::OpenChangesOverlay) => Action::OpenChangesOverlay,
                         Ok(PaletteCommand::OpenTasksOverlay) => Action::OpenTasksOverlay,
                         Ok(PaletteCommand::OpenMachinesOverlay) => Action::OpenMachinesOverlay,
+                        Ok(PaletteCommand::OpenPluginsOverlay) => Action::OpenPluginsOverlay,
                         Ok(PaletteCommand::RemoteTerminal {
                             machine,
                             session,
@@ -3031,6 +3076,12 @@ pub fn run_tui(runtime_dir: &Path, poimen_exe: &Path, ascii_only: bool) -> Resul
                             state.overlay_selected = 0;
                             state.overlay = OverlayMode::Machines;
                         }
+                    }
+                    Action::OpenPluginsOverlay => {
+                        state.plugins = Default::default();
+                        state.plugins.refresh(&mut |r| daemon.call(r));
+                        state.overlay_selected = 0;
+                        state.overlay = OverlayMode::Plugins;
                     }
                     Action::OpenPatternsOverlay => {
                         if state.overlay == OverlayMode::Patterns {

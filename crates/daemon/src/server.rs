@@ -9,6 +9,7 @@ mod control;
 mod conversation;
 mod page;
 mod patterns;
+mod plugins;
 mod pressure;
 use page::Page;
 use poimen_protocol::PageCursor;
@@ -105,6 +106,7 @@ struct Shared {
     control: control::Hub,
     git: Arc<crate::git::Service>,
     patterns: std::sync::mpsc::SyncSender<()>,
+    plugins: plugins::Supervisor,
     store: Mutex<Store>,
     children: Mutex<Vec<std::process::Child>>,
     next_client: AtomicU64,
@@ -220,10 +222,17 @@ fn serve_inner(
         }
     })?;
     let governor: Arc<dyn ResourceGovernor> = governor.into();
-    pressure::start(Arc::downgrade(&registry), governor.clone(), adopted_set)?;
+    let plugins = plugins::Supervisor::default();
+    pressure::start(
+        Arc::downgrade(&registry),
+        governor.clone(),
+        adopted_set,
+        plugins.pids.clone(),
+    )?;
     let (patterns, wake) = std::sync::mpsc::sync_channel(1);
     let shared = Arc::new(Shared {
         patterns,
+        plugins,
         key: Arc::clone(&owned.key),
         threads_quota: control::threads_quota(cfg.owner_uid),
         conversations: Mutex::default(),
@@ -250,6 +259,7 @@ fn serve_inner(
 
     recovery::start(Arc::downgrade(&shared))?;
     patterns::start(Arc::downgrade(&shared), wake)?;
+    plugins::start(Arc::downgrade(&shared))?;
     conversation::recover(&shared)?;
     ready(&shared);
     // The network helper, stopped when this function returns however it returns.
@@ -516,6 +526,11 @@ fn handle_client(shared: Arc<Shared>, mut conn: UnixStream, client_id: ClientId)
                 handle_peer_revoke(&shared, &peer, workspace.as_deref())
             }
             RequestBody::PeerGrants { peer } => handle_peer_grants(&shared, peer.as_deref(), 0),
+            request @ (RequestBody::PluginList
+            | RequestBody::PluginEnable { .. }
+            | RequestBody::PluginDisable { .. }
+            | RequestBody::PluginReload { .. }
+            | RequestBody::PluginNotices { .. }) => plugins::handle(&shared, request),
             request @ (RequestBody::MeshCreate { .. }
             | RequestBody::MeshInvite { .. }
             | RequestBody::MeshJoin { .. }
@@ -2090,6 +2105,12 @@ fn allowed_for_pane(
         | RequestBody::MeshPending
         | RequestBody::MeshApprove { .. }
         | RequestBody::MeshDeny { .. }
+        // Approving code to run is the operator's call too.
+        | RequestBody::PluginList
+        | RequestBody::PluginEnable { .. }
+        | RequestBody::PluginDisable { .. }
+        | RequestBody::PluginReload { .. }
+        | RequestBody::PluginNotices { .. }
         | RequestBody::SetLabel { .. }
         | RequestBody::CreateWorkspace => false,
         // Handshake and authenticated coordination have separate checks.

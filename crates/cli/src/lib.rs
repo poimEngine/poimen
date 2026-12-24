@@ -6,6 +6,7 @@ mod commands;
 pub mod json_cli;
 mod mesh_help;
 mod pattern_control;
+mod plugin;
 mod pr;
 pub mod roles_cli;
 mod validation;
@@ -36,7 +37,9 @@ const USAGE: &str = "\
 poimen — persistent runtime for coding agents and shells
 
 USAGE:
-  poimen [--runtime-dir <DIR>] <COMMAND> [OPTIONS]
+  poimen [--runtime-dir <DIR>] [--safe-mode] <COMMAND> [OPTIONS]
+
+  --safe-mode                  Ignore init.lua and start no plugins, for this command only
 
 COMMANDS:
   tui [--ascii]                Open the interactive workspace TUI (auto-starts daemon)
@@ -100,6 +103,8 @@ COMMANDS:
                                Launch a role with private skills. Use --vendor simulator for offline use
   config <init|path|show|check|explain>
                                Manage and validate user configuration (~/.config/poimen/config.toml)
+  plugin <list [--json] | check ID | enable ID [--yes FINGERPRINT] | disable ID | reload ID>
+                               Review, approve and stop local Lua plugins
   holder --session <ID> --dir <DIR> [--cwd <DIR>] [--rows N] [--cols N] -- <CMD> [ARGS...]
                                Internal mode launched by the daemon to own one PTY
   plugin-host                  Internal mode launched by the daemon to run one plugin
@@ -143,6 +148,10 @@ where
                     message: "--runtime-dir requires a path".to_string(),
                 })?;
                 runtime_override = Some(PathBuf::from(dir));
+            }
+            "--safe-mode" => {
+                iter.next();
+                poimen_config::enter_safe_mode();
             }
             "-h" | "--help" => {
                 println!("{USAGE}");
@@ -276,6 +285,11 @@ where
             let (runtime, rest) =
                 extract_runtime_dir(runtime_override, rest).map_err(CliError::Message)?;
             run_mesh(&runtime, &rest).map_err(CliError::Message)
+        }
+        "plugin" => {
+            let (runtime, rest) =
+                extract_runtime_dir(runtime_override, rest).map_err(CliError::Message)?;
+            plugin::run(&runtime, &rest).map_err(CliError::Message)
         }
         "vendor" => roles_cli::run_vendor(&rest),
         "role" => roles_cli::run_role(&rest),

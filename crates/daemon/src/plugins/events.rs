@@ -3,6 +3,7 @@
 use super::{Failure, Host};
 use crate::watch::change_key;
 use poimen_config::plugins::{Permission, Plugin};
+use poimen_protocol::watch::SESSION_KIND;
 use poimen_sdk::watch::{Error, Progress, Scope, Source, View};
 use serde_json::{Value, json};
 use std::collections::{BTreeSet, VecDeque};
@@ -10,7 +11,6 @@ use std::collections::{BTreeSet, VecDeque};
 /// Events that may wait for one plugin.
 pub const MAX_PENDING: usize = 64;
 
-const KIND: &str = "Session";
 const EXITED: &str = "Exited";
 
 /// One plugin following the sessions of one workspace of this machine.
@@ -40,7 +40,7 @@ impl Subscription {
                     principal: format!("plugin:{}", plugin.id),
                     permission_epoch: 0,
                     workspace: workspace.into(),
-                    kind: Some(KIND.into()),
+                    kind: Some(SESSION_KIND.into()),
                     target: None,
                     phase: None,
                     threads: false,
@@ -111,6 +111,11 @@ impl Subscription {
             }
         }
         Ok(true)
+    }
+
+    /// The session of the oldest event.
+    pub fn next_uid(&self) -> Option<&str> {
+        self.pending.front()?["uid"].as_str()
     }
 
     /// Give the oldest event to the plugin, once, and return the notice it asks to show.

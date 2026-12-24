@@ -1,6 +1,6 @@
 # Plugin manifest, API 1
 
-Poimen can validate local Lua plugins has the isolated process that will run them (#176) and can turn session changes into events for them (#177). **The daemon does not start any plugin yet**: approval, `poimen plugin` and `:plugins` are #178.
+Poimen validates local Lua plugins and runs, each in its own process, the ones that the operator approved. Use `poimen plugin` to review and approve them.
 
 A plugin is a directory next to the user's `config.toml`:
 
@@ -29,6 +29,34 @@ Every key is required and any other key is rejected.
 
 `plugins/`, the plugin directory and both files follow the rules of [file safety](resolution.md#file-safety): real directories and regular files, no symbolic links, owned by the current user, not writable by group or others, at most 64 KiB per file. `main.lua` must be UTF-8 source, not compiled code. Its syntax is not checked here.
 
+## Commands
+
+| Command | What it does |
+| --- | --- |
+| `poimen plugin check ID` | Validates the files and prints the permissions and the fingerprint. It runs nothing and needs no daemon |
+| `poimen plugin list [--json]` | Shows every plugin with its state, permissions and last error |
+| `poimen plugin enable ID` | Shows what the plugin may do and asks before approving and starting it |
+| `poimen plugin enable ID --yes FINGERPRINT` | The same without a question, for scripts. It only approves that version |
+| `poimen plugin reload ID` | Runs the files as they are now, if they are approved |
+| `poimen plugin disable ID` | Stops the plugin and withdraws its approval |
+
+The states are `off`, `needs-approval`, `running`, `running-old` (the files changed and the approved version is still running), `stopped` (see its error) and `invalid`.
+
+**Safe mode:** `poimen --safe-mode COMMAND` does not read `init.lua` and starts no plugins, for that command only. If a plugin or `init.lua` causes trouble, stop the daemon, start it with `poimen --safe-mode daemon`, and use `poimen plugin disable ID`. The sessions go on. `poimen --safe-mode tui` also starts the daemon in this mode, but does not change one that is already running.
+
+## In the TUI
+
+`:plugins` lists the same plugins, with their state, permissions, SHA-256 fingerprint and last error. Move with `j` and `k`.
+
+| Key | What it does |
+| --- | --- |
+| `e` or `Enter` | Shows what the plugin may do and asks. `y` approves and starts it, `n` cancels |
+| `r` | Reloads the plugin |
+| `d` | Stops the plugin and withdraws its approval |
+| `Esc` | Closes the list |
+
+A notice appears in the status line as `[plugin session] text`, for example `[aviso s2] ...`. The TUI shows only the notices that arrive while it is open. If several arrive together, it shows the last one and how many more there were.
+
 ## Turning a plugin on
 
 ```toml
@@ -37,7 +65,19 @@ Every key is required and any other key is rejected.
 enabled = true
 ```
 
-Without an entry the plugin is off. This is only a request: a plugin stays inactive until the operator approves it on this machine (#178). Only the user TOML can make the request. A project file, `init.lua` or another machine cannot.
+Without an entry the plugin is off. This is only a request: a plugin stays inactive until the operator approves it on this machine. Only the user TOML can make the request. A project file, `init.lua` or another machine cannot.
+
+## Approval
+
+An approval belongs to one user on one machine. The daemon keeps it in its private database: the plugin id, its permissions and a **fingerprint**, the SHA-256 of `plugin.toml` and `main.lua`, each after its length as eight big-endian bytes.
+
+- **What runs is what was approved.** The daemon reads the files once, compares the fingerprint and runs those same bytes. Changing either file, even a comment, needs a new approval.
+- **A running plugin keeps its approved version** when its files change. A reload runs the files as they are now only if they are approved. If the new version is not approved or does not start, the old process goes on.
+- **Approving** starts the plugin first. Only if it starts does the daemon write `enabled = true` in the user file, record the approval and replace the old process.
+- **Revoking** stops the process, removes the approval and the notices, and writes `enabled = false`. It works even if the user file is broken; then the daemon says that the file was not changed.
+- **Only the operator decides.** Requests from inside a pane are refused, and other machines have no way to ask.
+
+When the daemon starts, it starts the plugins that are both enabled and approved. A plugin that was stopped by a failure stays stopped until a reload or a restart. Without running plugins there are no plugin processes. Lowmem counts the memory of each one.
 
 ## The plugin process
 
@@ -82,7 +122,11 @@ Repeat it with `crates/cli/examples/plugin_cost.rs`. macOS has not been measured
 - **64 waiting events per plugin.** With one more, or when the cursor is no longer valid, the waiting events are dropped and the view is read again. Exits that happened before that are not announced, so events can be lost but not repeated.
 - **`poimen.notify(text)`** needs `ui.notify`, works only inside a handler and once per event. The text is reduced to its first line, without control characters and with at most 256 characters. Breaking these rules, except the length and the characters, stops the plugin.
 
-Not connected yet: the daemon does not publish its sessions as `Session` resources, nothing reads these events, and no notice is shown. That has to arrive together with the approval in #178.
+The daemon publishes each terminal as a `Session` resource whose `name` is the session, such as `s1`, and whose phase is `Starting`, `Running`, `Stopping`, `Exited`, `Terminated` or `Failed`. It has no program, path or output. `Exited` means that the program ended by itself. `Terminated` is a session stopped from Poimen, and `Failed` a start that did not work or a lost holder: neither is an event.
+
+A `Session` is only given to a reader that asks for that kind by name. A grant to another machine without `--kind` does not include it: use `poimen mesh grant PEER WORKSPACE --kind Session`.
+
+While a plugin runs, the daemon asks the holders for their state once per second, so a notice can take about two seconds. It keeps the last 64 notices in memory, with the plugin and the session. They are lost when the daemon stops.
 
 ## Using the crate
 

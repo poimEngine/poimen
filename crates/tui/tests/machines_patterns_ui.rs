@@ -164,6 +164,7 @@ fn renders_wireguard_machines_and_patterns_modals_at_80x24_and_140x40() {
         fleet: Default::default(),
         pending: Vec::new(),
         pending_confirm: None,
+        plugins: Default::default(),
         remote: Default::default(),
         machine_rows: vec![
             MachineOverlayRow {
@@ -309,8 +310,15 @@ fn renders_wireguard_machines_and_patterns_modals_at_80x24_and_140x40() {
                 }],
             };
             state.overlay = OverlayMode::Remote;
+            state.remote_tree.machines = vec![poimen_tui::layout::RemoteMachine {
+                id: "3e09b428403e0000".into(),
+                via: Some("direct".into()),
+                rtt_ms: Some(25),
+                listing: poimen_tui::layout::RemoteListing::Loading,
+            }];
             state.remote = poimen_tui::layout::RemoteView {
                 title: "3e09b428403e s1 [WATCH] - Ctrl-\\ leaves".into(),
+                machine: "3e09b4".into(),
                 screen: Some(ScreenSnapshot {
                     seq: 1,
                     output_offset: 0,
@@ -337,6 +345,15 @@ fn renders_wireguard_machines_and_patterns_modals_at_80x24_and_140x40() {
                 assert!(out_r.contains(line), "{line} missing:\n{out_r}");
             }
             assert!(!out_r.contains("took your access"), "{out_r}");
+            // The status line: machine, route, whether this side types, how to leave.
+            assert!(
+                out_r.contains("@3e09b428403e | direct 25ms | WATCH | Ctrl-\\ leaves"),
+                "{out_r}"
+            );
+            state.remote.writable = true;
+            let (_, out_w) = render_metrics(&state, w, h);
+            assert!(out_w.contains("| WRITE |"), "{out_w}");
+            state.remote.writable = false;
             state.remote.note =
                 "that machine took your access to terminals back - Ctrl-\\ to leave".into();
             let (_, out_e) = render_metrics(&state, w, h);
@@ -354,7 +371,9 @@ fn renders_wireguard_machines_and_patterns_modals_at_80x24_and_140x40() {
                 out_c.contains("Connecting") && out_c.contains("connecting..."),
                 "{out_c}"
             );
+            assert!(out_c.contains("| connecting |"), "{out_c}");
             state.remote = Default::default();
+            state.remote_tree = Default::default();
             state.overlay = OverlayMode::Machines;
         }
 
@@ -439,6 +458,16 @@ fn renders_wireguard_machines_and_patterns_modals_at_80x24_and_140x40() {
             );
         }
     }
+    // Hosts `m` hides every machine from the sidebar; the Hosts modal says which way it is.
+    state.remote_tree.hidden = true;
+    assert_eq!(state.tree_rows().len(), 3);
+    state.overlay = OverlayMode::Machines;
+    let (_, hosts) = render_metrics(&state, 80, 24);
+    assert!(hosts.contains("sidebar are OFF"), "{hosts}");
+    state.remote_tree.hidden = false;
+    let (_, hosts) = render_metrics(&state, 80, 24);
+    assert!(hosts.contains("sidebar are ON"), "{hosts}");
+    state.overlay = OverlayMode::None;
     // Folded, only the machine remains; a filter hides the remote rows altogether.
     state
         .remote_tree

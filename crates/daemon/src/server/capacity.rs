@@ -179,7 +179,8 @@ pub(super) fn reserve(
             report.age = None;
             report.reused = 0;
             match measurement {
-                Ok(batch) if batch.oldest.elapsed() < crate::admission::MAX_AGE => {
+                Ok(mut batch) if batch.oldest.elapsed() < crate::admission::MAX_AGE => {
+                    batch.charge(&lock(&shared.plugins.pids));
                     let (floor, decision) = batch.decide(&reservation, shared.governor.as_ref());
                     report.age = Some(batch.oldest.elapsed());
                     report.reused = batch.reused;

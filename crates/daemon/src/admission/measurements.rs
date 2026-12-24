@@ -43,6 +43,12 @@ impl Batch {
         self.host.snapshot().is_none()
     }
 
+    /// Processes of the daemon that are not sessions. One that just ended costs nothing.
+    pub(crate) fn charge(&mut self, pids: &std::collections::BTreeSet<u32>) {
+        let used: u64 = pids.iter().filter_map(|&pid| host::rss(pid)).sum();
+        self.host.budget = self.host.budget.map(|b| b.saturating_sub(used));
+    }
+
     pub(crate) fn decide(
         &self,
         req: &AdmissionRequest,
