@@ -15,8 +15,8 @@ use poimen_protocol::holder::{
     HolderRequest, HolderRequestBody, HolderResponse, HolderResponseBody,
 };
 use poimen_protocol::terminal::{
-    Access, CloseReason, FromHost, MAX_CHUNK_BYTES, MAX_OPEN_PER_PEER, Mode, Refusal, ToHost,
-    decide,
+    Access, CloseReason, FromHost, Listed, MAX_CHUNK_BYTES, MAX_LISTED, MAX_OPEN_PER_PEER, Mode,
+    Refusal, ToHost, decide,
 };
 use poimen_protocol::{FrameError, read_frame, write_frame};
 use std::collections::HashMap;
@@ -42,12 +42,22 @@ pub struct Target {
     pub workspace: String,
 }
 
+/// A running terminal and where it sits, as the daemon knows it.
+pub struct Whereabouts {
+    pub target: String,
+    pub workspace: String,
+    pub tab: String,
+    pub pane: String,
+}
+
 /// What the host needs from the daemon. A trait so the conversation can be tested without one.
 pub trait Env: Send + Sync + 'static {
     /// What `peer` may do in the terminals of `workspace`.
     fn access(&self, peer: &str, workspace: &str) -> io::Result<Option<Access>>;
     /// A number that changes whenever any peer's access changes.
     fn epoch(&self) -> io::Result<u64>;
+    /// Every running terminal that sits in a workspace (the host keeps only what a peer may open).
+    fn running(&self) -> Vec<Whereabouts>;
     /// The terminal `target` names, or `None` (it does not exist, or it is not running).
     fn resolve(&self, target: &str) -> Option<Target>;
     /// Let `peer` type into the session; returns the id of the grant the holder will check.
@@ -148,6 +158,9 @@ impl<E: Env> Host<E> {
             let out = stream.out.lock().unwrap_or_else(|e| e.into_inner());
             let _ = out.shutdown(std::net::Shutdown::Both);
         };
+        if matches!(open, ToHost::List {}) {
+            return self.list(peer, &stream);
+        }
         let ToHost::Open { target, mode, .. } = &open else {
             return refuse(Refusal::Malformed);
         };
@@ -178,6 +191,39 @@ impl<E: Env> Host<E> {
             eprintln!("poimen terminal for peer {peer}: {e}");
             stream.close(CloseReason::HostStopping);
         }
+    }
+
+    /// Answer a listing: the terminals in workspaces `peer` has access to, never the others, and
+    /// then end the stream. The access is read now, so a listing is never older than the answer.
+    fn list(&self, peer: &str, stream: &Stream) {
+        let mut seen: HashMap<String, Option<Access>> = HashMap::new();
+        let mut terminals = Vec::new();
+        for w in self.env.running() {
+            let access = match seen.get(&w.workspace) {
+                Some(a) => *a,
+                None => {
+                    let a = self.env.access(peer, &w.workspace).ok().flatten();
+                    seen.insert(w.workspace.clone(), a);
+                    a
+                }
+            };
+            if let Some(access) = access {
+                terminals.push(Listed {
+                    target: w.target,
+                    workspace: w.workspace,
+                    tab: w.tab,
+                    pane: w.pane,
+                    access,
+                });
+            }
+        }
+        terminals
+            .sort_by(|a, b| (&a.workspace, &a.tab, &a.pane).cmp(&(&b.workspace, &b.tab, &b.pane)));
+        terminals.truncate(MAX_LISTED);
+        stream.send(&FromHost::Listing { terminals });
+        stream.done.store(true, Ordering::SeqCst);
+        let out = stream.out.lock().unwrap_or_else(|e| e.into_inner());
+        let _ = out.shutdown(std::net::Shutdown::Both);
     }
 
     fn run(
@@ -343,7 +389,7 @@ impl<E: Env> Host<E> {
                     break;
                 }
                 // A second `open` on a stream that is already open.
-                ToHost::Open { .. } => {
+                ToHost::Open { .. } | ToHost::List {} => {
                     stream.close(CloseReason::Violation);
                     break;
                 }
@@ -530,6 +576,19 @@ mod tests {
         fn epoch(&self) -> io::Result<u64> {
             Ok(self.epoch.load(Ordering::SeqCst))
         }
+        fn running(&self) -> Vec<Whereabouts> {
+            let w = |t: &str, ws: &str, tab: &str, pane: &str| Whereabouts {
+                target: t.into(),
+                workspace: ws.into(),
+                tab: tab.into(),
+                pane: pane.into(),
+            };
+            vec![
+                w("term-2", "w1", "t1", "p2"),
+                w("term-1", "w1", "t1", "p1"),
+                w("hidden", "w2", "t3", "p9"),
+            ]
+        }
         fn resolve(&self, target: &str) -> Option<Target> {
             (target == "term-1").then(|| Target {
                 session: self.session,
@@ -646,6 +705,30 @@ mod tests {
             assert!(std::time::Instant::now() < end, "timed out: {what}");
             thread::sleep(Duration::from_millis(20));
         }
+    }
+
+    #[test]
+    fn a_listing_has_only_the_terminals_of_workspaces_the_peer_may_open() {
+        let r = rig(Some(Access::Write));
+        let mut s = connect(&r);
+        write_frame(&mut s, &ToHost::List {}).unwrap();
+        let FromHost::Listing { terminals } = next(&mut s) else {
+            panic!("no listing")
+        };
+        // w2 is not granted: it is not even named. The rest comes in a fixed order.
+        let got: Vec<_> = terminals
+            .iter()
+            .map(|t| (t.target.as_str(), t.access))
+            .collect();
+        assert_eq!(got, [("term-1", Access::Write), ("term-2", Access::Write)]);
+        // The stream ends after the one answer.
+        assert!(read_frame::<_, FromHost>(&mut s).is_err());
+        // Without any access the answer is an empty list, the same as nothing running.
+        let r = rig(None);
+        let mut s = connect(&r);
+        write_frame(&mut s, &ToHost::List {}).unwrap();
+        assert_eq!(next(&mut s), FromHost::Listing { terminals: vec![] });
+        assert_eq!(r.host.open_count(PEER), 0);
     }
 
     #[test]

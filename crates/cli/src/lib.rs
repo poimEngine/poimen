@@ -1036,7 +1036,7 @@ fn mesh_config() -> Option<poimen_config::Mesh> {
     cfg.enabled.then_some(cfg)
 }
 
-const MESH_USAGE: &str = "usage: poimen mesh id | grant PEER WORKSPACE [--kind KIND]... | terminals PEER WORKSPACE observe|write|off | terminal PEER SESSION [--write] | revoke PEER [WORKSPACE] | grants [PEER] | create NETWORK | invite MEMBER | join INVITATION [--wait SECS] | remove MEMBER | members | fleet [--json] | enable [--relay URL]... | disable | relay --host HOST [--contact EMAIL] | doctor | pair | pending | approve CODE|ID | deny CODE|ID";
+const MESH_USAGE: &str = "usage: poimen mesh id | grant PEER WORKSPACE [--kind KIND]... | terminals PEER WORKSPACE observe|write|off | terminal PEER SESSION [--write] | sessions PEER | revoke PEER [WORKSPACE] | grants [PEER] | create NETWORK | invite MEMBER | join INVITATION [--wait SECS] | remove MEMBER | members | fleet [--json] | enable [--relay URL]... | disable | relay --host HOST [--contact EMAIL] | doctor | pair | pending | approve CODE|ID | deny CODE|ID";
 
 fn run_mesh(runtime_dir: &Path, args: &[String]) -> Result<(), String> {
     match args.first().map(String::as_str) {
@@ -1045,6 +1045,10 @@ fn run_mesh(runtime_dir: &Path, args: &[String]) -> Result<(), String> {
             print!("{}", helper(&["id", "--key", &key.display().to_string()])?);
             Ok(())
         }
+        Some("sessions") => match args {
+            [_, peer] => attach::run_remote_sessions(runtime_dir, peer),
+            _ => Err(MESH_USAGE.to_string()),
+        },
         Some("terminal") => match args {
             [_, peer, target] => attach::run_remote_terminal(runtime_dir, peer, target, false),
             [_, peer, target, flag] if flag == "--write" => {

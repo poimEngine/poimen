@@ -306,6 +306,36 @@ pub fn run_attach(runtime_dir: &Path, session: SessionId) -> Result<(), String> 
 
 /// Watch (or, with `write`, also type in) a terminal on another machine of the network.
 /// `target` is the session id the other machine lists. Ctrl-] leaves; the terminal keeps running.
+/// `poimen mesh sessions PEER`: the terminals that machine lets this one open, one per line:
+/// terminal id, workspace, tab, pane and what is allowed (`observe` or `write`).
+pub fn run_remote_sessions(runtime_dir: &Path, peer: &str) -> Result<(), String> {
+    use poimen_daemon::terminal_client::Remote;
+    use poimen_protocol::terminal::Access;
+    let mut daemon = DaemonClient::connect(runtime_dir)?;
+    let (door, ticket) = match daemon.call(RequestBody::TerminalTicket {
+        peer: peer.to_owned(),
+    })? {
+        ResponseBody::TerminalTicket { path, ticket } => (path, ticket),
+        ResponseBody::Error { code, message } => return Err(fmt_daemon_error(code, &message)),
+        other => return Err(format!("unexpected daemon reply: {other:?}")),
+    };
+    let terminals = Remote::list(&door, &ticket)?;
+    if terminals.is_empty() {
+        println!("that machine lets you open no terminal");
+    }
+    for t in terminals {
+        let access = match t.access {
+            Access::Observe => "observe",
+            Access::Write => "write",
+        };
+        println!(
+            "{}\t{}\t{}\t{}\t{access}",
+            t.target, t.workspace, t.tab, t.pane
+        );
+    }
+    Ok(())
+}
+
 pub fn run_remote_terminal(
     runtime_dir: &Path,
     peer: &str,
