@@ -1,8 +1,8 @@
 //! Conversations in the durable store.
-use poimen_daemon::{AgentEvent, Store, ThreadError, state_db_path};
+use poimen_daemon::{Store, ThreadError, state_db_path};
 use poimen_domain::{
     session::SessionId,
-    thread::{Ending, ItemKind, MAX_TOOL_RESULT, ThreadChange, ThreadEvent},
+    thread::{AgentEvent, Ending, ItemKind, MAX_TOOL_RESULT, ThreadChange, ThreadEvent},
     topology::MachineId,
 };
 use rusqlite::Connection;

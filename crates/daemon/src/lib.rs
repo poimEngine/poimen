@@ -28,8 +28,8 @@ pub use reconcile::{ReconcileReport, reconcile};
 pub use server::serve_until_with_net;
 pub use server::{Config, serve, serve_until, serve_until_with_governor};
 pub use store::peers::{Denied, PeerDenied, PeerGrant, valid_peer};
-pub use store::{AgentEvent, ThreadAttempt, ThreadError, ThreadRecord};
 pub use store::{RequestOutcome, RequestReconcileReport, Store, state_db_path};
+pub use store::{ThreadAttempt, ThreadError, ThreadRecord};
 pub use transport::{
     OwnedSocket, current_uid, default_runtime_dir, ensure_owned_dir, session_dir, sessions_dir,
     socket_path,

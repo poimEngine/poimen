@@ -1,0 +1,113 @@
+#!/usr/bin/env python3
+"""Offline ACP v1 agent. Its argument selects what it does. No model, network or account."""
+import json
+import sys
+
+SECRET = "sk-synthetic-0123456789abcdef"
+SESSION = "fake-session"
+scenario = sys.argv[1] if len(sys.argv) > 1 else "complete"
+
+
+def send(**message):
+    print(json.dumps({"jsonrpc": "2.0", **message}), flush=True)
+
+
+def update(name, **fields):
+    params = {"sessionId": SESSION, "update": {"sessionUpdate": name, **fields}}
+    send(method="session/update", params=params)
+
+
+def say(text):
+    update("agent_message_chunk", content={"type": "text", "text": text})
+
+
+def receive():
+    line = sys.stdin.readline()
+    if not line:
+        sys.exit(0)
+    return json.loads(line)
+
+
+def ask(method, **params):
+    """Send a request and wait for its answer."""
+    send(id="ask-1", method=method, params={"sessionId": SESSION, **params})
+    answer = receive()
+    assert answer["id"] == "ask-1", answer
+    return answer
+
+
+def turn():
+    """Return the stop reason, or None after answering with an error."""
+    if scenario == "exit_in_turn":
+        say("half an ans")
+        sys.exit(0)
+    if scenario == "secret":
+        print(SECRET, file=sys.stderr, flush=True)
+        send(id=prompt["id"], error={"code": -32000, "message": SECRET, "data": SECRET})
+        return None
+    if scenario == "garbage":
+        print("not json " + SECRET, flush=True)
+    elif scenario == "unknown":
+        update("telepathy", text=SECRET)
+    elif scenario == "unknown_request":
+        send(id=7, method="session/teleport", params={"sessionId": SESSION})
+    elif scenario == "changes_mode":
+        update("current_mode_update", currentModeId="auto")
+    elif scenario == "too_large":
+        say("x" * (9 * 1024 * 1024))
+    elif scenario == "files":
+        for method in ("fs/read_text_file", "terminal/create"):
+            assert ask(method, path="/etc/passwd")["error"]["code"] == -32601
+    elif scenario == "permission":
+        answer = ask(
+            "session/request_permission",
+            toolCall={"toolCallId": "call-1", "title": "touch file"},
+            options=[
+                {"optionId": "yes", "name": "Allow", "kind": "allow_once"},
+                {"optionId": "no", "name": "Reject", "kind": "reject_once"},
+            ],
+        )
+        assert answer["result"] == {"outcome": {"outcome": "selected", "optionId": "no"}}, answer
+    elif scenario == "cancel":
+        say("working")
+        while receive().get("method") != "session/cancel":
+            pass
+        return "cancelled"
+    elif scenario == "wait":
+        say("working")
+        receive()
+    elif scenario == "limit":
+        return "max_tokens"
+    say("Hello ")
+    say(prompt["params"]["prompt"][0]["text"])
+    update("tool_call", toolCallId="call-1", title="echo hi", kind="execute", status="pending")
+    output = [{"type": "content", "content": {"type": "text", "text": "hi\n"}}]
+    update("tool_call_update", toolCallId="call-1", status="completed", content=output)
+    say("Done.")
+    return "end_turn"
+
+
+while True:
+    prompt = receive()
+    method = prompt.get("method")
+    if scenario == "exit_in_" + str(method).rpartition("/")[2]:
+        sys.exit(0)
+    if method == "initialize":
+        assert not any(prompt["params"]["clientCapabilities"].values()), prompt
+        version = 2 if scenario == "version" else 1
+        send(id=prompt["id"], result={"protocolVersion": version, "agentCapabilities": {}})
+    elif method == "session/new":
+        result = {"sessionId": SESSION}
+        if scenario != "no_modes":
+            modes = [{"id": m, "name": m} for m in ("auto", "ask")]
+            result["modes"] = {"currentModeId": "auto", "availableModes": modes}
+        send(id=prompt["id"], result=result)
+    elif method == "session/set_mode":
+        if scenario == "mode_refused":
+            send(id=prompt["id"], error={"code": -32602, "message": SECRET})
+        else:
+            send(id=prompt["id"], result={})
+    elif method == "session/prompt":
+        reason = turn()
+        if reason:
+            send(id=prompt["id"], result={"stopReason": reason})

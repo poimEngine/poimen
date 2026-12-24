@@ -1,4 +1,6 @@
 //! Provider contract v1. The holder owns the process. Terminal bytes are opaque.
+pub mod acp;
+
 use serde::{Deserialize, Serialize};
 
 pub const CONTRACT_VERSION: u8 = 1;

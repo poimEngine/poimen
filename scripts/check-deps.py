@@ -4,7 +4,7 @@ import json, subprocess, sys
 
 ALLOWED = {  # crate -> workspace crates it may depend on
     "domain": set(),
-    "providers": set(),
+    "providers": {"domain"},
     "local": {"protocol"},
     "protocol": {"domain"},
     "config": {"domain", "providers"},

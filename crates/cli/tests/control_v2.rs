@@ -1080,8 +1080,8 @@ fn everything(c: &mut ControlClient, kind: Option<&str>) -> (Vec<Resource>, Sele
 /// Stands for the agent of the next issue. Alone, it does nothing.
 #[test]
 fn thread_seeder() {
-    use poimen_daemon::{AgentEvent, Store};
-    use threads::{Ending, ItemKind};
+    use poimen_daemon::Store;
+    use poimen_domain::thread::{AgentEvent, Ending, ItemKind};
     let Some(run) = std::env::var_os("POIMEN_TEST_SEED") else {
         return;
     };

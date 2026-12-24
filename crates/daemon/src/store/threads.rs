@@ -6,7 +6,7 @@ use poimen_domain::{
     resource::{Mutation, Rejection, Resource, Spec, Status},
     session::SessionId,
     thread::{
-        Ending, ItemKind, MAX_EVENT_TEXT, MAX_ITEM_NAME, MAX_THREAD_TITLE, THREAD_MARK,
+        AgentEvent, Ending, ItemKind, MAX_EVENT_TEXT, MAX_ITEM_NAME, MAX_THREAD_TITLE, THREAD_MARK,
         ThreadChange, ThreadEvent, chunks, clip,
     },
     topology::{MachineId, WorkspaceId},
@@ -114,28 +114,6 @@ impl From<serde_json::Error> for ThreadError {
 }
 
 type Result<T> = std::result::Result<T, ThreadError>;
-
-/// What an adapter understood in one frame of the agent.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum AgentEvent {
-    /// The provider's own ID for the conversation. Only a reference.
-    ProviderSession(String),
-    Open {
-        item: String,
-        kind: ItemKind,
-        of: Option<String>,
-    },
-    /// A tool result comes whole, in one text.
-    Text {
-        item: String,
-        text: String,
-    },
-    Close {
-        item: String,
-        ending: Ending,
-    },
-    EndTurn(Ending),
-}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ThreadRecord {
