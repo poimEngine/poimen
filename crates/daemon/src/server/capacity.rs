@@ -2,7 +2,7 @@
 use super::{Registry, SessionEntry, Shared, lock};
 use crate::topology_state::{PersistedTopology, save_persisted_topology};
 use crate::transport::{session_dir, socket_path};
-use poimen_domain::session::{Owner, Session, SessionId};
+use poimen_domain::session::{Event, Owner, Session, SessionId};
 use poimen_domain::topology::{PaneContext, TabId, WorkspaceId};
 use poimen_protocol::{ErrorCode, SessionTopology};
 use poimen_sdk::{AdmissionDecision, AdmissionRequest};
@@ -51,6 +51,18 @@ pub(super) struct Launch {
     pub dir: PathBuf,
     pub ctx: PaneContext,
 }
+impl Launch {
+    /// Give the reservation back. Nothing was started.
+    pub(super) fn abandon(self, shared: &Shared, reason: &str) {
+        let mut reg = lock(&shared.registry);
+        if let Some(entry) = reg.sessions.get_mut(&self.id) {
+            let _ = entry.session.apply(Event::StartFailed);
+        }
+        reg.topology.close_pane(self.ctx.pane);
+        shared.identity_ready.notify_all();
+        let _ = lock(&shared.store).release(self.uid, Some(reason));
+    }
+}
 
 fn fail<T>(code: ErrorCode, message: impl Into<String>) -> Result<T, (ErrorCode, String)> {
     Err((code, message.into()))
@@ -59,12 +71,15 @@ fn fail<T>(code: ErrorCode, message: impl Into<String>) -> Result<T, (ErrorCode,
 pub(super) enum Caller<'a> {
     Client(&'a UnixStream),
     Pattern(Uuid),
+    /// A turn that was already accepted.
+    Turn,
 }
 impl Caller<'_> {
     fn cancelled(&self, shared: &Shared) -> bool {
         match self {
             Self::Client(conn) => poimen_local::disconnected(*conn).unwrap_or(true),
             Self::Pattern(id) => !lock(&shared.store).pattern_live(*id).unwrap_or(false),
+            Self::Turn => false,
         }
     }
 }

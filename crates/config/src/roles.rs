@@ -78,6 +78,8 @@ pub struct VendorSpec {
     pub default_model: Option<String>,
     pub model_flag: Option<String>,
     pub skills_mode: VendorSkillsMode,
+    /// Its permission mode, for an agent that speaks ACP instead of using a terminal.
+    pub acp_mode: Option<String>,
     pub disabled: bool,
     pub builtin: bool,
 }
@@ -91,6 +93,9 @@ impl VendorSpec {
 
     pub fn adapter(&self) -> poimen_providers::Adapter {
         use poimen_providers::Adapter;
+        if self.acp_mode.is_some() {
+            return Adapter::Acp;
+        }
         let cmd_name = std::path::Path::new(&self.command)
             .file_name()
             .and_then(|n| n.to_str())
@@ -164,6 +169,7 @@ pub fn builtin_vendors() -> BTreeMap<String, VendorSpec> {
             default_model: None,
             model_flag: None,
             skills_mode: VendorSkillsMode::Instructions,
+            acp_mode: None,
             disabled: false,
             builtin: true,
         },
@@ -174,6 +180,7 @@ pub fn builtin_vendors() -> BTreeMap<String, VendorSpec> {
             default_model: Some("sonnet".into()),
             model_flag: Some("--model".into()),
             skills_mode: VendorSkillsMode::Native,
+            acp_mode: None,
             disabled: false,
             builtin: true,
         },
@@ -184,6 +191,7 @@ pub fn builtin_vendors() -> BTreeMap<String, VendorSpec> {
             default_model: None,
             model_flag: Some("--model".into()),
             skills_mode: VendorSkillsMode::Instructions,
+            acp_mode: None,
             disabled: false,
             builtin: true,
         },
@@ -194,6 +202,7 @@ pub fn builtin_vendors() -> BTreeMap<String, VendorSpec> {
             default_model: None,
             model_flag: Some("--model".into()),
             skills_mode: VendorSkillsMode::Prompt,
+            acp_mode: None,
             disabled: false,
             builtin: true,
         },

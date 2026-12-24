@@ -58,6 +58,12 @@ impl<'a> Plan<'a> {
                 json!(missing)
             ));
         }
+        // Every caller of this plan opens a terminal.
+        if adapter == Adapter::Acp {
+            return Err(format!(
+                "{vendor} speaks ACP and cannot run in a terminal; choose another vendor or remove its acp_mode"
+            ));
+        }
         Ok(Self {
             config,
             role,

@@ -2,8 +2,8 @@
 
 The adapter reports the capabilities connected to this version of Poimen.
 `launch` and `cancel` use the existing holder lifecycle. `instructions` means
-the adapter accepts a private file. `structured_output`, `resume`, `usage`
-and `mcp` are reserved until each integration implements them. Check all
+the adapter accepts a private file. `structured_output` means a conversation
+without a terminal, as in ACP. `resume`, `usage` and `mcp` are reserved until each integration implements them. Check all
 required capabilities against the adapter actually selected, including
 fallbacks, before allocating a PTY.
 
@@ -50,8 +50,13 @@ follow the chosen scenario over dedicated stdout and stdin.
 ## Agent Client Protocol
 
 `poimen_providers::acp` translates ACP version 1 between lines and the items of
-a conversation. It owns no process and no file. No command of Poimen starts an
-agent with it yet.
+a conversation. It owns no process and no file. The daemon runs the agent on
+pipes, saves each message and only then confirms or answers it. No command of
+Poimen starts a turn yet.
+
+A vendor with `acp_mode` uses this adapter. It declares `launch`, `cancel` and
+`structured_output`, which every agent of version 1 has, and nothing that would
+depend on a particular agent. It cannot run in a terminal.
 
 * **Start.** `initialize`, `session/new` and `session/set_mode`, in this order.
   A prompt is possible only after the agent answered with version 1, listed the
@@ -64,6 +69,10 @@ agent with it yet.
 * **End of a turn.** Only `end_turn` completes it. `cancelled` counts only after
   a cancellation of the user. Every other reason, an error, or the end of the
   process fails the turn.
+* **Process.** One agent serves a thread, turn after turn, and counts for
+  admission like any session. After a fault it is stopped before the thread takes
+  another turn. It has 60 seconds to get ready. If the daemon restarts, the
+  active turn fails and the agent is stopped.
 * **Unknown messages** fail the turn. Methods that start with `_` are extensions:
   a notification is ignored and a request gets error `-32601`.
 * **Content.** Text, tools with their results, and plans. Images, audio and

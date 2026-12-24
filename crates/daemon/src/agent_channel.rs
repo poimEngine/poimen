@@ -91,6 +91,17 @@ impl AgentChannel {
         }
     }
 
+    /// Drop what is left. Nobody is going to read it, and its holder waits.
+    pub fn release(&mut self) -> io::Result<()> {
+        match call(&mut self.stream, HolderRequestBody::FrameStatus)? {
+            HolderResponseBody::Frames { next_seq, .. } if next_seq > 1 => {
+                self.confirm(next_seq - 1)
+            }
+            HolderResponseBody::Frames { .. } => Ok(()),
+            other => Err(unexpected(other)),
+        }
+    }
+
     /// Queue one line for the agent. After a lost reply, repeat it with the same
     /// `input_seq`: `false` means that the holder already had it.
     pub fn send(&mut self, input_seq: u64, line: &[u8]) -> io::Result<bool> {

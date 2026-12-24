@@ -345,6 +345,32 @@ fn end_turn(
     observe(tx, owner, &row, "idle", ending.as_str())
 }
 
+fn apply(
+    tx: &Transaction<'_>,
+    owner: &MachineId,
+    thread: Uuid,
+    events: Vec<AgentEvent>,
+) -> Result<()> {
+    for event in events {
+        let turn = || active_turn(tx, thread)?.ok_or(ThreadError::Invalid);
+        match event {
+            AgentEvent::ProviderSession(id) => {
+                valid_item(&id)?;
+                tx.execute(
+                    "UPDATE thread_attempts SET provider_session=?2
+                         WHERE thread_uid=?1 AND ended=0",
+                    params![thread.to_string(), id],
+                )?;
+            }
+            AgentEvent::Open { item, kind, of } => open_item(tx, thread, turn()?, item, kind, of)?,
+            AgentEvent::Text { item, text } => write_text(tx, thread, turn()?, &item, &text)?,
+            AgentEvent::Close { item, ending } => close_item(tx, thread, turn()?, item, ending)?,
+            AgentEvent::EndTurn(ending) => end_turn(tx, owner, thread, turn()?, ending)?,
+        }
+    }
+    Ok(())
+}
+
 fn purge(tx: &Transaction<'_>, owner: &MachineId, row: &Resource) -> Result<()> {
     let row = change(tx, owner, row, Mutation::RequestDeletion)?;
     change(tx, owner, &row, Mutation::Delete).map(|_| ())
@@ -532,19 +558,48 @@ impl Store {
             .ok_or(ThreadError::Missing)
     }
 
-    /// The process is gone. A turn that it left unfinished fails.
-    pub fn close_thread_attempt(&mut self, owner: &MachineId, uid: Uuid) -> Result<()> {
-        let attempt = self.thread_attempt(uid)?;
-        if attempt.ended {
-            return Ok(());
-        }
+    /// Threads whose turn or agent process did not end, with its session.
+    pub fn unfinished_threads(&self) -> Result<Vec<(Uuid, Option<SessionId>)>> {
+        let rows: Vec<(String, Option<String>)> = self
+            .conn
+            .prepare(
+                "SELECT t.uid,a.session_id FROM threads t
+                 LEFT JOIN thread_attempts a ON a.thread_uid=t.uid AND a.ended=0
+                 WHERE a.uid IS NOT NULL OR EXISTS(
+                     SELECT 1 FROM resources WHERE kind='Turn' AND phase='working' AND target=t.uid
+                     AND json_extract(spec,'$.poimen_thread')='v1')",
+            )?
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+            .collect::<rusqlite::Result<_>>()?;
+        rows.into_iter()
+            .map(|(thread, session)| {
+                let session = session.map(|s| s.parse()).transpose();
+                Ok((
+                    thread.parse().map_err(|_| ThreadError::Invalid)?,
+                    session.map_err(|_| ThreadError::Invalid)?,
+                ))
+            })
+            .collect()
+    }
+
+    /// The agent process of the thread is gone, or never started. A turn that it
+    /// left unfinished gets `why` and fails.
+    pub fn interrupt_thread(
+        &mut self,
+        owner: &MachineId,
+        thread: Uuid,
+        why: Vec<AgentEvent>,
+    ) -> Result<()> {
         let tx = self.thread_tx()?;
-        if let Some(turn) = active_turn(&tx, attempt.thread)? {
-            end_turn(&tx, owner, attempt.thread, turn, Ending::Failed)?;
+        if active_turn(&tx, thread)?.is_some() {
+            apply(&tx, owner, thread, why)?;
+        }
+        if let Some(turn) = active_turn(&tx, thread)? {
+            end_turn(&tx, owner, thread, turn, Ending::Failed)?;
         }
         tx.execute(
-            "UPDATE thread_attempts SET ended=1 WHERE uid=?1",
-            [uid.to_string()],
+            "UPDATE thread_attempts SET ended=1 WHERE thread_uid=?1",
+            [thread.to_string()],
         )?;
         tx.commit()?;
         Ok(())
@@ -574,26 +629,7 @@ impl Store {
         }
         let thread = state.thread;
         let tx = self.thread_tx()?;
-        for event in events {
-            let turn = || active_turn(&tx, thread)?.ok_or(ThreadError::Invalid);
-            match event {
-                AgentEvent::ProviderSession(id) => {
-                    valid_item(&id)?;
-                    tx.execute(
-                        "UPDATE thread_attempts SET provider_session=?2 WHERE uid=?1",
-                        params![attempt.to_string(), id],
-                    )?;
-                }
-                AgentEvent::Open { item, kind, of } => {
-                    open_item(&tx, thread, turn()?, item, kind, of)?
-                }
-                AgentEvent::Text { item, text } => write_text(&tx, thread, turn()?, &item, &text)?,
-                AgentEvent::Close { item, ending } => {
-                    close_item(&tx, thread, turn()?, item, ending)?
-                }
-                AgentEvent::EndTurn(ending) => end_turn(&tx, owner, thread, turn()?, ending)?,
-            }
-        }
+        apply(&tx, owner, thread, events)?;
         tx.execute(
             "UPDATE thread_attempts SET processed=?2 WHERE uid=?1",
             params![attempt.to_string(), seq as i64],

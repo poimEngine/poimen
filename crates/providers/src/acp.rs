@@ -54,7 +54,8 @@ impl std::fmt::Display for Fault {
     }
 }
 
-fn failure(text: &str) -> Vec<AgentEvent> {
+/// End the active turn with this error. Never pass it the words of the agent.
+pub fn failure(text: &str) -> Vec<AgentEvent> {
     let item = || "error".to_string();
     vec![
         AgentEvent::Open {

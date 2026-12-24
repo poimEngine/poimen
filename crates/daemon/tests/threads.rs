@@ -230,8 +230,8 @@ fn a_thread_has_one_active_turn_and_one_live_process() {
         "working"
     );
     // Losing the process fails the turn, and the conversation goes on.
-    store.close_thread_attempt(&me(), attempt).unwrap();
-    store.close_thread_attempt(&me(), attempt).unwrap();
+    store.interrupt_thread(&me(), thread, vec![]).unwrap();
+    store.interrupt_thread(&me(), thread, vec![]).unwrap();
     let status = store.thread(thread).unwrap().resource.status;
     assert_eq!((&*status.phase, &*status.reason), ("idle", "failed"));
     let late = store.apply_agent_frame(&me(), attempt, 1, vec![]);
@@ -259,7 +259,7 @@ fn a_full_quota_stops_new_turns_but_not_the_current_one() {
     assert!(store.threads_usage().unwrap() > quota);
     let events = vec![text("m1", "the end"), AgentEvent::EndTurn(Ending::Done)];
     store.apply_agent_frame(&me(), attempt, 2, events).unwrap();
-    store.close_thread_attempt(&me(), attempt).unwrap();
+    store.interrupt_thread(&me(), thread, vec![]).unwrap();
     drop(store);
 
     let mut store = dir.open();
@@ -300,7 +300,7 @@ fn deleting_a_thread_leaves_no_text_in_the_files() {
     store.apply_agent_frame(&me(), attempt, 401, end).unwrap();
     // The process could still have text of this thread in its own log.
     assert!(store.delete_thread(&me(), thread).is_err());
-    store.close_thread_attempt(&me(), attempt).unwrap();
+    store.interrupt_thread(&me(), thread, vec![]).unwrap();
     assert!(dir.holds("FORGETTEXT") && dir.holds("FORGETTITLE"));
     let kept = all(&store, other, 0);
 

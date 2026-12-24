@@ -396,8 +396,12 @@ pub(crate) fn spawn_holder(
     args: &[String],
     cwd: Option<&str>,
     extra_env: &BTreeMap<String, String>,
+    frames: bool,
 ) -> io::Result<HolderMeta> {
     let mut full_args: Vec<String> = holder_args.to_vec();
+    if frames {
+        full_args.push("--frames".to_string());
+    }
     full_args.push("--session".to_string());
     full_args.push(session.to_string());
     full_args.push("--dir".to_string());

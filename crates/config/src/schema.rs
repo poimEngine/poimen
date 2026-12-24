@@ -566,6 +566,7 @@ pub(crate) mod raw {
         pub default_model: Option<String>,
         pub model_flag: Option<String>,
         pub skills_mode: Option<String>,
+        pub acp_mode: Option<String>,
         pub disabled: Option<bool>,
     }
 
@@ -836,6 +837,7 @@ pub(crate) struct PartialVendor {
     pub default_model: Option<String>,
     pub model_flag: Option<String>,
     pub skills_mode: Option<VendorSkillsMode>,
+    pub acp_mode: Option<String>,
     pub disabled: Option<bool>,
 }
 
@@ -1147,6 +1149,14 @@ impl Partial {
                     "command must be a non-empty string with no NUL bytes".into(),
                 ));
             }
+            if let Some(mode) = &rv.acp_mode
+                && (mode.is_empty() || mode.len() > 128 || mode.chars().any(char::is_control))
+            {
+                return Err(err(
+                    Some(&format!("vendors.{name}.acp_mode")),
+                    "acp_mode must name a permission mode of the agent".into(),
+                ));
+            }
             let skills_mode = match rv.skills_mode {
                 None => None,
                 Some(ref s) => Some(VendorSkillsMode::parse_str(s).ok_or_else(|| {
@@ -1166,6 +1176,7 @@ impl Partial {
                     default_model: rv.default_model,
                     model_flag: rv.model_flag,
                     skills_mode,
+                    acp_mode: rv.acp_mode,
                     disabled: rv.disabled,
                 },
             );
@@ -1536,6 +1547,9 @@ impl Partial {
             if v.skills_mode.is_some() {
                 entry.skills_mode = v.skills_mode;
             }
+            if v.acp_mode.is_some() {
+                entry.acp_mode = v.acp_mode;
+            }
             if v.disabled.is_some() {
                 entry.disabled = v.disabled;
             }
@@ -1628,6 +1642,9 @@ impl Partial {
                 if let Some(mode) = pv.skills_mode {
                     existing.skills_mode = mode;
                 }
+                if pv.acp_mode.is_some() {
+                    existing.acp_mode = pv.acp_mode;
+                }
                 if let Some(dis) = pv.disabled {
                     existing.disabled = dis;
                 }
@@ -1641,6 +1658,7 @@ impl Partial {
                         default_model: pv.default_model,
                         model_flag: pv.model_flag,
                         skills_mode: pv.skills_mode.unwrap_or_default(),
+                        acp_mode: pv.acp_mode,
                         disabled: pv.disabled.unwrap_or(false),
                         builtin: false,
                     },
