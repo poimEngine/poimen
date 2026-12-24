@@ -3,12 +3,15 @@
 //! This module only reads and validates. Nothing here runs plugin code, and a valid plugin that the
 //! user file enables is still inactive until the operator approves it on this machine (#178).
 
-use crate::load::{MAX_FILE_BYTES, check_private, err, not_found, read_text, user_dir};
+use crate::load::{MAX_FILE_BYTES, check_private, err, not_found, read_text, user_dir, user_file};
+use crate::roles::{load_or_init_toml_table, save_toml_table_private};
 use crate::schema::ConfigError;
 use crate::skills::validate_slug;
 use serde::Deserialize;
+use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
+use std::io;
 use std::path::{Path, PathBuf};
 
 pub const API_VERSION: u32 = 1;
@@ -47,6 +50,38 @@ pub struct Plugin {
     /// The exact text that was validated. Approve and run these, never a second read of the files.
     pub manifest: String,
     pub code: String,
+}
+
+impl Plugin {
+    /// SHA-256 of the manifest and the code, each after its length, in hexadecimal. This is what
+    /// the operator approves.
+    pub fn fingerprint(&self) -> String {
+        let mut hash = Sha256::new();
+        for text in [&self.manifest, &self.code] {
+            hash.update((text.len() as u64).to_be_bytes());
+            hash.update(text);
+        }
+        format!("{:x}", hash.finalize())
+    }
+}
+
+/// Write `[plugins.<id>] enabled` in the user's `config.toml`. The other sections are kept, but not
+/// the comments. A result that is not a valid configuration is not written.
+pub fn set_enabled(root: &Path, id: &str, enabled: bool) -> io::Result<()> {
+    let bad = |m: String| io::Error::new(io::ErrorKind::InvalidInput, m);
+    validate_slug(id).map_err(bad)?;
+    let path = user_file(root);
+    let mut doc = load_or_init_toml_table(&path)?;
+    let mut entry = toml::Table::new();
+    entry.insert("enabled".into(), toml::Value::Boolean(enabled));
+    doc.entry("plugins")
+        .or_insert_with(|| toml::Value::Table(toml::Table::new()))
+        .as_table_mut()
+        .ok_or_else(|| bad("[plugins] must be a table".into()))?
+        .insert(id.into(), toml::Value::Table(entry));
+    let text = toml::to_string_pretty(&doc).map_err(io::Error::other)?;
+    crate::Config::parse(&text, &path.display().to_string()).map_err(|e| bad(e.to_string()))?;
+    save_toml_table_private(&path, &doc)
 }
 
 #[derive(Deserialize)]

@@ -5,7 +5,7 @@ pub(crate) use cursor::change_key;
 
 use cursor::Signer;
 use poimen_domain::resource::Resource;
-use poimen_protocol::{MAX_FRAME_LEN, v2::ENVELOPE_BUDGET};
+use poimen_protocol::{MAX_FRAME_LEN, v2::ENVELOPE_BUDGET, watch::SESSION_KIND};
 pub use poimen_sdk::watch::{Change, Error, Frame, Next, Page, Scope, Source};
 use rusqlite::{Connection, OpenFlags, params};
 use std::time::{Duration, Instant};
@@ -110,10 +110,17 @@ impl Reader {
             .map_err(storage)?;
         tx.execute(
             "INSERT INTO temp.snapshot SELECT uid,document FROM resources
-            WHERE owner_machine=?1 AND workspace=?2 AND (?3 IS NULL OR kind=?3)
+            WHERE owner_machine=?1 AND workspace=?2 AND ifnull(kind=?3, kind<>?6)
             AND (?4 IS NULL OR (json_type(document,'$.spec.target')='text' AND target=?4))
             AND (?5 IS NULL OR phase=?5)",
-            params![s.origin, s.workspace, s.kind, s.target, s.phase],
+            params![
+                s.origin,
+                s.workspace,
+                s.kind,
+                s.target,
+                s.phase,
+                SESSION_KIND
+            ],
         )
         .map_err(storage)?;
         tx.commit().map_err(storage)?;

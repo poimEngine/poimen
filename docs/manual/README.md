@@ -243,7 +243,7 @@ poimen.setup({
 ```
 ### Plugins locales (`[plugins.<id>]`, en preparación)
 
-Poimen ya valida el formato de los plugins y tiene el proceso aislado que los ejecutará, pero **el daemon todavía no arranca ninguno** ni hay comandos `poimen plugin`. Cada plugin va en `~/.config/poimen/plugins/<id>/`, con `plugin.toml` y `main.lua`. El formato completo está en [plugins.md](../configuration/plugins.md).
+El daemon ya ejecuta los plugins que apruebes, pero **todavía no hay comandos para aprobarlos** (`poimen plugin` y `:plugins`). Cada plugin va en `~/.config/poimen/plugins/<id>/`, con `plugin.toml` y `main.lua`. El formato completo está en [plugins.md](../configuration/plugins.md).
 
 ```toml
 # ~/.config/poimen/config.toml
@@ -253,7 +253,8 @@ enabled = true
 
 - Sin esa entrada, el plugin está desactivado. `enabled = true` solo lo solicita: seguirá inactivo hasta que lo apruebes en este equipo, cuando exista ese paso.
 - Solo vale en tu `config.toml`. Se rechaza en `init.lua` y en `.poimen/config.toml` de un proyecto.
-- Límites previstos por plugin: 8 MiB de memoria Lua, 500 ms para arrancar y 50 ms por evento. Al superarlos se detiene solo ese plugin y no se reinicia.
+- La aprobación vale para esos archivos exactos, en este usuario y equipo. Si cambias `plugin.toml` o `main.lua`, hay que aprobarlos otra vez.
+- Límites por plugin: 8 MiB de memoria Lua, 500 ms para arrancar y 50 ms por evento. Al superarlos se detiene solo ese plugin y no se reinicia.
 - `poimen plugin-host` es un modo interno, como `holder`. No hace falta ejecutarlo a mano.
 - `poimen config check` valida esta tabla, pero aún no los archivos del plugin.
 - Antes de volver a una versión anterior de Poimen, quita `[plugins]`: las versiones antiguas rechazan tablas que no conocen.
@@ -279,7 +280,7 @@ allowed = ["<id de 64 caracteres hexadecimales>"]   # vacío: no admite a nadie
 Para dar acceso a un equipo remoto hay dos pasos: estar en `allowed` solo le deja conectar; lo que puede ver lo fija una concesión que decide el operador desde esta máquina:
 
 ```bash
-poimen mesh grant <id-del-par> <workspace> [--kind Task --kind Run]   # sin --kind: todo el workspace
+poimen mesh grant <id-del-par> <workspace> [--kind Task --kind Run]   # sin --kind: todo menos Session
 poimen mesh terminals <id-del-par> <workspace> observe|write|off       # terminales: ver, ver y escribir, o quitar
 poimen mesh terminal <id-del-equipo> <sesión> [--write]               # ver (y con --write, escribir en) un terminal de otro equipo; Ctrl-] sale
 poimen mesh grants [<id-del-par>]                                      # qué puede ver cada par
@@ -878,3 +879,4 @@ La salida estándar contiene un informe JSON. `queue_ms` mide la espera, `worker
 | 2026-12-24 | Terminal de otro equipo (PR de `mesh terminal`) | `poimen mesh terminal ID SESIÓN [--write]` abre un terminal de otro equipo de tu red: sin `--write` solo mira, con `--write` escribe si ese equipo te lo permitió (`mesh terminals`). Ctrl-] sale y el terminal sigue. Si el otro equipo te quita el permiso, el comando termina y dice qué te quitó. Quitar el permiso a un miembro de la red ya no lo desconecta de la red. |
 | 2026-12-24 | Terminal de otro equipo en la TUI | `:remote ID SESIÓN [write]` abre en la TUI un terminal de otro equipo de tu red, en un modal: `ID` es el principio del id del otro equipo (mínimo 4 caracteres, el modal Hosts los lista). Sin `write` solo mira; con `write` las teclas van a ese terminal. Ctrl-\\ sale (el terminal sigue en su equipo). Si el otro equipo lo termina o te quita el permiso, la pantalla se queda y una nota dice por qué. |
 | 2026-12-24 | Issue #177 (P43, eventos para plugins) | Un plugin con `sessions.read` podrá saber que terminó una sesión, y con `ui.notify` pedir un aviso de una línea y hasta 256 caracteres. Solo recibe el UID, la fase y una clave del cambio. Sin efecto todavía para el usuario: el daemon no publica sus sesiones ni arranca plugins hasta #178. |
+| 2026-12-24 | Issue #178 (P44, primera parte: aprobación de plugins) | El daemon arranca los plugins solicitados y aprobados, les entrega la salida de las sesiones y guarda sus últimos 64 avisos. Los terminales se publican como recursos `Session`, solo con su nombre y fase. Un permiso de otro equipo solo los incluye con `--kind Session`. Faltan los comandos y la vista de la TUI. |

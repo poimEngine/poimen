@@ -90,6 +90,41 @@ fn a_grant_decides_the_scope_and_a_peer_can_only_narrow_it() {
 }
 
 #[test]
+fn terminals_are_only_seen_by_a_peer_whose_grant_names_them() {
+    let dir = Fixture::new();
+    let mut store = dir.open();
+    make(&mut store, "Task", "one");
+    make(&mut store, "Session", "s1");
+    store.grant_peer(B, "w1", &[]).unwrap();
+    assert_eq!(scope(&store, B, Some("Session")), Err(Denied::Kind));
+    let every = scope(&store, B, None).unwrap();
+    let mut reader = store.watch_reader(every.clone()).unwrap();
+    let mut view = View::default();
+    assert_eq!(view.pull(&mut reader, &every), Ok(Progress::Replaced));
+    let names = |v: &View| {
+        v.rows()
+            .values()
+            .map(|r| r.name.clone())
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(names(&view), ["one"]);
+    // Neither in the list nor among the changes.
+    make(&mut store, "Session", "s2");
+    make(&mut store, "Task", "two");
+    while view.pull(&mut reader, &every).unwrap() != Progress::Idle {}
+    let mut seen = names(&view);
+    seen.sort();
+    assert_eq!(seen, ["one", "two"]);
+
+    store.grant_peer(B, "w1", &kinds(&["Session"])).unwrap();
+    let named = scope(&store, B, Some("Session")).unwrap();
+    let mut reader = store.watch_reader(named.clone()).unwrap();
+    let mut view = View::default();
+    assert_eq!(view.pull(&mut reader, &named), Ok(Progress::Replaced));
+    assert_eq!(view.rows().len(), 2);
+}
+
+#[test]
 fn a_cursor_made_for_one_peer_fails_for_another() {
     let dir = Fixture::new();
     let mut store = dir.open();
