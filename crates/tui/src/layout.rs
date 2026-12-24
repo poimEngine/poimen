@@ -42,6 +42,8 @@ pub enum OverlayMode {
     Catalog,
     Work,
     Help,
+    /// A terminal on another machine of the network (`:remote`).
+    Remote,
 }
 
 /// Summary row displayed in the interactive WireGuard Remote Machines overlay (`12`).
@@ -56,6 +58,16 @@ pub struct MachineOverlayRow {
     pub remote_poimen_bin: String,
     pub presence: MachinePresence,
     pub is_local: bool,
+}
+
+/// What the remote-terminal modal draws.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct RemoteView {
+    pub title: String,
+    pub screen: Option<ScreenSnapshot>,
+    /// Shown instead of the screen while connecting, and under it once the stream has ended.
+    pub note: String,
+    pub writable: bool,
 }
 
 /// The network fleet as the daemon reports it: one row per other machine, or a note saying why
@@ -166,6 +178,8 @@ pub struct ViewState {
     pub pending: Vec<poimen_protocol::PendingJoinInfo>,
     /// The code of the request the user is being asked to approve (`a`, then `y`).
     pub pending_confirm: Option<String>,
+    /// The terminal on another machine being shown, if any.
+    pub remote: RemoteView,
     /// Built-in + custom multi-role Patterns for `OverlayMode::Patterns` (`11 §8`).
     pub pattern_rows: Vec<PatternSpec>,
     pub work: crate::work::Display,
@@ -184,6 +198,7 @@ const HELP_ROWS: &[&str] = &[
     "  Space r s/n/l  Roles | Space s n/a/l Skills | Space g d Diff | Space l Tasks",
     "  Space m        Hosts (:hosts): WireGuard machines + the poimen network",
     "  In Hosts       a then y approve the first machine waiting to join | d deny it",
+    "  :remote ID SESSION [write]   Terminal on another machine (ID: start of its id; Ctrl-\\ leaves)",
     "  Space p        Multi-Role Patterns (:patterns / :pattern run <name> [task])",
     "  :work [workspace] | :work submit FILE REV GOAL  Follow runs and answer",
     "  :catalog list | show KIND NAME | import | copy | assign | export",
@@ -221,6 +236,7 @@ impl ViewState {
             OverlayMode::Changes => self.change_groups.iter().map(|g| g.items.len()).sum(),
             OverlayMode::Patterns => self.pattern_rows.len(),
             OverlayMode::Work => self.work.lines.len(),
+            OverlayMode::Remote => 0,
             OverlayMode::Catalog => self.catalog_lines.len(),
             OverlayMode::Machines => self.machine_rows.len(),
             OverlayMode::Help => HELP_ROWS.len(),
@@ -1603,6 +1619,70 @@ fn render_footer(
     frame.render_widget(Paragraph::new(Line::from(spans)).style(style), area);
 }
 
+/// The screen of a terminal as lines to draw, as many as fit.
+fn screen_lines(snap: &ScreenSnapshot, height: usize, ascii: bool) -> Vec<Line<'_>> {
+    snap.lines
+        .iter()
+        .take(height)
+        .map(|row| {
+            if row.runs.is_empty() {
+                return Line::default();
+            }
+            Line::from(
+                row.runs
+                    .iter()
+                    .map(|r| {
+                        let style = if ascii {
+                            ascii_style(r.flags)
+                        } else {
+                            vt_style(r.fg, r.bg, r.flags)
+                        };
+                        Span::styled(r.text.as_str(), style)
+                    })
+                    .collect::<Vec<_>>(),
+            )
+        })
+        .collect()
+}
+
+/// The body of the remote-terminal modal: the other machine's screen, and a note line under it
+/// while connecting or after it ended.
+fn render_remote_body(frame: &mut Frame<'_>, inner: Rect, state: &ViewState, ascii: bool) {
+    let remote = &state.remote;
+    let note_h = u16::from(!remote.note.is_empty());
+    let body = Rect::new(
+        inner.x,
+        inner.y,
+        inner.width,
+        inner.height.saturating_sub(note_h),
+    );
+    match &remote.screen {
+        Some(snap) => {
+            frame.render_widget(
+                Paragraph::new(screen_lines(snap, body.height as usize, ascii)),
+                body,
+            );
+            if remote.writable && snap.cursor_visible && remote.note.is_empty() {
+                let cx = body
+                    .x
+                    .saturating_add(snap.cursor_col.min(body.width.saturating_sub(1)));
+                let cy = body
+                    .y
+                    .saturating_add(snap.cursor_row.min(body.height.saturating_sub(1)));
+                frame.set_cursor_position(Position::new(cx, cy));
+            }
+        }
+        None => frame.render_widget(Paragraph::new("Connecting..."), body),
+    }
+    if note_h == 1 {
+        let style = Style::default().add_modifier(Modifier::BOLD | Modifier::REVERSED);
+        frame.render_widget(
+            Paragraph::new(Line::from(remote.note.as_str()).style(style)),
+            Rect::new(inner.x, inner.y + body.height, inner.width, 1),
+        );
+    }
+}
+
 fn vt_style(fg: ScreenColor, bg: ScreenColor, flags: u8) -> Style {
     let mut style = Style::default();
     if let Some(c) = map_color(fg) {
@@ -1646,6 +1726,14 @@ fn map_color(c: ScreenColor) -> Option<Color> {
         ScreenColor::Indexed { index } => Some(Color::Indexed(index)),
         ScreenColor::Rgb { r, g, b } => Some(Color::Rgb(r, g, b)),
     }
+}
+
+/// The columns and rows a remote terminal gets inside the modal for a window of this size: what
+/// `render_modal_overlay` leaves after its borders and the note line.
+pub fn remote_fit(width: u16, height: u16) -> (u16, u16) {
+    let modal_w = width.saturating_sub(4).clamp(40, 112).min(width);
+    let modal_h = height.saturating_sub(4).clamp(14, 30).min(height);
+    (modal_w.saturating_sub(2), modal_h.saturating_sub(3))
 }
 
 fn render_modal_overlay(
@@ -1704,6 +1792,7 @@ fn render_modal_overlay(
             state.pattern_rows.len()
         ),
         OverlayMode::Work => format!(" Work {} | {} ", state.work.workspace, state.work.title),
+        OverlayMode::Remote => format!(" {} ", state.remote.title),
         OverlayMode::Catalog if state.catalog_pending.is_some() => {
             " Catalog review | y save | Esc cancel ".into()
         }
@@ -1743,6 +1832,11 @@ fn render_modal_overlay(
     }
 
     if inner.height < 2 || inner.width < 10 {
+        return;
+    }
+
+    if state.overlay == OverlayMode::Remote {
+        render_remote_body(frame, inner, state, ascii);
         return;
     }
 
@@ -1954,7 +2048,7 @@ fn render_modal_overlay(
             render_patterns_modal_body(frame, body_area, state, palette, ascii, regions);
             return;
         }
-        OverlayMode::Work => unreachable!(),
+        OverlayMode::Work | OverlayMode::Remote => unreachable!(),
         OverlayMode::Catalog => {
             for (_, _, row) in visible_rows(
                 &state.catalog_lines,

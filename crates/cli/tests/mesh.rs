@@ -606,6 +606,103 @@ mod network {
         let _ = fs::remove_dir_all(&b);
     }
 
+    /// The code the TUI runs for `:remote`, against two real daemons and a real shell: the typed
+    /// keys come back drawn on the emulated screen, and taking access back ends it in words.
+    #[test]
+    fn the_tui_side_of_a_remote_terminal_draws_the_other_machines_screen() {
+        use poimen_protocol::{Request, RequestBody, Response, ResponseBody};
+        let (a, b) = (sandbox("tui-a"), sandbox("tui-b"));
+        enable_mesh(&a);
+        enable_mesh(&b);
+        let (_da, _db) = (start(&a), start(&b));
+        let (a_id, b_id) = (
+            out(&run(&a, &["id"])).trim().to_string(),
+            out(&run(&b, &["id"])).trim().to_string(),
+        );
+        assert!(
+            a_id.len() == 64 && b_id.len() == 64,
+            "ids: {a_id:?} {b_id:?}"
+        );
+        assert!(run(&a, &["create", "net-1"]).status.success());
+        let line = out(&run(&a, &["invite", &b_id])).trim().to_string();
+        assert!(run(&b, &["join", &line, "--wait", "20"]).status.success());
+        let started = cmd(&a)
+            .args(["--runtime-dir", &a.join("run").display().to_string()])
+            .args(["start", "--", "cat"])
+            .output()
+            .unwrap();
+        assert!(started.status.success(), "{}", err(&started));
+        assert!(
+            run(&a, &["terminals", &b_id, "w1", "write"])
+                .status
+                .success()
+        );
+
+        // What the TUI does first: ask its daemon for a ticket.
+        let mut daemon =
+            std::os::unix::net::UnixStream::connect(poimen_daemon::socket_path(&b.join("run")))
+                .unwrap();
+        let mut id = 0u64;
+        let mut call = |body: RequestBody| {
+            id += 1;
+            poimen_local::write_request(&mut daemon, &Request { id, body }).unwrap();
+            poimen_protocol::read_frame::<_, Response>(&mut daemon)
+                .unwrap()
+                .body
+        };
+        assert!(matches!(
+            call(RequestBody::Hello { versions: vec![1] }),
+            ResponseBody::HelloOk { .. }
+        ));
+        let ResponseBody::TerminalTicket { path, ticket } =
+            call(RequestBody::TerminalTicket { peer: a_id.clone() })
+        else {
+            panic!("no ticket");
+        };
+
+        let pending = poimen_tui::remote::start(path, ticket, a_id, "s1".into(), true, 60, 10);
+        let mut term = pending
+            .recv_timeout(Duration::from_secs(30))
+            .expect("no answer")
+            .expect("could not open");
+        assert!(term.writable());
+        term.input(b"typed-in-the-tui\n");
+        let deadline = Instant::now() + Duration::from_secs(30);
+        let drawn = loop {
+            if let Some(screen) = term.take_screen() {
+                let text: String = screen
+                    .lines
+                    .iter()
+                    .flat_map(|l| l.runs.iter().map(|r| r.text.as_str()))
+                    .collect::<Vec<_>>()
+                    .join("|");
+                if text.contains("typed-in-the-tui") {
+                    break text;
+                }
+            }
+            assert!(Instant::now() < deadline, "nothing was drawn");
+            thread::sleep(Duration::from_millis(50));
+        };
+        assert!(drawn.contains("typed-in-the-tui"));
+        assert!(term.ended().is_none());
+
+        assert!(run(&a, &["terminals", &b_id, "w1", "off"]).status.success());
+        let deadline = Instant::now() + Duration::from_secs(20);
+        let why = loop {
+            if let Some(why) = term.ended() {
+                break why;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "the terminal survived the revocation"
+            );
+            thread::sleep(Duration::from_millis(50));
+        };
+        assert!(why.contains("took your access"), "{why}");
+        let _ = fs::remove_dir_all(&a);
+        let _ = fs::remove_dir_all(&b);
+    }
+
     #[test]
     fn two_machines_form_a_network_from_the_command_line() {
         let (a, b) = (sandbox("net-a"), sandbox("net-b"));
