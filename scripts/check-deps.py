@@ -12,7 +12,7 @@ ALLOWED = {  # crate -> workspace crates it may depend on
     "sdk": {"local", "domain", "protocol"},
     "holder": {"local", "domain", "protocol", "vt"},
     "daemon": {"providers", "local", "domain", "protocol", "config", "sdk"},
-    "tui": {"local", "domain", "protocol", "config", "daemon", "sdk"},
+    "tui": {"local", "domain", "protocol", "config", "daemon", "sdk", "vt"},
     "mcp": {"protocol", "sdk"},
     "net": set(),  # async transport island: only the network helper (`netd`) links it
     "netd": {"net", "protocol", "daemon", "domain", "local", "sdk"},  # the network helper binary; the rest are dev-dependencies for its tests

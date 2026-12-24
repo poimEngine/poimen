@@ -53,6 +53,12 @@ pub enum PaletteCommand {
     },
     OpenTasksOverlay,
     OpenMachinesOverlay,
+    /// `:remote MACHINE SESSION [write]`: a terminal on another machine of the network.
+    RemoteTerminal {
+        machine: String,
+        session: String,
+        write: bool,
+    },
     Work(Vec<String>),
     Catalog(Vec<String>),
     OpenPatternsOverlay,
@@ -238,6 +244,19 @@ pub fn parse_command(raw: &str) -> Result<PaletteCommand, String> {
         }
         "tasks" | "top" | "lowmem" | "ps" => Ok(PaletteCommand::OpenTasksOverlay),
         "hosts" | "machines" | "wg" => Ok(PaletteCommand::OpenMachinesOverlay),
+        "remote" | "rt" => match parts[1..] {
+            [machine, session] => Ok(PaletteCommand::RemoteTerminal {
+                machine: machine.to_string(),
+                session: session.to_string(),
+                write: false,
+            }),
+            [machine, session, "write"] => Ok(PaletteCommand::RemoteTerminal {
+                machine: machine.to_string(),
+                session: session.to_string(),
+                write: true,
+            }),
+            _ => Err("usage: :remote <machine id prefix> <session> [write]".to_string()),
+        },
         "work" => Ok(PaletteCommand::Work(
             parts[1..].iter().map(|s| s.to_string()).collect(),
         )),

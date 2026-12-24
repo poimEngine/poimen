@@ -59,4 +59,8 @@ A local client never links the network. It asks the daemon for a one-use ticket 
 
 A machine in the network stays admitted when its grants are taken away: the network decides who is a member, the grants only decide what it may see. A machine that is not a member is disconnected a second after its last grant goes, so that its open terminals can end with their reason first.
 
-Not done yet: the TUI (remote workspaces in the sidebar, without a nested TUI) and SSH over iroh.
+## In the TUI
+
+`:remote MACHINE SESSION [write]` opens the terminal in a modal. `MACHINE` is the start of the other machine's id, at least four characters, and must name exactly one machine of the network (the Hosts modal lists them); the modal asks the daemon for a ticket and connects in the background, so the TUI keeps drawing while the other machine is dialed. What the other terminal prints goes through a terminal emulator (`poimen-vt`, already part of the binary) and is drawn like a pane; in write mode the keys go to it as they would to any pane, and the terminal is resized to the modal. Ctrl-\ leaves (Esc too while it is still connecting), and the terminal keeps running on its machine. If the other machine ends or revokes it, the screen stays and a note under it says why. A watcher sends no keys and never resizes the other terminal.
+
+Not done yet: remote workspaces as rows of the sidebar tree (with their panes and agents) and SSH over iroh.

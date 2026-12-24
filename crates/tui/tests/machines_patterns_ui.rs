@@ -37,6 +37,32 @@ fn render_metrics(state: &ViewState, width: u16, height: u16) -> (LayoutMetrics,
 
 #[test]
 fn parses_and_routes_hosts_and_patterns_commands_and_chords() {
+    // `:remote MACHINE SESSION [write]` opens a terminal on another machine; watching is the default.
+    assert_eq!(
+        parse_command("remote 3e09b4 s1").unwrap(),
+        PaletteCommand::RemoteTerminal {
+            machine: "3e09b4".into(),
+            session: "s1".into(),
+            write: false
+        }
+    );
+    assert_eq!(
+        parse_command("remote 3e09b4 s1 write").unwrap(),
+        PaletteCommand::RemoteTerminal {
+            machine: "3e09b4".into(),
+            session: "s1".into(),
+            write: true
+        }
+    );
+    for bad in [
+        "remote",
+        "remote 3e09b4",
+        "remote a b write extra",
+        "remote a b rw",
+    ] {
+        assert!(parse_command(bad).is_err(), "{bad}");
+    }
+
     assert_eq!(
         parse_command(":hosts").unwrap(),
         PaletteCommand::OpenMachinesOverlay
@@ -137,6 +163,7 @@ fn renders_wireguard_machines_and_patterns_modals_at_80x24_and_140x40() {
         fleet: Default::default(),
         pending: Vec::new(),
         pending_confirm: None,
+        remote: Default::default(),
         machine_rows: vec![
             MachineOverlayRow {
                 name: "local".into(),
@@ -267,6 +294,68 @@ fn renders_wireguard_machines_and_patterns_modals_at_80x24_and_140x40() {
             "{out_n}"
         );
         state.fleet = FleetView::default();
+
+        // A terminal on another machine: its screen in the modal, the way to leave in the title,
+        // and a note under it once it ended.
+        {
+            use poimen_protocol::holder::{ScreenColor, ScreenRow, ScreenRun, ScreenSnapshot};
+            let row = |text: &str| ScreenRow {
+                runs: vec![ScreenRun {
+                    text: text.into(),
+                    fg: ScreenColor::Default,
+                    bg: ScreenColor::Default,
+                    flags: 0,
+                }],
+            };
+            state.overlay = OverlayMode::Remote;
+            state.remote = poimen_tui::layout::RemoteView {
+                title: "3e09b428403e s1 [WATCH] - Ctrl-\\ leaves".into(),
+                screen: Some(ScreenSnapshot {
+                    seq: 1,
+                    output_offset: 0,
+                    rows: 3,
+                    cols: 30,
+                    cursor_row: 1,
+                    cursor_col: 2,
+                    cursor_visible: true,
+                    alt_screen: false,
+                    mouse_reporting: false,
+                    mouse_sgr: false,
+                    lines: vec![row("user@other:~$ make"), row("building..."), row("")],
+                }),
+                note: String::new(),
+                writable: false,
+            };
+            let (_, out_r) = render_metrics(&state, w, h);
+            for line in [
+                "3e09b428403e",
+                "s1 [WATCH]",
+                "user@other:~$ make",
+                "building...",
+            ] {
+                assert!(out_r.contains(line), "{line} missing:\n{out_r}");
+            }
+            assert!(!out_r.contains("took your access"), "{out_r}");
+            state.remote.note =
+                "that machine took your access to terminals back - Ctrl-\\ to leave".into();
+            let (_, out_e) = render_metrics(&state, w, h);
+            assert!(out_e.contains("took your access"), "{out_e}");
+            assert!(
+                out_e.contains("building..."),
+                "the screen vanished with the note:\n{out_e}"
+            );
+            assert!(out_e.lines().all(|l| l.chars().count() <= w as usize));
+            // Still connecting: no screen yet, and it says so.
+            state.remote.screen = None;
+            state.remote.note = "connecting...".into();
+            let (_, out_c) = render_metrics(&state, w, h);
+            assert!(
+                out_c.contains("Connecting") && out_c.contains("connecting..."),
+                "{out_c}"
+            );
+            state.remote = Default::default();
+            state.overlay = OverlayMode::Machines;
+        }
 
         // A machine asking to join shows the code to compare, and only asks to approve after `a`.
         state.pending = vec![poimen_protocol::PendingJoinInfo {
