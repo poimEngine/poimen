@@ -1343,6 +1343,26 @@ impl crate::terminal_host::Env for DaemonTerminals {
         lock(&shared.store).peer_epoch()
     }
 
+    fn running(&self) -> Vec<crate::terminal_host::Whereabouts> {
+        let Some(shared) = self.shared.upgrade() else {
+            return Vec::new();
+        };
+        let reg = lock(&shared.registry);
+        reg.sessions
+            .iter()
+            .filter(|(_, e)| e.child_pid.is_some() && !e.session.state().is_final())
+            .filter_map(|(id, e)| {
+                let t = e.topology.as_ref()?;
+                Some(crate::terminal_host::Whereabouts {
+                    target: id.to_string(),
+                    workspace: t.workspace.to_string(),
+                    tab: t.tab.to_string(),
+                    pane: t.pane.to_string(),
+                })
+            })
+            .collect()
+    }
+
     fn resolve(&self, target: &str) -> Option<crate::terminal_host::Target> {
         let shared = self.shared.upgrade()?;
         let session: SessionId = target.parse().ok()?;

@@ -5,7 +5,7 @@
 //! to the other machine and back. This module is the small piece every client needs: open the
 //! stream, send keys and sizes, and turn a refusal into words.
 use poimen_protocol::netd::ClientHello;
-use poimen_protocol::terminal::{FromHost, MAX_CHUNK_BYTES, Mode, Refusal, ToHost};
+use poimen_protocol::terminal::{FromHost, Listed, MAX_CHUNK_BYTES, Mode, Refusal, ToHost};
 use poimen_protocol::{read_frame, write_frame};
 use std::io;
 use std::os::unix::net::UnixStream;
@@ -79,10 +79,34 @@ impl Remote {
                 Ok((Self { writer: stream }, Opened { mode, cols, rows }, reader))
             }
             Ok(FromHost::Refused { reason }) => Err(refusal_text(reason).to_string()),
-            Ok(FromHost::Closed { .. } | FromHost::Output { .. }) => {
+            Ok(FromHost::Closed { .. } | FromHost::Output { .. } | FromHost::Listing { .. }) => {
                 Err("the other machine answered out of turn".into())
             }
             // Nothing came back: the ticket was not accepted, or the machine could not be reached.
+            Err(_) => Err(
+                "could not reach that machine (is it online, and does it list this one?)".into(),
+            ),
+        }
+    }
+
+    /// Ask the machine the ticket is for which terminals this one may open there. One question,
+    /// one answer; nothing stays open.
+    pub fn list(door: &str, ticket: &str) -> Result<Vec<Listed>, String> {
+        let mut stream = UnixStream::connect(door)
+            .map_err(|e| format!("cannot reach the network helper at {door}: {e}"))?;
+        let ask = |e: poimen_protocol::FrameError| format!("cannot ask that machine: {e:?}");
+        write_frame(
+            &mut stream,
+            &ClientHello {
+                ticket: ticket.to_owned(),
+            },
+        )
+        .map_err(ask)?;
+        write_frame(&mut stream, &ToHost::List {}).map_err(ask)?;
+        let _ = stream.set_read_timeout(Some(OPEN_TIMEOUT));
+        match read_frame::<_, FromHost>(&mut stream) {
+            Ok(FromHost::Listing { terminals }) => Ok(terminals),
+            Ok(_) => Err("the other machine answered out of turn".into()),
             Err(_) => Err(
                 "could not reach that machine (is it online, and does it list this one?)".into(),
             ),

@@ -19,6 +19,10 @@ Frames are the usual length-prefixed JSON (`MAX_FRAME_LEN` 64 KiB); terminal byt
 
 The owner grants a peer `Access::Observe` (see the output) or `Access::Write` (see and type). `decide(access, asked)` gives the mode: never above what was asked and never above what is granted. `Observe` cannot type however the request is worded (`ReadOnly`); with no access the answer is `NoAccess`, the same one a terminal that does not exist gets, so a peer cannot probe for what exists.
 
+## Listing what a peer may open
+
+A stream may start with `list` instead of `open`. The host answers one `listing` and ends the stream. The listing holds only the terminals in workspaces where the peer has terminal access, each with its target, workspace, tab, pane and the access (`observe` or `write`), sorted by workspace, tab and pane and cut at 256 entries. A peer with no access gets an empty listing, the same as a machine with nothing running, so a listing cannot be used to probe what exists. Access is read when the question is asked; nothing is cached. `poimen mesh sessions PEER` prints it, and the TUI sidebar uses it.
+
 ## Taking access back
 
 Access can be revoked while a stream is open. The host closes it and says why (`closed { reason }`): `access_revoked` (all access gone), `write_revoked` (typing gone; the peer may open it again to watch), `host_stopping` (the peer left the network or the host is shutting down). Other reasons: `exited`, `requested`, `violation` (an oversized message, or input without write access).

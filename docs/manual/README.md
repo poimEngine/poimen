@@ -281,12 +281,113 @@ Para dar acceso a un equipo remoto hay dos pasos: estar en `allowed` solo le dej
 ```bash
 poimen mesh grant <id-del-par> <workspace> [--kind Task --kind Run]   # sin --kind: todo el workspace
 poimen mesh terminals <id-del-par> <workspace> observe|write|off       # terminales: ver, ver y escribir, o quitar
+poimen mesh sessions <id-del-equipo>                                   # qué terminales de ese equipo puedes abrir
 poimen mesh terminal <id-del-equipo> <sesión> [--write]               # ver (y con --write, escribir en) un terminal de otro equipo; Ctrl-] sale
 poimen mesh grants [<id-del-par>]                                      # qué puede ver cada par
 poimen mesh revoke <id-del-par> [<workspace>]                          # sin workspace: todo
 ```
 
 Conceder acceso admite al equipo a conectar de inmediato, sin reiniciar; al arrancar, el daemon admite también a todos los que ya tienen una concesión. La revocación y el estrechamiento valen en la siguiente lectura del par, aunque siga conectado, y si a un equipo no le queda ninguna concesión el daemon cierra su conexión y deja de admitirlo hasta que vuelvas a concederle acceso. Estos tres comandos los rechaza el daemon si vienen del panel de un agente: solo el operador concede acceso.
+
+### Guía paso a paso: conectar dos equipos y abrir un terminal del otro
+
+Esta guía junta en orden lo que está repartido en las secciones de arriba. Usa dos equipos: **A** (la autoridad de la red, donde viven los terminales) y **B** (el que mira o escribe). Cada paso dice qué hacer, qué pasa por dentro y cómo comprobarlo.
+
+**0. Antes de empezar**
+- En los dos equipos hacen falta `poimen` y `poimen-net`, en la misma carpeta (o `poimen-net` en el `PATH`). Sin `poimen-net` no hay red: `poimen mesh doctor` lo dice.
+- Los dos equipos deben poder hablarse. Si están en la misma red, la conexión es directa (`direct`). Si uno está detrás de un NAT o de un cortafuegos, hace falta un **relay propio** (paso 2): el relay solo ayuda a encontrarse y ve direcciones, ids y volumen, nunca el contenido.
+- Por dentro: el binario `poimen` no contiene código de red. El daemon arranca `poimen-net` como un proceso aparte solo si `[mesh] enabled = true`.
+
+**1. Encender la red en cada equipo**
+```bash
+poimen mesh enable            # en A y en B
+```
+- Escribe `[mesh] enabled = true` en tu archivo de configuración de usuario (`~/.config/poimen/config.toml`, permisos `0600`).
+- Reinicia el daemon para que lo lea (tus terminales siguen vivas: las guarda el holder, no el daemon). El siguiente `poimen tui` lo arranca otra vez.
+- Al arrancar, el daemon crea la clave del equipo (`~/.local/state/poimen/mesh.key`, modo `0600`) y escribe `poimen network link on, peer id ...`.
+- Comprobar: `poimen mesh id` imprime el id de 64 caracteres de ese equipo. Es su identidad: la clave pública.
+
+**2. Poner un relay (solo si hay NAT o cortafuegos)**
+```bash
+poimen mesh relay --host relay.ejemplo.com --contact tu@correo > relay.toml   # en una máquina con IP pública
+poimen mesh enable --relay https://relay.ejemplo.com                           # en A y en B
+```
+- Necesitas un nombre de dominio que apunte a esa máquina: el relay pide su certificado a Let's Encrypt y el cliente solo acepta relays `https://`. Abre TCP 80 y 443 y UDP 7842.
+- Instala y arranca `iroh-relay` con ese archivo (`cargo install iroh-relay --version =1.7.0 --features server`). La lista `allowlist` solo deja usarlo a tus equipos: añade el id de cada uno.
+- Sin relay, los dos equipos solo conectan si se alcanzan directamente.
+
+**3. Crear la red en A**
+```bash
+poimen mesh create casa
+```
+- A pasa a ser la **autoridad**: solo A puede invitar y retirar equipos. La lista de miembros va firmada por A y lleva una época que solo sube.
+- Comprobar: `poimen mesh members` muestra `network casa role authority epoch 1` y el id de A.
+
+**4. Meter a B en la red**
+
+*Si ya sabes el id de B* (`poimen mesh id` en B):
+```bash
+poimen mesh invite <id-de-B>          # en A: imprime una línea poimen-invite-1:...
+poimen mesh join poimen-invite-1:...  # en B, con esa línea; --wait 30 espera más
+```
+La línea sirve una vez, caduca a los 15 minutos y solo funciona con el id de B. Entrégala por un canal que controles tú. Entra sin aprobación.
+
+*Si no conoces el id de B:*
+```bash
+poimen mesh pair                      # en A: imprime la línea
+poimen mesh join poimen-invite-1:...  # en B: muestra un código como 482-913 y espera
+poimen mesh pending                   # en A: lista las peticiones con su código
+poimen mesh approve 482-913           # en A, tras comparar el código con el de B
+```
+Compara el código de la pantalla de B con el que ve A, por otro canal (en voz alta, por mensaje). Si coincide, es la máquina que tienes delante. Si no, `poimen mesh deny 482-913`. En la TUI, el modal Hosts (`M`) también aprueba o deniega.
+
+- La invitación lleva las direcciones de A y sus relays, para que B sepa adónde llamar. Desde la versión con el PR #378 la dirección es la que otro equipo puede usar, no `127.0.0.1`. Con una versión anterior, `join` desde otra máquina agotaba el tiempo.
+- Comprobar en B: `poimen mesh members` muestra `role member epoch 2` y a los dos equipos.
+
+**5. Ver que se hablan**
+```bash
+poimen mesh fleet             # en A o en B
+```
+- Cada equipo manda una señal de vida cada 15 s con sesiones y memoria libre, nunca contenido. Debe aparecer el otro equipo `online`, con la ruta (`direct` o `relay`) y la latencia.
+- Si no aparece: `poimen mesh doctor` revisa en orden el binario, la configuración, los relays, el daemon, la red y cada equipo, y dice qué comando ejecutar.
+
+**6. Dar permisos (en A)**
+Estar en la red solo deja **conectar**. Lo que B puede ver o escribir lo decides tú, por workspace:
+```bash
+poimen mesh grant <id-de-B> w1              # B puede leer recursos del workspace w1
+poimen mesh terminals <id-de-B> w1 observe  # B puede mirar los terminales de w1
+poimen mesh terminals <id-de-B> w1 write    # o mirar y escribir
+poimen mesh grants                          # qué puede cada equipo
+```
+- Los cambios valen al instante, también con una conexión abierta: si quitas el permiso (`off`), el terminal de B se corta en menos de un segundo y dice por qué.
+- Solo lo hace el operador; el panel de un agente no puede.
+
+**7. Abrir un terminal de A desde B**
+```bash
+poimen mesh sessions <id-de-A>                  # en B: qué terminales puede abrir
+poimen mesh terminal <id-de-A> s1               # mirar
+poimen mesh terminal <id-de-A> s1 --write       # mirar y escribir; Ctrl-] sale
+```
+- `sessions` imprime una línea por terminal: id, workspace, tab, panel y lo permitido (`observe` o `write`). Solo aparecen los de los workspaces con permiso: sin permiso la lista sale vacía, igual que si A no tuviera nada.
+- El terminal sigue corriendo en A cuando sales. Quien solo mira no puede escribir ni cambiar el tamaño.
+- En la TUI: `:remote <principio-del-id-de-A> <sesión> [write]` abre el mismo terminal en un modal; Ctrl-\ sale.
+
+**8. Quitar a B**
+```bash
+poimen mesh revoke <id-de-B>      # quita sus permisos; sigue en la red
+poimen mesh remove <id-de-B>      # solo A: baja definitiva (B necesita una clave nueva para volver)
+poimen mesh disable               # apaga el enlace en este equipo
+```
+
+**Si algo falla**
+
+| Síntoma | Causa probable | Qué hacer |
+|---|---|---|
+| `mesh join` agota el tiempo | Versión anterior al PR #378 (la invitación solo llevaba loopback), o A no es alcanzable | Actualiza A y vuelve a invitar; con NAT, usa un relay |
+| `mesh fleet` no muestra al otro equipo | Aún no hay señal (hasta 15 s), el enlace está apagado en uno o falta `poimen-net` | `poimen mesh doctor` |
+| `mesh terminal` dice que no tienes acceso | No hay permiso `terminals` para ese workspace, o la sesión no existe (misma respuesta a propósito) | `poimen mesh sessions`, y en A `poimen mesh terminals ...` |
+| `only lets you watch` | Tienes `observe` y pediste `--write` | En A, dar `write` |
+| La conexión pasa por `relay` y es lenta | No se alcanzan directamente (NAT) | Normal con NAT estricto; la latencia sale en `mesh fleet` |
 
 ### Poner la red en marcha en pocos pasos
 
@@ -879,3 +980,4 @@ La salida estándar contiene un informe JSON. `queue_ms` mide la espera, `worker
 | 2026-12-24 | Terminal de otro equipo en la TUI | `:remote ID SESIÓN [write]` abre en la TUI un terminal de otro equipo de tu red, en un modal: `ID` es el principio del id del otro equipo (mínimo 4 caracteres, el modal Hosts los lista). Sin `write` solo mira; con `write` las teclas van a ese terminal. Ctrl-\\ sale (el terminal sigue en su equipo). Si el otro equipo lo termina o te quita el permiso, la pantalla se queda y una nota dice por qué. |
 | 2026-12-24 | Issue #177 (P43, eventos para plugins) | Un plugin con `sessions.read` podrá saber que terminó una sesión, y con `ui.notify` pedir un aviso de una línea y hasta 256 caracteres. Solo recibe el UID, la fase y una clave del cambio. Sin efecto todavía para el usuario: el daemon no publica sus sesiones ni arranca plugins hasta #178. |
 | 2026-12-24 | Invitaciones que otra máquina puede usar | Las invitaciones (`mesh invite`, `pair`) y las direcciones que un equipo anuncia ya no llevan `127.0.0.1` ni `[::1]` cuando hay ruta de red: llevan la dirección con la que el equipo sale a la red, así que `mesh join` funciona desde otra máquina sin editar la invitación. Sin ruta (equipo sin red) sigue usando loopback, útil solo en la misma máquina. Se vio en una prueba con dos pods del clúster. |
+| 2026-12-24 | Lista de terminales de otro equipo y guía de conexión | `poimen mesh sessions ID` lista los terminales de otro equipo que puedes abrir (id, workspace, tab, panel y `observe` o `write`), solo de los workspaces con permiso. Nueva sección «Guía paso a paso: conectar dos equipos y abrir un terminal del otro», con qué pasa por dentro en cada paso y qué hacer si algo falla. |
