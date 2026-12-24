@@ -104,7 +104,18 @@ Measured on Linux x86-64 with a release build, 50 plugins and 5,000 calls. "Busy
 | Call, p95 and maximum | 0.04 and 1.7 ms | 0.03 and 15 ms |
 | Memory per process, median | 6.3 to 7.2 MiB RSS, 4.2 to 5.0 MiB PSS | the same |
 
-Repeat it with `crates/cli/examples/plugin_cost.rs`. macOS has not been measured.
+Repeat it with `crates/cli/examples/plugin_cost.rs`. macOS has not been verified or measured.
+
+What plugins add to six idle shells and one client on the same machine, two rounds each. CPU is the share of one core over 8 seconds. PSS divides each shared page among the processes that use it.
+
+| Active plugins | `poimen` processes, PSS | CPU, six holders | CPU, daemon |
+| --- | --- | --- | --- |
+| Before plugins existed (`51da942`) | 19.5 and 19.6 MiB | 2.3 and 1.5 % | 0.0 and 0.1 % |
+| 0 | 20.9 and 20.8 MiB | 1.4 and 1.6 % | 0.1 and 0.1 % |
+| 1 | 23.2 and 23.2 MiB | 1.3 and 1.9 % | 0.0 and 0.3 % |
+| 3 | 25.5 and 25.4 MiB | 2.1 and 1.8 % | 0.1 and 0.3 % |
+
+The first two rows are builds with other changes between them too. The echo of a key did not get slower in a way that this test can see.
 
 ## Events
 
@@ -126,7 +137,7 @@ The daemon publishes each terminal as a `Session` resource whose `name` is the s
 
 A `Session` is only given to a reader that asks for that kind by name. A grant to another machine without `--kind` does not include it: use `poimen mesh grant PEER WORKSPACE --kind Session`.
 
-While a plugin runs, the daemon asks the holders for their state once per second, so a notice can take about two seconds. It keeps the last 64 notices in memory, with the plugin and the session. They are lost when the daemon stops.
+While a plugin runs, the daemon looks once per second for programs that ended, so a notice can take about two seconds. It keeps the last 64 notices in memory, with the plugin and the session. They are lost when the daemon stops.
 
 ## Using the crate
 

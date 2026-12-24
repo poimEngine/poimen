@@ -20,7 +20,7 @@ use std::time::{Duration, Instant};
 use uuid::Uuid;
 
 const TICK: Duration = Duration::from_millis(500);
-/// How often to ask the holders for their state while a plugin listens.
+/// How often to look for ended programs while a plugin listens.
 const REFRESH: Duration = Duration::from_secs(1);
 /// Notices kept in memory, and how many fit in one answer whatever they say.
 const MAX_NOTICES: usize = 64;
@@ -131,12 +131,27 @@ fn resume(shared: &Shared) -> Published {
     known
 }
 
+/// Whether the program of a session that counts as running is no longer there. Asking the holder
+/// instead makes it measure the memory of the session, which reads every process of the machine.
+fn over(entry: &super::SessionEntry) -> bool {
+    let Some(pid) = entry
+        .child_pid
+        .filter(|_| !entry.session.state().is_final())
+    else {
+        return false;
+    };
+    poimen_local::process_gone(pid) || poimen_local::process_birth(pid).ok() != entry.child_birth
+}
+
 fn tick(shared: &Shared, published: &mut Published, refresh: &mut Instant) {
+    let due = *refresh <= Instant::now() && !lock(&shared.plugins.state).running.is_empty();
+    let mut ended = false;
     let now: Vec<_> = lock(&shared.registry)
         .sessions
         .iter()
         .filter_map(|(&id, e)| {
             let workspace = e.topology.as_ref()?.workspace;
+            ended |= due && over(e);
             Some((id, workspace, phase(e.session.state())))
         })
         .collect();
@@ -149,9 +164,11 @@ fn tick(shared: &Shared, published: &mut Published, refresh: &mut Instant) {
         }
         !state.running.is_empty()
     };
-    if listening && *refresh <= Instant::now() {
+    if due {
         *refresh = Instant::now() + REFRESH;
-        let _ = shared.refresh.try_send(());
+        if ended {
+            let _ = shared.refresh.try_send(());
+        }
     }
     let mut changed = false;
     for (id, workspace, phase) in now {
