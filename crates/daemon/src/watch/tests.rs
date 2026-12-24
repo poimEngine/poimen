@@ -34,6 +34,7 @@ fn scope() -> Scope {
         kind: Some("Task".into()),
         target: Some("B".into()),
         phase: None,
+        threads: false,
     }
 }
 fn spec(target: &str) -> Spec {

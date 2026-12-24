@@ -19,7 +19,7 @@ pub struct Resolved {
     pub sources: BTreeMap<&'static str, Source>,
 }
 
-const KEYS: [&str; 17] = [
+const KEYS: [&str; 18] = [
     "validation",
     "session.default_shell_profile",
     "session.max_concurrent",
@@ -36,6 +36,7 @@ const KEYS: [&str; 17] = [
     "roles",
     "skills",
     "mesh",
+    "threads.quota_mib",
     "plugins",
 ];
 
@@ -57,6 +58,7 @@ fn set_keys(p: &Partial) -> Vec<&'static str> {
         !p.roles.is_empty(),
         p.skills.is_set(),
         p.mesh.is_set(),
+        p.threads_quota_mib.is_some(),
         !p.plugins.is_empty(),
     ];
     KEYS.iter()
@@ -168,6 +170,12 @@ pub fn resolve_with_lua(
                 "mesh",
                 "project files cannot configure the network link; it is trusted at user scope only"
                     .into(),
+            ));
+        }
+        if p.threads_quota_mib.is_some() {
+            return Err(err(
+                "threads.quota_mib",
+                "project files cannot set the quota of conversations; it is user scope only".into(),
             ));
         }
         if !p.plugins.is_empty() {

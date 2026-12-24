@@ -1558,6 +1558,355 @@
       }
     }
   },
+  "thread_create": {
+    "invalid_request": {
+      "deadline_ms": 800000,
+      "id": 36,
+      "operation": {
+        "cwd": "L3dvcmsvcHJvamVjdA==",
+        "method": "thread_create",
+        "principal": "untrusted",
+        "request_id": "01990402-0000-7000-8000-000000000014",
+        "title": "Fix the parser",
+        "workspace": "w1"
+      }
+    },
+    "rejection": {
+      "id": 36,
+      "result": {
+        "code": "invalid_request",
+        "message": "invalid_request",
+        "type": "error"
+      }
+    },
+    "request": {
+      "deadline_ms": 800000,
+      "id": 36,
+      "operation": {
+        "cwd": "L3dvcmsvcHJvamVjdA==",
+        "method": "thread_create",
+        "request_id": "01990402-0000-7000-8000-000000000014",
+        "title": "Fix the parser",
+        "workspace": "w1"
+      }
+    },
+    "response": {
+      "id": 36,
+      "result": {
+        "thread": {
+          "bytes": 0,
+          "created_at_ms": 1800000000000,
+          "cwd": "L3dvcmsvcHJvamVjdA==",
+          "last": 0,
+          "phase": "idle",
+          "reason": "created",
+          "thread": "01990402-0000-7000-8000-000000000014",
+          "title": "Fix the parser",
+          "workspace": "w1"
+        },
+        "type": "thread"
+      }
+    }
+  },
+  "thread_delete": {
+    "invalid_request": {
+      "deadline_ms": 800000,
+      "id": 41,
+      "operation": {
+        "method": "thread_delete",
+        "principal": "untrusted",
+        "thread": "01990402-0000-7000-8000-000000000014"
+      }
+    },
+    "rejection": {
+      "id": 41,
+      "result": {
+        "code": "invalid_request",
+        "message": "invalid_request",
+        "type": "error"
+      }
+    },
+    "request": {
+      "deadline_ms": 800000,
+      "id": 41,
+      "operation": {
+        "method": "thread_delete",
+        "thread": "01990402-0000-7000-8000-000000000014"
+      }
+    },
+    "response": {
+      "id": 41,
+      "result": {
+        "thread": "01990402-0000-7000-8000-000000000014",
+        "type": "thread_deleted"
+      }
+    }
+  },
+  "thread_get": {
+    "invalid_request": {
+      "deadline_ms": 800000,
+      "id": 37,
+      "operation": {
+        "method": "thread_get",
+        "principal": "untrusted",
+        "thread": "01990402-0000-7000-8000-000000000014"
+      }
+    },
+    "rejection": {
+      "id": 37,
+      "result": {
+        "code": "invalid_request",
+        "message": "invalid_request",
+        "type": "error"
+      }
+    },
+    "request": {
+      "deadline_ms": 800000,
+      "id": 37,
+      "operation": {
+        "method": "thread_get",
+        "thread": "01990402-0000-7000-8000-000000000014"
+      }
+    },
+    "response": {
+      "id": 37,
+      "result": {
+        "thread": {
+          "bytes": 700,
+          "created_at_ms": 1800000000000,
+          "cwd": "L3dvcmsvcHJvamVjdA==",
+          "last": 4,
+          "phase": "idle",
+          "reason": "created",
+          "thread": "01990402-0000-7000-8000-000000000014",
+          "title": "Fix the parser",
+          "workspace": "w1"
+        },
+        "type": "thread"
+      }
+    }
+  },
+  "thread_list": {
+    "invalid_request": {
+      "deadline_ms": 800000,
+      "id": 38,
+      "operation": {
+        "method": "thread_list",
+        "principal": "untrusted",
+        "workspace": "w1"
+      }
+    },
+    "rejection": {
+      "id": 38,
+      "result": {
+        "code": "invalid_request",
+        "message": "invalid_request",
+        "type": "error"
+      }
+    },
+    "request": {
+      "deadline_ms": 800000,
+      "id": 38,
+      "operation": {
+        "method": "thread_list",
+        "workspace": "w1"
+      }
+    },
+    "response": {
+      "id": 38,
+      "result": {
+        "page": {
+          "storage": {
+            "nearly_full": false,
+            "quota": 268435456,
+            "used": 700
+          },
+          "threads": [
+            {
+              "bytes": 700,
+              "created_at_ms": 1800000000000,
+              "cwd": "L3dvcmsvcHJvamVjdA==",
+              "last": 4,
+              "phase": "idle",
+              "reason": "created",
+              "thread": "01990402-0000-7000-8000-000000000014",
+              "title": "Fix the parser",
+              "workspace": "w1"
+            }
+          ]
+        },
+        "type": "threads"
+      }
+    }
+  },
+  "thread_read": {
+    "invalid_request": {
+      "deadline_ms": 800000,
+      "id": 39,
+      "operation": {
+        "after": 0,
+        "method": "thread_read",
+        "principal": "untrusted",
+        "thread": "01990402-0000-7000-8000-000000000014",
+        "wait_ms": 10000
+      }
+    },
+    "rejection": {
+      "id": 39,
+      "result": {
+        "code": "invalid_request",
+        "message": "invalid_request",
+        "type": "error"
+      }
+    },
+    "request": {
+      "deadline_ms": 800000,
+      "id": 39,
+      "operation": {
+        "after": 0,
+        "method": "thread_read",
+        "thread": "01990402-0000-7000-8000-000000000014",
+        "wait_ms": 10000
+      }
+    },
+    "response": {
+      "id": 39,
+      "result": {
+        "page": {
+          "events": [
+            {
+              "change": {
+                "op": "turn_started"
+              },
+              "seq": 1,
+              "turn": "01990402-0000-7000-8000-000000000015"
+            },
+            {
+              "change": {
+                "item": "call-1",
+                "kind": "tool_call",
+                "op": "item_opened"
+              },
+              "seq": 2,
+              "turn": "01990402-0000-7000-8000-000000000015"
+            },
+            {
+              "change": {
+                "item": "call-1/result",
+                "kind": "tool_result",
+                "of": "call-1",
+                "op": "item_opened"
+              },
+              "seq": 3,
+              "turn": "01990402-0000-7000-8000-000000000015"
+            },
+            {
+              "change": {
+                "item": "call-1/result",
+                "op": "item_text",
+                "text": "the beginning"
+              },
+              "seq": 4,
+              "turn": "01990402-0000-7000-8000-000000000015"
+            },
+            {
+              "change": {
+                "bytes": 4096,
+                "item": "call-1/result",
+                "op": "item_omitted"
+              },
+              "seq": 5,
+              "turn": "01990402-0000-7000-8000-000000000015"
+            },
+            {
+              "change": {
+                "item": "call-1/result",
+                "op": "item_text",
+                "text": "the end"
+              },
+              "seq": 6,
+              "turn": "01990402-0000-7000-8000-000000000015"
+            },
+            {
+              "change": {
+                "ending": "done",
+                "item": "call-1/result",
+                "op": "item_closed"
+              },
+              "seq": 7,
+              "turn": "01990402-0000-7000-8000-000000000015"
+            },
+            {
+              "change": {
+                "ending": "done",
+                "item": "call-1",
+                "op": "item_closed"
+              },
+              "seq": 8,
+              "turn": "01990402-0000-7000-8000-000000000015"
+            },
+            {
+              "change": {
+                "ending": "done",
+                "op": "turn_ended"
+              },
+              "seq": 9,
+              "turn": "01990402-0000-7000-8000-000000000015"
+            }
+          ],
+          "last": 9,
+          "thread": "01990402-0000-7000-8000-000000000014"
+        },
+        "type": "thread_events"
+      }
+    }
+  },
+  "thread_rename": {
+    "invalid_request": {
+      "deadline_ms": 800000,
+      "id": 40,
+      "operation": {
+        "method": "thread_rename",
+        "principal": "untrusted",
+        "thread": "01990402-0000-7000-8000-000000000014",
+        "title": "Parser"
+      }
+    },
+    "rejection": {
+      "id": 40,
+      "result": {
+        "code": "invalid_request",
+        "message": "invalid_request",
+        "type": "error"
+      }
+    },
+    "request": {
+      "deadline_ms": 800000,
+      "id": 40,
+      "operation": {
+        "method": "thread_rename",
+        "thread": "01990402-0000-7000-8000-000000000014",
+        "title": "Parser"
+      }
+    },
+    "response": {
+      "id": 40,
+      "result": {
+        "thread": {
+          "bytes": 700,
+          "created_at_ms": 1800000000000,
+          "cwd": "L3dvcmsvcHJvamVjdA==",
+          "last": 4,
+          "phase": "idle",
+          "reason": "created",
+          "thread": "01990402-0000-7000-8000-000000000014",
+          "title": "Parser",
+          "workspace": "w1"
+        },
+        "type": "thread"
+      }
+    }
+  },
   "watch": {
     "invalid_request": {
       "deadline_ms": 800000,

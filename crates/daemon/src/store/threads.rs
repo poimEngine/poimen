@@ -1,13 +1,13 @@
 //! Conversations. The thread and its turns are resources without any text. The
 //! title, the folder and the content live here, in tables that the event log
 //! never copies, because nothing can be removed from that log.
-use super::{ResourceError, Store, db_err, lifecycle, now_ms, resources};
+use super::{ResourceError, Store, db_err, now_ms, resources};
 use poimen_domain::{
     resource::{Mutation, Rejection, Resource, Spec, Status},
     session::SessionId,
     thread::{
-        Ending, ItemKind, MAX_EVENT_TEXT, MAX_ITEM_NAME, MAX_THREAD_TITLE, ThreadChange,
-        ThreadEvent, chunks, clip,
+        Ending, ItemKind, MAX_EVENT_TEXT, MAX_ITEM_NAME, MAX_THREAD_TITLE, THREAD_MARK,
+        ThreadChange, ThreadEvent, chunks, clip,
     },
     topology::{MachineId, WorkspaceId},
 };
@@ -176,7 +176,7 @@ fn resource(
     target: Option<Uuid>,
     phase: &str,
 ) -> Result<Resource> {
-    let mut spec = Spec::from_iter([(lifecycle::THREAD_MARK.into(), json!("v1"))]);
+    let mut spec = Spec::from_iter([(THREAD_MARK.into(), json!("v1"))]);
     if let Some(target) = target {
         spec.insert("target".into(), json!(target));
     }
@@ -190,7 +190,7 @@ fn resource(
 
 fn read_kind(db: &Connection, uid: Uuid, kind: &str) -> Result<Resource> {
     let row = resources::read(db, uid)?;
-    if row.kind != kind || !row.spec.contains_key(lifecycle::THREAD_MARK) {
+    if row.kind != kind || !row.spec.contains_key(THREAD_MARK) {
         return Err(ThreadError::Missing);
     }
     Ok(row)
@@ -434,6 +434,30 @@ impl Store {
             )
             .optional()?
             .ok_or(ThreadError::Missing)
+    }
+
+    /// Newest first, from the one before `before`.
+    pub fn threads(
+        &self,
+        workspace: Option<&str>,
+        before: Option<Uuid>,
+        limit: usize,
+    ) -> Result<Vec<ThreadRecord>> {
+        let uids: Vec<String> = self
+            .conn
+            .prepare(
+                "SELECT t.uid FROM threads t JOIN resources r ON r.uid=t.uid
+                 WHERE (?1 IS NULL OR r.workspace=?1) AND (?2 IS NULL OR t.uid<?2)
+                 ORDER BY t.uid DESC LIMIT ?3",
+            )?
+            .query_map(
+                params![workspace, before.map(|u| u.to_string()), limit as i64],
+                |r| r.get(0),
+            )?
+            .collect::<rusqlite::Result<_>>()?;
+        uids.iter()
+            .map(|uid| self.thread(uid.parse().map_err(|_| ThreadError::Invalid)?))
+            .collect()
     }
 
     /// Whoever watches the thread sees that it changed, but not the title.

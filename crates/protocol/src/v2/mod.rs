@@ -4,6 +4,7 @@ use crate::watch::{Frame, Page};
 pub mod files;
 pub mod git;
 pub mod pulls;
+pub mod threads;
 use files::{FileContent, FileList, FileMatches, FileSaved};
 use git::{GitCommitState, GitDiff, GitPage, GitPath, GitSection, GitStatus, GitWorktree};
 pub use poimen_domain::{
@@ -12,6 +13,7 @@ pub use poimen_domain::{
 };
 use pulls::{PullDraft, PullPublication, RepoLink};
 use serde::{Deserialize, Serialize};
+use threads::{ThreadEvents, ThreadInfo, ThreadPage};
 pub use uuid::Uuid;
 
 pub const VERSIONS: &[u32] = &[2, 1];
@@ -50,6 +52,12 @@ pub const CAPABILITIES: &[&str] = &[
     "pull_publish",
     "pull_publish_status",
     "pull_publish_cancel",
+    "thread_create",
+    "thread_get",
+    "thread_list",
+    "thread_read",
+    "thread_rename",
+    "thread_delete",
 ];
 pub const MAX_WAIT_MS: u32 = 15_000;
 pub const MAX_DEADLINE_MS: u64 = 60_000;
@@ -332,6 +340,39 @@ pub enum Operation {
         workspace: String,
         request_id: Uuid,
     },
+    /// Open an empty conversation. `request_id` is also its UID, so a repeated
+    /// request returns the same one.
+    ThreadCreate {
+        workspace: String,
+        request_id: Uuid,
+        #[serde(default)]
+        title: String,
+        cwd: GitPath,
+    },
+    ThreadGet {
+        thread: Uuid,
+    },
+    /// Without `workspace`, also those of workspaces that no longer exist.
+    ThreadList {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        workspace: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        before: Option<Uuid>,
+    },
+    /// The events after number `after`. If there are none yet, wait for them.
+    ThreadRead {
+        thread: Uuid,
+        after: u64,
+        wait_ms: u32,
+    },
+    ThreadRename {
+        thread: Uuid,
+        title: String,
+    },
+    /// Remove the conversation and its text for good. After `busy`, repeat it.
+    ThreadDelete {
+        thread: Uuid,
+    },
 }
 
 impl Operation {
@@ -371,6 +412,12 @@ impl Operation {
             Self::PullPublish { .. } => "pull_publish",
             Self::PullPublishStatus { .. } => "pull_publish_status",
             Self::PullPublishCancel { .. } => "pull_publish_cancel",
+            Self::ThreadCreate { .. } => "thread_create",
+            Self::ThreadGet { .. } => "thread_get",
+            Self::ThreadList { .. } => "thread_list",
+            Self::ThreadRead { .. } => "thread_read",
+            Self::ThreadRename { .. } => "thread_rename",
+            Self::ThreadDelete { .. } => "thread_delete",
         }
     }
 }
@@ -470,6 +517,18 @@ pub enum Reply {
     },
     PullPublication {
         publication: PullPublication,
+    },
+    Thread {
+        thread: ThreadInfo,
+    },
+    Threads {
+        page: ThreadPage,
+    },
+    ThreadEvents {
+        page: ThreadEvents,
+    },
+    ThreadDeleted {
+        thread: Uuid,
     },
     Error {
         code: String,

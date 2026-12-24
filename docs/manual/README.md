@@ -195,6 +195,9 @@ history_bytes = 8388608          # 8 MiB por sesión (0 desactiva historial)
 max_paste_bytes = 262144         # 256 KiB
 confirm_multiline_paste = true
 
+[threads]
+quota_mib = 256                  # Espacio para las conversaciones con agentes; se lee al arrancar el daemon
+
 [tui]
 sidebar_open = true
 sidebar_width = 26               # 16..=60
@@ -730,6 +733,7 @@ chmod 600 ~/.config/poimen/config.toml ~/.config/poimen/init.lua 2>/dev/null || 
 
 | Fecha | Issues / PRs | Cambios reflejados en este manual |
 |---|---|---|
+| 2026-12-24 | Issue #323 (conversaciones, base) | Nueva clave `[threads] quota_mib`: espacio máximo para las conversaciones con agentes (256 MiB). El daemon ya puede guardarlas y borrarlas, pero todavía no hay comandos ni pantalla para usarlas. |
 | 2026-12-23 | Issue #344 (pull requests, segunda parte) | Nuevo `poimen pr create`: enseña qué se va a publicar, pide confirmación, sube la rama y crea el pull request en GitHub. Un agente puede proponerlo, pero no publicarlo. |
 | 2026-12-23 | Issue #344 (pull requests, primera parte) | Nuevo `poimen pr show`, `propose` y `link`: revisar qué publicaría un pull request, sugerir su texto y vincular issues o pull requests a la rama. |
 | 2026-12-19 | Issue #132 (Skill global `poimen-comms`, paridad funcional 100% y suite E2E real) | Nueva skill built-in global **`poimen-comms`** (17 skills built-in) entregada por defecto a todo agente con el protocolo completo de autoidentificación (`POIMEN_*`), descubrimiento de compañeros (`poimen agent whoami`, `agent/workspace/tab/pane/machine list`), bus durable por nombre/`@nombre` o pane y `waits`; autodetección de daemon vía `$POIMEN_SOCKET`; CLI `poimen pattern run` + broadcast automático de equipo al bus; paridad total en TUI (worktrees reales en `:spawn`, RAM real en todas las filas de `Tasks`, atajo `c` en `Git Changes`, `Ctrl+\` `0x1c` en terminales estándar y Kitty) y suite `full_e2e` contra el binario real. |

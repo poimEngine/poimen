@@ -7,6 +7,8 @@ use uuid::Uuid;
 pub const MAX_TOOL_RESULT: usize = 64 * 1024;
 /// Longest text in one event. It fits one frame even fully escaped.
 pub const MAX_EVENT_TEXT: usize = 8 * 1024;
+/// The key in the spec of the resources that belong to a conversation.
+pub const THREAD_MARK: &str = "poimen_thread";
 pub const MAX_THREAD_TITLE: usize = 1024;
 /// Bytes in the name of an item. Providers choose some of them.
 pub const MAX_ITEM_NAME: usize = 256;

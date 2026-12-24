@@ -39,6 +39,7 @@ fn scope() -> Scope {
         kind: Some("Task".into()),
         target: None,
         phase: None,
+        threads: false,
     }
 }
 fn create(db: &mut Store) -> Uuid {
