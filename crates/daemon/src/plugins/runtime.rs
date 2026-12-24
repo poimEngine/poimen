@@ -1,6 +1,6 @@
 //! Inside the plugin's process: one restricted Lua state that answers one message at a time.
 
-use super::{FromHost, MAX_ERROR_CHARS, ToHost};
+use super::{FromHost, MAX_TEXT_CHARS, ToHost};
 use mlua::{ChunkMode, Function, Lua, LuaSerdeExt};
 use poimen_config::plugins::MAX_CODE_BYTES;
 use poimen_protocol::{read_frame, write_frame};
@@ -46,12 +46,12 @@ pub fn run_host() -> Result<(), String> {
         })
         .map_err(|e| e.to_string())?;
 
-    let mut answer = |result: mlua::Result<()>| {
+    let mut answer = |result: mlua::Result<Option<String>>| {
         let message = match result {
-            Ok(()) => FromHost::Done,
+            Ok(notice) => FromHost::Done { notice },
             Err(e) if out_of_memory(&e) => FromHost::Memory,
             Err(e) => FromHost::Failed {
-                reason: e.to_string().chars().take(MAX_ERROR_CHARS).collect(),
+                reason: e.to_string().chars().take(MAX_TEXT_CHARS).collect(),
             },
         };
         write_frame(&mut channel, &message).map_err(|_| "the channel is closed".to_string())
@@ -60,7 +60,7 @@ pub fn run_host() -> Result<(), String> {
         Ok(runtime) => runtime,
         Err(e) => return answer(Err(e)),
     };
-    answer(Ok(()))?;
+    answer(Ok(None))?;
     while let Ok(ToHost::Call { event, payload }) = calls.recv() {
         answer(runtime.call(&event, &payload))?;
     }
@@ -78,8 +78,12 @@ fn out_of_memory(e: &mlua::Error) -> bool {
 
 type Handlers = Rc<RefCell<[Option<Function>; EVENTS.len()]>>;
 
+/// `None` outside an event. Inside, the notice the handler asked for, if any.
+type Notice = Rc<RefCell<Option<Option<String>>>>;
+
 struct Runtime {
     handlers: Handlers,
+    notice: Notice,
     lua: Lua,
 }
 
@@ -109,20 +113,45 @@ impl Runtime {
                 Ok(())
             })?,
         )?;
+        let notice = Notice::default();
+        let asked = notice.clone();
+        api.set(
+            "notify",
+            lua.create_function(move |_, text: mlua::String| {
+                match &mut *asked.borrow_mut() {
+                    None => Err(mlua::Error::runtime("notify only works inside an event")),
+                    Some(Some(_)) => Err(mlua::Error::runtime("only one notice per event")),
+                    Some(slot) => {
+                        // Cut before copying: this memory is outside the Lua limit.
+                        let bytes = text.as_bytes();
+                        let head = &bytes[..bytes.len().min(4 * MAX_TEXT_CHARS)];
+                        let text = String::from_utf8_lossy(head);
+                        *slot = Some(text.chars().take(MAX_TEXT_CHARS).collect());
+                        Ok(())
+                    }
+                }
+            })?,
+        )?;
         env.set("poimen", api)?;
         lua.load(code)
             .set_mode(ChunkMode::Text)
             .set_environment(env)
             .set_name(format!("={id}/main.lua"))
             .exec()?;
-        Ok(Self { handlers, lua })
+        Ok(Self {
+            handlers,
+            notice,
+            lua,
+        })
     }
 
-    fn call(&self, event: &str, payload: &serde_json::Value) -> mlua::Result<()> {
+    fn call(&self, event: &str, payload: &serde_json::Value) -> mlua::Result<Option<String>> {
         let handler = self.handlers.borrow()[index(event)?].clone();
-        match handler {
-            Some(f) => f.call(self.lua.to_value(payload)?),
-            None => Ok(()),
-        }
+        let Some(handler) = handler else {
+            return Ok(None);
+        };
+        *self.notice.borrow_mut() = Some(None);
+        handler.call::<()>(self.lua.to_value(payload)?)?;
+        Ok(self.notice.borrow_mut().take().flatten())
     }
 }
