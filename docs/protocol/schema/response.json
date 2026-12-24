@@ -845,6 +845,35 @@
       ],
       "type": "object"
     },
+    "QueuedMessage": {
+      "properties": {
+        "message": {
+          "format": "uuid",
+          "type": "string"
+        },
+        "place": {
+          "description": "The daemon gives each message of a thread the next place. It never changes.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "text": {
+          "type": "string"
+        },
+        "version": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "message",
+        "place",
+        "version",
+        "text"
+      ],
+      "type": "object"
+    },
     "Reply": {
       "oneOf": [
         {
@@ -1367,6 +1396,38 @@
         },
         {
           "properties": {
+            "message": {
+              "$ref": "#/$defs/SentMessage"
+            },
+            "type": {
+              "const": "thread_message",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "message"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "queue": {
+              "$ref": "#/$defs/ThreadQueue"
+            },
+            "type": {
+              "const": "thread_queue",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "queue"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
             "code": {
               "type": "string"
             },
@@ -1500,6 +1561,44 @@
         "generation",
         "resource_version",
         "finalizers"
+      ],
+      "type": "object"
+    },
+    "SentMessage": {
+      "description": "Where a message is now.",
+      "properties": {
+        "ahead": {
+          "description": "How many messages of the queue go before it.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "message": {
+          "description": "Its `request_id`, and the UID of its turn once it starts.",
+          "format": "uuid",
+          "type": "string"
+        },
+        "state": {
+          "description": "`queued`, `removed`, or the phase of its turn: `working`,\n`cancel_pending`, `done`, `failed` or `cancelled`.",
+          "type": "string"
+        },
+        "thread": {
+          "format": "uuid",
+          "type": "string"
+        },
+        "version": {
+          "description": "Changes with each edit. Pass it to edit the message.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "thread",
+        "message",
+        "state",
+        "version",
+        "ahead"
       ],
       "type": "object"
     },
@@ -1711,6 +1810,11 @@
     },
     "ThreadInfo": {
       "properties": {
+        "agent": {
+          "default": false,
+          "description": "An agent process is open. The thread cannot be deleted until it closes.",
+          "type": "boolean"
+        },
         "bytes": {
           "description": "What it takes from the quota.",
           "format": "uint64",
@@ -1730,9 +1834,21 @@
           "minimum": 0,
           "type": "integer"
         },
+        "paused": {
+          "default": false,
+          "description": "They wait until someone resumes the queue.",
+          "type": "boolean"
+        },
         "phase": {
-          "description": "`idle` or `working`.",
+          "description": "`idle`, `working` or `cancel_pending`.",
           "type": "string"
+        },
+        "queued": {
+          "default": 0,
+          "description": "Messages that wait for their turn.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
         },
         "reason": {
           "description": "Why it is in that phase: how its last turn ended, for example.",
@@ -1745,6 +1861,13 @@
         "title": {
           "description": "Empty until someone names it.",
           "type": "string"
+        },
+        "vendor": {
+          "description": "Who answers. The first message chooses it.",
+          "type": [
+            "string",
+            "null"
+          ]
         },
         "workspace": {
           "type": "string"
@@ -1787,6 +1910,46 @@
       "required": [
         "threads",
         "storage"
+      ],
+      "type": "object"
+    },
+    "ThreadQueue": {
+      "properties": {
+        "messages": {
+          "description": "In the order in which they will be sent.",
+          "items": {
+            "$ref": "#/$defs/QueuedMessage"
+          },
+          "type": "array"
+        },
+        "next": {
+          "description": "There are more: pass it as `after`.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "paused": {
+          "type": "boolean"
+        },
+        "thread": {
+          "format": "uuid",
+          "type": "string"
+        },
+        "version": {
+          "description": "Changes whenever the queue does.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "thread",
+        "version",
+        "paused",
+        "messages"
       ],
       "type": "object"
     },

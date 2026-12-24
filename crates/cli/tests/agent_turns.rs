@@ -1,16 +1,13 @@
 //! Turns with an offline ACP agent through the daemon and its real holder.
 #![cfg(target_os = "linux")]
-use poimen_config::VendorSpec;
-use poimen_daemon::{Config, Conversations, current_uid, serve_with_conversations};
 use poimen_domain::thread::{Ending, ItemKind, ThreadChange};
 use poimen_protocol::v2::git::GitPath;
+use poimen_protocol::v2::threads::{ThreadInfo, ThreadQueue};
 use poimen_sdk::{ControlClient, control::*};
-use serde_json::{Value, json};
-use std::cell::Cell;
+use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
-use std::sync::Arc;
 use std::time::{Duration, Instant};
 use std::{fs, thread};
 
@@ -29,84 +26,62 @@ fn until(what: &str, mut done: impl FnMut() -> bool) {
     }
 }
 
-fn vendor(scenario: &str) -> VendorSpec {
-    VendorSpec {
-        name: "fake".into(),
-        command: AGENT.into(),
-        args: vec![scenario.into()],
-        default_model: None,
-        model_flag: None,
-        skills_mode: Default::default(),
-        acp_mode: Some("ask".into()),
-        disabled: false,
-        builtin: false,
+/// One vendor for each thing that the agent can do.
+fn config() -> String {
+    let mut out = "schema_version = 1\n".to_string();
+    for name in [
+        "complete",
+        "limit",
+        "files",
+        "permission",
+        "cancel",
+        "wait",
+        "deaf",
+        "steps",
+        "slow_start",
+        "stubborn",
+        "exit_later",
+        "secret",
+        "version",
+        "mode_refused",
+        "garbage",
+        "unknown",
+        "changes_mode",
+        "too_large",
+        "exit_in_initialize",
+        "exit_in_turn",
+        "missing",
+        "terminal",
+    ] {
+        let program = match name {
+            "missing" => "/nonexistent/agent",
+            _ => AGENT,
+        };
+        out += &format!("[vendors.{name}]\ncommand = {program:?}\nargs = [{name:?}]\n");
+        if name != "terminal" {
+            out += "acp_mode = \"ask\"\n";
+        }
     }
-}
-
-/// Not a check of its own: the tests run it as the daemon process. No request
-/// starts a turn yet, so each file in `ask` stands for one.
-#[test]
-fn daemon_process() {
-    let Some(root) = std::env::var_os("TURNS_ROOT").map(PathBuf::from) else {
-        return;
-    };
-    let config = Config {
-        runtime_dir: root.join("run"),
-        holder_program: BIN.into(),
-        holder_args: vec!["holder".into()],
-        owner_uid: current_uid().unwrap(),
-    };
-    let work = move |turns: Conversations| {
-        thread::spawn(move || {
-            for n in 0.. {
-                let ask = root.join(format!("ask/{n}"));
-                while !ask.exists() {
-                    thread::sleep(Duration::from_millis(5));
-                }
-                let ask: Value = serde_json::from_slice(&fs::read(ask).unwrap()).unwrap();
-                let uid = |key: &str| ask[key].as_str().unwrap().parse::<Uuid>().unwrap();
-                let answer = match ask["text"].as_str() {
-                    None => turns.cancel(uid("thread")).to_string(),
-                    Some(text) => {
-                        let mut to = vendor(ask["scenario"].as_str().unwrap());
-                        match &*to.args[0] {
-                            "missing" => to.command = "/nonexistent/agent".into(),
-                            "terminal" => to.acp_mode = None,
-                            _ => {}
-                        }
-                        match turns.send(uid("thread"), uid("turn"), text, &to) {
-                            Ok(()) => "ok".into(),
-                            Err(code) => code.into(),
-                        }
-                    }
-                };
-                put(&root.join(format!("answer/{n}")), answer);
-            }
-        });
-    };
-    serve_with_conversations(config, Arc::default(), work).unwrap();
-}
-
-/// Appears complete.
-fn put(path: &Path, text: String) {
-    let draft = path.with_extension("draft");
-    fs::write(&draft, text).unwrap();
-    fs::rename(draft, path).unwrap();
+    out
 }
 
 struct Daemon {
     root: PathBuf,
     child: Child,
-    asked: Cell<usize>,
 }
 impl Daemon {
     fn start(name: &str) -> Self {
         let root = std::env::temp_dir().join(format!("turns-{name}-{}", std::process::id()));
-        fs::create_dir(&root).unwrap();
+        let folder = root.join(".config/poimen");
+        fs::create_dir_all(&folder).unwrap();
+        fs::write(folder.join("config.toml"), config()).unwrap();
+        for path in [&folder, &folder.join("config.toml")] {
+            let mode = if path.is_dir() { 0o700 } else { 0o600 };
+            fs::set_permissions(path, fs::Permissions::from_mode(mode)).unwrap();
+        }
         let daemon = Self {
             child: Self::spawn(&root),
             root,
-            asked: Cell::new(0),
         };
         assert!(daemon.run(&["workspace", "new"]).status.success());
         daemon
@@ -119,13 +94,10 @@ impl Daemon {
             .stdin(Stdio::null())
     }
     fn spawn(root: &Path) -> Child {
-        for dir in ["ask", "answer"] {
-            let _ = fs::remove_dir_all(root.join(dir));
-            fs::create_dir(root.join(dir)).unwrap();
-        }
-        let child = Self::isolate(root, &mut Command::new(std::env::current_exe().unwrap()))
-            .args(["--exact", "daemon_process"])
-            .env("TURNS_ROOT", root)
+        let child = Self::isolate(root, &mut Command::new(BIN))
+            .arg("--runtime-dir")
+            .arg(root.join("run"))
+            .arg("daemon")
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .spawn()
@@ -140,7 +112,6 @@ impl Daemon {
         self.child.wait().unwrap();
         thread::sleep(down);
         self.child = Self::spawn(&self.root);
-        self.asked.set(0);
     }
     fn run(&self, args: &[&str]) -> Output {
         Self::isolate(&self.root, &mut Command::new(BIN))
@@ -150,26 +121,78 @@ impl Daemon {
             .output()
             .unwrap()
     }
-    fn ask(&self, ask: Value) -> String {
-        let n = self.asked.replace(self.asked.get() + 1);
-        put(&self.root.join(format!("ask/{n}")), ask.to_string());
-        let answer = self.root.join(format!("answer/{n}"));
-        until("no answer", || answer.exists());
-        fs::read_to_string(answer).unwrap()
-    }
-    fn send(&self, thread: Uuid, scenario: &str, text: &str) -> String {
-        let turn = Uuid::now_v7();
-        self.ask(json!({"thread": thread, "turn": turn, "scenario": scenario, "text": text}))
-    }
-    fn cancel(&self, thread: Uuid) -> bool {
-        self.ask(json!({"thread": thread})) == "true"
-    }
-    fn call(&self, op: Operation) -> Reply {
+    fn try_call(&self, op: Operation) -> Result<Reply, String> {
         let end = Instant::now() + Duration::from_secs(10);
         ControlClient::connect_until(&self.root.join("run/daemon.sock"), end)
             .unwrap()
             .call_until(op, end)
-            .unwrap()
+            .map_err(|e| match e {
+                ControlError::Rejected { code, .. } => code,
+                other => panic!("{other}"),
+            })
+    }
+    fn call(&self, op: Operation) -> Reply {
+        self.try_call(op).unwrap()
+    }
+    /// The new state of the message, or the code of the refusal.
+    fn message(&self, op: Operation) -> String {
+        match self.try_call(op) {
+            Ok(Reply::ThreadMessage { message }) => message.state,
+            Err(code) => code,
+            other => panic!("{other:?}"),
+        }
+    }
+    fn send_as(&self, thread: Uuid, request_id: Uuid, vendor: Option<&str>, text: &str) -> String {
+        self.message(Operation::ThreadSend {
+            thread,
+            request_id,
+            vendor: vendor.map(str::to_owned),
+            text: text.into(),
+        })
+    }
+    fn send(&self, thread: Uuid, scenario: &str, text: &str) -> String {
+        self.send_as(thread, Uuid::now_v7(), Some(scenario), text)
+    }
+    fn interrupt(&self, thread: Uuid, turn: Uuid) -> String {
+        self.message(Operation::ThreadInterrupt { thread, turn })
+    }
+    fn queue(&self, thread: Uuid) -> ThreadQueue {
+        let read = Operation::ThreadQueue {
+            thread,
+            after: 0,
+            seen: None,
+            wait_ms: 0,
+        };
+        let Reply::ThreadQueue { queue } = self.call(read) else {
+            panic!()
+        };
+        queue
+    }
+    fn waiting(&self, thread: Uuid) -> Vec<String> {
+        let queue = self.queue(thread).messages.into_iter();
+        queue.map(|m| m.text).collect()
+    }
+    fn resume(&self, thread: Uuid) {
+        let version = self.queue(thread).version;
+        self.call(Operation::ThreadQueueResume { thread, version });
+    }
+    fn info(&self, thread: Uuid) -> ThreadInfo {
+        let Reply::Thread { thread } = self.call(Operation::ThreadGet { thread }) else {
+            panic!()
+        };
+        thread
+    }
+    /// Let the agent of `steps` finish this message.
+    fn step(&self, text: &str) {
+        fs::write(self.root.join(text), "").unwrap();
+    }
+    fn agents(scenario: &str) -> usize {
+        let end = format!("fake-agent/acp\0{scenario}\0");
+        let all = fs::read_dir("/proc").unwrap().flatten();
+        all.filter_map(|p| fs::read(p.path().join("cmdline")).ok())
+            .map(|c| String::from_utf8_lossy(&c).into_owned())
+            .filter(|c| c.ends_with(&end) && !c.contains("holder"))
+            .count()
     }
     fn thread(&self) -> Uuid {
         let request_id = Uuid::now_v7();
@@ -233,7 +256,11 @@ impl Daemon {
     /// Run one turn to its end in a new thread.
     fn turn(&self, scenario: &str) -> (Uuid, Ending) {
         let thread = self.thread();
-        assert_eq!(self.send(thread, scenario, "world"), "ok", "{scenario}");
+        assert_eq!(
+            self.send(thread, scenario, "world"),
+            "working",
+            "{scenario}"
+        );
         until(&format!("{scenario} did not end"), || {
             !self.endings(thread).is_empty()
         });
@@ -282,7 +309,7 @@ fn two_turns_use_the_same_agent() {
     assert!(agents > 0);
     // Another program cannot take over a conversation that is in use.
     assert_eq!(d.send(thread, "limit", "x"), "conflict");
-    assert_eq!(d.send(thread, "complete", "again"), "ok");
+    assert_eq!(d.send(thread, "complete", "again"), "working");
     until("no second turn", || d.endings(thread).len() == 2);
     assert_eq!(d.endings(thread), [Ending::Done, Ending::Done]);
     let said = d.text(thread, ItemKind::AgentMessage);
@@ -290,8 +317,9 @@ fn two_turns_use_the_same_agent() {
     assert_eq!(d.processes(), agents);
     // Closing the agent leaves the conversation ready for another one.
     assert!(d.run(&["stop", "s1"]).status.success());
-    until("the agent stayed", || d.processes() == 0);
-    until("no third turn", || d.send(thread, "limit", "third") == "ok");
+    until("the agent stayed", || !d.info(thread).agent);
+    assert_eq!(d.processes(), 0);
+    assert_eq!(d.send(thread, "complete", "third"), "working");
     until("the third turn did not end", || {
         d.endings(thread).len() == 3
     });
@@ -341,35 +369,48 @@ fn refusals_and_cancellation_reach_the_agent() {
         assert_eq!(d.text(thread, ItemKind::Request), text);
     }
     let thread = d.thread();
-    assert!(!d.cancel(thread));
-    assert_eq!(d.send(thread, "cancel", "x"), "ok");
+    let turn = Uuid::now_v7();
+    assert_eq!(d.interrupt(thread, turn), "not_found");
+    assert_eq!(d.send_as(thread, turn, Some("cancel"), "x"), "working");
     d.says(thread, "working");
-    assert_eq!(d.send(thread, "cancel", "x"), "conflict");
-    assert!(d.cancel(thread));
-    assert!(!d.cancel(thread));
+    assert_eq!(d.interrupt(thread, turn), "cancel_pending");
     until("not cancelled", || d.endings(thread) == [Ending::Cancelled]);
+    assert_eq!(d.interrupt(thread, turn), "cancelled");
 }
 
 #[test]
 fn a_crash_of_the_daemon_fails_the_turn_and_stops_its_agent() {
     let mut d = Daemon::start("crash");
-    let thread = d.thread();
-    assert_eq!(d.send(thread, "wait", "x"), "ok");
-    d.says(thread, "working");
+    let (thread, turn) = (d.thread(), Uuid::now_v7());
+    assert_eq!(d.send_as(thread, turn, Some("steps"), "one"), "working");
+    d.says(thread, "<one>");
+    assert_eq!(d.send(thread, "steps", "two"), "queued");
     let (idle, _) = d.turn("complete");
+    // This one is still starting, so its message has not left.
+    let (early, unsent) = (d.thread(), Uuid::now_v7());
+    d.send_as(early, unsent, Some("slow_start"), "x");
     d.crash(Duration::ZERO);
+    until("not failed", || d.endings(early) == [Ending::Failed]);
+    assert_eq!(d.send_as(early, unsent, None, "x"), "failed");
     until("not failed", || d.endings(thread) == [Ending::Failed]);
     let why = "Poimen restarted during this turn.";
     assert_eq!(d.text(thread, ItemKind::Error), why);
     until("an agent stayed", || d.processes() == 0);
-    // A finished turn does not change.
+    // The same request after the crash does not send it again.
+    assert_eq!(d.send_as(thread, turn, None, "one"), "failed");
+    // A finished turn does not change, and its conversation goes on.
     assert_eq!(d.endings(idle), [Ending::Done]);
-    for (thread, before) in [(thread, Ending::Failed), (idle, Ending::Done)] {
-        until("still closing", || d.send(thread, "complete", "x") == "ok");
-        until("no new turn", || {
-            d.endings(thread) == [before, Ending::Done]
-        });
-    }
+    d.send(idle, "complete", "x");
+    until("no new turn", || {
+        d.endings(idle) == [Ending::Done, Ending::Done]
+    });
+    // The queue is still there and waits for the user.
+    assert_eq!(d.waiting(thread), ["two"]);
+    assert!(d.info(thread).paused);
+    d.step("two");
+    d.resume(thread);
+    until("not resumed", || d.endings(thread).len() == 2);
+    assert_eq!(d.text(thread, ItemKind::AgentMessage), "<one><two>");
 }
 
 #[test]
@@ -377,18 +418,23 @@ fn an_agent_from_before_a_crash_is_gone_before_the_next_one_starts() {
     let mut d = Daemon::start("before");
     // This one ends on its own while nobody reads it.
     let alone = d.thread();
-    assert_eq!(d.send(alone, "exit_later", "x"), "ok");
+    assert_eq!(d.send(alone, "exit_later", "x"), "working");
     d.says(alone, "working");
-    // This one takes its time to stop.
+    // This one takes its time to stop, also when the user closes it.
     let (slow, _) = d.turn("stubborn");
-    d.crash(Duration::from_millis(1500));
-    assert_eq!(d.send(slow, "complete", "x"), "conflict");
-    until("a process stayed", || d.processes() == 0);
-    assert_eq!(d.endings(alone), [Ending::Failed]);
-    until("still closing", || d.send(slow, "complete", "x") == "ok");
-    until("no new turn", || {
-        d.endings(slow) == [Ending::Done, Ending::Done]
+    d.call(Operation::ThreadClose { thread: slow });
+    assert_eq!(d.send(slow, "stubborn", "x"), "queued");
+    until("not sent after closing", || {
+        assert!(Daemon::agents("stubborn") <= 1);
+        d.endings(slow).len() == 2
     });
+    d.crash(Duration::from_millis(1500));
+    assert_eq!(d.send(slow, "stubborn", "x"), "queued");
+    until("no new turn", || {
+        assert!(Daemon::agents("stubborn") <= 1);
+        d.endings(slow) == [Ending::Done; 3]
+    });
+    assert_eq!(d.endings(alone), [Ending::Failed]);
 }
 
 #[test]
@@ -396,8 +442,189 @@ fn what_cannot_be_sent_starts_nothing() {
     let d = Daemon::start("invalid");
     let thread = d.thread();
     assert_eq!(d.send(thread, "terminal", "x"), "not_structured");
-    let long = "\u{1}".repeat(200_000);
+    assert_eq!(d.send(thread, "nobody", "x"), "unknown_vendor");
+    let new = Uuid::now_v7;
+    assert_eq!(d.send_as(thread, new(), None, "x"), "vendor_required");
+    assert_eq!(
+        d.send_as(thread, Uuid::nil(), Some("complete"), "x"),
+        "invalid_request"
+    );
+    assert_eq!(d.send(thread, "complete", ""), "invalid_request");
+    let long = "\"".repeat(31 * 1024);
     assert_eq!(d.send(thread, "complete", &long), "message_too_large");
-    assert_eq!(d.send(Uuid::now_v7(), "complete", "x"), "not_found");
+    assert_eq!(d.send(new(), "complete", "x"), "not_found");
     assert!(d.changes(thread).is_empty() && d.processes() == 0);
+}
+
+#[test]
+fn the_same_order_never_sends_a_message_twice() {
+    let d = Daemon::start("twice");
+    let (thread, one, two) = (d.thread(), Uuid::now_v7(), Uuid::now_v7());
+    let send = |uid, text| d.send_as(thread, uid, Some("steps"), text);
+    for _ in 0..3 {
+        assert_eq!(send(one, "one"), "working");
+        assert_eq!(send(two, "two"), "queued");
+    }
+    assert_eq!(send(one, "other"), "conflict");
+    assert_eq!(send(two, "other"), "conflict");
+    // In another conversation it is not a new message either.
+    assert_eq!(d.send_as(d.thread(), two, Some("steps"), "two"), "conflict");
+    d.step("one");
+    d.step("two");
+    until("not both", || d.endings(thread).len() == 2);
+    assert_eq!(
+        (send(one, "one"), send(two, "two")),
+        ("done".into(), "done".into())
+    );
+    assert_eq!(d.text(thread, ItemKind::AgentMessage), "<one><two>");
+    assert_eq!(d.text(thread, ItemKind::UserMessage), "onetwo");
+}
+
+#[test]
+fn two_clients_get_one_order_that_both_can_see() {
+    let d = Daemon::start("clients");
+    let thread = d.thread();
+    assert_eq!(d.send(thread, "steps", "first"), "working");
+    let seen = d.queue(thread).version;
+    // Whoever follows the queue is told.
+    let follow = Operation::ThreadQueue {
+        thread,
+        after: 0,
+        seen: Some(seen),
+        wait_ms: 10_000,
+    };
+    thread::scope(|s| {
+        let watcher = s.spawn(|| d.call(follow));
+        for client in ["a", "b"] {
+            let d = &d;
+            s.spawn(move || {
+                for n in 0..8 {
+                    let text = format!("{client}{n}");
+                    d.step(&text);
+                    assert_eq!(d.send(thread, "steps", &text), "queued");
+                }
+            });
+        }
+        let Reply::ThreadQueue { queue } = watcher.join().unwrap() else {
+            panic!()
+        };
+        assert!(queue.version != seen && !queue.messages.is_empty());
+    });
+    let order = d.waiting(thread);
+    assert_eq!(order.len(), 16);
+    assert_eq!(order, d.waiting(thread));
+    for client in ["a", "b"] {
+        let own: Vec<_> = order.iter().filter(|t| t.starts_with(client)).collect();
+        assert!(own.is_sorted());
+    }
+    d.step("first");
+    until("not all", || d.endings(thread).len() == 17);
+    let said = d.text(thread, ItemKind::UserMessage);
+    assert_eq!(said, format!("first{}", order.concat()));
+    assert!(d.waiting(thread).is_empty());
+}
+
+#[test]
+fn an_interruption_keeps_the_queue_and_sends_none_of_it() {
+    let d = Daemon::start("interrupt");
+    // The agent never confirms this one, so it stays pending until it is closed.
+    let (thread, turn) = (d.thread(), Uuid::now_v7());
+    assert_eq!(d.send_as(thread, turn, Some("deaf"), "x"), "working");
+    d.says(thread, "working");
+    let next = Uuid::now_v7();
+    assert_eq!(d.send_as(thread, next, None, "later"), "queued");
+    assert_eq!(d.interrupt(thread, next), "conflict");
+    for _ in 0..3 {
+        assert_eq!(d.interrupt(thread, turn), "cancel_pending");
+        thread::sleep(Duration::from_millis(200));
+    }
+    assert_eq!(d.info(thread).phase, "cancel_pending");
+    assert!(d.endings(thread).is_empty());
+    let delete = || d.try_call(Operation::ThreadDelete { thread });
+    assert_eq!(delete().unwrap_err(), "conflict");
+    d.call(Operation::ThreadClose { thread });
+    until("not closed", || !d.info(thread).agent);
+    assert_eq!(d.endings(thread), [Ending::Cancelled]);
+    assert_eq!(d.processes(), 0);
+    thread::sleep(Duration::from_millis(300));
+    let info = d.info(thread);
+    assert_eq!((info.queued, info.paused, &*info.phase), (1, true, "idle"));
+    // A new message goes now. The old one still waits after it.
+    let now = Uuid::now_v7();
+    assert_eq!(d.send_as(thread, now, None, "now"), "working");
+    assert_eq!(d.send_as(thread, now, None, "now"), "working");
+    assert_eq!(d.waiting(thread), ["later"]);
+    d.call(Operation::ThreadClose { thread });
+    until("not closed", || !d.info(thread).agent);
+    assert_eq!(d.text(thread, ItemKind::UserMessage), "xnow");
+    delete().unwrap();
+}
+
+#[test]
+fn a_message_that_did_not_leave_yet_is_not_sent_after_an_interruption() {
+    let d = Daemon::start("early");
+    let (thread, turn) = (d.thread(), Uuid::now_v7());
+    assert_eq!(
+        d.send_as(thread, turn, Some("slow_start"), "early"),
+        "working"
+    );
+    assert_eq!(d.interrupt(thread, turn), "cancelled");
+    assert_eq!(d.send(thread, "slow_start", "second"), "working");
+    d.step("start");
+    until("no second turn", || d.endings(thread).len() == 2);
+    assert_eq!(d.endings(thread), [Ending::Cancelled, Ending::Done]);
+    let said = d.text(thread, ItemKind::AgentMessage);
+    assert_eq!(said, "Hello secondDone.");
+    // Closing it while it starts also works.
+    let other = d.thread();
+    fs::remove_file(d.root.join("start")).unwrap();
+    assert_eq!(d.send(other, "slow_start", "x"), "working");
+    d.call(Operation::ThreadClose { thread: other });
+    until("not closed", || {
+        d.endings(other) == [Ending::Cancelled] && !d.info(other).agent
+    });
+    assert_eq!(Daemon::agents("slow_start"), 1);
+}
+
+#[test]
+fn a_failed_turn_pauses_the_queue_and_its_vendor_is_read_again() {
+    let d = Daemon::start("pause");
+    let thread = d.thread();
+    assert_eq!(d.send(thread, "steps", "bad"), "working");
+    for text in ["two", "three"] {
+        d.step(text);
+        assert_eq!(d.send(thread, "steps", text), "queued");
+    }
+    d.step("bad");
+    until("not failed", || d.endings(thread) == [Ending::Failed]);
+    thread::sleep(Duration::from_millis(300));
+    assert_eq!(d.waiting(thread), ["two", "three"]);
+    // An order that was given before the pause does not undo it.
+    let version = d.queue(thread).version - 1;
+    let old = d.try_call(Operation::ThreadQueueResume { thread, version });
+    assert_eq!(old.unwrap_err(), "conflict");
+    d.resume(thread);
+    until("not resumed", || d.endings(thread).len() == 3);
+    // Without its vendor, a message that is already in the queue fails.
+    assert_eq!(d.send(thread, "steps", "bad2"), "working");
+    assert_eq!(d.send(thread, "steps", "four"), "queued");
+    d.call(Operation::ThreadClose { thread });
+    until("not closed", || !d.info(thread).agent);
+    fs::write(
+        d.root.join(".config/poimen/config.toml"),
+        "schema_version = 1\n",
+    )
+    .unwrap();
+    assert_eq!(
+        d.send_as(thread, Uuid::now_v7(), None, "x"),
+        "unknown_vendor"
+    );
+    d.resume(thread);
+    until("not failed", || d.endings(thread).len() == 5);
+    let error = d.text(thread, ItemKind::Error);
+    assert!(
+        error
+            .ends_with("The vendor of this conversation cannot be used. Check your configuration.")
+    );
+    assert_eq!(d.processes(), 0);
 }

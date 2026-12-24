@@ -251,7 +251,9 @@ fn matches_request(op: &Operation, reply: &Reply) -> bool {
             *request_id == thread.thread
         }
         (
-            Operation::ThreadGet { thread } | Operation::ThreadRename { thread, .. },
+            Operation::ThreadGet { thread }
+            | Operation::ThreadRename { thread, .. }
+            | Operation::ThreadClose { thread },
             Reply::Thread { thread: info },
         ) => *thread == info.thread,
         (Operation::ThreadList { workspace, .. }, Reply::Threads { page }) => workspace
@@ -267,6 +269,30 @@ fn matches_request(op: &Operation, reply: &Reply) -> bool {
                     .all(|(e, seq)| e.seq == seq)
         }
         (Operation::ThreadDelete { thread }, Reply::ThreadDeleted { thread: id }) => thread == id,
+        (
+            Operation::ThreadSend {
+                thread,
+                request_id: uid,
+                ..
+            }
+            | Operation::ThreadMessageEdit {
+                thread,
+                message: uid,
+                ..
+            }
+            | Operation::ThreadMessageRemove {
+                thread,
+                message: uid,
+            }
+            | Operation::ThreadInterrupt { thread, turn: uid },
+            Reply::ThreadMessage { message },
+        ) => *thread == message.thread && *uid == message.message,
+        (
+            Operation::ThreadQueue { thread, .. }
+            | Operation::ThreadQueueClear { thread, .. }
+            | Operation::ThreadQueueResume { thread, .. },
+            Reply::ThreadQueue { queue },
+        ) => *thread == queue.thread,
         (Operation::PullLinks { worktree, .. }, Reply::PullLinks { worktree: id, .. }) => {
             worktree == id
         }

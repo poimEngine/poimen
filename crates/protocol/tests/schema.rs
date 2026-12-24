@@ -576,6 +576,79 @@ fn examples() -> Vec<(Operation, Reply)> {
             Operation::ThreadDelete { thread: uid(20) },
             Reply::ThreadDeleted { thread: uid(20) },
         ),
+        (
+            Operation::ThreadSend {
+                thread: uid(20),
+                request_id: uid(22),
+                vendor: Some("claude-acp".into()),
+                text: "Now the tests".into(),
+            },
+            Reply::ThreadMessage {
+                message: message("queued", 1, 1),
+            },
+        ),
+        (
+            Operation::ThreadQueue {
+                thread: uid(20),
+                after: 0,
+                seen: Some(3),
+                wait_ms: 10_000,
+            },
+            Reply::ThreadQueue { queue: queue(true) },
+        ),
+        (
+            Operation::ThreadMessageEdit {
+                thread: uid(20),
+                message: uid(22),
+                version: 1,
+                text: "Now the docs".into(),
+            },
+            Reply::ThreadMessage {
+                message: message("queued", 2, 1),
+            },
+        ),
+        (
+            Operation::ThreadMessageRemove {
+                thread: uid(20),
+                message: uid(22),
+            },
+            Reply::ThreadMessage {
+                message: message("removed", 2, 0),
+            },
+        ),
+        (
+            Operation::ThreadQueueClear {
+                thread: uid(20),
+                version: 4,
+            },
+            Reply::ThreadQueue {
+                queue: queue(false),
+            },
+        ),
+        (
+            Operation::ThreadQueueResume {
+                thread: uid(20),
+                version: 4,
+            },
+            Reply::ThreadQueue {
+                queue: queue(false),
+            },
+        ),
+        (
+            Operation::ThreadInterrupt {
+                thread: uid(20),
+                turn: uid(22),
+            },
+            Reply::ThreadMessage {
+                message: message("cancel_pending", 1, 0),
+            },
+        ),
+        (
+            Operation::ThreadClose { thread: uid(20) },
+            Reply::Thread {
+                thread: thread("Parser", 4),
+            },
+        ),
     ]
 }
 
@@ -590,6 +663,36 @@ fn thread(title: &str, last: u64) -> threads::ThreadInfo {
         reason: "created".into(),
         last,
         bytes: last * 175,
+        vendor: Some("claude-acp".into()),
+        queued: 0,
+        paused: false,
+        agent: true,
+    }
+}
+
+fn message(state: &str, version: u64, ahead: u32) -> threads::SentMessage {
+    threads::SentMessage {
+        thread: uid(20),
+        message: uid(22),
+        state: state.into(),
+        version,
+        ahead,
+    }
+}
+
+fn queue(waiting: bool) -> threads::ThreadQueue {
+    let message = threads::QueuedMessage {
+        message: uid(22),
+        place: 2,
+        version: 1,
+        text: "Now the tests".into(),
+    };
+    threads::ThreadQueue {
+        thread: uid(20),
+        version: if waiting { 4 } else { 5 },
+        paused: waiting,
+        messages: waiting.then_some(message).into_iter().collect(),
+        next: None,
     }
 }
 

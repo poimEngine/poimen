@@ -51,8 +51,8 @@ follow the chosen scenario over dedicated stdout and stdin.
 
 `poimen_providers::acp` translates ACP version 1 between lines and the items of
 a conversation. It owns no process and no file. The daemon runs the agent on
-pipes, saves each message and only then confirms or answers it. No command of
-Poimen starts a turn yet.
+pipes, saves each message and only then confirms or answers it. Clients start
+turns with the [`thread_*` methods](../protocol/schema/README.md#conversations).
 
 A vendor with `acp_mode` uses this adapter. It declares `launch`, `cancel` and
 `structured_output`, which every agent of version 1 has, and nothing that would
@@ -68,11 +68,13 @@ depend on a particular agent. It cannot run in a terminal.
   the agent, or with `cancelled` if there is none, and stays in the conversation.
 * **End of a turn.** Only `end_turn` completes it. `cancelled` counts only after
   a cancellation of the user. Every other reason, an error, or the end of the
-  process fails the turn.
+  process fails the turn. If the user had already asked for the end, the end of
+  the process cancels it.
 * **Process.** One agent serves a thread, turn after turn, and counts for
   admission like any session. After a fault it is stopped before the thread takes
   another turn. It has 60 seconds to get ready. If the daemon restarts, the
-  active turn fails and the agent is stopped.
+  active turn fails and the agent is stopped. An idle agent stays open until the
+  user closes it. A change of its vendor's configuration applies to the next one.
 * **Unknown messages** fail the turn. Methods that start with `_` are extensions:
   a notification is ignored and a request gets error `-32601`.
 * **Content.** Text, tools with their results, and plans. Images, audio and

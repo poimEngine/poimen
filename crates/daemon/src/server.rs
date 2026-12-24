@@ -24,7 +24,6 @@ use crate::store::attempts::Process;
 use crate::store::{AckResult, RegisterAgentError, RequestOutcome, Store, from_kind_info};
 use crate::topology_state::{PersistedTopology, save_persisted_topology};
 use crate::transport::{OwnedSocket, session_dir};
-pub use conversation::Conversations;
 use poimen_domain::access::{ActorId, GrantId};
 use poimen_domain::bus::{
     MessageId, WaitId, validate_message_scope, validate_payload, validate_request_id,
@@ -140,7 +139,7 @@ pub fn serve_until_with_governor(
     shutdown: Arc<AtomicBool>,
     governor: Box<dyn ResourceGovernor>,
 ) -> io::Result<()> {
-    serve_inner(cfg, shutdown, governor, None, |_| {})
+    serve_inner(cfg, shutdown, governor, None)
 }
 
 /// Like [`serve_until_with_governor`], and starts the network helper when `net` is given. The
@@ -152,20 +151,7 @@ pub fn serve_until_with_net(
     governor: Box<dyn ResourceGovernor>,
     net: Option<crate::netd_client::NetSettings>,
 ) -> io::Result<()> {
-    serve_inner(cfg, shutdown, governor, net, |_| {})
-}
-
-/// Serve, and hand over the way to start turns. No request starts one yet.
-#[doc(hidden)]
-pub fn serve_with_conversations(
-    cfg: Config,
-    shutdown: Arc<AtomicBool>,
-    ready: impl FnOnce(Conversations),
-) -> io::Result<()> {
-    let governor = Box::<CommunityGovernor>::default();
-    serve_inner(cfg, shutdown, governor, None, |shared| {
-        ready(Conversations::new(shared))
-    })
+    serve_inner(cfg, shutdown, governor, net)
 }
 
 fn serve_inner(
@@ -173,7 +159,6 @@ fn serve_inner(
     shutdown: Arc<AtomicBool>,
     governor: Box<dyn ResourceGovernor>,
     net: Option<crate::netd_client::NetSettings>,
-    ready: impl FnOnce(&Arc<Shared>),
 ) -> io::Result<()> {
     let owned = OwnedSocket::bind(&cfg.runtime_dir, cfg.owner_uid)?;
     let store = Store::open(&cfg.runtime_dir)?;
@@ -261,7 +246,6 @@ fn serve_inner(
     patterns::start(Arc::downgrade(&shared), wake)?;
     plugins::start(Arc::downgrade(&shared))?;
     conversation::recover(&shared)?;
-    ready(&shared);
     // The network helper, stopped when this function returns however it returns.
     let _net = net.and_then(|mut settings| start_net(&shared, &mut settings));
     let mut next_reap = std::time::Instant::now();

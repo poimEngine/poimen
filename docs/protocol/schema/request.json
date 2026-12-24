@@ -1462,6 +1462,230 @@
             "thread"
           ],
           "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "description": "Send a message to the agent, or leave it in the queue while there is a\nturn in progress. `request_id` is also the UID of its turn, so repeating\nit returns what became of the message and never sends it twice.",
+          "properties": {
+            "method": {
+              "const": "thread_send",
+              "type": "string"
+            },
+            "request_id": {
+              "format": "uuid",
+              "type": "string"
+            },
+            "text": {
+              "type": "string"
+            },
+            "thread": {
+              "format": "uuid",
+              "type": "string"
+            },
+            "vendor": {
+              "description": "A vendor of the user's configuration with `acp_mode`. The first\nmessage needs it, and it stays with the thread.",
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
+          "required": [
+            "method",
+            "thread",
+            "request_id",
+            "text"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "description": "The messages after place `after`. With `seen`, wait until the version of\nthe queue is another one.",
+          "properties": {
+            "after": {
+              "default": 0,
+              "format": "uint64",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "method": {
+              "const": "thread_queue",
+              "type": "string"
+            },
+            "seen": {
+              "format": "uint64",
+              "minimum": 0,
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
+            "thread": {
+              "format": "uuid",
+              "type": "string"
+            },
+            "wait_ms": {
+              "default": 0,
+              "format": "uint32",
+              "minimum": 0,
+              "type": "integer"
+            }
+          },
+          "required": [
+            "method",
+            "thread"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "description": "Replace the text of a queued message. `version` is the one you read.",
+          "properties": {
+            "message": {
+              "format": "uuid",
+              "type": "string"
+            },
+            "method": {
+              "const": "thread_message_edit",
+              "type": "string"
+            },
+            "text": {
+              "type": "string"
+            },
+            "thread": {
+              "format": "uuid",
+              "type": "string"
+            },
+            "version": {
+              "format": "uint64",
+              "minimum": 0,
+              "type": "integer"
+            }
+          },
+          "required": [
+            "method",
+            "thread",
+            "message",
+            "version",
+            "text"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "message": {
+              "format": "uuid",
+              "type": "string"
+            },
+            "method": {
+              "const": "thread_message_remove",
+              "type": "string"
+            },
+            "thread": {
+              "format": "uuid",
+              "type": "string"
+            }
+          },
+          "required": [
+            "method",
+            "thread",
+            "message"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "description": "Remove every queued message. `version` is the one of the queue.",
+          "properties": {
+            "method": {
+              "const": "thread_queue_clear",
+              "type": "string"
+            },
+            "thread": {
+              "format": "uuid",
+              "type": "string"
+            },
+            "version": {
+              "format": "uint64",
+              "minimum": 0,
+              "type": "integer"
+            }
+          },
+          "required": [
+            "method",
+            "thread",
+            "version"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "description": "Send again what waits in a paused queue. `version` is the one of the queue.",
+          "properties": {
+            "method": {
+              "const": "thread_queue_resume",
+              "type": "string"
+            },
+            "thread": {
+              "format": "uuid",
+              "type": "string"
+            },
+            "version": {
+              "format": "uint64",
+              "minimum": 0,
+              "type": "integer"
+            }
+          },
+          "required": [
+            "method",
+            "thread",
+            "version"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "description": "Ask the agent to stop `turn`, and pause the queue. The turn stays in\n`cancel_pending` until the agent confirms it.",
+          "properties": {
+            "method": {
+              "const": "thread_interrupt",
+              "type": "string"
+            },
+            "thread": {
+              "format": "uuid",
+              "type": "string"
+            },
+            "turn": {
+              "format": "uuid",
+              "type": "string"
+            }
+          },
+          "required": [
+            "method",
+            "thread",
+            "turn"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "description": "Stop the agent process of the thread. Its next one remembers nothing.",
+          "properties": {
+            "method": {
+              "const": "thread_close",
+              "type": "string"
+            },
+            "thread": {
+              "format": "uuid",
+              "type": "string"
+            }
+          },
+          "required": [
+            "method",
+            "thread"
+          ],
+          "type": "object"
         }
       ]
     },

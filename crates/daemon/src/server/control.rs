@@ -28,7 +28,7 @@ mod files;
 mod pulls;
 mod threads;
 use crate::git::Asked;
-pub(super) use threads::threads_quota;
+pub(super) use threads::{threads_quota, user_config};
 
 type Key = (String, String, Uuid);
 #[derive(Default)]
@@ -1161,6 +1161,37 @@ impl Session<'_> {
                 self.thread_rename(deadline, thread, &title)
             }
             Operation::ThreadDelete { thread } => self.thread_delete(deadline, thread),
+            Operation::ThreadSend {
+                thread,
+                request_id,
+                vendor,
+                text,
+            } => self.thread_send(deadline, thread, request_id, vendor.as_deref(), &text),
+            Operation::ThreadQueue {
+                thread,
+                after,
+                seen,
+                wait_ms,
+            } => self.thread_queue(conn, deadline, thread, after, seen, wait_ms),
+            Operation::ThreadMessageEdit {
+                thread,
+                message,
+                version,
+                text,
+            } => self.thread_message_edit(deadline, thread, message, version, &text),
+            Operation::ThreadMessageRemove { thread, message } => {
+                self.thread_message_remove(deadline, thread, message)
+            }
+            Operation::ThreadQueueClear { thread, version } => {
+                self.thread_queue_clear(deadline, thread, version)
+            }
+            Operation::ThreadQueueResume { thread, version } => {
+                self.thread_queue_resume(deadline, thread, version)
+            }
+            Operation::ThreadInterrupt { thread, turn } => {
+                self.thread_interrupt(deadline, thread, turn)
+            }
+            Operation::ThreadClose { thread } => self.thread_close(deadline, thread),
             Operation::ResolvePane { pane } => {
                 let target = pane.parse::<PaneId>().map_err(|_| "invalid_request")?;
                 self.authorize(&target.workspace().to_string())?;
@@ -1216,6 +1247,13 @@ fn reason(code: &str) -> &str {
         "invalid_text" => {
             "needs a title of one line up to 256 characters and a plain description up to 16 KiB"
         }
+        "vendor_required" => "the first message of a conversation has to name its vendor",
+        "unknown_vendor" => "no enabled vendor with this name in your configuration",
+        "not_structured" => "this vendor has no `acp_mode`, so it only runs in a terminal",
+        "invalid_config" => "your configuration cannot be read, run `poimen config check`",
+        "message_too_large" => "a message takes up to 60 KiB as JSON",
+        "queue_full" => "this conversation already has 50 messages waiting",
+        "quota_exceeded" => "no space for conversations: delete one or raise `threads.quota_mib`",
         "busy" => "deleted, but a reader still uses the old files: repeat the request",
         "already_running" => "this branch is already being published",
         "gh_missing" => "the GitHub CLI `gh` is not on the PATH",

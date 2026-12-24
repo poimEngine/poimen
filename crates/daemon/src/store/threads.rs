@@ -11,9 +11,11 @@ use poimen_domain::{
     },
     topology::{MachineId, WorkspaceId},
 };
+use poimen_protocol::v2::threads::{QueuedMessage, SentMessage, ThreadQueue};
 use poimen_protocol::{MAX_FRAME_LEN, v2::ENVELOPE_BUDGET};
 use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
 use serde_json::json;
+use sha2::{Digest, Sha256};
 use std::ffi::OsStr;
 use std::io;
 use std::os::unix::ffi::OsStrExt;
@@ -22,6 +24,8 @@ use uuid::Uuid;
 
 // `bytes` counts what the thread takes from the quota. An attempt is one agent
 // process, and `processed` is the last frame of its holder that was applied.
+// A message keeps its row until the thread is deleted, so that its request can
+// be repeated. `digest` is of the text it was sent with, `text` only waits here.
 pub(crate) const SCHEMA: &str = "
     CREATE TABLE IF NOT EXISTS threads (
         uid TEXT PRIMARY KEY, title TEXT NOT NULL, cwd BLOB NOT NULL,
@@ -46,18 +50,37 @@ pub(crate) const SCHEMA: &str = "
         seq INTEGER NOT NULL CHECK(seq>0), turn_uid TEXT NOT NULL, change TEXT NOT NULL,
         PRIMARY KEY(thread_uid,seq)
     ) STRICT;
-    CREATE UNIQUE INDEX IF NOT EXISTS one_active_turn ON resources(target)
-        WHERE kind='Turn' AND phase='working'
+    CREATE UNIQUE INDEX IF NOT EXISTS one_unfinished_turn ON resources(target)
+        WHERE kind='Turn' AND phase IN ('working','cancel_pending')
         AND json_extract(spec,'$.poimen_thread')='v1';
+    DROP INDEX IF EXISTS one_active_turn;
+    CREATE TABLE IF NOT EXISTS thread_queues (
+        thread_uid TEXT PRIMARY KEY REFERENCES threads(uid) ON DELETE CASCADE,
+        vendor TEXT NOT NULL, paused INTEGER NOT NULL CHECK(paused IN (0,1)),
+        version INTEGER NOT NULL
+    ) STRICT;
+    CREATE TABLE IF NOT EXISTS thread_messages (
+        uid TEXT PRIMARY KEY, thread_uid TEXT NOT NULL REFERENCES threads(uid) ON DELETE CASCADE,
+        place INTEGER NOT NULL, digest TEXT NOT NULL, version INTEGER NOT NULL, text TEXT,
+        state TEXT NOT NULL CHECK(state IN ('queued','started','removed'))
+    ) STRICT;
+    CREATE UNIQUE INDEX IF NOT EXISTS thread_message_place ON thread_messages(thread_uid,place);
 ";
 /// What a row costs besides its text, so that many tiny events also count.
 const EVENT_COST: i64 = 160;
+const MAX_QUEUED: i64 = 50;
+const WORKING: &str = "working";
+const CANCEL_PENDING: &str = "cancel_pending";
 
 #[derive(Debug)]
 pub enum ThreadError {
     Missing,
-    /// Another turn or agent process is active, or the UID is taken.
+    /// Another turn or agent process is active, the UID is taken, or what the
+    /// caller saw has changed.
     Conflict,
+    /// The first message of a thread chooses who answers.
+    VendorRequired,
+    QueueFull,
     /// The user has to delete something. Nothing is deleted for them.
     QuotaExceeded,
     /// Frames are applied in order. `expected` is the next one.
@@ -78,6 +101,8 @@ impl ThreadError {
         match self {
             Self::Missing => "not_found",
             Self::Conflict => "conflict",
+            Self::VendorRequired => "vendor_required",
+            Self::QueueFull => "queue_full",
             Self::QuotaExceeded => "quota_exceeded",
             Self::Gap { .. } => "out_of_order",
             Self::Invalid => "invalid_request",
@@ -124,6 +149,12 @@ pub struct ThreadRecord {
     /// The last event.
     pub seq: u64,
     pub bytes: u64,
+    /// Fixed by the first message.
+    pub vendor: Option<String>,
+    pub queued: u32,
+    pub paused: bool,
+    /// Whether an agent process serves it.
+    pub agent: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -133,6 +164,10 @@ pub struct ThreadAttempt {
     pub provider_session: Option<String>,
     pub processed: u64,
     pub ended: bool,
+}
+
+fn digest(text: &str) -> String {
+    format!("{:x}", Sha256::digest(text))
 }
 
 fn valid_title(title: &str) -> bool {
@@ -311,7 +346,8 @@ fn close_item(
 fn active_turn(db: &Connection, thread: Uuid) -> Result<Option<Uuid>> {
     let uid: Option<String> = db
         .query_row(
-            "SELECT uid FROM resources WHERE kind='Turn' AND phase='working' AND target=?1
+            "SELECT uid FROM resources
+             WHERE kind='Turn' AND phase IN ('working','cancel_pending') AND target=?1
              AND json_extract(spec,'$.poimen_thread')='v1'",
             [thread.to_string()],
             |r| r.get(0),
@@ -340,6 +376,10 @@ fn end_turn(
     }
     append(tx, thread, turn, &ThreadChange::TurnEnded { ending })?;
     let row = read_kind(tx, turn, "Turn")?;
+    // What waits was written for a turn that ended well.
+    if ending != Ending::Done || row.status.phase == CANCEL_PENDING {
+        pause(tx, thread)?;
+    }
     observe(tx, owner, &row, ending.as_str(), "turn_ended")?;
     let row = read_kind(tx, thread, "Thread")?;
     observe(tx, owner, &row, "idle", ending.as_str())
@@ -369,6 +409,134 @@ fn apply(
         }
     }
     Ok(())
+}
+
+/// Does nothing without waiting messages, so it never stops a later one.
+fn pause(tx: &Transaction<'_>, thread: Uuid) -> Result<bool> {
+    Ok(tx.execute(
+        "UPDATE thread_queues SET paused=1,version=version+1
+         WHERE thread_uid=?1 AND paused=0 AND EXISTS(
+             SELECT 1 FROM thread_messages WHERE thread_uid=?1 AND state='queued')",
+        [thread.to_string()],
+    )? == 1)
+}
+
+/// After every change of the waiting messages. An empty queue is not paused.
+fn queue_changed(tx: &Transaction<'_>, thread: Uuid) -> Result<()> {
+    tx.execute(
+        "UPDATE thread_queues SET version=version+1,paused=paused AND EXISTS(
+             SELECT 1 FROM thread_messages WHERE thread_uid=?1 AND state='queued')
+         WHERE thread_uid=?1",
+        [thread.to_string()],
+    )?;
+    Ok(())
+}
+
+/// Whoever watches the thread sees that something changed.
+fn touch(tx: &Transaction<'_>, owner: &MachineId, thread: Uuid) -> Result<()> {
+    let row = read_kind(tx, thread, "Thread")?;
+    observe(tx, owner, &row, &row.status.phase, &row.status.reason)
+}
+
+fn weigh(tx: &Transaction<'_>, thread: Uuid, bytes: i64) -> Result<()> {
+    tx.execute(
+        "UPDATE threads SET bytes=bytes+?2 WHERE uid=?1",
+        params![thread.to_string(), bytes],
+    )?;
+    Ok(())
+}
+
+fn queued(db: &Connection, thread: Uuid) -> Result<i64> {
+    Ok(db.query_row(
+        "SELECT count(*) FROM thread_messages WHERE thread_uid=?1 AND state='queued'",
+        [thread.to_string()],
+        |r| r.get(0),
+    )?)
+}
+
+fn usage(db: &Connection) -> Result<u64> {
+    let sql = "SELECT coalesce(sum(bytes),0) FROM threads";
+    Ok(db.query_row(sql, [], |r| r.get(0))?)
+}
+
+struct Message {
+    place: i64,
+    digest: String,
+    version: u64,
+    text: Option<String>,
+    state: String,
+}
+
+fn message(db: &Connection, thread: Uuid, uid: Uuid) -> Result<Option<Message>> {
+    Ok(db
+        .query_row(
+            "SELECT place,digest,version,text,state FROM thread_messages
+             WHERE thread_uid=?1 AND uid=?2",
+            params![thread.to_string(), uid.to_string()],
+            |r| {
+                Ok(Message {
+                    place: r.get(0)?,
+                    digest: r.get(1)?,
+                    version: r.get(2)?,
+                    text: r.get(3)?,
+                    state: r.get(4)?,
+                })
+            },
+        )
+        .optional()?)
+}
+
+fn sent(db: &Connection, thread: Uuid, uid: Uuid) -> Result<SentMessage> {
+    let found = message(db, thread, uid)?.ok_or(ThreadError::Missing)?;
+    let state = match &*found.state {
+        "started" => read_kind(db, uid, "Turn")?.status.phase,
+        _ => found.state,
+    };
+    let ahead = match &*state {
+        "queued" => db.query_row(
+            "SELECT count(*) FROM thread_messages
+             WHERE thread_uid=?1 AND state='queued' AND place<?2",
+            params![thread.to_string(), found.place],
+            |r| r.get(0),
+        )?,
+        _ => 0,
+    };
+    Ok(SentMessage {
+        thread,
+        message: uid,
+        state,
+        version: found.version,
+        ahead,
+    })
+}
+
+/// Take a waiting message out of the queue, and its text out of the row.
+fn unqueue(tx: &Transaction<'_>, thread: Uuid, uid: Uuid, state: &str) -> Result<()> {
+    let text = message(tx, thread, uid)?.and_then(|m| m.text);
+    let text = text.ok_or(ThreadError::Invalid)?;
+    tx.execute(
+        "UPDATE thread_messages SET state=?2,text=NULL WHERE uid=?1",
+        params![uid.to_string(), state],
+    )?;
+    weigh(tx, thread, -(text.len() as i64 + EVENT_COST))
+}
+
+fn start(tx: &Transaction<'_>, owner: &MachineId, thread: Uuid, turn: Uuid) -> Result<String> {
+    let text = message(tx, thread, turn)?.and_then(|m| m.text);
+    let text = text.ok_or(ThreadError::Invalid)?;
+    unqueue(tx, thread, turn, "started")?;
+    queue_changed(tx, thread)?;
+    let row = read_kind(tx, thread, "Thread")?;
+    let workspace = row.workspace.parse().map_err(|_| ThreadError::Invalid)?;
+    let new = resource(turn, "Turn", owner, workspace, Some(thread), WORKING)?;
+    resources::insert(tx, &new)?;
+    append(tx, thread, turn, &ThreadChange::TurnStarted)?;
+    let item = "user";
+    open_item(tx, thread, turn, item.into(), ItemKind::UserMessage, None)?;
+    write_text(tx, thread, turn, item, &text)?;
+    close_item(tx, thread, turn, item.into(), Ending::Done)?;
+    observe(tx, owner, &row, WORKING, "turn_started")?;
+    Ok(text)
 }
 
 fn purge(tx: &Transaction<'_>, owner: &MachineId, row: &Resource) -> Result<()> {
@@ -423,7 +591,11 @@ impl Store {
         let resource = read_kind(&self.conn, uid, "Thread")?;
         self.conn
             .query_row(
-                "SELECT title,cwd,created_at_ms,seq,bytes FROM threads WHERE uid=?1",
+                "SELECT title,cwd,created_at_ms,seq,bytes,vendor,coalesce(paused,0),
+                     (SELECT count(*) FROM thread_messages
+                      WHERE thread_uid=threads.uid AND state='queued'),
+                     EXISTS(SELECT 1 FROM thread_attempts WHERE thread_uid=threads.uid AND ended=0)
+                 FROM threads LEFT JOIN thread_queues ON thread_uid=uid WHERE uid=?1",
                 [uid.to_string()],
                 |r| {
                     Ok(ThreadRecord {
@@ -433,6 +605,10 @@ impl Store {
                         created_at_ms: r.get(2)?,
                         seq: r.get(3)?,
                         bytes: r.get(4)?,
+                        vendor: r.get(5)?,
+                        paused: r.get(6)?,
+                        queued: r.get(7)?,
+                        agent: r.get(8)?,
                     })
                 },
             )
@@ -484,42 +660,337 @@ impl Store {
 
     /// Bytes that every thread takes together.
     pub fn threads_usage(&self) -> Result<u64> {
-        Ok(self
-            .conn
-            .query_row("SELECT coalesce(sum(bytes),0) FROM threads", [], |r| {
-                r.get(0)
-            })?)
+        usage(&self.conn)
     }
 
-    /// Start a turn with the user's message. Once started, a turn can finish
-    /// even if it goes over `quota`.
-    pub fn begin_turn(
+    /// What became of a message, or `None` when the thread never got it. The
+    /// same UID with another text is a conflict.
+    pub fn sent_message(&self, thread: Uuid, uid: Uuid, text: &str) -> Result<Option<SentMessage>> {
+        match message(&self.conn, thread, uid)? {
+            None => Ok(None),
+            Some(old) if old.digest == digest(text) => sent(&self.conn, thread, uid).map(Some),
+            Some(_) => Err(ThreadError::Conflict),
+        }
+    }
+
+    /// Accept a message, whose UID will be the one of its turn. It starts now
+    /// if the agent is `free` and nothing goes before it, and otherwise it
+    /// waits. `true` when this call started it. A started turn can finish even
+    /// if it goes over `quota`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn send_to_thread(
+        &mut self,
+        owner: &MachineId,
+        thread: Uuid,
+        uid: Uuid,
+        text: &str,
+        vendor: Option<&str>,
+        free: bool,
+        quota: u64,
+    ) -> Result<(SentMessage, bool)> {
+        if let Some(old) = self.sent_message(thread, uid, text)? {
+            return Ok((old, false));
+        }
+        let tx = self.thread_tx()?;
+        let row = read_kind(&tx, thread, "Thread")?;
+        if usage(&tx)? >= quota {
+            return Err(ThreadError::QuotaExceeded);
+        }
+        // Its turn can start much later, and must not fail then.
+        let workspace = row.workspace.parse().map_err(|_| ThreadError::Invalid)?;
+        resource(uid, "Turn", owner, workspace, Some(thread), WORKING)?;
+        let taken: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM resources WHERE uid=?1)
+                 OR EXISTS(SELECT 1 FROM retired_resources WHERE uid=?1)
+                 OR EXISTS(SELECT 1 FROM thread_messages WHERE uid=?1)",
+            [uid.to_string()],
+            |r| r.get(0),
+        )?;
+        if taken {
+            return Err(ThreadError::Conflict);
+        }
+        let key = thread.to_string();
+        let queue: Option<(String, bool)> = tx
+            .query_row(
+                "SELECT vendor,paused FROM thread_queues WHERE thread_uid=?1",
+                [&key],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?;
+        let paused = match (&queue, vendor) {
+            (Some((old, _)), Some(new)) if old != new => return Err(ThreadError::Conflict),
+            (Some((_, paused)), _) => *paused,
+            (None, None) => return Err(ThreadError::VendorRequired),
+            (None, Some(new)) => {
+                tx.execute(
+                    "INSERT INTO thread_queues VALUES(?1,?2,0,0)",
+                    params![key, new],
+                )?;
+                false
+            }
+        };
+        let waiting = queued(&tx, thread)?;
+        // The user stopped the older ones, not this one.
+        let now = free && active_turn(&tx, thread)?.is_none() && (waiting == 0 || paused);
+        if !now && waiting >= MAX_QUEUED {
+            return Err(ThreadError::QueueFull);
+        }
+        tx.execute(
+            "INSERT INTO thread_messages SELECT ?1,?2,coalesce(max(place),0)+1,?3,1,?4,'queued'
+             FROM thread_messages WHERE thread_uid=?2",
+            params![uid.to_string(), key, digest(text), text],
+        )?;
+        weigh(&tx, thread, text.len() as i64 + EVENT_COST)?;
+        if now {
+            start(&tx, owner, thread, uid)?;
+        } else {
+            queue_changed(&tx, thread)?;
+            touch(&tx, owner, thread)?;
+        }
+        tx.commit()?;
+        Ok((sent(&self.conn, thread, uid)?, now))
+    }
+
+    /// Start the first waiting message, if the queue can go on. It returns the
+    /// text. The queue is paused when there is no space for another turn.
+    pub fn next_message(
+        &mut self,
+        owner: &MachineId,
+        thread: Uuid,
+        quota: u64,
+    ) -> Result<Option<String>> {
+        let tx = self.thread_tx()?;
+        let first: Option<String> = tx
+            .query_row(
+                "SELECT m.uid FROM thread_messages m JOIN thread_queues q USING(thread_uid)
+                 WHERE thread_uid=?1 AND state='queued' AND paused=0 ORDER BY place LIMIT 1",
+                [thread.to_string()],
+                |r| r.get(0),
+            )
+            .optional()?;
+        let Some(first) = first else { return Ok(None) };
+        if active_turn(&tx, thread)?.is_some() {
+            return Ok(None);
+        }
+        let text = if usage(&tx)? >= quota {
+            pause(&tx, thread)?;
+            touch(&tx, owner, thread)?;
+            None
+        } else {
+            let first = first.parse().map_err(|_| ThreadError::Invalid)?;
+            Some(start(&tx, owner, thread, first)?)
+        };
+        tx.commit()?;
+        Ok(text)
+    }
+
+    /// The waiting messages after place `after`, as many as fit one frame.
+    pub fn thread_queue(&self, thread: Uuid, after: u64) -> Result<ThreadQueue> {
+        read_kind(&self.conn, thread, "Thread")?;
+        let key = thread.to_string();
+        let (paused, version) = self
+            .conn
+            .query_row(
+                "SELECT paused,version FROM thread_queues WHERE thread_uid=?1",
+                [&key],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?
+            .unwrap_or_default();
+        let mut queue = ThreadQueue {
+            thread,
+            version,
+            paused,
+            messages: vec![],
+            next: None,
+        };
+        let mut query = self.conn.prepare_cached(
+            "SELECT uid,place,version,text FROM thread_messages
+             WHERE thread_uid=?1 AND state='queued' AND place>?2 ORDER BY place",
+        )?;
+        let mut rows = query.query(params![key, after as i64])?;
+        let mut room = MAX_FRAME_LEN - ENVELOPE_BUDGET - 256;
+        while let Some(row) = rows.next()? {
+            let uid: String = row.get(0)?;
+            let message = QueuedMessage {
+                message: uid.parse().map_err(|_| ThreadError::Invalid)?,
+                place: row.get(1)?,
+                version: row.get(2)?,
+                text: row.get(3)?,
+            };
+            let size = serde_json::to_vec(&message)?.len() + 1;
+            if size > room {
+                queue.next = queue.messages.last().map(|m: &QueuedMessage| m.place);
+                break;
+            }
+            room -= size;
+            queue.messages.push(message);
+        }
+        Ok(queue)
+    }
+
+    /// `version` is the one that the caller read. Repeating an edit is harmless.
+    pub fn edit_message(
+        &mut self,
+        owner: &MachineId,
+        thread: Uuid,
+        uid: Uuid,
+        version: u64,
+        text: &str,
+        quota: u64,
+    ) -> Result<SentMessage> {
+        let tx = self.thread_tx()?;
+        read_kind(&tx, thread, "Thread")?;
+        let old = message(&tx, thread, uid)?.ok_or(ThreadError::Missing)?;
+        let Some(before) = old.text else {
+            return Err(ThreadError::Conflict);
+        };
+        let done = before == text && old.version == version.saturating_add(1);
+        if !done {
+            if old.version != version {
+                return Err(ThreadError::Conflict);
+            }
+            let more = text.len() as i64 - before.len() as i64;
+            if more > 0 && usage(&tx)? >= quota {
+                return Err(ThreadError::QuotaExceeded);
+            }
+            tx.execute(
+                "UPDATE thread_messages SET text=?2,version=version+1 WHERE uid=?1",
+                params![uid.to_string(), text],
+            )?;
+            weigh(&tx, thread, more)?;
+            queue_changed(&tx, thread)?;
+            touch(&tx, owner, thread)?;
+        }
+        let sent = sent(&tx, thread, uid)?;
+        tx.commit()?;
+        Ok(sent)
+    }
+
+    /// Take one message out of the queue. A started one is a conflict.
+    pub fn remove_message(
+        &mut self,
+        owner: &MachineId,
+        thread: Uuid,
+        uid: Uuid,
+    ) -> Result<SentMessage> {
+        let tx = self.thread_tx()?;
+        read_kind(&tx, thread, "Thread")?;
+        let old = message(&tx, thread, uid)?.ok_or(ThreadError::Missing)?;
+        match &*old.state {
+            "removed" => {}
+            "queued" => {
+                unqueue(&tx, thread, uid, "removed")?;
+                queue_changed(&tx, thread)?;
+                touch(&tx, owner, thread)?;
+            }
+            _ => return Err(ThreadError::Conflict),
+        }
+        let sent = sent(&tx, thread, uid)?;
+        tx.commit()?;
+        Ok(sent)
+    }
+
+    /// Take every message out. `version` is the one of the queue that the
+    /// caller read, so nobody clears what they did not see.
+    pub fn clear_queue(&mut self, owner: &MachineId, thread: Uuid, version: u64) -> Result<()> {
+        let seen = self.thread_queue(thread, u64::MAX >> 1)?.version;
+        let tx = self.thread_tx()?;
+        if queued(&tx, thread)? == 0 {
+            return Ok(());
+        }
+        if seen != version {
+            return Err(ThreadError::Conflict);
+        }
+        let all: Vec<String> = tx
+            .prepare("SELECT uid FROM thread_messages WHERE thread_uid=?1 AND state='queued'")?
+            .query_map([thread.to_string()], |r| r.get(0))?
+            .collect::<rusqlite::Result<_>>()?;
+        for uid in all {
+            let uid = uid.parse().map_err(|_| ThreadError::Invalid)?;
+            unqueue(&tx, thread, uid, "removed")?;
+        }
+        queue_changed(&tx, thread)?;
+        touch(&tx, owner, thread)?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Let the waiting messages go on. An old request cannot undo a new pause.
+    pub fn resume_queue(
+        &mut self,
+        owner: &MachineId,
+        thread: Uuid,
+        version: u64,
+        quota: u64,
+    ) -> Result<()> {
+        let seen = self.thread_queue(thread, u64::MAX >> 1)?;
+        if !seen.paused {
+            return Ok(());
+        }
+        if seen.version != version {
+            return Err(ThreadError::Conflict);
+        }
+        let tx = self.thread_tx()?;
+        if usage(&tx)? >= quota {
+            return Err(ThreadError::QuotaExceeded);
+        }
+        tx.execute(
+            "UPDATE thread_queues SET paused=0,version=version+1 WHERE thread_uid=?1",
+            [thread.to_string()],
+        )?;
+        touch(&tx, owner, thread)?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// After a restart nothing that waits is sent without the user.
+    pub fn pause_queues(&mut self, owner: &MachineId) -> Result<()> {
+        let tx = self.thread_tx()?;
+        let all: Vec<String> = tx
+            .prepare("SELECT thread_uid FROM thread_queues WHERE paused=0")?
+            .query_map([], |r| r.get(0))?
+            .collect::<rusqlite::Result<_>>()?;
+        for thread in all {
+            let thread = thread.parse().map_err(|_| ThreadError::Invalid)?;
+            if pause(&tx, thread)? {
+                touch(&tx, owner, thread)?;
+            }
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Ask for the end of `turn`. It ends here when the agent never got its
+    /// message (`unsent`). Otherwise it stays pending until the agent answers
+    /// or its process is gone. A finished turn does not change.
+    pub fn cancel_turn(
         &mut self,
         owner: &MachineId,
         thread: Uuid,
         turn: Uuid,
-        message: &str,
-        quota: u64,
-    ) -> Result<()> {
-        if self.threads_usage()? >= quota {
-            return Err(ThreadError::QuotaExceeded);
-        }
+        unsent: bool,
+    ) -> Result<SentMessage> {
         let tx = self.thread_tx()?;
         let row = read_kind(&tx, thread, "Thread")?;
-        if active_turn(&tx, thread)?.is_some() {
+        let old = message(&tx, thread, turn)?.ok_or(ThreadError::Missing)?;
+        if old.state != "started" {
             return Err(ThreadError::Conflict);
         }
-        let workspace = row.workspace.parse().map_err(|_| ThreadError::Invalid)?;
-        let new = resource(turn, "Turn", owner, workspace, Some(thread), "working")?;
-        resources::insert(&tx, &new)?;
-        append(&tx, thread, turn, &ThreadChange::TurnStarted)?;
-        let item = "user";
-        open_item(&tx, thread, turn, item.into(), ItemKind::UserMessage, None)?;
-        write_text(&tx, thread, turn, item, message)?;
-        close_item(&tx, thread, turn, item.into(), Ending::Done)?;
-        observe(&tx, owner, &row, "working", "turn_started")?;
+        let asked = read_kind(&tx, turn, "Turn")?;
+        if asked.status.phase == WORKING {
+            observe(&tx, owner, &asked, CANCEL_PENDING, "interrupted")?;
+            observe(&tx, owner, &row, CANCEL_PENDING, "interrupted")?;
+            if unsent {
+                end_turn(&tx, owner, thread, turn, Ending::Cancelled)?;
+            }
+        }
         tx.commit()?;
-        Ok(())
+        sent(&self.conn, thread, turn)
+    }
+
+    pub fn active_turn(&self, thread: Uuid) -> Result<Option<Uuid>> {
+        active_turn(&self.conn, thread)
     }
 
     /// One agent process serves a thread at a time.
@@ -566,7 +1037,8 @@ impl Store {
                 "SELECT t.uid,a.session_id FROM threads t
                  LEFT JOIN thread_attempts a ON a.thread_uid=t.uid AND a.ended=0
                  WHERE a.uid IS NOT NULL OR EXISTS(
-                     SELECT 1 FROM resources WHERE kind='Turn' AND phase='working' AND target=t.uid
+                     SELECT 1 FROM resources WHERE kind='Turn'
+                     AND phase IN ('working','cancel_pending') AND target=t.uid
                      AND json_extract(spec,'$.poimen_thread')='v1')",
             )?
             .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
@@ -583,7 +1055,7 @@ impl Store {
     }
 
     /// The agent process of the thread is gone, or never started. A turn that it
-    /// left unfinished gets `why` and fails.
+    /// left unfinished gets `why` and fails, or is cancelled if that was asked.
     pub fn interrupt_thread(
         &mut self,
         owner: &MachineId,
@@ -591,8 +1063,12 @@ impl Store {
         why: Vec<AgentEvent>,
     ) -> Result<()> {
         let tx = self.thread_tx()?;
-        if active_turn(&tx, thread)?.is_some() {
-            apply(&tx, owner, thread, why)?;
+        if let Some(turn) = active_turn(&tx, thread)? {
+            if read_kind(&tx, turn, "Turn")?.status.phase == CANCEL_PENDING {
+                end_turn(&tx, owner, thread, turn, Ending::Cancelled)?;
+            } else {
+                apply(&tx, owner, thread, why)?;
+            }
         }
         if let Some(turn) = active_turn(&tx, thread)? {
             end_turn(&tx, owner, thread, turn, Ending::Failed)?;

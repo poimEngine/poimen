@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Offline ACP v1 agent. Its argument selects what it does. No model, network or account."""
 import json
+import os
 import signal
 import sys
 import time
@@ -83,6 +84,17 @@ def turn():
         while receive().get("method") != "session/cancel":
             pass
         return "cancelled"
+    elif scenario == "deaf":
+        say("working")
+        while True:
+            receive()
+    elif scenario == "steps":
+        # Goes on when the test creates a file with the name of the message.
+        text = prompt["params"]["prompt"][0]["text"]
+        say(f"<{text}>")
+        while not os.path.exists(text):
+            time.sleep(0.01)
+        return "end_turn" if text != "bad" else "max_tokens"
     elif scenario == "wait":
         say("working")
         receive()
@@ -103,6 +115,8 @@ while True:
     if scenario == "exit_in_" + str(method).rpartition("/")[2]:
         sys.exit(0)
     if method == "initialize":
+        while scenario == "slow_start" and not os.path.exists("start"):
+            time.sleep(0.01)
         assert not any(prompt["params"]["clientCapabilities"].values()), prompt
         version = 2 if scenario == "version" else 1
         send(id=prompt["id"], result={"protocolVersion": version, "agentCapabilities": {}})
