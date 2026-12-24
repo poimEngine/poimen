@@ -47,6 +47,33 @@ follow the chosen scenario over dedicated stdout and stdin.
 * `cancel` waits for the line `cancel`, emits `cancelled` and exits successfully.
 * `fail` emits `failed` with message `scripted failure` and exits with an error.
 
+## Agent Client Protocol
+
+`poimen_providers::acp` translates ACP version 1 between lines and the items of
+a conversation. It owns no process and no file. No command of Poimen starts an
+agent with it yet.
+
+* **Start.** `initialize`, `session/new` and `session/set_mode`, in this order.
+  A prompt is possible only after the agent answered with version 1, listed the
+  chosen permission mode and confirmed it. A later change of mode is a fault.
+* **Client capabilities.** None. Requests under `fs/` and `terminal/` get error
+  `-32601` and stay in the conversation as refused. The agent still has its own
+  tools, so this does not isolate it.
+* **Permissions.** Every request is rejected with the option `reject_once` of
+  the agent, or with `cancelled` if there is none, and stays in the conversation.
+* **End of a turn.** Only `end_turn` completes it. `cancelled` counts only after
+  a cancellation of the user. Every other reason, an error, or the end of the
+  process fails the turn.
+* **Unknown messages** fail the turn. Methods that start with `_` are extensions:
+  a notification is ignored and a request gets error `-32601`.
+* **Content.** Text, tools with their results, and plans. Images, audio and
+  reasoning leave only a mark in their place.
+* **Errors** have a fixed text and the numeric code. The words of the agent and
+  its error output are never copied, because they can contain credentials.
+
+`tests/fixtures/fake-agent/acp SCENARIO` is an offline agent that speaks this
+protocol. `cargo test --locked -p poimen-providers --test acp` runs it.
+
 ## Role delivery v1
 
 The optional role key `required_capabilities` is an array of the capability

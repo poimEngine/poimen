@@ -42,7 +42,7 @@ pub(crate) mod plugins;
 pub(crate) mod pulls;
 pub(crate) mod threads;
 use journal::Journal;
-pub use threads::{AgentEvent, ThreadAttempt, ThreadError, ThreadRecord};
+pub use threads::{ThreadAttempt, ThreadError, ThreadRecord};
 mod resources;
 pub use resources::ResourceError;
 

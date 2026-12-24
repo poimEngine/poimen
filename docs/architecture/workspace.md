@@ -7,7 +7,7 @@ The core is a Cargo workspace under `crates/`.
 | Crate | Role | May depend on |
 | --- | --- | --- |
 | `domain` | Session identity, ownership, lifecycle. Pure logic | none |
-| `providers` | Versioned adapter capabilities, launch arguments and lifecycle | none |
+| `providers` | Versioned adapter capabilities, launch arguments and lifecycle | `domain` |
 | `local` | Unix peer credentials, listener keys and authenticated handshakes | `protocol` |
 | `protocol` | Versioned control messages, independent of the transport | `domain` |
 | `config` | Versioned TOML schema and safe resolution | `domain`, `providers` |

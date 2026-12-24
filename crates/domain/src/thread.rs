@@ -88,6 +88,28 @@ pub struct ThreadEvent {
     pub change: ThreadChange,
 }
 
+/// What an adapter understood in one message of the agent.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum AgentEvent {
+    /// The provider's own ID for the conversation. Only a reference.
+    ProviderSession(String),
+    Open {
+        item: String,
+        kind: ItemKind,
+        of: Option<String>,
+    },
+    /// A tool result comes whole, in one text.
+    Text {
+        item: String,
+        text: String,
+    },
+    Close {
+        item: String,
+        ending: Ending,
+    },
+    EndTurn(Ending),
+}
+
 /// Split where a character starts, `size` bytes at most.
 pub fn chunks(mut text: &str, size: usize) -> impl Iterator<Item = &str> {
     std::iter::from_fn(move || {
