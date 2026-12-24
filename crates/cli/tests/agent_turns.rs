@@ -196,10 +196,12 @@ impl Daemon {
     fn step(&self, text: &str) {
         fs::write(self.root.join(text), "").unwrap();
     }
-    fn agents(scenario: &str) -> usize {
+    /// The agents of this daemon, by the folder where they work.
+    fn agents(&self, scenario: &str) -> usize {
         let end = format!("fake-agent/acp\0{scenario}\0");
         let all = fs::read_dir("/proc").unwrap().flatten();
-        all.filter_map(|p| fs::read(p.path().join("cmdline")).ok())
+        all.filter(|p| fs::read_link(p.path().join("cwd")).is_ok_and(|d| d == self.root))
+            .filter_map(|p| fs::read(p.path().join("cmdline")).ok())
             .map(|c| String::from_utf8_lossy(&c).into_owned())
             .filter(|c| c.ends_with(&end) && !c.contains("holder"))
             .count()
@@ -435,7 +437,7 @@ fn an_agent_from_before_a_crash_is_gone_before_the_next_one_starts() {
     d.call(Operation::ThreadClose { thread: slow });
     assert_eq!(d.send(slow, "stubborn", "x"), "queued");
     until("not sent after closing", || {
-        assert!(Daemon::agents("stubborn") <= 1);
+        assert!(d.agents("stubborn") <= 1);
         d.endings(slow).len() == 2
     });
     // What waited for a new agent also stops at a restart.
@@ -447,7 +449,7 @@ fn an_agent_from_before_a_crash_is_gone_before_the_next_one_starts() {
     assert!(d.info(closed).paused);
     assert_eq!(d.send(slow, "stubborn", "x"), "queued");
     until("no new turn", || {
-        assert!(Daemon::agents("stubborn") <= 1);
+        assert!(d.agents("stubborn") <= 1);
         d.endings(slow) == [Ending::Done; 3]
     });
     assert_eq!(d.endings(alone), [Ending::Failed]);
@@ -611,7 +613,7 @@ fn a_message_that_did_not_leave_yet_is_not_sent_after_an_interruption() {
     until("not closed", || {
         d.endings(other) == [Ending::Cancelled] && !d.info(other).agent
     });
-    assert_eq!(Daemon::agents("slow_start"), 2);
+    assert_eq!(d.agents("slow_start"), 2);
 }
 
 #[test]
