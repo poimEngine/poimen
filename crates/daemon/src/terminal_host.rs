@@ -615,7 +615,16 @@ mod tests {
         }
     }
 
+    /// The fake holder registers a subscriber just after it answers the subscribe, so a test that
+    /// has already seen the first bytes may still be a moment ahead of it.
+    fn subscribers(rig: &Rig, at_least: usize) {
+        wait("the holder registered the subscribers", || {
+            rig.env.log.push.lock().unwrap().len() >= at_least
+        });
+    }
+
     fn push(rig: &Rig, bytes: &[u8]) {
+        subscribers(rig, 1);
         let mut subs = rig.env.log.push.lock().unwrap();
         let sub = subs.last_mut().expect("nobody subscribed yet");
         write_frame(
@@ -888,6 +897,7 @@ mod tests {
             rig.host.open_count(PEER) < MAX_OPEN_PER_PEER
         });
         // The shell exiting ends the others, with the reason.
+        subscribers(&rig, open_streams.len());
         {
             let mut subs = rig.env.log.push.lock().unwrap();
             for sub in subs.iter_mut() {
