@@ -5,7 +5,7 @@
 //! is the helper: nothing here outlives its daemon.
 use crate::mesh::{Mesh, MeshSettings, Serve};
 use crate::network::{Metrics, Network, Persist};
-use poimen_protocol::netd::{FromNetd, NetdConfig, ToNetd};
+use poimen_protocol::netd::{ClientHello, FromNetd, NetdConfig, ToNetd};
 use poimen_protocol::v2;
 use poimen_protocol::{
     ErrorCode, FleetRowInfo, PendingJoinInfo, RequestBody, ResponseBody, read_frame, write_frame,
@@ -62,6 +62,98 @@ fn read_state(path: &str) -> io::Result<Option<String>> {
     }
 }
 
+/// Tickets the daemon handed to local clients, until they are used or run out.
+#[derive(Clone, Default)]
+struct Tickets(Arc<Mutex<HashMap<String, (String, std::time::Instant)>>>);
+
+/// A ticket lives this long, and at most this many wait at once.
+const TICKET_LIFE: Duration = Duration::from_secs(30);
+const MAX_TICKETS: usize = 64;
+
+impl Tickets {
+    fn put(&self, ticket: String, peer: String) {
+        let mut all = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        let now = std::time::Instant::now();
+        all.retain(|_, (_, at)| now.duration_since(*at) < TICKET_LIFE);
+        if all.len() < MAX_TICKETS {
+            all.insert(ticket, (peer, now));
+        }
+    }
+
+    /// The machine a ticket is for; the ticket is spent.
+    fn take(&self, ticket: &str) -> Option<String> {
+        let mut all = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        let (peer, at) = all.remove(ticket)?;
+        (std::time::Instant::now().duration_since(at) < TICKET_LIFE).then_some(peer)
+    }
+}
+
+/// Stops the client door and removes its socket.
+struct ClientDoor {
+    stop: Arc<std::sync::atomic::AtomicBool>,
+    path: std::path::PathBuf,
+}
+
+impl Drop for ClientDoor {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::SeqCst);
+        let _ = std::fs::remove_file(&self.path);
+    }
+}
+
+/// Open the socket local clients come to with a ticket. A client that shows a ticket the daemon
+/// issued for a machine gets a terminal stream to that machine; anything else is dropped without
+/// a word. The helper does not look at what is said on the stream.
+fn client_door(path: &str, tickets: Tickets, net: Arc<crate::net::Net>) -> Option<ClientDoor> {
+    use std::os::unix::fs::PermissionsExt;
+    let _ = std::fs::remove_file(path);
+    let listener = std::os::unix::net::UnixListener::bind(path).ok()?;
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600)).ok()?;
+    listener.set_nonblocking(true).ok()?;
+    let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let flag = stop.clone();
+    std::thread::Builder::new()
+        .name("poimen-client-door".into())
+        .spawn(move || {
+            while !flag.load(Ordering::SeqCst) {
+                match listener.accept() {
+                    Ok((conn, _)) => {
+                        let (tickets, net) = (tickets.clone(), net.clone());
+                        std::thread::spawn(move || {
+                            let _ = conn.set_nonblocking(false);
+                            let _ = conn.set_read_timeout(Some(Duration::from_secs(10)));
+                            let Ok(mut reader) = conn.try_clone() else {
+                                return;
+                            };
+                            let Ok(hello) = read_frame::<_, ClientHello>(&mut reader) else {
+                                return;
+                            };
+                            // The daemon writes the ticket to the helper just before it answers the
+                            // client, on another thread: give it a moment to arrive.
+                            let mut peer = tickets.take(&hello.ticket);
+                            for _ in 0..100 {
+                                if peer.is_some() {
+                                    break;
+                                }
+                                std::thread::sleep(Duration::from_millis(20));
+                                peer = tickets.take(&hello.ticket);
+                            }
+                            let Some(peer) = peer else { return };
+                            let _ = conn.set_read_timeout(None);
+                            let _ = net.terminal(&peer, conn);
+                        });
+                    }
+                    Err(_) => std::thread::sleep(Duration::from_millis(100)),
+                }
+            }
+        })
+        .ok()?;
+    Some(ClientDoor {
+        stop,
+        path: path.into(),
+    })
+}
+
 /// Run the helper over `socket` until the daemon goes away.
 pub fn run(socket: UnixStream) -> io::Result<()> {
     let mut reader = socket.try_clone()?;
@@ -88,6 +180,11 @@ pub fn run(socket: UnixStream) -> io::Result<()> {
         listen: mesh.local_addrs().iter().map(|a| a.to_string()).collect(),
     });
     let _keep = mesh; // dropped when the daemon goes away: stops the link and joins its threads
+    let tickets = Tickets::default();
+    let _door = config
+        .client_door
+        .as_deref()
+        .and_then(|path| client_door(path, tickets.clone(), net.clone()));
     loop {
         match read_frame::<_, ToNetd>(&mut reader) {
             Ok(ToNetd::Call { id, request }) => {
@@ -104,7 +201,11 @@ pub fn run(socket: UnixStream) -> io::Result<()> {
                 let _ = net.allow(&peer);
             }
             Ok(ToNetd::Revoke { peer }) => {
-                let _ = net.revoke(&peer);
+                // A member of the network stays admitted whatever the daemon's grants say: the
+                // network decides who is a member, the grants only decide what a machine may see.
+                if !network.peers().contains(&peer) {
+                    let _ = net.revoke(&peer);
+                }
             }
             Ok(ToNetd::Sample {
                 sessions,
@@ -124,6 +225,7 @@ pub fn run(socket: UnixStream) -> io::Result<()> {
                     let _ = tx.send(reply);
                 }
             }
+            Ok(ToNetd::Ticket { ticket, peer }) => tickets.put(ticket, peer),
             Ok(ToNetd::Start { .. }) => {} // already started: ignore a second one
             // The daemon closed the socket (or died): so do we.
             Err(_) => return Ok(()),

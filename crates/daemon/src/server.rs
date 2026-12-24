@@ -487,6 +487,7 @@ fn handle_client(shared: Arc<Shared>, mut conn: UnixStream, client_id: ClientId)
                 workspace,
                 access,
             } => handle_peer_terminals(&shared, &peer, &workspace, access),
+            RequestBody::TerminalTicket { peer } => handle_terminal_ticket(&shared, &peer),
             RequestBody::PeerRevoke { peer, workspace } => {
                 handle_peer_revoke(&shared, &peer, workspace.as_deref())
             }
@@ -1281,6 +1282,14 @@ fn start_net(
     // The door for terminals that peers watch, opened before the helper so it can use it at once.
     let door = open_terminal_door(shared, &shared.cfg.runtime_dir.clone());
     settings.door = door.as_ref().map(|d| d.config.clone());
+    settings.client_door = Some(
+        shared
+            .cfg
+            .runtime_dir
+            .join("terminal-client.sock")
+            .display()
+            .to_string(),
+    );
     match crate::netd_client::Netd::start(settings.clone(), answer, load) {
         Ok(netd) => {
             let _ = shared.netd.set(netd.clone());
@@ -1391,7 +1400,6 @@ impl Door {
 /// connection starts with the secret and the peer's id, and then is one terminal's conversation.
 fn open_terminal_door(shared: &Arc<Shared>, runtime_dir: &std::path::Path) -> Option<Door> {
     use poimen_protocol::netd::DoorHello;
-    use std::io::Read;
     let path = runtime_dir.join("terminals.sock");
     let _ = std::fs::remove_file(&path);
     let listener = match std::os::unix::net::UnixListener::bind(&path) {
@@ -1401,18 +1409,16 @@ fn open_terminal_door(shared: &Arc<Shared>, runtime_dir: &std::path::Path) -> Op
             return None;
         }
     };
-    let mut secret = [0u8; 32];
-    if std::fs::File::open("/dev/urandom")
-        .and_then(|mut f| f.read_exact(&mut secret))
-        .is_err()
-        || std::fs::set_permissions(&path, std::os::unix::fs::PermissionsExt::from_mode(0o600))
-            .is_err()
+    let Ok(token) = crate::netd_client::random_hex(32) else {
+        let _ = std::fs::remove_file(&path);
+        return None;
+    };
+    if std::fs::set_permissions(&path, std::os::unix::fs::PermissionsExt::from_mode(0o600)).is_err()
         || listener.set_nonblocking(true).is_err()
     {
         let _ = std::fs::remove_file(&path);
         return None;
     }
-    let token: String = secret.iter().map(|b| format!("{b:02x}")).collect();
     let stop = Arc::new(AtomicBool::new(false));
     let host = crate::terminal_host::Host::new(Arc::new(DaemonTerminals {
         shared: Arc::downgrade(shared),
@@ -1521,10 +1527,21 @@ fn handle_peer_grant(
     }
 }
 
+/// A machine with no access left is disconnected, a moment later so that its open terminals can end
+/// with their reason; the helper keeps the members of the network connected whatever happens here.
+fn unwanted_soon(shared: &Arc<Shared>, netd: &Arc<crate::netd_client::Netd>, peer: &str) {
+    let weak = Arc::downgrade(shared);
+    let who = peer.to_owned();
+    netd.revoke_soon(peer, move || {
+        weak.upgrade()
+            .is_some_and(|s| lock(&s.store).peer_has_access(&who).is_ok_and(|any| !any))
+    });
+}
+
 /// Give a remote machine the terminals of a workspace, or take them back. Admits the machine now,
 /// and a machine left with nothing is disconnected, as for a resource grant.
 fn handle_peer_terminals(
-    shared: &Shared,
+    shared: &Arc<Shared>,
     peer: &str,
     workspace: &str,
     access: Option<poimen_protocol::terminal::Access>,
@@ -1536,14 +1553,7 @@ fn handle_peer_terminals(
             if let Some(netd) = shared.netd.get() {
                 match access {
                     Some(_) => netd.allow(peer),
-                    None => {
-                        if lock(&shared.store)
-                            .peer_has_access(peer)
-                            .is_ok_and(|any| !any)
-                        {
-                            netd.revoke(peer);
-                        }
-                    }
+                    None => unwanted_soon(shared, netd, peer),
                 }
             }
             peer_access(shared, Some(peer), 1)
@@ -1558,7 +1568,28 @@ fn handle_peer_terminals(
     }
 }
 
-fn handle_peer_revoke(shared: &Shared, peer: &str, workspace: Option<&str>) -> ResponseBody {
+/// Give a local client a one-use ticket to open a terminal on another machine. The client then
+/// talks to the network helper's client door, not to this daemon.
+fn handle_terminal_ticket(shared: &Shared, peer: &str) -> ResponseBody {
+    if !crate::valid_peer(peer) {
+        return err(ErrorCode::InvalidRequest, "invalid peer id");
+    }
+    let Some(netd) = shared.netd.get() else {
+        return err(
+            ErrorCode::InvalidState,
+            "the network link is off: run `poimen mesh enable`, then restart the daemon",
+        );
+    };
+    match netd.ticket(peer) {
+        Some((path, ticket)) => ResponseBody::TerminalTicket { path, ticket },
+        None => err(
+            ErrorCode::InvalidState,
+            "the network helper is not ready for terminals yet",
+        ),
+    }
+}
+
+fn handle_peer_revoke(shared: &Arc<Shared>, peer: &str, workspace: Option<&str>) -> ResponseBody {
     if !crate::valid_peer(peer) {
         return err(ErrorCode::InvalidRequest, "invalid peer id");
     }
@@ -1567,12 +1598,8 @@ fn handle_peer_revoke(shared: &Shared, peer: &str, workspace: Option<&str>) -> R
         Ok(removed) => {
             eprintln!("poimen peer access revoked peer={peer} removed={removed}");
             // A peer with nothing left to see is disconnected and no longer admitted.
-            if lock(&shared.store)
-                .peer_has_access(peer)
-                .is_ok_and(|any| !any)
-                && let Some(netd) = shared.netd.get()
-            {
-                netd.revoke(peer);
+            if let Some(netd) = shared.netd.get() {
+                unwanted_soon(shared, netd, peer);
             }
             peer_access(shared, Some(peer), removed as u64)
         }
@@ -2001,6 +2028,7 @@ fn allowed_for_pane(
         // Giving a remote machine access is the operator's call, never an agent's.
         | RequestBody::PeerGrant { .. }
         | RequestBody::PeerTerminals { .. }
+        | RequestBody::TerminalTicket { .. }
         | RequestBody::PeerRevoke { .. }
         | RequestBody::PeerGrants { .. }
         | RequestBody::MeshCreate { .. }

@@ -116,6 +116,8 @@ pub struct IrohTransport {
     peer_relays: std::sync::Mutex<HashMap<EndpointId, Vec<RelayUrl>>>,
     /// Connections peers hold open for terminals, to close them when a peer is revoked.
     terminal_conns: TerminalConns,
+    /// Connections this machine opened to peers' terminals, one per peer, reused for every stream.
+    terminal_out: Mutex<HashMap<EndpointId, Connection>>,
 }
 
 type TerminalConns = Arc<std::sync::Mutex<HashMap<EndpointId, Vec<Connection>>>>;
@@ -208,13 +210,22 @@ impl ProtocolHandler for Terminals {
 async fn pump(
     peer: String,
     connector: TerminalConnector,
-    mut send: SendStream,
-    mut recv: iroh::endpoint::RecvStream,
+    send: SendStream,
+    recv: iroh::endpoint::RecvStream,
 ) {
     // Connecting may block briefly (a Unix socket): never on the async threads.
     let Ok(Ok(std_stream)) = tokio::task::spawn_blocking(move || connector(&peer)).await else {
         return;
     };
+    join(std_stream, send, recv).await;
+}
+
+/// Join a local stream to a QUIC stream until either side ends.
+async fn join(
+    std_stream: std::os::unix::net::UnixStream,
+    mut send: SendStream,
+    mut recv: iroh::endpoint::RecvStream,
+) {
     if std_stream.set_nonblocking(true).is_err() {
         return;
     }
@@ -357,6 +368,7 @@ impl IrohTransport {
             addresses: std::sync::Mutex::new(cfg.addresses),
             peer_relays: std::sync::Mutex::new(HashMap::new()),
             terminal_conns,
+            terminal_out: Mutex::new(HashMap::new()),
         })
     }
 
@@ -425,6 +437,9 @@ impl IrohTransport {
         if let Some(peer) = self.shared.peers.lock().await.remove(&id) {
             peer.conn.close(7u32.into(), b"revoked");
         }
+        if let Some(conn) = self.terminal_out.lock().await.remove(&id) {
+            conn.close(7u32.into(), b"revoked");
+        }
         // Its terminals go with it.
         let open = self
             .terminal_conns
@@ -438,6 +453,14 @@ impl IrohTransport {
     }
 
     async fn dial(&self, id: EndpointId) -> io::Result<Connection> {
+        let conn = self.dial_alpn(id, ALPN).await?;
+        let reader = conn.clone();
+        let inbound = self.shared.inbound.clone();
+        tokio::spawn(read_frames(reader, id, inbound));
+        Ok(conn)
+    }
+
+    async fn dial_alpn(&self, id: EndpointId, alpn: &[u8]) -> io::Result<Connection> {
         let mut addr = EndpointAddr::new(id);
         for relay in &self.relays {
             addr = addr.with_relay_url(relay.clone());
@@ -460,14 +483,10 @@ impl IrohTransport {
         for ip in known.into_iter().flatten() {
             addr = addr.with_ip_addr(ip);
         }
-        let conn = tokio::time::timeout(DIAL_TIMEOUT, self.endpoint.connect(addr, ALPN))
+        tokio::time::timeout(DIAL_TIMEOUT, self.endpoint.connect(addr, alpn))
             .await
             .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "dial timed out"))?
-            .map_err(other)?;
-        let reader = conn.clone();
-        let inbound = self.shared.inbound.clone();
-        tokio::spawn(read_frames(reader, id, inbound));
-        Ok(conn)
+            .map_err(other)
     }
 
     pub async fn shutdown(&self) {
@@ -626,6 +645,37 @@ impl Transport for IrohTransport {
                 .unwrap_or_else(|e| e.into_inner())
                 .insert(id, parsed);
         }
+    }
+
+    async fn terminal(&self, peer: &str, local: std::os::unix::net::UnixStream) -> io::Result<()> {
+        let id: EndpointId = peer.parse().map_err(other)?;
+        // Only machines on the list: this is the same rule as for sending.
+        if !self
+            .allowed
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains(&id)
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "peer is not allowed",
+            ));
+        }
+        let cached = {
+            let out = self.terminal_out.lock().await;
+            out.get(&id).filter(|c| c.close_reason().is_none()).cloned()
+        };
+        let conn = match cached {
+            Some(c) => c,
+            None => {
+                let c = self.dial_alpn(id, TERMINAL_ALPN).await?;
+                self.terminal_out.lock().await.insert(id, c.clone());
+                c
+            }
+        };
+        let (send, recv) = conn.open_bi().await.map_err(other)?;
+        tokio::spawn(join(local, send, recv));
+        Ok(())
     }
 
     async fn revoke(&self, peer: &str) {

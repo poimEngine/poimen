@@ -27,6 +27,14 @@ pub struct DoorHello {
     pub peer: String,
 }
 
+/// The first frame a local client sends on the helper's client door. The ticket names the machine;
+/// it works once and for a short time.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ClientHello {
+    pub ticket: String,
+}
+
 /// What the helper needs to start. Paths are the daemon's private state directory; nothing here is
 /// a secret.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -46,6 +54,10 @@ pub struct NetdConfig {
     /// Where the daemon serves terminals that peers watch. None: terminals are not served.
     #[serde(default)]
     pub door: Option<DoorConfig>,
+    /// A socket the helper opens (mode 0600) for local clients that want a terminal on another
+    /// machine. A client starts with a ticket the daemon gave it (`ClientHello`).
+    #[serde(default)]
+    pub client_door: Option<String>,
 }
 
 /// Daemon to helper.
@@ -68,6 +80,8 @@ pub enum ToNetd {
     },
     /// The daemon's answer to a `Serve`.
     Served { id: u64, reply: v2::Reply },
+    /// A one-use ticket the daemon handed to a local client that wants a terminal on `peer`.
+    Ticket { ticket: String, peer: String },
 }
 
 /// Helper to daemon.
