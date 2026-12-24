@@ -299,6 +299,7 @@ Para dar acceso a un equipo remoto hay dos pasos: estar en `allowed` solo le dej
 ```bash
 poimen mesh grant <id-del-par> <workspace> [--kind Task --kind Run]   # sin --kind: todo menos Session
 poimen mesh terminals <id-del-par> <workspace> observe|write|off       # terminales: ver, ver y escribir, o quitar
+poimen mesh ssh <id-del-par> on|off                                   # permitir o quitar el túnel SSH hacia el sshd de esta máquina (aún no lo sirve nada)
 poimen mesh sessions <id-del-equipo>                                   # qué terminales de ese equipo puedes abrir
 poimen mesh terminal <id-del-equipo> <sesión> [--write]               # ver (y con --write, escribir en) un terminal de otro equipo; Ctrl-] sale
 poimen mesh grants [<id-del-par>]                                      # qué puede ver cada par
@@ -1008,4 +1009,5 @@ La salida estándar contiene un informe JSON. `queue_ms` mide la espera, `worker
 | 2026-12-24 | Issue #178 (P44, tercera parte: `:plugins`) | La TUI lista los plugins con `:plugins`, permite aprobarlos, recargarlos y pararlos con el teclado, y muestra sus avisos en la línea de estado. |
 | 2026-12-24 | Sidebar con terminales de otros equipos | La sidebar de la TUI muestra los equipos `online` de tu red y los terminales que cada uno te deja abrir (`[RO]` mirar, `[RW]` escribir). Enter o clic pliega el equipo o abre el terminal en el modal remoto. Se refresca cada 5 s en segundo plano y se oculta al filtrar. |
 | 2026-12-24 | Línea de estado del terminal remoto y `m` en Hosts | El modal del terminal de otro equipo muestra abajo `@ID | ruta y latencia | WATCH o WRITE | Ctrl-\ leaves`. En Hosts, `m` oculta o muestra los equipos en la sidebar (oculto, no se pregunta a ninguno). |
+| 2026-12-24 | Permiso de SSH por par (`poimen mesh ssh`) | `poimen mesh ssh PAR on|off` da o quita a un equipo el derecho a abrir un túnel a tu `sshd`; no depende de un workspace ni abre lecturas ni terminales. `mesh grants` lo lista como `PAR ssh`, `mesh revoke PAR` (sin workspace) lo quita y el panel de un agente no puede darlo. Todavía ningún servidor lo usa: el túnel llega en los siguientes cambios. |
 | 2026-12-24 | Issue #179 (P45, plugins comprobados en Linux) | Guía del ejemplo `aviso` en la Wiki: instalar, activar, cambiar, recuperarse de un fallo y quitarlo. Con un plugin activo, el daemon ya no hace que cada terminal mida su memoria cada segundo: con seis terminales en reposo eso gastaba cerca de un 3 % de un núcleo. Falta comprobar macOS. |

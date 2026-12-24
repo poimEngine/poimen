@@ -505,6 +505,7 @@ fn handle_client(shared: Arc<Shared>, mut conn: UnixStream, client_id: ClientId)
                 workspace,
                 access,
             } => handle_peer_terminals(&shared, &peer, &workspace, access),
+            RequestBody::PeerSsh { peer, allow } => handle_peer_ssh(&shared, &peer, allow),
             RequestBody::TerminalTicket { peer } => handle_terminal_ticket(&shared, &peer),
             RequestBody::PeerRevoke { peer, workspace } => {
                 handle_peer_revoke(&shared, &peer, workspace.as_deref())
@@ -1539,6 +1540,7 @@ fn peer_access(shared: &Shared, peer: Option<&str>, changed: u64) -> ResponseBod
                 .collect(),
             epoch,
             changed,
+            ssh: store.peer_ssh_all(peer).unwrap_or_default(),
         },
         Err(e) => err(ErrorCode::Internal, format!("cannot list peer access: {e}")),
     }
@@ -1634,6 +1636,32 @@ fn handle_terminal_ticket(shared: &Shared, peer: &str) -> ResponseBody {
             ErrorCode::InvalidState,
             "the network helper is not ready for terminals yet",
         ),
+    }
+}
+
+/// Let a remote machine tunnel to this machine's `sshd`, or take that back. Admits the machine now,
+/// and a machine left with nothing is disconnected, as for the other grants.
+fn handle_peer_ssh(shared: &Shared, peer: &str, allow: bool) -> ResponseBody {
+    let set = lock(&shared.store).set_peer_ssh(peer, allow);
+    match set {
+        Ok(()) => {
+            eprintln!("poimen peer ssh peer={peer} allow={allow}");
+            if let Some(netd) = shared.netd.get() {
+                if allow {
+                    netd.allow(peer);
+                } else if lock(&shared.store)
+                    .peer_has_access(peer)
+                    .is_ok_and(|any| !any)
+                {
+                    netd.revoke(peer);
+                }
+            }
+            peer_access(shared, Some(peer), 1)
+        }
+        Err(e) if e.kind() == io::ErrorKind::InvalidInput => {
+            err(ErrorCode::InvalidRequest, e.to_string())
+        }
+        Err(e) => err(ErrorCode::Internal, format!("cannot set ssh access: {e}")),
     }
 }
 
@@ -2076,6 +2104,7 @@ fn allowed_for_pane(
         // Giving a remote machine access is the operator's call, never an agent's.
         | RequestBody::PeerGrant { .. }
         | RequestBody::PeerTerminals { .. }
+        | RequestBody::PeerSsh { .. }
         | RequestBody::TerminalTicket { .. }
         | RequestBody::PeerRevoke { .. }
         | RequestBody::PeerGrants { .. }
@@ -2129,6 +2158,10 @@ mod tests {
                 peer: peer.clone(),
                 workspace: "w1".into(),
                 access: Some(poimen_protocol::terminal::Access::Write),
+            },
+            RequestBody::PeerSsh {
+                peer: peer.clone(),
+                allow: true,
             },
             RequestBody::PeerGrants { peer: None },
         ] {

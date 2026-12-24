@@ -1050,7 +1050,7 @@ fn mesh_config() -> Option<poimen_config::Mesh> {
     cfg.enabled.then_some(cfg)
 }
 
-const MESH_USAGE: &str = "usage: poimen mesh id | grant PEER WORKSPACE [--kind KIND]... | terminals PEER WORKSPACE observe|write|off | terminal PEER SESSION [--write] | sessions PEER | revoke PEER [WORKSPACE] | grants [PEER] | create NETWORK | invite MEMBER | join INVITATION [--wait SECS] | remove MEMBER | members | fleet [--json] | enable [--relay URL]... | disable | relay --host HOST [--contact EMAIL] | doctor | pair | pending | approve CODE|ID | deny CODE|ID";
+const MESH_USAGE: &str = "usage: poimen mesh id | grant PEER WORKSPACE [--kind KIND]... | terminals PEER WORKSPACE observe|write|off | ssh PEER on|off | terminal PEER SESSION [--write] | sessions PEER | revoke PEER [WORKSPACE] | grants [PEER] | create NETWORK | invite MEMBER | join INVITATION [--wait SECS] | remove MEMBER | members | fleet [--json] | enable [--relay URL]... | disable | relay --host HOST [--contact EMAIL] | doctor | pair | pending | approve CODE|ID | deny CODE|ID";
 
 fn run_mesh(runtime_dir: &Path, args: &[String]) -> Result<(), String> {
     match args.first().map(String::as_str) {
@@ -1070,7 +1070,7 @@ fn run_mesh(runtime_dir: &Path, args: &[String]) -> Result<(), String> {
             }
             _ => Err(MESH_USAGE.to_string()),
         },
-        Some("grant" | "terminals" | "revoke" | "grants") => mesh_access(runtime_dir, args),
+        Some("grant" | "terminals" | "ssh" | "revoke" | "grants") => mesh_access(runtime_dir, args),
         Some("fleet") => mesh_fleet(runtime_dir, args),
         Some("enable" | "disable") => mesh_switch(args),
         Some("relay") => mesh_relay(runtime_dir, args),
@@ -1426,6 +1426,14 @@ fn mesh_access(runtime_dir: &Path, args: &[String]) -> Result<(), String> {
                 _ => return Err(usage()),
             },
         },
+        [cmd, peer, level] if cmd == "ssh" => RequestBody::PeerSsh {
+            peer: peer.clone(),
+            allow: match level.as_str() {
+                "on" => true,
+                "off" => false,
+                _ => return Err(usage()),
+            },
+        },
         [cmd, peer] if cmd == "revoke" => RequestBody::PeerRevoke {
             peer: peer.clone(),
             workspace: None,
@@ -1445,16 +1453,27 @@ fn mesh_access(runtime_dir: &Path, args: &[String]) -> Result<(), String> {
         request,
         RequestBody::PeerGrant { .. } | RequestBody::PeerTerminals { .. }
     );
+    let ssh_switch = match &request {
+        RequestBody::PeerSsh { allow, .. } => Some(*allow),
+        _ => None,
+    };
     let mut client = DaemonClient::connect(runtime_dir)?;
     match client.call(request)? {
         ResponseBody::PeerAccess {
-            grants, changed, ..
+            grants,
+            changed,
+            ssh,
+            ..
         } => {
+            if let Some(allow) = ssh_switch {
+                println!("ssh {}", if allow { "on" } else { "off" });
+                return Ok(());
+            }
             if revoking {
                 println!("revoked {changed} grant(s)");
             } else if granting {
                 println!("granted");
-            } else if grants.is_empty() {
+            } else if grants.is_empty() && ssh.is_empty() {
                 println!("no peer grants");
             }
             if !revoking {
@@ -1473,6 +1492,9 @@ fn mesh_access(runtime_dir: &Path, args: &[String]) -> Result<(), String> {
                         None => "terminals:-",
                     };
                     println!("{} {} {} {}", g.peer, g.workspace, kinds, terminals);
+                }
+                for peer in ssh {
+                    println!("{peer} ssh");
                 }
             }
             Ok(())

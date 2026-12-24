@@ -37,6 +37,7 @@ fn peer_access_messages_round_trip() {
         }],
         epoch: 3,
         changed: 1,
+        ssh: vec!["b".repeat(64)],
     };
     assert!(matches!(
         round(&answer),
@@ -136,4 +137,22 @@ fn the_daemon_and_the_network_helper_understand_each_other() {
     // Unknown fields in the start message are refused: the helper does not guess.
     let bad = r#"{"type":"start","config":{"key_path":"k","state_path":"s","relays":[],"allowed":[],"port":null,"announce_secs":null,"admin":true}}"#;
     assert!(serde_json::from_str::<ToNetd>(bad).is_err());
+}
+
+#[test]
+fn ssh_access_travels_and_an_answer_without_it_still_reads() {
+    for allow in [true, false] {
+        let set = RequestBody::PeerSsh {
+            peer: "a".repeat(64),
+            allow,
+        };
+        assert!(matches!(round(&set), RequestBody::PeerSsh { allow: a, .. } if a == allow));
+    }
+    // A daemon that predates SSH does not mention the list, and an empty one is not written.
+    let old: ResponseBody =
+        serde_json::from_str(r#"{"type":"peer_access","grants":[],"epoch":1,"changed":0}"#)
+            .unwrap();
+    assert!(matches!(old, ResponseBody::PeerAccess { ref ssh, .. } if ssh.is_empty()));
+    let text = serde_json::to_string(&old).unwrap();
+    assert!(!text.contains("ssh"), "{text}");
 }

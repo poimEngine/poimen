@@ -64,6 +64,7 @@ pub(crate) const SCHEMA: &str = "
         access TEXT NOT NULL CHECK (access IN ('observe','write')),
         PRIMARY KEY (peer, workspace)
     ) WITHOUT ROWID;
+    CREATE TABLE IF NOT EXISTS peer_ssh (peer TEXT PRIMARY KEY) WITHOUT ROWID;
     CREATE TABLE IF NOT EXISTS peer_epoch (id INTEGER PRIMARY KEY CHECK(id=1), epoch INTEGER NOT NULL);
     INSERT OR IGNORE INTO peer_epoch VALUES(1, 1);
 ";
@@ -111,10 +112,59 @@ impl Store {
                 params![peer, workspace],
             )
             .map_err(db_err)?;
+        // SSH is not tied to a workspace: only taking everything back removes it.
+        if workspace.is_none() {
+            gone += tx
+                .execute("DELETE FROM peer_ssh WHERE peer=?1", [peer])
+                .map_err(db_err)?;
+        }
         tx.execute("UPDATE peer_epoch SET epoch=epoch+1", [])
             .map_err(db_err)?;
         tx.commit().map_err(db_err)?;
         Ok(gone)
+    }
+
+    /// Let `peer` tunnel to this machine's `sshd`, or take that back. Bumps the epoch, also when
+    /// nothing changed: a change is never silent.
+    pub fn set_peer_ssh(&self, peer: &str, allow: bool) -> io::Result<()> {
+        if !valid_peer(peer) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "invalid peer ssh access",
+            ));
+        }
+        let tx = self.conn.unchecked_transaction().map_err(db_err)?;
+        if allow {
+            tx.execute("INSERT OR IGNORE INTO peer_ssh VALUES(?1)", [peer])
+        } else {
+            tx.execute("DELETE FROM peer_ssh WHERE peer=?1", [peer])
+        }
+        .map_err(db_err)?;
+        tx.execute("UPDATE peer_epoch SET epoch=epoch+1", [])
+            .map_err(db_err)?;
+        tx.commit().map_err(db_err)
+    }
+
+    /// Whether `peer` may tunnel to this machine's `sshd`.
+    pub fn peer_ssh(&self, peer: &str) -> io::Result<bool> {
+        self.conn
+            .query_row("SELECT 1 FROM peer_ssh WHERE peer=?1", [peer], |_| Ok(()))
+            .map(|()| true)
+            .or_else(|e| match e {
+                rusqlite::Error::QueryReturnedNoRows => Ok(false),
+                e => Err(e),
+            })
+            .map_err(db_err)
+    }
+
+    /// The peers that may tunnel to this machine's `sshd`, or only `peer` if it may.
+    pub fn peer_ssh_all(&self, peer: Option<&str>) -> io::Result<Vec<String>> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT peer FROM peer_ssh WHERE (?1 IS NULL OR peer=?1) ORDER BY peer")
+            .map_err(db_err)?;
+        let rows = stmt.query_map([peer], |r| r.get(0)).map_err(db_err)?;
+        rows.collect::<Result<_, _>>().map_err(db_err)
     }
 
     /// Set what `peer` may do in the terminals of `workspace`, or take it back with `None`.
@@ -181,7 +231,7 @@ impl Store {
         let any: i64 = self
             .conn
             .query_row(
-                "SELECT (SELECT COUNT(*) FROM peer_grants WHERE peer=?1) + (SELECT COUNT(*) FROM peer_terminals WHERE peer=?1)",
+                "SELECT (SELECT COUNT(*) FROM peer_grants WHERE peer=?1) + (SELECT COUNT(*) FROM peer_terminals WHERE peer=?1) + (SELECT COUNT(*) FROM peer_ssh WHERE peer=?1)",
                 [peer],
                 |r| r.get(0),
             )
@@ -193,7 +243,7 @@ impl Store {
     pub fn peers_with_access(&self) -> io::Result<Vec<String>> {
         let mut stmt = self
             .conn
-            .prepare("SELECT peer FROM peer_grants UNION SELECT peer FROM peer_terminals")
+            .prepare("SELECT peer FROM peer_grants UNION SELECT peer FROM peer_terminals UNION SELECT peer FROM peer_ssh")
             .map_err(db_err)?;
         let rows = stmt.query_map([], |r| r.get(0)).map_err(db_err)?;
         rows.collect::<Result<_, _>>().map_err(db_err)

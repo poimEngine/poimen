@@ -26,6 +26,10 @@ Frames are the usual length-prefixed JSON (`MAX_FRAME_LEN` 64 KiB).
 
 When the grant is taken back while a tunnel is open, the host ends the stream with the application error code `STOP_REVOKED` (21); `STOP_HOST_STOPPING` (22) is for a host that is shutting down or a peer that left the network. Neither is 7, the code the transport uses for a machine that is not a member.
 
+## The grant (the daemon)
+
+Stored apart from the resource and terminal grants (`peer_ssh`: one row per peer, not tied to a workspace). The operator sets it with `poimen mesh ssh PEER on|off`; an agent's pane can never do it. Every change, including taking it back, moves `peer_epoch`. A machine with this grant is admitted to connect like one with another grant; `poimen mesh grants` lists it as `PEER ssh`, and `poimen mesh revoke PEER` (without a workspace) takes it away with the rest and disconnects the machine when nothing is left. The answer to the access requests carries the list as `ssh` (absent when empty).
+
 ## Not done yet
 
-The per-peer grant (`poimen mesh ssh PEER on|off`), the host side, the stream over iroh, the client command and tests on real machines.
+The host side, the stream over iroh, the client command and tests on real machines.
