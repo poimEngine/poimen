@@ -9,6 +9,7 @@ pub mod layout;
 pub mod marks;
 pub mod mouse;
 pub mod remote;
+pub mod remote_tree;
 pub mod split;
 pub mod work;
 pub mod workspace_tree;
