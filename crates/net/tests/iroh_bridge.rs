@@ -352,3 +352,20 @@ fn an_open_door_lets_unlisted_machines_in_and_closing_it_sends_them_out() {
         "the guest stayed: {after:?}"
     );
 }
+
+/// What a machine tells others to dial is an address they can reach: when this host has a route
+/// out, no advertised address is loopback (another machine could never use it).
+#[test]
+fn the_advertised_addresses_are_not_loopback_when_there_is_a_route() {
+    let has_route = std::net::UdpSocket::bind("0.0.0.0:0")
+        .and_then(|s| s.connect("192.0.2.1:9").map(|_| s))
+        .and_then(|s| s.local_addr())
+        .is_ok_and(|a| !a.ip().is_unspecified() && !a.ip().is_loopback());
+    let n = node(SecretKey::generate(), &[], &[], Limits::default());
+    assert!(!n.addrs.is_empty());
+    if has_route {
+        let v4: Vec<_> = n.addrs.iter().filter(|a| a.is_ipv4()).collect();
+        assert!(!v4.is_empty(), "{:?}", n.addrs);
+        assert!(v4.iter().all(|a| !a.ip().is_loopback()), "{:?}", n.addrs);
+    }
+}
