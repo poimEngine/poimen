@@ -592,6 +592,17 @@ fn a_message_that_did_not_leave_yet_is_not_sent_after_an_interruption() {
     assert_eq!(d.endings(thread), [Ending::Cancelled, Ending::Done]);
     let said = d.text(thread, ItemKind::AgentMessage);
     assert_eq!(said, "Hello secondDone.");
+    // Nor when the agent gets ready with nothing else to do.
+    fs::remove_file(d.root.join("start")).unwrap();
+    let (alone, turn) = (d.thread(), Uuid::now_v7());
+    d.send_as(alone, turn, Some("slow_start"), "early");
+    assert_eq!(d.interrupt(alone, turn), "cancelled");
+    d.step("start");
+    thread::sleep(Duration::from_millis(500));
+    assert_eq!(d.send(alone, "slow_start", "third"), "working");
+    until("no third turn", || d.endings(alone).len() == 2);
+    let said = d.text(alone, ItemKind::AgentMessage);
+    assert_eq!(said, "Hello thirdDone.");
     // Closing it while it starts also works.
     let other = d.thread();
     fs::remove_file(d.root.join("start")).unwrap();
@@ -600,7 +611,7 @@ fn a_message_that_did_not_leave_yet_is_not_sent_after_an_interruption() {
     until("not closed", || {
         d.endings(other) == [Ending::Cancelled] && !d.info(other).agent
     });
-    assert_eq!(Daemon::agents("slow_start"), 1);
+    assert_eq!(Daemon::agents("slow_start"), 2);
 }
 
 #[test]

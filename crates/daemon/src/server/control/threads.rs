@@ -27,8 +27,9 @@ pub(in crate::server) fn threads_quota(uid: u32) -> u64 {
 
 /// Without the lock of the store.
 fn info(shared: &Shared, record: ThreadRecord) -> ThreadInfo {
+    let live = conversation::steering(shared, record.resource.uid);
     ThreadInfo {
-        steering: conversation::steering(shared, record.resource.uid),
+        steering: live.unwrap_or_default(),
         thread: record.resource.uid,
         workspace: record.resource.workspace,
         title: record.title,
@@ -41,7 +42,7 @@ fn info(shared: &Shared, record: ThreadRecord) -> ThreadInfo {
         vendor: record.vendor,
         queued: record.queued,
         paused: record.paused,
-        agent: record.agent,
+        agent: record.agent || live.is_some(),
     }
 }
 

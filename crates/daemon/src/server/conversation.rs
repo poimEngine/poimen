@@ -274,10 +274,11 @@ pub(super) fn steer(
     Ok(sent)
 }
 
-/// Whether the agent of a thread takes corrections, once it is ready.
-pub(super) fn steering(shared: &Shared, thread: Uuid) -> bool {
+/// Whether the agent of a thread takes corrections, once it is ready. `None`
+/// without an agent. One that is starting counts, before the store knows it.
+pub(super) fn steering(shared: &Shared, thread: Uuid) -> Option<bool> {
     let live = lock(&shared.conversations);
-    live.get(&thread).is_some_and(|t| lock(t).acp.steering())
+    live.get(&thread).map(|t| lock(t).acp.steering())
 }
 
 /// Stop the agent of a thread. It is gone when the thread has no `agent`.
