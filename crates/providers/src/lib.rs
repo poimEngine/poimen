@@ -22,6 +22,8 @@ pub enum Capability {
 pub enum Adapter {
     Simulator,
     Claude,
+    /// Speaks the Agent Client Protocol on pipes. It has no terminal.
+    Acp,
     Generic,
 }
 
@@ -31,6 +33,8 @@ impl Adapter {
         use Capability::*;
         match self {
             Self::Generic => &[Launch, Cancel],
+            // What every agent of ACP version 1 has. The rest is never assumed.
+            Self::Acp => &[Launch, Cancel, StructuredOutput],
             Self::Claude | Self::Simulator => &[Launch, Cancel, Instructions],
         }
     }
@@ -49,7 +53,7 @@ impl Adapter {
                 args.extend(["--append-system-prompt-file".into(), instructions.into()])
             }
             Self::Simulator => args.extend(["--instructions".into(), instructions.into()]),
-            Self::Generic => {}
+            Self::Generic | Self::Acp => {}
         }
         Launch { program, args }
     }
@@ -125,7 +129,12 @@ mod tests {
     #[test]
     fn preflight_and_direct_argv() {
         let path = "/private/with spaces/guide.md";
-        for adapter in [Adapter::Claude, Adapter::Simulator, Adapter::Generic] {
+        for adapter in [
+            Adapter::Claude,
+            Adapter::Simulator,
+            Adapter::Acp,
+            Adapter::Generic,
+        ] {
             assert_eq!(adapter.require(&[Capability::Mcp]), Err(Capability::Mcp));
             let launch = adapter.launch("/bin/my tool".into(), vec!["a b".into()], path);
             assert_eq!(launch.program, "/bin/my tool");

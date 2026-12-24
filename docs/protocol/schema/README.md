@@ -66,7 +66,7 @@ Phases are `idle` and `working` for a thread, and `working`, `done`, `failed` an
 
 **Access.** Only the operator can use these methods, even when the workspace no longer exists. A managed panel and a remote peer do not see conversations, nor in `list_resources` or `watch`.
 
-These methods do not start turns yet: no agent writes to a thread until its adapter exists.
+These methods do not start turns yet. The daemon can already run an agent for a thread, as the [provider contract](../../providers/contract.md) says, but no method asks for it. If the daemon restarts during a turn, the turn fails and its agent is stopped.
 
 ## Git reads
 

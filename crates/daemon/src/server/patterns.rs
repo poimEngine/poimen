@@ -337,15 +337,7 @@ fn launch(
         worktree: created_worktree,
     }) = prepare(shared, job, run, flow, attempt, item, &catalog)
     else {
-        let mut reg = lock(&shared.registry);
-        if let Some(entry) = reg.sessions.get_mut(&reservation.id) {
-            let _ = entry
-                .session
-                .apply(poimen_domain::session::Event::StartFailed);
-        }
-        reg.topology.close_pane(reservation.ctx.pane);
-        shared.identity_ready.notify_all();
-        let _ = lock(&shared.store).release(attempt, Some("pattern preparation failed"));
+        reservation.abandon(shared, "pattern preparation failed");
         return Err(ErrorCode::InvalidState);
     };
     // Only the journal decides what happened on an ambiguous reply, but a
@@ -359,6 +351,7 @@ fn launch(
         &prepared.env,
         Some(&scope),
         true,
+        false,
     ) {
         ResponseBody::Created { .. }
         | ResponseBody::Error {

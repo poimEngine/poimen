@@ -81,3 +81,18 @@ fn the_quota_of_conversations_is_the_users_and_has_limits() {
         assert!(read(&format!("[threads]\n{wrong}")).is_err(), "{wrong}");
     }
 }
+
+#[test]
+fn a_vendor_that_speaks_acp_names_its_permission_mode() {
+    let read = |text: &str| Config::parse(&format!("schema_version=1\n{text}"), "user");
+    let config = read("[vendors.talker]\ncommand='agent'\nacp_mode='ask'").unwrap();
+    assert_eq!(config.vendors["talker"].acp_mode.as_deref(), Some("ask"));
+    assert_eq!(config.vendors["claude"].acp_mode, None);
+    for wrong in ["''", "'a\\nb'", "true"] {
+        let wrong = wrong.replace('\'', "\"");
+        assert!(
+            read(&format!("[vendors.talker]\nacp_mode={wrong}")).is_err(),
+            "{wrong}"
+        );
+    }
+}

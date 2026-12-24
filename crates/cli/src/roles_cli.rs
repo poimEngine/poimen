@@ -134,6 +134,7 @@ pub fn run_vendor(args: &[String]) -> Result<(), CliError> {
                 "command": v.command,
                 "default_model": v.default_model,
                 "skills_mode": v.skills_mode.as_str(),
+                "acp_mode": v.acp_mode,
                 "disabled": v.disabled,
                 "available": available,
                 "adapter": v.adapter(),

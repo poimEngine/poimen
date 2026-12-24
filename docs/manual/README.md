@@ -718,6 +718,7 @@ poimen agent cancel-wait <WAIT_ID> --reason "Cancelado por el coordinador"
 Poimen incluye de serie **4 proveedores**, **8 roles**, **3 patrones multi-rol** y **17 skills** integrados y configurables en TOML (`config.toml` / `.poimen/config.toml`) y Lua (`~/.config/poimen/init.lua`):
 
 - `simulator` viene dentro del binario. `claude`, `codex` y `gemini` (`agy`) usan programas externos. Consulta [cómo se entregan las instrucciones](agentes.md). Puedes declarar vendors propios en `[vendors.<nombre>]` **solo en ámbito de usuario** (el archivo de proyecto `.poimen/config.toml` rechaza `[vendors]` por seguridad).
+- `acp_mode` marca un vendor que habla ACP (Agent Client Protocol) en lugar de usar un terminal, y dice qué modo de permisos debe confirmar antes de recibir un mensaje. Por ahora solo se valida: ningún comando inicia estas conversaciones, y `poimen spawn` rechaza ese vendor. Usa un nombre propio para no perder el `claude` o `codex` de terminal.
 - **Roles integrados (8):**
   - `brain` (`claude`, `resource_role = "lead"`, `permission_ceiling = "full"`, `can_spawn = true`, skills: `plan-tasks`, `poimen-orchestrate`, `poimen-bus`)
   - `coder` (`codex`, `worktree = true`, `resource_role = "active"`, `permission_ceiling = "edit"`, skills: `implement-task`, `write-tests`, `conventional-commits`)
@@ -834,6 +835,7 @@ chmod 600 ~/.config/poimen/config.toml ~/.config/poimen/init.lua 2>/dev/null || 
 
 | Fecha | Issues / PRs | Cambios reflejados en este manual |
 |---|---|---|
+| 2026-12-24 | Issue #324 (agentes por ACP, base) | Nueva clave `acp_mode` en `[vendors.<nombre>]`, para agentes que hablan ACP. El daemon ya puede arrancarlos y guardar su conversación, pero todavía no hay comandos ni pantalla para usarlos. |
 | 2026-12-24 | Issue #323 (conversaciones, base) | Nueva clave `[threads] quota_mib`: espacio máximo para las conversaciones con agentes (256 MiB). El daemon ya puede guardarlas y borrarlas, pero todavía no hay comandos ni pantalla para usarlas. |
 | 2026-12-23 | Issue #344 (pull requests, segunda parte) | Nuevo `poimen pr create`: enseña qué se va a publicar, pide confirmación, sube la rama y crea el pull request en GitHub. Un agente puede proponerlo, pero no publicarlo. |
 | 2026-12-23 | Issue #344 (pull requests, primera parte) | Nuevo `poimen pr show`, `propose` y `link`: revisar qué publicaría un pull request, sugerir su texto y vincular issues o pull requests a la rama. |

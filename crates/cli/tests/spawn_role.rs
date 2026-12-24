@@ -309,6 +309,23 @@ exec sleep 20
             "{err:?}"
         );
     }
+    // An agent that speaks ACP has no terminal, and offers only what ACP assures.
+    let user = fs::read_to_string(&config).unwrap();
+    for (needs, reason) in [
+        ("structured_output", "speaks ACP"),
+        ("resume", "missing_capability"),
+    ] {
+        let text = user.replace("[\"instructions\"]", &format!("[\"{needs}\"]"))
+            + "[vendors.talker]\ncommand = \"codex\"\nacp_mode = \"ask\"\n";
+        fs::write(&config, text).unwrap();
+        let err = run(&["spawn", "coder", "--vendor", "talker"]);
+        assert!(!err.status.success());
+        assert!(
+            String::from_utf8_lossy(&err.stderr).contains(reason),
+            "{err:?}"
+        );
+    }
+    fs::write(&config, user).unwrap();
     assert!(!runtime.join("skills").exists());
     let target = root.join("target");
     fs::DirBuilder::new()

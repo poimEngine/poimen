@@ -6,6 +6,7 @@ mod mcp;
 use crate::store::coordination::Scope;
 use poimen_protocol::coordination::{COORDINATION, EVIDENCE};
 mod control;
+mod conversation;
 mod page;
 mod patterns;
 mod pressure;
@@ -22,6 +23,7 @@ use crate::store::attempts::Process;
 use crate::store::{AckResult, RegisterAgentError, RequestOutcome, Store, from_kind_info};
 use crate::topology_state::{PersistedTopology, save_persisted_topology};
 use crate::transport::{OwnedSocket, session_dir};
+pub use conversation::Conversations;
 use poimen_domain::access::{ActorId, GrantId};
 use poimen_domain::bus::{
     MessageId, WaitId, validate_message_scope, validate_payload, validate_request_id,
@@ -115,6 +117,8 @@ struct Shared {
     governor: Arc<dyn ResourceGovernor>,
     /// Bytes that conversations can take. Read once, when the daemon starts.
     threads_quota: u64,
+    /// The agents that serve a conversation now, by its UID.
+    conversations: Mutex<conversation::Live>,
     /// The network helper, when the link is on: peer-access changes and `mesh` requests reach it.
     netd: std::sync::OnceLock<Arc<crate::netd_client::Netd>>,
 }
@@ -134,7 +138,7 @@ pub fn serve_until_with_governor(
     shutdown: Arc<AtomicBool>,
     governor: Box<dyn ResourceGovernor>,
 ) -> io::Result<()> {
-    serve_inner(cfg, shutdown, governor, None)
+    serve_inner(cfg, shutdown, governor, None, |_| {})
 }
 
 /// Like [`serve_until_with_governor`], and starts the network helper when `net` is given. The
@@ -146,7 +150,20 @@ pub fn serve_until_with_net(
     governor: Box<dyn ResourceGovernor>,
     net: Option<crate::netd_client::NetSettings>,
 ) -> io::Result<()> {
-    serve_inner(cfg, shutdown, governor, net)
+    serve_inner(cfg, shutdown, governor, net, |_| {})
+}
+
+/// Serve, and hand over the way to start turns. No request starts one yet.
+#[doc(hidden)]
+pub fn serve_with_conversations(
+    cfg: Config,
+    shutdown: Arc<AtomicBool>,
+    ready: impl FnOnce(Conversations),
+) -> io::Result<()> {
+    let governor = Box::<CommunityGovernor>::default();
+    serve_inner(cfg, shutdown, governor, None, |shared| {
+        ready(Conversations::new(shared))
+    })
 }
 
 fn serve_inner(
@@ -154,6 +171,7 @@ fn serve_inner(
     shutdown: Arc<AtomicBool>,
     governor: Box<dyn ResourceGovernor>,
     net: Option<crate::netd_client::NetSettings>,
+    ready: impl FnOnce(&Arc<Shared>),
 ) -> io::Result<()> {
     let owned = OwnedSocket::bind(&cfg.runtime_dir, cfg.owner_uid)?;
     let store = Store::open(&cfg.runtime_dir)?;
@@ -208,6 +226,7 @@ fn serve_inner(
         patterns,
         key: Arc::clone(&owned.key),
         threads_quota: control::threads_quota(cfg.owner_uid),
+        conversations: Mutex::default(),
         cfg,
         identity_ready: Condvar::new(),
         result_ready: Condvar::new(),
@@ -231,6 +250,8 @@ fn serve_inner(
 
     recovery::start(Arc::downgrade(&shared))?;
     patterns::start(Arc::downgrade(&shared), wake)?;
+    conversation::recover(&shared)?;
+    ready(&shared);
     // The network helper, stopped when this function returns however it returns.
     let _net = net.and_then(|mut settings| start_net(&shared, &mut settings));
     let mut next_reap = std::time::Instant::now();
@@ -745,7 +766,9 @@ fn handle_create(
         Ok(launch) => launch,
         Err((code, message)) => return err(code, message),
     };
-    start_reserved(shared, launch, program, args, cwd, extra_env, scope, false)
+    start_reserved(
+        shared, launch, program, args, cwd, extra_env, scope, false, false,
+    )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -758,6 +781,8 @@ fn start_reserved(
     extra_env: &BTreeMap<String, String>,
     scope: Option<&Scope>,
     managed: bool,
+    // On pipes, without a terminal.
+    frames: bool,
 ) -> ResponseBody {
     let capacity::Launch { uid, id, dir, ctx } = launch;
     if let Some(scope) = scope {
@@ -799,6 +824,7 @@ fn start_reserved(
         args,
         cwd,
         extra_env,
+        frames,
     );
     let mut reg = lock(&shared.registry);
     let Some(entry) = reg.sessions.get_mut(&id) else {
