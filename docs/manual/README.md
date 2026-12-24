@@ -246,7 +246,7 @@ poimen.setup({
 ```
 ### Plugins locales (`poimen plugin`)
 
-El daemon ejecuta los plugins que apruebes con `poimen plugin`. Cada plugin va en `~/.config/poimen/plugins/<id>/`, con `plugin.toml` y `main.lua`. El formato completo está en [plugins.md](../configuration/plugins.md).
+El daemon ejecuta los plugins que apruebes con `poimen plugin`. Cada plugin va en `~/.config/poimen/plugins/<id>/`, con `plugin.toml` y `main.lua`. El formato completo está en [plugins.md](../configuration/plugins.md). La [guía de la Wiki](https://github.com/poimEngine/poimen/wiki/Plugins) instala el ejemplo `aviso` paso a paso y explica cómo quitarlo. Está comprobado en Linux x86-64; en macOS, todavía no.
 
 ```bash
 poimen plugin check aviso      # valida los archivos sin ejecutarlos
@@ -1007,3 +1007,4 @@ La salida estándar contiene un informe JSON. `queue_ms` mide la espera, `worker
 | 2026-12-24 | Issue #178 (P44, tercera parte: `:plugins`) | La TUI lista los plugins con `:plugins`, permite aprobarlos, recargarlos y pararlos con el teclado, y muestra sus avisos en la línea de estado. |
 | 2026-12-24 | Sidebar con terminales de otros equipos | La sidebar de la TUI muestra los equipos `online` de tu red y los terminales que cada uno te deja abrir (`[RO]` mirar, `[RW]` escribir). Enter o clic pliega el equipo o abre el terminal en el modal remoto. Se refresca cada 5 s en segundo plano y se oculta al filtrar. |
 | 2026-12-24 | Línea de estado del terminal remoto y `m` en Hosts | El modal del terminal de otro equipo muestra abajo `@ID | ruta y latencia | WATCH o WRITE | Ctrl-\ leaves`. En Hosts, `m` oculta o muestra los equipos en la sidebar (oculto, no se pregunta a ninguno). |
+| 2026-12-24 | Issue #179 (P45, plugins comprobados en Linux) | Guía del ejemplo `aviso` en la Wiki: instalar, activar, cambiar, recuperarse de un fallo y quitarlo. Con un plugin activo, el daemon ya no hace que cada terminal mida su memoria cada segundo: con seis terminales en reposo eso gastaba cerca de un 3 % de un núcleo. Falta comprobar macOS. |
