@@ -62,7 +62,7 @@ pub(crate) const SCHEMA: &str = "
     CREATE TABLE IF NOT EXISTS thread_messages (
         uid TEXT PRIMARY KEY, thread_uid TEXT NOT NULL REFERENCES threads(uid) ON DELETE CASCADE,
         place INTEGER NOT NULL, digest TEXT NOT NULL, version INTEGER NOT NULL, text TEXT,
-        state TEXT NOT NULL CHECK(state IN ('queued','started','removed'))
+        state TEXT NOT NULL CHECK(state IN ('queued','started','removed','steered'))
     ) STRICT;
     CREATE UNIQUE INDEX IF NOT EXISTS thread_message_place ON thread_messages(thread_uid,place);
 ";
