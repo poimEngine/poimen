@@ -12,6 +12,9 @@ use std::sync::mpsc;
 /// The rows the sidebar adds below the local tree.
 pub fn rows(tree: &RemoteTree) -> Vec<TreeRow> {
     let mut out = Vec::new();
+    if tree.hidden {
+        return out;
+    }
     for m in &tree.machines {
         let collapsed = tree.collapsed.contains(&m.id);
         out.push(TreeRow::Machine {

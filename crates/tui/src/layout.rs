@@ -64,6 +64,8 @@ pub struct MachineOverlayRow {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct RemoteView {
     pub title: String,
+    /// The machine as it was named (an id or the start of one); the status line finds its route.
+    pub machine: String,
     pub screen: Option<ScreenSnapshot>,
     /// Shown instead of the screen while connecting, and under it once the stream has ended.
     pub note: String,
@@ -92,6 +94,8 @@ pub struct RemoteMachine {
 /// The sidebar's remote part: machines in the order the fleet lists them, and which are folded.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct RemoteTree {
+    /// Off: no machine is asked and none is shown (the Hosts modal's `m`).
+    pub hidden: bool,
     pub machines: Vec<RemoteMachine>,
     pub collapsed: BTreeSet<String>,
 }
@@ -226,6 +230,7 @@ const HELP_ROWS: &[&str] = &[
     "  Space r s/n/l  Roles | Space s n/a/l Skills | Space g d Diff | Space l Tasks",
     "  Space m        Hosts (:hosts): WireGuard machines + the poimen network",
     "  In Hosts       a then y approve the first machine waiting to join | d deny it",
+    "  In Hosts       m  show or hide other machines in the sidebar",
     "  :remote ID SESSION [write]   Terminal on another machine (ID: start of its id; Ctrl-\\ leaves)",
     "  Space p        Multi-Role Patterns (:patterns / :pattern run <name> [task])",
     "  :work [workspace] | :work submit FILE REV GOAL  Follow runs and answer",
@@ -1724,12 +1729,14 @@ fn screen_lines(snap: &ScreenSnapshot, height: usize, ascii: bool) -> Vec<Line<'
 /// while connecting or after it ended.
 fn render_remote_body(frame: &mut Frame<'_>, inner: Rect, state: &ViewState, ascii: bool) {
     let remote = &state.remote;
+    // Two lines at the bottom: the note (why it ended, when it did) and the status line.
+    let status_h = u16::from(inner.height >= 4);
     let note_h = u16::from(!remote.note.is_empty());
     let body = Rect::new(
         inner.x,
         inner.y,
         inner.width,
-        inner.height.saturating_sub(note_h),
+        inner.height.saturating_sub(note_h + status_h),
     );
     match &remote.screen {
         Some(snap) => {
@@ -1756,6 +1763,52 @@ fn render_remote_body(frame: &mut Frame<'_>, inner: Rect, state: &ViewState, asc
             Rect::new(inner.x, inner.y + body.height, inner.width, 1),
         );
     }
+    if status_h == 1 {
+        let text = remote_status(state);
+        frame.render_widget(
+            Paragraph::new(Line::from(Span::styled(
+                truncate_chars(&text, inner.width as usize),
+                Style::default().add_modifier(Modifier::DIM),
+            ))),
+            Rect::new(inner.x, inner.y + inner.height - 1, inner.width, 1),
+        );
+    }
+}
+
+/// The status line under a remote terminal: which machine, how it is reached, whether this
+/// side may type, and how to leave. ASCII only, so it reads the same everywhere.
+pub fn remote_status(state: &ViewState) -> String {
+    let r = &state.remote;
+    let found = (r.machine.len() >= 4)
+        .then(|| {
+            state
+                .remote_tree
+                .machines
+                .iter()
+                .find(|m| m.id.starts_with(&r.machine))
+        })
+        .flatten();
+    let name: String = found
+        .map_or(r.machine.as_str(), |m| m.id.as_str())
+        .chars()
+        .take(12)
+        .collect();
+    let route = match found {
+        Some(m) => match (&m.via, m.rtt_ms) {
+            (Some(v), Some(ms)) => format!("{v} {ms}ms"),
+            (Some(v), None) => v.clone(),
+            _ => "route unknown".into(),
+        },
+        None => "route unknown".into(),
+    };
+    let mode = if r.screen.is_none() {
+        "connecting"
+    } else if r.writable {
+        "WRITE"
+    } else {
+        "WATCH"
+    };
+    format!(" @{name} | {route} | {mode} | Ctrl-\\ leaves")
 }
 
 fn vt_style(fg: ScreenColor, bg: ScreenColor, flags: u8) -> Style {
@@ -1804,11 +1857,11 @@ fn map_color(c: ScreenColor) -> Option<Color> {
 }
 
 /// The columns and rows a remote terminal gets inside the modal for a window of this size: what
-/// `render_modal_overlay` leaves after its borders and the note line.
+/// `render_modal_overlay` leaves after its borders, the note line and the status line.
 pub fn remote_fit(width: u16, height: u16) -> (u16, u16) {
     let modal_w = width.saturating_sub(4).clamp(40, 112).min(width);
     let modal_h = height.saturating_sub(4).clamp(14, 30).min(height);
-    (modal_w.saturating_sub(2), modal_h.saturating_sub(3))
+    (modal_w.saturating_sub(2), modal_h.saturating_sub(4))
 }
 
 fn render_modal_overlay(
@@ -2514,6 +2567,14 @@ fn render_fleet(lines: &mut Vec<Line<'static>>, area: Rect, state: &ViewState) {
     lines.push(Line::from(Span::styled(
         " NETWORK (poimen mesh)".to_string(),
         Style::default().add_modifier(Modifier::BOLD),
+    )));
+    lines.push(Line::from(format!(
+        " m: other machines in the sidebar are {}",
+        if state.remote_tree.hidden {
+            "OFF"
+        } else {
+            "ON"
+        }
     )));
     if let Some(note) = &state.fleet.note {
         lines.push(Line::from(format!(

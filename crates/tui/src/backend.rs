@@ -655,6 +655,7 @@ fn begin_remote(
         Ok((title, rx)) => {
             state.remote = crate::layout::RemoteView {
                 title,
+                machine: machine.to_string(),
                 screen: None,
                 note: "connecting...".into(),
                 writable: false,
@@ -724,6 +725,12 @@ impl RemotePoller {
         }
         if !state.sidebar_open || self.last.is_some_and(|t| t.elapsed() < Self::EVERY) {
             return changed;
+        }
+        if state.remote_tree.hidden {
+            // Nothing is asked while the machines are hidden; what was known is dropped.
+            let had = !state.remote_tree.machines.is_empty();
+            state.remote_tree.machines.clear();
+            return changed || had;
         }
         self.last = Some(Instant::now());
         let fleet = load_fleet(daemon);
@@ -1689,6 +1696,20 @@ pub fn run_tui(runtime_dir: &Path, poimen_exe: &Path, ascii_only: bool) -> Resul
                                     );
                                     router.focus = FocusMode::Pty;
                                 }
+                                None
+                            }
+                            KeyCode::Char('m') if state.overlay == OverlayMode::Machines => {
+                                state.remote_tree.hidden = !state.remote_tree.hidden;
+                                // Looking again right away when they come back.
+                                remote_poller.last = None;
+                                state.status_message = Some(
+                                    if state.remote_tree.hidden {
+                                        "other machines hidden from the sidebar"
+                                    } else {
+                                        "other machines shown in the sidebar"
+                                    }
+                                    .into(),
+                                );
                                 None
                             }
                             KeyCode::Char('a') if state.overlay == OverlayMode::Machines => {
