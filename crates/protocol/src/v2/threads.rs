@@ -16,7 +16,7 @@ pub struct ThreadInfo {
     pub title: String,
     pub cwd: GitPath,
     pub created_at_ms: i64,
-    /// `idle` or `working`.
+    /// `idle`, `working` or `cancel_pending`.
     pub phase: String,
     /// Why it is in that phase: how its last turn ended, for example.
     pub reason: String,
@@ -24,6 +24,61 @@ pub struct ThreadInfo {
     pub last: u64,
     /// What it takes from the quota.
     pub bytes: u64,
+    /// Who answers. The first message chooses it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vendor: Option<String>,
+    /// Messages that wait for their turn.
+    #[serde(default)]
+    pub queued: u32,
+    /// They wait until someone resumes the queue.
+    #[serde(default)]
+    pub paused: bool,
+    /// An agent process is open. The thread cannot be deleted until it closes.
+    #[serde(default)]
+    pub agent: bool,
+}
+
+/// Longest message, as JSON.
+pub const MAX_MESSAGE: usize = 60 * 1024;
+
+/// Where a message is now.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct SentMessage {
+    pub thread: Uuid,
+    /// Its `request_id`, and the UID of its turn once it starts.
+    pub message: Uuid,
+    /// `queued`, `removed`, or the phase of its turn: `working`,
+    /// `cancel_pending`, `done`, `failed` or `cancelled`.
+    pub state: String,
+    /// Changes with each edit. Pass it to edit the message.
+    pub version: u64,
+    /// How many messages of the queue go before it.
+    pub ahead: u32,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct QueuedMessage {
+    pub message: Uuid,
+    /// The daemon gives each message of a thread the next place. It never changes.
+    pub place: u64,
+    pub version: u64,
+    pub text: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct ThreadQueue {
+    pub thread: Uuid,
+    /// Changes whenever the queue does.
+    pub version: u64,
+    pub paused: bool,
+    /// In the order in which they will be sent.
+    pub messages: Vec<QueuedMessage>,
+    /// There are more: pass it as `after`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next: Option<u64>,
 }
 
 /// What all the conversations of this user take together.

@@ -5,6 +5,7 @@ use poimen_domain::{
     thread::{AgentEvent, Ending, ItemKind, MAX_TOOL_RESULT, ThreadChange, ThreadEvent},
     topology::MachineId,
 };
+use poimen_protocol::v2::threads::SentMessage;
 use rusqlite::Connection;
 use std::{fs, path::Path, path::PathBuf};
 use uuid::Uuid;
@@ -58,9 +59,33 @@ fn working(store: &mut Store, n: u64) -> (Uuid, Uuid) {
         .open_thread_attempt(thread, SessionId::new(n))
         .unwrap();
     store
-        .begin_turn(&me(), thread, Uuid::now_v7(), "hello", QUOTA)
+        .send_to_thread(
+            &me(),
+            thread,
+            Uuid::now_v7(),
+            "hello",
+            Some("fake"),
+            true,
+            QUOTA,
+        )
         .unwrap();
     (thread, attempt)
+}
+fn send(
+    store: &mut Store,
+    thread: Uuid,
+    uid: Uuid,
+    text: &str,
+) -> Result<(SentMessage, bool), ThreadError> {
+    store.send_to_thread(&me(), thread, uid, text, None, true, QUOTA)
+}
+fn waiting(store: &Store, thread: Uuid) -> Vec<String> {
+    let queue = store.thread_queue(thread, 0).unwrap().messages.into_iter();
+    queue.map(|m| m.text).collect()
+}
+fn finish(store: &mut Store, attempt: Uuid, seq: u64, ending: Ending) {
+    let end = vec![AgentEvent::EndTurn(ending)];
+    store.apply_agent_frame(&me(), attempt, seq, end).unwrap();
 }
 fn open(item: &str, kind: ItemKind) -> AgentEvent {
     AgentEvent::Open {
@@ -221,8 +246,9 @@ fn a_thread_has_one_active_turn_and_one_live_process() {
     let dir = Fixture::new();
     let mut store = dir.open();
     let (thread, attempt) = working(&mut store, 1);
-    let again = store.begin_turn(&me(), thread, Uuid::now_v7(), "again", QUOTA);
-    assert!(matches!(again, Err(ThreadError::Conflict)));
+    assert!(!send(&mut store, thread, Uuid::now_v7(), "again").unwrap().1);
+    let waiting = store.thread(thread).unwrap();
+    assert_eq!((waiting.queued, waiting.paused), (1, false));
     let second = store.open_thread_attempt(thread, SessionId::new(2));
     assert!(matches!(second, Err(ThreadError::Conflict)));
     assert_eq!(
@@ -241,7 +267,15 @@ fn a_thread_has_one_active_turn_and_one_live_process() {
         .unwrap();
     assert_eq!(store.thread_attempt(next).unwrap().processed, 0);
     store
-        .begin_turn(&me(), thread, Uuid::now_v7(), "again", QUOTA)
+        .send_to_thread(
+            &me(),
+            thread,
+            Uuid::now_v7(),
+            "again",
+            Some("fake"),
+            true,
+            QUOTA,
+        )
         .unwrap();
 }
 
@@ -264,7 +298,17 @@ fn a_full_quota_stops_new_turns_but_not_the_current_one() {
 
     let mut store = dir.open();
     let other = self::thread(&mut store, "other");
-    let turn = |s: &mut Store| s.begin_turn(&me(), other, Uuid::now_v7(), "hi", quota);
+    let turn = |s: &mut Store| {
+        s.send_to_thread(
+            &me(),
+            other,
+            Uuid::now_v7(),
+            "hi",
+            Some("fake"),
+            true,
+            quota,
+        )
+    };
     assert!(matches!(turn(&mut store), Err(ThreadError::QuotaExceeded)));
     assert!(said(&all(&store, thread, 0), "m1").ends_with("the end"));
     store.delete_thread(&me(), thread).unwrap();
@@ -461,12 +505,155 @@ fn a_database_from_before_threads_gets_them_and_keeps_its_rows() {
     drop(store);
     dir.db()
         .execute_batch(
-            "DROP TABLE thread_events; DROP TABLE thread_items; DROP TABLE thread_attempts;
-             DROP TABLE threads; DROP INDEX one_active_turn;",
+            "DROP TABLE thread_messages; DROP TABLE thread_queues;
+             DROP TABLE thread_events; DROP TABLE thread_items; DROP TABLE thread_attempts;
+             DROP TABLE threads; DROP INDEX one_unfinished_turn;",
+        )
+        .unwrap();
+    // The index of the first version, which knew one phase less.
+    dir.db()
+        .execute_batch(
+            "CREATE UNIQUE INDEX one_active_turn ON resources(target)
+             WHERE kind='Turn' AND phase='working'
+             AND json_extract(spec,'$.poimen_thread')='v1';",
         )
         .unwrap();
     let mut store = dir.open();
+    let old_index = "SELECT count(*) FROM sqlite_master WHERE name='one_active_turn'";
+    let left: u32 = dir.db().query_row(old_index, [], |r| r.get(0)).unwrap();
+    assert_eq!(left, 0);
     assert_eq!(store.resource(old.uid).unwrap(), old);
     let (thread, _) = working(&mut store, 1);
     assert_eq!(said(&all(&store, thread, 0), "user"), "hello");
+}
+
+#[test]
+fn a_queue_is_edited_only_by_who_saw_it_and_survives_a_restart() {
+    let dir = Fixture::new();
+    let mut store = dir.open();
+    let (thread, attempt) = working(&mut store, 1);
+    let ids = [(); 4].map(|_| Uuid::now_v7());
+    for (n, uid) in ids.into_iter().enumerate() {
+        let (sent, now) = send(&mut store, thread, uid, &format!("SECRET{n}")).unwrap();
+        assert_eq!((&*sent.state, sent.ahead, now), ("queued", n as u32, false));
+    }
+    let edit =
+        |s: &mut Store, version, text| s.edit_message(&me(), thread, ids[1], version, text, QUOTA);
+    assert_eq!(edit(&mut store, 1, "SECRETnew").unwrap().version, 2);
+    // The reply was lost, and then another client comes late.
+    assert_eq!(edit(&mut store, 1, "SECRETnew").unwrap().version, 2);
+    let late = edit(&mut store, 1, "SECREThidden");
+    assert!(matches!(late, Err(ThreadError::Conflict)));
+    // The original order is still the same one.
+    assert!(!send(&mut store, thread, ids[1], "SECRET1").unwrap().1);
+    let seen = store.thread_queue(thread, 0).unwrap().version;
+    for _ in 0..2 {
+        let removed = store.remove_message(&me(), thread, ids[0]).unwrap();
+        assert_eq!(removed.state, "removed");
+    }
+    assert_eq!(
+        send(&mut store, thread, ids[0], "SECRET0").unwrap().0.state,
+        "removed"
+    );
+    let clear = store.clear_queue(&me(), thread, seen);
+    assert!(matches!(clear, Err(ThreadError::Conflict)));
+    drop(store);
+
+    let mut store = dir.open();
+    assert_eq!(waiting(&store, thread), ["SECRETnew", "SECRET2", "SECRET3"]);
+    finish(&mut store, attempt, 1, Ending::Done);
+    let next = store.next_message(&me(), thread, QUOTA).unwrap();
+    assert_eq!(next.as_deref(), Some("SECRETnew"));
+    assert!(store.next_message(&me(), thread, QUOTA).unwrap().is_none());
+    let started = store.remove_message(&me(), thread, ids[1]);
+    assert!(matches!(started, Err(ThreadError::Conflict)));
+    assert!(matches!(
+        edit(&mut store, 2, "x"),
+        Err(ThreadError::Conflict)
+    ));
+    let seen = store.thread_queue(thread, 0).unwrap().version;
+    store.clear_queue(&me(), thread, seen).unwrap();
+    store.clear_queue(&me(), thread, seen).unwrap();
+    assert!(waiting(&store, thread).is_empty());
+    // Only the text of the turns still counts, and none of it is a resource.
+    let bytes = store.thread(thread).unwrap().bytes;
+    let count = |sql: &str| -> u64 { dir.db().query_row(sql, [], |r| r.get(0)).unwrap() };
+    let kept = "SELECT sum(length(CAST(change AS BLOB))+160) FROM thread_events";
+    assert_eq!(bytes, count(kept));
+    assert_eq!(
+        count("SELECT count(*) FROM event_log WHERE instr(body,'SECRET')>0"),
+        0
+    );
+    finish(&mut store, attempt, 2, Ending::Done);
+    store.interrupt_thread(&me(), thread, vec![]).unwrap();
+    store.delete_thread(&me(), thread).unwrap();
+    assert!(!dir.holds("SECRET"));
+}
+
+#[test]
+fn a_paused_queue_waits_for_who_saw_the_pause() {
+    let dir = Fixture::new();
+    let mut store = dir.open();
+    let (thread, attempt) = working(&mut store, 1);
+    let first = store.active_turn(thread).unwrap().unwrap();
+    send(&mut store, thread, Uuid::now_v7(), "a").unwrap();
+    let before = store.thread_queue(thread, 0).unwrap().version;
+    let sent = store.cancel_turn(&me(), thread, first, false).unwrap();
+    assert_eq!(sent.state, "cancel_pending");
+    let info = store.thread(thread).unwrap();
+    assert_eq!(info.resource.status.phase, "cancel_pending");
+    // It had already finished: the user still asked to stop.
+    finish(&mut store, attempt, 1, Ending::Done);
+    let again = store.cancel_turn(&me(), thread, first, false).unwrap();
+    assert_eq!(again.state, "done");
+    assert!(store.next_message(&me(), thread, QUOTA).unwrap().is_none());
+    let queue = store.thread_queue(thread, 0).unwrap();
+    assert!(queue.paused);
+    let resume = |s: &mut Store, version, quota| s.resume_queue(&me(), thread, version, quota);
+    let old = resume(&mut store, before, QUOTA);
+    assert!(matches!(old, Err(ThreadError::Conflict)));
+    let full = resume(&mut store, queue.version, 1);
+    assert!(matches!(full, Err(ThreadError::QuotaExceeded)));
+    resume(&mut store, queue.version, QUOTA).unwrap();
+    resume(&mut store, queue.version, QUOTA).unwrap();
+    // Without space nothing starts, and it does not try again on its own.
+    assert!(store.next_message(&me(), thread, 1).unwrap().is_none());
+    assert!(store.next_message(&me(), thread, QUOTA).unwrap().is_none());
+    // Everything that waits stops at a restart.
+    let version = store.thread_queue(thread, 0).unwrap().version;
+    resume(&mut store, version, QUOTA).unwrap();
+    store.pause_queues(&me()).unwrap();
+    assert!(store.thread(thread).unwrap().paused);
+    // Emptying it is also a way out.
+    let version = store.thread_queue(thread, 0).unwrap().version;
+    store.clear_queue(&me(), thread, version).unwrap();
+    assert!(!store.thread(thread).unwrap().paused);
+}
+
+#[test]
+fn a_full_queue_is_read_in_pages() {
+    let dir = Fixture::new();
+    let mut store = dir.open();
+    let (thread, _) = working(&mut store, 1);
+    let text = "x".repeat(20 * 1024);
+    for _ in 0..50 {
+        send(&mut store, thread, Uuid::now_v7(), &text).unwrap();
+    }
+    let more = send(&mut store, thread, Uuid::now_v7(), "x");
+    assert!(matches!(more, Err(ThreadError::QueueFull)));
+    let (mut after, mut places) = (0, vec![]);
+    loop {
+        let page = store.thread_queue(thread, after).unwrap();
+        assert!(serde_json::to_vec(&page).unwrap().len() < 64 * 1024 - 128);
+        places.extend(page.messages.iter().map(|m| m.place));
+        let Some(next) = page.next else { break };
+        after = next;
+    }
+    assert!(places.len() == 50 && places.is_sorted());
+    // The longest message still fits one page.
+    let other = self::thread(&mut store, "other");
+    let long = "\u{1}".repeat(10 * 1024 - 1);
+    let sent = store.send_to_thread(&me(), other, Uuid::now_v7(), &long, Some("v"), false, QUOTA);
+    assert_eq!(sent.unwrap().0.state, "queued");
+    assert_eq!(waiting(&store, other), [long]);
 }

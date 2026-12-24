@@ -3,17 +3,17 @@
 use super::{Shared, capacity, handle_stop, lock, start_reserved};
 use crate::agent_channel::{AgentChannel, Received};
 use crate::transport::session_dir;
-use poimen_config::VendorSpec;
 use poimen_domain::session::SessionId;
 use poimen_domain::thread::AgentEvent;
 use poimen_domain::topology::MachineId;
-use poimen_protocol::holder::{FrameKind, MAX_INPUT_FRAME_BYTES};
+use poimen_protocol::holder::FrameKind;
+use poimen_protocol::v2::threads::{MAX_MESSAGE, SentMessage};
 use poimen_protocol::{ErrorCode, ResponseBody};
 use poimen_providers::acp::{Acp, Fault, failure};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use std::io;
-use std::sync::{Arc, Mutex, Weak};
+use std::sync::{Arc, Mutex, MutexGuard, Weak};
 use std::thread;
 use std::time::{Duration, Instant};
 use uuid::Uuid;
@@ -24,7 +24,6 @@ const READ_WAIT: Duration = Duration::from_secs(30);
 
 pub(super) type Live = BTreeMap<Uuid, Arc<Mutex<Talk>>>;
 
-#[derive(Clone, PartialEq, Eq)]
 struct Agent {
     program: String,
     args: Vec<String>,
@@ -33,14 +32,17 @@ struct Agent {
 
 /// Locked after `Shared::conversations` and before the store.
 pub(super) struct Talk {
-    agent: Agent,
     acp: Acp,
+    /// Present once there can be a process.
+    session: Option<SessionId>,
     /// Present once the process runs.
     out: Option<AgentChannel>,
     lines: Vec<String>,
     input_seq: u64,
     /// The message of the active turn, until the agent can take it.
     message: Option<String>,
+    /// It takes no more messages. They wait for the next process.
+    closing: bool,
 }
 
 impl Talk {
@@ -60,102 +62,137 @@ impl Talk {
     }
 }
 
-/// Starts turns from inside the daemon process.
-pub struct Conversations(Weak<Shared>);
-
-impl Conversations {
-    pub(super) fn new(shared: &Arc<Shared>) -> Self {
-        Self(Arc::downgrade(shared))
-    }
-
-    /// Accept a turn. How it goes is in the events of the thread.
-    pub fn send(
-        &self,
-        thread: Uuid,
-        turn: Uuid,
-        message: &str,
-        vendor: &VendorSpec,
-    ) -> Result<(), &'static str> {
-        send(
-            &self.0.upgrade().ok_or("internal")?,
-            thread,
-            turn,
-            message,
-            vendor,
-        )
-    }
-
-    /// Ask the agent to stop its turn. `false` when it has no message to stop.
-    pub fn cancel(&self, thread: Uuid) -> bool {
-        let Some(shared) = self.0.upgrade() else {
-            return false;
-        };
-        let talk = lock(&shared.conversations).get(&thread).cloned();
-        let Some(talk) = talk else { return false };
-        let mut talk = lock(&talk);
-        let line = talk.acp.cancel();
-        let asked = line.is_some();
-        talk.lines.extend(line);
-        // Without a process its reader ends the turn.
-        let _ = talk.flush();
-        asked
-    }
-}
-
 fn owner(shared: &Shared) -> MachineId {
     lock(&shared.registry).topology.machine().clone()
 }
 
-fn send(
-    shared: &Arc<Shared>,
-    thread: Uuid,
-    turn: Uuid,
-    message: &str,
-    vendor: &VendorSpec,
-) -> Result<(), &'static str> {
-    let agent = Agent {
+/// Only the user's own files decide what runs.
+fn agent(shared: &Shared, vendor: &str) -> Result<Agent, &'static str> {
+    let config = super::control::user_config(shared.cfg.owner_uid).ok_or("invalid_config")?;
+    let vendor = config.vendors.get(vendor).filter(|v| !v.disabled);
+    let vendor = vendor.ok_or("unknown_vendor")?;
+    Ok(Agent {
         program: vendor.command.clone(),
         args: vendor.args.clone(),
         mode: vendor.acp_mode.clone().ok_or("not_structured")?,
+    })
+}
+
+/// Whether a turn could start now. The agent that is being stopped has to be
+/// gone first, also the one of a previous daemon.
+fn free(shared: &Shared, live: &Live, thread: Uuid) -> Result<bool, &'static str> {
+    if let Some(talk) = live.get(&thread) {
+        return Ok(!lock(talk).closing);
+    }
+    let thread = lock(&shared.store).thread(thread).map_err(|e| e.code())?;
+    Ok(!thread.agent)
+}
+
+pub(super) fn check_text(text: &str) -> Result<(), &'static str> {
+    match serde_json::to_vec(text).map_err(|_| "internal")?.len() {
+        2 => Err("invalid_request"),
+        size if size > MAX_MESSAGE => Err("message_too_large"),
+        _ => Ok(()),
+    }
+}
+
+/// Accept a message once. How its turn goes is in the events of the thread.
+pub(super) fn send(
+    shared: &Arc<Shared>,
+    thread: Uuid,
+    request: Uuid,
+    text: &str,
+    vendor: Option<&str>,
+) -> Result<SentMessage, &'static str> {
+    check_text(text)?;
+    let owner = owner(shared);
+    let chosen = {
+        let store = lock(&shared.store);
+        let old = store.sent_message(thread, request, text);
+        if let Some(old) = old.map_err(|e| e.code())? {
+            return Ok(old);
+        }
+        store.thread(thread).map_err(|e| e.code())?.vendor
     };
-    let size = serde_json::to_vec(message).map_err(|_| "internal")?.len();
-    if size > MAX_INPUT_FRAME_BYTES - 4096 {
-        return Err("message_too_large");
+    let name = vendor.or(chosen.as_deref()).ok_or("vendor_required")?;
+    let agent = agent(shared, name)?;
+    let live = lock(&shared.conversations);
+    let free = free(shared, &live, thread)?;
+    let (sent, started) = lock(&shared.store)
+        .send_to_thread(
+            &owner,
+            thread,
+            request,
+            text,
+            vendor,
+            free,
+            shared.threads_quota,
+        )
+        .map_err(|e| e.code())?;
+    if started {
+        run(shared, live, thread, text.into(), Ok(agent));
+    }
+    shared.control.signal();
+    Ok(sent)
+}
+
+/// Send what waits, if it can go now.
+pub(super) fn next(shared: &Arc<Shared>, thread: Uuid) {
+    let live = lock(&shared.conversations);
+    if free(shared, &live, thread) != Ok(true) {
+        return;
     }
     let owner = owner(shared);
-    let mut live = lock(&shared.conversations);
-    let old = live.get(&thread).cloned();
-    if old.as_ref().is_some_and(|talk| lock(talk).agent != agent) {
-        return Err("conflict");
-    }
     let mut store = lock(&shared.store);
-    // The agent of a previous daemon is still being stopped.
-    let unfinished = store.unfinished_threads().map_err(|e| e.code())?;
-    if old.is_none() && unfinished.iter().any(|(uid, _)| *uid == thread) {
-        return Err("conflict");
-    }
-    let cwd = store.thread(thread).map_err(|e| e.code())?.cwd;
-    let cwd = cwd.to_str().ok_or("invalid_cwd")?.to_owned();
-    store
-        .begin_turn(&owner, thread, turn, message, shared.threads_quota)
-        .map_err(|e| e.code())?;
+    // If it fails, the message stays in the queue.
+    let text = store.next_message(&owner, thread, shared.threads_quota);
+    let vendor = store.thread(thread).ok().and_then(|t| t.vendor);
     drop(store);
+    if let Ok(Some(text)) = text {
+        let agent = agent(shared, &vendor.unwrap_or_default());
+        run(shared, live, thread, text, agent);
+    }
     shared.control.signal();
-    if let Some(talk) = old {
-        let mut talk = lock(&talk);
-        talk.message = Some(message.into());
+}
+
+/// Give the message of a turn that has just started to its agent.
+fn run(
+    shared: &Arc<Shared>,
+    mut live: MutexGuard<'_, Live>,
+    thread: Uuid,
+    message: String,
+    agent: Result<Agent, &'static str>,
+) {
+    if let Some(talk) = live.get(&thread) {
+        let mut talk = lock(talk);
+        talk.message = Some(message);
         // Without a process its reader ends the turn.
         let _ = talk.flush();
-        return Ok(());
+        return;
     }
+    let cwd = lock(&shared.store).thread(thread).map(|t| t.cwd);
+    let cwd = cwd.ok().and_then(|c| c.to_str().map(str::to_owned));
+    let (agent, cwd) = match (agent, cwd) {
+        (Ok(agent), Some(cwd)) => (agent, cwd),
+        (Err(_), _) => {
+            drop(live);
+            let why = "The vendor of this conversation cannot be used. Check your configuration.";
+            return close(shared, thread, None, failure(why));
+        }
+        _ => {
+            drop(live);
+            return close(shared, thread, None, failure(NOT_STARTED));
+        }
+    };
     let (acp, first) = Acp::start(&cwd, &agent.mode);
     let talk = Arc::new(Mutex::new(Talk {
-        agent: agent.clone(),
         acp,
+        session: None,
         out: None,
         lines: vec![first],
         input_seq: 0,
-        message: Some(message.into()),
+        message: Some(message),
+        closing: false,
     }));
     live.insert(thread, talk.clone());
     drop(live);
@@ -163,6 +200,58 @@ fn send(
     let work = move || converse(&weak, thread, &cwd, &agent, &talk);
     if thread::Builder::new().spawn(work).is_err() {
         close(shared, thread, None, failure(NOT_STARTED));
+    }
+}
+
+/// Ask the agent to stop `turn`. Repeating it only tells how it goes.
+pub(super) fn interrupt(
+    shared: &Shared,
+    thread: Uuid,
+    turn: Uuid,
+) -> Result<SentMessage, &'static str> {
+    let owner = owner(shared);
+    let live = lock(&shared.conversations);
+    let mut talk = live.get(&thread).map(|t| lock(t));
+    let mut store = lock(&shared.store);
+    let active = store.active_turn(thread).map_err(|e| e.code())? == Some(turn);
+    let unsent = active && talk.as_ref().is_some_and(|t| t.message.is_some());
+    let sent = store
+        .cancel_turn(&owner, thread, turn, unsent)
+        .map_err(|e| e.code())?;
+    drop(store);
+    if active && let Some(talk) = &mut talk {
+        talk.message = None;
+        let line = talk.acp.cancel();
+        talk.lines.extend(line);
+        // Without a process its reader ends the turn.
+        let _ = talk.flush();
+    }
+    drop(talk);
+    drop(live);
+    shared.control.signal();
+    Ok(sent)
+}
+
+/// Stop the agent of a thread. It is gone when the thread has no `agent`.
+pub(super) fn stop_agent(shared: &Arc<Shared>, thread: Uuid) -> Result<(), &'static str> {
+    let active = lock(&shared.store).active_turn(thread);
+    if let Some(turn) = active.map_err(|e| e.code())? {
+        interrupt(shared, thread, turn)?;
+    }
+    let live = lock(&shared.conversations);
+    let Some(talk) = live.get(&thread) else {
+        return Ok(());
+    };
+    let mut talk = lock(talk);
+    let session = talk.session.filter(|_| !talk.closing);
+    talk.closing = true;
+    drop(talk);
+    drop(live);
+    // Its reader does the rest. While it is starting, `converse` stops it.
+    if let Some(id) = session {
+        let shared = shared.clone();
+        let work = move || stop(&shared, id);
+        thread::Builder::new().spawn(work).map_err(|_| "internal")?;
     }
     Ok(())
 }
@@ -174,14 +263,20 @@ fn converse(weak: &Weak<Shared>, thread: Uuid, cwd: &str, agent: &Agent, talk: &
     let (session, started) = start(&shared, thread, cwd, agent);
     let dir = session.map(|id| session_dir(&shared.cfg.runtime_dir, id));
     drop(shared);
+    let closing = {
+        let mut talk = lock(talk);
+        talk.session = session;
+        talk.closing
+    };
     let why = match (started, session, dir) {
+        _ if closing => Some(Fault::Ended.events()),
         (Ok(attempt), Some(id), Some(dir)) => {
             let open = || AgentChannel::open(&dir, id);
             let listening = open().and_then(|input| Ok((input, open()?)));
             match listening {
                 Ok((input, out)) => {
                     lock(talk).out = Some(out);
-                    listen(weak, attempt, talk, input)
+                    listen(weak, thread, attempt, talk, input)
                 }
                 Err(_) => Some(Fault::Ended.events()),
             }
@@ -254,6 +349,7 @@ fn start(
 /// daemon ends.
 fn listen(
     weak: &Weak<Shared>,
+    thread: Uuid,
     attempt: Uuid,
     talk: &Mutex<Talk>,
     mut input: AgentChannel,
@@ -291,6 +387,10 @@ fn listen(
             Ok(step) => step,
             Err(fault) => return Some(fault.events()),
         };
+        let over = step
+            .events
+            .iter()
+            .any(|e| matches!(e, AgentEvent::EndTurn(_)));
         let saved = lock(&shared.store).apply_agent_frame(&owner, attempt, seq, step.events);
         if saved.is_err() {
             return Some(failure("The conversation could not be saved."));
@@ -301,12 +401,19 @@ fn listen(
         if input.confirm(seq).is_err() || talk.flush().is_err() {
             return ended();
         }
+        drop(talk);
+        if over {
+            next(&shared, thread);
+        }
         seq += 1;
     }
 }
 
-/// Stop the process first: until then the thread accepts no other turn.
-fn close(shared: &Shared, thread: Uuid, session: Option<SessionId>, why: Vec<AgentEvent>) {
+/// Stop the process first: until then the thread starts no other turn.
+fn close(shared: &Arc<Shared>, thread: Uuid, session: Option<SessionId>, why: Vec<AgentEvent>) {
+    if let Some(talk) = lock(&shared.conversations).get(&thread) {
+        lock(talk).closing = true;
+    }
     if let Some(id) = session {
         stop(shared, id);
     }
@@ -317,6 +424,8 @@ fn close(shared: &Shared, thread: Uuid, session: Option<SessionId>, why: Vec<Age
     live.remove(&thread);
     drop(live);
     shared.control.signal();
+    // What came while the agent was closing.
+    next(shared, thread);
 }
 
 fn stop(shared: &Shared, id: SessionId) {
@@ -344,9 +453,13 @@ fn stop(shared: &Shared, id: SessionId) {
 /// Finish what a previous daemon left. Its agents are stopped: what they were
 /// asked and what they already did is not known here.
 pub(super) fn recover(shared: &Arc<Shared>) -> io::Result<()> {
-    let left = lock(&shared.store)
-        .unfinished_threads()
+    let owner = owner(shared);
+    let mut store = lock(&shared.store);
+    let left = store
+        .pause_queues(&owner)
+        .and_then(|()| store.unfinished_threads())
         .map_err(|e| io::Error::other(e.code()))?;
+    drop(store);
     let why = || failure("Poimen restarted during this turn.");
     let (running, idle): (Vec<_>, Vec<_>) = left.into_iter().partition(|(_, s)| s.is_some());
     for (thread, _) in idle {

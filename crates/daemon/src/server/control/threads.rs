@@ -1,21 +1,27 @@
 //! Conversations. Only the operator can use them, also after their workspace
 //! is gone: otherwise nobody could delete their text.
 use super::*;
+use crate::server::conversation;
 use crate::store::ThreadRecord;
 use poimen_protocol::v2::threads::{ThreadEvents, ThreadInfo, ThreadPage, ThreadStorage};
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
 
 const PAGE: usize = 50;
 
-/// The user's limit, or the built-in one when their files cannot be read.
-pub(in crate::server) fn threads_quota(uid: u32) -> u64 {
-    let config = poimen_config::config_root(
+/// The user's own configuration, without the one of any project.
+pub(in crate::server) fn user_config(uid: u32) -> Option<poimen_config::Config> {
+    poimen_config::config_root(
         std::env::var_os("XDG_CONFIG_HOME").as_deref(),
         std::env::var_os("HOME").as_deref(),
     )
     .ok()
     .and_then(|root| poimen_config::load(&root, None, uid).ok())
-    .map_or_else(Default::default, |loaded| loaded.config);
+    .map(|loaded| loaded.config)
+}
+
+/// The user's limit, or the built-in one when their files cannot be read.
+pub(in crate::server) fn threads_quota(uid: u32) -> u64 {
+    let config = user_config(uid).unwrap_or_default();
     u64::from(config.threads.quota_mib) << 20
 }
 
@@ -30,14 +36,23 @@ fn info(record: ThreadRecord) -> ThreadInfo {
         reason: record.resource.status.reason,
         last: record.seq,
         bytes: record.bytes,
+        vendor: record.vendor,
+        queued: record.queued,
+        paused: record.paused,
+        agent: record.agent,
     }
 }
 
 impl Session<'_> {
-    fn threads(&self) -> Outcome<std::sync::MutexGuard<'_, crate::Store>> {
+    fn thread_operator(&self) -> Outcome<()> {
         if self.pane.is_some() || peer_pane(self.shared, self.lineage) != Ok(None) {
             return Err("forbidden");
         }
+        Ok(())
+    }
+
+    fn threads(&self) -> Outcome<std::sync::MutexGuard<'_, crate::Store>> {
+        self.thread_operator()?;
         Ok(lock(&self.shared.store))
     }
 
@@ -163,5 +178,141 @@ impl Session<'_> {
         self.shared.control.signal();
         deleted.map_err(|e| e.code())?;
         Ok(Reply::ThreadDeleted { thread })
+    }
+
+    pub(super) fn thread_send(
+        &self,
+        deadline: u64,
+        thread: Uuid,
+        request: Uuid,
+        vendor: Option<&str>,
+        text: &str,
+    ) -> Outcome<Reply> {
+        self.thread_operator()?;
+        check(deadline)?;
+        let message = conversation::send(self.shared, thread, request, text, vendor)?;
+        Ok(Reply::ThreadMessage { message })
+    }
+
+    pub(super) fn thread_interrupt(
+        &self,
+        deadline: u64,
+        thread: Uuid,
+        turn: Uuid,
+    ) -> Outcome<Reply> {
+        self.thread_operator()?;
+        check(deadline)?;
+        let message = conversation::interrupt(self.shared, thread, turn)?;
+        Ok(Reply::ThreadMessage { message })
+    }
+
+    pub(super) fn thread_close(&self, deadline: u64, thread: Uuid) -> Outcome<Reply> {
+        self.thread_operator()?;
+        check(deadline)?;
+        conversation::stop_agent(self.shared, thread)?;
+        self.thread_get(thread)
+    }
+
+    pub(super) fn thread_message_edit(
+        &self,
+        deadline: u64,
+        thread: Uuid,
+        message: Uuid,
+        version: u64,
+        text: &str,
+    ) -> Outcome<Reply> {
+        let mut store = self.threads()?;
+        check(deadline)?;
+        conversation::check_text(text)?;
+        let quota = self.shared.threads_quota;
+        let message = store
+            .edit_message(&self.machine, thread, message, version, text, quota)
+            .map_err(|e| e.code())?;
+        drop(store);
+        self.shared.control.signal();
+        Ok(Reply::ThreadMessage { message })
+    }
+
+    pub(super) fn thread_message_remove(
+        &self,
+        deadline: u64,
+        thread: Uuid,
+        message: Uuid,
+    ) -> Outcome<Reply> {
+        let mut store = self.threads()?;
+        check(deadline)?;
+        let message = store
+            .remove_message(&self.machine, thread, message)
+            .map_err(|e| e.code())?;
+        drop(store);
+        self.shared.control.signal();
+        Ok(Reply::ThreadMessage { message })
+    }
+
+    pub(super) fn thread_queue_clear(
+        &self,
+        deadline: u64,
+        thread: Uuid,
+        version: u64,
+    ) -> Outcome<Reply> {
+        let mut store = self.threads()?;
+        check(deadline)?;
+        store
+            .clear_queue(&self.machine, thread, version)
+            .map_err(|e| e.code())?;
+        let queue = store.thread_queue(thread, 0).map_err(|e| e.code())?;
+        drop(store);
+        self.shared.control.signal();
+        Ok(Reply::ThreadQueue { queue })
+    }
+
+    pub(super) fn thread_queue_resume(
+        &self,
+        deadline: u64,
+        thread: Uuid,
+        version: u64,
+    ) -> Outcome<Reply> {
+        let mut store = self.threads()?;
+        check(deadline)?;
+        let quota = self.shared.threads_quota;
+        store
+            .resume_queue(&self.machine, thread, version, quota)
+            .map_err(|e| e.code())?;
+        drop(store);
+        conversation::next(self.shared, thread);
+        let queue = self.threads()?.thread_queue(thread, 0);
+        let queue = queue.map_err(|e| e.code())?;
+        Ok(Reply::ThreadQueue { queue })
+    }
+
+    pub(super) fn thread_queue(
+        &self,
+        conn: &UnixStream,
+        deadline: u64,
+        thread: Uuid,
+        after: u64,
+        seen: Option<u64>,
+        wait_ms: u32,
+    ) -> Outcome<Reply> {
+        if wait_ms > v2::MAX_WAIT_MS || after > i64::MAX as u64 {
+            return Err("invalid_request");
+        }
+        let wait = (wait_ms as u64).min(deadline.saturating_sub(now()?));
+        let until = Instant::now() + Duration::from_millis(wait);
+        let key = (self.principal.clone(), String::new(), Uuid::now_v7());
+        let read = || {
+            check(deadline)?;
+            let queue = self.threads()?.thread_queue(thread, after);
+            queue.map_err(|e| e.code())
+        };
+        let found = self.shared.control.wait(conn, key, until, || {
+            let queue = read()?;
+            let new = seen != Some(queue.version);
+            Ok(new.then_some(Reply::ThreadQueue { queue }))
+        })?;
+        match found {
+            Some(reply) => Ok(reply),
+            None => Ok(Reply::ThreadQueue { queue: read()? }),
+        }
     }
 }

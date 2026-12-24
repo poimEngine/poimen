@@ -1092,7 +1092,15 @@ fn thread_seeder() {
         .open_thread_attempt(id(40), SessionId::new(9))
         .unwrap();
     store
-        .begin_turn(me, id(40), id(41), "SECRETQUESTION", u64::MAX)
+        .send_to_thread(
+            me,
+            id(40),
+            id(41),
+            "SECRETQUESTION",
+            Some("fake"),
+            true,
+            u64::MAX,
+        )
         .unwrap();
     let frame = vec![
         AgentEvent::Open {

@@ -376,7 +376,7 @@ mod tests {
                 .create_thread(&me, ws, uid, "", std::path::Path::new("/w"))
                 .unwrap();
             store
-                .begin_turn(&me, uid, Uuid::now_v7(), "hi", u64::MAX)
+                .send_to_thread(&me, uid, Uuid::now_v7(), "hi", Some("fake"), true, u64::MAX)
                 .unwrap();
         };
         make(&f, uid);

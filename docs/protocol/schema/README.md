@@ -49,12 +49,18 @@ Each request has a numeric correlation `id`, an absolute `deadline_ms` and an `o
 | `thread_list` | Operator. Optional `workspace`, and `before` with the `next` of the previous page. | `threads`, newest first, and the storage used by all of them |
 | `thread_read` | Operator. Thread UID, `after` and `wait_ms` from 0 to 15,000. | `thread_events` with the events after that number, or none at the end of a quiet wait |
 | `thread_delete` | Operator. Thread UID. | `thread_deleted` |
+| `thread_send` | Operator. Thread UID, UUIDv7 `request_id`, `text` up to 60 KiB as JSON and `vendor`, which the first message needs. | `thread_message` with its state, version and how many go before it |
+| `thread_queue` | Operator. Thread UID, `after` with the `next` of the previous page, and `seen` with `wait_ms` to wait for another version. | `thread_queue` with the waiting messages in order |
+| `thread_message_edit`, `thread_message_remove` | Operator. Thread and message UID. To edit, also the `version` of the message and the new `text`. | `thread_message` |
+| `thread_queue_clear`, `thread_queue_resume` | Operator. Thread UID and the `version` of the queue. | `thread_queue` |
+| `thread_interrupt` | Operator. Thread UID and the UID of the `turn`. | `thread_message` |
+| `thread_close` | Operator. Thread UID. Answers once the stop begins. | `thread`. The process is gone when `agent` is false |
 
 ## Conversations
 
 A `Thread` is a conversation in a workspace and a `Turn` is one message with everything it causes. Both are resources, so `list_resources` and `watch` show their UID, phase and changes. A `Turn` has its thread in `spec.target`. A thread's UID belongs to Poimen and is never the provider's session ID. Titles, folders and text appear only in the `thread_*` replies.
 
-Phases are `idle` and `working` for a thread, and `working`, `done`, `failed` and `cancelled` for a turn. A thread has at most one turn in progress. An idle thread has in `reason` how its last turn ended.
+Phases are `idle`, `working` and `cancel_pending` for a thread, and `working`, `cancel_pending`, `done`, `failed` and `cancelled` for a turn. A thread has at most one turn in progress. An idle thread has in `reason` how its last turn ended.
 
 **Reading.** Each thread numbers its events from 1 without gaps. Send in `after` the number of the last event you saved, starting with 0. The number stays valid after a disconnection or a daemon restart, also in the middle of a message. A long message comes as several `item_text` events: join them in order. While the last number received is lower than `last`, read again. An `item` name is unique in its turn. `cursor_expired` means that `after` is ahead of the thread, which can happen after restoring a backup: read again from 0.
 
@@ -62,11 +68,15 @@ Phases are `idle` and `working` for a thread, and `working`, `done`, `failed` an
 
 **Space.** All the threads share a quota, 256 MiB unless [`threads.quota_mib`](../../configuration/schema.md) says otherwise. `nearly_full` is true from 80 %. When it is full no turn starts, the current one can finish, and nothing is deleted on its own.
 
-**Deletion.** `thread_delete` removes the title, the folder and the text from the database and from its write-ahead log. Only the UIDs stay. It answers `conflict` while a turn or an agent process is active. `busy` means that the thread is gone but another reader delayed the cleanup of the log: repeat the request. Otherwise the daemon completes it when it starts. Backups and the provider's own records are not touched. The text is not in the event log either, so a store rebuilt only from that log has no conversations.
+**Deletion.** `thread_delete` removes the title, the folder and the text from the database and from its write-ahead log. Only the UIDs stay. It answers `conflict` while a turn or an agent process is active: use `thread_close` first. `busy` means that the thread is gone but another reader delayed the cleanup of the log: repeat the request. Otherwise the daemon completes it when it starts. Backups and the provider's own records are not touched. The text is not in the event log either, so a store rebuilt only from that log has no conversations.
 
 **Access.** Only the operator can use these methods, even when the workspace no longer exists. A managed panel and a remote peer do not see conversations, nor in `list_resources` or `watch`.
 
-These methods do not start turns yet. The daemon can already run an agent for a thread, as the [provider contract](../../providers/contract.md) says, but no method asks for it. If the daemon restarts during a turn, the turn fails and its agent is stopped.
+**Sending.** The `request_id` of a message is also the UID of its turn. Repeat the request after a lost reply: it returns what became of the message and never sends it twice, even if it was edited or removed. The same ID with another text is a `conflict`. The first message names the vendor, which has to be in the user's own configuration with `acp_mode`, and the thread keeps it. The [provider contract](../../providers/contract.md) says how its agent runs.
+
+**Queue.** While a turn is in progress a message waits, up to 50 per thread. The daemon gives the order, and every client reads the same one. A waiting message starts when the turn before it ends well. The queue is paused when a turn is interrupted or fails, when there is no space left and when the daemon restarts. `thread_queue_resume` lets it go on. A message sent while it is paused and no turn is in progress starts at once, and the older ones keep waiting. An edit needs the version of the message, and clearing or resuming needs the version of the queue: `conflict` means that someone changed it after you read it. The other orders name what they change, so repeating them is harmless.
+
+**Stopping.** `thread_interrupt` asks the agent to stop. The turn stays in `cancel_pending` until the agent answers. It can still end as `done` or `failed`. A message that had not left yet is not sent, and its turn ends as `cancelled` at once. An idle agent stays open for the next message. `thread_close` stops its process, also when it ignores an interruption. The next process does not remember the conversation, although its text stays here. If the daemon restarts during a turn, the turn fails and its agent is stopped.
 
 ## Git reads
 

@@ -13,7 +13,7 @@ pub use poimen_domain::{
 };
 use pulls::{PullDraft, PullPublication, RepoLink};
 use serde::{Deserialize, Serialize};
-use threads::{ThreadEvents, ThreadInfo, ThreadPage};
+use threads::{SentMessage, ThreadEvents, ThreadInfo, ThreadPage, ThreadQueue};
 pub use uuid::Uuid;
 
 pub const VERSIONS: &[u32] = &[2, 1];
@@ -58,6 +58,14 @@ pub const CAPABILITIES: &[&str] = &[
     "thread_read",
     "thread_rename",
     "thread_delete",
+    "thread_send",
+    "thread_queue",
+    "thread_message_edit",
+    "thread_message_remove",
+    "thread_queue_clear",
+    "thread_queue_resume",
+    "thread_interrupt",
+    "thread_close",
 ];
 pub const MAX_WAIT_MS: u32 = 15_000;
 pub const MAX_DEADLINE_MS: u64 = 60_000;
@@ -373,6 +381,60 @@ pub enum Operation {
     ThreadDelete {
         thread: Uuid,
     },
+    /// Send a message to the agent, or leave it in the queue while there is a
+    /// turn in progress. `request_id` is also the UID of its turn, so repeating
+    /// it returns what became of the message and never sends it twice.
+    ThreadSend {
+        thread: Uuid,
+        request_id: Uuid,
+        /// A vendor of the user's configuration with `acp_mode`. The first
+        /// message needs it, and it stays with the thread.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        vendor: Option<String>,
+        text: String,
+    },
+    /// The messages after place `after`. With `seen`, wait until the version of
+    /// the queue is another one.
+    ThreadQueue {
+        thread: Uuid,
+        #[serde(default)]
+        after: u64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        seen: Option<u64>,
+        #[serde(default)]
+        wait_ms: u32,
+    },
+    /// Replace the text of a queued message. `version` is the one you read.
+    ThreadMessageEdit {
+        thread: Uuid,
+        message: Uuid,
+        version: u64,
+        text: String,
+    },
+    ThreadMessageRemove {
+        thread: Uuid,
+        message: Uuid,
+    },
+    /// Remove every queued message. `version` is the one of the queue.
+    ThreadQueueClear {
+        thread: Uuid,
+        version: u64,
+    },
+    /// Send again what waits in a paused queue. `version` is the one of the queue.
+    ThreadQueueResume {
+        thread: Uuid,
+        version: u64,
+    },
+    /// Ask the agent to stop `turn`, and pause the queue. The turn stays in
+    /// `cancel_pending` until the agent confirms it.
+    ThreadInterrupt {
+        thread: Uuid,
+        turn: Uuid,
+    },
+    /// Stop the agent process of the thread. Its next one remembers nothing.
+    ThreadClose {
+        thread: Uuid,
+    },
 }
 
 impl Operation {
@@ -418,6 +480,14 @@ impl Operation {
             Self::ThreadRead { .. } => "thread_read",
             Self::ThreadRename { .. } => "thread_rename",
             Self::ThreadDelete { .. } => "thread_delete",
+            Self::ThreadSend { .. } => "thread_send",
+            Self::ThreadQueue { .. } => "thread_queue",
+            Self::ThreadMessageEdit { .. } => "thread_message_edit",
+            Self::ThreadMessageRemove { .. } => "thread_message_remove",
+            Self::ThreadQueueClear { .. } => "thread_queue_clear",
+            Self::ThreadQueueResume { .. } => "thread_queue_resume",
+            Self::ThreadInterrupt { .. } => "thread_interrupt",
+            Self::ThreadClose { .. } => "thread_close",
         }
     }
 }
@@ -529,6 +599,12 @@ pub enum Reply {
     },
     ThreadDeleted {
         thread: Uuid,
+    },
+    ThreadMessage {
+        message: SentMessage,
+    },
+    ThreadQueue {
+        queue: ThreadQueue,
     },
     Error {
         code: String,
