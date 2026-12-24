@@ -587,6 +587,7 @@ fn a_message_that_did_not_leave_yet_is_not_sent_after_an_interruption() {
         d.send_as(thread, turn, Some("slow_start"), "early"),
         "working"
     );
+    assert!(d.info(thread).agent);
     assert_eq!(d.interrupt(thread, turn), "cancelled");
     assert_eq!(d.send(thread, "slow_start", "second"), "working");
     d.step("start");
@@ -601,6 +602,7 @@ fn a_message_that_did_not_leave_yet_is_not_sent_after_an_interruption() {
     assert_eq!(d.interrupt(alone, turn), "cancelled");
     d.step("start");
     thread::sleep(Duration::from_millis(500));
+    assert!(d.info(alone).agent);
     assert_eq!(d.send(alone, "slow_start", "third"), "working");
     until("no third turn", || d.endings(alone).len() == 2);
     let said = d.text(alone, ItemKind::AgentMessage);

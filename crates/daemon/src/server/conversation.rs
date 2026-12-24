@@ -251,9 +251,6 @@ pub(super) fn steer(
         return Ok(old);
     }
     store.thread(thread).map_err(|e| e.code())?;
-    if store.active_turn(thread).map_err(|e| e.code())? != Some(turn) {
-        return Err("conflict");
-    }
     // Without its agent the turn is about to end.
     let talk = talk.as_mut().ok_or("conflict")?;
     if talk.message.is_some() {

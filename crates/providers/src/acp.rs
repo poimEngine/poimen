@@ -833,7 +833,15 @@ mod tests {
         assert!(acp.prompt("next").is_some());
         let late = line(json!({"id": id, "result": {"outcome": "injected"}}));
         assert_eq!(acp.receive(&late).unwrap(), Step::default());
+        // Also when it ends with an error.
+        let mut acp = prompted();
+        let id = send(&mut acp, "s");
+        let error = line(json!({"id": acp.request, "error": {"code": -1}}));
+        acp.receive(&error).unwrap();
+        let late = line(json!({"id": id, "result": {"outcome": "injected"}}));
+        assert_eq!(acp.receive(&late).unwrap(), Step::default());
         // After asking for the end there is nothing to correct.
+        acp.prompt("next").unwrap();
         acp.cancel().unwrap();
         assert_eq!(acp.steer("s", "x"), None);
     }
