@@ -39,7 +39,9 @@ mod lifecycle;
 pub(crate) mod patterns;
 pub mod peers;
 pub(crate) mod pulls;
+pub(crate) mod threads;
 use journal::Journal;
+pub use threads::{AgentEvent, ThreadAttempt, ThreadError, ThreadRecord};
 mod resources;
 pub use resources::ResourceError;
 
@@ -86,6 +88,7 @@ impl Store {
             "PRAGMA journal_mode = WAL;
              PRAGMA synchronous = FULL;
              PRAGMA foreign_keys = ON;
+             PRAGMA secure_delete = ON;
              BEGIN IMMEDIATE;
              CREATE TABLE IF NOT EXISTS create_requests (
                  request_id    TEXT PRIMARY KEY,
@@ -205,6 +208,7 @@ impl Store {
         conn.execute_batch(peers::SCHEMA).map_err(db_err)?;
         conn.execute_batch(ledger::SCHEMA).map_err(db_err)?;
         conn.execute_batch(pulls::SCHEMA).map_err(db_err)?;
+        conn.execute_batch(threads::SCHEMA).map_err(db_err)?;
         conn.install_journal().map_err(db_err)?;
         conn.execute_batch("PRAGMA user_version=1; COMMIT;")
             .map_err(db_err)
