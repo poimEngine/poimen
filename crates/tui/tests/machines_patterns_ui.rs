@@ -164,6 +164,7 @@ fn renders_wireguard_machines_and_patterns_modals_at_80x24_and_140x40() {
         fleet: Default::default(),
         pending: Vec::new(),
         pending_confirm: None,
+        plugins: Default::default(),
         remote: Default::default(),
         machine_rows: vec![
             MachineOverlayRow {

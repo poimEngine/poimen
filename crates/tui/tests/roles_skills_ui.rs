@@ -129,6 +129,7 @@ fn sample_overlay_state(overlay: OverlayMode, ascii_only: bool) -> ViewState {
         fleet: Default::default(),
         pending: Vec::new(),
         pending_confirm: None,
+        plugins: Default::default(),
         remote: Default::default(),
         machine_rows: Vec::new(),
         work: Default::default(),

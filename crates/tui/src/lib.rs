@@ -8,6 +8,7 @@ pub mod git_changes;
 pub mod layout;
 pub mod marks;
 pub mod mouse;
+pub mod plugins;
 pub mod remote;
 pub mod remote_tree;
 pub mod split;

@@ -1,7 +1,7 @@
 //! `poimen plugin`: review, approve and stop local plugins (#178). The daemon decides; this only
 //! asks and shows.
 use crate::client::DaemonClient;
-use poimen_config::plugins::{Permission, check};
+use poimen_config::plugins::{check, explain};
 use poimen_protocol::{PluginInfo, RequestBody, ResponseBody};
 use std::io::{IsTerminal, Write};
 use std::path::Path;
@@ -106,14 +106,7 @@ fn enable(runtime: &Path, id: &str, accepted: Option<&str>) -> Result<(), String
         println!("fingerprint: {fingerprint}");
         println!("it may:");
         for name in &row.permissions {
-            let what = if name == Permission::SessionsRead.as_str() {
-                "know when a session ends (not what it shows or runs)"
-            } else if name == Permission::UiNotify.as_str() {
-                "show you one short notice per event"
-            } else {
-                "use a permission that this version does not know"
-            };
-            println!("  {name}: {what}");
+            println!("  {name}: {}", explain(name));
         }
         if row.permissions.is_empty() {
             println!("  nothing");

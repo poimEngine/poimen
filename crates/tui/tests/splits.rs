@@ -187,6 +187,7 @@ fn multi_pane_layout_and_zoom_render_cleanly_at_80x24_and_140x40() {
         fleet: Default::default(),
         pending: Vec::new(),
         pending_confirm: None,
+        plugins: Default::default(),
         remote: Default::default(),
         machine_rows: Vec::new(),
         work: Default::default(),

@@ -1165,6 +1165,7 @@ pub fn run_tui(runtime_dir: &Path, poimen_exe: &Path, ascii_only: bool) -> Resul
         fleet: Default::default(),
         pending: Vec::new(),
         pending_confirm: None,
+        plugins: Default::default(),
         remote: Default::default(),
         machine_rows: Vec::new(),
         work: Default::default(),
@@ -1183,6 +1184,8 @@ pub fn run_tui(runtime_dir: &Path, poimen_exe: &Path, ascii_only: bool) -> Resul
     let mut guard = TerminalGuard::enter(initial_cfg.tui.mouse)?;
 
     let mut work: Option<crate::work::Console> = None;
+    let mut notices = crate::plugins::Notices::default();
+    notices.poll(&mut |r| daemon.call(r)); // from here on, everything is news
     let mut remote_term: Option<crate::remote::RemoteTerm> = None;
     let mut remote_poller = RemotePoller::new();
     let mut want_remote: Option<(String, String, bool)> = None;
@@ -1388,6 +1391,15 @@ pub fn run_tui(runtime_dir: &Path, poimen_exe: &Path, ascii_only: bool) -> Resul
                     state.pending = pending;
                     needs_draw = true;
                 }
+            }
+            if state.overlay == OverlayMode::Plugins {
+                let before = state.plugins.clone();
+                state.plugins.refresh(&mut |r| daemon.call(r));
+                needs_draw |= before != state.plugins;
+            }
+            if let Some(notice) = notices.poll(&mut |r| daemon.call(r)) {
+                state.status_message = Some(notice);
+                needs_draw = true;
             }
             let waits = load_waits(&mut daemon, &state.sessions);
             let focused_id = state.panes.focused();
@@ -1754,6 +1766,14 @@ pub fn run_tui(runtime_dir: &Path, poimen_exe: &Path, ascii_only: bool) -> Resul
                                         &m,
                                     );
                                 }
+                                None
+                            }
+                            code
+                            @ (KeyCode::Enter | KeyCode::Char('e' | 'y' | 'n' | 'd' | 'r'))
+                                if state.overlay == OverlayMode::Plugins =>
+                            {
+                                let row = state.overlay_selected;
+                                state.plugins.key(code, row, &mut |r| daemon.call(r));
                                 None
                             }
                             KeyCode::Enter if state.overlay == OverlayMode::Patterns => {
@@ -2315,6 +2335,7 @@ pub fn run_tui(runtime_dir: &Path, poimen_exe: &Path, ascii_only: bool) -> Resul
                         Ok(PaletteCommand::OpenChangesOverlay) => Action::OpenChangesOverlay,
                         Ok(PaletteCommand::OpenTasksOverlay) => Action::OpenTasksOverlay,
                         Ok(PaletteCommand::OpenMachinesOverlay) => Action::OpenMachinesOverlay,
+                        Ok(PaletteCommand::OpenPluginsOverlay) => Action::OpenPluginsOverlay,
                         Ok(PaletteCommand::RemoteTerminal {
                             machine,
                             session,
@@ -3055,6 +3076,12 @@ pub fn run_tui(runtime_dir: &Path, poimen_exe: &Path, ascii_only: bool) -> Resul
                             state.overlay_selected = 0;
                             state.overlay = OverlayMode::Machines;
                         }
+                    }
+                    Action::OpenPluginsOverlay => {
+                        state.plugins = Default::default();
+                        state.plugins.refresh(&mut |r| daemon.call(r));
+                        state.overlay_selected = 0;
+                        state.overlay = OverlayMode::Plugins;
                     }
                     Action::OpenPatternsOverlay => {
                         if state.overlay == OverlayMode::Patterns {

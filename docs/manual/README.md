@@ -269,6 +269,8 @@ enabled = true
 - La aprobación vale para esos archivos exactos, en este usuario y equipo. Si cambias `plugin.toml` o `main.lua`, hay que aprobarlos otra vez.
 - Límites por plugin: 8 MiB de memoria Lua, 500 ms para arrancar y 50 ms por evento. Al superarlos se detiene solo ese plugin y no se reinicia.
 - Desde un panel no puedes aprobar ni parar plugins: hazlo desde un terminal fuera de Poimen. Así un agente no puede aprobarlos.
+- En la TUI, `:plugins` abre la misma lista: `e` enseña los permisos y pregunta (`y` aprueba, `n` cancela), `r` recarga, `d` detiene y retira la aprobación, y `Esc` cierra.
+- El aviso de un plugin sale en la línea de estado como `[aviso s2] texto`. La TUI solo enseña los que llegan mientras está abierta.
 - En un script, usa `poimen plugin enable aviso --yes HUELLA`. Solo aprueba esa versión.
 - `poimen plugin-host` es un modo interno, como `holder`. No hace falta ejecutarlo a mano.
 - `poimen config check` valida esta tabla, pero aún no los archivos del plugin.
@@ -1000,5 +1002,6 @@ La salida estándar contiene un informe JSON. `queue_ms` mide la espera, `worker
 | 2026-12-24 | Lista de terminales de otro equipo y guía de conexión | `poimen mesh sessions ID` lista los terminales de otro equipo que puedes abrir (id, workspace, tab, panel y `observe` o `write`), solo de los workspaces con permiso. Nueva sección «Guía paso a paso: conectar dos equipos y abrir un terminal del otro», con qué pasa por dentro en cada paso y qué hacer si algo falla. |
 | 2026-12-24 | Issue #178 (P44, primera parte: aprobación de plugins) | El daemon arranca los plugins solicitados y aprobados, les entrega la salida de las sesiones y guarda sus últimos 64 avisos. Los terminales se publican como recursos `Session`, solo con su nombre y fase. Un permiso de otro equipo solo los incluye con `--kind Session`. Faltan los comandos y la vista de la TUI. |
 | 2026-12-24 | Issue #178 (P44, segunda parte: `poimen plugin`) | `poimen plugin list`, `check`, `enable`, `disable` y `reload` para revisar, aprobar y parar plugins. `poimen --safe-mode` arranca sin plugins ni `init.lua`. Los avisos aún no se ven en la TUI. |
+| 2026-12-24 | Issue #178 (P44, tercera parte: `:plugins`) | La TUI lista los plugins con `:plugins`, permite aprobarlos, recargarlos y pararlos con el teclado, y muestra sus avisos en la línea de estado. |
 | 2026-12-24 | Sidebar con terminales de otros equipos | La sidebar de la TUI muestra los equipos `online` de tu red y los terminales que cada uno te deja abrir (`[RO]` mirar, `[RW]` escribir). Enter o clic pliega el equipo o abre el terminal en el modal remoto. Se refresca cada 5 s en segundo plano y se oculta al filtrar. |
 | 2026-12-24 | Línea de estado del terminal remoto y `m` en Hosts | El modal del terminal de otro equipo muestra abajo `@ID | ruta y latencia | WATCH o WRITE | Ctrl-\ leaves`. En Hosts, `m` oculta o muestra los equipos en la sidebar (oculto, no se pregunta a ninguno). |
