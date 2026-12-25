@@ -44,6 +44,7 @@ async fn server(
         port: None,
         limits: Default::default(),
         terminals,
+        ssh: None,
     })
     .await
     .unwrap()

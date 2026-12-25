@@ -79,6 +79,7 @@ impl Mesh {
             port: settings.port,
             limits: Default::default(),
             terminals: settings.door.clone().map(terminal_connector),
+            ssh: settings.door.clone().map(crate::ssh_bridge::connector),
         };
         let (local_tx, local_rx) = std::sync::mpsc::channel();
         let (net, inbox) = Net::start_with(

@@ -300,7 +300,7 @@ Para dar acceso a un equipo remoto hay dos pasos: estar en `allowed` solo le dej
 ```bash
 poimen mesh grant <id-del-par> <workspace> [--kind Task --kind Run]   # sin --kind: todo menos Session
 poimen mesh terminals <id-del-par> <workspace> observe|write|off       # terminales: ver, ver y escribir, o quitar
-poimen mesh ssh <id-del-par> on|off                                   # permitir o quitar el túnel SSH hacia el sshd de esta máquina (necesita [mesh] ssh_port; el transporte llega después)
+poimen mesh ssh <id-del-par> on|off                                   # permitir o quitar el túnel SSH hacia el sshd de esta máquina (necesita [mesh] ssh_port; el cliente `mesh ssh` llega después)
 poimen mesh sessions <id-del-equipo>                                   # qué terminales de ese equipo puedes abrir
 poimen mesh terminal <id-del-equipo> <sesión> [--write]               # ver (y con --write, escribir en) un terminal de otro equipo; Ctrl-] sale
 poimen mesh grants [<id-del-par>]                                      # qué puede ver cada par
@@ -1013,3 +1013,4 @@ La salida estándar contiene un informe JSON. `queue_ms` mide la espera, `worker
 | 2026-12-24 | Permiso de SSH por par (`poimen mesh ssh`) | `poimen mesh ssh PAR on|off` da o quita a un equipo el derecho a abrir un túnel a tu `sshd`; no depende de un workspace ni abre lecturas ni terminales. `mesh grants` lo lista como `PAR ssh`, `mesh revoke PAR` (sin workspace) lo quita y el panel de un agente no puede darlo. Todavía ningún servidor lo usa: el túnel llega en los siguientes cambios. |
 | 2026-12-24 | Issue #179 (P45, plugins comprobados en Linux) | Guía del ejemplo `aviso` en la Wiki: instalar, activar, cambiar, recuperarse de un fallo y quitarlo. Con un plugin activo, el daemon ya no hace que cada terminal mida su memoria cada segundo: con seis terminales en reposo eso gastaba cerca de un 3 % de un núcleo. Falta comprobar macOS. |
 | 2026-12-24 | Anfitrión de SSH en el daemon (`[mesh] ssh_port`) | El daemon atiende los túneles SSH de los equipos con permiso: conecta solo a `127.0.0.1:ssh_port` (clave nueva `ssh_port` en `[mesh]`, solo en el archivo de usuario; sin ella el túnel está apagado), corta el túnel en menos de un segundo al quitar el permiso y admite 2 por equipo. Todavía no llega por la red: falta el transporte por iroh y `poimen mesh ssh` como cliente. |
+| 2026-12-25 | Túnel SSH por iroh en `poimen-net` | `poimen-net` ofrece el protocolo `poimen/ssh/v1` a los equipos de la lista y une cada flujo con el anfitrión del daemon; si quitas el permiso con `mesh ssh PAR off`, el flujo abierto acaba con el código 21. Ya se puede llegar al `sshd` desde otro equipo con un cliente propio; falta el comando `poimen mesh ssh` que lanza `ssh` por el túnel. |
