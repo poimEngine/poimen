@@ -1,4 +1,3 @@
-#[cfg(target_os = "linux")]
 #[test]
 fn legacy_and_slow_peers() {
     let status = std::process::Command::new("python3")
@@ -12,7 +11,6 @@ fn legacy_and_slow_peers() {
     assert!(status.success());
 }
 
-#[cfg(target_os = "linux")]
 mod live {
     use poimen_sdk::{OutputMatch, OutputReader, SessionId};
     use std::fs;

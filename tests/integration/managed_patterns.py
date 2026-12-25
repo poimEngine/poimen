@@ -74,7 +74,7 @@ except Exception as e:
 
 class Managed(unittest.TestCase):
     def setUp(self):
-        tmp = tempfile.TemporaryDirectory(dir="/tmp", prefix="pm-")
+        tmp = tempfile.TemporaryDirectory(dir=os.path.realpath("/tmp"), prefix="pm-")
         self.addCleanup(tmp.cleanup)
         home = self.home = Path(tmp.name)
         self.env = dict(HOME=str(home), PATH=str(home)+":"+os.defpath,

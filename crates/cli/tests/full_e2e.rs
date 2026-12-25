@@ -1929,6 +1929,7 @@ fn rename_selection_and_live_process_marks_at_80x24() {
     fs::remove_dir_all(root).unwrap();
 }
 
+#[cfg(target_os = "linux")] // macOS names a script after its interpreter.
 #[test]
 fn process_names_from_live_ptys_reach_the_explorer() {
     let root = temp_dir("marks");

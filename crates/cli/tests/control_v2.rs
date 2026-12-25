@@ -763,7 +763,7 @@ fn managed_v1_socket_filters_workspace_and_refuses_foreign_sessions() {
         Create {
             workspace: Some(w2),
             tab: None,
-            program: "/bin/true".into(),
+            program: "/usr/bin/true".into(),
             cwd: None,
             args: vec![],
             extra_env: Default::default(),
@@ -850,7 +850,7 @@ fn ordinary_panel_creates_in_its_own_workspace_by_default() {
     let create = |workspace, tab| Create {
         workspace,
         tab,
-        program: "/bin/true".into(),
+        program: "/usr/bin/true".into(),
         cwd: None,
         args: vec![],
         extra_env: Default::default(),
@@ -888,7 +888,7 @@ fn setsid_inside_a_panel_does_not_make_the_client_an_operator() {
         d.run(&["workspace", "new"]);
         d.run(&["start", "--workspace", "w2", "--", "/bin/sleep", "30"]);
         let scope = format!("POIMEN_SETSID_TEST={}", d.socket().display());
-        // `setsid -w` leaves the PTY's session but stays a child of its shell.
+        // This leaves the PTY's session but stays a child of its shell.
         d.run(&[
             "start",
             "--workspace",
@@ -896,8 +896,10 @@ fn setsid_inside_a_panel_does_not_make_the_client_an_operator() {
             "--",
             "/usr/bin/env",
             &scope,
-            "/usr/bin/setsid",
-            "-w",
+            "/usr/bin/perl",
+            "-MPOSIX",
+            "-e",
+            "if (fork) { wait; exit } setsid; exec @ARGV",
             std::env::current_exe().unwrap().to_str().unwrap(),
             "--exact",
             TEST,

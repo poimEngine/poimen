@@ -18,7 +18,7 @@ BINARY = sys.argv.pop()
 
 class Migration(unittest.TestCase):
     def setUp(self):
-        tmp = tempfile.TemporaryDirectory(dir="/tmp", prefix="p02-")
+        tmp = tempfile.TemporaryDirectory(dir=os.path.realpath("/tmp"), prefix="p02-")
         self.addCleanup(tmp.cleanup)
         home = Path(tmp.name)
         self.env = dict(HOME=str(home), PATH=os.defpath, XDG_STATE_HOME=str(home / "data"),

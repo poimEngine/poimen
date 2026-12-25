@@ -22,7 +22,7 @@ def encode(**body):
 
 class Deadline(unittest.TestCase):
     def setUp(self):
-        tmp = tempfile.TemporaryDirectory(dir="/tmp")
+        tmp = tempfile.TemporaryDirectory(dir=os.path.realpath("/tmp"))
         self.addCleanup(tmp.cleanup)
         self.root = Path(tmp.name)
         self.daemon = self.listener("daemon.sock")

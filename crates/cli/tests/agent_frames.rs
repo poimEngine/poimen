@@ -346,7 +346,9 @@ impl Client {
 
 #[test]
 fn stopping_an_agent_ends_everything_it_started() {
-    let mut holder = Holder::agent("sleep 300 & echo $!; setsid sleep 300 & echo $!; wait");
+    let mut holder = Holder::agent(
+        "sleep 300 & echo $!; perl -MPOSIX -e 'setsid; exec @ARGV' sleep 300 & echo $!; wait",
+    );
     let mut c = holder.client();
     let pids: Vec<u32> = (1..=2).map(|n| c.text(n).parse().unwrap()).collect();
     assert!(pids.iter().all(|p| alive(*p)));

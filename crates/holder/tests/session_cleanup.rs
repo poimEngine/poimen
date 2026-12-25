@@ -333,7 +333,7 @@ fn delegated_cgroup_reaps_setsid_descendant_or_honestly_reports_fallback() {
         &[
             "-c".to_string(),
             format!(
-                "setsid sh -c 'echo $$ > \"{}\"; exec sleep 60' >/dev/null 2>&1 </dev/null & sleep 60",
+                "perl -MPOSIX -e 'setsid; exec @ARGV' sh -c 'echo $$ > \"{}\"; exec sleep 60' >/dev/null 2>&1 </dev/null & sleep 60",
                 pid_file.display()
             ),
         ],

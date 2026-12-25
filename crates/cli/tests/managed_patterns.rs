@@ -1,4 +1,3 @@
-#[cfg(target_os = "linux")]
 #[test]
 fn managed_pattern_recovery_and_durable_results() {
     let status = std::process::Command::new("python3")
