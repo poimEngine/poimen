@@ -80,7 +80,7 @@ HZ = os.sysconf("SC_CLK_TCK")
 def window(label, secs, flood_env=None):
     fl = None
     if flood_env:
-        fl = sp.Popen([FLOOD, "--ignored", "--nocapture", "--exact", "flood_handshakes_from_strangers"],
+        fl = sp.Popen([FLOOD, "--nocapture", "--exact", "flood_handshakes_from_strangers"],
                       env=dict(os.environ, FLOOD_TARGET=f"127.0.0.1:{port}", FLOOD_ID=peer, FLOOD_SECS=str(secs), **flood_env),
                       stdout=sp.PIPE, stderr=sp.STDOUT, text=True)
         time.sleep(1.0)  # let the generator bind and start
