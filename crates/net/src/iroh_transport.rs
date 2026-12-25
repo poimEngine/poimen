@@ -24,14 +24,24 @@ use tokio::sync::{Mutex, mpsc};
 pub const ALPN: &[u8] = b"poimen/control/v2";
 /// Terminals one peer watches on this machine, on connections of their own.
 pub const TERMINAL_ALPN: &[u8] = b"poimen/terminal/v1";
+/// SSH tunnels to this machine's `sshd`, on connections of their own.
+pub const SSH_ALPN: &[u8] = b"poimen/ssh/v1";
 /// Terminal streams one connection may have open at once.
 const MAX_TERMINAL_STREAMS: usize = 8;
+/// SSH streams one connection may have open at once (the daemon holds the real per-peer cap).
+const MAX_SSH_STREAMS: usize = 4;
 
 /// Opens, for a peer that has just opened a terminal stream, the other end of it (the daemon's
 /// door, in the network helper). The transport only moves bytes between the two; what is said on
 /// the stream, and whether the peer may say it, is decided on the other side.
 pub type TerminalConnector =
     Arc<dyn Fn(&str) -> io::Result<std::os::unix::net::UnixStream> + Send + Sync>;
+/// Serves, for a peer that has just opened an SSH stream, the other end of it: gets the peer's bytes
+/// as they came (the first message, then the SSH connection) over a local stream, runs until the
+/// tunnel is over and returns the application error code the stream must end with, if the host
+/// ended it and did not simply see it finish. Blocking: it runs off the async threads.
+pub type SshConnector =
+    Arc<dyn Fn(&str, std::os::unix::net::UnixStream) -> Option<u32> + Send + Sync>;
 /// Frames waiting between the QUIC readers and the bridge. Full means the readers stop reading,
 /// and QUIC flow control slows the sender.
 const READ_AHEAD: usize = 16;
@@ -53,6 +63,8 @@ pub struct IrohConfig {
     pub limits: AcceptLimits,
     /// Where terminals that peers watch are served. `None`: the terminal protocol is not offered.
     pub terminals: Option<TerminalConnector>,
+    /// Where SSH tunnels that peers open are served. `None`: the SSH protocol is not offered.
+    pub ssh: Option<SshConnector>,
 }
 
 /// The live allow list. Removing a key closes nothing by itself; [`IrohTransport::revoke`] does.
@@ -154,8 +166,15 @@ impl ProtocolHandler for Control {
 #[derive(Clone)]
 struct Terminals {
     allowed: Allowed,
-    connector: TerminalConnector,
+    route: Route,
     conns: TerminalConns,
+}
+
+/// What a peer's streams on one protocol are joined to.
+#[derive(Clone)]
+enum Route {
+    Terminal(TerminalConnector),
+    Ssh(SshConnector),
 }
 
 impl std::fmt::Debug for Terminals {
@@ -182,15 +201,21 @@ impl ProtocolHandler for Terminals {
             .entry(id)
             .or_default()
             .push(conn.clone());
-        let room = Arc::new(tokio::sync::Semaphore::new(MAX_TERMINAL_STREAMS));
+        let room = Arc::new(tokio::sync::Semaphore::new(match self.route {
+            Route::Terminal(_) => MAX_TERMINAL_STREAMS,
+            Route::Ssh(_) => MAX_SSH_STREAMS,
+        }));
         while let Ok((send, recv)) = conn.accept_bi().await {
             // Past the limit the stream is dropped, which resets it: the peer sees it refused.
             let Ok(permit) = room.clone().try_acquire_owned() else {
                 continue;
             };
-            let (peer, connector) = (id.to_string(), self.connector.clone());
+            let (peer, route) = (id.to_string(), self.route.clone());
             tokio::spawn(async move {
-                pump(peer, connector, send, recv).await;
+                match route {
+                    Route::Terminal(c) => pump(peer, c, send, recv).await,
+                    Route::Ssh(c) => ssh_pump(peer, c, send, recv).await,
+                }
                 drop(permit);
             });
         }
@@ -218,6 +243,54 @@ async fn pump(
         return;
     };
     join(std_stream, send, recv).await;
+}
+
+/// Join one SSH stream to its connector. The connector speaks to a local stream and tells, when it
+/// is done, whether the host ended the tunnel on purpose: then the QUIC stream is reset with that
+/// code, so the peer can tell a taken-back grant from a connection that simply ended.
+async fn ssh_pump(
+    peer: String,
+    connector: SshConnector,
+    mut send: SendStream,
+    mut recv: iroh::endpoint::RecvStream,
+) {
+    let Ok((mine, theirs)) = std::os::unix::net::UnixStream::pair() else {
+        return;
+    };
+    if mine.set_nonblocking(true).is_err() {
+        return;
+    }
+    let Ok(local) = tokio::net::UnixStream::from_std(mine) else {
+        return;
+    };
+    let run = tokio::task::spawn_blocking(move || connector(&peer, theirs));
+    let (mut from_host, mut to_host) = local.into_split();
+    {
+        let up = async {
+            let _ = tokio::io::copy(&mut recv, &mut to_host).await;
+            let _ = tokio::io::AsyncWriteExt::shutdown(&mut to_host).await;
+        };
+        let down = async {
+            let _ = tokio::io::copy(&mut from_host, &mut send).await;
+        };
+        tokio::pin!(up, down);
+        // The peer finishing its side is not the end (the host's last bytes may still be coming);
+        // the host finishing its side is.
+        tokio::select! {
+            _ = &mut up => { down.await; }
+            _ = &mut down => {}
+        }
+    }
+    drop((from_host, to_host));
+    match run.await.ok().flatten() {
+        Some(code) => {
+            let _ = send.reset(code.into());
+            let _ = recv.stop(code.into());
+        }
+        None => {
+            let _ = send.finish();
+        }
+    }
 }
 
 /// Join a local stream to a QUIC stream until either side ends.
@@ -302,9 +375,15 @@ impl IrohTransport {
         }
         let endpoint = builder
             .secret_key(cfg.secret)
-            .alpns(match cfg.terminals {
-                Some(_) => vec![ALPN.to_vec(), TERMINAL_ALPN.to_vec()],
-                None => vec![ALPN.to_vec()],
+            .alpns({
+                let mut alpns = vec![ALPN.to_vec()];
+                if cfg.terminals.is_some() {
+                    alpns.push(TERMINAL_ALPN.to_vec());
+                }
+                if cfg.ssh.is_some() {
+                    alpns.push(SSH_ALPN.to_vec());
+                }
+                alpns
             })
             .relay_mode(mode)
             .hooks(Gate(allowed.clone(), strangers.clone(), guests.clone()))
@@ -349,7 +428,18 @@ impl IrohTransport {
                 TERMINAL_ALPN,
                 Terminals {
                     allowed: allowed.clone(),
-                    connector,
+                    route: Route::Terminal(connector),
+                    conns: terminal_conns.clone(),
+                },
+            ),
+            None => router,
+        };
+        let router = match cfg.ssh.clone() {
+            Some(connector) => router.accept(
+                SSH_ALPN,
+                Terminals {
+                    allowed: allowed.clone(),
+                    route: Route::Ssh(connector),
                     conns: terminal_conns.clone(),
                 },
             ),
@@ -441,7 +531,7 @@ impl IrohTransport {
         if let Some(conn) = self.terminal_out.lock().await.remove(&id) {
             conn.close(7u32.into(), b"revoked");
         }
-        // Its terminals go with it.
+        // Its terminals and SSH tunnels go with it.
         let open = self
             .terminal_conns
             .lock()

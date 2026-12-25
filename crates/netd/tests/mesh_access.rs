@@ -72,6 +72,7 @@ impl Peer {
             port: None,
             limits: Default::default(),
             terminals: None,
+            ssh: None,
         };
         let (net, inbox) = Net::start_with(
             move || async move { IrohTransport::bind(cfg).await },

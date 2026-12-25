@@ -8,3 +8,4 @@ pub use poimen_net as net;
 pub mod mesh;
 pub mod network;
 pub mod server;
+pub mod ssh_bridge;
