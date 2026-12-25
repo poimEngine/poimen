@@ -102,7 +102,8 @@ pub struct ThreadRequest {
     /// Where it is in the events of its turn.
     pub item: String,
     pub asked_at_ms: i64,
-    /// `pending`, `answered` or `cancelled`.
+    /// `pending`, `answered`, `cancelled` or `unconfirmed`: answered, but the
+    /// agent was lost and nothing says that it got the answer.
     pub state: String,
     pub ask: Ask,
     #[serde(default, skip_serializing_if = "Option::is_none")]

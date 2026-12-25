@@ -89,6 +89,8 @@ depend on a particular agent. It cannot run in a terminal.
   without a turn. The state of the connection is saved before any line leaves,
   so every message, answer and order arrives once. If the new version cannot
   read that state, the turn fails and the agent is stopped.
+* **Lost process.** The turn fails and nothing is sent again. If only the holder
+  is gone, the agent can go on until it notices that its pipes are closed.
 * **Unknown messages** fail the turn. Methods that start with `_` are extensions:
   a notification is ignored and a request gets error `-32601`.
 * **Content.** Text, tools with their results, and plans. Images, audio and

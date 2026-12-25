@@ -823,6 +823,60 @@ fn long_requests_are_read_in_pages() {
 }
 
 #[test]
+fn an_answer_is_unconfirmed_when_the_agent_is_lost_without_a_proof() {
+    let dir = Fixture::new();
+    let mut store = dir.open();
+    let say = |item: &str| AgentEvent::Text {
+        item: item.into(),
+        text: "x".into(),
+    };
+    let close = |item: &str| AgentEvent::Close {
+        item: item.into(),
+        ending: Ending::Done,
+    };
+    for (n, after, state) in [
+        // It could have said this before it read the answer.
+        (1, vec![say("words")], "unconfirmed"),
+        (2, vec![close("tool:b")], "unconfirmed"),
+        (3, vec![close("tool:a")], "answered"),
+        (4, vec![AgentEvent::EndTurn(Ending::Failed)], "answered"),
+    ] {
+        let (thread, attempt) = working(&mut store, n);
+        let AgentEvent::Ask { item, ask, .. } = ask("ask", "rm") else {
+            panic!()
+        };
+        let of = Some("tool:a".into());
+        let events = vec![
+            open("words", ItemKind::AgentMessage),
+            open("tool:a", ItemKind::ToolCall),
+            open("tool:b", ItemKind::ToolCall),
+            AgentEvent::Ask { item, of, ask },
+        ];
+        store
+            .apply_agent_frame(&me(), attempt, 1, events, None)
+            .unwrap();
+        let request = store.thread_requests(Some(thread), false, 0).unwrap();
+        let (request, id) = (request.requests[0].request, Uuid::now_v7());
+        let answer = RequestAnswer::Reject;
+        let decide = |store: &mut Store, id| {
+            let state = |_: &_| Some("state".into());
+            store.answer_request(&me(), thread, request, id, &answer, "me", state)
+        };
+        let (first, _) = decide(&mut store, id).unwrap();
+        store
+            .apply_agent_frame(&me(), attempt, 2, after, None)
+            .unwrap();
+        store.interrupt_thread(&me(), thread, vec![]).unwrap();
+        // It stays decided, and nobody decides again.
+        let (now, new) = decide(&mut store, id).unwrap();
+        assert_eq!((&*now.state, new), (state, false), "{n}");
+        assert_eq!(now.decision, first.decision);
+        let other = decide(&mut store, Uuid::now_v7());
+        assert!(matches!(other, Err(ThreadError::Answered(_))));
+    }
+}
+
+#[test]
 fn an_interruption_cancels_requests_before_the_agent_confirms_it() {
     let dir = Fixture::new();
     let mut store = dir.open();
