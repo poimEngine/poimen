@@ -213,7 +213,8 @@ async fn a_machine_opens_a_tunnel_to_another_through_its_own_transport() {
     let stranger = SecretKey::generate().public();
     let (mut ours, theirs) = std::os::unix::net::UnixStream::pair().unwrap();
     assert!(me.ssh(&stranger.to_string(), theirs).await.is_err());
-    ours.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+    // The other end is already closed, so this reads to the end at once (and macOS refuses a
+    // timeout on such a socket).
     let mut rest = Vec::new();
     ours.read_to_end(&mut rest).unwrap();
     assert!(rest.is_empty());
