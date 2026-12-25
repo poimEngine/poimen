@@ -1,6 +1,7 @@
 //! A conversation with an agent. A thread holds turns, a turn holds items, and
 //! everything that happens is one event with the next number of its thread.
 use serde::{Deserialize, Serialize};
+use serde_json::{Map, Value};
 use uuid::Uuid;
 
 /// A tool result keeps this many bytes: its beginning and its end.
@@ -91,14 +92,79 @@ pub enum Ask {
         omitted: u64,
         options: Vec<Choice>,
     },
+    /// A form to fill in.
+    Question {
+        message: String,
+        /// The `requestedSchema` of the agent, as in ACP and MCP: an object with
+        /// text, numbers, yes or no, and one or several of a list.
+        schema: Value,
+    },
 }
 
 impl Ask {
     pub fn title(&self) -> &str {
         match self {
             Self::Permission { title, .. } => title,
+            Self::Question { message, .. } => message,
         }
     }
+}
+
+/// Whether `content` fills in the form: no unknown field, none missing, and
+/// only values that the agent offered. `pattern` and `format` are not checked.
+pub fn fills(schema: &Value, content: &Map<String, Value>) -> bool {
+    let required = schema["required"].as_array().into_iter().flatten();
+    required
+        .filter_map(Value::as_str)
+        .all(|name| content.contains_key(name))
+        && content
+            .iter()
+            .all(|(name, value)| fits(&schema["properties"][name], value))
+}
+
+fn fits(field: &Value, value: &Value) -> bool {
+    let within = |size: usize, min: &str, max: &str| {
+        let size = size as u64;
+        field[min].as_u64().is_none_or(|min| size >= min)
+            && field[max].as_u64().is_none_or(|max| size <= max)
+    };
+    match (field["type"].as_str(), value) {
+        (Some("boolean"), Value::Bool(_)) => true,
+        (Some("string"), Value::String(text)) => {
+            within(text.chars().count(), "minLength", "maxLength")
+                && offers(field, "oneOf", text).unwrap_or(true)
+        }
+        (Some("array"), Value::Array(all)) => {
+            within(all.len(), "minItems", "maxItems")
+                && all.iter().enumerate().all(|(n, one)| {
+                    let offered = one
+                        .as_str()
+                        .and_then(|t| offers(&field["items"], "anyOf", t));
+                    offered == Some(true) && !all[..n].contains(one)
+                })
+        }
+        (Some(kind @ ("integer" | "number")), Value::Number(number)) => {
+            let bound = |key: &str| field[key].as_f64();
+            (kind == "number" || number.is_i64())
+                && number.as_f64().is_some_and(|n| {
+                    bound("minimum").is_none_or(|min| n >= min)
+                        && bound("maximum").is_none_or(|max| n <= max)
+                })
+        }
+        _ => false,
+    }
+}
+
+/// Whether `text` is in the list of the field, if it has one.
+fn offers(field: &Value, titled: &str, text: &str) -> Option<bool> {
+    let titled = field[titled].as_array();
+    let plain = field["enum"].as_array();
+    if titled.is_none() && plain.is_none() {
+        return None;
+    }
+    let titled = titled.into_iter().flatten().map(|o| &o["const"]);
+    let mut all = titled.chain(plain.into_iter().flatten());
+    Some(all.any(|o| o == text))
 }
 
 /// `item` is unique in its turn. A result has the item of its call in `of`, and
@@ -193,6 +259,61 @@ pub fn clip(text: &str) -> (&str, u64, &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn a_form_takes_only_what_the_agent_offered() {
+        let schema = json!({"required": ["one"], "properties": {
+            "one": {"type": "string", "oneOf": [{"const": "a", "title": "A"}]},
+            "plain": {"type": "string", "enum": ["x"]},
+            "text": {"type": "string", "minLength": 2, "maxLength": 3},
+            "many": {"type": "array", "minItems": 1, "maxItems": 2,
+                     "items": {"anyOf": [{"const": "a"}, {"const": "b"}, {"const": "c"}]}},
+            "listed": {"type": "array", "items": {"type": "string", "enum": ["x"]}},
+            "open": {"type": "array", "items": {}},
+            "whole": {"type": "integer", "minimum": 1, "maximum": 3},
+            "real": {"type": "number", "minimum": 0.5},
+            "yes": {"type": "boolean"},
+            "new": {"type": "telepathy"}
+        }});
+        let fills = |mut content: Value| {
+            let content = content.as_object_mut().unwrap();
+            content.entry("one").or_insert(json!("a"));
+            super::fills(&schema, content)
+        };
+        for good in [
+            json!({}),
+            json!({"plain": "x", "text": "éé", "many": ["b", "a"], "listed": ["x"]}),
+            json!({"whole": 3, "real": 0.5, "yes": false}),
+            json!({"real": 7}),
+        ] {
+            assert!(fills(good.clone()), "{good}");
+        }
+        for bad in [
+            json!({"one": "A"}),
+            json!({"one": null}),
+            json!({"plain": "y"}),
+            json!({"text": "é"}),
+            json!({"text": "long"}),
+            json!({"many": []}),
+            json!({"many": ["a", "a"]}),
+            json!({"many": ["a", "b", "c"]}),
+            json!({"many": ["d"]}),
+            json!({"many": "a"}),
+            json!({"listed": ["y"]}),
+            json!({"open": ["x"]}),
+            json!({"whole": 4}),
+            json!({"whole": 0}),
+            json!({"whole": 1.5}),
+            json!({"real": 0.4}),
+            json!({"yes": "true"}),
+            json!({"new": "x"}),
+            json!({"unknown": "x"}),
+        ] {
+            assert!(!fills(bad.clone()), "{bad}");
+        }
+        assert!(!super::fills(&schema, &Map::new()));
+    }
 
     #[test]
     fn text_is_cut_only_where_a_character_starts() {

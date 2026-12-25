@@ -325,9 +325,12 @@ pub(super) fn answer(
         by,
         |saved| {
             let talk = talk.as_ref().filter(|t| !t.closing)?;
-            let option = saved.decision.as_ref()?.option.as_deref();
+            let given = match answer {
+                RequestAnswer::Form { content } => Some(content.clone().into()),
+                _ => saved.decision.as_ref()?.option.clone().map(Into::into),
+            };
             let mut acp = talk.acp.clone();
-            let line = acp.answer(&saved.item, option)?;
+            let line = acp.answer(&saved.item, given.as_ref())?;
             let state = talk.connection(&acp, std::slice::from_ref(&line));
             next = Some((acp, line));
             state

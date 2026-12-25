@@ -80,7 +80,7 @@ fn run(scenario: &str) -> Outcome {
             acp.cancel().iter().for_each(|line| put(line));
         }
         if let Some(AgentEvent::Ask { item, .. }) = done.events.last()
-            && let Some(line) = acp.answer(item, Some("yes"))
+            && let Some(line) = acp.answer(item, Some(&"yes".into()))
         {
             put(&line);
         }

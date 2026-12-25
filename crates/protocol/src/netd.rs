@@ -53,6 +53,9 @@ impl DoorKind {
 #[serde(deny_unknown_fields)]
 pub struct ClientHello {
     pub ticket: String,
+    /// Which protocol to open to the machine. Absent means a terminal, as before.
+    #[serde(default, skip_serializing_if = "DoorKind::is_terminal")]
+    pub kind: DoorKind,
 }
 
 /// What the helper needs to start. Paths are the daemon's private state directory; nothing here is

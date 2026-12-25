@@ -130,6 +130,8 @@ pub struct IrohTransport {
     terminal_conns: TerminalConns,
     /// Connections this machine opened to peers' terminals, one per peer, reused for every stream.
     terminal_out: Mutex<HashMap<EndpointId, Connection>>,
+    /// The same for SSH tunnels, which travel on connections of their own.
+    ssh_out: Mutex<HashMap<EndpointId, Connection>>,
 }
 
 type TerminalConns = Arc<std::sync::Mutex<HashMap<EndpointId, Vec<Connection>>>>;
@@ -459,6 +461,7 @@ impl IrohTransport {
             peer_relays: std::sync::Mutex::new(HashMap::new()),
             terminal_conns,
             terminal_out: Mutex::new(HashMap::new()),
+            ssh_out: Mutex::new(HashMap::new()),
         })
     }
 
@@ -528,8 +531,10 @@ impl IrohTransport {
         if let Some(peer) = self.shared.peers.lock().await.remove(&id) {
             peer.conn.close(7u32.into(), b"revoked");
         }
-        if let Some(conn) = self.terminal_out.lock().await.remove(&id) {
-            conn.close(7u32.into(), b"revoked");
+        for cache in [&self.terminal_out, &self.ssh_out] {
+            if let Some(conn) = cache.lock().await.remove(&id) {
+                conn.close(7u32.into(), b"revoked");
+            }
         }
         // Its terminals and SSH tunnels go with it.
         let open = self
@@ -541,6 +546,43 @@ impl IrohTransport {
         for conn in open {
             conn.close(7u32.into(), b"revoked");
         }
+    }
+
+    async fn stream(
+        &self,
+        peer: &str,
+        local: std::os::unix::net::UnixStream,
+        alpn: &[u8],
+        cache: &Mutex<HashMap<EndpointId, Connection>>,
+    ) -> io::Result<()> {
+        let id: EndpointId = peer.parse().map_err(other)?;
+        // Only machines on the list: this is the same rule as for sending.
+        if !self
+            .allowed
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains(&id)
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "peer is not allowed",
+            ));
+        }
+        let cached = {
+            let out = cache.lock().await;
+            out.get(&id).filter(|c| c.close_reason().is_none()).cloned()
+        };
+        let conn = match cached {
+            Some(c) => c,
+            None => {
+                let c = self.dial_alpn(id, alpn).await?;
+                cache.lock().await.insert(id, c.clone());
+                c
+            }
+        };
+        let (send, recv) = conn.open_bi().await.map_err(other)?;
+        tokio::spawn(join(local, send, recv));
+        Ok(())
     }
 
     async fn dial(&self, id: EndpointId) -> io::Result<Connection> {
@@ -739,34 +781,12 @@ impl Transport for IrohTransport {
     }
 
     async fn terminal(&self, peer: &str, local: std::os::unix::net::UnixStream) -> io::Result<()> {
-        let id: EndpointId = peer.parse().map_err(other)?;
-        // Only machines on the list: this is the same rule as for sending.
-        if !self
-            .allowed
-            .read()
-            .unwrap_or_else(|e| e.into_inner())
-            .contains(&id)
-        {
-            return Err(io::Error::new(
-                io::ErrorKind::PermissionDenied,
-                "peer is not allowed",
-            ));
-        }
-        let cached = {
-            let out = self.terminal_out.lock().await;
-            out.get(&id).filter(|c| c.close_reason().is_none()).cloned()
-        };
-        let conn = match cached {
-            Some(c) => c,
-            None => {
-                let c = self.dial_alpn(id, TERMINAL_ALPN).await?;
-                self.terminal_out.lock().await.insert(id, c.clone());
-                c
-            }
-        };
-        let (send, recv) = conn.open_bi().await.map_err(other)?;
-        tokio::spawn(join(local, send, recv));
-        Ok(())
+        self.stream(peer, local, TERMINAL_ALPN, &self.terminal_out)
+            .await
+    }
+
+    async fn ssh(&self, peer: &str, local: std::os::unix::net::UnixStream) -> io::Result<()> {
+        self.stream(peer, local, SSH_ALPN, &self.ssh_out).await
     }
 
     async fn revoke(&self, peer: &str) {
