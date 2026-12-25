@@ -36,5 +36,20 @@ class BaselineTests(unittest.TestCase):
         with patch.object(b.sp, "run", return_value=subprocess.CompletedProcess([], 0, "4 Z 0\n5 S 10\n")):
             self.assertEqual(b.process_rss([4, 5]), {5: 10240})
 
+    def test_pss_covers_this_process(self):
+        self.assertGreater(b.process_pss([b.os.getpid()]), 1024**2)
+
+    def test_a_file_that_stays_in_the_cache_is_not_reread(self):
+        with b.tempfile.NamedTemporaryFile(dir="/dev/shm") as file:
+            file.write(b"x" * 4096)
+            file.flush()
+            self.assertFalse(b.reread(file.name))
+
+    def test_a_file_on_disk_is_reread(self):
+        with b.tempfile.NamedTemporaryFile(dir=b.Path(__file__).parent) as file:
+            file.write(b"x" * 4096)
+            file.flush()
+            self.assertTrue(b.reread(file.name))
+
     def test_p95_nearest_rank(self):
         self.assertEqual(b.percentile(list(range(30, 0, -1)), 95), 29)
