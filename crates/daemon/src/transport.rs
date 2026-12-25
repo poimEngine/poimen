@@ -88,6 +88,13 @@ impl OwnedSocket {
             }
             fs::TryLockError::Error(e) => e,
         })?;
+        let bound = Self::bind_locked(runtime_dir, owner_uid);
+        // Closing the file is not enough: a child that is being started holds a copy until its exec.
+        startup.unlock()?;
+        bound
+    }
+
+    fn bind_locked(runtime_dir: &Path, owner_uid: u32) -> io::Result<Self> {
         let path = socket_path(runtime_dir);
         match fs::symlink_metadata(&path) {
             Ok(meta) => {
