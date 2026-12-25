@@ -14,3 +14,7 @@ publish = false
 [profile.release]
 lto = "fat"
 codegen-units = 1
+
+# Full debuginfo made each test-binary link take ~1.1 GB; keep file:line for backtraces.
+[profile.dev]
+debug = "line-tables-only"

@@ -1298,6 +1298,7 @@ fn start_net(
             None => poimen_protocol::v2::Reply::Error {
                 code: "internal".into(),
                 message: "the daemon is stopping".into(),
+                decision: None,
             },
         })
     };

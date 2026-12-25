@@ -337,6 +337,7 @@ impl Peers {
                             None => v2::Reply::Error {
                                 code: "not_implemented".into(),
                                 message: "this machine does not serve peer requests".into(),
+                                decision: None,
                             },
                         };
                         let mut message = PeerMessage::Response {
@@ -353,6 +354,7 @@ impl Peers {
                                     result: v2::Reply::Error {
                                         code: "frame_too_large".into(),
                                         message: "the answer does not fit the agreed frame".into(),
+                                        decision: None,
                                     },
                                 },
                             };
@@ -528,6 +530,7 @@ mod tests {
                 v2::Reply::Error {
                     code: "big".into(),
                     message: "x".repeat(70_000),
+                    decision: None,
                 }
             })),
             None,

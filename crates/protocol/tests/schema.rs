@@ -655,6 +655,31 @@ fn examples() -> Vec<(Operation, Reply)> {
             },
         ),
         (
+            Operation::ThreadRequests {
+                thread: None,
+                resolved: false,
+                after: 0,
+                wait_ms: 10_000,
+            },
+            Reply::ThreadRequests {
+                page: threads::ThreadRequests {
+                    requests: vec![request(None)],
+                    next: None,
+                },
+            },
+        ),
+        (
+            Operation::ThreadAnswer {
+                thread: uid(20),
+                request: uid(23),
+                request_id: uid(24),
+                answer: threads::RequestAnswer::Option { id: "allow".into() },
+            },
+            Reply::ThreadRequest {
+                request: request(Some("allow")).into(),
+            },
+        ),
+        (
             Operation::ThreadClose { thread: uid(20) },
             Reply::Thread {
                 thread: thread("Parser", 4),
@@ -679,6 +704,44 @@ fn thread(title: &str, last: u64) -> threads::ThreadInfo {
         paused: false,
         agent: true,
         steering: true,
+        requests: 0,
+    }
+}
+
+fn request(option: Option<&str>) -> threads::ThreadRequest {
+    let choice = |id: &str, name: &str, kind| threads::Choice {
+        id: id.into(),
+        name: name.into(),
+        kind,
+    };
+    let state = if option.is_some() {
+        "answered"
+    } else {
+        "pending"
+    };
+    threads::ThreadRequest {
+        thread: uid(20),
+        request: uid(23),
+        place: 1,
+        turn: uid(21),
+        item: "ask-2".into(),
+        asked_at_ms: 1_800_000_000_000,
+        state: state.into(),
+        ask: threads::Ask::Permission {
+            title: "Terminal".into(),
+            detail: "cargo test".into(),
+            omitted: 0,
+            options: vec![
+                choice("allow", "Yes", threads::ChoiceKind::AllowOnce),
+                choice("reject", "No", threads::ChoiceKind::RejectOnce),
+            ],
+        },
+        decision: option.map(|option| threads::RequestDecision {
+            request_id: uid(24),
+            option: Some(option.into()),
+            by: "uid:1000/operator".into(),
+            at_ms: 1_800_000_005_000,
+        }),
     }
 }
 
@@ -843,6 +906,7 @@ fn public_schemas_and_examples_follow_rust_types() {
             result: Reply::Error {
                 code: "invalid_request".into(),
                 message: "invalid_request".into(),
+                decision: None,
             },
         };
         assert!(cases.insert(method.into(),json!({"request":request,"response":response,"invalid_request":invalid,"rejection":rejection})).is_none());

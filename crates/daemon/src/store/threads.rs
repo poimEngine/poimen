@@ -6,12 +6,15 @@ use poimen_domain::{
     resource::{Mutation, Rejection, Resource, Spec, Status},
     session::SessionId,
     thread::{
-        AgentEvent, Ending, ItemKind, MAX_EVENT_TEXT, MAX_ITEM_NAME, MAX_THREAD_TITLE, STEER_ITEM,
-        THREAD_MARK, ThreadChange, ThreadEvent, chunks, clip,
+        AgentEvent, Ask, ChoiceKind, Ending, ItemKind, MAX_EVENT_TEXT, MAX_ITEM_NAME,
+        MAX_THREAD_TITLE, STEER_ITEM, THREAD_MARK, ThreadChange, ThreadEvent, chunks, clip,
     },
     topology::{MachineId, WorkspaceId},
 };
-use poimen_protocol::v2::threads::{QueuedMessage, SentMessage, ThreadQueue};
+use poimen_protocol::v2::threads::{
+    QueuedMessage, RequestAnswer, RequestDecision, SentMessage, ThreadQueue, ThreadRequest,
+    ThreadRequests,
+};
 use poimen_protocol::{MAX_FRAME_LEN, v2::ENVELOPE_BUDGET};
 use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
 use serde_json::json;
@@ -26,6 +29,8 @@ use uuid::Uuid;
 // process, and `processed` is the last frame of its holder that was applied.
 // A message keeps its row until the thread is deleted, so that its request can
 // be repeated. `digest` is of the text it was sent with, `text` only waits here.
+// A connection is what a new daemon needs to go on with the agent. It is only
+// there while the agent waits for the user or has not said anything since.
 pub(crate) const SCHEMA: &str = "
     CREATE TABLE IF NOT EXISTS threads (
         uid TEXT PRIMARY KEY, title TEXT NOT NULL, cwd BLOB NOT NULL,
@@ -39,6 +44,10 @@ pub(crate) const SCHEMA: &str = "
     CREATE INDEX IF NOT EXISTS thread_attempt_owner ON thread_attempts(thread_uid);
     CREATE UNIQUE INDEX IF NOT EXISTS one_live_thread_attempt
         ON thread_attempts(thread_uid) WHERE ended=0;
+    CREATE TABLE IF NOT EXISTS thread_connections (
+        attempt_uid TEXT PRIMARY KEY REFERENCES thread_attempts(uid) ON DELETE CASCADE,
+        state TEXT NOT NULL
+    ) STRICT;
     CREATE TABLE IF NOT EXISTS thread_items (
         thread_uid TEXT NOT NULL REFERENCES threads(uid) ON DELETE CASCADE,
         turn_uid TEXT NOT NULL, item TEXT NOT NULL, kind TEXT NOT NULL,
@@ -64,6 +73,15 @@ pub(crate) const SCHEMA: &str = "
         place INTEGER NOT NULL, digest TEXT NOT NULL, version INTEGER NOT NULL, text TEXT,
         state TEXT NOT NULL CHECK(state IN ('queued','started','removed','steered'))
     ) STRICT;
+    CREATE TABLE IF NOT EXISTS thread_requests (
+        place INTEGER PRIMARY KEY AUTOINCREMENT, uid TEXT NOT NULL UNIQUE,
+        thread_uid TEXT NOT NULL REFERENCES threads(uid) ON DELETE CASCADE,
+        turn_uid TEXT NOT NULL, item TEXT NOT NULL, ask TEXT NOT NULL,
+        asked_at_ms INTEGER NOT NULL, decision TEXT,
+        state TEXT NOT NULL CHECK(state IN ('pending','answered','cancelled'))
+    ) STRICT;
+    CREATE UNIQUE INDEX IF NOT EXISTS thread_request_item
+        ON thread_requests(thread_uid,turn_uid,item);
     CREATE UNIQUE INDEX IF NOT EXISTS thread_message_place ON thread_messages(thread_uid,place);
 ";
 /// What a row costs besides its text, so that many tiny events also count.
@@ -93,6 +111,10 @@ pub enum ThreadError {
     Busy,
     /// The cursor is ahead of the thread.
     CursorExpired,
+    /// The agent did not offer that option.
+    InvalidOption,
+    /// Someone else answered first.
+    Answered(RequestDecision),
     Resource(ResourceError),
 }
 
@@ -100,7 +122,8 @@ impl ThreadError {
     pub fn code(&self) -> &'static str {
         match self {
             Self::Missing => "not_found",
-            Self::Conflict => "conflict",
+            Self::Conflict | Self::Answered(_) => "conflict",
+            Self::InvalidOption => "invalid_option",
             Self::VendorRequired => "vendor_required",
             Self::QueueFull => "queue_full",
             Self::QuotaExceeded => "quota_exceeded",
@@ -155,6 +178,8 @@ pub struct ThreadRecord {
     pub paused: bool,
     /// Whether an agent process serves it.
     pub agent: bool,
+    /// How many requests of the agent wait for an answer.
+    pub requests: u32,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -330,8 +355,17 @@ fn close_item(
     thread: Uuid,
     turn: Uuid,
     item: String,
-    ending: Ending,
+    mut ending: Ending,
 ) -> Result<()> {
+    // Whatever closes a request before its answer, it cannot be approved later.
+    let cancelled = tx.execute(
+        "UPDATE thread_requests SET state='cancelled'
+         WHERE thread_uid=?1 AND turn_uid=?2 AND item=?3 AND state='pending'",
+        params![thread.to_string(), turn.to_string(), item],
+    )?;
+    if cancelled == 1 {
+        ending = Ending::Cancelled;
+    }
     let closed = tx.execute(
         "UPDATE thread_items SET state='closed'
          WHERE thread_uid=?1 AND turn_uid=?2 AND item=?3 AND state<>'closed'",
@@ -405,6 +439,26 @@ fn apply(
             AgentEvent::Open { item, kind, of } => open_item(tx, thread, turn()?, item, kind, of)?,
             AgentEvent::Text { item, text } => write_text(tx, thread, turn()?, &item, &text)?,
             AgentEvent::Close { item, ending } => close_item(tx, thread, turn()?, item, ending)?,
+            AgentEvent::Ask { item, of, ask } => {
+                let turn = turn()?;
+                open_item(tx, thread, turn, item.clone(), ItemKind::Request, of)?;
+                write_text(tx, thread, turn, &item, ask.title())?;
+                let body = serde_json::to_string(&ask)?;
+                weigh(tx, thread, body.len() as i64 + EVENT_COST)?;
+                tx.execute(
+                    "INSERT INTO thread_requests(uid,thread_uid,turn_uid,item,ask,asked_at_ms,state)
+                     VALUES(?1,?2,?3,?4,?5,?6,'pending')",
+                    params![
+                        Uuid::now_v7().to_string(),
+                        thread.to_string(),
+                        turn.to_string(),
+                        item,
+                        body,
+                        now_ms() as i64
+                    ],
+                )?;
+                touch(tx, owner, thread)?;
+            }
             AgentEvent::EndTurn(ending) => end_turn(tx, owner, thread, turn()?, ending)?,
         }
     }
@@ -508,6 +562,76 @@ fn steered(db: &Connection, thread: Uuid, uid: Uuid) -> Result<String> {
         Some("done") => "delivered".into(),
         Some(other) => other.into(),
     })
+}
+
+fn keep_connection(tx: &Transaction<'_>, attempt: &str, state: Option<&str>) -> Result<()> {
+    match state {
+        Some(state) => tx.execute(
+            "INSERT OR REPLACE INTO thread_connections VALUES(?1,?2)",
+            [attempt, state],
+        )?,
+        None => tx.execute(
+            "DELETE FROM thread_connections WHERE attempt_uid=?1",
+            [attempt],
+        )?,
+    };
+    Ok(())
+}
+
+/// The agent process that serves the thread now.
+fn live_attempt(db: &Connection, thread: Uuid) -> Result<Option<String>> {
+    Ok(db
+        .query_row(
+            "SELECT uid FROM thread_attempts WHERE thread_uid=?1 AND ended=0",
+            [thread.to_string()],
+            |r| r.get(0),
+        )
+        .optional()?)
+}
+
+/// The option that the agent gets for `answer`, and how its item ends.
+fn choose(ask: &Ask, answer: &RequestAnswer) -> Result<(Option<String>, Ending)> {
+    let Ask::Permission { options, .. } = ask;
+    let found = match answer {
+        RequestAnswer::Option { id } => {
+            let found = options.iter().find(|o| o.id == *id);
+            Some(found.ok_or(ThreadError::InvalidOption)?)
+        }
+        RequestAnswer::Reject => options.iter().find(|o| o.kind == ChoiceKind::RejectOnce),
+    };
+    let ending = match found {
+        Some(option) if option.kind.allows() => Ending::Done,
+        _ => Ending::Failed,
+    };
+    Ok((found.map(|o| o.id.clone()), ending))
+}
+
+const REQUEST: &str = "SELECT place,uid,thread_uid,turn_uid,item,asked_at_ms,state,ask,decision
+    FROM thread_requests";
+
+fn request(row: &rusqlite::Row<'_>) -> Result<ThreadRequest> {
+    let uid = |n| -> Result<Uuid> {
+        let text: String = row.get(n)?;
+        text.parse().map_err(|_| ThreadError::Invalid)
+    };
+    let decision: Option<String> = row.get(8)?;
+    Ok(ThreadRequest {
+        place: row.get(0)?,
+        request: uid(1)?,
+        thread: uid(2)?,
+        turn: uid(3)?,
+        item: row.get(4)?,
+        asked_at_ms: row.get(5)?,
+        state: row.get(6)?,
+        ask: serde_json::from_str(&row.get::<_, String>(7)?)?,
+        decision: decision.map(|d| serde_json::from_str(&d)).transpose()?,
+    })
+}
+
+fn read_request(db: &Connection, thread: Uuid, uid: Uuid) -> Result<ThreadRequest> {
+    let mut query = db.prepare_cached(&format!("{REQUEST} WHERE uid=?1 AND thread_uid=?2"))?;
+    let mut rows = query.query([uid.to_string(), thread.to_string()])?;
+    request(rows.next()?.ok_or(ThreadError::Missing)?)
 }
 
 /// It becomes a resource later or never. Either way nobody else can have it.
@@ -636,7 +760,9 @@ impl Store {
                 "SELECT title,cwd,created_at_ms,seq,bytes,vendor,coalesce(paused,0),
                      (SELECT count(*) FROM thread_messages
                       WHERE thread_uid=threads.uid AND state='queued'),
-                     EXISTS(SELECT 1 FROM thread_attempts WHERE thread_uid=threads.uid AND ended=0)
+                     EXISTS(SELECT 1 FROM thread_attempts WHERE thread_uid=threads.uid AND ended=0),
+                     (SELECT count(*) FROM thread_requests
+                      WHERE thread_uid=threads.uid AND state='pending')
                  FROM threads LEFT JOIN thread_queues ON thread_uid=uid WHERE uid=?1",
                 [uid.to_string()],
                 |r| {
@@ -651,6 +777,7 @@ impl Store {
                         paused: r.get(6)?,
                         queued: r.get(7)?,
                         agent: r.get(8)?,
+                        requests: r.get(9)?,
                     })
                 },
             )
@@ -1015,6 +1142,20 @@ impl Store {
             if unsent {
                 end_turn(&tx, owner, thread, turn, Ending::Cancelled)?;
             }
+            if let Some(attempt) = live_attempt(&tx, thread)? {
+                keep_connection(&tx, &attempt, None)?;
+            }
+            // The agent can take its time, but nobody approves anything now.
+            let asked: Vec<String> = tx
+                .prepare(
+                    "SELECT item FROM thread_requests
+                     WHERE thread_uid=?1 AND turn_uid=?2 AND state='pending'",
+                )?
+                .query_map([thread.to_string(), turn.to_string()], |r| r.get(0))?
+                .collect::<rusqlite::Result<_>>()?;
+            for item in asked {
+                close_item(&tx, thread, turn, item, Ending::Cancelled)?;
+            }
         }
         tx.commit()?;
         sent(&self.conn, thread, turn)
@@ -1039,6 +1180,7 @@ impl Store {
 
     /// Save a correction before the agent gets it, as an open item of its turn.
     /// How the item closes says whether it was delivered.
+    #[allow(clippy::too_many_arguments)]
     pub fn correct_turn(
         &mut self,
         owner: &MachineId,
@@ -1047,6 +1189,7 @@ impl Store {
         uid: Uuid,
         text: &str,
         quota: u64,
+        connection: Option<&str>,
     ) -> Result<SentMessage> {
         let tx = self.thread_tx()?;
         let row = read_kind(&tx, thread, "Thread")?;
@@ -1069,9 +1212,93 @@ impl Store {
         let item = format!("{STEER_ITEM}{uid}");
         open_item(&tx, thread, turn, item.clone(), ItemKind::UserMessage, None)?;
         write_text(&tx, thread, turn, &item, text)?;
+        if let Some(attempt) = live_attempt(&tx, thread)? {
+            keep_connection(&tx, &attempt, connection)?;
+        }
         let sent = sent(&tx, thread, uid)?;
         tx.commit()?;
         Ok(sent)
+    }
+
+    /// Requests after place `after`, as many as fit one frame.
+    pub fn thread_requests(
+        &self,
+        thread: Option<Uuid>,
+        resolved: bool,
+        after: u64,
+    ) -> Result<ThreadRequests> {
+        if let Some(thread) = thread {
+            read_kind(&self.conn, thread, "Thread")?;
+        }
+        let mut query = self.conn.prepare_cached(&format!(
+            "{REQUEST} WHERE (?1 IS NULL OR thread_uid=?1) AND (?2 OR state='pending')
+             AND place>?3 ORDER BY place"
+        ))?;
+        let thread = thread.map(|t| t.to_string());
+        let mut rows = query.query(params![thread, resolved, after as i64])?;
+        let mut page = ThreadRequests {
+            requests: vec![],
+            next: None,
+        };
+        let mut room = MAX_FRAME_LEN - ENVELOPE_BUDGET - 64;
+        while let Some(row) = rows.next()? {
+            let row = request(row)?;
+            let size = serde_json::to_vec(&row)?.len() + 1;
+            if size > room {
+                page.next = page.requests.last().map(|r| r.place);
+                break;
+            }
+            room -= size;
+            page.requests.push(row);
+        }
+        Ok(page)
+    }
+
+    /// Save the first answer to a request, before the agent gets it. `true`
+    /// when this call decided. Repeating the call returns the same decision.
+    /// Without an agent that waits (`connection`) nobody decides any more.
+    /// Otherwise it is what a new daemon needs to send the answer.
+    #[allow(clippy::too_many_arguments)]
+    pub fn answer_request(
+        &mut self,
+        owner: &MachineId,
+        thread: Uuid,
+        uid: Uuid,
+        request_id: Uuid,
+        answer: &RequestAnswer,
+        by: &str,
+        connection: impl FnOnce(&ThreadRequest) -> Option<String>,
+    ) -> Result<(ThreadRequest, bool)> {
+        let tx = self.thread_tx()?;
+        let old = read_request(&tx, thread, uid)?;
+        let (option, ending) = choose(&old.ask, answer)?;
+        if let Some(first) = &old.decision {
+            if first.request_id == request_id && first.option == option {
+                return Ok((old, false));
+            }
+            return Err(ThreadError::Answered(first.clone()));
+        }
+        if old.state != "pending" {
+            return Err(ThreadError::Conflict);
+        }
+        let decision = RequestDecision {
+            request_id,
+            option,
+            by: by.into(),
+            at_ms: now_ms() as i64,
+        };
+        tx.execute(
+            "UPDATE thread_requests SET state='answered',decision=?2 WHERE uid=?1",
+            params![uid.to_string(), serde_json::to_string(&decision)?],
+        )?;
+        close_item(&tx, thread, old.turn, old.item, ending)?;
+        touch(&tx, owner, thread)?;
+        let new = read_request(&tx, thread, uid)?;
+        let attempt = live_attempt(&tx, thread)?.ok_or(ThreadError::Conflict)?;
+        let state = connection(&new).ok_or(ThreadError::Conflict)?;
+        keep_connection(&tx, &attempt, Some(&state))?;
+        tx.commit()?;
+        Ok((new, true))
     }
 
     pub fn active_turn(&self, thread: Uuid) -> Result<Option<Uuid>> {
@@ -1092,6 +1319,26 @@ impl Store {
         }
         tx.commit()?;
         Ok(uid)
+    }
+
+    /// The agent process that a new daemon can go on with: its attempt, its
+    /// last applied frame and the state of its connection.
+    pub fn saved_connection(&self, thread: Uuid) -> Result<Option<(Uuid, u64, String)>> {
+        let found: Option<(String, u64, String)> = self
+            .conn
+            .query_row(
+                "SELECT uid,processed,state FROM thread_attempts
+                 JOIN thread_connections ON attempt_uid=uid WHERE thread_uid=?1 AND ended=0",
+                [thread.to_string()],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .optional()?;
+        found
+            .map(|(uid, seq, state)| {
+                let uid = uid.parse().map_err(|_| ThreadError::Invalid)?;
+                Ok((uid, seq, state))
+            })
+            .transpose()
     }
 
     pub fn thread_attempt(&self, uid: Uuid) -> Result<ThreadAttempt> {
@@ -1158,6 +1405,9 @@ impl Store {
         if let Some(turn) = active_turn(&tx, thread)? {
             end_turn(&tx, owner, thread, turn, Ending::Failed)?;
         }
+        if let Some(attempt) = live_attempt(&tx, thread)? {
+            keep_connection(&tx, &attempt, None)?;
+        }
         tx.execute(
             "UPDATE thread_attempts SET ended=1 WHERE thread_uid=?1",
             [thread.to_string()],
@@ -1169,13 +1419,15 @@ impl Store {
     /// Apply one frame of the holder, with its number, in a single transaction.
     /// `false` means that it was applied before. After an error nothing changed,
     /// and only `Gap` is solved by sending another frame. A frame that says
-    /// nothing still has to come, with no events.
+    /// nothing still has to come, with no events. `connection` replaces the
+    /// saved one.
     pub fn apply_agent_frame(
         &mut self,
         owner: &MachineId,
         attempt: Uuid,
         seq: u64,
         events: Vec<AgentEvent>,
+        connection: Option<&str>,
     ) -> Result<bool> {
         let state = self.thread_attempt(attempt)?;
         if seq <= state.processed {
@@ -1191,6 +1443,7 @@ impl Store {
         let thread = state.thread;
         let tx = self.thread_tx()?;
         apply(&tx, owner, thread, events)?;
+        keep_connection(&tx, &attempt.to_string(), connection)?;
         tx.execute(
             "UPDATE thread_attempts SET processed=?2 WHERE uid=?1",
             params![attempt.to_string(), seq as i64],

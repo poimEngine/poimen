@@ -2,10 +2,13 @@
 use poimen_daemon::{Store, ThreadError, state_db_path};
 use poimen_domain::{
     session::SessionId,
-    thread::{AgentEvent, Ending, ItemKind, MAX_TOOL_RESULT, ThreadChange, ThreadEvent},
+    thread::{
+        AgentEvent, Ask, Choice, ChoiceKind, Ending, ItemKind, MAX_TOOL_RESULT, ThreadChange,
+        ThreadEvent,
+    },
     topology::MachineId,
 };
-use poimen_protocol::v2::threads::SentMessage;
+use poimen_protocol::v2::threads::{RequestAnswer, SentMessage};
 use rusqlite::Connection;
 use std::{fs, path::Path, path::PathBuf};
 use uuid::Uuid;
@@ -85,7 +88,9 @@ fn waiting(store: &Store, thread: Uuid) -> Vec<String> {
 }
 fn finish(store: &mut Store, attempt: Uuid, seq: u64, ending: Ending) {
     let end = vec![AgentEvent::EndTurn(ending)];
-    store.apply_agent_frame(&me(), attempt, seq, end).unwrap();
+    store
+        .apply_agent_frame(&me(), attempt, seq, end, None)
+        .unwrap();
 }
 fn open(item: &str, kind: ItemKind) -> AgentEvent {
     AgentEvent::Open {
@@ -98,6 +103,28 @@ fn text(item: &str, text: &str) -> AgentEvent {
     AgentEvent::Text {
         item: item.into(),
         text: text.into(),
+    }
+}
+fn ask(item: &str, detail: &str) -> AgentEvent {
+    let choice = |id: &str, kind| Choice {
+        id: id.into(),
+        name: id.into(),
+        kind,
+    };
+    let options = vec![
+        choice("never", ChoiceKind::RejectAlways),
+        choice("yes", ChoiceKind::AllowOnce),
+        choice("no", ChoiceKind::RejectOnce),
+    ];
+    AgentEvent::Ask {
+        item: item.into(),
+        of: None,
+        ask: Ask::Permission {
+            title: detail.into(),
+            detail: detail.into(),
+            omitted: 0,
+            options,
+        },
     }
 }
 fn all(store: &Store, thread: Uuid, mut after: u64) -> Vec<ThreadEvent> {
@@ -132,7 +159,7 @@ fn frames_apply_once_and_in_order_across_restarts() {
         open("m1", ItemKind::AgentMessage),
         text("m1", "one "),
     ];
-    let apply = |s: &mut Store, seq, events| s.apply_agent_frame(&me(), attempt, seq, events);
+    let apply = |s: &mut Store, seq, events| s.apply_agent_frame(&me(), attempt, seq, events, None);
     assert!(apply(&mut store, 1, first.clone()).unwrap());
     let before = all(&store, thread, 0);
     assert!(!apply(&mut store, 1, first.clone()).unwrap());
@@ -186,7 +213,7 @@ fn a_reader_continues_from_its_cursor_inside_a_message() {
             events.insert(0, open("m1", ItemKind::AgentMessage));
         }
         store
-            .apply_agent_frame(&me(), attempt, seq, events)
+            .apply_agent_frame(&me(), attempt, seq, events, None)
             .unwrap();
         full += &part;
         // It reads now and then, always from where it stopped.
@@ -225,7 +252,9 @@ fn a_long_message_is_paged_and_a_long_tool_result_is_cut() {
         },
         text("r1", &result),
     ];
-    store.apply_agent_frame(&me(), attempt, 1, events).unwrap();
+    store
+        .apply_agent_frame(&me(), attempt, 1, events, None)
+        .unwrap();
     let events = all(&store, thread, 0);
     assert!(said(&events, "m1") == long);
     let kept = said(&events, "r1");
@@ -237,7 +266,7 @@ fn a_long_message_is_paged_and_a_long_tool_result_is_cut() {
     assert_eq!(kept.len() as u64 + omitted.unwrap(), result.len() as u64);
     // A second part would go after the end that was kept.
     let more = vec![text("r1", "more")];
-    let more = store.apply_agent_frame(&me(), attempt, 2, more);
+    let more = store.apply_agent_frame(&me(), attempt, 2, more, None);
     assert!(matches!(more, Err(ThreadError::Invalid)));
 }
 
@@ -260,7 +289,7 @@ fn a_thread_has_one_active_turn_and_one_live_process() {
     store.interrupt_thread(&me(), thread, vec![]).unwrap();
     let status = store.thread(thread).unwrap().resource.status;
     assert_eq!((&*status.phase, &*status.reason), ("idle", "failed"));
-    let late = store.apply_agent_frame(&me(), attempt, 1, vec![]);
+    let late = store.apply_agent_frame(&me(), attempt, 1, vec![], None);
     assert!(matches!(late, Err(ThreadError::Conflict)));
     let next = store
         .open_thread_attempt(thread, SessionId::new(2))
@@ -289,10 +318,14 @@ fn a_full_quota_stops_new_turns_but_not_the_current_one() {
         open("m1", ItemKind::AgentMessage),
         text("m1", &"x".repeat(5_000)),
     ];
-    store.apply_agent_frame(&me(), attempt, 1, events).unwrap();
+    store
+        .apply_agent_frame(&me(), attempt, 1, events, None)
+        .unwrap();
     assert!(store.threads_usage().unwrap() > quota);
     let events = vec![text("m1", "the end"), AgentEvent::EndTurn(Ending::Done)];
-    store.apply_agent_frame(&me(), attempt, 2, events).unwrap();
+    store
+        .apply_agent_frame(&me(), attempt, 2, events, None)
+        .unwrap();
     store.interrupt_thread(&me(), thread, vec![]).unwrap();
     drop(store);
 
@@ -332,7 +365,7 @@ fn deleting_a_thread_leaves_no_text_in_the_files() {
             let body = word.repeat(1 + (seq * 37 % 900) as usize);
             let events = vec![open(&item, ItemKind::AgentMessage), text(&item, &body)];
             store
-                .apply_agent_frame(&me(), attempt, seq, events)
+                .apply_agent_frame(&me(), attempt, seq, events, None)
                 .unwrap();
         }
     }
@@ -340,12 +373,21 @@ fn deleting_a_thread_leaves_no_text_in_the_files() {
         store.delete_thread(&me(), thread),
         Err(ThreadError::Conflict)
     ));
-    let end = vec![AgentEvent::EndTurn(Ending::Done)];
-    store.apply_agent_frame(&me(), attempt, 401, end).unwrap();
+    let end = vec![
+        ask("last", "FORGETCOMMAND"),
+        AgentEvent::EndTurn(Ending::Done),
+    ];
+    store
+        .apply_agent_frame(&me(), attempt, 401, end, None)
+        .unwrap();
     // The process could still have text of this thread in its own log.
     assert!(store.delete_thread(&me(), thread).is_err());
     store.interrupt_thread(&me(), thread, vec![]).unwrap();
-    assert!(dir.holds("FORGETTEXT") && dir.holds("FORGETTITLE"));
+    assert!(
+        ["TEXT", "TITLE", "COMMAND"]
+            .iter()
+            .all(|w| dir.holds(&format!("FORGET{w}")))
+    );
     let kept = all(&store, other, 0);
 
     store.delete_thread(&me(), thread).unwrap();
@@ -407,7 +449,7 @@ fn killed_writer() {
     let mut store = Store::open(Path::new(&dir)).unwrap();
     for seq in store.thread_attempt(attempt).unwrap().processed + 1.. {
         let events = vec![text("m1", &format!("{seq} ")), text("m1", "and ")];
-        let new = store.apply_agent_frame(&me(), attempt, seq, events);
+        let new = store.apply_agent_frame(&me(), attempt, seq, events, None);
         assert!(new.unwrap());
     }
 }
@@ -418,7 +460,9 @@ fn a_killed_daemon_never_leaves_half_a_frame() {
     let mut store = dir.open();
     let (thread, attempt) = working(&mut store, 1);
     let first = vec![open("m1", ItemKind::AgentMessage)];
-    store.apply_agent_frame(&me(), attempt, 1, first).unwrap();
+    store
+        .apply_agent_frame(&me(), attempt, 1, first, None)
+        .unwrap();
     drop(store);
     let mut last = 1;
     for round in 0..8 {
@@ -461,9 +505,12 @@ fn no_text_reaches_the_resources_or_the_event_log() {
         AgentEvent::ProviderSession("PRIVATE".into()),
         open("PRIVATE", ItemKind::AgentMessage),
         text("PRIVATE", "PRIVATE"),
+        ask("PRIVATE-ask", "PRIVATE"),
         AgentEvent::EndTurn(Ending::Done),
     ];
-    store.apply_agent_frame(&me(), attempt, 1, events).unwrap();
+    store
+        .apply_agent_frame(&me(), attempt, 1, events, None)
+        .unwrap();
     let count = |sql: &str| -> u32 { dir.db().query_row(sql, [], |r| r.get(0)).unwrap() };
     assert_eq!(
         count("SELECT count(*) FROM threads WHERE title='PRIVATE'"),
@@ -505,8 +552,9 @@ fn a_database_from_before_threads_gets_them_and_keeps_its_rows() {
     drop(store);
     dir.db()
         .execute_batch(
-            "DROP TABLE thread_messages; DROP TABLE thread_queues;
-             DROP TABLE thread_events; DROP TABLE thread_items; DROP TABLE thread_attempts;
+            "DROP TABLE thread_requests; DROP TABLE thread_messages; DROP TABLE thread_queues;
+             DROP TABLE thread_events; DROP TABLE thread_items; DROP TABLE thread_connections;
+             DROP TABLE thread_attempts;
              DROP TABLE threads; DROP INDEX one_unfinished_turn;",
         )
         .unwrap();
@@ -569,7 +617,15 @@ fn a_queue_is_edited_only_by_who_saw_it_and_survives_a_restart() {
     assert_eq!(next.as_deref(), Some("SECRETnew"));
     // Only the turn in progress can be corrected.
     let correct = |s: &mut Store, turn| {
-        s.correct_turn(&me(), thread, turn, Uuid::now_v7(), "SECRETfix", QUOTA)
+        s.correct_turn(
+            &me(),
+            thread,
+            turn,
+            Uuid::now_v7(),
+            "SECRETfix",
+            QUOTA,
+            None,
+        )
     };
     assert!(matches!(
         correct(&mut store, ids[2]),
@@ -615,7 +671,7 @@ fn a_paused_queue_waits_for_who_saw_the_pause() {
     let info = store.thread(thread).unwrap();
     assert_eq!(info.resource.status.phase, "cancel_pending");
     let correct =
-        |s: &mut Store, turn| s.correct_turn(&me(), thread, turn, Uuid::now_v7(), "x", QUOTA);
+        |s: &mut Store, turn| s.correct_turn(&me(), thread, turn, Uuid::now_v7(), "x", QUOTA, None);
     assert!(matches!(
         correct(&mut store, first),
         Err(ThreadError::Conflict)
@@ -674,4 +730,130 @@ fn a_full_queue_is_read_in_pages() {
     let sent = store.send_to_thread(&me(), other, Uuid::now_v7(), &long, Some("v"), false, QUOTA);
     assert_eq!(sent.unwrap().0.state, "queued");
     assert_eq!(waiting(&store, other), [long]);
+}
+
+#[test]
+fn an_answer_is_saved_once_and_survives_a_restart() {
+    let dir = Fixture::new();
+    let mut store = dir.open();
+    let (thread, attempt) = working(&mut store, 1);
+    let before = store.thread(thread).unwrap();
+    let events = vec![ask("a", "one"), ask("b", "two"), ask("c", "three")];
+    store
+        .apply_agent_frame(&me(), attempt, 1, events, None)
+        .unwrap();
+    let asked = store.thread(thread).unwrap();
+    assert_eq!(asked.requests, 3);
+    // Whoever watches the resources finds out.
+    assert!(asked.resource.resource_version > before.resource.resource_version);
+    let list = |store: &Store, resolved| store.thread_requests(None, resolved, 0).unwrap().requests;
+    let all = list(&store, false);
+    let id = Uuid::now_v7();
+    let say = |store: &mut Store, n: usize, id, answer: &RequestAnswer, waits: bool| {
+        let state = |_: &_| waits.then(|| "state".into());
+        store.answer_request(&me(), thread, all[n].request, id, answer, "me", state)
+    };
+    let option = |id: &str| RequestAnswer::Option { id: id.into() };
+    // Nobody would get it.
+    let gone = say(&mut store, 0, id, &option("yes"), false);
+    assert!(matches!(gone, Err(ThreadError::Conflict)));
+    let (first, new) = say(&mut store, 0, id, &option("yes"), true).unwrap();
+    assert!(new && first.state == "answered");
+    drop(store);
+    let mut store = dir.open();
+    // The same order, also when the agent is gone.
+    let again = say(&mut store, 0, id, &option("yes"), false).unwrap();
+    assert_eq!(again, (first.clone(), false));
+    for (id, answer) in [(id, option("no")), (Uuid::now_v7(), option("yes"))] {
+        let other = say(&mut store, 0, id, &answer, true);
+        assert!(
+            matches!(other, Err(ThreadError::Answered(d)) if Some(&d) == first.decision.as_ref())
+        );
+    }
+    // A rejection never becomes one that the agent remembers.
+    let (no, _) = say(&mut store, 1, Uuid::now_v7(), &RequestAnswer::Reject, true).unwrap();
+    assert_eq!(no.decision.unwrap().option.as_deref(), Some("no"));
+    assert_eq!(list(&store, false), all[2..]);
+    // Its turn ends well without it, and it does not look approved.
+    finish(&mut store, attempt, 2, Ending::Done);
+    let late = say(&mut store, 2, Uuid::now_v7(), &option("yes"), true);
+    assert!(matches!(late, Err(ThreadError::Conflict)));
+    let states: Vec<_> = list(&store, true).into_iter().map(|r| r.state).collect();
+    assert_eq!(states, ["answered", "answered", "cancelled"]);
+    let after = all[1].place;
+    let rest = store.thread_requests(Some(thread), true, after).unwrap();
+    assert_eq!(rest.requests.len(), 1);
+    let ends: Vec<_> = self::all(&store, thread, 0)
+        .into_iter()
+        .filter_map(|e| match e.change {
+            ThreadChange::ItemClosed { item, ending } if item != "user" => Some(ending),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(ends, [Ending::Done, Ending::Failed, Ending::Cancelled]);
+    assert_eq!(store.thread(thread).unwrap().requests, 0);
+}
+
+#[test]
+fn long_requests_are_read_in_pages() {
+    let dir = Fixture::new();
+    let mut store = dir.open();
+    let (_, attempt) = working(&mut store, 1);
+    let long = "x".repeat(20 * 1024);
+    let events = (0..5).map(|n| ask(&format!("a{n}"), &long)).collect();
+    store
+        .apply_agent_frame(&me(), attempt, 1, events, None)
+        .unwrap();
+    let (mut seen, mut after) = (0, 0);
+    loop {
+        let page = store.thread_requests(None, false, after).unwrap();
+        assert!(serde_json::to_vec(&page).unwrap().len() < 64 * 1024);
+        assert!(page.requests.iter().all(|r| r.place > after));
+        seen += page.requests.len();
+        match page.next {
+            Some(next) => after = next,
+            None => break,
+        }
+    }
+    assert_eq!(seen, 5);
+}
+
+#[test]
+fn an_interruption_cancels_requests_before_the_agent_confirms_it() {
+    let dir = Fixture::new();
+    let mut store = dir.open();
+    let (thread, attempt) = working(&mut store, 1);
+    let turn = store.active_turn(thread).unwrap().unwrap();
+    store
+        .apply_agent_frame(&me(), attempt, 1, vec![ask("a", "one")], Some("state"))
+        .unwrap();
+    let asked = store.thread_requests(None, false, 0).unwrap().requests;
+    let (from, seq, state) = store.saved_connection(thread).unwrap().unwrap();
+    assert_eq!((from, seq, &*state), (attempt, 1, "state"));
+    store.cancel_turn(&me(), thread, turn, false).unwrap();
+    assert_eq!(store.active_turn(thread).unwrap(), Some(turn));
+    // Nor does a new daemon go on with that agent.
+    assert_eq!(store.saved_connection(thread).unwrap(), None);
+    let id = Uuid::now_v7();
+    let answer = RequestAnswer::Reject;
+    let state = |_: &_| Some("state".into());
+    let late = store.answer_request(&me(), thread, asked[0].request, id, &answer, "me", state);
+    assert!(matches!(late, Err(ThreadError::Conflict)));
+}
+
+#[test]
+fn an_agent_that_is_gone_leaves_nothing_of_its_connection() {
+    let dir = Fixture::new();
+    let mut store = dir.open();
+    let (thread, attempt) = working(&mut store, 1);
+    let left = || -> u32 {
+        let count = "SELECT count(*) FROM thread_connections";
+        dir.db().query_row(count, [], |r| r.get(0)).unwrap()
+    };
+    store
+        .apply_agent_frame(&me(), attempt, 1, vec![ask("a", "one")], Some("state"))
+        .unwrap();
+    assert_eq!(left(), 1);
+    store.interrupt_thread(&me(), thread, vec![]).unwrap();
+    assert_eq!(left(), 0);
 }

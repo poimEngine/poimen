@@ -1,15 +1,17 @@
 //! Turns of a conversation: one agent process on pipes for each thread that is
 //! in use. What the agent says is saved before it is confirmed or answered.
 use super::{Shared, capacity, handle_stop, lock, start_reserved};
+use crate::ThreadError;
 use crate::agent_channel::{AgentChannel, Received};
 use crate::transport::session_dir;
 use poimen_domain::session::SessionId;
 use poimen_domain::thread::{AgentEvent, STEER_ITEM};
 use poimen_domain::topology::MachineId;
 use poimen_protocol::holder::FrameKind;
-use poimen_protocol::v2::threads::{MAX_MESSAGE, SentMessage};
+use poimen_protocol::v2::threads::{MAX_MESSAGE, RequestAnswer, SentMessage, ThreadRequest};
 use poimen_protocol::{ErrorCode, ResponseBody};
 use poimen_providers::acp::{Acp, Fault, failure};
+use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use std::io;
@@ -45,7 +47,30 @@ pub(super) struct Talk {
     closing: bool,
 }
 
+/// What a new daemon needs to go on with an agent that waits for the user.
+/// If it cannot read the one of another version, the turn fails as before.
+#[derive(Serialize, Deserialize)]
+struct Connection {
+    acp: Acp,
+    /// The number of the last line that the agent got before `lines`. The
+    /// holder drops the ones that it already had.
+    input_seq: u64,
+    lines: Vec<String>,
+}
+
 impl Talk {
+    /// Its state once `lines` are sent too.
+    // ponytail: rewritten whole on every frame while a request waits. The text
+    // of other tools in progress goes with it. Save parts if it gets large.
+    fn connection(&self, acp: &Acp, lines: &[String]) -> Option<String> {
+        let connection = Connection {
+            acp: acp.clone(),
+            input_seq: self.input_seq,
+            lines: self.lines.iter().chain(lines).cloned().collect(),
+        };
+        serde_json::to_string(&connection).ok()
+    }
+
     fn flush(&mut self) -> io::Result<()> {
         if self.acp.ready()
             && let Some(message) = self.message.take()
@@ -221,8 +246,8 @@ pub(super) fn interrupt(
     drop(store);
     if active && let Some(talk) = &mut talk {
         talk.message = None;
-        let line = talk.acp.cancel();
-        talk.lines.extend(line);
+        let lines = talk.acp.cancel();
+        talk.lines.extend(lines);
         // Without a process its reader ends the turn.
         let _ = talk.flush();
     }
@@ -259,16 +284,68 @@ pub(super) fn steer(
     if !talk.acp.steering() {
         return Err("steering_unsupported");
     }
+    let mut acp = talk.acp.clone();
+    let line = acp.steer(&format!("{STEER_ITEM}{request}"), text);
+    let state = acp.waits().then(|| talk.connection(&acp, line.as_slice()));
+    let state = state.flatten();
+    let quota = shared.threads_quota;
     let sent = store
-        .correct_turn(&owner, thread, turn, request, text, shared.threads_quota)
+        .correct_turn(&owner, thread, turn, request, text, quota, state.as_deref())
         .map_err(|e| e.code())?;
     drop(store);
-    let line = talk.acp.steer(&format!("{STEER_ITEM}{request}"), text);
+    talk.acp = acp;
     talk.lines.extend(line);
     // Without a process its reader ends the turn.
     let _ = talk.flush();
     shared.control.signal();
     Ok(sent)
+}
+
+/// Give the agent the first answer to what it asked, once it is saved.
+pub(super) fn answer(
+    shared: &Shared,
+    thread: Uuid,
+    request: Uuid,
+    request_id: Uuid,
+    answer: &RequestAnswer,
+    by: &str,
+) -> Result<ThreadRequest, ThreadError> {
+    let owner = owner(shared);
+    let live = lock(&shared.conversations);
+    // The reader and an interruption also change the agent and the store
+    // together, so what is pending here is what the agent waits for.
+    let mut talk = live.get(&thread).map(|t| lock(t));
+    let mut next = None;
+    let (saved, first) = lock(&shared.store).answer_request(
+        &owner,
+        thread,
+        request,
+        request_id,
+        answer,
+        by,
+        |saved| {
+            let talk = talk.as_ref().filter(|t| !t.closing)?;
+            let option = saved.decision.as_ref()?.option.as_deref();
+            let mut acp = talk.acp.clone();
+            let line = acp.answer(&saved.item, option)?;
+            let state = talk.connection(&acp, std::slice::from_ref(&line));
+            next = Some((acp, line));
+            state
+        },
+    )?;
+    if first
+        && let Some(talk) = &mut talk
+        && let Some((acp, line)) = next
+    {
+        talk.acp = acp;
+        talk.lines.push(line);
+        // Without a process its reader ends the turn.
+        let _ = talk.flush();
+    }
+    drop(talk);
+    drop(live);
+    shared.control.signal();
+    Ok(saved)
 }
 
 /// Whether the agent of a thread takes corrections, once it is ready. `None`
@@ -318,14 +395,7 @@ fn converse(weak: &Weak<Shared>, thread: Uuid, cwd: &str, agent: &Agent, talk: &
         _ if closing => Some(Fault::Ended.events()),
         (Ok(attempt), Some(id), Some(dir)) => {
             let open = || AgentChannel::open(&dir, id);
-            let listening = open().and_then(|input| Ok((input, open()?)));
-            match listening {
-                Ok((input, out)) => {
-                    lock(talk).out = Some(out);
-                    listen(weak, thread, attempt, talk, input)
-                }
-                Err(_) => Some(Fault::Ended.events()),
-            }
+            listen(weak, thread, attempt, 1, talk, open)
         }
         (Err(text), ..) => Some(failure(text)),
         _ => Some(failure(NOT_STARTED)),
@@ -392,21 +462,25 @@ fn start(
 }
 
 /// Read until the agent cannot be used any more, and say why. `None` when the
-/// daemon ends.
+/// daemon ends. `seq` is the first frame that is not saved.
 fn listen(
     weak: &Weak<Shared>,
     thread: Uuid,
     attempt: Uuid,
+    mut seq: u64,
     talk: &Mutex<Talk>,
-    mut input: AgentChannel,
+    open: impl Fn() -> io::Result<AgentChannel>,
 ) -> Option<Vec<AgentEvent>> {
     let ended = || Some(Fault::Ended.events());
+    let (Ok(mut input), Ok(out)) = (open(), open()) else {
+        return ended();
+    };
+    lock(talk).out = Some(out);
     if lock(talk).flush().is_err() {
         return ended();
     }
     let limit = Instant::now() + START_LIMIT;
-    let mut started = false;
-    let mut seq = 1;
+    let mut started = seq > 1;
     loop {
         let wait = if started {
             READ_WAIT
@@ -437,7 +511,18 @@ fn listen(
             .events
             .iter()
             .any(|e| matches!(e, AgentEvent::EndTurn(_)));
-        let saved = lock(&shared.store).apply_agent_frame(&owner, attempt, seq, step.events);
+        let state = talk
+            .acp
+            .waits()
+            .then(|| talk.connection(&talk.acp, &step.send));
+        let state = state.flatten();
+        let saved = lock(&shared.store).apply_agent_frame(
+            &owner,
+            attempt,
+            seq,
+            step.events,
+            state.as_deref(),
+        );
         if saved.is_err() {
             return Some(failure("The conversation could not be saved."));
         }
@@ -496,8 +581,44 @@ fn stop(shared: &Shared, id: SessionId) {
     }
 }
 
-/// Finish what a previous daemon left. Its agents are stopped: what they were
-/// asked and what they already did is not known here.
+/// Go on with an agent that waits for the user, if its state was saved.
+fn resume(shared: &Arc<Shared>, thread: Uuid, session: SessionId) -> bool {
+    let saved = lock(&shared.store).saved_connection(thread);
+    let Ok(Some((attempt, seq, state))) = saved else {
+        return false;
+    };
+    let Ok(connection) = serde_json::from_str::<Connection>(&state) else {
+        return false;
+    };
+    let talk = Arc::new(Mutex::new(Talk {
+        acp: connection.acp,
+        session: Some(session),
+        out: None,
+        lines: connection.lines,
+        input_seq: connection.input_seq,
+        message: None,
+        closing: false,
+    }));
+    // An answer can come before the agent is reached.
+    lock(&shared.conversations).insert(thread, talk.clone());
+    let dir = session_dir(&shared.cfg.runtime_dir, session);
+    let weak = Arc::downgrade(shared);
+    let work = move || {
+        let open = || AgentChannel::open(&dir, session);
+        let why = listen(&weak, thread, attempt, seq + 1, &talk, open);
+        if let (Some(why), Some(shared)) = (why, weak.upgrade()) {
+            close(&shared, thread, Some(session), why);
+        }
+    };
+    if thread::Builder::new().spawn(work).is_err() {
+        lock(&shared.conversations).remove(&thread);
+        return false;
+    }
+    true
+}
+
+/// Finish what a previous daemon left. An agent that waits for the user goes
+/// on. The others are stopped: what they already did is not known here.
 pub(super) fn recover(shared: &Arc<Shared>) -> io::Result<()> {
     let owner = owner(shared);
     let mut store = lock(&shared.store);
@@ -512,6 +633,9 @@ pub(super) fn recover(shared: &Arc<Shared>) -> io::Result<()> {
         close(shared, thread, None, why());
     }
     for (thread, session) in running {
+        if session.is_some_and(|id| resume(shared, thread, id)) {
+            continue;
+        }
         let shared = shared.clone();
         thread::Builder::new().spawn(move || close(&shared, thread, session, why()))?;
     }

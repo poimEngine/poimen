@@ -280,6 +280,7 @@ fn boot(
                 v2::Reply::Error {
                     code: "internal".into(),
                     message: "the daemon did not answer in time".into(),
+                    decision: None,
                 }
             })
         })

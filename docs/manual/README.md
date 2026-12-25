@@ -738,6 +738,7 @@ Poimen incluye de serie **4 proveedores**, **8 roles**, **3 patrones multi-rol**
 
 - `simulator` viene dentro del binario. `claude`, `codex` y `gemini` (`agy`) usan programas externos. Consulta [cómo se entregan las instrucciones](agentes.md). Puedes declarar vendors propios en `[vendors.<nombre>]` **solo en ámbito de usuario** (el archivo de proyecto `.poimen/config.toml` rechaza `[vendors]` por seguridad).
 - `acp_mode` marca un vendor que habla ACP (Agent Client Protocol) en lugar de usar un terminal, y dice qué modo de permisos debe confirmar antes de recibir un mensaje. Las conversaciones con ese vendor ya se pueden usar desde el SDK, con los métodos `thread_*` del protocolo; todavía no hay comandos ni pantalla, y `poimen spawn` lo rechaza. Usa un nombre propio para no perder el `claude` o `codex` de terminal.
+  - Cuando ese agente pide permiso, espera tu respuesta y sigue ocupando memoria. `thread_requests` enseña el comando o los cambios y `thread_answer` elige una de las opciones del agente o lo rechaza. Solo vale la primera respuesta y queda guardado quién decidió. «Permitir siempre» lo recuerda el agente y puede durar más que la conversación.
 - **Roles integrados (8):**
   - `brain` (`claude`, `resource_role = "lead"`, `permission_ceiling = "full"`, `can_spawn = true`, skills: `plan-tasks`, `poimen-orchestrate`, `poimen-bus`)
   - `coder` (`codex`, `worktree = true`, `resource_role = "active"`, `permission_ceiling = "edit"`, skills: `implement-task`, `write-tests`, `conventional-commits`)
@@ -855,6 +856,7 @@ chmod 600 ~/.config/poimen/config.toml ~/.config/poimen/init.lua 2>/dev/null || 
 
 | Fecha | Issues / PRs | Cambios reflejados en este manual |
 |---|---|---|
+| 2026-12-25 | Issue #326 (permisos de los agentes) | Un agente ACP que pide permiso ya no recibe un rechazo automático: espera a que respondas desde el SDK con una de sus opciones o la rechaces. Solo llega la primera respuesta y se guarda quién decidió y cuándo. Interrumpir el turno o cerrar el agente cancela lo que estaba pendiente. Si el daemon se reinicia mientras el agente espera, la petición y el agente siguen ahí. Los comandos y la pantalla llegan después. |
 | 2026-12-24 | Issue #325 (enviar, encolar e interrumpir) | Un cliente del SDK ya puede conversar con un agente ACP: enviar mensajes, dejarlos en cola, editarlos o quitarlos, corregir un turno en curso si el agente lo admite, interrumpirlo y cerrar el agente. La cola sobrevive al reinicio del daemon y queda en pausa tras una interrupción, un fallo o un reinicio. Cerrar un agente le hace olvidar la conversación, aunque el texto siga guardado. Los comandos y la pantalla llegan después. |
 | 2026-12-24 | Issue #324 (agentes por ACP, base) | Nueva clave `acp_mode` en `[vendors.<nombre>]`, para agentes que hablan ACP. El daemon ya puede arrancarlos y guardar su conversación, pero todavía no hay comandos ni pantalla para usarlos. |
 | 2026-12-24 | Issue #323 (conversaciones, base) | Nueva clave `[threads] quota_mib`: espacio máximo para las conversaciones con agentes (256 MiB). El daemon ya puede guardarlas y borrarlas, pero todavía no hay comandos ni pantalla para usarlas. |

@@ -2254,6 +2254,7 @@ pub(crate) fn control_error(e: poimen_sdk::ControlError) -> CliError {
         ControlError::Transport(_) => "connection_error",
         ControlError::UnsupportedVersion { .. } => "unsupported_version",
         ControlError::MissingCapability(_) => "unsupported_capability",
+        ControlError::Answered(_) => "conflict",
         ControlError::InvalidReply => "unexpected_response",
         ControlError::DeadlineExpired => "deadline_expired",
         ControlError::Rejected { code, message } => return runtime_err(code, message),

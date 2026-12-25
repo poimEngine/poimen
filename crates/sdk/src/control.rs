@@ -2,6 +2,7 @@
 //! session v1, where only existing reads can be performed.
 use crate::{PoimenClient, SdkError};
 use poimen_local::deadline::monotonic_ms;
+pub use poimen_protocol::v2::threads::RequestDecision;
 pub use poimen_protocol::v2::{Dependency, Node, Operation, Plan, Reply, Resource, Selector, Uuid};
 use poimen_protocol::v2::{MAX_DEADLINE_MS, Request, Response, VERSIONS};
 pub use poimen_protocol::watch::{Change, Frame, Next, Page};
@@ -20,6 +21,8 @@ pub enum ControlError {
         code: String,
         message: String,
     },
+    /// Someone answered this request of an agent before.
+    Answered(RequestDecision),
     InvalidReply,
 }
 
@@ -43,6 +46,7 @@ impl fmt::Display for ControlError {
             Self::MissingCapability(method) => write!(f, "missing capability {method}"),
             Self::DeadlineExpired => f.write_str("control deadline expired"),
             Self::Rejected { code, message } => write!(f, "{code}: {message}"),
+            Self::Answered(first) => write!(f, "conflict: answered before by {}", first.by),
             Self::InvalidReply => f.write_str("unexpected control reply"),
         }
     }
@@ -130,7 +134,11 @@ impl ControlClient {
             Reply::Error { code, .. } if code == "deadline_expired" => {
                 Err(ControlError::DeadlineExpired)
             }
-            Reply::Error { code, message } => Err(ControlError::Rejected { code, message }),
+            Reply::Error {
+                decision: Some(first),
+                ..
+            } => Err(ControlError::Answered(first)),
+            Reply::Error { code, message, .. } => Err(ControlError::Rejected { code, message }),
             reply if matches_request(&req.operation, &reply) => Ok(reply),
             _ => Err(ControlError::InvalidReply),
         }
@@ -298,6 +306,26 @@ fn matches_request(op: &Operation, reply: &Reply) -> bool {
             | Operation::ThreadQueueResume { thread, .. },
             Reply::ThreadQueue { queue },
         ) => *thread == queue.thread,
+        (Operation::ThreadRequests { thread, after, .. }, Reply::ThreadRequests { page }) => page
+            .requests
+            .iter()
+            .all(|r| thread.is_none_or(|t| t == r.thread) && r.place > *after),
+        (
+            Operation::ThreadAnswer {
+                thread,
+                request: uid,
+                request_id,
+                ..
+            },
+            Reply::ThreadRequest { request },
+        ) => {
+            *thread == request.thread
+                && *uid == request.request
+                && request
+                    .decision
+                    .as_ref()
+                    .is_some_and(|d| d.request_id == *request_id)
+        }
         (Operation::PullLinks { worktree, .. }, Reply::PullLinks { worktree: id, .. }) => {
             worktree == id
         }

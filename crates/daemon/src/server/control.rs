@@ -378,6 +378,7 @@ impl Session<'_> {
                 crate::git::Changed::Refused(message) => Reply::Error {
                     code: "git_failed".into(),
                     message,
+                    decision: None,
                 },
             },
         )
@@ -1198,6 +1199,18 @@ impl Session<'_> {
                 request_id,
                 text,
             } => self.thread_steer(deadline, thread, turn, request_id, &text),
+            Operation::ThreadRequests {
+                thread,
+                resolved,
+                after,
+                wait_ms,
+            } => self.thread_requests(conn, deadline, thread, resolved, after, wait_ms),
+            Operation::ThreadAnswer {
+                thread,
+                request,
+                request_id,
+                answer,
+            } => self.thread_answer(deadline, thread, request, request_id, &answer),
             Operation::ResolvePane { pane } => {
                 let target = pane.parse::<PaneId>().map_err(|_| "invalid_request")?;
                 self.authorize(&target.workspace().to_string())?;
@@ -1221,6 +1234,7 @@ fn error(code: &str) -> Reply {
     Reply::Error {
         code: code.into(),
         message: reason(code).into(),
+        decision: None,
     }
 }
 
@@ -1258,6 +1272,7 @@ fn reason(code: &str) -> &str {
         "not_structured" => "this vendor has no `acp_mode`, so it only runs in a terminal",
         "steering_unsupported" => "this agent takes no corrections, so nothing was sent or queued",
         "not_ready" => "the agent is still starting, so nothing was sent or queued",
+        "invalid_option" => "the agent did not offer this option",
         "invalid_config" => "your configuration cannot be read, run `poimen config check`",
         "message_too_large" => "a message takes up to 60 KiB as JSON",
         "queue_full" => "this conversation already has 50 messages waiting",

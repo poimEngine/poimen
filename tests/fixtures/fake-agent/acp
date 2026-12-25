@@ -2,7 +2,10 @@
 """Offline ACP v1 agent. Its argument selects what it does. No model, network or account."""
 import json
 import os
+import select
 import signal
+import socket
+import subprocess
 import sys
 import time
 
@@ -38,8 +41,61 @@ def ask(method, **params):
     """Send a request and wait for its answer."""
     send(id="ask-1", method=method, params={"sessionId": SESSION, **params})
     answer = receive()
+    if answer.get("method") == "session/cancel":
+        say("stopping ")
+        answer = receive()
     assert answer["id"] == "ask-1", answer
     return answer
+
+
+OPTIONS = [
+    {"optionId": "yes", "name": "Allow", "kind": "allow_once"},
+    {"optionId": "always", "name": "Allow all", "kind": "allow_always"},
+    {"optionId": "no", "name": "Reject", "kind": "reject_once"},
+]
+
+
+def permission(command, options=OPTIONS):
+    call = {"toolCallId": "call-1", "title": "Terminal", "rawInput": {"command": command}}
+    return {"toolCall": call, "options": options}
+
+
+def show(answer):
+    outcome = answer["result"]["outcome"]
+    say(f"<{outcome.get('optionId', outcome['outcome'])}>")
+    return outcome["outcome"]
+
+
+def wait_for(name):
+    while not os.path.exists(name):
+        time.sleep(0.01)
+
+
+def approve():
+    """What a tool of the agent gets when it answers for the user."""
+    wait_for("asked")
+    with open("asked") as file:
+        thread, request, new = file.read().split()
+    daemon = socket.socket(socket.AF_UNIX)
+    daemon.connect("run/daemon.sock")
+
+    def call(message):
+        body = json.dumps(message).encode()
+        daemon.sendall(len(body).to_bytes(4, "big") + body)
+        size = int.from_bytes(daemon.recv(4, socket.MSG_WAITALL), "big")
+        return json.loads(daemon.recv(size, socket.MSG_WAITALL))
+
+    hello = call({"id": 1, "type": "hello", "versions": [2]})
+    if hello["type"] != "hello_ok":
+        return print(hello["code"])
+    answer = {"thread": thread, "request": request, "request_id": new}
+    for method, params in [
+        ("thread_requests", {}),
+        ("thread_answer", {**answer, "answer": {"kind": "option", "id": "yes"}}),
+    ]:
+        end = int(time.monotonic() * 1000) + 5000
+        reply = call({"id": 2, "deadline_ms": end, "operation": {"method": method, **params}})
+        print(reply["result"].get("code", reply["result"]["type"]))
 
 
 def turn():
@@ -70,15 +126,54 @@ def turn():
         for method in ("fs/read_text_file", "terminal/create"):
             assert ask(method, path="/etc/passwd")["error"]["code"] == -32601
     elif scenario == "permission":
-        answer = ask(
-            "session/request_permission",
-            toolCall={"toolCallId": "call-1", "title": "touch file"},
-            options=[
-                {"optionId": "yes", "name": "Allow", "kind": "allow_once"},
-                {"optionId": "no", "name": "Reject", "kind": "reject_once"},
-            ],
-        )
-        assert answer["result"] == {"outcome": {"outcome": "selected", "optionId": "no"}}, answer
+        text = prompt["params"]["prompt"][0]["text"]
+        if show(ask("session/request_permission", **permission(text))) == "cancelled":
+            return "cancelled"
+    elif scenario == "steer_asks":
+        params = {"sessionId": SESSION, **permission("rm")}
+        send(id=5, method="session/request_permission", params=params)
+        order = receive()
+        wait_for("go")
+        send(id=order["id"], result={"outcome": "injected"})
+        show(receive())
+        return "end_turn"
+    elif scenario == "goes_on":
+        show(ask("session/request_permission", **permission("rm")))
+        receive()
+    elif scenario == "quiet_after":
+        answer = ask("session/request_permission", **permission("rm"))
+        wait_for("go")
+        # The same answer again would be waiting here.
+        if select.select([sys.stdin], [], [], 0.5)[0]:
+            say("twice ")
+        show(answer)
+        return "end_turn"
+    elif scenario == "only_allow":
+        show(ask("session/request_permission", **permission("rm", OPTIONS[:2])))
+    elif scenario == "two_permissions":
+        for name in ("first", "second"):
+            params = {"sessionId": SESSION, **permission(name)}
+            send(id=name, method="session/request_permission", params=params)
+        for _ in range(2):
+            answer = receive()
+            say(answer["id"])
+            show(answer)
+    elif scenario == "withdraws":
+        params = {"sessionId": SESSION, **permission("rm")}
+        send(id=5, method="session/request_permission", params=params)
+        wait_for("withdraw")
+        send(method="$/cancel_request", params={"requestId": 5})
+        assert receive()["error"]["code"] == -32800
+        # This one is left without an answer.
+        send(id=6, method="session/request_permission", params=params)
+        wait_for("leave")
+    elif scenario == "self_approve":
+        params = {"sessionId": SESSION, **permission("rm")}
+        send(id=5, method="session/request_permission", params=params)
+        tool = subprocess.run([sys.argv[0], "approve"], capture_output=True, text=True)
+        say(tool.stdout + tool.stderr)
+        show(receive())
+        return "end_turn"
     elif scenario == "cancel":
         say("working")
         while receive().get("method") != "session/cancel":
@@ -128,6 +223,10 @@ def turn():
     return "end_turn"
 
 
+if scenario == "approve":
+    approve()
+    sys.exit(0)
+
 while True:
     prompt = receive()
     method = prompt.get("method")
@@ -138,7 +237,7 @@ while True:
             time.sleep(0.01)
         assert not any(prompt["params"]["clientCapabilities"].values()), prompt
         version = 2 if scenario == "version" else 1
-        meta = {"_meta": {"steering": {"supported": True}}} if scenario == "steer" else {}
+        meta = {"_meta": {"steering": {"supported": True}}} if scenario.startswith("steer") else {}
         result = {"protocolVersion": version, "agentCapabilities": {}, **meta}
         send(id=prompt["id"], result=result)
     elif method == "session/new":

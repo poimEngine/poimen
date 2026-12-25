@@ -2666,6 +2666,7 @@ dependencies = [
  "poimen-sdk",
  "poimen-tui",
  "regex-automata",
+ "rusqlite",
  "serde_json",
  "toml",
  "uuid",
