@@ -350,9 +350,10 @@ def terminal(lab):
     out = lab.call("--runtime-dir", lab.root / "run", "spawn", "tester", "--no-worktree", "--name", "example",
                    "--vendor", lab.kind, "ORDER run touch no.txt", raw=True)
     assert out.returncode == 0, out.stderr
+    # Codex can take half a minute to call the model when the computer is busy.
     # Claude is told to read the task from a file. The others get it as if it was typed.
     word = "TASK.json" if lab.kind == "claude" else "ORDER run touch no.txt"
-    until("the task did not reach the model", lambda: any(word in s["body"] for s in lab.server.seen), 30)
+    until("the task did not reach the model", lambda: any(word in s["body"] for s in lab.server.seen))
     assert not lab.log.exists(), "it used the adapter"
     return "the task reaches the model from " + subprocess.run([lab.cli, "--version"], text=True, capture_output=True, env=lab.env).stdout.strip()
 
