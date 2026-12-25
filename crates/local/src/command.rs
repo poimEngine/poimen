@@ -239,10 +239,7 @@ mod tests {
         assert_eq!(error.kind(), io::ErrorKind::TimedOut);
         let pid: i32 = String::from_utf8(pid).unwrap().trim().parse().unwrap();
         let end = soon(3000);
-        while crate::process_birth(pid as u32).is_ok()
-            && !std::fs::read_to_string(format!("/proc/{pid}/stat"))
-                .is_ok_and(|s| s.contains(") Z "))
-        {
+        while !crate::process_gone(pid as u32) {
             assert!(Instant::now() < end, "helper {pid} survived");
             std::thread::sleep(Duration::from_millis(10));
         }

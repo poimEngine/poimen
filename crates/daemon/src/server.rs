@@ -266,7 +266,7 @@ fn serve_inner(
                 let _ = thread::Builder::new().spawn(move || handle_client(s, conn, client_id));
             }
             Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
-                thread::sleep(Duration::from_millis(15));
+                poimen_local::wait_client(owned.listener(), Duration::from_millis(15));
             }
             Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
             Err(e) => return Err(e),
@@ -1305,8 +1305,10 @@ fn start_net(
         let sessions = weak
             .upgrade()
             .map_or(0, |s| lock(&s.registry).sessions.len() as u32);
-        let (total, available) = host_memory_mib();
-        (sessions, total, available)
+        let (total, available) = poimen_local::process::machine_memory();
+        // The peer reads zero as unknown.
+        let mib = |bytes: Option<u64>| bytes.unwrap_or(0) >> 20;
+        (sessions, mib(total), mib(available))
     });
     // The door for terminals that peers watch, opened before the helper so it can use it at once.
     let door = open_terminal_door(shared, &shared.cfg.runtime_dir.clone(), settings.ssh_port);
@@ -1723,21 +1725,6 @@ fn handle_peer_revoke(shared: &Arc<Shared>, peer: &str, workspace: Option<&str>)
             format!("cannot revoke peer access: {e}"),
         ),
     }
-}
-
-/// (total, available) memory of the machine in MiB, from `/proc/meminfo`; zeros where it cannot be read.
-fn host_memory_mib() -> (u64, u64) {
-    let Ok(text) = std::fs::read_to_string("/proc/meminfo") else {
-        return (0, 0);
-    };
-    let kib = |key: &str| {
-        text.lines()
-            .find_map(|l| l.strip_prefix(key))
-            .and_then(|v| v.split_whitespace().next())
-            .and_then(|v| v.parse::<u64>().ok())
-            .unwrap_or(0)
-    };
-    (kib("MemTotal:") / 1024, kib("MemAvailable:") / 1024)
 }
 
 fn handle_list_access(shared: &Shared, session: SessionId) -> ResponseBody {

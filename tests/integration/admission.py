@@ -18,7 +18,7 @@ SLEEP = ("--", "/bin/sleep", "20")
 
 class Admission(unittest.TestCase):
     def launch(self, budget=2048):
-        tmp = tempfile.TemporaryDirectory(dir="/tmp", prefix="pa-")
+        tmp = tempfile.TemporaryDirectory(dir=os.path.realpath("/tmp"), prefix="pa-")
         self.addCleanup(tmp.cleanup)
         home = Path(tmp.name)
         self.env = dict(HOME=str(home), PATH=str(home) + ":" + os.defpath, XDG_STATE_HOME=str(home / "data"),

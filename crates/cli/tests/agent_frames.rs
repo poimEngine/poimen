@@ -1,5 +1,4 @@
 //! An agent on pipes, held by the real `poimen holder` process.
-#![cfg(target_os = "linux")]
 use poimen_domain::session::SessionId;
 use poimen_protocol::holder::{HolderRequestBody as Ask, HolderResponseBody as Answer, *};
 use poimen_protocol::{ErrorCode, read_frame};
@@ -21,9 +20,7 @@ fn until(what: &str, mut done: impl FnMut() -> bool) {
     }
 }
 fn alive(pid: u32) -> bool {
-    let stat = fs::read_to_string(format!("/proc/{pid}/stat")).unwrap_or_default();
-    stat.rsplit_once(')')
-        .is_some_and(|(_, rest)| !rest.trim_start().starts_with(['Z', 'X']))
+    poimen_local::process::process(pid).is_some()
 }
 
 struct Holder {
@@ -243,17 +240,7 @@ fn an_agent_nobody_reads_waits_and_then_delivers_everything() {
     assert_eq!(c.state(), full, "it kept reading");
     assert_eq!(full.3, Some(FrameStall::Full));
     assert!(full.2 <= 32 * 1024 * 1024 && alive(c.pid));
-    let rss = fs::read_to_string(format!("/proc/{}/status", holder.child.id())).unwrap();
-    let rss: u64 = rss
-        .lines()
-        .find_map(|l| {
-            l.strip_prefix("VmRSS:")?
-                .trim()
-                .strip_suffix(" kB")?
-                .parse()
-                .ok()
-        })
-        .unwrap();
+    let rss = poimen_local::process::resident_bytes(holder.child.id()).unwrap() / 1024;
     assert!(rss < 24 * 1024, "the holder uses {rss} KiB");
     for seq in 1..=40 {
         let (kind, size, data) = c.frame(seq).unwrap();
@@ -359,7 +346,9 @@ impl Client {
 
 #[test]
 fn stopping_an_agent_ends_everything_it_started() {
-    let mut holder = Holder::agent("sleep 300 & echo $!; setsid sleep 300 & echo $!; wait");
+    let mut holder = Holder::agent(
+        "sleep 300 & echo $!; perl -MPOSIX -e 'setsid; exec @ARGV' sleep 300 & echo $!; wait",
+    );
     let mut c = holder.client();
     let pids: Vec<u32> = (1..=2).map(|n| c.text(n).parse().unwrap()).collect();
     assert!(pids.iter().all(|p| alive(*p)));
@@ -372,9 +361,8 @@ fn stopping_an_agent_ends_everything_it_started() {
         other => panic!("{other:?}"),
     }
     // As on a PTY, the session identifies what belongs to the agent.
-    let stat = fs::read_to_string(format!("/proc/{}/stat", c.pid)).unwrap();
-    let session = stat.rsplit_once(')').unwrap().1.split_whitespace().nth(3);
-    assert_eq!(session, Some(c.pid.to_string().as_str()));
+    let agent = poimen_local::process::process(c.pid).unwrap();
+    assert_eq!(agent.session, c.pid);
     assert_eq!(c.ask(Ask::Terminate), Answer::Done);
     until("the holder stayed", || holder.ended());
     assert!(!pids.iter().any(|p| alive(*p)));

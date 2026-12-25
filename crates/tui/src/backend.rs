@@ -991,28 +991,18 @@ fn focus_session_anywhere(
 }
 
 fn active_workspace_cwd(state: &ViewState) -> Option<PathBuf> {
-    #[cfg(target_os = "linux")]
-    {
-        let focused = state.panes.focused();
-        let pid = focused
-            .and_then(|sid| state.sessions.iter().find(|s| s.id == sid))
-            .and_then(|s| s.child_pid)
-            .or_else(|| {
-                state
-                    .sessions
-                    .iter()
-                    .find(|s| s.workspace == state.active_workspace && s.child_pid.is_some())
-                    .and_then(|s| s.child_pid)
-            })?;
-        std::fs::read_link(format!("/proc/{pid}/cwd"))
-            .ok()
-            .filter(|p| p.is_dir())
-    }
-    #[cfg(not(target_os = "linux"))]
-    {
-        let _ = state;
-        None
-    }
+    let focused = state.panes.focused();
+    let pid = focused
+        .and_then(|sid| state.sessions.iter().find(|s| s.id == sid))
+        .and_then(|s| s.child_pid)
+        .or_else(|| {
+            state
+                .sessions
+                .iter()
+                .find(|s| s.workspace == state.active_workspace && s.child_pid.is_some())
+                .and_then(|s| s.child_pid)
+        })?;
+    poimen_local::process::working_dir(pid).filter(|p| p.is_dir())
 }
 
 fn format_catalog_lines(rows: &[String]) -> Vec<String> {

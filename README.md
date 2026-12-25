@@ -4,9 +4,11 @@ Poimen is a local-first Rust runtime for coding agents and shells. Run agents in
 
 Use it when a task outlives a terminal window, two agents need to edit the same repository independently, or a reviewer needs a handoff they can find later. This repository contains the terminal runtime and its clients. Native desktop development lives in [Poimen App](https://github.com/poimEngine/poimen-app).
 
-[Try Poimen on Linux](#try-poimen-on-linux) · [See how sessions stay alive](#how-sessions-stay-alive) · [Contribute](#contribute)
+[Try Poimen](#try-poimen) · [See how sessions stay alive](#how-sessions-stay-alive) · [Contribute](#contribute)
 
-## Try Poimen on Linux
+## Try Poimen
+
+Poimen runs on Linux x86-64 and macOS arm64.
 
 With Git, rustup and a C build toolchain installed, build the pinned revision of the dependencies and open the terminal UI:
 

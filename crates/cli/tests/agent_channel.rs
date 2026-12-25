@@ -1,5 +1,4 @@
 //! An agent on pipes through the real daemon, killed while it reads.
-#![cfg(target_os = "linux")]
 use poimen_daemon::agent_channel::{AgentChannel, Received};
 use poimen_daemon::{Config, current_uid, query_status, read_meta, serve, session_dir};
 use poimen_domain::session::SessionId;
@@ -23,9 +22,7 @@ fn until(what: &str, mut done: impl FnMut() -> bool) {
     }
 }
 fn alive(pid: u32) -> bool {
-    let stat = fs::read_to_string(format!("/proc/{pid}/stat")).unwrap_or_default();
-    stat.rsplit_once(')')
-        .is_some_and(|(_, rest)| !rest.trim_start().starts_with(['Z', 'X']))
+    poimen_local::process::process(pid).is_some()
 }
 
 /// Not a check of its own: the tests run it as the daemon process. No command

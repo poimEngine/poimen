@@ -113,7 +113,8 @@ COMMANDS:
   help                         Show this help
 
 ENVIRONMENT:
-  POIMEN_RUNTIME_DIR           Overrides the runtime directory (default: $XDG_RUNTIME_DIR/poimen)";
+  POIMEN_RUNTIME_DIR           Overrides the runtime directory (default: $XDG_RUNTIME_DIR/poimen;
+                               on macOS without it, the private folder of the user)";
 
 pub fn run<I>(args: I) -> Result<(), String>
 where

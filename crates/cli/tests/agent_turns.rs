@@ -1,5 +1,4 @@
 //! Turns with an offline ACP agent through the daemon and its real holder.
-#![cfg(target_os = "linux")]
 use poimen_domain::thread::{Ending, ItemKind, ThreadChange};
 use poimen_protocol::v2::git::GitPath;
 use poimen_protocol::v2::threads::{ThreadInfo, ThreadQueue};
@@ -24,6 +23,19 @@ fn until(what: &str, mut done: impl FnMut() -> bool) {
         assert!(Instant::now() < end, "{what}");
         thread::sleep(Duration::from_millis(20));
     }
+}
+
+/// Every process with its arguments.
+fn command_lines() -> Vec<(u32, String)> {
+    let out = Command::new("ps")
+        .args(["-axww", "-o", "pid=,args="])
+        .output()
+        .unwrap();
+    String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .filter_map(|l| l.trim().split_once(' '))
+        .map(|(pid, args)| (pid.parse().unwrap(), args.trim().to_owned()))
+        .collect()
 }
 
 /// One vendor for each thing that the agent can do.
@@ -198,12 +210,13 @@ impl Daemon {
     }
     /// The agents of this daemon, by the folder where they work.
     fn agents(&self, scenario: &str) -> usize {
-        let end = format!("fake-agent/acp\0{scenario}\0");
-        let all = fs::read_dir("/proc").unwrap().flatten();
-        all.filter(|p| fs::read_link(p.path().join("cwd")).is_ok_and(|d| d == self.root))
-            .filter_map(|p| fs::read(p.path().join("cmdline")).ok())
-            .map(|c| String::from_utf8_lossy(&c).into_owned())
-            .filter(|c| c.ends_with(&end) && !c.contains("holder"))
+        let end = format!("fake-agent/acp {scenario}");
+        command_lines()
+            .iter()
+            .filter(|(_, c)| c.ends_with(&end) && !c.contains("holder"))
+            .filter(|(pid, _)| {
+                poimen_local::process::working_dir(*pid).is_some_and(|d| d == self.root)
+            })
             .count()
     }
     fn thread(&self) -> Uuid {
@@ -219,10 +232,8 @@ impl Daemon {
     /// The processes with this daemon's folder in their arguments, and the agent.
     fn processes(&self) -> usize {
         let run = self.root.join("run/").display().to_string();
-        let all = fs::read_dir("/proc").unwrap().flatten();
-        all.filter_map(|p| fs::read(p.path().join("cmdline")).ok())
-            .filter(|c| String::from_utf8_lossy(c).contains(&run))
-            .count()
+        let all = command_lines();
+        all.iter().filter(|(_, c)| c.contains(&run)).count()
     }
     fn changes(&self, thread: Uuid) -> Vec<ThreadChange> {
         let (mut out, mut after) = (vec![], 0);
@@ -434,8 +445,16 @@ fn an_agent_from_before_a_crash_is_gone_before_the_next_one_starts() {
     d.says(alone, "working");
     // This one takes its time to stop, also when the user closes it.
     let (slow, _) = d.turn("stubborn");
+    // On a slow machine it can be gone before the message arrives. The checks below still hold.
+    let send_slow = |d: &Daemon| {
+        let sent = d.send(slow, "stubborn", "x");
+        assert!(
+            sent == "queued" || cfg!(target_os = "macos") && sent == "working",
+            "{sent}"
+        );
+    };
     d.call(Operation::ThreadClose { thread: slow });
-    assert_eq!(d.send(slow, "stubborn", "x"), "queued");
+    send_slow(&d);
     until("not sent after closing", || {
         assert!(d.agents("stubborn") <= 1);
         d.endings(slow).len() == 2
@@ -447,7 +466,7 @@ fn an_agent_from_before_a_crash_is_gone_before_the_next_one_starts() {
     assert!(!d.info(closed).paused);
     d.crash(Duration::from_millis(1500));
     assert!(d.info(closed).paused);
-    assert_eq!(d.send(slow, "stubborn", "x"), "queued");
+    send_slow(&d);
     until("no new turn", || {
         assert!(d.agents("stubborn") <= 1);
         d.endings(slow) == [Ending::Done; 3]

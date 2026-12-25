@@ -1,24 +1,8 @@
-//! Linux host and cgroup v2 measurements. Failure to measure is not free capacity.
+//! Machine and cgroup v2 measurements. Failure to measure is not free capacity.
 use poimen_local::cgroup::CgroupV2;
+pub(crate) use poimen_local::process::resident_bytes as rss;
 use poimen_sdk::HostMemorySnapshot;
 use std::{fs, io, path::Path};
-
-fn kib(text: &str, name: &str) -> Option<u64> {
-    let mut fields = text
-        .lines()
-        .find_map(|line| line.strip_prefix(name))?
-        .split_whitespace();
-    let value = fields.next()?.parse::<u64>().ok()?;
-    (fields.next() == Some("kB")).then_some(())?;
-    value.checked_mul(1024)
-}
-
-pub(crate) fn rss(pid: u32) -> Option<u64> {
-    kib(
-        &fs::read_to_string(format!("/proc/{pid}/status")).ok()?,
-        "VmRSS:",
-    )
-}
 
 /// Keep known ceilings even if the remaining telemetry is incomplete.
 /// Only a complete observation can drive normal admission or reclamation.
@@ -42,9 +26,7 @@ impl Reading {
         })
     }
 
-    fn from_meminfo(mem: &str) -> Self {
-        let total = kib(mem, "MemTotal:");
-        let available = kib(mem, "MemAvailable:");
+    fn new((total, available): (Option<u64>, Option<u64>)) -> Self {
         let incomplete = total.is_none() || available.is_none() || available > total;
         Self {
             total,
@@ -108,8 +90,7 @@ fn configured_cap(value: Result<String, std::env::VarError>) -> Result<Option<u6
 
 pub(super) fn read() -> Result<Reading, &'static str> {
     let cap = configured_cap(std::env::var("POIMEN_MEMORY_BUDGET_MIB"))?;
-    let mut reading =
-        Reading::from_meminfo(&fs::read_to_string("/proc/meminfo").unwrap_or_default());
+    let mut reading = Reading::new(poimen_local::process::machine_memory());
     match CgroupV2::current_for_memory() {
         Ok(Some(group)) => reading.constrain(group.ancestors()),
         Ok(None) => {}
@@ -135,9 +116,9 @@ mod tests {
         fs::create_dir_all(root.join("parent/child")).unwrap();
         fs::write(root.join("parent/child/memory.max"), "max\n").unwrap();
         fs::write(root.join("parent/memory.max"), "1000000\n").unwrap();
-        let mem = "MemTotal: 2048 kB\nMemAvailable: 1024 kB\n";
+        let mem = (Some(2048 * 1024), Some(1024 * 1024));
         let read = |cap| {
-            let mut reading = Reading::from_meminfo(mem);
+            let mut reading = Reading::new(mem);
             reading.constrain(
                 [root.join("parent/child"), root.join("parent"), root.clone()].into_iter(),
             );
@@ -160,7 +141,7 @@ mod tests {
         fs::write(root.join("memory.current"), "950000").unwrap();
         assert_eq!(read(None).snapshot().unwrap().available_bytes, 0);
         assert!(
-            Reading::from_meminfo("MemTotal: 1 kB")
+            Reading::new((Some(1024), None))
                 .capped(None)
                 .snapshot()
                 .is_none()

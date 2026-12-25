@@ -65,6 +65,24 @@ jobs:
             sed 's/^/    /' "$RUNNER_TEMP/baseline.json" >> "$GITHUB_STEP_SUMMARY"
           fi
 
+  # Not in `required` yet: these runners can take long to become available.
+  macos:
+    name: macOS arm64
+    runs-on: macos-15
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Resolve rust-toolchain.toml
+        run: rustup show active-toolchain
+      # The default temporary folder is a link, and too long for the sockets of the tests.
+      - name: Locked workspace tests
+        run: |
+          export TMPDIR=/private/tmp/p
+          mkdir -m 700 "$TMPDIR"
+          cargo test --workspace --locked --no-fail-fast
+
   # Stable aggregate check for branch protection. Runs even when "checks" fails or is skipped.
   required:
     name: CI / required

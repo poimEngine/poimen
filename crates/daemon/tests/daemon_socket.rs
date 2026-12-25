@@ -329,7 +329,7 @@ fn startup_excludes_competitors_and_never_listens_on_a_stale_key() {
     let err = OwnedSocket::bind(&runtime, uid).err().unwrap();
     assert_eq!(err.kind(), io::ErrorKind::AddrInUse);
     assert!(!socket.exists() && !auth.exists());
-    drop(gate);
+    gate.unlock().unwrap();
 
     // Force publication to fail before the new listener can accept a client.
     fs::create_dir(&auth).unwrap();

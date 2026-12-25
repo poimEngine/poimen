@@ -63,7 +63,7 @@ def worker():
                     if v is not True:
                         cmd.append(str(v))
                 if mode == "raw":
-                    cmd = [binary, "start", "--", "/bin/true"]
+                    cmd = [binary, "start", "--", "/usr/bin/true"]
                 proc = sp.run(cmd, capture_output=True, timeout=10)
                 if mode == "raw":
                     result = {"denied": proc.returncode != 0}

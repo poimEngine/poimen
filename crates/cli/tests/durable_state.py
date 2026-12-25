@@ -18,7 +18,7 @@ BINARY = sys.argv.pop()
 
 class Migration(unittest.TestCase):
     def setUp(self):
-        tmp = tempfile.TemporaryDirectory(dir="/tmp", prefix="p02-")
+        tmp = tempfile.TemporaryDirectory(dir=os.path.realpath("/tmp"), prefix="p02-")
         self.addCleanup(tmp.cleanup)
         home = Path(tmp.name)
         self.env = dict(HOME=str(home), PATH=os.defpath, XDG_STATE_HOME=str(home / "data"),
@@ -99,13 +99,13 @@ class Migration(unittest.TestCase):
                         "--linger-ms", "0", "--"]
                 if name:
                     (directory / name).mkdir()
-                program = "/bin/true" if name else "/missing-poimen-program"
+                program = "/usr/bin/true" if name else "/missing-poimen-program"
                 result = sp.run([*base, program], env=self.env, capture_output=True, timeout=6)
                 self.assertNotEqual(result.returncode, 0)
                 if name:
                     (directory / name).rmdir()
                 self.assertEqual(list(directory.iterdir()), [])
-                sp.run([*base, "/bin/true"], env=self.env, check=True, timeout=5)
+                sp.run([*base, "/usr/bin/true"], env=self.env, check=True, timeout=5)
                 self.assertEqual(list(directory.iterdir()), [])
 
     def test_explicit_stop_leaves_one_private_cleanup_receipt(self):
@@ -381,7 +381,7 @@ os.execv(sys.argv[1], sys.argv[1:])
             self.assertIn("starting", self.cli("list"))
         with self.daemon():
             self.rejected_cli("AmbiguousRecovery", *self.request())
-            self.rejected_cli("ResourceCapacity", "start", "--", "/bin/true")
+            self.rejected_cli("ResourceCapacity", "start", "--", "/usr/bin/true")
             self.rejected_cli("InvalidState", "stop", "s1")
             gate.touch()
             self.eventually(lambda: self.sql("SELECT status FROM create_requests") == [("completed",)])
@@ -494,7 +494,7 @@ exec /bin/sleep 15
             self.eventually(lambda: not self.sql("SELECT * FROM capacity_queue"))
             self.assertFalse(self.sql("SELECT * FROM create_requests"))
             self.assertEqual(self.sql("SELECT count(*) FROM session_attempts"), [(1,)])
-            self.assertIn("s2 ", self.cli("start", "--", "/bin/true"))
+            self.assertIn("s2 ", self.cli("start", "--", "/usr/bin/true"))
             self.eventually(lambda: self.sql("SELECT count(*) FROM session_attempts WHERE state='released'") == [(2,)])
 
     def test_recover_capacity_ticket_only_with_same_request(self):

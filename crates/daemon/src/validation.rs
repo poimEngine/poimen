@@ -70,9 +70,14 @@ fn private_dir(path: &Path) -> io::Result<()> {
 }
 
 fn root() -> io::Result<PathBuf> {
-    let base = PathBuf::from(
-        std::env::var_os("XDG_RUNTIME_DIR").ok_or_else(|| io::Error::other("missing runtime"))?,
-    );
+    let base = match std::env::var_os("XDG_RUNTIME_DIR") {
+        Some(base) => PathBuf::from(base),
+        None => {
+            let dir = crate::transport::default_runtime_dir()?;
+            poimen_local::ensure_owned_dir(&dir, current_uid())?;
+            dir
+        }
+    };
     private_dir(&base)?;
     let dir = base.join("poimen-validation-v1");
     if let Err(e) = fs::DirBuilder::new().mode(0o700).create(&dir)
