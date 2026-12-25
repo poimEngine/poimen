@@ -8,11 +8,13 @@
 use crate::accept_limit::{AcceptLimits, Limiter, Source, Verdict};
 use crate::{Frame, MAX_FRAME_BYTES, Transport};
 use iroh::endpoint::IncomingAddr;
-use iroh::endpoint::{AfterHandshakeOutcome, Connection, EndpointHooks, SendStream, presets};
+use iroh::endpoint::{
+    AfterHandshakeOutcome, Connection, ConnectionError, EndpointHooks, SendStream, presets,
+};
 use iroh::protocol::{AcceptError, IncomingFilterOutcome, ProtocolHandler, Router};
 use iroh::{Endpoint, EndpointAddr, RelayMode};
 pub use iroh::{EndpointId, RelayUrl, SecretKey};
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::io;
 use std::net::SocketAddr;
 use std::os::unix::fs::OpenOptionsExt;
@@ -112,6 +114,32 @@ struct Peer {
 struct Shared {
     peers: Mutex<HashMap<EndpointId, Peer>>,
     inbound: mpsc::Sender<Frame>,
+    /// Connections being closed, by their stable id: nothing more is read from them.
+    leaving: std::sync::Mutex<HashSet<usize>>,
+}
+
+impl Shared {
+    fn leaving(&self) -> std::sync::MutexGuard<'_, HashSet<usize>> {
+        self.leaving.lock().unwrap_or_else(|e| e.into_inner())
+    }
+}
+
+/// Close the connection of a peer that is no longer welcome. Closing drops what is still on its
+/// way, so this first gives the last thing written (why it is being sent out) up to a second to
+/// arrive. Nothing the peer sends from now on is delivered.
+fn send_out(shared: &Arc<Shared>, mut peer: Peer, reason: &'static [u8]) {
+    let id = peer.conn.stable_id();
+    shared.leaving().insert(id);
+    let shared = shared.clone();
+    tokio::spawn(async move {
+        if let Some(mut out) = peer.out.take()
+            && out.finish().is_ok()
+        {
+            let _ = tokio::time::timeout(Duration::from_secs(1), out.stopped()).await;
+        }
+        peer.conn.close(7u32.into(), reason);
+        shared.leaving().remove(&id);
+    });
 }
 
 pub struct IrohTransport {
@@ -157,7 +185,7 @@ impl ProtocolHandler for Control {
                 out: None,
             },
         );
-        read_frames(conn, id, self.shared.inbound.clone()).await;
+        read_frames(conn, id, self.shared.clone()).await;
         Ok(())
     }
 }
@@ -325,7 +353,7 @@ async fn join(
 }
 
 /// Read frames until the peer goes away. A frame over the limit closes the connection.
-async fn read_frames(conn: Connection, id: EndpointId, inbound: mpsc::Sender<Frame>) {
+async fn read_frames(conn: Connection, id: EndpointId, shared: Arc<Shared>) {
     let peer = id.to_string();
     while let Ok(mut rx) = conn.accept_uni().await {
         loop {
@@ -346,7 +374,13 @@ async fn read_frames(conn: Connection, id: EndpointId, inbound: mpsc::Sender<Fra
                 peer: peer.clone(),
                 payload,
             };
-            if inbound.send(frame).await.is_err() {
+            // Closed by us counts too: what had already arrived can still be read afterwards.
+            if shared.leaving().contains(&conn.stable_id())
+                || matches!(conn.close_reason(), Some(ConnectionError::LocallyClosed))
+            {
+                return;
+            }
+            if shared.inbound.send(frame).await.is_err() {
                 return;
             }
         }
@@ -396,6 +430,7 @@ impl IrohTransport {
         let shared = Arc::new(Shared {
             peers: Mutex::new(HashMap::new()),
             inbound: tx,
+            leaving: Default::default(),
         });
         let terminal_conns: TerminalConns = Arc::default();
         let limiter = std::sync::Mutex::new(Limiter::new(cfg.limits, std::time::Instant::now()));
@@ -529,7 +564,7 @@ impl IrohTransport {
             .unwrap_or_else(|e| e.into_inner())
             .remove(&id);
         if let Some(peer) = self.shared.peers.lock().await.remove(&id) {
-            peer.conn.close(7u32.into(), b"revoked");
+            send_out(&self.shared, peer, b"revoked");
         }
         for cache in [&self.terminal_out, &self.ssh_out] {
             if let Some(conn) = cache.lock().await.remove(&id) {
@@ -588,8 +623,7 @@ impl IrohTransport {
     async fn dial(&self, id: EndpointId) -> io::Result<Connection> {
         let conn = self.dial_alpn(id, ALPN).await?;
         let reader = conn.clone();
-        let inbound = self.shared.inbound.clone();
-        tokio::spawn(read_frames(reader, id, inbound));
+        tokio::spawn(read_frames(reader, id, self.shared.clone()));
         Ok(conn)
     }
 
@@ -745,7 +779,7 @@ impl Transport for IrohTransport {
                 .unwrap_or_else(|e| e.into_inner())
                 .contains(&id);
             if !listed && let Some(peer) = self.shared.peers.lock().await.remove(&id) {
-                peer.conn.close(7u32.into(), b"pairing closed");
+                send_out(&self.shared, peer, b"pairing closed");
             }
         }
     }

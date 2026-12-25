@@ -101,6 +101,9 @@ pub struct Network {
     hints: Mutex<Vec<String>>,
     pending: Mutex<Vec<PendingJoin>>,
     refusal: Mutex<Option<String>>,
+    /// Held while the pairing door is being opened or someone at it is being answered, so that a
+    /// heartbeat does not shut it halfway.
+    door: Mutex<()>,
     fleet: Mutex<std::collections::HashMap<String, (std::time::Instant, Metrics)>>,
     sample: OnceLock<Sample>,
     backoff: Mutex<std::collections::HashMap<String, (std::time::Instant, u32)>>,
@@ -184,6 +187,7 @@ impl Network {
             hints: Mutex::new(hints),
             pending: Mutex::new(Vec::new()),
             refusal: Mutex::new(None),
+            door: Mutex::new(()),
             fleet: Mutex::new(Default::default()),
             sample: OnceLock::new(),
             backoff: Mutex::new(Default::default()),
@@ -746,6 +750,11 @@ impl Network {
         *self.refusal.lock().unwrap_or_else(|e| e.into_inner()) =
             Some(detail.chars().take(120).collect());
         *role = Role::None;
+        // The authority may be closing this connection: a new request must not travel on it. Queued
+        // before the role is released, so it cannot undo the `allow` of the next join.
+        if let Some((net, _)) = self.link.get() {
+            let _ = net.revoke(peer);
+        }
         drop(role);
         self.changed.notify_all();
     }
@@ -786,6 +795,7 @@ impl Network {
     /// An open invitation: for whoever holds it, once a person approves. Opens the door to
     /// machines that are not listed, only so they can ask. Authority only.
     pub fn pair(&self) -> io::Result<String> {
+        let _door = self.door.lock().unwrap_or_else(|e| e.into_inner());
         let mut invitation = {
             let role = self.lock();
             let Role::Authority(authority) = &*role else {
@@ -801,6 +811,8 @@ impl Network {
         invitation.addresses = self.link.get().map(|(_, a)| a.clone()).unwrap_or_default();
         if let Some((net, _)) = self.link.get() {
             let _ = net.guests(true);
+            // Whoever gets the invitation may use it at once.
+            net.settle(Duration::from_secs(5));
         }
         Ok(invitation.encode())
     }
@@ -830,6 +842,7 @@ impl Network {
 
     /// Add the machine whose request a person has checked. Spends the invitation.
     pub fn approve(&self, who: &str) -> io::Result<Status> {
+        let _door = self.door.lock().unwrap_or_else(|e| e.into_inner());
         let request = self.pick(who)?;
         let signed = {
             let role = self.lock();
@@ -884,12 +897,16 @@ impl Network {
         if let Some((net, _)) = self.link.get() {
             net.drain(Duration::from_secs(3));
         }
-        self.close_door_if_idle();
+        self.shut_door_if_idle();
+        if let Some((net, _)) = self.link.get() {
+            net.settle(Duration::from_secs(3));
+        }
         Ok(self.status())
     }
 
     /// Turn a request down. The invitation stays valid for the machine that should have it.
     pub fn deny(&self, who: &str) -> io::Result<Status> {
+        let _door = self.door.lock().unwrap_or_else(|e| e.into_inner());
         let request = self.pick(who)?;
         self.pending
             .lock()
@@ -913,6 +930,13 @@ impl Network {
 
     /// Close the pairing door once no open invitation is left to use. Called with every heartbeat.
     pub fn close_door_if_idle(&self) {
+        // Busy: the next heartbeat does it.
+        if let Ok(_door) = self.door.try_lock() {
+            self.shut_door_if_idle();
+        }
+    }
+
+    fn shut_door_if_idle(&self) {
         let open = match &*self.lock() {
             Role::Authority(a) => {
                 let t = now();
