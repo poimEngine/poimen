@@ -1117,7 +1117,9 @@ fn thread_seeder() {
         },
         AgentEvent::EndTurn(Ending::Done),
     ];
-    store.apply_agent_frame(me, attempt, 1, frame).unwrap();
+    store
+        .apply_agent_frame(me, attempt, 1, frame, None)
+        .unwrap();
     store.interrupt_thread(me, id(40), vec![]).unwrap();
 }
 

@@ -1,6 +1,7 @@
 //! Agent Client Protocol v1 as Poimen speaks it. This file only translates
 //! lines. Whoever owns the process moves them and stops the agent on a fault.
 use poimen_domain::thread::{AgentEvent, Ask, Choice, Ending, ItemKind, MAX_ITEM_NAME};
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 
@@ -90,7 +91,7 @@ pub struct Step {
     pub send: Vec<String>,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 enum Phase {
     Initialize,
     NewSession,
@@ -99,13 +100,14 @@ enum Phase {
     Prompt { cancelled: bool },
 }
 
+#[derive(Clone, Serialize, Deserialize)]
 struct Tool {
     title: String,
     output: String,
 }
 
 /// What was opened in the current turn.
-#[derive(Default)]
+#[derive(Clone, Default, Serialize, Deserialize)]
 struct Turn {
     /// Numbers the items to which the agent gives no name.
     items: u64,
@@ -115,7 +117,8 @@ struct Turn {
     tools: BTreeMap<String, Option<Tool>>,
 }
 
-/// One connection with one session.
+/// One connection with one session. Another process can go on with a copy.
+#[derive(Clone, Serialize, Deserialize)]
 pub struct Acp {
     cwd: String,
     mode: String,
@@ -304,6 +307,11 @@ impl Acp {
         std::iter::once(cancel.to_string())
             .chain(asked.values().map(|id| reply(id, outcome(None))))
             .collect()
+    }
+
+    /// Whether the agent needs the user before it goes on.
+    pub fn waits(&self) -> bool {
+        !self.asked.is_empty()
     }
 
     /// Give the agent the option that the user chose for `item`, or tell it

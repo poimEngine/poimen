@@ -81,7 +81,8 @@ depend on a particular agent. It cannot run in a terminal.
 * **Process.** One agent serves a thread, turn after turn, and counts for
   admission like any session. After a fault it is stopped before the thread takes
   another turn. It has 60 seconds to get ready. If the daemon restarts, the
-  active turn fails and the agent is stopped. An idle agent stays open until the
+  active turn fails and the agent is stopped. An agent that waits for the user,
+  or that said nothing since the answer, goes on with the new daemon. An idle agent stays open until the
   user closes it. A change of its vendor's configuration applies to the next one.
 * **Unknown messages** fail the turn. Methods that start with `_` are extensions:
   a notification is ignored and a request gets error `-32601`.
