@@ -4,7 +4,7 @@ use poimen_protocol::v2::git::GitPath;
 use poimen_protocol::v2::threads::{
     Ask, RequestAnswer, RequestDecision, ThreadInfo, ThreadQueue, ThreadRequest,
 };
-use poimen_sdk::{ControlClient, control::*};
+use poimen_sdk::{ControlClient, MachineId, control::*};
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
@@ -58,6 +58,7 @@ fn config() -> String {
         "self_approve",
         "cancel",
         "wait",
+        "counts",
         "deaf",
         "steps",
         "steer",
@@ -461,35 +462,123 @@ fn refusals_and_cancellation_reach_the_agent() {
     assert_eq!(d.interrupt(thread, turn), "cancelled");
 }
 
+/// Saves the start of a turn as a daemon that dies before it sends the message.
+/// Alone, it does nothing.
 #[test]
-fn a_crash_of_the_daemon_fails_the_turn_and_stops_its_agent() {
+fn turn_seeder() {
+    let Some(run) = std::env::var_os("POIMEN_TEST_SEED") else {
+        return;
+    };
+    let thread = std::env::var("POIMEN_TEST_THREAD").unwrap();
+    let mut store = poimen_daemon::Store::open(Path::new(&run)).unwrap();
+    let (thread, turn) = (thread.parse().unwrap(), Uuid::now_v7());
+    let owner = std::env::var("POIMEN_TEST_OWNER").unwrap();
+    let owner = MachineId::parse(&owner).unwrap();
+    let sent = store.send_to_thread(&owner, thread, turn, "c", None, true, 1 << 30);
+    assert!(sent.unwrap().1);
+}
+
+#[test]
+fn a_turn_goes_on_after_a_crash_at_any_point_and_happens_once() {
     let mut d = Daemon::start("crash");
+    let lines = |d: &Daemon, name: &str| fs::read_to_string(d.root.join(name)).unwrap_or_default();
+    let heard = |d: &Daemon, text: &str| {
+        until("not heard", || {
+            lines(d, "heard").contains(&format!("prompt {text}\n"))
+        });
+    };
+    let done = |d: &Daemon, thread, count| {
+        until("not ended", || {
+            let ends = d.endings(thread);
+            assert!(ends.iter().all(|e| *e == Ending::Done), "{ends:?}");
+            ends.len() == count
+        });
+    };
+    // The agent has the message. Its tool and its turn end without a daemon.
     let (thread, turn) = (d.thread(), Uuid::now_v7());
-    assert_eq!(d.send_as(thread, turn, Some("steps"), "one"), "working");
+    assert_eq!(d.send_as(thread, turn, Some("counts"), "a"), "working");
+    heard(&d, "a");
+    let agent = d.pids("counts");
+    d.child.kill().unwrap();
+    d.step("a");
+    until("no effect", || lines(&d, "effects") == "a\n");
+    d.crash(Duration::from_millis(200));
+    done(&d, thread, 1);
+    assert_eq!(d.send_as(thread, turn, None, "a"), "done");
+    // Without a turn the agent also stays. Then it is in the middle of a tool.
+    d.crash(Duration::ZERO);
+    d.send(thread, "counts", "b");
+    heard(&d, "b");
+    assert_eq!(d.send(thread, "counts", "later"), "queued");
+    for _ in 0..2 {
+        d.crash(Duration::ZERO);
+        assert_eq!(d.endings(thread).len(), 1);
+    }
+    d.step("b");
+    done(&d, thread, 2);
+    // What waits needs the user after a restart.
+    assert_eq!(d.waiting(thread), ["later"]);
+    assert!(d.info(thread).paused);
+    // The message did not leave.
+    d.child.kill().unwrap();
+    d.child.wait().unwrap();
+    let db = rusqlite::Connection::open(d.state()).unwrap();
+    let find = "SELECT owner_machine FROM resources WHERE uid=?1";
+    let owner: String = db
+        .query_row(find, [thread.to_string()], |r| r.get(0))
+        .unwrap();
+    drop(db);
+    let mut seed = Command::new(std::env::current_exe().unwrap());
+    let seeded = Daemon::isolate(&d.root, &mut seed)
+        .args(["--exact", "turn_seeder"])
+        .env("POIMEN_TEST_SEED", d.root.join("run"))
+        .env("POIMEN_TEST_THREAD", thread.to_string())
+        .env("POIMEN_TEST_OWNER", owner)
+        .output()
+        .unwrap();
+    assert!(seeded.status.success(), "{seeded:?}");
+    d.crash(Duration::ZERO);
+    heard(&d, "c");
+    d.crash(Duration::ZERO);
+    d.step("c");
+    done(&d, thread, 3);
+    d.says(thread, "<a><b><c>");
+    assert_eq!(lines(&d, "effects"), "a\nb\nc\n");
+    let all = "initialize \nsession/new \nsession/set_mode \n\
+               session/prompt a\nsession/prompt b\nsession/prompt c\n";
+    assert_eq!(lines(&d, "heard"), all);
+    assert_eq!(d.pids("counts"), agent);
+    // An agent that is still starting gets its first message later.
+    let early = d.thread();
+    d.send(early, "slow_start", "x");
+    until("no agent", || d.agents("slow_start") == 1);
+    d.crash(Duration::ZERO);
+    d.step("start");
+    done(&d, early, 1);
+    d.says(early, "Hello xDone.");
+}
+
+#[test]
+fn an_agent_whose_state_cannot_be_read_is_stopped() {
+    let mut d = Daemon::start("unreadable");
+    let (thread, turn) = (d.thread(), Uuid::now_v7());
+    d.send_as(thread, turn, Some("steps"), "one");
     d.says(thread, "<one>");
     assert_eq!(d.send(thread, "steps", "two"), "queued");
-    let (idle, _) = d.turn("complete");
-    // This one is still starting, so its message has not left.
-    let (early, unsent) = (d.thread(), Uuid::now_v7());
-    d.send_as(early, unsent, Some("slow_start"), "x");
+    d.child.kill().unwrap();
+    d.child.wait().unwrap();
+    let db = rusqlite::Connection::open(d.state()).unwrap();
+    db.execute("UPDATE thread_connections SET state='{}'", [])
+        .unwrap();
+    drop(db);
     d.crash(Duration::ZERO);
-    until("not failed", || d.endings(early) == [Ending::Failed]);
-    assert_eq!(d.send_as(early, unsent, None, "x"), "failed");
     until("not failed", || d.endings(thread) == [Ending::Failed]);
     let why = "Poimen restarted during this turn.";
     assert_eq!(d.text(thread, ItemKind::Error), why);
     until("an agent stayed", || d.processes() == 0);
-    // The same request after the crash does not send it again.
+    // The same request does not send it again, and another agent goes on.
     assert_eq!(d.send_as(thread, turn, None, "one"), "failed");
-    // A finished turn does not change, and its conversation goes on.
-    assert_eq!(d.endings(idle), [Ending::Done]);
-    d.send(idle, "complete", "x");
-    until("no new turn", || {
-        d.endings(idle) == [Ending::Done, Ending::Done]
-    });
-    // The queue is still there and waits for the user.
     assert_eq!(d.waiting(thread), ["two"]);
-    assert!(d.info(thread).paused);
     d.step("two");
     d.resume(thread);
     until("not resumed", || d.endings(thread).len() == 2);
@@ -513,7 +602,16 @@ fn an_agent_from_before_a_crash_is_gone_before_the_next_one_starts() {
             "{sent}"
         );
     };
+    // Whether a new daemon would go on with the agent.
+    let saved = |d: &Daemon, thread: Uuid| -> u32 {
+        let find = "SELECT count(*) FROM thread_connections JOIN thread_attempts
+             ON uid=attempt_uid WHERE thread_uid=?1";
+        let db = rusqlite::Connection::open(d.state()).unwrap();
+        db.query_row(find, [thread.to_string()], |r| r.get(0))
+            .unwrap()
+    };
     d.call(Operation::ThreadClose { thread: slow });
+    assert_eq!(saved(&d, slow), 0);
     send_slow(&d);
     until("not sent after closing", || {
         assert!(d.agents("stubborn") <= 1);
@@ -521,17 +619,26 @@ fn an_agent_from_before_a_crash_is_gone_before_the_next_one_starts() {
     });
     // What waited for a new agent also stops at a restart.
     let (closed, _) = d.turn("stubborn_too");
+    // It talks until the end, and that does not save its state again.
+    assert_eq!(saved(&d, closed), 1);
     d.call(Operation::ThreadClose { thread: closed });
+    for _ in 0..20 {
+        assert_eq!(saved(&d, closed), 0);
+    }
     assert_eq!(d.send(closed, "stubborn_too", "x"), "queued");
     assert!(!d.info(closed).paused);
     d.crash(Duration::from_millis(1500));
     assert!(d.info(closed).paused);
-    send_slow(&d);
+    // The one without a turn is still there.
+    assert_eq!(d.send(slow, "stubborn", "x"), "working");
     until("no new turn", || {
         assert!(d.agents("stubborn") <= 1);
         d.endings(slow) == [Ending::Done; 3]
     });
-    assert_eq!(d.endings(alone), [Ending::Failed]);
+    // Closing it is not forgotten, and what the other one said is not lost.
+    until("a closed agent stayed", || d.agents("stubborn_too") == 0);
+    until("not failed", || d.endings(alone) == [Ending::Failed]);
+    d.says(alone, "workingnobody reads this");
     assert_eq!(d.waiting(closed), ["x"]);
 }
 
@@ -882,7 +989,7 @@ fn what_happens_while_a_request_waits_also_survives_a_restart() {
 }
 
 #[test]
-fn after_a_restart_a_request_can_be_interrupted_and_a_later_crash_fails_the_turn() {
+fn a_turn_can_be_interrupted_before_and_after_a_restart() {
     let mut d = Daemon::start("after");
     let (thread, turn) = (d.thread(), Uuid::now_v7());
     d.send_as(thread, turn, Some("permission"), "x");
@@ -892,15 +999,28 @@ fn after_a_restart_a_request_can_be_interrupted_and_a_later_crash_fails_the_turn
     until("not cancelled", || d.endings(thread) == [Ending::Cancelled]);
     let late = d.answer(&asked[0], Uuid::now_v7(), option("yes"));
     assert_eq!(code(late), "conflict");
-    // Once the agent goes on, what it does is not known after a crash.
-    let thread = d.thread();
-    d.send(thread, "goes_on", "x");
+    // The agent goes on after the answer.
+    let (thread, turn) = (d.thread(), Uuid::now_v7());
+    d.send_as(thread, turn, Some("goes_on"), "x");
     let asked = d.asked(thread, 1);
     d.answer(&asked[0], Uuid::now_v7(), option("yes")).unwrap();
     d.says(thread, "<yes>");
     d.crash(Duration::ZERO);
-    until("not failed", || d.endings(thread) == [Ending::Failed]);
-    until("the agent stayed", || d.pids("goes_on").is_empty());
+    assert_eq!(d.interrupt(thread, turn), "cancel_pending");
+    until("not ended", || d.endings(thread).len() == 1);
+    // This one does not listen. It is still being stopped, until it is closed.
+    let (thread, turn) = (d.thread(), Uuid::now_v7());
+    d.send_as(thread, turn, Some("deaf"), "x");
+    d.says(thread, "working");
+    d.interrupt(thread, turn);
+    d.crash(Duration::from_millis(300));
+    assert_eq!((d.endings(thread), d.agents("deaf")), (vec![], 1));
+    // It cannot ask for anything either.
+    d.step("ask");
+    d.says(thread, "working<cancelled>");
+    assert_eq!(d.interrupt(thread, turn), "cancel_pending");
+    d.call(Operation::ThreadClose { thread });
+    until("not cancelled", || d.endings(thread) == [Ending::Cancelled]);
 }
 
 #[test]
@@ -1166,8 +1286,10 @@ fn a_correction_reaches_its_turn_once_or_says_that_it_did_not() {
     // The answer to this one never comes.
     assert_eq!(d.steer(thread, next, ids[3], "silent"), "delivering");
     d.crash(Duration::ZERO);
-    until("not failed", || d.endings(thread).len() == 2);
-    assert_eq!(d.steer(thread, next, ids[3], "silent"), "failed");
+    assert_eq!(d.steer(thread, next, ids[3], "silent"), "delivering");
+    d.interrupt(thread, next);
+    until("not cancelled", || d.endings(thread).len() == 2);
+    assert_eq!(d.steer(thread, next, ids[3], "silent"), "cancelled");
     assert_eq!(
         d.text(thread, ItemKind::UserMessage),
         "xleftrefuselateysilent"

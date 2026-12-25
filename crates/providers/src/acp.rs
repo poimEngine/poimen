@@ -301,6 +301,11 @@ impl Acp {
         self.phase == Phase::Ready
     }
 
+    /// Whether the agent accepted its first message or could do it.
+    pub fn started(&self) -> bool {
+        self.ready() || self.in_turn()
+    }
+
     /// `None` unless the agent is ready.
     pub fn prompt(&mut self, message: &str) -> Option<String> {
         if !self.ready() {
@@ -326,11 +331,6 @@ impl Acp {
         std::iter::once(cancel.to_string())
             .chain(asked.values().map(Asked::cancelled))
             .collect()
-    }
-
-    /// Whether the agent needs the user before it goes on.
-    pub fn waits(&self) -> bool {
-        !self.asked.is_empty()
     }
 
     /// Give the agent the ID of the option that the user chose for `item`, or
@@ -554,7 +554,7 @@ impl Acp {
         Ok(())
     }
 
-    fn in_turn(&self) -> bool {
+    pub fn in_turn(&self) -> bool {
         matches!(self.phase, Phase::Prompt { .. })
     }
 
