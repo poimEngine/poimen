@@ -55,6 +55,9 @@ pub struct IrohConfig {
     pub secret: SecretKey,
     /// Relays used by this machine and put in every dial hint. Empty means no relay.
     pub relays: Vec<RelayUrl>,
+    /// Certificates (DER) of authorities trusted for relays, besides the usual public ones. For a
+    /// relay of one's own with a certificate that no public authority signed.
+    pub relay_roots: Vec<Vec<u8>>,
     /// The only peers that may connect or be dialed.
     pub allowed: BTreeSet<EndpointId>,
     /// Known direct addresses, for tests and for peers that publish one.
@@ -403,6 +406,15 @@ impl IrohTransport {
             RelayMode::custom(cfg.relays.clone())
         };
         let mut builder = Endpoint::builder(presets::Minimal);
+        if !cfg.relay_roots.is_empty() {
+            builder = builder.ca_tls_config(
+                iroh::tls::CaTlsConfig::embedded().with_extra_roots(
+                    cfg.relay_roots
+                        .iter()
+                        .map(|der| rustls_pki_types::CertificateDer::from(der.clone())),
+                ),
+            );
+        }
         if let Some(port) = cfg.port {
             builder = builder
                 .clear_ip_transports()
@@ -828,6 +840,37 @@ impl Transport for IrohTransport {
             self.revoke_peer(id).await;
         }
     }
+}
+
+/// Most certificates read from a relay authority file, and its largest size.
+const MAX_RELAY_ROOTS: usize = 8;
+const MAX_RELAY_CA_BYTES: u64 = 64 * 1024;
+
+/// Read the certificates of a PEM file (`[mesh] relay_ca`): one to eight, in a file of at most
+/// 64 KiB. Anything else is an error that names the file, so the link does not start with a trust
+/// setting the user did not mean.
+pub fn load_relay_roots(path: &Path) -> io::Result<Vec<Vec<u8>>> {
+    use rustls_pki_types::{CertificateDer, pem::PemObject};
+    let bad = |what: &str| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("relay_ca {}: {what}", path.display()),
+        )
+    };
+    let meta = std::fs::metadata(path)
+        .map_err(|e| io::Error::new(e.kind(), format!("relay_ca {}: {e}", path.display())))?;
+    if !meta.is_file() || meta.len() > MAX_RELAY_CA_BYTES {
+        return Err(bad("not a file, or larger than 64 KiB"));
+    }
+    let text = std::fs::read(path)?;
+    let certs = CertificateDer::pem_slice_iter(&text)
+        .map(|c| c.map(|c| c.as_ref().to_vec()))
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|_| bad("not a valid PEM file of certificates"))?;
+    if certs.is_empty() || certs.len() > MAX_RELAY_ROOTS {
+        return Err(bad("must hold from 1 to 8 certificates"));
+    }
+    Ok(certs)
 }
 
 /// Read the secret key at `path`, or create it with mode 0600.

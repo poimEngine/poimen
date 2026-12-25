@@ -66,6 +66,7 @@ impl Node {
             key_path: self.dir.join("mesh.key"),
             state_path: self.dir.join("mesh-network.json"),
             relays: vec![],
+            relay_ca: None,
             allowed: vec![],
             port: Some(self.port),
             announce_secs: Some(1),

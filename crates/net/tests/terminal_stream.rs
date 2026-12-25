@@ -39,6 +39,7 @@ async fn server(
     IrohTransport::bind(IrohConfig {
         secret: SecretKey::generate(),
         relays: vec![],
+        relay_roots: vec![],
         allowed,
         addresses: HashMap::new(),
         port: None,

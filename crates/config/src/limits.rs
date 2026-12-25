@@ -204,6 +204,7 @@ pub fn explain_key<'a>(resolved: &'a Resolved, key: &str) -> Result<(String, &'a
             c.mesh.ssh_port.map(|p| p.to_string()).unwrap_or_default(),
             src("mesh"),
         )),
+        "mesh.relay_ca" => Ok((c.mesh.relay_ca.clone().unwrap_or_default(), src("mesh"))),
         "threads.quota_mib" => Ok((c.threads.quota_mib.to_string(), src("threads.quota_mib"))),
         "threads.permission_ceiling" => Ok((
             c.threads.permission_ceiling.as_str().to_string(),
