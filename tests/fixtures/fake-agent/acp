@@ -34,7 +34,12 @@ def receive():
     line = sys.stdin.readline()
     if not line:
         sys.exit(0)
-    return json.loads(line)
+    message = json.loads(line)
+    if scenario == "counts":
+        with open("heard", "a") as file:
+            text = message.get("params", {}).get("prompt", [{}])[0].get("text")
+            print(message.get("method", "answer"), text or "", file=file)
+    return message
 
 
 def ask(method, **params):
@@ -223,6 +228,16 @@ def turn():
         while not os.path.exists(text):
             time.sleep(0.01)
         return "end_turn" if text != "bad" else "max_tokens"
+    elif scenario == "counts":
+        # `heard` has what it got, and `effects` what it did.
+        text = prompt["params"]["prompt"][0]["text"]
+        update("tool_call", toolCallId=text, title="write", kind="execute", status="pending")
+        wait_for(text)
+        with open("effects", "a") as file:
+            print(text, file=file)
+        update("tool_call_update", toolCallId=text, status="completed", content=[])
+        say(f"<{text}>")
+        return "end_turn"
     elif scenario == "wait":
         say("working")
         receive()

@@ -1092,7 +1092,7 @@ fn thread_seeder() {
     let me = &poimen_sdk::MachineId::parse(&me).unwrap();
     let mut store = Store::open(Path::new(&run)).unwrap();
     let attempt = store
-        .open_thread_attempt(id(40), SessionId::new(9))
+        .open_thread_attempt(id(40), SessionId::new(9), None)
         .unwrap();
     store
         .send_to_thread(

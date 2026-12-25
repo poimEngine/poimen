@@ -570,7 +570,10 @@ fn steered(db: &Connection, thread: Uuid, uid: Uuid) -> Result<String> {
 fn keep_connection(tx: &Transaction<'_>, attempt: &str, state: Option<&str>) -> Result<()> {
     match state {
         Some(state) => tx.execute(
-            "INSERT OR REPLACE INTO thread_connections VALUES(?1,?2)",
+            // Most frames change nothing, and then nothing is written.
+            "INSERT INTO thread_connections VALUES(?1,?2)
+             ON CONFLICT(attempt_uid) DO UPDATE SET state=excluded.state
+             WHERE state<>excluded.state",
             [attempt, state],
         )?,
         None => tx.execute(
@@ -1134,13 +1137,15 @@ impl Store {
 
     /// Ask for the end of `turn`. It ends here when the agent never got its
     /// message (`unsent`). Otherwise it stays pending until the agent answers
-    /// or its process is gone. A finished turn does not change.
+    /// or its process is gone. A finished turn does not change. `connection`
+    /// has the order for the agent.
     pub fn cancel_turn(
         &mut self,
         owner: &MachineId,
         thread: Uuid,
         turn: Uuid,
         unsent: bool,
+        connection: Option<&str>,
     ) -> Result<SentMessage> {
         let tx = self.thread_tx()?;
         let row = read_kind(&tx, thread, "Thread")?;
@@ -1156,7 +1161,7 @@ impl Store {
                 end_turn(&tx, owner, thread, turn, Ending::Cancelled)?;
             }
             if let Some(attempt) = live_attempt(&tx, thread)? {
-                keep_connection(&tx, &attempt, None)?;
+                keep_connection(&tx, &attempt, connection)?;
             }
             // The agent can take its time, but nobody approves anything now.
             let asked: Vec<String> = tx
@@ -1329,8 +1334,47 @@ impl Store {
         active_turn(&self.conn, thread)
     }
 
+    /// The message of the turn in progress, unless it is being stopped.
+    pub fn active_message(&self, thread: Uuid) -> Result<Option<String>> {
+        let Some(turn) = active_turn(&self.conn, thread)? else {
+            return Ok(None);
+        };
+        if read_kind(&self.conn, turn, "Turn")?.status.phase != WORKING {
+            return Ok(None);
+        }
+        let mut text = String::new();
+        let mut query = self.conn.prepare(
+            "SELECT change FROM thread_events WHERE thread_uid=?1 AND turn_uid=?2 ORDER BY seq",
+        )?;
+        let mut rows = query.query([thread.to_string(), turn.to_string()])?;
+        while let Some(row) = rows.next()? {
+            match serde_json::from_str(&row.get::<_, String>(0)?)? {
+                ThreadChange::ItemText { item, text: part } if item == "user" => text += &part,
+                ThreadChange::ItemClosed { item, .. } if item == "user" => break,
+                _ => {}
+            }
+        }
+        Ok(Some(text))
+    }
+
+    /// Replace what a new daemon needs to go on with the agent of the thread.
+    /// Save it before the agent gets anything. With `None` it is not used again.
+    pub fn save_connection(&mut self, thread: Uuid, state: Option<&str>) -> Result<()> {
+        let tx = self.thread_tx()?;
+        if let Some(attempt) = live_attempt(&tx, thread)? {
+            keep_connection(&tx, &attempt, state)?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
     /// One agent process serves a thread at a time.
-    pub fn open_thread_attempt(&mut self, thread: Uuid, session: SessionId) -> Result<Uuid> {
+    pub fn open_thread_attempt(
+        &mut self,
+        thread: Uuid,
+        session: SessionId,
+        connection: Option<&str>,
+    ) -> Result<Uuid> {
         let tx = self.thread_tx()?;
         read_kind(&tx, thread, "Thread")?;
         let uid = Uuid::now_v7();
@@ -1341,6 +1385,7 @@ impl Store {
         if new != 1 {
             return Err(ThreadError::Conflict);
         }
+        keep_connection(&tx, &uid.to_string(), connection)?;
         tx.commit()?;
         Ok(uid)
     }

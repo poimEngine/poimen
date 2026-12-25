@@ -83,10 +83,12 @@ depend on a particular agent. It cannot run in a terminal.
   answer that says it did is a fault.
 * **Process.** One agent serves a thread, turn after turn, and counts for
   admission like any session. After a fault it is stopped before the thread takes
-  another turn. It has 60 seconds to get ready. If the daemon restarts, the
-  active turn fails and the agent is stopped. An agent that waits for the user,
-  or that said nothing since the answer, goes on with the new daemon. An idle agent stays open until the
-  user closes it. A change of its vendor's configuration applies to the next one.
+  another turn. It has 60 seconds to get ready. An idle agent stays open until the user closes
+  it. A change of its vendor's configuration applies to the next one.
+* **Restart of the daemon.** The agent goes on with the new daemon, with or
+  without a turn. The state of the connection is saved before any line leaves,
+  so every message, answer and order arrives once. If the new version cannot
+  read that state, the turn fails and the agent is stopped.
 * **Unknown messages** fail the turn. Methods that start with `_` are extensions:
   a notification is ignored and a request gets error `-32601`.
 * **Content.** Text, tools with their results, and plans. Images, audio and

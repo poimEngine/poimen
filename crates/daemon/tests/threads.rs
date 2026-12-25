@@ -59,7 +59,7 @@ fn thread(store: &mut Store, title: &str) -> Uuid {
 fn working(store: &mut Store, n: u64) -> (Uuid, Uuid) {
     let thread = thread(store, "a chat");
     let attempt = store
-        .open_thread_attempt(thread, SessionId::new(n))
+        .open_thread_attempt(thread, SessionId::new(n), None)
         .unwrap();
     store
         .send_to_thread(
@@ -278,7 +278,7 @@ fn a_thread_has_one_active_turn_and_one_live_process() {
     assert!(!send(&mut store, thread, Uuid::now_v7(), "again").unwrap().1);
     let waiting = store.thread(thread).unwrap();
     assert_eq!((waiting.queued, waiting.paused), (1, false));
-    let second = store.open_thread_attempt(thread, SessionId::new(2));
+    let second = store.open_thread_attempt(thread, SessionId::new(2), None);
     assert!(matches!(second, Err(ThreadError::Conflict)));
     assert_eq!(
         store.thread(thread).unwrap().resource.status.phase,
@@ -292,7 +292,7 @@ fn a_thread_has_one_active_turn_and_one_live_process() {
     let late = store.apply_agent_frame(&me(), attempt, 1, vec![], None);
     assert!(matches!(late, Err(ThreadError::Conflict)));
     let next = store
-        .open_thread_attempt(thread, SessionId::new(2))
+        .open_thread_attempt(thread, SessionId::new(2), None)
         .unwrap();
     assert_eq!(store.thread_attempt(next).unwrap().processed, 0);
     store
@@ -666,7 +666,9 @@ fn a_paused_queue_waits_for_who_saw_the_pause() {
     let first = store.active_turn(thread).unwrap().unwrap();
     send(&mut store, thread, Uuid::now_v7(), "a").unwrap();
     let before = store.thread_queue(thread, 0).unwrap().version;
-    let sent = store.cancel_turn(&me(), thread, first, false).unwrap();
+    let sent = store
+        .cancel_turn(&me(), thread, first, false, None)
+        .unwrap();
     assert_eq!(sent.state, "cancel_pending");
     let info = store.thread(thread).unwrap();
     assert_eq!(info.resource.status.phase, "cancel_pending");
@@ -678,7 +680,9 @@ fn a_paused_queue_waits_for_who_saw_the_pause() {
     ));
     // It had already finished: the user still asked to stop.
     finish(&mut store, attempt, 1, Ending::Done);
-    let again = store.cancel_turn(&me(), thread, first, false).unwrap();
+    let again = store
+        .cancel_turn(&me(), thread, first, false, None)
+        .unwrap();
     assert_eq!(again.state, "done");
     assert!(store.next_message(&me(), thread, QUOTA).unwrap().is_none());
     let queue = store.thread_queue(thread, 0).unwrap();
@@ -830,10 +834,15 @@ fn an_interruption_cancels_requests_before_the_agent_confirms_it() {
     let asked = store.thread_requests(None, false, 0).unwrap().requests;
     let (from, seq, state) = store.saved_connection(thread).unwrap().unwrap();
     assert_eq!((from, seq, &*state), (attempt, 1, "state"));
-    store.cancel_turn(&me(), thread, turn, false).unwrap();
+    let order = Some("order");
+    store
+        .cancel_turn(&me(), thread, turn, false, order)
+        .unwrap();
     assert_eq!(store.active_turn(thread).unwrap(), Some(turn));
-    // Nor does a new daemon go on with that agent.
-    assert_eq!(store.saved_connection(thread).unwrap(), None);
+    // A new daemon repeats the order, and not the message.
+    let (_, _, state) = store.saved_connection(thread).unwrap().unwrap();
+    assert_eq!(Some(&*state), order);
+    assert_eq!(store.active_message(thread).unwrap(), None);
     let id = Uuid::now_v7();
     let answer = RequestAnswer::Reject;
     let state = |_: &_| Some("state".into());
