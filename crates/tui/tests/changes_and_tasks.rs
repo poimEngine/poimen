@@ -382,6 +382,26 @@ fn renders_changes_and_tasks_modals_with_clickable_regions_at_80x24_and_140x40()
                 .any(|r| r.action == HitAction::StopTaskSession(s1))
         );
 
+        // A total that leaves a running terminal out says so; one that ended does not count.
+        assert!(out_t.contains("RAM: 24.0 MiB —") || out_t.contains("RAM: 24.0 MiB -"));
+        let mut partial = state.clone();
+        partial.sessions.push(SessionSummary {
+            id: SessionId::new(2),
+            memory_bytes: None,
+            ..state.sessions[0].clone()
+        });
+        partial.sessions.push(SessionSummary {
+            id: SessionId::new(3),
+            memory_bytes: None,
+            state: StateInfo::Failed,
+            ..state.sessions[0].clone()
+        });
+        let (_, out) = render_metrics(&partial, w, h);
+        assert!(out.contains("RAM: 24.0 MiB + 1 unknown"), "tasks:\n{out}");
+        partial.sessions[0].memory_bytes = None;
+        let (_, out) = render_metrics(&partial, w, h);
+        assert!(out.contains("RAM: unknown"), "tasks:\n{out}");
+
         state.overlay = OverlayMode::Changes;
         let (mc, out_c) = render_metrics(&state, w, h);
         assert!(out_c.contains("Git Changes (1)"), "changes:\n{out_c}");
