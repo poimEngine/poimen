@@ -76,8 +76,11 @@ fn run(scenario: &str) -> Outcome {
             put(&acp.prompt("world").unwrap());
             done.prompted = true;
         }
-        if scenario == "cancel"
-            && let Some(line) = acp.cancel()
+        if scenario == "cancel" {
+            acp.cancel().iter().for_each(|line| put(line));
+        }
+        if let Some(AgentEvent::Ask { item, .. }) = done.events.last()
+            && let Some(line) = acp.answer(item, Some("yes"))
         {
             put(&line);
         }
@@ -152,16 +155,16 @@ fn an_agent_that_breaks_the_protocol_or_stops_early_never_completes() {
 }
 
 #[test]
-fn files_terminals_and_permissions_are_refused_and_noted() {
+fn files_and_terminals_are_refused_and_a_permission_gets_its_answer() {
     let files = run("files");
     assert_eq!(files.ending(), Some(Ending::Done));
     assert_eq!(
         files.text(ItemKind::Request),
         "fs/read_text_fileterminal/create"
     );
+    assert!(files.events.iter().any(|e| matches!(e,
+        AgentEvent::Close { item, ending: Ending::Failed } if item.starts_with("request"))));
     let asked = run("permission");
     assert_eq!(asked.ending(), Some(Ending::Done));
-    assert_eq!(asked.text(ItemKind::Request), "touch file");
-    assert!(asked.events.iter().any(|e| matches!(e,
-        AgentEvent::Close { item, ending: Ending::Failed } if item.starts_with("request"))));
+    assert!(asked.text(ItemKind::AgentMessage).starts_with("<yes>"));
 }

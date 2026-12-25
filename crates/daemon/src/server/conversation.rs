@@ -1,13 +1,14 @@
 //! Turns of a conversation: one agent process on pipes for each thread that is
 //! in use. What the agent says is saved before it is confirmed or answered.
 use super::{Shared, capacity, handle_stop, lock, start_reserved};
+use crate::ThreadError;
 use crate::agent_channel::{AgentChannel, Received};
 use crate::transport::session_dir;
 use poimen_domain::session::SessionId;
 use poimen_domain::thread::{AgentEvent, STEER_ITEM};
 use poimen_domain::topology::MachineId;
 use poimen_protocol::holder::FrameKind;
-use poimen_protocol::v2::threads::{MAX_MESSAGE, SentMessage};
+use poimen_protocol::v2::threads::{MAX_MESSAGE, RequestAnswer, SentMessage, ThreadRequest};
 use poimen_protocol::{ErrorCode, ResponseBody};
 use poimen_providers::acp::{Acp, Fault, failure};
 use sha2::{Digest, Sha256};
@@ -221,8 +222,8 @@ pub(super) fn interrupt(
     drop(store);
     if active && let Some(talk) = &mut talk {
         talk.message = None;
-        let line = talk.acp.cancel();
-        talk.lines.extend(line);
+        let lines = talk.acp.cancel();
+        talk.lines.extend(lines);
         // Without a process its reader ends the turn.
         let _ = talk.flush();
     }
@@ -269,6 +270,38 @@ pub(super) fn steer(
     let _ = talk.flush();
     shared.control.signal();
     Ok(sent)
+}
+
+/// Give the agent the first answer to what it asked, once it is saved.
+pub(super) fn answer(
+    shared: &Shared,
+    thread: Uuid,
+    request: Uuid,
+    request_id: Uuid,
+    answer: &RequestAnswer,
+    by: &str,
+) -> Result<ThreadRequest, ThreadError> {
+    let owner = owner(shared);
+    let live = lock(&shared.conversations);
+    // The reader and an interruption also change the agent and the store
+    // together, so what is pending here is what the agent waits for.
+    let mut talk = live.get(&thread).map(|t| lock(t));
+    let waits = talk.as_ref().is_some_and(|t| !t.closing);
+    let (saved, first) = lock(&shared.store)
+        .answer_request(&owner, thread, request, request_id, answer, by, waits)?;
+    if first
+        && let Some(talk) = &mut talk
+        && let Some(decision) = &saved.decision
+    {
+        let line = talk.acp.answer(&saved.item, decision.option.as_deref());
+        talk.lines.extend(line);
+        // Without a process its reader ends the turn.
+        let _ = talk.flush();
+    }
+    drop(talk);
+    drop(live);
+    shared.control.signal();
+    Ok(saved)
 }
 
 /// Whether the agent of a thread takes corrections, once it is ready. `None`

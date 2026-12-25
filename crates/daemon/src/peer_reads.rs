@@ -21,6 +21,7 @@ fn error(code: &str, message: &str) -> Reply {
     Reply::Error {
         code: code.into(),
         message: message.into(),
+        decision: None,
     }
 }
 

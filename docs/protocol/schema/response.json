@@ -1,5 +1,46 @@
 {
   "$defs": {
+    "Ask": {
+      "description": "What the agent wants to know before it goes on.",
+      "oneOf": [
+        {
+          "description": "Whether it may use a tool.",
+          "properties": {
+            "detail": {
+              "description": "The command, the changes or the arguments of the tool.",
+              "type": "string"
+            },
+            "kind": {
+              "const": "permission",
+              "type": "string"
+            },
+            "omitted": {
+              "description": "Bytes of the detail that were not kept. A mark is in their place.",
+              "format": "uint64",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "options": {
+              "items": {
+                "$ref": "#/$defs/Choice"
+              },
+              "type": "array"
+            },
+            "title": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "title",
+            "detail",
+            "omitted",
+            "options"
+          ],
+          "type": "object"
+        }
+      ]
+    },
     "Change": {
       "oneOf": [
         {
@@ -79,6 +120,44 @@
             "op"
           ],
           "type": "object"
+        }
+      ]
+    },
+    "Choice": {
+      "description": "An option in the words of the agent.",
+      "properties": {
+        "id": {
+          "type": "string"
+        },
+        "kind": {
+          "$ref": "#/$defs/ChoiceKind"
+        },
+        "name": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "id",
+        "name",
+        "kind"
+      ],
+      "type": "object"
+    },
+    "ChoiceKind": {
+      "description": "What the agent means with an option. It never says what the option covers.",
+      "oneOf": [
+        {
+          "enum": [
+            "allow_once",
+            "reject_once",
+            "reject_always"
+          ],
+          "type": "string"
+        },
+        {
+          "const": "allow_always",
+          "description": "The agent remembers it, maybe after this conversation.",
+          "type": "string"
         }
       ]
     },
@@ -1428,8 +1507,51 @@
         },
         {
           "properties": {
+            "page": {
+              "$ref": "#/$defs/ThreadRequests"
+            },
+            "type": {
+              "const": "thread_requests",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "page"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "request": {
+              "$ref": "#/$defs/ThreadRequest"
+            },
+            "type": {
+              "const": "thread_request",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "request"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
             "code": {
               "type": "string"
+            },
+            "decision": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/RequestDecision"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "The answer that came before this one."
             },
             "message": {
               "type": "string"
@@ -1495,6 +1617,36 @@
         "github"
       ],
       "type": "string"
+    },
+    "RequestDecision": {
+      "description": "Who decided and what. It never holds the words of the request.",
+      "properties": {
+        "at_ms": {
+          "format": "int64",
+          "type": "integer"
+        },
+        "by": {
+          "type": "string"
+        },
+        "option": {
+          "description": "The option that the agent got. `None` when it was rejected and the agent\nhas no option for that.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "request_id": {
+          "description": "The one of the answer.",
+          "format": "uuid",
+          "type": "string"
+        }
+      },
+      "required": [
+        "request_id",
+        "by",
+        "at_ms"
+      ],
+      "type": "object"
     },
     "Resource": {
       "properties": {
@@ -1636,7 +1788,7 @@
       "type": "object"
     },
     "ThreadChange": {
-      "description": "`item` is unique in its turn. A result has the item of its call in `of`.",
+      "description": "`item` is unique in its turn. A result has the item of its call in `of`, and\nso does a request about a tool.",
       "oneOf": [
         {
           "properties": {
@@ -1854,6 +2006,13 @@
           "description": "Why it is in that phase: how its last turn ended, for example.",
           "type": "string"
         },
+        "requests": {
+          "default": 0,
+          "description": "Requests of the agent that wait for an answer.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
         "steering": {
           "default": false,
           "description": "The open agent takes corrections during a turn.",
@@ -1955,6 +2114,89 @@
         "version",
         "paused",
         "messages"
+      ],
+      "type": "object"
+    },
+    "ThreadRequest": {
+      "description": "Something that the agent needs from the user before it goes on.",
+      "properties": {
+        "ask": {
+          "$ref": "#/$defs/Ask"
+        },
+        "asked_at_ms": {
+          "format": "int64",
+          "type": "integer"
+        },
+        "decision": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/RequestDecision"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "item": {
+          "description": "Where it is in the events of its turn.",
+          "type": "string"
+        },
+        "place": {
+          "description": "The order in which this machine got its requests. It never changes.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "request": {
+          "format": "uuid",
+          "type": "string"
+        },
+        "state": {
+          "description": "`pending`, `answered` or `cancelled`.",
+          "type": "string"
+        },
+        "thread": {
+          "format": "uuid",
+          "type": "string"
+        },
+        "turn": {
+          "format": "uuid",
+          "type": "string"
+        }
+      },
+      "required": [
+        "thread",
+        "request",
+        "place",
+        "turn",
+        "item",
+        "asked_at_ms",
+        "state",
+        "ask"
+      ],
+      "type": "object"
+    },
+    "ThreadRequests": {
+      "properties": {
+        "next": {
+          "description": "There are more: pass it as `after`.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "requests": {
+          "description": "Oldest first.",
+          "items": {
+            "$ref": "#/$defs/ThreadRequest"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "requests"
       ],
       "type": "object"
     },
