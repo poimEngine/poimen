@@ -73,6 +73,19 @@ fn watch(cursor: &str, wait_ms: u32) -> Operation {
 fn call(client: &mut ControlClient, op: Operation) -> Reply {
     client.call_until(op, deadline()).unwrap()
 }
+/// The next change of a run. The daemon publishes the phase of the terminal when it can, and that
+/// only moves the cursor of this selection.
+fn next_change(client: &mut ControlClient, mut cursor: String, wait_ms: u32) -> Option<Frame> {
+    loop {
+        match call(client, watch(&cursor, wait_ms)) {
+            Reply::Watched { frame: Some(frame) } if matches!(frame.change, Change::Bookmark) => {
+                cursor = frame.cursor
+            }
+            Reply::Watched { frame } => return frame,
+            other => panic!("{other:?}"),
+        }
+    }
+}
 fn rejected(client: &mut ControlClient, op: Operation, expected: &str) {
     let error = client.call_until(op, deadline()).unwrap_err();
     assert!(
@@ -201,7 +214,7 @@ fn legacy_and_resource_clients_share_a_daemon_and_replay_after_restart() {
     assert_eq!(legacy.list_sessions().unwrap().len(), 1);
     let first = empty_cursor(&mut observer);
     let cursor = first.clone();
-    let waiter = thread::spawn(move || call(&mut observer, watch(&cursor, 3500)));
+    let waiter = thread::spawn(move || next_change(&mut observer, cursor, 3500));
     thread::sleep(Duration::from_millis(80));
     assert!(matches!(
         call(&mut writer, apply()),
@@ -211,13 +224,10 @@ fn legacy_and_resource_clients_share_a_daemon_and_replay_after_restart() {
         }
     ));
     let (resource, after) = match waiter.join().unwrap() {
-        Reply::Watched {
-            frame:
-                Some(Frame {
-                    change: Change::Added { resource },
-                    cursor,
-                }),
-        } => (resource, cursor),
+        Some(Frame {
+            change: Change::Added { resource },
+            cursor,
+        }) => (resource, cursor),
         other => panic!("{other:?}"),
     };
     assert_eq!(resource.uid, id(3));
@@ -232,15 +242,10 @@ fn legacy_and_resource_clients_share_a_daemon_and_replay_after_restart() {
             ..
         }
     ));
-    let Reply::Watched {
-        frame: Some(replay),
-    } = call(&mut writer, watch(&first, 0))
-    else {
-        panic!()
-    };
+    let replay = next_change(&mut writer, first, 0).unwrap();
     assert_eq!(replay.cursor, after);
-    let idle = call(&mut writer, watch(&after, 0));
-    assert!(matches!(idle, Reply::Watched { frame: None }), "{idle:?}");
+    let late = next_change(&mut writer, after.clone(), 0);
+    assert!(late.is_none(), "{late:?}");
     rejected(&mut writer, cancel(9), "conflict");
     assert!(matches!(
         call(&mut writer, cancel(1)),
@@ -264,13 +269,11 @@ fn legacy_and_resource_clients_share_a_daemon_and_replay_after_restart() {
         matches!(call(&mut writer,get),Reply::Resource{resource} if resource.status.phase=="cancelled")
     );
     assert!(matches!(
-        call(&mut writer, watch(&after, 0)),
-        Reply::Watched {
-            frame: Some(Frame {
-                change: Change::Modified { .. },
-                ..
-            })
-        }
+        next_change(&mut writer, after.clone(), 0),
+        Some(Frame {
+            change: Change::Modified { .. },
+            ..
+        })
     ));
     let mut wrong = watch(&after, 0);
     if let Operation::Watch { selector, .. } = &mut wrong {
