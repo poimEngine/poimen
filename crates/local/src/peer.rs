@@ -86,16 +86,40 @@ fn credentials(_: &UnixStream) -> io::Result<(u32, libc::pid_t)> {
 /// Detect a disconnected requester without consuming a pipelined frame or
 /// treating a write-half close as cancellation.
 pub fn disconnected(stream: &impl AsRawFd) -> io::Result<bool> {
+    let socket = stream.as_raw_fd();
+    // Linux always reports a hang-up. macOS reports only what is asked: on a socket, the read side
+    // also ends with a half-close, so ask about the write side. A pipe only has the read side.
+    let (mut events, mut ended) = (0, libc::POLLHUP | libc::POLLERR | libc::POLLNVAL);
+    if cfg!(target_os = "macos") {
+        let (mut kind, mut len) = (0i32, size_of::<i32>() as libc::socklen_t);
+        // SAFETY: the descriptor is borrowed and the output buffer has the stated size.
+        let is_socket = unsafe {
+            libc::getsockopt(
+                socket,
+                libc::SOL_SOCKET,
+                libc::SO_TYPE,
+                (&raw mut kind).cast(),
+                &mut len,
+            )
+        } == 0;
+        if is_socket {
+            events = libc::POLLOUT;
+        } else {
+            events = libc::POLLHUP;
+            // Devices such as /dev/null cannot be polled there.
+            ended = libc::POLLHUP;
+        }
+    }
     let mut fd = libc::pollfd {
-        fd: stream.as_raw_fd(),
-        events: 0,
+        fd: socket,
+        events,
         revents: 0,
     };
     // SAFETY: fd is a valid, writable single-element array for the duration of poll.
     if unsafe { libc::poll(&mut fd, 1, 0) } < 0 {
         return Err(io::Error::last_os_error());
     }
-    Ok(fd.revents & (libc::POLLHUP | libc::POLLERR | libc::POLLNVAL) != 0)
+    Ok(fd.revents & ended != 0)
 }
 
 /// Check the process on this connection, independently of on-disk metadata.
@@ -202,6 +226,25 @@ mod tests {
         assert!(walk_lineage(7, 42, |pid| Ok(pid + 1)).is_err());
         assert!(walk_lineage(7, 42, |_| Err(io::ErrorKind::NotFound.into())).is_err());
         assert_eq!(walk_lineage(7, 42, |_| Ok(1)).unwrap(), [7, 42]);
+    }
+
+    #[test]
+    fn only_a_closed_peer_is_disconnected() {
+        use std::io::Write;
+        let (ours, mut peer) = UnixStream::pair().unwrap();
+        assert!(!disconnected(&ours).unwrap());
+        peer.write_all(b"pipelined").unwrap();
+        assert!(!disconnected(&ours).unwrap());
+        peer.shutdown(std::net::Shutdown::Write).unwrap();
+        assert!(!disconnected(&ours).unwrap(), "a half-close is not an end");
+        drop(peer);
+        assert!(disconnected(&ours).unwrap());
+
+        let (reader, writer) = io::pipe().unwrap();
+        assert!(!disconnected(&reader).unwrap());
+        drop(writer);
+        assert!(disconnected(&reader).unwrap());
+        assert!(!disconnected(&std::fs::File::open("/dev/null").unwrap()).unwrap());
     }
 
     #[test]

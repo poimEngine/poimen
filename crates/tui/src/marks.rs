@@ -23,7 +23,7 @@ pub fn process_mark(comm: &str) -> Option<&'static str> {
         "gemini" => "Gm",
         "go" | "gopls" | "dlv" => "Go",
         "cargo" | "rustc" | "rustup" | "rust-analyzer" => "Rs",
-        "python" | "python3" | "pypy3" | "uv" | "pip" => "Py",
+        "python" | "Python" | "python3" | "pypy3" | "uv" | "pip" => "Py",
         "node" | "npm" | "npx" | "pnpm" | "yarn" | "deno" | "bun" => "Js",
         "vim" | "nvim" | "vi" => "vi",
         "git" | "lazygit" => "git",

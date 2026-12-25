@@ -152,7 +152,9 @@ mod system {
     use super::Process;
     use std::ffi::{OsStr, c_char};
     use std::os::unix::ffi::OsStrExt;
-    use std::{io, mem, path::PathBuf, ptr, sync::OnceLock};
+    use std::sync::{Mutex, OnceLock};
+    use std::time::{Duration, Instant};
+    use std::{io, mem, path::PathBuf, ptr};
 
     fn text(bytes: &[c_char]) -> Vec<u8> {
         bytes
@@ -221,19 +223,33 @@ mod system {
         // SAFETY: this flavor returns this record.
         match unsafe { info::<libc::proc_taskinfo>(pid, libc::PROC_PIDTASKINFO) } {
             Ok(info) => Some(info.pti_resident_size),
-            // A terminal that runs `sudo` or `top` holds a process of root, and the kernel tells its
-            // memory only to root. The `ps` of the system is setuid for this purpose.
-            Err(e) if e.raw_os_error() == Some(libc::EPERM) => {
-                let out = std::process::Command::new("/bin/ps")
-                    .args(["-o", "rss=", "-p", &pid.to_string()])
-                    .stdin(std::process::Stdio::null())
-                    .output()
-                    .ok()?;
-                let kib: u64 = std::str::from_utf8(&out.stdout).ok()?.trim().parse().ok()?;
-                kib.checked_mul(1024)
-            }
+            Err(e) if e.raw_os_error() == Some(libc::EPERM) => foreign_resident_bytes(pid),
             Err(_) => None,
         }
+    }
+
+    /// A terminal that runs `sudo` or `top` holds a process of root, and the kernel tells its memory
+    /// only to root. The `ps` of the system is setuid for this purpose. Starting it takes longer than
+    /// admission waits for a sample, so the answer serves the next attempts for a moment.
+    fn foreign_resident_bytes(pid: u32) -> Option<u64> {
+        const MAX_AGE: Duration = Duration::from_secs(2);
+        type Sample = (u32, String, Instant, u64);
+        static SAMPLES: Mutex<Vec<Sample>> = Mutex::new(Vec::new());
+        let birth = birth(pid).ok()?;
+        let mut samples = SAMPLES.lock().unwrap_or_else(|e| e.into_inner());
+        samples.retain(|(_, _, at, _)| at.elapsed() < MAX_AGE);
+        if let Some(s) = samples.iter().find(|s| s.0 == pid && s.1 == birth) {
+            return Some(s.3);
+        }
+        let out = std::process::Command::new("/bin/ps")
+            .args(["-o", "rss=", "-p", &pid.to_string()])
+            .stdin(std::process::Stdio::null())
+            .output()
+            .ok()?;
+        let kib: u64 = std::str::from_utf8(&out.stdout).ok()?.trim().parse().ok()?;
+        let bytes = kib.checked_mul(1024)?;
+        samples.push((pid, birth, Instant::now(), bytes));
+        Some(bytes)
     }
 
     /// Start time. `KERN_PROC` answers for the processes of any user, so that a program that becomes
