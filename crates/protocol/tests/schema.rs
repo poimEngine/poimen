@@ -663,7 +663,7 @@ fn examples() -> Vec<(Operation, Reply)> {
             },
             Reply::ThreadRequests {
                 page: threads::ThreadRequests {
-                    requests: vec![request(None)],
+                    requests: vec![request(None), question()],
                     next: None,
                 },
             },
@@ -738,11 +738,25 @@ fn request(option: Option<&str>) -> threads::ThreadRequest {
         },
         decision: option.map(|option| threads::RequestDecision {
             request_id: uid(24),
+            accepted: true,
             option: Some(option.into()),
             by: "uid:1000/operator".into(),
             at_ms: 1_800_000_005_000,
         }),
     }
+}
+
+fn question() -> threads::ThreadRequest {
+    let mut asked = request(None);
+    let schema = r#"{"type":"object","required":["color"],"properties":{"color":
+        {"type":"string","title":"Color","oneOf":[{"const":"blue","title":"Blue"}]}}}"#;
+    asked.ask = threads::Ask::Question {
+        message: "Which color?".into(),
+        schema: serde_json::from_str(schema).unwrap(),
+    };
+    asked.request = uid(25);
+    asked.place = 2;
+    asked
 }
 
 fn message(state: &str, version: u64, ahead: u32) -> threads::SentMessage {

@@ -38,6 +38,27 @@
             "options"
           ],
           "type": "object"
+        },
+        {
+          "description": "A form to fill in.",
+          "properties": {
+            "kind": {
+              "const": "question",
+              "type": "string"
+            },
+            "message": {
+              "type": "string"
+            },
+            "schema": {
+              "description": "The `requestedSchema` of the agent, as in ACP and MCP: an object with\ntext, numbers, yes or no, and one or several of a list."
+            }
+          },
+          "required": [
+            "kind",
+            "message",
+            "schema"
+          ],
+          "type": "object"
         }
       ]
     },
@@ -1621,6 +1642,11 @@
     "RequestDecision": {
       "description": "Who decided and what. It never holds the words of the request.",
       "properties": {
+        "accepted": {
+          "default": false,
+          "description": "Whether it was allowed or answered.",
+          "type": "boolean"
+        },
         "at_ms": {
           "format": "int64",
           "type": "integer"
@@ -1629,7 +1655,7 @@
           "type": "string"
         },
         "option": {
-          "description": "The option that the agent got. `None` when it was rejected and the agent\nhas no option for that.",
+          "description": "The option that the agent got. Questions have none, nor a rejection when\nthe agent has no option for that.",
           "type": [
             "string",
             "null"

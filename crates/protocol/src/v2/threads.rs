@@ -6,6 +6,7 @@ pub use poimen_domain::thread::{
     ThreadEvent,
 };
 use serde::{Deserialize, Serialize};
+use serde_json::{Map, Value};
 use uuid::Uuid;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -114,8 +115,11 @@ pub struct ThreadRequest {
 pub struct RequestDecision {
     /// The one of the answer.
     pub request_id: Uuid,
-    /// The option that the agent got. `None` when it was rejected and the agent
-    /// has no option for that.
+    /// Whether it was allowed or answered.
+    #[serde(default)]
+    pub accepted: bool,
+    /// The option that the agent got. Questions have none, nor a rejection when
+    /// the agent has no option for that.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub option: Option<String>,
     pub by: String,
@@ -128,6 +132,8 @@ pub struct RequestDecision {
 pub enum RequestAnswer {
     /// The `id` of one of its options.
     Option { id: String },
+    /// The fields of a question, by name.
+    Form { content: Map<String, Value> },
     /// Always possible, this time only.
     Reject,
 }

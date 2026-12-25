@@ -15,6 +15,8 @@ const MAX_ASKED: usize = 32;
 const MAX_OPTIONS: usize = 16 * 1024;
 const MAX_DETAIL: usize = 32 * 1024;
 const MAX_TITLE: usize = 1024;
+/// A whole question. Like options, it is never cut.
+const MAX_QUESTION: usize = 48 * 1024;
 
 /// The agent cannot be used any more. These texts are fixed because the words
 /// of an agent can contain credentials.
@@ -117,6 +119,26 @@ struct Turn {
     tools: BTreeMap<String, Option<Tool>>,
 }
 
+#[derive(Clone, Serialize, Deserialize)]
+struct Asked {
+    id: Value,
+    question: bool,
+}
+
+impl Asked {
+    fn reply(&self, answer: Value) -> String {
+        json!({"jsonrpc": "2.0", "id": self.id, "result": answer}).to_string()
+    }
+
+    fn cancelled(&self) -> String {
+        self.reply(if self.question {
+            json!({"action": "cancel"})
+        } else {
+            outcome(None)
+        })
+    }
+}
+
 /// One connection with one session. Another process can go on with a copy.
 #[derive(Clone, Serialize, Deserialize)]
 pub struct Acp {
@@ -135,18 +157,14 @@ pub struct Acp {
     steers: BTreeMap<u64, Option<String>>,
     /// Requests that wait for the user: their item and the ID that the agent
     /// gave them.
-    asked: BTreeMap<String, Value>,
+    asked: BTreeMap<String, Asked>,
 }
 
 fn request(id: u64, method: &str, params: Value) -> String {
     json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params}).to_string()
 }
 
-fn reply(id: &Value, result: Value) -> String {
-    json!({"jsonrpc": "2.0", "id": id, "result": result}).to_string()
-}
-
-fn outcome(option: Option<&str>) -> Value {
+fn outcome(option: Option<&Value>) -> Value {
     match option {
         Some(id) => json!({"outcome": {"outcome": "selected", "optionId": id}}),
         None => json!({"outcome": {"outcome": "cancelled"}}),
@@ -267,11 +285,12 @@ impl Acp {
             asked: BTreeMap::new(),
         };
         // Neither files nor terminals are offered: the agent uses its own tools.
+        // Forms are. Pages to open are not, because nobody can say that they did.
         let first = acp.ask(
             "initialize",
             json!({
                 "protocolVersion": PROTOCOL_VERSION,
-                "clientCapabilities": {},
+                "clientCapabilities": {"elicitation": {"form": {}}},
                 "clientInfo": {"name": "poimen", "version": env!("CARGO_PKG_VERSION")},
             }),
         );
@@ -305,7 +324,7 @@ impl Acp {
         let cancel = json!({"jsonrpc": "2.0", "method": "session/cancel", "params": params});
         let asked = std::mem::take(&mut self.asked);
         std::iter::once(cancel.to_string())
-            .chain(asked.values().map(|id| reply(id, outcome(None))))
+            .chain(asked.values().map(Asked::cancelled))
             .collect()
     }
 
@@ -314,11 +333,16 @@ impl Acp {
         !self.asked.is_empty()
     }
 
-    /// Give the agent the option that the user chose for `item`, or tell it
-    /// that there will be none. `None` when it does not wait for this answer.
-    pub fn answer(&mut self, item: &str, option: Option<&str>) -> Option<String> {
-        let id = self.asked.remove(item)?;
-        Some(reply(&id, outcome(option)))
+    /// Give the agent the ID of the option that the user chose for `item`, or
+    /// the content of its form. Without any it is told that they refused.
+    /// `None` when it does not wait for this answer.
+    pub fn answer(&mut self, item: &str, answer: Option<&Value>) -> Option<String> {
+        let asked = self.asked.remove(item)?;
+        Some(asked.reply(match answer {
+            Some(content) if asked.question => json!({"action": "accept", "content": content}),
+            None if asked.question => json!({"action": "decline"}),
+            option => outcome(option),
+        }))
     }
 
     /// Whether a correction can be sent now or in the next turn. It is known
@@ -378,11 +402,18 @@ impl Acp {
                     return Err(Fault::Message);
                 }
                 let params = &message["params"];
-                if method == "session/request_permission"
-                    && self.phase == (Phase::Prompt { cancelled: false })
-                {
-                    self.permission(id, params, &mut step.events)?;
-                    return Ok(step);
+                if self.phase == (Phase::Prompt { cancelled: false }) {
+                    let (of, ask) = match method {
+                        "session/request_permission" => self.permission(params)?,
+                        "elicitation/create" if params["mode"] == "form" => {
+                            self.question(params)?
+                        }
+                        _ => (None, None),
+                    };
+                    if let Some(ask) = ask {
+                        self.wait(id, of, ask, &mut step.events)?;
+                        return Ok(step);
+                    }
                 }
                 let answer = self.requested(method, params, &mut step.events)?;
                 let mut reply = json!({"jsonrpc": "2.0", "id": id});
@@ -538,14 +569,23 @@ impl Acp {
             return Ok(None);
         }
         let permission = method == "session/request_permission";
-        if !permission && !method.starts_with("fs/") && !method.starts_with("terminal/") {
+        let question = method == "elicitation/create";
+        if !permission
+            && !question
+            && !method.starts_with("fs/")
+            && !method.starts_with("terminal/")
+        {
             return Err(Fault::Message);
         }
-        self.in_session(params)?;
+        // A question can be about the start, before there is a session.
+        if !question || params["sessionId"].is_string() {
+            self.in_session(params)?;
+        }
         if self.in_turn() {
             self.pause(events);
             let title = params["toolCall"]["title"].as_str();
-            let text = title.filter(|_| permission).unwrap_or(method);
+            let title = title.or(params["message"].as_str());
+            let text = title.filter(|_| permission || question).unwrap_or(method);
             self.whole(
                 "request",
                 ItemKind::Request,
@@ -555,23 +595,61 @@ impl Acp {
             );
         }
         // Without a turn that goes on there is nobody to ask.
-        Ok(permission.then(|| outcome(None)))
+        Ok(match (permission, question) {
+            (true, _) => Some(outcome(None)),
+            (_, true) => Some(json!({"action": "cancel"})),
+            _ => None,
+        })
     }
 
     /// Keep a request for the user. The agent waits until `answer` or `cancel`.
-    fn permission(
+    fn wait(
         &mut self,
         id: &Value,
-        params: &Value,
+        of: Option<String>,
+        ask: Ask,
         events: &mut Vec<AgentEvent>,
     ) -> Result<(), Fault> {
-        self.in_session(params)?;
-        if self.asked.values().any(|old| old == id) {
+        if self.asked.values().any(|old| old.id == *id) {
             return Err(Fault::Message);
         }
         if self.asked.len() == MAX_ASKED {
             return Err(Fault::TooLarge);
         }
+        self.pause(events);
+        self.turn.items += 1;
+        let item = format!("ask-{}", self.turn.items);
+        let question = matches!(ask, Ask::Question { .. });
+        let id = id.clone();
+        self.asked.insert(item.clone(), Asked { id, question });
+        events.push(AgentEvent::Ask { item, of, ask });
+        Ok(())
+    }
+
+    fn call(&self, id: &Value) -> Option<String> {
+        let id = id.as_str()?;
+        let known = self.turn.tools.contains_key(id);
+        known.then(|| format!("tool:{id}"))
+    }
+
+    fn question(&self, params: &Value) -> Result<(Option<String>, Option<Ask>), Fault> {
+        self.in_session(params)?;
+        let schema = &params["requestedSchema"];
+        if !schema["properties"].is_object() {
+            return Err(Fault::Message);
+        }
+        let ask = Ask::Question {
+            message: text(params, "message")?.into(),
+            schema: schema.clone(),
+        };
+        if json!(ask).to_string().len() > MAX_QUESTION {
+            return Err(Fault::TooLarge);
+        }
+        Ok((self.call(&params["toolCallId"]), Some(ask)))
+    }
+
+    fn permission(&self, params: &Value) -> Result<(Option<String>, Option<Ask>), Fault> {
+        self.in_session(params)?;
         let options = choices(&params["options"])?;
         let tool = &params["toolCall"];
         let call = text(tool, "toolCallId")?;
@@ -583,7 +661,7 @@ impl Acp {
                 .map(|t| &*t.title)
                 .filter(|t| !t.is_empty()))
             .unwrap_or("tool");
-        let of = known.map(|_| format!("tool:{call}"));
+        let of = self.call(&tool["toolCallId"]);
         let mut detail = detail(tool)?;
         // The title can be the whole command.
         let short = &title[..title.floor_char_boundary(MAX_TITLE)];
@@ -597,12 +675,7 @@ impl Acp {
             omitted,
             options,
         };
-        self.pause(events);
-        self.turn.items += 1;
-        let item = format!("ask-{}", self.turn.items);
-        self.asked.insert(item.clone(), id.clone());
-        events.push(AgentEvent::Ask { item, of, ask });
-        Ok(())
+        Ok((of, Some(ask)))
     }
 
     /// The agent does not need the answer any more.
@@ -610,7 +683,7 @@ impl Acp {
         let Some(item) = self
             .asked
             .iter()
-            .find_map(|(item, old)| (old == id).then(|| item.clone()))
+            .find_map(|(item, old)| (old.id == *id).then(|| item.clone()))
         else {
             return;
         };
@@ -942,7 +1015,10 @@ mod tests {
             detail,
             omitted,
             options,
-        } = ask;
+        } = ask
+        else {
+            panic!()
+        };
         assert_eq!((&**title, *omitted), ("Edit", 0));
         assert_eq!(detail, "/w/a\n-1\n-2\n+3\n{\n  \"force\": true\n}");
         let seen: Vec<_> = options.iter().map(|o| (&*o.id, &*o.name)).collect();
@@ -950,11 +1026,12 @@ mod tests {
         // Another one at the same time, with a number for its ID.
         let tool = json!({"toolCallId": "b"});
         let (other, _) = asked(&mut acp, &asks(json!(7), tool, both()));
-        assert_eq!(acp.answer("nothing", Some("y")), None);
-        let sent: Value = serde_json::from_str(&acp.answer(&other, Some("n")).unwrap()).unwrap();
+        assert_eq!(acp.answer("nothing", Some(&json!("y"))), None);
+        let sent: Value =
+            serde_json::from_str(&acp.answer(&other, Some(&json!("n"))).unwrap()).unwrap();
         let chosen = json!({"outcome": {"outcome": "selected", "optionId": "n"}});
         assert_eq!((&sent["id"], &sent["result"]), (&json!(7), &chosen));
-        assert_eq!(acp.answer(&other, Some("y")), None);
+        assert_eq!(acp.answer(&other, Some(&json!("y"))), None);
         let sent = acp.answer(item, None).unwrap();
         assert!(sent.contains(r#""outcome":"cancelled""#) && sent.contains(r#""id":"x""#));
     }
@@ -974,7 +1051,7 @@ mod tests {
         let sent = acp.cancel();
         assert!(sent[0].contains("session/cancel"));
         assert!(sent[1].contains(r#""outcome":"cancelled""#) && sent.len() == 2);
-        assert_eq!(acp.answer(&item, Some("y")), None);
+        assert_eq!(acp.answer(&item, Some(&json!("y"))), None);
         // The agent can take it back, or end its turn without the answer.
         let mut acp = prompted();
         let (item, _) = asked(&mut acp, &ask);
@@ -989,7 +1066,7 @@ mod tests {
             ending,
         };
         assert_eq!(step.events, [closed]);
-        assert_eq!(acp.answer(&item, Some("y")), None);
+        assert_eq!(acp.answer(&item, Some(&json!("y"))), None);
         for end in [
             json!({"result": {"stopReason": "end_turn"}}),
             json!({"error": {"code": -1}}),
@@ -999,8 +1076,54 @@ mod tests {
             let mut end = end;
             end["id"] = json!(acp.request);
             acp.receive(&line(end)).unwrap();
-            assert_eq!(acp.answer(&item, Some("y")), None);
+            assert_eq!(acp.answer(&item, Some(&json!("y"))), None);
         }
+    }
+
+    #[test]
+    fn a_question_waits_for_the_form_of_the_agent() {
+        let ask = |params: Value| {
+            line(json!({"id": 1, "method": "elicitation/create", "params": params}))
+        };
+        let schema = json!({"type": "object", "properties": {"a": {"type": "string"}}});
+        let form = json!({"mode": "form", "sessionId": "s", "message": "Which?",
+                          "requestedSchema": schema});
+        let content = json!({"a": "é"});
+        for (answer, wanted) in [
+            (
+                Some(&content),
+                json!({"action": "accept", "content": content}),
+            ),
+            (None, json!({"action": "decline"})),
+        ] {
+            let mut acp = prompted();
+            let (item, asked) = asked(&mut acp, &ask(form.clone()));
+            let message = "Which?".into();
+            let schema = schema.clone();
+            assert_eq!(asked, Ask::Question { message, schema });
+            let sent: Value = serde_json::from_str(&acp.answer(&item, answer).unwrap()).unwrap();
+            assert_eq!(sent["result"], wanted);
+        }
+        let mut acp = prompted();
+        asked(&mut acp, &ask(form.clone()));
+        assert!(acp.cancel()[1].contains(r#""action":"cancel""#));
+        // Nobody can answer these.
+        let page = json!({"mode": "url", "sessionId": "s", "message": "m", "url": "https://x"});
+        let early = json!({"mode": "form", "requestId": 1, "message": "m"});
+        for (mut acp, params) in [
+            (prompted(), page),
+            (ready(), form.clone()),
+            (ready(), early),
+        ] {
+            let sent = acp.receive(&ask(params)).unwrap().send.remove(0);
+            assert!(sent.contains(r#""action":"cancel""#), "{sent}");
+        }
+        let mut long = form.clone();
+        long["message"] = json!("x".repeat(MAX_QUESTION));
+        assert_eq!(prompted().receive(&ask(long)), Err(Fault::TooLarge));
+        let mut empty = form;
+        empty["requestedSchema"] = json!({});
+        assert_eq!(prompted().receive(&ask(empty)), Err(Fault::Message));
     }
 
     #[test]
@@ -1016,7 +1139,10 @@ mod tests {
                 detail,
                 omitted,
                 ..
-            } = ask;
+            } = ask
+            else {
+                panic!()
+            };
             assert!(omitted > 0 && detail.contains(&format!("[{omitted} bytes omitted]")));
             assert!(detail.contains("BEGIN") && title.len() <= MAX_TITLE);
         }

@@ -1273,6 +1273,7 @@ fn reason(code: &str) -> &str {
         "steering_unsupported" => "this agent takes no corrections, so nothing was sent or queued",
         "not_ready" => "the agent is still starting, so nothing was sent or queued",
         "invalid_option" => "the agent did not offer this option",
+        "invalid_answer" => "the answer does not fit what the agent asked",
         "invalid_config" => "your configuration cannot be read, run `poimen config check`",
         "message_too_large" => "a message takes up to 60 KiB as JSON",
         "queue_full" => "this conversation already has 50 messages waiting",

@@ -137,6 +137,26 @@ def turn():
         send(id=order["id"], result={"outcome": "injected"})
         show(receive())
         return "end_turn"
+    elif scenario == "question":
+        colors = [{"const": c, "title": c.title()} for c in ("red", "blue")]
+        schema = {
+            "type": "object",
+            "properties": {
+                "color": {"type": "string", "title": "Color", "oneOf": colors},
+                "other": {"type": "string", "title": "Other"},
+            },
+            "required": ["color"],
+        }
+        answer = ask("elicitation/create", mode="form", message="Which?", requestedSchema=schema)
+        result = answer["result"]
+        say(json.dumps(result.get("content", result["action"]), sort_keys=True))
+        return "end_turn"
+    elif scenario == "stubborn_asks":
+        params = {"sessionId": SESSION, **permission("rm")}
+        send(id=5, method="session/request_permission", params=params)
+        wait_for("break")
+        print("not json", flush=True)
+        time.sleep(60)
     elif scenario == "goes_on":
         show(ask("session/request_permission", **permission("rm")))
         receive()
@@ -235,7 +255,7 @@ while True:
     if method == "initialize":
         while scenario == "slow_start" and not os.path.exists("start"):
             time.sleep(0.01)
-        assert not any(prompt["params"]["clientCapabilities"].values()), prompt
+        assert prompt["params"]["clientCapabilities"] == {"elicitation": {"form": {}}}, prompt
         version = 2 if scenario == "version" else 1
         meta = {"_meta": {"steering": {"supported": True}}} if scenario.startswith("steer") else {}
         result = {"protocolVersion": version, "agentCapabilities": {}, **meta}
