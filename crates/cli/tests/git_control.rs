@@ -178,7 +178,8 @@ fn a_hung_git_ends_with_the_deadline_or_the_client() {
     let change = entry(b"tracked", git::GitSection::Unstaged);
     let gone = |pid: &Path| {
         let id = fs::read_to_string(pid).unwrap();
-        poimen_local::process_gone(id.trim().parse().unwrap())
+        // Empty: it was stopped before it could write its PID.
+        id.trim().parse().map_or(true, poimen_local::process_gone)
     };
 
     let begin = Instant::now();
