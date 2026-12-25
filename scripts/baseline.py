@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """P01: exercise only an isolated release build and report measurements as JSON."""
 
+import errno
 import hashlib
 import json
 import math
@@ -89,6 +90,9 @@ def reread(binary):
         os.preadv(fd, [bytearray(1)], 0, os.RWF_NOWAIT)
     except BlockingIOError:
         return True
+    except OSError as error:
+        if error.errno != errno.EOPNOTSUPP:  # tmpfs cannot tell, and never drops it
+            raise
     finally:
         os.close(fd)
     return False

@@ -45,5 +45,11 @@ class BaselineTests(unittest.TestCase):
             file.flush()
             self.assertFalse(b.reread(file.name))
 
+    def test_a_file_on_disk_is_reread(self):
+        with b.tempfile.NamedTemporaryFile(dir=b.Path(__file__).parent) as file:
+            file.write(b"x" * 4096)
+            file.flush()
+            self.assertTrue(b.reread(file.name))
+
     def test_p95_nearest_rank(self):
         self.assertEqual(b.percentile(list(range(30, 0, -1)), 95), 29)
