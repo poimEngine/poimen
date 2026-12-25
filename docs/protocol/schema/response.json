@@ -723,6 +723,31 @@
       ],
       "type": "object"
     },
+    "PermissionMode": {
+      "description": "How much an agent can do without asking, from less to more. The agent\napplies it to its own tools. It does not isolate the file system.",
+      "oneOf": [
+        {
+          "const": "deny",
+          "description": "Read and plan only.",
+          "type": "string"
+        },
+        {
+          "const": "ask",
+          "description": "Ask before each action.",
+          "type": "string"
+        },
+        {
+          "const": "edit",
+          "description": "Edit files, and ask before the rest.",
+          "type": "string"
+        },
+        {
+          "const": "full",
+          "description": "Everything without asking.",
+          "type": "string"
+        }
+      ]
+    },
     "PullCommit": {
       "properties": {
         "commit": {
@@ -1560,6 +1585,22 @@
         },
         {
           "properties": {
+            "access": {
+              "$ref": "#/$defs/ThreadAccess"
+            },
+            "type": {
+              "const": "thread_access",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "access"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
             "code": {
               "type": "string"
             },
@@ -1813,6 +1854,97 @@
       ],
       "type": "object"
     },
+    "ThreadAccess": {
+      "description": "What the agent of a thread may do from its next turn on.",
+      "properties": {
+        "applies": {
+          "description": "When a change applies. It is always `next_turn`.",
+          "type": "string"
+        },
+        "available": {
+          "description": "The modes that the vendor has under the ceiling.",
+          "items": {
+            "$ref": "#/$defs/PermissionMode"
+          },
+          "type": "array"
+        },
+        "ceiling": {
+          "$ref": "#/$defs/PermissionMode",
+          "description": "No mode goes over it."
+        },
+        "chosen": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/PermissionMode"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "The mode that the user chose."
+        },
+        "current": {
+          "description": "The mode of the open agent, as it calls it. It keeps it until the turn\nin progress ends.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "limited_by": {
+          "description": "Who sets the ceiling: `machine`, `role`, or `none` if it is `full`.",
+          "type": "string"
+        },
+        "mode": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/PermissionMode"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "The mode of the next turn. Without it, and without a `problem`, nobody\nsaid how much `native` allows."
+        },
+        "native": {
+          "description": "The same one as the agent calls it.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "problem": {
+          "description": "Why no message can be sent now, as an error code.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "role": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "thread": {
+          "format": "uuid",
+          "type": "string"
+        },
+        "vendor": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "thread",
+        "ceiling",
+        "limited_by",
+        "available",
+        "applies"
+      ],
+      "type": "object"
+    },
     "ThreadChange": {
       "description": "`item` is unique in its turn. A result has the item of its call in `of`, and\nso does a request about a tool.",
       "oneOf": [
@@ -2012,6 +2144,17 @@
           "minimum": 0,
           "type": "integer"
         },
+        "mode": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/PermissionMode"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "The mode that the user chose. `thread_access` tells the one that applies."
+        },
         "paused": {
           "default": false,
           "description": "They wait until someone resumes the queue.",
@@ -2038,6 +2181,13 @@
           "format": "uint32",
           "minimum": 0,
           "type": "integer"
+        },
+        "role": {
+          "description": "The role that limits it.",
+          "type": [
+            "string",
+            "null"
+          ]
         },
         "steering": {
           "default": false,

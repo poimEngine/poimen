@@ -14,8 +14,8 @@ pub use poimen_domain::{
 use pulls::{PullDraft, PullPublication, RepoLink};
 use serde::{Deserialize, Serialize};
 use threads::{
-    RequestAnswer, RequestDecision, SentMessage, ThreadEvents, ThreadInfo, ThreadPage, ThreadQueue,
-    ThreadRequest, ThreadRequests,
+    PermissionMode, RequestAnswer, RequestDecision, SentMessage, ThreadAccess, ThreadEvents,
+    ThreadInfo, ThreadPage, ThreadQueue, ThreadRequest, ThreadRequests,
 };
 pub use uuid::Uuid;
 
@@ -72,6 +72,8 @@ pub const CAPABILITIES: &[&str] = &[
     "thread_steer",
     "thread_requests",
     "thread_answer",
+    "thread_access",
+    "thread_set_mode",
 ];
 pub const MAX_WAIT_MS: u32 = 15_000;
 pub const MAX_DEADLINE_MS: u64 = 60_000;
@@ -362,6 +364,26 @@ pub enum Operation {
         #[serde(default)]
         title: String,
         cwd: GitPath,
+        /// A role of the configuration, whose ceiling limits the conversation.
+        /// It never changes. The role gives nothing else.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        role: Option<String>,
+        /// Without it, the `acp_mode` of the vendor.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        mode: Option<PermissionMode>,
+    },
+    /// What the agent of the thread may do, and why.
+    ThreadAccess {
+        thread: Uuid,
+        /// Before the first message, the vendor that it would have.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        vendor: Option<String>,
+    },
+    /// Choose the mode from the next turn on, also for the messages that wait.
+    /// The turn in progress keeps the one that it has.
+    ThreadSetMode {
+        thread: Uuid,
+        mode: PermissionMode,
     },
     ThreadGet {
         thread: Uuid,
@@ -528,6 +550,8 @@ impl Operation {
             Self::ThreadSteer { .. } => "thread_steer",
             Self::ThreadRequests { .. } => "thread_requests",
             Self::ThreadAnswer { .. } => "thread_answer",
+            Self::ThreadAccess { .. } => "thread_access",
+            Self::ThreadSetMode { .. } => "thread_set_mode",
         }
     }
 }
@@ -651,6 +675,9 @@ pub enum Reply {
     },
     ThreadRequest {
         request: Box<ThreadRequest>,
+    },
+    ThreadAccess {
+        access: Box<ThreadAccess>,
     },
     Error {
         code: String,

@@ -42,7 +42,12 @@ impl Link {
         let (to, path) = (tx.clone(), socket.clone());
         thread::spawn(move || {
             for order in pending {
-                let result = send(&path, &order);
+                let result = match send(&path, &order) {
+                    Ok(Reply::ThreadAccess { access }) => to
+                        .send((0, Update::Access(access)))
+                        .map_err(|e| e.to_string()),
+                    result => result.map(|_| ()),
+                };
                 if to.send((0, Update::Answer(order, result))).is_err() {
                     return;
                 }
@@ -123,7 +128,7 @@ fn soon() -> Instant {
     Instant::now() + WAIT + Duration::from_secs(8)
 }
 
-fn send(socket: &Path, order: &Order) -> Result<(), String> {
+fn send(socket: &Path, order: &Order) -> Result<Reply, String> {
     let end = Instant::now() + RETRY;
     loop {
         let result = ControlClient::connect_until(socket, soon())
@@ -134,7 +139,7 @@ fn send(socket: &Path, order: &Order) -> Result<(), String> {
             }
             Err(ControlError::Rejected { code, .. }) => return Err(code),
             Err(ControlError::Answered(_)) => return Err("somebody answered it before".into()),
-            result => return result.map(|_| ()).map_err(|e| e.to_string()),
+            result => return result.map_err(|e| e.to_string()),
         }
     }
 }

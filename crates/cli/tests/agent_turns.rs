@@ -2,7 +2,8 @@
 use poimen_domain::thread::{Ending, ItemKind, ThreadChange};
 use poimen_protocol::v2::git::GitPath;
 use poimen_protocol::v2::threads::{
-    Ask, RequestAnswer, RequestDecision, ThreadInfo, ThreadQueue, ThreadRequest,
+    Ask, PermissionMode, RequestAnswer, RequestDecision, ThreadAccess, ThreadInfo, ThreadQueue,
+    ThreadRequest,
 };
 use poimen_sdk::{ControlClient, MachineId, control::*};
 use serde_json::Value;
@@ -94,6 +95,16 @@ fn config() -> String {
             out += "acp_mode = \"ask\"\n";
         }
     }
+    let modes =
+        "acp_mode = \"ask\"\nacp_modes = { deny = \"plan\", ask = \"ask\", edit = \"write\"";
+    out += &format!("[vendors.modes]\ncommand = {AGENT:?}\nargs = [\"modes\"]\n{modes} }}\n");
+    out += &format!(
+        "[vendors.modes_slow]\ncommand = {AGENT:?}\nargs = [\"modes_slow\"]\n{modes} }}\n"
+    );
+    // This agent does not have the mode that its user gave to `deny`.
+    out +=
+        &format!("[vendors.modes_few]\ncommand = {AGENT:?}\nargs = [\"modes_few\"]\n{modes} }}\n");
+    out += "[vendors.modes_ask]\ncommand = \"/bin/false\"\nacp_mode = \"ask\"\nacp_modes = { ask = \"ask\" }\n";
     out
 }
 
@@ -117,6 +128,11 @@ impl Daemon {
         };
         assert!(daemon.run(&["workspace", "new"]).status.success());
         daemon
+    }
+    /// The user's file with `more` in front of its tables.
+    fn configure(&self, more: &str) {
+        let config = config().replacen('\n', &format!("\n{more}\n"), 1);
+        fs::write(self.root.join(".config/poimen/config.toml"), config).unwrap();
     }
     fn isolate<'a>(root: &Path, command: &'a mut Command) -> &'a mut Command {
         command
@@ -292,14 +308,38 @@ impl Daemon {
             .collect()
     }
     fn thread(&self) -> Uuid {
+        self.thread_with(None, None).unwrap()
+    }
+    fn thread_with(
+        &self,
+        role: Option<&str>,
+        mode: Option<PermissionMode>,
+    ) -> Result<Uuid, String> {
         let request_id = Uuid::now_v7();
-        self.call(Operation::ThreadCreate {
+        self.try_call(Operation::ThreadCreate {
             workspace: "w1".into(),
             request_id,
             title: "talk".into(),
             cwd: GitPath::new(self.root.as_os_str().as_encoded_bytes()),
-        });
-        request_id
+            role: role.map(str::to_owned),
+            mode,
+        })?;
+        Ok(request_id)
+    }
+    fn access(&self, thread: Uuid) -> ThreadAccess {
+        let vendor = None;
+        let Reply::ThreadAccess { access } = self.call(Operation::ThreadAccess { thread, vendor })
+        else {
+            panic!()
+        };
+        *access
+    }
+    /// What changed, or the code of the refusal.
+    fn set_mode(&self, thread: Uuid, mode: PermissionMode) -> Result<ThreadAccess, String> {
+        match self.try_call(Operation::ThreadSetMode { thread, mode })? {
+            Reply::ThreadAccess { access } => Ok(*access),
+            other => panic!("{other:?}"),
+        }
     }
     /// The processes with this daemon's folder in their arguments, and the agent.
     fn processes(&self) -> usize {
@@ -1694,6 +1734,8 @@ fn a_conversation_goes_from_the_terminal_to_the_commands_and_back() {
         tui.see("> permission");
         tui.press("\r");
         tui.see("Enter send");
+        // Before it loads, Enter only says so.
+        tui.see("| ready |");
         // Two lines from the keyboard, and more from the clipboard.
         tui.press("rm\u{1b}\r-rf \u{1b}[200~x\ry\u{1b}[2Jz\u{1b}[201~");
         tui.see("y [2Jz");
@@ -1832,4 +1874,210 @@ fn the_queue_a_correction_and_a_form_from_the_terminal() {
     d.says(other, "{\"color\": \"blue\", \"other\": \"light\"}");
     tui.see("| ready |");
     tui.pty.kill().unwrap();
+}
+
+#[test]
+fn the_mode_of_a_conversation_is_the_least_that_anyone_allows() {
+    use PermissionMode::{Ask, Deny, Edit, Full};
+    let d = Daemon::start("mode");
+    let refused = |thread, mode| d.set_mode(thread, mode).unwrap_err();
+    // Nobody limits it, and the agent has no mode for everything.
+    let free = d.thread();
+    assert_eq!(d.access(free).limited_by, "none");
+    assert_eq!(d.send(free, "modes", "one"), "working");
+    d.says(free, "one in ask. ");
+    let access = d.access(free);
+    assert_eq!(access.available, [Deny, Ask, Edit]);
+    assert_eq!(
+        (access.mode, access.current.as_deref()),
+        (Some(Ask), Some("ask"))
+    );
+    assert_eq!(refused(free, Full), "mode_unavailable");
+    // An agent without `deny` in the table never gets another mode instead.
+    let few = d.thread();
+    d.set_mode(few, Deny).unwrap();
+    assert_eq!(d.send(few, "modes_ask", "x"), "mode_unavailable");
+    assert_eq!(d.info(few).vendor, None);
+    // One that says that it has it but does not, does not start.
+    assert_eq!(d.send(few, "modes_few", "x"), "working");
+    until("not failed", || d.endings(few) == [Ending::Failed]);
+    // A role that only reads.
+    let reader = d.thread_with(Some("reviewer"), None).unwrap();
+    assert_eq!(d.info(reader).role.as_deref(), Some("reviewer"));
+    assert_eq!(refused(reader, Ask), "mode_above_ceiling");
+    assert_eq!(d.send(reader, "modes_ask", "x"), "mode_unavailable");
+    assert_eq!(d.send(reader, "modes", "two"), "working");
+    d.says(reader, "two in plan. ");
+    assert_eq!(d.access(reader).limited_by, "role");
+    let wrong = d.thread_with(Some("nobody"), None).unwrap_err();
+    assert_eq!(wrong, "unknown_role");
+    let wrong = d.thread_with(Some("coder"), Some(Full)).unwrap_err();
+    assert_eq!(wrong, "mode_above_ceiling");
+    // A project can only lower it.
+    let coder = d.thread_with(Some("coder"), Some(Edit)).unwrap();
+    let project = d.root.join(".poimen");
+    fs::create_dir(&project).unwrap();
+    let limit = |level: &str| {
+        let text = format!("schema_version = 1\n[roles.coder]\npermission_ceiling = {level:?}\n");
+        fs::write(project.join("config.toml"), text).unwrap();
+    };
+    limit("ask");
+    // Without a vendor nobody knows its modes yet.
+    let access = d.access(coder);
+    assert_eq!((access.ceiling, access.mode), (Ask, None));
+    assert_eq!(d.send(coder, "modes", "three"), "working");
+    d.says(coder, "three in ask. ");
+    limit("full");
+    assert_eq!(d.send(coder, "modes", "four"), "invalid_config");
+    fs::remove_dir_all(&project).unwrap();
+    // The machine limits also the conversations that are open.
+    d.configure("[threads]\npermission_ceiling = \"deny\"");
+    assert_eq!(refused(free, Ask), "mode_above_ceiling");
+    let access = d.access(free);
+    assert_eq!(
+        (access.mode, access.current.as_deref()),
+        (Some(Deny), Some("ask"))
+    );
+    assert_eq!((access.ceiling, &*access.limited_by), (Deny, "machine"));
+    assert_eq!(d.send(d.thread(), "complete", "x"), "mode_unclassified");
+}
+
+#[test]
+fn a_change_of_mode_starts_with_the_next_turn_also_after_a_restart() {
+    use PermissionMode::{Ask, Deny, Edit};
+    let mut d = Daemon::start("modes");
+    let thread = d.thread();
+    let said = |d: &Daemon, text: &str| d.says(thread, text);
+    assert_eq!(d.send(thread, "modes", "one"), "working");
+    said(&d, "one in ask. ");
+    let agent = d.pids("modes");
+    // The turn in progress keeps its mode. What waits takes the new one.
+    let access = d.set_mode(thread, Deny).unwrap();
+    assert_eq!(access.applies, "next_turn");
+    assert_eq!(
+        (access.mode, access.current.as_deref()),
+        (Some(Deny), Some("ask"))
+    );
+    assert_eq!(d.send(thread, "modes", "two"), "queued");
+    assert_eq!(d.access(thread).current.as_deref(), Some("ask"));
+    d.step("one");
+    let mut all = "one in ask. two in plan. ".to_string();
+    said(&d, &all);
+    assert_eq!(d.access(thread).current.as_deref(), Some("plan"));
+    // The choice and the mode of the agent are the same after a restart.
+    d.set_mode(thread, Edit).unwrap();
+    d.crash(Duration::ZERO);
+    let access = d.access(thread);
+    assert_eq!(
+        (access.chosen, access.current.as_deref()),
+        (Some(Edit), Some("plan"))
+    );
+    d.step("two");
+    until("not done", || d.endings(thread).len() == 2);
+    assert_eq!(d.send(thread, "modes", "three"), "working");
+    all += "three in write. ";
+    said(&d, &all);
+    // The machine lowers it while a message waits: it stays there, and says why.
+    assert_eq!(d.send(thread, "modes", "four"), "queued");
+    d.configure("[threads]\npermission_ceiling = \"ask\"");
+    let path = d.root.join(".config/poimen/config.toml");
+    let config = fs::read_to_string(&path).unwrap();
+    let less = "deny = \"plan\", ask = \"ask\", edit";
+    fs::write(&path, config.replace(less, "edit")).unwrap();
+    d.step("three");
+    until("not paused", || d.info(thread).paused);
+    assert_eq!(d.info(thread).reason, "mode_unavailable");
+    assert_eq!(
+        d.access(thread).problem.as_deref(),
+        Some("mode_unavailable")
+    );
+    let version = d.queue(thread).version;
+    let resume = Operation::ThreadQueueResume { thread, version };
+    assert_eq!(d.try_call(resume).unwrap_err(), "mode_unavailable");
+    assert_eq!(d.waiting(thread), ["four"]);
+    d.configure("[threads]\npermission_ceiling = \"ask\"");
+    d.resume(thread);
+    all += "four in ask. ";
+    said(&d, &all);
+    d.step("four");
+    until("not done", || d.endings(thread).len() == 4);
+    assert_eq!(d.endings(thread), [Ending::Done; 4]);
+    assert_eq!(d.pids("modes"), agent);
+    assert_eq!(d.set_mode(thread, Ask).unwrap().mode, Some(Ask));
+}
+
+#[test]
+fn a_turn_that_has_started_keeps_its_mode_until_the_agent_can_take_it() {
+    let mut d = Daemon::start("slowmode");
+    let thread = d.thread();
+    // The agent is not ready, but this turn already has its mode.
+    assert_eq!(d.send(thread, "modes_slow", "one"), "working");
+    let access = d.set_mode(thread, PermissionMode::Deny).unwrap();
+    assert_eq!(access.current, None);
+    assert_eq!(d.send(thread, "modes_slow", "two"), "queued");
+    d.step("start");
+    d.says(thread, "one in ask. ");
+    // The daemon ends after it asked for the mode and before the agent has it.
+    d.step("one");
+    until("not started", || d.waiting(thread).is_empty());
+    d.crash(Duration::ZERO);
+    assert_eq!(d.access(thread).current, None);
+    d.step("plan");
+    d.says(thread, "one in ask. two in plan. ");
+    d.step("two");
+    until("not done", || d.endings(thread) == [Ending::Done; 2]);
+}
+
+#[test]
+fn the_mode_changes_from_the_terminal_and_from_the_commands() {
+    for flags in [&["--ascii"][..], &[]] {
+        let d = Daemon::start(&format!("tui-mode{}", flags.len()));
+        let made = d.one(&["create", "w1", "--role", "coder", "--mode", "edit"]);
+        let name = made["thread"]["thread"].as_str().unwrap().to_owned();
+        let id: Uuid = name.parse().unwrap();
+        // Before the first message the vendor can be tried out.
+        let access =
+            |args: &[&str]| d.one(&[&["mode", &name][..], args].concat())["access"].clone();
+        assert_eq!(access(&[])["available"], serde_json::json!([]));
+        assert_eq!(access(&["--vendor", "modes"])["native"], "write");
+        assert_eq!(
+            access(&["--vendor", "modes_ask"])["problem"],
+            "mode_unavailable"
+        );
+        d.one(&["send", &name, "--vendor", "modes", "--", "one"]);
+        d.says(id, "one in write. ");
+        let mut tui = Tui::open(&d, flags);
+        tui.see("[RW]");
+        tui.press("\u{1c}C");
+        tui.see("[working]");
+        tui.press("\r");
+        tui.see("| modes | edit |");
+        tui.press("M");
+        tui.see("> * edit");
+        tui.see("The role coder of this conversation allows edit at most");
+        tui.see("does not isolate your files");
+        tui.press("kk\r");
+        tui.see("From the next turn on: read-only");
+        tui.press("i");
+        tui.see("read-only next, now write");
+        assert_eq!(access(&[])["mode"], "deny");
+        d.step("one");
+        tui.see("| ready |");
+        tui.press("two\r");
+        tui.see("two in plan.");
+        // The commands change it too, and the screen follows.
+        assert_eq!(access(&["ask"])["applies"], "next_turn");
+        tui.see("ask next, now plan");
+        for (wrong, code) in [("full", "mode_above_ceiling"), ("all", "usage_error")] {
+            let failed = d.talk(&["mode", &name, wrong], "").unwrap_err();
+            assert!(failed.1.contains(code), "{failed:?}");
+        }
+        if flags == ["--ascii"] {
+            let text = tui.screen.text();
+            assert!(text.is_ascii(), "{text}");
+        }
+        tui.pty.kill().unwrap();
+        d.step("two");
+        until("not done", || d.endings(id).len() == 2);
+    }
 }

@@ -15,6 +15,45 @@ acp_mode = "ask"   # el modo de permisos que el agente debe confirmar
 
 Los agentes externos pueden consumir cuota de tu cuenta.
 
+## Modos de permiso
+
+Un modo dice cuánto puede hacer el agente sin preguntarte:
+
+| Modo | Qué permite | Claude | Codex |
+| --- | --- | --- | --- |
+| `deny` | Solo leer y planificar | `plan` | no lo tiene |
+| `ask` | Preguntar antes de cada acción | `default` | `read-only` |
+| `edit` | Editar archivos y preguntar lo demás | `acceptEdits` | `workspace-write` |
+| `full` | Todo, sin preguntar | `bypassPermissions` | `agent-full-access` |
+
+Los nombres salen del código de los adaptadores `claude-agent-acp` 0.99.1 y `codex-acp` 2.18.0. Todavía no se han probado con agentes reales. El `read-only` de Codex pide permiso para editar, por eso equivale a `ask`.
+
+```toml
+[vendors.mi-claude]
+command = "claude-agent-acp"
+acp_mode = "default"   # el modo si no eliges otro
+acp_modes = { deny = "plan", ask = "default", edit = "acceptEdits" }
+
+[threads]
+permission_ceiling = "edit"   # ninguna conversación pasa de aquí; sin esta línea no hay límite
+```
+
+- Se aplica el más bajo de tres: el límite del equipo, el del rol de la conversación y el que elijas. Un rol con `read_only_default` se queda en `deny`. El `.poimen/config.toml` de la carpeta solo puede bajar el límite del rol.
+- Si el agente no tiene el modo que toca, el mensaje no se envía. Poimen no elige otro ni aprueba por ti.
+- Con un límite, el `acp_mode` del proveedor también debe estar en `acp_modes`.
+- **Un modo no aísla el sistema de archivos.** Lo aplica el agente a sus propias herramientas, junto con las reglas que ya tengas en su configuración.
+
+```sh
+poimen thread create w1 --role reviewer --mode ask   # el rol se fija al crear
+poimen thread mode "$T"                              # qué se aplica y quién lo limita
+poimen thread mode "$T" --vendor mi-claude           # antes del primer mensaje: qué ofrecería ese agente
+poimen thread mode "$T" edit                         # cambiarlo
+```
+
+- El cambio vale desde el siguiente turno, también para los mensajes en cola. El turno en curso sigue con su modo: detenlo con `poimen thread stop` o `Ctrl+C`.
+- En la respuesta, `available` lista los modos que puedes elegir, `limited_by` dice quién pone el límite (`machine`, `role` o `none`) y `problem` por qué no se puede enviar.
+- Si la cola no puede seguir por su modo, queda en pausa. Cambia el modo o la configuración y reanúdala.
+
 ## Conversar en la TUI
 
 En `poimen tui`, pulsa `Ctrl+\` y luego `C`, o escribe `:chat w1`. La lista muestra primero las conversaciones que esperan tu respuesta (`[asks you]`). Pulsa `n` para empezar una en el directorio de la terminal activa.
@@ -22,11 +61,12 @@ En `poimen tui`, pulsa `Ctrl+\` y luego `C`, o escribe `:chat w1`. La lista mues
 | Dónde | Teclas |
 | --- | --- |
 | Lista | `j`/`k` mover, `Enter` abrir, `n` nueva, `Esc` cerrar |
-| Leer | `i` escribir, `a` ver lo que pide el agente, `Q` ver la cola, `j`/`k`, `PgUp`/`PgDn`, `g`/`G` mover, `Enter` desplegar una herramienta o su resultado, `Esc` volver a la lista |
+| Leer | `i` escribir, `a` ver lo que pide el agente, `Q` ver la cola, `M` ver y cambiar el modo, `j`/`k`, `PgUp`/`PgDn`, `g`/`G` mover, `Enter` desplegar una herramienta o su resultado, `Esc` volver a la lista |
 | Escribir | `Enter` enviar, `Alt+Enter` o `Ctrl+J` nueva línea, `Ctrl+U` borrar, `Ctrl+T` corregir el turno en curso, `Esc` leer |
 | Permiso | `1`-`9` o `Tab` elegir, `x` rechazar, `Enter` confirmar, `j`/`k` leer, `Esc` decidir luego |
 | Pregunta | `Tab` o flechas mover, `Espacio` marcar, `Enter` seguir o enviar, `PgUp`/`PgDn` leer, `Esc` dejarla a medias |
 | Cola | `e` cambiar un mensaje, `d` y `y` quitarlo, `r` reanudar, `Esc` volver |
+| Modo | `j`/`k` mover, `Enter` usarlo desde el siguiente turno, `Esc` volver |
 | Siempre | `Ctrl+C` detener el turno, `Ctrl+\` salir a la navegación |
 
 - Un permiso muestra el comando o los cambios completos. Ninguna opción viene elegida, y las teclas que escribes en un mensaje nunca responden.
@@ -35,6 +75,7 @@ En `poimen tui`, pulsa `Ctrl+\` y luego `C`, o escribe `:chat w1`. La lista mues
 - Cerrar la vista o la TUI no detiene al agente.
 - La vista guarda los últimos 2 MiB de texto. Para leer lo anterior usa `poimen thread read`.
 - Lo que envías durante un turno espera en la cola. Tras detener un turno, la cola queda en pausa hasta que la reanudes.
+- La cabecera muestra el modo. Si el turno en curso usa otro, dice los dos: `ask next, now plan`.
 - `Ctrl+T` solo aparece si el agente admite correcciones.
 
 ## Enviar y seguir desde comandos

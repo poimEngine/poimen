@@ -1058,6 +1058,8 @@ fn create(thread: Uuid, title: &str) -> Operation {
         request_id: thread,
         title: title.into(),
         cwd: v2::git::GitPath::new(b"/work"),
+        role: None,
+        mode: None,
     }
 }
 /// Every resource of the workspace, and where to watch from.

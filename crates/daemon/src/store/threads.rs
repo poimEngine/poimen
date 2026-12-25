@@ -12,8 +12,8 @@ use poimen_domain::{
     topology::{MachineId, WorkspaceId},
 };
 use poimen_protocol::v2::threads::{
-    QueuedMessage, RequestAnswer, RequestDecision, SentMessage, ThreadQueue, ThreadRequest,
-    ThreadRequests,
+    PermissionMode, QueuedMessage, RequestAnswer, RequestDecision, SentMessage, ThreadQueue,
+    ThreadRequest, ThreadRequests,
 };
 use poimen_protocol::{MAX_FRAME_LEN, v2::ENVELOPE_BUDGET};
 use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
@@ -69,6 +69,10 @@ pub(crate) const SCHEMA: &str = "
         thread_uid TEXT PRIMARY KEY REFERENCES threads(uid) ON DELETE CASCADE,
         vendor TEXT NOT NULL, paused INTEGER NOT NULL CHECK(paused IN (0,1)),
         version INTEGER NOT NULL
+    ) STRICT;
+    CREATE TABLE IF NOT EXISTS thread_modes (
+        thread_uid TEXT PRIMARY KEY REFERENCES threads(uid) ON DELETE CASCADE,
+        role TEXT, mode TEXT
     ) STRICT;
     CREATE TABLE IF NOT EXISTS thread_messages (
         uid TEXT PRIMARY KEY, thread_uid TEXT NOT NULL REFERENCES threads(uid) ON DELETE CASCADE,
@@ -185,6 +189,8 @@ pub struct ThreadRecord {
     pub agent: bool,
     /// How many requests of the agent wait for an answer.
     pub requests: u32,
+    pub role: Option<String>,
+    pub mode: Option<PermissionMode>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -759,6 +765,7 @@ impl Store {
     }
 
     /// The caller chooses `uid`, so a repeated request finds the same thread.
+    #[allow(clippy::too_many_arguments)]
     pub fn create_thread(
         &mut self,
         owner: &MachineId,
@@ -766,13 +773,19 @@ impl Store {
         uid: Uuid,
         title: &str,
         cwd: &Path,
+        role: Option<&str>,
+        mode: Option<PermissionMode>,
     ) -> Result<ThreadRecord> {
         if !valid_title(title) || !cwd.is_absolute() {
             return Err(ThreadError::Invalid);
         }
         match self.thread(uid) {
             Err(ThreadError::Missing) => {}
-            Ok(old) if old.resource.workspace == workspace.to_string() && old.cwd == cwd => {
+            Ok(old)
+                if old.resource.workspace == workspace.to_string()
+                    && old.cwd == cwd
+                    && old.role.as_deref() == role =>
+            {
                 return Ok(old);
             }
             Ok(_) => return Err(ThreadError::Conflict),
@@ -790,6 +803,10 @@ impl Store {
                 now_ms() as i64
             ],
         )?;
+        tx.execute(
+            "INSERT INTO thread_modes VALUES(?1,?2,?3)",
+            params![uid.to_string(), role, mode.map(PermissionMode::as_str)],
+        )?;
         tx.commit()?;
         self.thread(uid)
     }
@@ -803,8 +820,10 @@ impl Store {
                       WHERE thread_uid=threads.uid AND state='queued'),
                      EXISTS(SELECT 1 FROM thread_attempts WHERE thread_uid=threads.uid AND ended=0),
                      (SELECT count(*) FROM thread_requests
-                      WHERE thread_uid=threads.uid AND state='pending')
-                 FROM threads LEFT JOIN thread_queues ON thread_uid=uid WHERE uid=?1",
+                      WHERE thread_uid=threads.uid AND state='pending'),
+                     role,mode
+                 FROM threads LEFT JOIN thread_queues q ON q.thread_uid=uid
+                 LEFT JOIN thread_modes m ON m.thread_uid=uid WHERE uid=?1",
                 [uid.to_string()],
                 |r| {
                     Ok(ThreadRecord {
@@ -819,6 +838,11 @@ impl Store {
                         queued: r.get(7)?,
                         agent: r.get(8)?,
                         requests: r.get(9)?,
+                        role: r.get(10)?,
+                        // One that nobody here knows allows nothing.
+                        mode: r
+                            .get::<_, Option<String>>(11)?
+                            .map(|m| PermissionMode::parse(&m).unwrap_or(PermissionMode::Deny)),
                     })
                 },
             )
@@ -863,6 +887,28 @@ impl Store {
         )?;
         if changed == 1 {
             observe(&tx, owner, &row, &row.status.phase, &row.status.reason)?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// The mode from the next turn on.
+    pub fn set_thread_mode(
+        &mut self,
+        owner: &MachineId,
+        uid: Uuid,
+        mode: PermissionMode,
+    ) -> Result<()> {
+        let tx = self.thread_tx()?;
+        read_kind(&tx, uid, "Thread")?;
+        let changed = tx.execute(
+            "INSERT INTO thread_modes VALUES(?1,NULL,?2)
+             ON CONFLICT(thread_uid) DO UPDATE SET mode=excluded.mode
+             WHERE mode IS NOT excluded.mode",
+            [&uid.to_string(), mode.as_str()],
+        )?;
+        if changed == 1 {
+            touch(&tx, owner, uid)?;
         }
         tx.commit()?;
         Ok(())
@@ -981,6 +1027,17 @@ impl Store {
         };
         tx.commit()?;
         Ok(text)
+    }
+
+    /// What waits cannot go on, because of `reason`.
+    pub fn pause_queue(&mut self, owner: &MachineId, thread: Uuid, reason: &str) -> Result<()> {
+        let tx = self.thread_tx()?;
+        if pause(&tx, thread)? {
+            let row = read_kind(&tx, thread, "Thread")?;
+            observe(&tx, owner, &row, &row.status.phase, reason)?;
+        }
+        tx.commit()?;
+        Ok(())
     }
 
     /// The waiting messages after place `after`, as many as fit one frame.
@@ -1421,6 +1478,17 @@ impl Store {
         keep_connection(&tx, &uid.to_string(), connection)?;
         tx.commit()?;
         Ok(uid)
+    }
+
+    /// Save the state of the connection before the agent gets the lines in it.
+    pub fn save_connection(&mut self, thread: Uuid, state: Option<&str>) -> Result<()> {
+        let tx = self.thread_tx()?;
+        // Without a process yet, it is saved when that one starts.
+        if let Some(attempt) = live_attempt(&tx, thread)? {
+            keep_connection(&tx, &attempt, state)?;
+        }
+        tx.commit()?;
+        Ok(())
     }
 
     /// The agent process that a new daemon can go on with: its attempt, its

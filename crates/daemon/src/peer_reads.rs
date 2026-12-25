@@ -374,7 +374,7 @@ mod tests {
         let make = |f: &Fixture, uid| {
             let mut store = lock(&f.1);
             store
-                .create_thread(&me, ws, uid, "", std::path::Path::new("/w"))
+                .create_thread(&me, ws, uid, "", std::path::Path::new("/w"), None, None)
                 .unwrap();
             store
                 .send_to_thread(&me, uid, Uuid::now_v7(), "hi", Some("fake"), true, u64::MAX)

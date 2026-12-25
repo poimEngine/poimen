@@ -13,8 +13,9 @@ use std::os::unix::ffi::OsStrExt;
 use std::path::Path;
 use std::time::{Duration, Instant};
 
-const USAGE: &str = "usage: poimen thread create W [--cwd DIR] [--title TEXT] [--request-id UUIDv7]
+const USAGE: &str = "usage: poimen thread create W [--cwd DIR] [--title TEXT] [--role ROLE] [--mode MODE] [--request-id UUIDv7]
   list [W] [--before THREAD] | show/close THREAD | rename THREAD TITLE | delete THREAD --yes
+  mode THREAD [deny|ask|edit|full] [--vendor V]
   send THREAD [--vendor V] [--request-id UUIDv7] [-- TEXT...]
   steer THREAD [--turn UID] [--request-id UUIDv7] [-- TEXT...] | stop THREAD [--turn UID]
   read THREAD [--after N] [--wait-ms N] | follow THREAD [--after N]
@@ -178,11 +179,15 @@ pub(crate) fn run(runtime: &Path, args: &[String]) -> Result<(), CliError> {
 
 fn operation(runtime: &Path, command: &str, args: &[String]) -> Result<Operation, CliError> {
     let (known, switches): (&[&str], &[&str]) = match command {
-        "create" => (&["--cwd", "--title", "--request-id"], &[]),
+        "create" => (
+            &["--cwd", "--title", "--role", "--mode", "--request-id"],
+            &[],
+        ),
         "list" => (&["--before"], &[]),
         "show" | "close" | "rename" => (&[], &[]),
         "delete" => (&[], &["--yes"]),
         "send" => (&["--vendor", "--request-id"], &[]),
+        "mode" => (&["--vendor"], &[]),
         "steer" => (&["--turn", "--request-id"], &[]),
         "stop" => (&["--turn"], &[]),
         "read" => (&["--after", "--wait-ms"], &[]),
@@ -205,6 +210,8 @@ fn operation(runtime: &Path, command: &str, args: &[String]) -> Result<Operation
                 request_id: args.request()?,
                 title: args.get("--title").unwrap_or_default().into(),
                 cwd: GitPath::new(cwd.as_os_str().as_bytes()),
+                role: args.get("--role").map(str::to_owned),
+                mode: args.get("--mode").map(mode).transpose()?,
             }
         }
         ("list", workspace @ ([] | [_])) => Operation::ThreadList {
@@ -214,6 +221,10 @@ fn operation(runtime: &Path, command: &str, args: &[String]) -> Result<Operation
         ("rename", [thread, title]) => Operation::ThreadRename {
             thread: number(thread)?,
             title: title.to_string(),
+        },
+        ("mode", [thread, level]) if args.get("--vendor").is_none() => Operation::ThreadSetMode {
+            thread: number(thread)?,
+            mode: mode(level)?,
         },
         ("requests", thread @ ([] | [_])) => Operation::ThreadRequests {
             thread: thread.first().map(|t| number(t)).transpose()?,
@@ -231,6 +242,10 @@ fn operation(runtime: &Path, command: &str, args: &[String]) -> Result<Operation
             let thread = number(thread)?;
             match command {
                 "show" => Operation::ThreadGet { thread },
+                "mode" => Operation::ThreadAccess {
+                    thread,
+                    vendor: args.get("--vendor").map(str::to_owned),
+                },
                 "close" => Operation::ThreadClose { thread },
                 "delete" if args.get("--yes").is_some() => Operation::ThreadDelete { thread },
                 "read" => Operation::ThreadRead {
@@ -262,6 +277,10 @@ fn operation(runtime: &Path, command: &str, args: &[String]) -> Result<Operation
         }
         _ => return Err(usage()),
     })
+}
+
+fn mode(text: &str) -> Result<PermissionMode, CliError> {
+    PermissionMode::parse(text).ok_or_else(usage)
 }
 
 fn queue(args: &[String]) -> Result<Operation, CliError> {

@@ -11,7 +11,8 @@ use link::{Link, Watch};
 use poimen_domain::thread::{ChoiceKind, Ending, ItemKind, ThreadChange, ThreadEvent};
 use poimen_protocol::v2::git::GitPath;
 use poimen_protocol::v2::threads::{
-    Ask, QueuedMessage, RequestAnswer, ThreadInfo, ThreadQueue, ThreadRequest,
+    Ask, PermissionMode, QueuedMessage, RequestAnswer, ThreadAccess, ThreadInfo, ThreadQueue,
+    ThreadRequest,
 };
 use poimen_sdk::control::{Operation, Uuid};
 use std::collections::BTreeMap;
@@ -67,6 +68,15 @@ enum Order {
         thread: Uuid,
         version: u64,
     },
+    /// Only reads what the agent may do.
+    Access {
+        thread: Uuid,
+        vendor: Option<String>,
+    },
+    Allow {
+        thread: Uuid,
+        mode: PermissionMode,
+    },
 }
 impl Order {
     fn operation(self) -> Operation {
@@ -76,6 +86,8 @@ impl Order {
                 request_id: id,
                 title: String::new(),
                 cwd,
+                role: None,
+                mode: None,
             },
             Self::Send {
                 thread,
@@ -124,6 +136,8 @@ impl Order {
             },
             Self::Remove { thread, message } => Operation::ThreadMessageRemove { thread, message },
             Self::Resume { thread, version } => Operation::ThreadQueueResume { thread, version },
+            Self::Access { thread, vendor } => Operation::ThreadAccess { thread, vendor },
+            Self::Allow { thread, mode } => Operation::ThreadSetMode { thread, mode },
         }
     }
 }
@@ -138,6 +152,7 @@ enum Update {
         requests: Vec<ThreadRequest>,
         queue: Option<ThreadQueue>,
     },
+    Access(Box<ThreadAccess>),
     /// Whether the daemon took an order, or the code of its refusal.
     Answer(Order, Result<(), String>),
     Offline(String),
@@ -193,6 +208,8 @@ enum Mode {
         at: usize,
         remove: Option<Uuid>,
     },
+    /// What the agent may do, and the one of the available modes to choose.
+    Access(usize),
 }
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Choice {
@@ -219,6 +236,9 @@ struct Talk {
     editing: Option<(QueuedMessage, Draft)>,
     /// What the user filled in of a question.
     form: Option<(Uuid, Form)>,
+    access: Option<ThreadAccess>,
+    /// What it was read for. It is read again when this changes.
+    access_of: String,
     /// The width of the rows of the items.
     columns: usize,
 }
@@ -315,6 +335,8 @@ impl Chat {
             queue: None,
             editing: None,
             form: None,
+            access: None,
+            access_of: String::new(),
             columns: 0,
         });
         self.link.watch(Watch::Thread(thread));
@@ -381,8 +403,37 @@ impl Chat {
                         self.note = "The queue is empty".into();
                     }
                 }
+                self.read_access(false);
+            }
+            Update::Access(access) => {
+                if let Some(talk) = self.talk.as_mut().filter(|t| t.thread == access.thread) {
+                    if let Mode::Access(at) = &mut talk.mode
+                        && talk.access.as_ref().map(|a| &a.available) != Some(&access.available)
+                    {
+                        let now = access
+                            .available
+                            .iter()
+                            .position(|m| Some(*m) == access.mode);
+                        *at = now.unwrap_or(0);
+                    }
+                    talk.access = Some(*access);
+                }
             }
             Update::Answer(order, result) => self.answered(order, result),
+        }
+    }
+
+    /// Ask what the agent may do, if `again` or if it can be something else now.
+    fn read_access(&mut self, again: bool) {
+        let Some(talk) = &mut self.talk else { return };
+        let Some(info) = &talk.info else { return };
+        let vendor = info.vendor.as_ref().or(talk.vendor.as_ref()).cloned();
+        let now = (&info.phase, &info.reason, info.agent, talk.turn);
+        let of = format!("{:?}", (&vendor, info.mode, now));
+        if again || talk.access_of != of {
+            talk.access_of = of;
+            let thread = talk.thread;
+            self.order(Order::Access { thread, vendor });
         }
     }
 
@@ -452,6 +503,20 @@ impl Chat {
             (Order::Remove { .. }, Err(why)) => self.note = format!("Not removed: {why}"),
             (Order::Resume { .. }, Ok(())) => self.note = "The queue goes on".into(),
             (Order::Resume { .. }, Err(why)) => self.note = format!("Still paused: {why}"),
+            (Order::Allow { mode, .. }, Ok(())) => {
+                self.note = format!("From the next turn on: {}", view::level(mode).0);
+            }
+            (Order::Allow { .. }, Err(why)) => self.note = format!("Not changed: {why}"),
+            (Order::Access { .. }, Ok(())) => {}
+            (Order::Access { thread, .. }, Err(why)) => {
+                if let Some(talk) = self.talk.as_mut().filter(|t| t.thread == thread) {
+                    talk.access = None;
+                    if matches!(talk.mode, Mode::Access(_)) {
+                        talk.mode = Mode::Read;
+                        self.note = format!("Its permissions cannot be read: {why}");
+                    }
+                }
+            }
         }
     }
 
@@ -516,6 +581,7 @@ impl Chat {
             Mode::Vendor(_) => self.vendor_key(key.code),
             Mode::Answer { .. } => self.answer_key(key.code),
             Mode::Queue { .. } => self.queue_key(key.code),
+            Mode::Access(_) => self.access_key(key.code),
             Mode::Read if !control => self.read_key(key.code),
             Mode::Read => {}
         }
@@ -572,6 +638,7 @@ impl Chat {
                 _ => talk.mode = Mode::Vendor(0),
             }
         }
+        self.read_access(false);
     }
 
     fn vendor_key(&mut self, code: KeyCode) {
@@ -585,6 +652,7 @@ impl Chat {
             KeyCode::Enter => {
                 talk.vendor = self.vendors.get(*at).cloned();
                 talk.mode = Mode::Write;
+                self.read_access(false);
             }
             KeyCode::Esc => talk.mode = Mode::Read,
             _ => {}
@@ -606,6 +674,13 @@ impl Chat {
                 }
             }
             KeyCode::Char('Q') => self.note = "Nothing waits in the queue".into(),
+            KeyCode::Char('M') => {
+                let access = talk.access.as_ref();
+                let now = access.and_then(|a| a.available.iter().position(|m| Some(*m) == a.mode));
+                talk.mode = Mode::Access(now.unwrap_or(0));
+                // The configuration may have changed.
+                self.read_access(true);
+            }
             KeyCode::Char('a') => match talk.requests.first() {
                 Some(first) => {
                     if let Ask::Question { schema, .. } = &first.ask
@@ -696,6 +771,29 @@ impl Chat {
                 version: message.version,
                 text: draft.text.clone(),
             });
+        }
+    }
+
+    fn access_key(&mut self, code: KeyCode) {
+        let Some(talk) = &mut self.talk else { return };
+        let Mode::Access(at) = &mut talk.mode else {
+            return;
+        };
+        let modes = talk.access.as_ref().map_or(&[][..], |a| &a.available);
+        match code {
+            KeyCode::Esc | KeyCode::Char('q') => talk.mode = Mode::Read,
+            KeyCode::Char('j') | KeyCode::Down => {
+                *at = (*at + 1).min(modes.len().saturating_sub(1));
+            }
+            KeyCode::Char('k') | KeyCode::Up => *at = at.saturating_sub(1),
+            KeyCode::Enter => {
+                if let Some(mode) = modes.get(*at).copied() {
+                    let thread = talk.thread;
+                    talk.mode = Mode::Read;
+                    self.order(Order::Allow { thread, mode });
+                }
+            }
+            _ => {}
         }
     }
 
