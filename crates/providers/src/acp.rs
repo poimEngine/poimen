@@ -29,6 +29,8 @@ pub enum Fault {
     /// It answered a request before the first prompt with this error.
     Refused(i64),
     Ended,
+    /// It ended when it already had the message.
+    Lost,
 }
 
 impl Fault {
@@ -39,7 +41,7 @@ impl Fault {
             Self::Message => "agent_message",
             Self::TooLarge => "agent_message_too_large",
             Self::Refused(_) => "agent_refused",
-            Self::Ended => "agent_ended",
+            Self::Ended | Self::Lost => "agent_ended",
         }
     }
 
@@ -60,6 +62,9 @@ impl std::fmt::Display for Fault {
                 return write!(f, "The agent refused to start with error {code}.");
             }
             Self::Ended => "The agent ended before its turn.",
+            Self::Lost => {
+                "The agent ended during its turn. Check what it did before you send the message again."
+            }
         })
     }
 }

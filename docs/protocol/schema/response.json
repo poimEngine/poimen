@@ -2178,7 +2178,7 @@
           "type": "string"
         },
         "state": {
-          "description": "`pending`, `answered` or `cancelled`.",
+          "description": "`pending`, `answered`, `cancelled` or `unconfirmed`: answered, but the\nagent was lost and nothing says that it got the answer.",
           "type": "string"
         },
         "thread": {

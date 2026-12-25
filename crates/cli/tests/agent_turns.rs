@@ -17,6 +17,8 @@ const AGENT: &str = concat!(
     env!("CARGO_MANIFEST_DIR"),
     "/../../tests/fixtures/fake-agent/acp"
 );
+const LOST: &str =
+    "The agent ended during its turn. Check what it did before you send the message again.";
 const SECRET: &str = "sk-synthetic-0123456789abcdef";
 
 fn until(what: &str, mut done: impl FnMut() -> bool) {
@@ -427,7 +429,7 @@ fn a_failed_agent_ends_its_turn_and_its_processes_without_leaking_a_secret() {
         ("changes_mode", mode),
         ("too_large", "The agent sent more than Poimen accepts."),
         ("exit_in_initialize", ended),
-        ("exit_in_turn", ended),
+        ("exit_in_turn", LOST),
         ("missing", "The agent could not be started."),
     ] {
         let (thread, ending) = d.turn(scenario);
@@ -559,6 +561,91 @@ fn a_turn_goes_on_after_a_crash_at_any_point_and_happens_once() {
 }
 
 #[test]
+fn a_lost_holder_ends_the_turn_and_an_answer_without_a_proof_says_so() {
+    let mut d = Daemon::start("holder");
+    let kill_holder = |d: &Daemon| {
+        let run = d.root.join("run/").display().to_string();
+        let all = command_lines().into_iter();
+        let holders: Vec<_> = all
+            .filter(|(_, c)| c.contains(&run) && c.ends_with(" quiet_after"))
+            .map(|(pid, _)| pid.to_string())
+            .collect();
+        assert_eq!(holders.len(), 1);
+        let killed = Command::new("kill").arg("-9").args(&holders).status();
+        assert!(killed.unwrap().success());
+    };
+    for (answered, down, state) in [
+        (false, false, "cancelled"),
+        (true, false, "unconfirmed"),
+        (true, true, "unconfirmed"),
+    ] {
+        let (thread, turn) = (d.thread(), Uuid::now_v7());
+        d.send_as(thread, turn, Some("quiet_after"), "x");
+        let asked = d.asked(thread, 1).remove(0);
+        let id = Uuid::now_v7();
+        if answered {
+            d.answer(&asked, id, option("yes")).unwrap();
+        }
+        if down {
+            d.child.kill().unwrap();
+        }
+        kill_holder(&d);
+        if down {
+            d.crash(Duration::ZERO);
+        }
+        until("not failed", || d.endings(thread) == [Ending::Failed]);
+        assert_eq!(d.asked(thread, 0)[0].state, state);
+        assert_eq!(d.text(thread, ItemKind::Error), LOST);
+        // Nothing is sent again.
+        assert_eq!(d.answer(&asked, id, option("yes")).is_ok(), answered);
+        assert_eq!(d.send_as(thread, turn, None, "x"), "failed");
+        assert_eq!(d.text(thread, ItemKind::UserMessage), "x");
+        // Without a holder the agent ends when it wants to say something.
+        d.step("go");
+        until("the agent stayed", || d.agents("quiet_after") == 0);
+        fs::remove_file(d.root.join("go")).unwrap();
+    }
+}
+
+#[test]
+fn a_second_daemon_cannot_use_the_conversations_of_the_first() {
+    let mut d = Daemon::start("second");
+    let thread = d.thread();
+    d.send(thread, "counts", "a");
+    until("not heard", || d.agents("counts") == 1);
+    let agent = d.pids("counts");
+    let mut other = Command::new(BIN);
+    let mut other = Daemon::isolate(&d.root, &mut other)
+        .arg("--runtime-dir")
+        .arg(d.root.join("run"))
+        .arg("daemon")
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    until("the second daemon stayed", || {
+        other.try_wait().unwrap().is_some()
+    });
+    assert!(!other.wait().unwrap().success());
+    // Nor does one that gets past the socket: the state has its own lock.
+    let mut seed = Command::new(std::env::current_exe().unwrap());
+    let seeded = Daemon::isolate(&d.root, &mut seed)
+        .args(["--exact", "turn_seeder"])
+        .env("POIMEN_TEST_SEED", d.root.join("run"))
+        .env("POIMEN_TEST_THREAD", thread.to_string())
+        .output()
+        .unwrap();
+    let said = String::from_utf8_lossy(&seeded.stdout);
+    assert!(said.contains("state writer unavailable"), "{said}");
+    assert!(d.child.try_wait().unwrap().is_none());
+    d.step("a");
+    until("not ended", || d.endings(thread) == [Ending::Done]);
+    assert_eq!(d.pids("counts"), agent);
+    let effects = fs::read_to_string(d.root.join("effects")).unwrap();
+    assert_eq!(effects, "a\n");
+}
+
+#[test]
 fn an_agent_whose_state_cannot_be_read_is_stopped() {
     let mut d = Daemon::start("unreadable");
     let (thread, turn) = (d.thread(), Uuid::now_v7());
@@ -573,7 +660,8 @@ fn an_agent_whose_state_cannot_be_read_is_stopped() {
     drop(db);
     d.crash(Duration::ZERO);
     until("not failed", || d.endings(thread) == [Ending::Failed]);
-    let why = "Poimen restarted during this turn.";
+    let why = "Poimen restarted and could not go on with this turn. \
+        Check what the agent did before you send the message again.";
     assert_eq!(d.text(thread, ItemKind::Error), why);
     until("an agent stayed", || d.processes() == 0);
     // The same request does not send it again, and another agent goes on.

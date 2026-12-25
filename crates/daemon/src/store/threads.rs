@@ -29,8 +29,10 @@ use uuid::Uuid;
 // process, and `processed` is the last frame of its holder that was applied.
 // A message keeps its row until the thread is deleted, so that its request can
 // be repeated. `digest` is of the text it was sent with, `text` only waits here.
-// A connection is what a new daemon needs to go on with the agent. It is only
-// there while the agent waits for the user or has not said anything since.
+// A connection is what a new daemon needs to go on with the agent. It is gone
+// once the agent is being stopped. A decision also keeps the `digest` of the
+// answer, the tool `of` its request and its `delivery`: `sent`, `confirmed` or
+// `lost`.
 pub(crate) const SCHEMA: &str = "
     CREATE TABLE IF NOT EXISTS threads (
         uid TEXT PRIMARY KEY, title TEXT NOT NULL, cwd BLOB NOT NULL,
@@ -353,6 +355,24 @@ fn write_text(
     save(tail)
 }
 
+/// Whether the agent got the answers that it had not confirmed. An answer keeps
+/// it next to its decision. `of` is one tool, or everything in the turn.
+fn delivered(
+    tx: &Transaction<'_>,
+    thread: Uuid,
+    turn: Uuid,
+    of: Option<&str>,
+    delivery: &str,
+) -> Result<()> {
+    tx.execute(
+        "UPDATE thread_requests SET decision=json_set(decision,'$.delivery',?4)
+         WHERE thread_uid=?1 AND turn_uid=?2 AND json_extract(decision,'$.delivery')='sent'
+         AND (?3 IS NULL OR json_extract(decision,'$.of')=?3)",
+        params![thread.to_string(), turn.to_string(), of, delivery],
+    )?;
+    Ok(())
+}
+
 fn close_item(
     tx: &Transaction<'_>,
     thread: Uuid,
@@ -441,7 +461,11 @@ fn apply(
             }
             AgentEvent::Open { item, kind, of } => open_item(tx, thread, turn()?, item, kind, of)?,
             AgentEvent::Text { item, text } => write_text(tx, thread, turn()?, &item, &text)?,
-            AgentEvent::Close { item, ending } => close_item(tx, thread, turn()?, item, ending)?,
+            AgentEvent::Close { item, ending } => {
+                // Other text can be older than the answer. The end of the tool is not.
+                delivered(tx, thread, turn()?, Some(&item), "confirmed")?;
+                close_item(tx, thread, turn()?, item, ending)?
+            }
             AgentEvent::Ask { item, of, ask } => {
                 let turn = turn()?;
                 open_item(tx, thread, turn, item.clone(), ItemKind::Request, of)?;
@@ -622,7 +646,8 @@ fn choose(ask: &Ask, answer: &RequestAnswer) -> Result<(Option<String>, Ending)>
     Ok((found.map(|o| o.id.clone()), ending))
 }
 
-const REQUEST: &str = "SELECT place,uid,thread_uid,turn_uid,item,asked_at_ms,state,ask,decision
+const REQUEST: &str = "SELECT place,uid,thread_uid,turn_uid,item,asked_at_ms,
+    iif(json_extract(decision,'$.delivery')='lost','unconfirmed',state),ask,decision
     FROM thread_requests";
 
 fn request(row: &rusqlite::Row<'_>) -> Result<ThreadRequest> {
@@ -1316,6 +1341,15 @@ impl Store {
         };
         let mut row = serde_json::to_value(&decision)?;
         row["digest"] = given.into();
+        row["delivery"] = "sent".into();
+        let of: Option<String> = tx.query_row(
+            "SELECT json_extract(change,'$.of') FROM thread_events
+             WHERE thread_uid=?1 AND turn_uid=?2 AND json_extract(change,'$.item')=?3
+             ORDER BY seq LIMIT 1",
+            params![thread.to_string(), old.turn.to_string(), old.item],
+            |r| r.get(0),
+        )?;
+        row["of"] = of.into();
         tx.execute(
             "UPDATE thread_requests SET state='answered',decision=?2 WHERE uid=?1",
             params![uid.to_string(), row.to_string()],
@@ -1464,6 +1498,7 @@ impl Store {
     ) -> Result<()> {
         let tx = self.thread_tx()?;
         if let Some(turn) = active_turn(&tx, thread)? {
+            delivered(&tx, thread, turn, None, "lost")?;
             if read_kind(&tx, turn, "Turn")?.status.phase == CANCEL_PENDING {
                 end_turn(&tx, owner, thread, turn, Ending::Cancelled)?;
             } else {

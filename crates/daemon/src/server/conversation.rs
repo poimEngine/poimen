@@ -401,6 +401,8 @@ fn leave(shared: &Shared, thread: Uuid, talk: &mut Talk) -> Result<(), ThreadErr
     lock(&shared.store).forget_connection(thread)
 }
 
+const RESTARTED: &str = "Poimen restarted and could not go on with this turn. \
+    Check what the agent did before you send the message again.";
 const NOT_STARTED: &str = "The agent could not be started.";
 
 fn converse(weak: &Weak<Shared>, thread: Uuid, cwd: &str, agent: &Agent, talk: &Mutex<Talk>) {
@@ -567,10 +569,14 @@ fn listen(
 }
 
 /// Stop the process first: until then the thread starts no other turn.
-fn close(shared: &Arc<Shared>, thread: Uuid, session: Option<SessionId>, why: Vec<AgentEvent>) {
+fn close(shared: &Arc<Shared>, thread: Uuid, session: Option<SessionId>, mut why: Vec<AgentEvent>) {
     if let Some(talk) = lock(&shared.conversations).get(&thread) {
         // If this fails, a new daemon finds the same fault.
-        let _ = leave(shared, thread, &mut lock(talk));
+        let mut talk = lock(talk);
+        let _ = leave(shared, thread, &mut talk);
+        if talk.acp.in_turn() && why == Fault::Ended.events() {
+            why = Fault::Lost.events();
+        }
     }
     if let Some(id) = session {
         stop(shared, id);
@@ -659,7 +665,7 @@ pub(super) fn recover(shared: &Arc<Shared>) -> io::Result<()> {
         .and_then(|()| store.unfinished_threads())
         .map_err(|e| io::Error::other(e.code()))?;
     drop(store);
-    let why = || failure("Poimen restarted during this turn.");
+    let why = || failure(RESTARTED);
     let (running, idle): (Vec<_>, Vec<_>) = left.into_iter().partition(|(_, s)| s.is_some());
     for (thread, _) in idle {
         close(shared, thread, None, why());
