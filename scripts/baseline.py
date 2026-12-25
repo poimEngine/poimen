@@ -69,6 +69,31 @@ def process_rss(pids):
     return {int(pid): int(kib) * 1024 for pid, state, kib in rows if not state.startswith("Z")}
 
 
+def process_pss(pids):
+    """Resident bytes with every shared page divided among the processes that map it."""
+    lines = "".join(Path(f"/proc/{pid}/smaps_rollup").read_text() for pid in pids)
+    return sum(int(kib) for kib in re.findall(r"^Pss:\s+(\d+) kB$", lines, re.M)) * 1024
+
+
+def reread(binary):
+    """Drop the file from the page cache, so that the round loads it from the disk.
+
+    How many of its pages each process maps, and so its RSS, depends on how they got into the
+    cache: the same executable gave from 114 to 154 MiB. False if the file is still there, as
+    with tmpfs or an executable in use.
+    """
+    fd = os.open(binary, os.O_RDONLY)
+    try:
+        os.fsync(fd)
+        os.posix_fadvise(fd, 0, 0, os.POSIX_FADV_DONTNEED)
+        os.preadv(fd, [bytearray(1)], 0, os.RWF_NOWAIT)
+    except BlockingIOError:
+        return True
+    finally:
+        os.close(fd)
+    return False
+
+
 def until(predicate, description):
     deadline = time.monotonic() + 5
     while not predicate():
@@ -167,6 +192,7 @@ def sample(binary, root, row):
                 rss = process_rss(tracked + [daemon.pid, client.pid])
                 row["rss_bytes"] = {name: sum(rss[pid] for pid in pids)
                                     for name, pids in groups.items()}
+                row["poimen_pss_bytes"] = process_pss(groups["holders"] + [daemon.pid, client.pid])
                 times = [echo(client, i + 5) for i in range(PROBES)]
                 row["echo_ms"] = {"p50": percentile(times, 50), "p95": percentile(times, 95),
                                   "samples": times}
@@ -211,12 +237,13 @@ def run(report, root):
     for index in range(REPEATS):
         directory = root / str(index)
         directory.mkdir(mode=0o700)
-        row = {}
+        row = {"reread": reread(binary)}
         report["runs"].append(row)
         sample(binary, directory, row)
     report["goals"] = {
         "rss_with_client_at_most_118_66_mib": all(
-            sum(row["rss_bytes"].values()) <= 118.66 * 1024**2 for row in report["runs"]),
+            row["reread"] and sum(row["rss_bytes"].values()) <= 118.66 * 1024**2
+            for row in report["runs"]),
         "all_echo_p95_below_0_5_ms": all(row["echo_ms"]["p95"] < 0.5 for row in report["runs"])
     }
     report.update(stage="complete", status="passed")
