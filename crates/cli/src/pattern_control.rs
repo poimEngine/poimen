@@ -151,22 +151,44 @@ pub(crate) fn run(runtime: &Path, args: &[String]) -> Result<(), CliError> {
                 );
                 return Ok(());
             }
-            let op = if cmd == "cancel" {
-                Operation::Cancel {
-                    workspace,
-                    run_uid,
-                    request_id,
-                    expected_version,
-                }
-            } else {
-                Operation::PatternResume {
-                    workspace,
-                    run_uid,
-                    request_id,
-                    expected_version,
-                }
-            };
-            let reply = client.call_until(op, deadline).map_err(control_error)?;
+            let cancel = cmd == "cancel";
+            let reply = send_current(
+                &mut client,
+                expected_version,
+                |client, version| {
+                    client.call_until(
+                        if cancel {
+                            Operation::Cancel {
+                                workspace: workspace.clone(),
+                                run_uid,
+                                request_id,
+                                expected_version: version,
+                            }
+                        } else {
+                            Operation::PatternResume {
+                                workspace: workspace.clone(),
+                                run_uid,
+                                request_id,
+                                expected_version: version,
+                            }
+                        },
+                        deadline,
+                    )
+                },
+                |client| match client
+                    .call_until(
+                        Operation::GetResource {
+                            workspace: workspace.clone(),
+                            uid: run_uid,
+                        },
+                        deadline,
+                    )
+                    .map_err(control_error)?
+                {
+                    Reply::Resource { resource } => Ok(resource.resource_version),
+                    _ => Err(usage()),
+                },
+            )?;
             println!("{}", serde_json::to_string(&reply).map_err(input)?);
             return Ok(());
         }
@@ -199,6 +221,31 @@ pub(crate) fn run(runtime: &Path, args: &[String]) -> Result<(), CliError> {
     };
     send(runtime, op)
 }
+/// How many times a command is sent again after the run moved on between reading its version and
+/// the command arriving.
+const CONFLICT_RETRIES: usize = 5;
+
+/// Send a command for a run at `version`. The operator names no version (the command reads it just
+/// before), so a `conflict` only says the run advanced in that gap, as a running pattern does all
+/// the time: read the version again and send again, a few times, with the same request id.
+/// Any other answer, or a conflict that keeps coming, is the result.
+fn send_current<C, R>(
+    client: &mut C,
+    mut version: u64,
+    mut send: impl FnMut(&mut C, u64) -> Result<R, poimen_sdk::ControlError>,
+    mut read: impl FnMut(&mut C) -> Result<u64, CliError>,
+) -> Result<R, CliError> {
+    for _ in 0..CONFLICT_RETRIES {
+        match send(client, version) {
+            Err(poimen_sdk::ControlError::Rejected { code, .. }) if code == "conflict" => {
+                version = read(client)?;
+            }
+            other => return other.map_err(control_error),
+        }
+    }
+    send(client, version).map_err(control_error)
+}
+
 pub(crate) fn call(runtime: &Path, op: Operation) -> Result<Reply, CliError> {
     let deadline = Instant::now() + Duration::from_secs(30);
     ControlClient::connect_until(&poimen_daemon::socket_path(runtime), deadline)
@@ -210,4 +257,105 @@ pub(crate) fn send(runtime: &Path, op: Operation) -> Result<(), CliError> {
     let reply = call(runtime, op)?;
     println!("{}", serde_json::to_string(&reply).map_err(input)?);
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use poimen_sdk::ControlError;
+
+    fn conflict() -> ControlError {
+        ControlError::Rejected {
+            code: "conflict".into(),
+            message: "read the current version before retrying".into(),
+        }
+    }
+
+    /// A run whose version moves `moves` times before the command lands.
+    struct Run {
+        version: u64,
+        moves: u64,
+        sent: Vec<u64>,
+        reads: usize,
+    }
+
+    fn drive(run: &mut Run, first: u64) -> Result<u64, CliError> {
+        send_current(
+            run,
+            first,
+            |run, v| {
+                run.sent.push(v);
+                if run.moves > 0 {
+                    run.moves -= 1;
+                    run.version += 1;
+                    return Err(conflict());
+                }
+                if v == run.version {
+                    Ok(v)
+                } else {
+                    Err(conflict())
+                }
+            },
+            |run| {
+                run.reads += 1;
+                Ok(run.version)
+            },
+        )
+    }
+
+    #[test]
+    fn a_run_that_moved_in_the_gap_gets_the_command_with_its_new_version() {
+        let mut run = Run {
+            version: 7,
+            moves: 2,
+            sent: vec![],
+            reads: 0,
+        };
+        assert_eq!(drive(&mut run, 7).unwrap(), 9);
+        assert_eq!(run.sent, [7, 8, 9]);
+        assert_eq!(run.reads, 2);
+    }
+
+    #[test]
+    fn a_command_that_lands_at_once_is_sent_once() {
+        let mut run = Run {
+            version: 3,
+            moves: 0,
+            sent: vec![],
+            reads: 0,
+        };
+        assert_eq!(drive(&mut run, 3).unwrap(), 3);
+        assert_eq!((run.sent.len(), run.reads), (1, 0));
+    }
+
+    #[test]
+    fn a_conflict_that_never_ends_is_the_answer_after_a_few_tries() {
+        let mut run = Run {
+            version: 1,
+            moves: u64::MAX,
+            sent: vec![],
+            reads: 0,
+        };
+        assert!(drive(&mut run, 1).is_err());
+        assert_eq!(run.sent.len(), CONFLICT_RETRIES + 1);
+    }
+
+    #[test]
+    fn any_other_refusal_is_not_sent_again() {
+        let mut sent = 0;
+        let r: Result<(), _> = send_current(
+            &mut sent,
+            1,
+            |sent, _| {
+                *sent += 1;
+                Err(ControlError::Rejected {
+                    code: "forbidden".into(),
+                    message: String::new(),
+                })
+            },
+            |_| Ok(1),
+        );
+        assert!(r.is_err());
+        assert_eq!(sent, 1);
+    }
 }
