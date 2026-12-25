@@ -68,6 +68,10 @@ pub struct NetdConfig {
     /// Where the helper keeps the network this machine belongs to.
     pub state_path: String,
     pub relays: Vec<String>,
+    /// A PEM file with the authority of a relay of the user's own, trusted for relays besides the
+    /// usual ones (`[mesh] relay_ca`). Absent: only the usual ones.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub relay_ca: Option<String>,
     /// Machines allowed to connect from the start: the configuration's list and the holders of a grant.
     pub allowed: Vec<String>,
     /// Fixed UDP port, for a firewall rule or a test.

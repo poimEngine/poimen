@@ -59,6 +59,9 @@ pub struct Mesh {
     /// Port of this machine's `sshd` on loopback, which peers with the SSH grant may tunnel to.
     /// None: the tunnel is off. Never chosen by a peer.
     pub ssh_port: Option<u16>,
+    /// A PEM file with the certificate authority (or the certificate) of a relay of your own, trusted
+    /// for relays on top of the usual public authorities. Absolute path. None: only the usual ones.
+    pub relay_ca: Option<String>,
 }
 
 /// Conversations with agents. User scope only.
@@ -495,6 +498,7 @@ pub(crate) mod raw {
         pub relays: Option<Vec<String>>,
         pub allowed: Option<Vec<String>>,
         pub ssh_port: Option<u16>,
+        pub relay_ca: Option<String>,
     }
 
     #[derive(Deserialize, Default)]
@@ -698,6 +702,7 @@ max_concurrent = 32
 # relays = ["https://relay.example.com"]
 # allowed = []   # peer ids (64 hex characters) that may connect; empty admits nobody
 # ssh_port = 22  # this machine's sshd on loopback, for peers given `poimen mesh ssh PEER on`; unset: off
+# relay_ca = "/home/you/relay-ca.pem"  # CA (or certificate) of a relay of your own, trusted for relays
 
 # Conversations with agents. User file only.
 # [threads]
@@ -924,6 +929,7 @@ pub(crate) struct PartialMesh {
     pub relays: Option<Vec<String>>,
     pub allowed: Option<Vec<String>>,
     pub ssh_port: Option<u16>,
+    pub relay_ca: Option<String>,
 }
 
 impl PartialMesh {
@@ -932,6 +938,7 @@ impl PartialMesh {
             || self.relays.is_some()
             || self.allowed.is_some()
             || self.ssh_port.is_some()
+            || self.relay_ca.is_some()
     }
 }
 
@@ -1279,9 +1286,18 @@ impl Partial {
                 "must be a port from 1 to 65535".to_string(),
             ));
         }
+        if let Some(path) = &root.mesh.relay_ca
+            && (!path.starts_with('/') || path.len() > 4096 || path.chars().any(|c| c.is_control()))
+        {
+            return Err(err(
+                Some("mesh.relay_ca"),
+                "must be an absolute path to a PEM file".to_string(),
+            ));
+        }
         let mesh = PartialMesh {
             enabled: root.mesh.enabled,
             ssh_port: root.mesh.ssh_port,
+            relay_ca: root.mesh.relay_ca,
             relays: match root.mesh.relays {
                 None => None,
                 Some(list) => {
@@ -1672,6 +1688,9 @@ impl Partial {
         if other.mesh.ssh_port.is_some() {
             self.mesh.ssh_port = other.mesh.ssh_port;
         }
+        if other.mesh.relay_ca.is_some() {
+            self.mesh.relay_ca = other.mesh.relay_ca;
+        }
         if other.threads_quota_mib.is_some() {
             self.threads_quota_mib = other.threads_quota_mib;
         }
@@ -1885,6 +1904,7 @@ impl Partial {
                 relays: self.mesh.relays.unwrap_or(base.mesh.relays),
                 allowed: self.mesh.allowed.unwrap_or(base.mesh.allowed),
                 ssh_port: self.mesh.ssh_port.or(base.mesh.ssh_port),
+                relay_ca: self.mesh.relay_ca.or(base.mesh.relay_ca),
             },
             threads: Threads {
                 quota_mib: self.threads_quota_mib.unwrap_or(base.threads.quota_mib),

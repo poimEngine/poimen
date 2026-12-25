@@ -27,6 +27,7 @@ fn node(
     let cfg = IrohConfig {
         secret,
         relays: vec![],
+        relay_roots: vec![],
         allowed: allowed.iter().copied().collect::<BTreeSet<_>>(),
         addresses: peers.iter().cloned().collect::<HashMap<_, _>>(),
         port: None,
@@ -110,6 +111,7 @@ async fn revoking_a_peer_closes_its_link_and_refuses_it_again() {
                peers: HashMap<EndpointId, Vec<std::net::SocketAddr>>| IrohConfig {
         secret,
         relays: vec![],
+        relay_roots: vec![],
         allowed: allowed.into_iter().collect(),
         addresses: peers,
         port: None,
@@ -219,6 +221,7 @@ async fn a_peer_route_keeps_relays_and_addresses_and_ignores_the_rest() {
     let a = IrohTransport::bind(IrohConfig {
         secret: ka,
         relays: vec![],
+        relay_roots: vec![],
         allowed: BTreeSet::from([kb.public()]),
         addresses: HashMap::new(),
         port: None,

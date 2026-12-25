@@ -48,6 +48,31 @@ iroh-relay --config-path relay.toml
 
 Abre en el cortafuegos TCP 80 y 443 y UDP 7842 (el puerto de `quic_bind_addr`). Sin la lista `[access]`, cualquiera que conozca la URL puede usar tu relay y gastar tu ancho de banda: ponla. Cuando añades un equipo a la red, añade también su id a la lista (hoy es manual).
 
+## Sin dominio: tu propia CA
+
+Si no tienes un dominio con https, el relay puede usar un certificado que firmes tú. Crea una CA y un certificado del servidor que lleve la IP del relay en `subjectAltName` (por ejemplo `IP:203.0.113.7`), y usa `cert_mode = "Manual"` en el relay:
+
+```toml
+[tls]
+https_bind_addr = "[::]:443"
+cert_mode = "Manual"
+manual_cert_path = "/etc/iroh-relay/server.crt"
+manual_key_path  = "/etc/iroh-relay/server.key"
+```
+
+En **cada** equipo, copia `ca.pem` (solo el certificado de la CA, nunca su clave) y dile a Poimen que confíe en él para los relays:
+
+```toml
+[mesh]
+enabled = true
+relays = ["https://203.0.113.7"]
+relay_ca = "/home/tu-usuario/relay-ca.pem"   # ruta absoluta; solo en el archivo de usuario
+```
+
+- La CA se acepta **además** de las públicas y **solo para relays**; no afecta a nada más. Máximo 8 certificados y 64 KiB. Si el archivo falta o no sirve, el enlace no arranca y el daemon dice por qué.
+- Quien tenga la clave de esa CA podría hacerse pasar por tu relay. Eso no le da acceso al contenido (va cifrado de extremo a extremo entre los equipos), pero sí a los metadatos que ve cualquier relay. Guarda la clave de la CA fuera de los equipos, o usa el propio certificado del servidor como `relay_ca`.
+- Sin `relay_ca` el cliente rechaza el certificado (en el relay se ve `UnknownCA`).
+
 ## Usarlo desde Poimen
 
 En el archivo de usuario de **cada** equipo:
@@ -64,4 +89,4 @@ Reinicia el daemon. El mismo relay en todos los equipos es lo más sencillo: cad
 
 Cada miembro anuncia a los demás sus relays y direcciones al arrancar y cada minuto (mensaje `route`). Si un equipo pasa a otro relay y reinicia el daemon, sus pares lo encuentran en el nuevo relay a partir del siguiente anuncio, sin tocar su configuración. Solo se hace caso a los anuncios de los miembros de la red, con un máximo de 4 relays y 8 direcciones.
 
-Limitación: la sustitución del relay con un corte real entre dos relays está probada en la simulación del laboratorio (EXP-0005, unos 42 s de recuperación con dos relays), no con dos relays reales y daemons de Poimen.
+Limitación: la sustitución del relay con un corte real entre dos relays está probada en la simulación del laboratorio (EXP-0005, unos 42 s de recuperación con dos relays). Con dos relays reales con TLS (`relay_ca`) y dos daemons de Poimen en una misma máquina se comprobó que un equipo que pasa de un relay a otro vuelve a verse `online`, pero ahí los equipos se hablan por ruta directa: el camino por relay y el corte real entre redes distintas siguen sin probarse.

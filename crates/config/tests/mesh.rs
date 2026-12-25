@@ -140,3 +140,21 @@ fn the_ssh_port_is_off_unless_the_user_file_sets_it() {
     // A project file cannot point the tunnel somewhere.
     assert!(resolve(None, Some((toml, "proj.toml"))).is_err());
 }
+
+#[test]
+fn a_relay_ca_is_an_absolute_path_from_the_user_file_only() {
+    assert_eq!(Config::default().mesh.relay_ca, None);
+    let toml = "schema_version = 1\n[mesh]\nrelay_ca = \"/home/ana/relay-ca.pem\"\n";
+    let r = resolve(Some((toml, "user.toml")), None).unwrap();
+    assert_eq!(
+        r.config.mesh.relay_ca.as_deref(),
+        Some("/home/ana/relay-ca.pem")
+    );
+    // A project file cannot make the machine trust an authority.
+    assert!(resolve(None, Some((toml, "proj.toml"))).is_err());
+    for bad in ["relay-ca.pem", "", "~/ca.pem", "/tmp/a\\nb.pem"] {
+        let toml = format!("schema_version = 1\n[mesh]\nrelay_ca = \"{bad}\"\n");
+        let err = resolve(Some((&toml, "user.toml")), None).expect_err(bad);
+        assert!(err.to_string().contains("relay_ca"), "{bad}: {err}");
+    }
+}

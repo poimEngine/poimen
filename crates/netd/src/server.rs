@@ -292,6 +292,7 @@ fn boot(
         MeshSettings {
             key_path: config.key_path.clone().into(),
             relays: config.relays.clone(),
+            relay_ca: config.relay_ca.clone().map(Into::into),
             allowed,
             addresses: Vec::new(),
             port: config.port,

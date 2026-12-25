@@ -26,6 +26,9 @@ pub struct MeshSettings {
     pub key_path: PathBuf,
     /// Relay URLs. Empty disables relays: only direct addresses work.
     pub relays: Vec<String>,
+    /// A PEM file with the authority of a relay of the user's own, trusted for relays besides the
+    /// usual ones.
+    pub relay_ca: Option<PathBuf>,
     /// Peer ids that may connect. Empty admits nobody.
     pub allowed: Vec<String>,
     /// Known direct addresses of peers (`id`, `host:port`), for peers on a LAN and for tests.
@@ -74,6 +77,10 @@ impl Mesh {
         let cfg = IrohConfig {
             secret,
             relays,
+            relay_roots: match &settings.relay_ca {
+                Some(path) => iroh_transport::load_relay_roots(path)?,
+                None => Vec::new(),
+            },
             allowed,
             addresses: addresses_by_peer(&settings.addresses)?,
             port: settings.port,

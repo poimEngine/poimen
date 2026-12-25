@@ -39,6 +39,7 @@ async fn server(allowed: BTreeSet<iroh::EndpointId>, ssh: Option<SshConnector>) 
     IrohTransport::bind(IrohConfig {
         secret: SecretKey::generate(),
         relays: vec![],
+        relay_roots: vec![],
         allowed,
         addresses: HashMap::new(),
         port: None,
@@ -180,6 +181,7 @@ async fn a_machine_opens_a_tunnel_to_another_through_its_own_transport() {
     let me = IrohTransport::bind(IrohConfig {
         secret: me_key.clone(),
         relays: vec![],
+        relay_roots: vec![],
         allowed: BTreeSet::from([host.id()]),
         addresses,
         port: None,
