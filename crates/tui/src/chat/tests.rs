@@ -159,6 +159,11 @@ fn nothing_of_the_agent_obeys_and_the_screen_is_ascii() {
         chat.note = bad.into();
         let screen = screen(&mut chat);
         assert!(screen.contains("a ]0;x  2J b"), "{screen}");
+        if keys.ends_with('a') {
+            let rows = || screen.lines().map(str::trim_end);
+            assert!(rows().any(|r| r == "a ]0;x  2J b"), "{screen}");
+            assert!(rows().any(|r| r == "  1 a ]0;x  2J b"), "{screen}");
+        }
         let plain = |c: char| c == '\n' || (' '..='~').contains(&c);
         assert!(screen.chars().all(plain), "{screen}");
     }
