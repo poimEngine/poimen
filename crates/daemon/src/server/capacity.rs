@@ -122,7 +122,9 @@ pub(super) fn reserve(
             .is_some();
     }
     let uid = slot.uid;
-    let mut reason = "queued: resource_capacity (earlier request)".to_string();
+    // What a caller is told if the time runs out before anything is measured, as when the disk is
+    // slow to take the ticket.
+    let mut reason = format!("queued: resource_capacity ({})", report.reason);
     // Establish FIFO order before releasing the lock for potentially slow
     // telemetry. Only the head polls. Other clients can join or cancel.
     if !slot.queued {
@@ -213,6 +215,9 @@ pub(super) fn reserve(
                 reason = format!("queued: resource_capacity ({})", report.reason);
             }
             let _ = shared.refresh.try_send(());
+        } else {
+            report.reason = "earlier request";
+            reason = "queued: resource_capacity (earlier request)".into();
         }
         let delay =
             Duration::from_millis(100).min(deadline.saturating_duration_since(Instant::now()));

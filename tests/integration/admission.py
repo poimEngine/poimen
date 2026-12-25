@@ -135,8 +135,25 @@ class Admission(unittest.TestCase):
         self.assertEqual(sum("resource_capacity" in err for _, err in results), 1)
         winner = next(out.split()[0] for out, _ in results if out)
         self.cli("stop", winner)
-        self.assertIn("s3 ", self.cli("start", *SLEEP))
+        # A slow disk can use up the time to admit it, and that refusal says to try again.
+        end = time.monotonic() + 20
+        while "resource_capacity" in (last := self.run_cli("start", *SLEEP)).stderr:
+            self.assertLess(time.monotonic(), end, last.stderr)
+        self.assertIn("s3 ", last.stdout, last.stderr)
         self.assertFalse(self.rows("SELECT 1 FROM capacity_queue"))
+
+    def test_a_slow_store_is_not_blamed_on_another_request(self):
+        self.launch()
+        # Holding the write lock stands for a disk that stalls past the time to admit.
+        with closing(sqlite3.connect(self.db, isolation_level=None)) as db:
+            db.execute("BEGIN IMMEDIATE")
+            waiting = self.start("only")
+            time.sleep(1.5)
+            db.execute("ROLLBACK")
+            _, error = waiting.communicate(timeout=4)
+        self.assertIn("resource_capacity (too slow to measure)", error)
+        self.assertFalse(self.rows("SELECT 1 FROM capacity_queue"))
+        self.assertIn("s1 ", self.cli("start", *SLEEP))
 
     def test_reuse_expiry_and_near_limit(self):
         self.launch(520)
