@@ -4,7 +4,7 @@ mod link;
 mod text;
 mod view;
 
-use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+use crossterm::event::{Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseEventKind};
 use link::{Link, Watch};
 use poimen_domain::thread::{ChoiceKind, Ending, ItemKind, ThreadChange, ThreadEvent};
 use poimen_protocol::v2::git::GitPath;
@@ -353,8 +353,23 @@ impl Chat {
         }
     }
 
+    /// Everything that happens in the terminal while the chat is open.
+    pub(crate) fn event(&mut self, event: &Event) -> After {
+        match event {
+            Event::Key(key) if key.kind != KeyEventKind::Release => return self.key(*key),
+            Event::Paste(text) => self.paste(text),
+            Event::Mouse(mouse) => match mouse.kind {
+                MouseEventKind::ScrollDown => self.scroll(true),
+                MouseEventKind::ScrollUp => self.scroll(false),
+                _ => {}
+            },
+            _ => {}
+        }
+        After::Stay
+    }
+
     /// Text from the clipboard. It never acts as keys.
-    pub(crate) fn paste(&mut self, text: &str) {
+    fn paste(&mut self, text: &str) {
         match &self.talk {
             Some(talk) if talk.mode == Mode::Write => {
                 self.drafts.entry(talk.thread).or_default().insert(text);
@@ -363,7 +378,7 @@ impl Chat {
         }
     }
 
-    pub(crate) fn scroll(&mut self, down: bool) {
+    fn scroll(&mut self, down: bool) {
         let by = if down { 3 } else { -3 };
         match &mut self.talk {
             Some(talk) => talk.step(by, self.size),
@@ -371,7 +386,7 @@ impl Chat {
         }
     }
 
-    pub(crate) fn key(&mut self, key: KeyEvent) -> After {
+    fn key(&mut self, key: KeyEvent) -> After {
         let control = key.modifiers.contains(KeyModifiers::CONTROL);
         if control && matches!(key.code, KeyCode::Char('\\' | '4')) {
             return After::Navigation;
