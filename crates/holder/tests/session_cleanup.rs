@@ -29,13 +29,7 @@ fn temp_dir(name: &str) -> PathBuf {
 }
 
 fn is_pid_alive(pid: u32) -> bool {
-    let Ok(stat) = fs::read_to_string(format!("/proc/{pid}/stat")) else {
-        return false;
-    };
-    let Some((_, rest)) = stat.rsplit_once(')') else {
-        return false;
-    };
-    !matches!(rest.split_whitespace().next(), Some("Z" | "X"))
+    poimen_local::process::process(pid).is_some()
 }
 
 fn wait_for_pid_file(path: &Path, timeout: Duration) -> u32 {

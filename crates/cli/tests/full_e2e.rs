@@ -94,20 +94,12 @@ impl Drop for DaemonGuard {
 }
 
 fn kill_daemons_for_runtime(runtime: &Path) {
-    if let Ok(entries) = fs::read_dir("/proc") {
-        let needle = runtime.display().to_string();
-        for e in entries.flatten() {
-            if let Ok(pid) = e.file_name().to_string_lossy().parse::<u32>()
-                && let Ok(cmd) = fs::read_to_string(format!("/proc/{pid}/cmdline"))
-                && cmd.contains(&needle)
-                && (cmd.contains("daemon") || cmd.contains("holder"))
-            {
-                let _ = Command::new("kill")
-                    .args(["-KILL", &pid.to_string()])
-                    .status();
-            }
-        }
-    }
+    // `pkill` never matches itself.
+    let run = runtime.display();
+    let _ = Command::new("pkill")
+        .args(["-KILL", "-f", "--"])
+        .arg(format!("{run}.*daemon|holder.*{run}"))
+        .status();
 }
 
 fn start_daemon(runtime: &Path, path_env: &str) -> DaemonGuard {
@@ -1428,7 +1420,6 @@ fn policy_reports_the_daemon_and_never_starts_a_session() {
 }
 
 #[test]
-#[cfg(target_os = "linux")]
 fn private_environment_reaches_the_pty_without_appearing_in_holder_argv() {
     use poimen_protocol::{ErrorCode, RequestBody, ResponseBody};
     use poimen_sdk::PoimenClient;
@@ -1464,8 +1455,12 @@ fn private_environment_reaches_the_pty_without_appearing_in_holder_argv() {
     };
     let meta = poimen_daemon::read_meta(&poimen_daemon::session_dir(&runtime, info.id)).unwrap();
     for pid in [meta.holder_pid, meta.child_pid] {
-        let argv = fs::read(format!("/proc/{pid}/cmdline")).unwrap();
-        assert!(!String::from_utf8_lossy(&argv).contains("private-"));
+        let argv = Command::new("ps")
+            .args(["-ww", "-o", "args=", "-p", &pid.to_string()])
+            .output()
+            .unwrap();
+        assert!(argv.status.success());
+        assert!(!String::from_utf8_lossy(&argv.stdout).contains("private-"));
     }
     let deadline = Instant::now() + Duration::from_secs(3);
     while fs::read_to_string(runtime.join("received")).as_deref().ok() != Some(marker.as_str()) {
@@ -1478,7 +1473,6 @@ fn private_environment_reaches_the_pty_without_appearing_in_holder_argv() {
 }
 
 #[test]
-#[cfg(target_os = "linux")]
 fn daemon_reaps_finished_holders_while_remaining_available() {
     use poimen_sdk::PoimenClient;
     let runtime = temp_dir("reap");
@@ -1505,25 +1499,17 @@ fn daemon_reaps_finished_holders_while_remaining_available() {
     }
     let deadline = Instant::now() + Duration::from_secs(4);
     loop {
-        let states: Vec<_> = pids
+        // A zombie still has a start time.
+        let left = pids
             .iter()
-            .filter_map(|pid| {
-                let stat = fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
-                stat.rsplit_once(')')?
-                    .1
-                    .split_whitespace()
-                    .next()?
-                    .chars()
-                    .next()
-            })
-            .collect();
-        if states.is_empty() {
+            .filter(|pid| poimen_local::process_birth(**pid).is_ok())
+            .count();
+        if left == 0 {
             break;
         }
-        let zombies = states.iter().filter(|&&s| s == 'Z').count();
         assert!(
             Instant::now() < deadline,
-            "{zombies} unreaped holders out of 4, states {states:?}"
+            "{left} unreaped holders out of 4"
         );
         thread::sleep(Duration::from_millis(40));
     }
@@ -1533,7 +1519,6 @@ fn daemon_reaps_finished_holders_while_remaining_available() {
 }
 
 #[test]
-#[cfg(target_os = "linux")]
 fn concurrent_creates_reserve_once_wait_and_reuse_released_capacity() {
     use poimen_protocol::{ErrorCode, RequestBody, ResponseBody};
     use poimen_sdk::PoimenClient;
@@ -1620,18 +1605,15 @@ fn cli_and_80_column_tui_control_the_same_pty_across_crashes() {
         assert!(info.contains(&format!("child_pid: {pid}")));
         assert!(info.contains("state: running"));
         assert!(info.contains("cleanup_capability: "));
-        #[cfg(target_os = "linux")]
-        {
-            assert!(
-                info.contains("memory_source: rss") || info.contains("memory_source: cgroup_v2"),
-                "{info}"
-            );
-            assert!(info.lines().any(|l| {
-                l.strip_prefix("memory_bytes: ")
-                    .and_then(|n| n.parse::<u64>().ok())
-                    .is_some_and(|n| n > 0)
-            }));
-        }
+        assert!(
+            info.contains("memory_source: rss") || info.contains("memory_source: cgroup_v2"),
+            "{info}"
+        );
+        assert!(info.lines().any(|l| {
+            l.strip_prefix("memory_bytes: ")
+                .and_then(|n| n.parse::<u64>().ok())
+                .is_some_and(|n| n > 0)
+        }));
         let view: Value = serde_json::from_str(&cli(&["pane", "read", "w1:p1"])).unwrap();
         assert_eq!(view["session"], "s1");
         assert!(view["text"].as_str().unwrap().contains("parity-ready"));
@@ -1684,7 +1666,6 @@ fn cli_and_80_column_tui_control_the_same_pty_across_crashes() {
         expect("Tasks / lowmem");
         expect("[Focus] [Stop]");
         expect(&pid);
-        #[cfg(target_os = "linux")]
         expect("MiB");
         if lose_client {
             send(b"\r");
@@ -1858,7 +1839,6 @@ fn empty_tab_and_modal_mouse_routing_at_80x24() {
 }
 
 #[test]
-#[cfg(target_os = "linux")]
 fn rename_selection_and_live_process_marks_at_80x24() {
     let root = temp_dir("rename");
     let runtime = root.join("run");
@@ -1949,7 +1929,6 @@ fn rename_selection_and_live_process_marks_at_80x24() {
     fs::remove_dir_all(root).unwrap();
 }
 
-#[cfg(target_os = "linux")]
 #[test]
 fn process_names_from_live_ptys_reach_the_explorer() {
     let root = temp_dir("marks");
@@ -2255,7 +2234,6 @@ fn catalog_review_in_an_80_column_terminal_never_launches_an_agent() {
     fs::remove_dir_all(root).unwrap();
 }
 
-#[cfg(target_os = "linux")]
 #[test]
 fn work_survives_detach_and_answers_on_an_80_column_terminal() {
     let root = temp_dir("op");

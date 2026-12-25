@@ -6,7 +6,7 @@ use std::mem::MaybeUninit;
 use std::os::fd::{AsRawFd, FromRawFd, IntoRawFd};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
-use std::path::{Component, Path};
+use std::path::{Component, Path, PathBuf};
 
 /// Ensure `dir` exists as a real directory owned by `owner_uid` with mode `0700`.
 pub fn ensure_owned_dir(dir: &Path, owner_uid: u32) -> io::Result<()> {
@@ -24,6 +24,29 @@ pub fn ensure_owned_dir(dir: &Path, owner_uid: u32) -> io::Result<()> {
         ));
     }
     handle.set_permissions(fs::Permissions::from_mode(0o700))
+}
+
+/// The private directory that macOS keeps for each user, without symbolic links. Unlike its temporary
+/// directory, the system does not delete old files there, so the sockets of long sessions stay.
+pub fn system_user_dir() -> Option<PathBuf> {
+    #[cfg(target_os = "macos")]
+    {
+        let mut path = [0u8; libc::PATH_MAX as usize];
+        // SAFETY: the buffer is writable and has the stated size.
+        let len = unsafe {
+            libc::confstr(
+                libc::_CS_DARWIN_USER_DIR,
+                path.as_mut_ptr().cast(),
+                path.len(),
+            )
+        };
+        let path = CStr::from_bytes_until_nul(&path).ok()?.to_bytes();
+        // The length counts the final NUL. A larger one means that the path was cut.
+        let whole = !path.is_empty() && len == path.len() + 1;
+        whole.then(|| fs::canonicalize(OsStr::from_bytes(path)).ok())?
+    }
+    #[cfg(not(target_os = "macos"))]
+    None
 }
 
 /// Check one managed level before publishing credentials or reconciling sessions.
@@ -213,4 +236,17 @@ pub fn private_lock_file(path: &Path) -> io::Result<File> {
         return Err(io::Error::other("unsafe lock file"));
     }
     Ok(file)
+}
+
+#[cfg(all(test, target_os = "macos"))]
+mod tests {
+    #[test]
+    fn the_user_folder_is_private_and_leaves_room_for_a_socket() {
+        use std::os::unix::fs::MetadataExt;
+        let dir = super::system_user_dir().unwrap();
+        assert_eq!(dir.metadata().unwrap().uid(), crate::current_uid());
+        // `sun_path` has 104 bytes, with the final NUL.
+        let socket = dir.join("poimen/sessions/s999999/holder.sock");
+        assert!(socket.as_os_str().len() < 104, "{}", socket.display());
+    }
 }

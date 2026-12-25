@@ -105,16 +105,17 @@ fn large_diffs_and_long_lists_arrive_in_pages_and_stop_at_the_limit() {
     for i in 0..600 {
         fs::write(lab.repo.join(format!("{i:03}-{long}")), "").unwrap();
     }
-    fs::write(lab.repo.join(OsStr::from_bytes(b"raw-\xff")), "").unwrap();
+    // macOS only accepts names in UTF-8.
+    let odd: &[u8] = if cfg!(target_os = "macos") {
+        b"raw-x"
+    } else {
+        b"raw-\xff"
+    };
+    fs::write(lab.repo.join(OsStr::from_bytes(odd)), "").unwrap();
     let whole = git::status(&mut c, "w1", tree, soon(5000)).unwrap();
     assert_eq!(whole.entries.len(), 602);
     assert!(!whole.truncated && whole.next.is_none());
-    assert!(
-        whole
-            .entries
-            .iter()
-            .any(|e| e.path.bytes().unwrap() == b"raw-\xff")
-    );
+    assert!(whole.entries.iter().any(|e| e.path.bytes().unwrap() == odd));
     // A page belongs to the connection that asked for it.
     let status = |page| Operation::GitStatus {
         workspace: "w1".into(),
@@ -177,8 +178,7 @@ fn a_hung_git_ends_with_the_deadline_or_the_client() {
     let change = entry(b"tracked", git::GitSection::Unstaged);
     let gone = |pid: &Path| {
         let id = fs::read_to_string(pid).unwrap();
-        let stat = fs::read_to_string(format!("/proc/{}/stat", id.trim()));
-        stat.map_or(true, |s| s.contains(") Z "))
+        poimen_local::process_gone(id.trim().parse().unwrap())
     };
 
     let begin = Instant::now();
@@ -552,8 +552,7 @@ fn hooks_get_the_callers_environment_can_refuse_and_can_be_cancelled() {
     assert_eq!(lab.ask(&["rev-parse", "HEAD"]), first);
     let hook = fs::read_to_string(&pid).unwrap();
     until("the hook survived", || {
-        fs::read_to_string(format!("/proc/{}/stat", hook.trim()))
-            .map_or(true, |s| s.contains(") Z "))
+        poimen_local::process_gone(hook.trim().parse().unwrap())
     });
     // Nothing is left behind: what was staged is still there and can be committed.
     assert!(!lab.repo.join(".git/index.lock").exists());

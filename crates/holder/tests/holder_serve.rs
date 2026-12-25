@@ -1,6 +1,7 @@
 use poimen_domain::session::SessionId;
 use poimen_holder::pty::Size;
 use poimen_holder::{Config, serve};
+use poimen_local::process::process;
 use poimen_local::write_request;
 use poimen_protocol::holder::*;
 use poimen_protocol::{ErrorCode, ExitInfo, read_frame};
@@ -180,19 +181,8 @@ fn mode_bits(path: &Path) -> u32 {
     fs::metadata(path).unwrap().permissions().mode() & 0o777
 }
 
-fn proc_stat_fields(pid: u32) -> Option<Vec<String>> {
-    let stat = fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
-    let (_, rest) = stat.rsplit_once(')')?;
-    Some(
-        rest.split_whitespace()
-            .take(4)
-            .map(str::to_string)
-            .collect(),
-    )
-}
-
 fn proc_alive(pid: u32) -> bool {
-    proc_stat_fields(pid).is_some_and(|f| f.first().map(String::as_str) != Some("Z"))
+    process(pid).is_some()
 }
 
 fn wait_snapshot_contains(c: &mut Client, needle: &str) -> (u64, String) {
@@ -651,16 +641,15 @@ fn terminate_kills_interactive_shell_and_background_job_in_separate_pgrp() {
 
     assert!(proc_alive(shell_pid), "shell {shell_pid} should be alive");
     assert!(proc_alive(bg_pid), "bg job {bg_pid} should be alive");
-    let shell_stat = proc_stat_fields(shell_pid).expect("shell stat");
-    let bg_stat = proc_stat_fields(bg_pid).expect("bg stat");
+    let shell_stat = process(shell_pid).expect("shell");
+    let bg_stat = process(bg_pid).expect("bg job");
     // Interactive bash puts the background job in its own process group within the shell's session.
     assert_ne!(
-        bg_stat[2], shell_stat[2],
+        bg_stat.group, shell_stat.group,
         "expected bg job in a separate pgrp (shell={shell_stat:?}, bg={bg_stat:?})"
     );
     assert_eq!(
-        bg_stat[3],
-        shell_pid.to_string(),
+        bg_stat.session, shell_pid,
         "expected bg job in shell session"
     );
 

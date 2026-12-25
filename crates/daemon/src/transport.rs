@@ -11,15 +11,18 @@ pub fn current_uid() -> io::Result<u32> {
     Ok(poimen_local::current_uid())
 }
 
-/// Default per-user daemon runtime directory (`$XDG_RUNTIME_DIR/poimen`).
+/// Default per-user daemon runtime directory (`$XDG_RUNTIME_DIR/poimen`). macOS does not set that
+/// variable, but it keeps a private directory for each user.
 pub fn default_runtime_dir() -> io::Result<PathBuf> {
-    let base = std::env::var_os("XDG_RUNTIME_DIR").ok_or_else(|| {
-        io::Error::new(
-            io::ErrorKind::NotFound,
-            "XDG_RUNTIME_DIR is not set; pass an explicit runtime directory",
-        )
-    })?;
-    let path = PathBuf::from(base);
+    let path = std::env::var_os("XDG_RUNTIME_DIR")
+        .map(PathBuf::from)
+        .or_else(poimen_local::system_user_dir)
+        .ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::NotFound,
+                "XDG_RUNTIME_DIR is not set; pass an explicit runtime directory",
+            )
+        })?;
     if !path.is_absolute() {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
