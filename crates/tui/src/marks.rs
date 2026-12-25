@@ -1,7 +1,7 @@
 //! Small ASCII marks that say what runs in a terminal: an AI agent's provider or the foreground process (#212).
 //!
 //! Marks are 2-3 plain ASCII letters shown as `[Cl]`, valid in `--ascii` and at 80x24. An unknown
-//! process gets no mark rather than a wrong one. The process lookup reads `/proc` and is Linux only.
+//! process gets no mark rather than a wrong one.
 
 use std::collections::HashMap;
 
@@ -23,7 +23,7 @@ pub fn process_mark(comm: &str) -> Option<&'static str> {
         "gemini" => "Gm",
         "go" | "gopls" | "dlv" => "Go",
         "cargo" | "rustc" | "rustup" | "rust-analyzer" => "Rs",
-        "python" | "python3" | "pypy3" | "uv" | "pip" => "Py",
+        "python" | "Python" | "python3" | "pypy3" | "uv" | "pip" => "Py",
         "node" | "npm" | "npx" | "pnpm" | "yarn" | "deno" | "bun" => "Js",
         "vim" | "nvim" | "vi" => "vi",
         "git" | "lazygit" => "git",
@@ -41,41 +41,11 @@ fn is_shell(comm: &str) -> bool {
 /// `pid -> (parent pid, comm)` for every visible process.
 pub type ProcTable = HashMap<u32, (u32, String)>;
 
-#[cfg(target_os = "linux")]
 pub fn read_proc_table() -> ProcTable {
-    let mut table = ProcTable::new();
-    let Ok(dir) = std::fs::read_dir("/proc") else {
-        return table;
-    };
-    for entry in dir.flatten() {
-        let Some(pid) = entry
-            .file_name()
-            .to_str()
-            .and_then(|n| n.parse::<u32>().ok())
-        else {
-            continue;
-        };
-        let Ok(stat) = std::fs::read_to_string(entry.path().join("stat")) else {
-            continue;
-        };
-        // `pid (comm) S ppid ...`: comm may hold spaces or parentheses, so cut at the last `)`.
-        let (Some(open), Some(close)) = (stat.find('('), stat.rfind(')')) else {
-            continue;
-        };
-        let ppid = stat[close + 1..]
-            .split_whitespace()
-            .nth(1)
-            .and_then(|p| p.parse::<u32>().ok());
-        if let Some(ppid) = ppid {
-            table.insert(pid, (ppid, stat[open + 1..close].to_string()));
-        }
-    }
-    table
-}
-
-#[cfg(not(target_os = "linux"))]
-pub fn read_proc_table() -> ProcTable {
-    ProcTable::new()
+    poimen_local::process::processes()
+        .into_iter()
+        .map(|p| (p.pid, (p.parent, p.name)))
+        .collect()
 }
 
 /// Mark for what runs under `root` (the terminal's first process): the deepest recognised
@@ -158,10 +128,7 @@ mod tests {
     }
 
     #[test]
-    fn proc_table_reads_this_process_on_linux() {
-        if cfg!(target_os = "linux") {
-            let t = read_proc_table();
-            assert!(t.contains_key(&std::process::id()));
-        }
+    fn proc_table_reads_this_process() {
+        assert!(read_proc_table().contains_key(&std::process::id()));
     }
 }

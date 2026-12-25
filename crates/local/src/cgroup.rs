@@ -21,6 +21,9 @@ impl CgroupV2 {
     /// A v1 memory controller can constrain a process even when v2 is mounted.
     /// Keep process tracking on v2 but do not assume RAM is unconstrained.
     pub fn current_for_memory() -> io::Result<Option<Self>> {
+        if cfg!(target_os = "macos") {
+            return Ok(None); // There are no cgroups to constrain it.
+        }
         let groups = fs::read("/proc/self/cgroup")?;
         if legacy_memory(&groups) {
             return Err(io::Error::other("memory controller on cgroup v1"));

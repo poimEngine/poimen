@@ -8,6 +8,7 @@ pub mod deadline;
 pub mod history;
 mod paste;
 mod paths;
+pub mod process;
 mod replace;
 mod runtime;
 pub use paste::bracketed_paste;
@@ -20,6 +21,7 @@ pub use runtime::{RuntimeFile, SocketPath};
 mod peer;
 pub use peer::{
     current_uid, disconnected, peer_lineage, peer_pid, peer_session, process_birth, process_gone,
+    wait_client,
 };
 
 use poimen_protocol::holder::{HolderRequest, HolderRequestBody};

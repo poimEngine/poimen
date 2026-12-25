@@ -1,13 +1,14 @@
-//! Linux per-session process scope attribution, real memory telemetry, and safe cleanup (#62).
+//! Per-session process scope attribution, real memory telemetry, and safe cleanup (#62).
 //!
 //! Uses a delegated per-user cgroup v2 leaf when the host grants write access to the holder's
-//! cgroup directory, and falls back honestly to `/proc` session/process-tree tracking with an
-//! explicit `HolderCleanupCapability::ProcessGroupLimited` report when delegation is unavailable.
+//! cgroup directory, and falls back honestly to session/process-tree tracking with an
+//! explicit `HolderCleanupCapability::ProcessGroupLimited` report when delegation is unavailable. macOS always uses the fallback.
 
 use crate::pty::{ExitInfo as PtyExitInfo, Pty};
 use poimen_domain::session::SessionId;
+use poimen_local::process::{process, processes, resident_bytes};
 use poimen_protocol::holder::HolderCleanupCapability;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
@@ -50,7 +51,7 @@ pub struct CleanupOutcome {
     pub note: Option<String>,
 }
 
-/// Owned Linux process scope for one holder session.
+/// Owned process scope for one holder session.
 #[derive(Debug)]
 pub struct ProcessScope {
     session: SessionId,
@@ -122,13 +123,13 @@ impl ProcessScope {
 
         if let Some(ref dir) = self.cgroup_dir {
             for pid in read_cgroup_procs(dir) {
-                if pid > 1 && pid != self_pid && is_live_non_zombie(pid) {
+                if pid > 1 && pid != self_pid && process(pid).is_some() {
                     pids.insert(pid);
                 }
             }
         }
 
-        // Also union with /proc session + process-tree descendants of `root_pid` (covers fallback mode
+        // Also union with session + process-tree descendants of `root_pid` (covers fallback mode
         // and any child forked in the brief window before `root_pid` was moved into the leaf cgroup).
         for pid in proc_attributable_pids(self.root_pid, self_pid) {
             pids.insert(pid);
@@ -144,7 +145,7 @@ impl ProcessScope {
             None
         } else {
             pids.iter()
-                .try_fold(0u64, |sum, &pid| sum.checked_add(read_proc_rss_bytes(pid)?))
+                .try_fold(0u64, |sum, &pid| sum.checked_add(resident_bytes(pid)?))
         };
         let cgroup_memory_bytes = self
             .cgroup_dir
@@ -340,108 +341,34 @@ fn read_cgroup_memory_current(dir: &Path) -> Option<u64> {
         .ok()
 }
 
-#[derive(Debug, Clone, Copy)]
-struct ProcEntry {
-    state: char,
-    ppid: u32,
-    pgrp: u32,
-    sid: u32,
-}
-
-/// `comm` may hold any byte, so only the part after the last `)` must be text.
-fn parse_proc_stat(stat: &[u8]) -> Option<ProcEntry> {
-    let close = stat.iter().rposition(|b| *b == b')')?;
-    let rest = std::str::from_utf8(&stat[close + 1..]).ok()?;
-    let mut fields = rest.split_whitespace();
-    let state = fields.next()?.chars().next()?;
-    let ppid = fields.next()?.parse::<u32>().ok()?;
-    let pgrp = fields.next()?.parse::<u32>().ok()?;
-    let sid = fields.next()?.parse::<u32>().ok()?;
-    Some(ProcEntry {
-        state,
-        ppid,
-        pgrp,
-        sid,
-    })
-}
-
-fn is_live_non_zombie(pid: u32) -> bool {
-    let Ok(stat) = fs::read(format!("/proc/{pid}/stat")) else {
-        return false;
-    };
-    parse_proc_stat(&stat).is_some_and(|e| e.state != 'Z' && e.state != 'X')
-}
-
-/// Discover live non-zombie processes attributable to `root_pid` via `/proc`:
+/// Discover live processes attributable to `root_pid`:
 /// - `root_pid` itself (when live)
-/// - processes whose session id (`sid`) or process group (`pgrp`) equals `root_pid`
-/// - transitive `ppid` descendants of any attributable process
+/// - processes whose session id or process group equals `root_pid`
+/// - transitive descendants of any attributable process
 fn proc_attributable_pids(root_pid: u32, self_pid: u32) -> Vec<u32> {
-    let Ok(dir) = fs::read_dir("/proc") else {
-        return Vec::new();
-    };
-    let mut entries: BTreeMap<u32, ProcEntry> = BTreeMap::new();
-    for entry in dir.flatten() {
-        let Ok(pid) = entry.file_name().to_string_lossy().parse::<u32>() else {
-            continue;
-        };
-        if pid <= 1 || pid == self_pid {
-            continue;
-        }
-        let Ok(stat) = fs::read(format!("/proc/{pid}/stat")) else {
-            continue;
-        };
-        let Some(parsed) = parse_proc_stat(&stat) else {
-            continue;
-        };
-        if parsed.state == 'Z' || parsed.state == 'X' {
-            continue;
-        }
-        entries.insert(pid, parsed);
-    }
+    let mut entries = processes();
+    entries.retain(|p| p.pid > 1 && p.pid != self_pid);
 
-    let mut owned = BTreeSet::new();
-    for (&pid, info) in &entries {
-        if pid == root_pid || info.sid == root_pid || info.pgrp == root_pid {
-            owned.insert(pid);
-        }
-    }
+    let mut owned: BTreeSet<u32> = entries
+        .iter()
+        .filter(|p| p.pid == root_pid || p.session == root_pid || p.group == root_pid)
+        .map(|p| p.pid)
+        .collect();
 
     // Fixed-point expansion over parent -> child relationships.
     loop {
-        let mut added = false;
-        for (&pid, info) in &entries {
-            if !owned.contains(&pid) && owned.contains(&info.ppid) {
-                owned.insert(pid);
-                added = true;
+        let before = owned.len();
+        for p in &entries {
+            if owned.contains(&p.parent) {
+                owned.insert(p.pid);
             }
         }
-        if !added {
+        if owned.len() == before {
             break;
         }
     }
 
     owned.into_iter().collect()
-}
-
-/// An unavailable or malformed sample is different from a measured zero.
-pub fn read_proc_rss_bytes(pid: u32) -> Option<u64> {
-    let status = fs::read(format!("/proc/{pid}/status")).ok()?;
-    parse_vm_rss_bytes(&String::from_utf8_lossy(&status))
-}
-
-fn parse_vm_rss_bytes(status: &str) -> Option<u64> {
-    for line in status.lines() {
-        if let Some(rest) = line.strip_prefix("VmRSS:") {
-            let mut fields = rest.split_whitespace();
-            let kb = fields.next()?.parse::<u64>().ok()?;
-            if fields.next() != Some("kB") {
-                return None;
-            }
-            return kb.checked_mul(1024);
-        }
-    }
-    None
 }
 
 fn kill_pids(pids: &[u32]) {
@@ -465,14 +392,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn rss_distinguishes_unavailable_from_zero() {
-        assert_eq!(parse_vm_rss_bytes("VmRSS: 0 kB"), Some(0));
-        assert_eq!(parse_vm_rss_bytes("VmRSS: 100 unknown"), None);
-        assert_eq!(parse_vm_rss_bytes("Name: missing"), None);
-        assert_eq!(read_proc_rss_bytes(u32::MAX), None);
-    }
-
-    #[test]
     fn direct_signal_targets_only_the_selected_child() {
         use std::os::unix::process::ExitStatusExt;
         let mut child = std::process::Command::new("/bin/sleep")
@@ -483,14 +402,7 @@ mod tests {
         assert_eq!(child.wait().unwrap().signal(), Some(libc::SIGKILL));
     }
 
-    #[test]
-    fn parses_proc_stat_with_non_utf8_comm() {
-        let stat = b"12345 (a\xff\xfe b) S 100 12345 12345 0 -1 4194304";
-        let parsed = parse_proc_stat(stat).expect("valid stat line");
-        assert_eq!((parsed.state, parsed.ppid, parsed.sid), ('S', 100, 12345));
-        assert!(parse_proc_stat(b"12345 no parenthesis").is_none());
-    }
-
+    #[cfg(target_os = "linux")] // Only there can a process write its own name.
     #[test]
     fn a_live_process_with_non_utf8_comm_is_found() {
         use std::io::Read;
@@ -509,25 +421,9 @@ mod tests {
         child.stdout.take().unwrap().read_exact(&mut [0]).unwrap();
         let comm = fs::read(format!("/proc/{}/comm", child.id())).unwrap();
         assert!(std::str::from_utf8(&comm).is_err(), "comm must be non-UTF8");
-        assert!(is_live_non_zombie(child.id()));
+        assert!(process(child.id()).is_some());
         assert!(proc_attributable_pids(child.id(), std::process::id()).contains(&child.id()));
         child.kill().unwrap();
         child.wait().unwrap();
-    }
-
-    #[test]
-    fn parses_proc_stat_with_spaces_and_parens_in_comm() {
-        let stat = "12345 (my (weird) proc) S 100 12345 12345 0 -1 4194304";
-        let parsed = parse_proc_stat(stat.as_bytes()).expect("valid stat line");
-        assert_eq!(parsed.state, 'S');
-        assert_eq!(parsed.ppid, 100);
-        assert_eq!(parsed.pgrp, 12345);
-        assert_eq!(parsed.sid, 12345);
-    }
-
-    #[test]
-    fn parses_vm_rss_kb_into_bytes() {
-        let status = "Name:\tsh\nVmPeak:\t   10000 kB\nVmRSS:\t    4096 kB\nThreads:\t1\n";
-        assert_eq!(parse_vm_rss_bytes(status), Some(4096 * 1024));
     }
 }
