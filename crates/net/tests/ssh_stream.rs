@@ -169,3 +169,52 @@ async fn strangers_guests_and_revoked_peers_get_no_tunnel_and_the_protocol_can_b
     let r = tokio::time::timeout(Duration::from_secs(5), c.connect(addr(&off), SSH_ALPN)).await;
     assert!(!matches!(r, Ok(Ok(_))), "the protocol was offered");
 }
+
+#[tokio::test]
+async fn a_machine_opens_a_tunnel_to_another_through_its_own_transport() {
+    let (connector, seen) = echo(Some(22));
+    let me_key = SecretKey::generate();
+    let host = server(BTreeSet::from([me_key.public()]), Some(connector)).await;
+    let mut addresses = HashMap::new();
+    addresses.insert(host.id(), host.local_addrs());
+    let me = IrohTransport::bind(IrohConfig {
+        secret: me_key.clone(),
+        relays: vec![],
+        allowed: BTreeSet::from([host.id()]),
+        addresses,
+        port: None,
+        limits: Default::default(),
+        terminals: None,
+        ssh: None,
+    })
+    .await
+    .unwrap();
+
+    // The local end the client program holds; the transport joins the other one to the tunnel.
+    let (mut ours, theirs) = std::os::unix::net::UnixStream::pair().unwrap();
+    ours.set_read_timeout(Some(Duration::from_secs(8))).unwrap();
+    me.ssh(&host.id().to_string(), theirs).await.unwrap();
+    tokio::task::spawn_blocking(move || {
+        ours.write_all(b"SSH-2.0-me").unwrap();
+        let mut back = [0u8; 10];
+        ours.read_exact(&mut back).unwrap();
+        assert_eq!(&back, b"SSH-2.0-me");
+        ours.write_all(b"stop").unwrap();
+        // The host ended it on purpose: nothing more comes, and the stream is over.
+        let mut rest = Vec::new();
+        let _ = ours.read_to_end(&mut rest);
+        assert!(rest.is_empty());
+    })
+    .await
+    .unwrap();
+    assert_eq!(*seen.lock().unwrap(), vec![me_key.public().to_string()]);
+
+    // A machine that is not listed cannot be tunnelled to, and the local end is dropped.
+    let stranger = SecretKey::generate().public();
+    let (mut ours, theirs) = std::os::unix::net::UnixStream::pair().unwrap();
+    assert!(me.ssh(&stranger.to_string(), theirs).await.is_err());
+    ours.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+    let mut rest = Vec::new();
+    ours.read_to_end(&mut rest).unwrap();
+    assert!(rest.is_empty());
+}

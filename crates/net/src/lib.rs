@@ -79,6 +79,15 @@ pub trait Transport: Send + 'static {
     ) -> impl Future<Output = io::Result<()>> + Send {
         async { Err(io::Error::new(io::ErrorKind::Unsupported, "no terminals")) }
     }
+    /// Like `terminal`, for an SSH tunnel: `local` carries the `open` and the SSH bytes as the peer
+    /// expects them, and the transport adds nothing.
+    fn ssh(
+        &self,
+        _peer: &str,
+        _local: std::os::unix::net::UnixStream,
+    ) -> impl Future<Output = io::Result<()>> + Send {
+        async { Err(io::Error::new(io::ErrorKind::Unsupported, "no ssh")) }
+    }
 }
 
 /// How a peer is reached right now, as the transport sees it.
@@ -106,6 +115,8 @@ enum Control {
     Hint(String, Vec<String>),
     /// A terminal stream to join to `peer`.
     Terminal(String, std::os::unix::net::UnixStream),
+    /// An SSH stream to join to `peer`.
+    Ssh(String, std::os::unix::net::UnixStream),
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -312,6 +323,11 @@ impl Net {
         self.queue_control(Control::Terminal(peer.to_owned(), local))
     }
 
+    /// Join `local` to an SSH stream on `peer`; as for `terminal`, an error drops it.
+    pub fn ssh(&self, peer: &str, local: std::os::unix::net::UnixStream) -> Result<(), Closed> {
+        self.queue_control(Control::Ssh(peer.to_owned(), local))
+    }
+
     /// Stop admitting `peer` and close its connection. `Err` means the bridge is busy or stopped.
     pub fn revoke(&self, peer: &str) -> Result<(), Closed> {
         self.queue_control(Control::Revoke(peer.to_owned()))
@@ -432,6 +448,9 @@ async fn control_loop<T: Transport>(
             Control::Guests(on) => link.guests(on).await,
             Control::Terminal(peer, local) => {
                 let _ = link.terminal(&peer, local).await;
+            }
+            Control::Ssh(peer, local) => {
+                let _ = link.ssh(&peer, local).await;
             }
             Control::Path(peer, answer) => {
                 let _ = answer.try_send(link.path(&peer).await);

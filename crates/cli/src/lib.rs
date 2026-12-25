@@ -9,6 +9,7 @@ mod pattern_control;
 mod plugin;
 mod pr;
 pub mod roles_cli;
+mod ssh;
 mod validation;
 mod work;
 
@@ -1051,7 +1052,7 @@ fn mesh_config() -> Option<poimen_config::Mesh> {
     cfg.enabled.then_some(cfg)
 }
 
-const MESH_USAGE: &str = "usage: poimen mesh id | grant PEER WORKSPACE [--kind KIND]... | terminals PEER WORKSPACE observe|write|off | ssh PEER on|off | terminal PEER SESSION [--write] | sessions PEER | revoke PEER [WORKSPACE] | grants [PEER] | create NETWORK | invite MEMBER | join INVITATION [--wait SECS] | remove MEMBER | members | fleet [--json] | enable [--relay URL]... | disable | relay --host HOST [--contact EMAIL] | doctor | pair | pending | approve CODE|ID | deny CODE|ID";
+const MESH_USAGE: &str = "usage: poimen mesh id | grant PEER WORKSPACE [--kind KIND]... | terminals PEER WORKSPACE observe|write|off | ssh PEER on|off | ssh PEER [USER] [SSH_ARGS]... | terminal PEER SESSION [--write] | sessions PEER | revoke PEER [WORKSPACE] | grants [PEER] | create NETWORK | invite MEMBER | join INVITATION [--wait SECS] | remove MEMBER | members | fleet [--json] | enable [--relay URL]... | disable | relay --host HOST [--contact EMAIL] | doctor | pair | pending | approve CODE|ID | deny CODE|ID";
 
 fn run_mesh(runtime_dir: &Path, args: &[String]) -> Result<(), String> {
     match args.first().map(String::as_str) {
@@ -1069,6 +1070,17 @@ fn run_mesh(runtime_dir: &Path, args: &[String]) -> Result<(), String> {
             [_, peer, target, flag] if flag == "--write" => {
                 attach::run_remote_terminal(runtime_dir, peer, target, true)
             }
+            _ => Err(MESH_USAGE.to_string()),
+        },
+        // `ssh PEER on|off` is the grant; `ssh PEER [USER] [ARGS...]` logs in through the tunnel.
+        Some("ssh")
+            if args.len() >= 2
+                && !(args.len() == 3 && matches!(args[2].as_str(), "on" | "off")) =>
+        {
+            ssh::run_ssh(runtime_dir, &args[1], &args[2..])
+        }
+        Some("ssh-proxy") => match args {
+            [_, peer] => ssh::run_proxy(runtime_dir, peer),
             _ => Err(MESH_USAGE.to_string()),
         },
         Some("grant" | "terminals" | "ssh" | "revoke" | "grants") => mesh_access(runtime_dir, args),
