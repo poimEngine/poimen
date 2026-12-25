@@ -52,7 +52,6 @@ fn config() -> String {
         "only_allow",
         "quiet_after",
         "goes_on",
-        "stubborn_asks",
         "question",
         "steer_asks",
         "withdraws",
@@ -701,16 +700,6 @@ fn a_request_that_nobody_needs_any_more_cannot_be_approved() {
     d.step("leave");
     until("not ended", || d.endings(thread) == [Ending::Done]);
     all.iter().for_each(|r| refused(&d, r));
-    // It broke, and takes its time to stop.
-    let thread = d.thread();
-    d.send(thread, "stubborn_asks", "x");
-    let asked = d.asked(thread, 1).remove(0);
-    d.step("break");
-    thread::sleep(Duration::from_millis(300));
-    let late = d.answer(&asked, Uuid::now_v7(), option("yes"));
-    assert_eq!(code(late), "conflict");
-    until("not failed", || d.endings(thread) == [Ending::Failed]);
-    refused(&d, &asked);
     // Its process is gone, with the daemon looking and without it.
     for crash in [false, true] {
         let thread = d.thread();

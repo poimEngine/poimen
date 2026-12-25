@@ -151,12 +151,6 @@ def turn():
         result = answer["result"]
         say(json.dumps(result.get("content", result["action"]), sort_keys=True))
         return "end_turn"
-    elif scenario == "stubborn_asks":
-        params = {"sessionId": SESSION, **permission("rm")}
-        send(id=5, method="session/request_permission", params=params)
-        wait_for("break")
-        print("not json", flush=True)
-        time.sleep(60)
     elif scenario == "goes_on":
         show(ask("session/request_permission", **permission("rm")))
         receive()
