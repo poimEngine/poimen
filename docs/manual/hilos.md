@@ -15,6 +15,34 @@ acp_mode = "ask"   # el modo de permisos que el agente debe confirmar
 
 Los agentes externos pueden consumir cuota de tu cuenta.
 
+## Modos de permiso
+
+Un modo dice cuánto puede hacer el agente sin preguntarte:
+
+| Modo | Qué permite | Claude | Codex |
+| --- | --- | --- | --- |
+| `deny` | Solo leer y planificar | `plan` | no lo tiene |
+| `ask` | Preguntar antes de cada acción | `default` | `read-only` |
+| `edit` | Editar archivos y preguntar lo demás | `acceptEdits` | `workspace-write` |
+| `full` | Todo, sin preguntar | `bypassPermissions` | `agent-full-access` |
+
+Los nombres salen del código de los adaptadores `claude-agent-acp` 0.99.1 y `codex-acp` 2.18.0. Todavía no se han probado con agentes reales. El `read-only` de Codex pide permiso para editar, por eso equivale a `ask`.
+
+```toml
+[vendors.mi-claude]
+command = "claude-agent-acp"
+acp_mode = "default"   # el modo si no eliges otro
+acp_modes = { deny = "plan", ask = "default", edit = "acceptEdits" }
+
+[threads]
+permission_ceiling = "edit"   # ninguna conversación pasa de aquí; sin esta línea no hay límite
+```
+
+- Se aplica el más bajo de tres: el límite del equipo, el del rol de la conversación y el que elijas. Un rol con `read_only_default` se queda en `deny`. El `.poimen/config.toml` de la carpeta solo puede bajar el límite del rol.
+- Si el agente no tiene el modo que toca, el mensaje no se envía. Poimen no elige otro ni aprueba por ti.
+- Con un límite, el `acp_mode` del proveedor también debe estar en `acp_modes`.
+- **Un modo no aísla el sistema de archivos.** Lo aplica el agente a sus propias herramientas, junto con las reglas que ya tengas en su configuración.
+
 ## Conversar en la TUI
 
 En `poimen tui`, pulsa `Ctrl+\` y luego `C`, o escribe `:chat w1`. La lista muestra primero las conversaciones que esperan tu respuesta (`[asks you]`). Pulsa `n` para empezar una en el directorio de la terminal activa.

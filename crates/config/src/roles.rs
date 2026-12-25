@@ -80,6 +80,8 @@ pub struct VendorSpec {
     pub skills_mode: VendorSkillsMode,
     /// Its permission mode, for an agent that speaks ACP instead of using a terminal.
     pub acp_mode: Option<String>,
+    /// What the agent calls each level. A level that is not here is not offered.
+    pub acp_modes: BTreeMap<PermissionCeiling, String>,
     pub disabled: bool,
     pub builtin: bool,
 }
@@ -89,6 +91,28 @@ impl VendorSpec {
         !self.disabled
             && (self.adapter() == poimen_providers::Adapter::Simulator
                 || is_command_on_path(&self.command))
+    }
+
+    /// The mode for a conversation, as the agent calls it, and its level if the
+    /// user gave it one. Without `chosen` it is `acp_mode`. It never goes over
+    /// `ceiling`, and a level that the agent lacks is not replaced by another.
+    pub fn mode(
+        &self,
+        chosen: Option<PermissionCeiling>,
+        ceiling: PermissionCeiling,
+    ) -> Result<(Option<PermissionCeiling>, &str), &'static str> {
+        let default = self.acp_mode.as_deref().ok_or("not_structured")?;
+        let known = self.acp_modes.iter().find(|(_, mode)| *mode == default);
+        let Some(level) = chosen.or(known.map(|(level, _)| *level)) else {
+            // Nobody said how much this mode allows.
+            return match ceiling {
+                PermissionCeiling::Full => Ok((None, default)),
+                _ => Err("mode_unclassified"),
+            };
+        };
+        let level = level.min(ceiling);
+        let mode = self.acp_modes.get(&level).ok_or("mode_unavailable")?;
+        Ok((Some(level), mode))
     }
 
     pub fn adapter(&self) -> poimen_providers::Adapter {
@@ -158,6 +182,16 @@ pub struct RoleSpec {
     pub builtin: bool,
 }
 
+impl RoleSpec {
+    /// The most that a conversation with this role can do.
+    pub fn ceiling(&self) -> PermissionCeiling {
+        match self.read_only_default {
+            true => PermissionCeiling::Deny,
+            false => self.permission_ceiling,
+        }
+    }
+}
+
 /// Built-in agent CLI vendors shipped out of the box.
 pub fn builtin_vendors() -> BTreeMap<String, VendorSpec> {
     let mut map = BTreeMap::new();
@@ -170,6 +204,7 @@ pub fn builtin_vendors() -> BTreeMap<String, VendorSpec> {
             model_flag: None,
             skills_mode: VendorSkillsMode::Instructions,
             acp_mode: None,
+            acp_modes: BTreeMap::new(),
             disabled: false,
             builtin: true,
         },
@@ -181,6 +216,7 @@ pub fn builtin_vendors() -> BTreeMap<String, VendorSpec> {
             model_flag: Some("--model".into()),
             skills_mode: VendorSkillsMode::Native,
             acp_mode: None,
+            acp_modes: BTreeMap::new(),
             disabled: false,
             builtin: true,
         },
@@ -192,6 +228,7 @@ pub fn builtin_vendors() -> BTreeMap<String, VendorSpec> {
             model_flag: Some("--model".into()),
             skills_mode: VendorSkillsMode::Instructions,
             acp_mode: None,
+            acp_modes: BTreeMap::new(),
             disabled: false,
             builtin: true,
         },
@@ -203,6 +240,7 @@ pub fn builtin_vendors() -> BTreeMap<String, VendorSpec> {
             model_flag: Some("--model".into()),
             skills_mode: VendorSkillsMode::Prompt,
             acp_mode: None,
+            acp_modes: BTreeMap::new(),
             disabled: false,
             builtin: true,
         },

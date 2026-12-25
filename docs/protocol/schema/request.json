@@ -1326,9 +1326,27 @@
               "const": "thread_create",
               "type": "string"
             },
+            "mode": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/PermissionMode"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Without it, the `acp_mode` of the vendor."
+            },
             "request_id": {
               "format": "uuid",
               "type": "string"
+            },
+            "role": {
+              "description": "A role of the configuration, whose ceiling limits the conversation.\nIt never changes. The role gives nothing else.",
+              "type": [
+                "string",
+                "null"
+              ]
             },
             "title": {
               "default": "",
@@ -1343,6 +1361,55 @@
             "workspace",
             "request_id",
             "cwd"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "description": "What the agent of the thread may do, and why.",
+          "properties": {
+            "method": {
+              "const": "thread_access",
+              "type": "string"
+            },
+            "thread": {
+              "format": "uuid",
+              "type": "string"
+            },
+            "vendor": {
+              "description": "Before the first message, the vendor that it would have.",
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
+          "required": [
+            "method",
+            "thread"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "description": "Choose the mode from the next turn on, also for the messages that wait.\nThe turn in progress keeps the one that it has.",
+          "properties": {
+            "method": {
+              "const": "thread_set_mode",
+              "type": "string"
+            },
+            "mode": {
+              "$ref": "#/$defs/PermissionMode"
+            },
+            "thread": {
+              "format": "uuid",
+              "type": "string"
+            }
+          },
+          "required": [
+            "method",
+            "thread",
+            "mode"
           ],
           "type": "object"
         },
@@ -1790,6 +1857,31 @@
             "answer"
           ],
           "type": "object"
+        }
+      ]
+    },
+    "PermissionMode": {
+      "description": "How much an agent can do without asking, from less to more. The agent\napplies it to its own tools. It does not isolate the file system.",
+      "oneOf": [
+        {
+          "const": "deny",
+          "description": "Read and plan only.",
+          "type": "string"
+        },
+        {
+          "const": "ask",
+          "description": "Ask before each action.",
+          "type": "string"
+        },
+        {
+          "const": "edit",
+          "description": "Edit files, and ask before the rest.",
+          "type": "string"
+        },
+        {
+          "const": "full",
+          "description": "Everything without asking.",
+          "type": "string"
         }
       ]
     },

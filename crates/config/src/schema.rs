@@ -66,6 +66,8 @@ pub struct Mesh {
 pub struct Threads {
     /// What all of them can take on disk, 1..=1_048_576 MiB.
     pub quota_mib: u32,
+    /// The most that any of them can do, whatever its role and its mode.
+    pub permission_ceiling: PermissionCeiling,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -461,6 +463,7 @@ pub(crate) mod raw {
     #[serde(deny_unknown_fields)]
     pub struct RawThreads {
         pub quota_mib: Option<u32>,
+        pub permission_ceiling: Option<String>,
     }
 
     #[derive(Deserialize, Default)]
@@ -571,6 +574,7 @@ pub(crate) mod raw {
         pub model_flag: Option<String>,
         pub skills_mode: Option<String>,
         pub acp_mode: Option<String>,
+        pub acp_modes: Option<BTreeMap<String, String>>,
         pub disabled: Option<bool>,
     }
 
@@ -658,7 +662,10 @@ impl Default for Config {
             machines: BTreeMap::new(),
             patterns: builtin_patterns(),
             mesh: Mesh::default(),
-            threads: Threads { quota_mib: 256 },
+            threads: Threads {
+                quota_mib: 256,
+                permission_ceiling: PermissionCeiling::Full,
+            },
             plugins: BTreeMap::new(),
         }
     }
@@ -695,6 +702,7 @@ max_concurrent = 32
 # Conversations with agents. User file only.
 # [threads]
 # quota_mib = 256
+# permission_ceiling = "full"  # the most that any conversation can do: deny, ask, edit or full
 
 [terminal]
 scrollback_lines = 10000
@@ -835,6 +843,14 @@ impl PartialKeymap {
     }
 }
 
+fn parse_ceiling(level: &str) -> Result<PermissionCeiling, String> {
+    PermissionCeiling::parse_str(level).ok_or_else(|| {
+        format!(
+            "unknown permission_ceiling {level:?}; expected \"deny\", \"ask\", \"edit\" or \"full\""
+        )
+    })
+}
+
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub(crate) struct PartialVendor {
     pub command: Option<String>,
@@ -843,6 +859,7 @@ pub(crate) struct PartialVendor {
     pub model_flag: Option<String>,
     pub skills_mode: Option<VendorSkillsMode>,
     pub acp_mode: Option<String>,
+    pub acp_modes: Option<BTreeMap<PermissionCeiling, String>>,
     pub disabled: Option<bool>,
 }
 
@@ -897,6 +914,7 @@ pub(crate) struct Partial {
     pub patterns: BTreeMap<String, PatternSpec>,
     pub mesh: PartialMesh,
     pub threads_quota_mib: Option<u32>,
+    pub threads_ceiling: Option<PermissionCeiling>,
     pub plugins: BTreeMap<String, bool>,
 }
 
@@ -1012,6 +1030,11 @@ impl Partial {
                 format!("{v} is out of range 1..={MAX_THREADS_QUOTA_MIB}"),
             ));
         }
+        let threads_ceiling = root.threads.permission_ceiling.as_deref();
+        let threads_ceiling = threads_ceiling
+            .map(parse_ceiling)
+            .transpose()
+            .map_err(|why| err(Some("threads.permission_ceiling"), why))?;
         if let Some(v) = root.terminal.scrollback_lines
             && v > MAX_SCROLLBACK_LINES
         {
@@ -1158,13 +1181,27 @@ impl Partial {
                     "command must be a non-empty string with no NUL bytes".into(),
                 ));
             }
-            if let Some(mode) = &rv.acp_mode
-                && (mode.is_empty() || mode.len() > 128 || mode.chars().any(char::is_control))
-            {
+            let unnamed = |mode: &String| {
+                mode.is_empty() || mode.len() > 128 || mode.chars().any(char::is_control)
+            };
+            if rv.acp_mode.as_ref().is_some_and(unnamed) {
                 return Err(err(
                     Some(&format!("vendors.{name}.acp_mode")),
                     "acp_mode must name a permission mode of the agent".into(),
                 ));
+            }
+            let mut acp_modes = rv.acp_modes.as_ref().map(|_| BTreeMap::new());
+            for (level, mode) in rv.acp_modes.into_iter().flatten() {
+                let bad = |why: String| err(Some(&format!("vendors.{name}.acp_modes")), why);
+                let level = parse_ceiling(&level).map_err(&bad)?;
+                if unnamed(&mode) {
+                    return Err(bad("each level must name a mode of the agent".into()));
+                }
+                let modes = acp_modes.get_or_insert_default();
+                if modes.values().any(|m| *m == mode) {
+                    return Err(bad(format!("{mode:?} cannot be the mode of two levels")));
+                }
+                modes.insert(level, mode);
             }
             let skills_mode = match rv.skills_mode {
                 None => None,
@@ -1186,6 +1223,7 @@ impl Partial {
                     model_flag: rv.model_flag,
                     skills_mode,
                     acp_mode: rv.acp_mode,
+                    acp_modes,
                     disabled: rv.disabled,
                 },
             );
@@ -1205,17 +1243,11 @@ impl Partial {
                     )
                 })?),
             };
-            let permission_ceiling = match rr.permission_ceiling {
-                None => None,
-                Some(ref s) => Some(PermissionCeiling::parse_str(s).ok_or_else(|| {
-                    err(
-                        Some(&format!("roles.{name}.permission_ceiling")),
-                        format!(
-                            "unknown permission_ceiling {s:?}; expected \"deny\", \"ask\", \"edit\" or \"full\""
-                        ),
-                    )
-                })?),
-            };
+            let permission_ceiling = rr.permission_ceiling.as_deref();
+            let permission_ceiling = permission_ceiling
+                .map(parse_ceiling)
+                .transpose()
+                .map_err(|why| err(Some(&format!("roles.{name}.permission_ceiling")), why))?;
             roles.insert(
                 name,
                 PartialRole {
@@ -1409,6 +1441,7 @@ impl Partial {
             patterns,
             mesh,
             threads_quota_mib: root.threads.quota_mib,
+            threads_ceiling,
             plugins: BTreeMap::new(),
         })
     }
@@ -1566,6 +1599,9 @@ impl Partial {
             if v.acp_mode.is_some() {
                 entry.acp_mode = v.acp_mode;
             }
+            if v.acp_modes.is_some() {
+                entry.acp_modes = v.acp_modes;
+            }
             if v.disabled.is_some() {
                 entry.disabled = v.disabled;
             }
@@ -1639,6 +1675,9 @@ impl Partial {
         if other.threads_quota_mib.is_some() {
             self.threads_quota_mib = other.threads_quota_mib;
         }
+        if other.threads_ceiling.is_some() {
+            self.threads_ceiling = other.threads_ceiling;
+        }
         self
     }
 
@@ -1664,6 +1703,9 @@ impl Partial {
                 if pv.acp_mode.is_some() {
                     existing.acp_mode = pv.acp_mode;
                 }
+                if let Some(modes) = pv.acp_modes {
+                    existing.acp_modes = modes;
+                }
                 if let Some(dis) = pv.disabled {
                     existing.disabled = dis;
                 }
@@ -1678,6 +1720,7 @@ impl Partial {
                         model_flag: pv.model_flag,
                         skills_mode: pv.skills_mode.unwrap_or_default(),
                         acp_mode: pv.acp_mode,
+                        acp_modes: pv.acp_modes.unwrap_or_default(),
                         disabled: pv.disabled.unwrap_or(false),
                         builtin: false,
                     },
@@ -1845,6 +1888,9 @@ impl Partial {
             },
             threads: Threads {
                 quota_mib: self.threads_quota_mib.unwrap_or(base.threads.quota_mib),
+                permission_ceiling: self
+                    .threads_ceiling
+                    .unwrap_or(base.threads.permission_ceiling),
             },
             plugins: base.plugins,
         }

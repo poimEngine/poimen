@@ -205,6 +205,8 @@ fn operation(runtime: &Path, command: &str, args: &[String]) -> Result<Operation
                 request_id: args.request()?,
                 title: args.get("--title").unwrap_or_default().into(),
                 cwd: GitPath::new(cwd.as_os_str().as_bytes()),
+                role: None,
+                mode: None,
             }
         }
         ("list", workspace @ ([] | [_])) => Operation::ThreadList {

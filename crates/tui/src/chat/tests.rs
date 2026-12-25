@@ -29,6 +29,8 @@ fn info(thread: Uuid) -> ThreadInfo {
         agent: true,
         steering: false,
         requests: 0,
+        role: None,
+        mode: None,
     }
 }
 fn press(chat: &mut Chat, keys: &str) {

@@ -28,7 +28,7 @@ mod files;
 mod pulls;
 mod threads;
 use crate::git::Asked;
-pub(super) use threads::{threads_quota, user_config};
+pub(super) use threads::{level, limits, threads_quota};
 
 type Key = (String, String, Uuid);
 #[derive(Default)]
@@ -1148,7 +1148,23 @@ impl Session<'_> {
                 request_id,
                 title,
                 cwd,
-            } => self.thread_create(deadline, &workspace, request_id, &title, &cwd),
+                role,
+                mode,
+            } => self.thread_create(
+                deadline,
+                &workspace,
+                request_id,
+                &title,
+                &cwd,
+                role.as_deref(),
+                mode,
+            ),
+            Operation::ThreadAccess { thread, vendor } => {
+                self.thread_access(thread, vendor.as_deref())
+            }
+            Operation::ThreadSetMode { thread, mode } => {
+                self.thread_set_mode(deadline, thread, mode)
+            }
             Operation::ThreadGet { thread } => self.thread_get(thread),
             Operation::ThreadList { workspace, before } => {
                 self.thread_list(workspace.as_deref(), before)
@@ -1270,6 +1286,14 @@ fn reason(code: &str) -> &str {
         "vendor_required" => "the first message of a conversation has to name its vendor",
         "unknown_vendor" => "no enabled vendor with this name in your configuration",
         "not_structured" => "this vendor has no `acp_mode`, so it only runs in a terminal",
+        "unknown_role" => "no role with this name in your configuration or in the project",
+        "mode_above_ceiling" => "this machine or the role of the conversation does not allow it",
+        "mode_unavailable" => {
+            "this agent does not have the permission mode that applies, so nothing was sent"
+        }
+        "mode_unclassified" => {
+            "with a ceiling, the `acp_mode` of the vendor also has to be in its `acp_modes`"
+        }
         "steering_unsupported" => "this agent takes no corrections, so nothing was sent or queued",
         "not_ready" => "the agent is still starting, so nothing was sent or queued",
         "invalid_option" => "the agent did not offer this option",

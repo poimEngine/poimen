@@ -44,6 +44,81 @@ pub struct ThreadInfo {
     /// Requests of the agent that wait for an answer.
     #[serde(default)]
     pub requests: u32,
+    /// The role that limits it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub role: Option<String>,
+    /// The mode that the user chose. `thread_access` tells the one that applies.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mode: Option<PermissionMode>,
+}
+
+/// How much an agent can do without asking, from less to more. The agent
+/// applies it to its own tools. It does not isolate the file system.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum PermissionMode {
+    /// Read and plan only.
+    Deny,
+    /// Ask before each action.
+    Ask,
+    /// Edit files, and ask before the rest.
+    Edit,
+    /// Everything without asking.
+    Full,
+}
+
+impl PermissionMode {
+    pub const ALL: [Self; 4] = [Self::Deny, Self::Ask, Self::Edit, Self::Full];
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Deny => "deny",
+            Self::Ask => "ask",
+            Self::Edit => "edit",
+            Self::Full => "full",
+        }
+    }
+
+    pub fn parse(text: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|m| m.as_str() == text)
+    }
+}
+
+/// What the agent of a thread may do from its next turn on.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct ThreadAccess {
+    pub thread: Uuid,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vendor: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub role: Option<String>,
+    /// The mode that the user chose.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub chosen: Option<PermissionMode>,
+    /// No mode goes over it.
+    pub ceiling: PermissionMode,
+    /// Who sets the ceiling: `machine`, `role`, or `none` if it is `full`.
+    pub limited_by: String,
+    /// The modes that the vendor has under the ceiling.
+    pub available: Vec<PermissionMode>,
+    /// The mode of the next turn. Without it, and without a `problem`, nobody
+    /// said how much `native` allows.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mode: Option<PermissionMode>,
+    /// The same one as the agent calls it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub native: Option<String>,
+    /// Why no message can be sent now, as an error code.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub problem: Option<String>,
+    /// The mode of the open agent, as it calls it. It keeps it until the turn
+    /// in progress ends.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub current: Option<String>,
+    /// When a change applies. It is always `next_turn`.
+    pub applies: String,
 }
 
 /// Longest message, as JSON.

@@ -521,10 +521,26 @@ fn examples() -> Vec<(Operation, Reply)> {
                 request_id: uid(20),
                 title: "Fix the parser".into(),
                 cwd: git::GitPath::new(b"/work/project"),
+                role: Some("reviewer".into()),
+                mode: Some(threads::PermissionMode::Ask),
             },
             Reply::Thread {
                 thread: thread("Fix the parser", 0),
             },
+        ),
+        (
+            Operation::ThreadAccess {
+                thread: uid(20),
+                vendor: None,
+            },
+            access(threads::PermissionMode::Ask),
+        ),
+        (
+            Operation::ThreadSetMode {
+                thread: uid(20),
+                mode: threads::PermissionMode::Deny,
+            },
+            access(threads::PermissionMode::Deny),
         ),
         (
             Operation::ThreadGet { thread: uid(20) },
@@ -705,6 +721,28 @@ fn thread(title: &str, last: u64) -> threads::ThreadInfo {
         agent: true,
         steering: true,
         requests: 0,
+        role: Some("reviewer".into()),
+        mode: Some(threads::PermissionMode::Ask),
+    }
+}
+
+fn access(mode: threads::PermissionMode) -> Reply {
+    use threads::PermissionMode::{Ask, Deny};
+    Reply::ThreadAccess {
+        access: Box::new(threads::ThreadAccess {
+            thread: uid(20),
+            vendor: Some("claude-acp".into()),
+            role: Some("reviewer".into()),
+            chosen: Some(mode),
+            ceiling: Ask,
+            limited_by: "role".into(),
+            available: vec![Deny, Ask],
+            mode: Some(mode),
+            native: Some(if mode == Deny { "plan" } else { "default" }.into()),
+            problem: None,
+            current: Some("default".into()),
+            applies: "next_turn".into(),
+        }),
     }
 }
 

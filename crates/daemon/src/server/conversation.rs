@@ -1,8 +1,10 @@
 //! Turns of a conversation: one agent process on pipes for each thread that is
 //! in use. What the agent says is saved before it is confirmed or answered.
+use super::control::{level, limits};
 use super::{Shared, capacity, handle_stop, lock, start_reserved};
 use crate::ThreadError;
 use crate::agent_channel::{AgentChannel, Received};
+use crate::store::ThreadRecord;
 use crate::transport::session_dir;
 use poimen_domain::session::SessionId;
 use poimen_domain::thread::{AgentEvent, STEER_ITEM};
@@ -96,16 +98,58 @@ fn owner(shared: &Shared) -> MachineId {
     lock(&shared.registry).topology.machine().clone()
 }
 
-/// Only the user's own files decide what runs.
-fn agent(shared: &Shared, vendor: &str) -> Result<Agent, &'static str> {
-    let config = super::control::user_config(shared.cfg.owner_uid).ok_or("invalid_config")?;
-    let vendor = config.vendors.get(vendor).filter(|v| !v.disabled);
+/// Only the user's own files decide what runs. The mode is the one that the
+/// machine, the role and the conversation allow now.
+fn agent(shared: &Shared, thread: &ThreadRecord, vendor: &str) -> Result<Agent, &'static str> {
+    let limits = limits(shared.cfg.owner_uid, thread.role.as_deref(), &thread.cwd)?;
+    let vendor = limits.config.vendors.get(vendor).filter(|v| !v.disabled);
     let vendor = vendor.ok_or("unknown_vendor")?;
+    let (_, mode) = vendor.mode(thread.mode.map(level), limits.ceiling)?;
     Ok(Agent {
         program: vendor.command.clone(),
         args: vendor.args.clone(),
-        mode: vendor.acp_mode.clone().ok_or("not_structured")?,
+        mode: mode.into(),
     })
+}
+
+fn about_mode(code: &str) -> bool {
+    matches!(
+        code,
+        "unknown_role" | "mode_unavailable" | "mode_unclassified"
+    )
+}
+
+/// Whether the next message of the thread has a mode to run in.
+pub(super) fn allowed(shared: &Shared, thread: &ThreadRecord) -> Result<(), &'static str> {
+    let vendor = thread.vendor.as_deref().unwrap_or_default();
+    match agent(shared, thread, vendor) {
+        Err(code) if about_mode(code) => Err(code),
+        _ => Ok(()),
+    }
+}
+
+/// Give an open agent the mode of the turn that is about to start. It is saved
+/// before that turn, so a new daemon never sends its message in another mode.
+fn fit(shared: &Shared, live: &Live, thread: Uuid, mode: &str) -> Result<(), &'static str> {
+    let Some(talk) = live.get(&thread) else {
+        return Ok(());
+    };
+    let mut talk = lock(talk);
+    // Those belong to a turn that has already started.
+    if talk.closing || talk.message.is_some() || talk.acp.in_turn() {
+        return Ok(());
+    }
+    let mut acp = talk.acp.clone();
+    let line = acp.set_mode(mode).map_err(|_| "mode_unavailable")?;
+    let state = talk.connection(&acp, line.as_slice());
+    lock(&shared.store)
+        .save_connection(thread, state.as_deref())
+        .map_err(|e| e.code())?;
+    talk.acp = acp;
+    talk.lines.extend(line);
+    // Without a process its reader ends the turn.
+    let _ = talk.flush();
+    Ok(())
 }
 
 /// Whether a turn could start now. The agent that is being stopped has to be
@@ -136,18 +180,27 @@ pub(super) fn send(
 ) -> Result<SentMessage, &'static str> {
     check_text(text)?;
     let owner = owner(shared);
-    let chosen = {
+    let record = {
         let store = lock(&shared.store);
         let old = store.sent_message(thread, request, text);
         if let Some(old) = old.map_err(|e| e.code())? {
             return Ok(old);
         }
-        store.thread(thread).map_err(|e| e.code())?.vendor
+        store.thread(thread).map_err(|e| e.code())?
     };
-    let name = vendor.or(chosen.as_deref()).ok_or("vendor_required")?;
-    let agent = agent(shared, name)?;
+    let chosen = record.vendor.as_deref();
+    let name = vendor.or(chosen).ok_or("vendor_required")?;
+    if chosen.is_some_and(|old| old != name) {
+        return Err("conflict");
+    }
     let live = lock(&shared.conversations);
+    // Read with that lock: a change of mode that was answered applies here.
+    let record = lock(&shared.store).thread(thread).map_err(|e| e.code())?;
+    let agent = agent(shared, &record, name)?;
     let free = free(shared, &live, thread)?;
+    if free {
+        fit(shared, &live, thread, &agent.mode)?;
+    }
     let (sent, started) = lock(&shared.store)
         .send_to_thread(
             &owner,
@@ -173,13 +226,29 @@ pub(super) fn next(shared: &Arc<Shared>, thread: Uuid) {
         return;
     }
     let owner = owner(shared);
-    let mut store = lock(&shared.store);
+    let record = match lock(&shared.store).thread(thread) {
+        Ok(record) if record.queued > 0 && !record.paused => record,
+        _ => return,
+    };
+    let agent = agent(
+        shared,
+        &record,
+        record.vendor.as_deref().unwrap_or_default(),
+    );
+    let ready = match &agent {
+        Ok(agent) => fit(shared, &live, thread, &agent.mode),
+        // Nothing goes to an agent whose limits are not known.
+        Err(code) if about_mode(code) || live.contains_key(&thread) => Err(*code),
+        Err(_) => Ok(()),
+    };
+    if let Err(code) = ready {
+        let _ = lock(&shared.store).pause_queue(&owner, thread, code);
+        shared.control.signal();
+        return;
+    }
     // If it fails, the message stays in the queue.
-    let text = store.next_message(&owner, thread, shared.threads_quota);
-    let vendor = store.thread(thread).ok().and_then(|t| t.vendor);
-    drop(store);
+    let text = lock(&shared.store).next_message(&owner, thread, shared.threads_quota);
     if let Ok(Some(text)) = text {
-        let agent = agent(shared, &vendor.unwrap_or_default());
         run(shared, live, thread, text, agent);
     }
     shared.control.signal();
@@ -369,6 +438,13 @@ pub(super) fn answer(
 pub(super) fn steering(shared: &Shared, thread: Uuid) -> Option<bool> {
     let live = lock(&shared.conversations);
     live.get(&thread).map(|t| lock(t).acp.steering())
+}
+
+/// The mode that the open agent confirmed, as it calls it.
+pub(super) fn mode(shared: &Shared, thread: Uuid) -> Option<String> {
+    let live = lock(&shared.conversations);
+    let talk = lock(live.get(&thread)?);
+    talk.acp.mode().map(str::to_owned)
 }
 
 /// Stop the agent of a thread. It is gone when the thread has no `agent`.

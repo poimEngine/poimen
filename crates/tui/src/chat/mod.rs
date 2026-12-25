@@ -76,6 +76,8 @@ impl Order {
                 request_id: id,
                 title: String::new(),
                 cwd,
+                role: None,
+                mode: None,
             },
             Self::Send {
                 thread,

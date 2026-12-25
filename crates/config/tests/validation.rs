@@ -96,3 +96,53 @@ fn a_vendor_that_speaks_acp_names_its_permission_mode() {
         );
     }
 }
+
+#[test]
+fn a_conversation_gets_the_lowest_level_and_never_one_that_the_agent_lacks() {
+    use poimen_config::PermissionCeiling::{Ask, Deny, Edit, Full};
+    let read = |text: &str| Config::parse(&format!("schema_version=1\n{text}"), "user");
+    let config = read(
+        "[threads]\npermission_ceiling='edit'\n[roles.reader]\npermission_ceiling='full'\nread_only_default=true\n\
+         [vendors.all]\nacp_mode='b'\nacp_modes={deny='a',ask='b',edit='c',full='d'}\n\
+         [vendors.some]\nacp_mode='b'\nacp_modes={ask='b',full='d'}\n\
+         [vendors.plain]\nacp_mode='b'",
+    )
+    .unwrap();
+    assert_eq!(config.threads.permission_ceiling, Edit);
+    assert_eq!(read("").unwrap().threads.permission_ceiling, Full);
+    assert_eq!(config.roles["reader"].ceiling(), Deny);
+    assert_eq!(config.roles["coder"].ceiling(), Edit);
+    let [all, some, plain] = ["all", "some", "plain"].map(|v| &config.vendors[v]);
+    let names = [(Deny, "a"), (Ask, "b"), (Edit, "c"), (Full, "d")];
+    for (ceiling, _) in names {
+        for (chosen, _) in names {
+            let (level, name) = names[(chosen as usize).min(ceiling as usize)];
+            assert_eq!(all.mode(Some(chosen), ceiling), Ok((Some(level), name)));
+            let some = some.mode(Some(chosen), ceiling);
+            match level {
+                Ask | Full => assert_eq!(some, Ok((Some(level), name))),
+                _ => assert_eq!(some, Err("mode_unavailable")),
+            }
+        }
+    }
+    // Without a choice it is `acp_mode`, lowered like any other.
+    assert_eq!(all.mode(None, Full), Ok((Some(Ask), "b")));
+    assert_eq!(all.mode(None, Deny), Ok((Some(Deny), "a")));
+    assert_eq!(plain.mode(None, Full), Ok((None, "b")));
+    assert_eq!(plain.mode(None, Edit), Err("mode_unclassified"));
+    assert_eq!(plain.mode(Some(Ask), Full), Err("mode_unavailable"));
+    assert_eq!(
+        config.vendors["claude"].mode(None, Full),
+        Err("not_structured")
+    );
+    for wrong in [
+        "[threads]\npermission_ceiling='all'",
+        "[vendors.x]\nacp_modes={all='a'}",
+        "[vendors.x]\nacp_modes={ask=''}",
+        "[vendors.x]\nacp_modes={ask='a',edit='a'}",
+    ] {
+        assert!(read(wrong).is_err(), "{wrong}");
+    }
+    let project = "schema_version=1\n[threads]\npermission_ceiling='deny'";
+    assert!(poimen_config::resolve(None, Some((project, "project"))).is_err());
+}
