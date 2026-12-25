@@ -215,6 +215,20 @@ fn events(
             };
             requests = page.requests;
         }
+        let mut queue = None;
+        if info.queued > 0 {
+            let waiting = Operation::ThreadQueue {
+                thread,
+                after: 0,
+                seen: None,
+                wait_ms: 0,
+            };
+            // ponytail: the first page. The commands list the rest of a longer queue.
+            queue = match client.call_until(waiting, soon())? {
+                Reply::ThreadQueue { queue } => Some(queue),
+                _ => return Err(ControlError::InvalidReply),
+            };
+        }
         let cut = place.is_none() && after > 0;
         after = page.events.last().map_or(after, |e| e.seq);
         *place = Some(after);
@@ -228,6 +242,7 @@ fn events(
             events: page.events,
             info: Box::new(info),
             requests,
+            queue,
         };
         if !tell(news) {
             return Ok(());

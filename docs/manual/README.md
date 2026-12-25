@@ -864,6 +864,7 @@ chmod 600 ~/.config/poimen/config.toml ~/.config/poimen/init.lua 2>/dev/null || 
 
 | Fecha | Issues / PRs | Cambios reflejados en este manual |
 |---|---|---|
+| 2026-12-25 | Issue #330 (cola y formularios en `:chat`) | La vista también gestiona la cola (`Q`), corrige un turno en curso (`Ctrl+T`) y responde a las preguntas del agente con un formulario. |
 | 2026-12-25 | Issue #330 (vista `:chat`) | La TUI muestra las conversaciones con agentes ACP: `C` en `NAV` o `:chat`. Se leen mensajes y herramientas, se escribe en varias líneas, se responde a los permisos y se detiene el turno, solo con el teclado. |
 | 2026-12-25 | Issue #330 (comandos `poimen thread`) | Conversar con un agente ACP desde la terminal: crear, listar, enviar, seguir, detener, corregir, gestionar la cola y responder permisos y preguntas, siempre en JSON. Guía nueva: `hilos.md`. |
 | 2026-12-25 | Issue #328 (reiniciar sin perder el turno) | Los agentes ACP y sus turnos continúan al reiniciar el daemon, también a mitad de una herramienta. Antes el turno fallaba y el agente se detenía. Si se pierde el agente, una respuesta que quizá no le llegó queda como `unconfirmed` y no se reenvía. La cola sigue en pausa hasta que la reanudes. |

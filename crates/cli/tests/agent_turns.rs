@@ -1779,3 +1779,57 @@ fn a_turn_is_stopped_from_the_terminal_and_the_message_stays() {
     tui.see("Not available: not_found");
     tui.pty.kill().unwrap();
 }
+
+#[test]
+fn the_queue_a_correction_and_a_form_from_the_terminal() {
+    let d = Daemon::start("tui-queue");
+    let id = d.thread();
+    d.send(id, "steer", "one");
+    d.says(id, "working");
+    let mut tui = Tui::open(&d, &["--ascii"]);
+    tui.see("[RW]");
+    tui.press("\u{1c}C");
+    tui.see("[working]");
+    tui.press("\ri");
+    tui.see("Ctrl-T correct now");
+    tui.press("left\u{14}");
+    tui.see("working<left>");
+    tui.see("You, during the turn");
+    tui.press("two\r");
+    tui.see("queue 1 |");
+    tui.press("three\r");
+    tui.see("queue 2 |");
+    tui.escape("i write");
+    tui.press("Q");
+    tui.see("> two");
+    tui.press("e!\r");
+    tui.see("Changed");
+    until("not changed", || d.waiting(id) == ["two!", "three"]);
+    tui.press("\u{3}");
+    tui.see("The queue is paused with 2 | Q to see it");
+    tui.press("Qjd");
+    tui.see("Remove this message for good?");
+    tui.press("y");
+    until("not removed", || d.waiting(id) == ["two!"]);
+    tui.see("> two!");
+    tui.press("r");
+    until("not resumed", || d.waiting(id).is_empty());
+    d.says(id, "working<left>working");
+    assert_eq!(d.text(id, ItemKind::UserMessage), "onelefttwo!");
+
+    let other = d.thread();
+    d.send(other, "question", "x");
+    tui.see("The queue is empty");
+    tui.escape("n new");
+    tui.see("[asks you]");
+    tui.press("k");
+    tui.see("> [asks you]");
+    tui.press("\r");
+    tui.see("! The agent asks: Which?");
+    tui.press("a");
+    tui.see("( ) Red");
+    tui.press("\t \tlight\t\r");
+    d.says(other, "{\"color\": \"blue\", \"other\": \"light\"}");
+    tui.see("| ready |");
+    tui.pty.kill().unwrap();
+}

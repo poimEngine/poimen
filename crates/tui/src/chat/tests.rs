@@ -89,6 +89,7 @@ fn news(chat: &mut Chat, turn: Uuid, changes: Vec<ThreadChange>, requests: Vec<T
         events: events(turn, changes),
         info: Box::new(info(thread)),
         requests,
+        queue: None,
     });
 }
 fn permission(thread: Uuid, detail: &str) -> ThreadRequest {
@@ -306,6 +307,7 @@ fn a_new_conversation_asks_who_answers() {
         events: vec![],
         info: Box::new(empty),
         requests: vec![],
+        queue: None,
     });
     press(&mut chat, "\r");
     let Order::Send { vendor, thread, .. } = orders.try_recv().unwrap() else {
@@ -369,4 +371,158 @@ fn a_tool_unfolds_and_the_oldest_text_is_forgotten() {
         items.iter().map(|i| i.text.len()).sum()
     };
     assert!(kept <= KEPT, "{kept}");
+}
+
+#[test]
+fn what_waits_is_changed_and_only_the_message_that_was_asked_is_removed() {
+    let (mut chat, orders) = chat();
+    let (thread, turn) = (Uuid::now_v7(), Uuid::now_v7());
+    chat.enter(thread, Mode::Read);
+    let message = |n: u64, text: &str| QueuedMessage {
+        message: Uuid::from_u128(n.into()),
+        place: n,
+        version: n * 10,
+        text: text.into(),
+    };
+    let wait = |chat: &mut Chat, messages: Vec<QueuedMessage>, paused| {
+        let mut info = info(thread);
+        info.steering = true;
+        info.queued = messages.len() as u32;
+        chat.apply(Update::Events {
+            cut: false,
+            events: events(turn, vec![ThreadChange::TurnStarted]),
+            info: Box::new(info),
+            requests: vec![],
+            queue: (!messages.is_empty()).then_some(ThreadQueue {
+                thread,
+                version: 5,
+                paused,
+                messages,
+                next: None,
+            }),
+        });
+    };
+    wait(&mut chat, vec![], false);
+    press(&mut chat, "Q");
+    assert_eq!(chat.note, "Nothing waits in the queue");
+    let all = vec![message(1, "one\u{1b}[2J"), message(2, "two\nlines")];
+    wait(&mut chat, all, true);
+    chat.note.clear();
+    assert!(screen(&mut chat).contains("The queue is paused with 2 | Q to see it"));
+    press(&mut chat, "Qr");
+    assert_eq!(
+        orders.try_recv().unwrap(),
+        Order::Resume { thread, version: 5 }
+    );
+    assert!(screen(&mut chat).contains("> one [2J"));
+    // The first one leaves between the question and the answer.
+    press(&mut chat, "d");
+    assert!(screen(&mut chat).contains("Remove this message for good?"));
+    wait(&mut chat, vec![message(2, "two\nlines")], false);
+    press(&mut chat, "y");
+    let first = Uuid::from_u128(1);
+    assert_eq!(
+        orders.try_recv().unwrap(),
+        Order::Remove {
+            thread,
+            message: first
+        }
+    );
+    press(&mut chat, "dny");
+    assert!(orders.try_recv().is_err());
+    // The draft is another text, and it stays.
+    press(&mut chat, "\u{1b}imine\u{1b}Qe!");
+    assert!(screen(&mut chat).contains("Changing a waiting message"));
+    chat.paste("?\n");
+    press(&mut chat, "\r");
+    let edit = orders.try_recv().unwrap();
+    let text = "two\nlines!?\n".to_owned();
+    let second = Uuid::from_u128(2);
+    let want = Order::Edit {
+        thread,
+        message: second,
+        version: 20,
+        text,
+    };
+    assert_eq!(edit, want);
+    // It was sent meanwhile, so the text is still there to use.
+    chat.answered(want, Err("conflict".into()));
+    assert!(screen(&mut chat).contains("lines!?") && chat.note.contains("Not changed"));
+    chat.answered(edit, Ok(()));
+    assert!(screen(&mut chat).contains("mine"));
+    // A correction is for the turn on the screen, and never a message.
+    press(&mut chat, "i");
+    assert!(screen(&mut chat).contains("Ctrl-T correct now"));
+    control(&mut chat, 't');
+    let steer = orders.try_recv().unwrap();
+    let Order::Steer { id, turn: to, .. } = &steer else {
+        panic!()
+    };
+    assert_eq!(*to, turn);
+    chat.answered(steer.clone(), Err("steering_unsupported".into()));
+    assert_eq!(chat.note, "This agent takes no corrections");
+    press(&mut chat, "\r");
+    let Order::Send { id: new, text, .. } = orders.try_recv().unwrap() else {
+        panic!()
+    };
+    assert!(new != *id && text == "mine");
+    chat.talk.as_mut().unwrap().sending = None;
+    chat.talk.as_mut().unwrap().info.as_mut().unwrap().phase = "idle".into();
+    press(&mut chat, "late");
+    control(&mut chat, 't');
+    assert!(orders.try_recv().is_err() && chat.note.contains("not working"));
+}
+
+#[test]
+fn a_question_is_answered_with_its_form() {
+    let (mut chat, orders) = chat();
+    let (thread, turn) = (Uuid::now_v7(), Uuid::now_v7());
+    chat.enter(thread, Mode::Read);
+    let colors: Vec<_> = (0..30)
+        .map(|n| serde_json::json!({"const": n.to_string()}))
+        .collect();
+    let mut asked = permission(thread, "");
+    asked.ask = Ask::Question {
+        message: "Which\u{1b}[2J?\n".repeat(30),
+        schema: serde_json::json!({"properties": {
+            "a": {"type": "string"}, "b": {"type": "string", "oneOf": colors},
+        }, "required": ["b"]}),
+    };
+    news(&mut chat, turn, vec![], vec![asked.clone()]);
+    press(&mut chat, "a");
+    let shown = screen(&mut chat);
+    assert!(
+        shown.contains("The agent has a question") && !shown.contains("> :"),
+        "{shown}"
+    );
+    // The cursor comes into sight when it moves, and the text stays reachable.
+    press(&mut chat, "hi");
+    assert!(screen(&mut chat).contains("> : hi_"));
+    chat.key(KeyEvent::new(KeyCode::PageUp, KeyModifiers::NONE));
+    assert!(screen(&mut chat).contains("Which [2J?"));
+    chat.paste(" you\nthere");
+    press(&mut chat, "\t");
+    screen(&mut chat);
+    // It stays while the user looks at something else.
+    press(&mut chat, "\u{1b}");
+    news(&mut chat, turn, vec![], vec![asked.clone()]);
+    press(&mut chat, &format!("a{}\r", "\t".repeat(30)));
+    assert!(chat.note.contains("b (required) is missing"));
+    chat.key(KeyEvent::new(KeyCode::Up, KeyModifiers::NONE));
+    press(&mut chat, " \r\r");
+    let Order::Answer {
+        answer, request, ..
+    } = orders.try_recv().unwrap()
+    else {
+        panic!()
+    };
+    let content = serde_json::json!({"a": "hiyou there", "b": "29"});
+    let content = content.as_object().unwrap().clone();
+    assert_eq!(
+        (request, answer),
+        (asked.request, RequestAnswer::Form { content })
+    );
+    // When it is over, its words are gone.
+    news(&mut chat, turn, vec![], vec![]);
+    assert!(chat.talk.as_ref().unwrap().form.is_none());
 }
