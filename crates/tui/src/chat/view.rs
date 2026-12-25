@@ -19,10 +19,12 @@ const HELP: &[&str] = &[
     "  a             see what the agent asks, and answer",
     "  j k PgUp PgDn move            g G     start and end",
     "  Enter         unfold or fold a tool, its result or a thought",
+    "  Q             the messages that wait: change, remove, go on",
     "  Esc           back to the conversations; the agent goes on",
     "Writing",
     "  Enter         send            Alt-Enter or Ctrl-J   new line",
     "  Ctrl-U        clear           Esc     read, and keep the message",
+    "  Ctrl-T        a correction for the turn that is going on",
     "Always",
     "  Ctrl-C        stop the agent's turn",
     "  Ctrl-\\        leave to the navigation",
@@ -146,9 +148,13 @@ pub(crate) fn draw(frame: &mut Frame<'_>, chat: &mut Chat, ascii: bool, accent: 
             frame.render_widget(Paragraph::new(lines).scroll((first, 0)), body);
         }
         Mode::Answer { .. } => card(frame, talk, body, strong),
+        Mode::Queue { at, .. } => queue(frame, talk, at, body, strong),
         Mode::Read | Mode::Write => {
-            let draft = chat.drafts.entry(talk.thread).or_default();
-            conversation(frame, talk, draft, body, ascii, strong);
+            let draft = match &talk.editing {
+                Some((_, draft)) => draft.clone(),
+                None => chat.drafts.entry(talk.thread).or_default().clone(),
+            };
+            conversation(frame, talk, &draft, body, ascii, strong);
         }
     }
 }
@@ -198,9 +204,26 @@ fn hint(chat: &Chat) -> String {
     let Some(talk) = &chat.talk else {
         return " j/k move | Enter open | n new | ? help | Esc close".into();
     };
+    let info = talk.info.as_ref();
+    let working = info.is_some_and(|i| i.phase != "idle");
+    let corrects = info.is_some_and(|i| i.steering);
     let text = match talk.mode {
         Mode::Read => "i write | j/k move | Enter unfold | Ctrl-C stop | ? help | Esc back",
+        Mode::Write if talk.editing.is_some() => {
+            "Changing a waiting message: Enter save | Alt-Enter new line | Esc leave it"
+        }
+        Mode::Write if working && corrects => {
+            "Enter queue | Ctrl-T correct now | Alt-Enter new line | Ctrl-C stop | Esc read"
+        }
+        Mode::Write if working => "Enter queue | Alt-Enter new line | Ctrl-C stop | Esc read",
         Mode::Write => "Enter send | Alt-Enter new line | Ctrl-C stop | Esc read",
+        Mode::Queue {
+            remove: Some(_), ..
+        } => "Remove this message for good? y yes | n no",
+        Mode::Queue { .. } => "j/k move | e change | d remove | r go on | Esc back",
+        Mode::Answer { .. } if talk.form.is_some() => {
+            "Tab/arrows move | Space mark | Enter next | PgUp/PgDn read | Esc not now"
+        }
         Mode::Vendor(_) => "j/k move | Enter choose | Esc later",
         Mode::Answer { choice: None, .. } => {
             "1-9 or Tab choose | x reject | j/k read | Esc not now"
@@ -269,6 +292,15 @@ fn conversation(
         let ask = format!("! The agent asks: {}", line(first.ask.title()));
         let room = columns.saturating_sub(end.len());
         notes.push(Line::from(fit(&ask, room) + &end).style(strong));
+    }
+    if let Some(queue) = talk.queue.as_ref().filter(|q| q.paused) {
+        let key = if writing { "Esc, then Q" } else { "Q" };
+        let waiting = talk
+            .info
+            .as_ref()
+            .map_or(queue.messages.len(), |i| i.queued as usize);
+        let text = format!("The queue is paused with {waiting} | {key} to see it and go on");
+        notes.push(Line::from(fit(&text, columns)).style(strong));
     }
     if let Some(text) = &talk.sending {
         notes.push(Line::from(fit(
@@ -354,6 +386,39 @@ fn transcript(talk: &mut Talk, columns: usize, height: usize, strong: Style) -> 
     out
 }
 
+/// The messages that wait. The selected one is whole.
+fn queue(frame: &mut Frame<'_>, talk: &Talk, at: usize, body: Rect, strong: Style) {
+    let Some(queue) = &talk.queue else { return };
+    let columns = body.width as usize;
+    let at = at.min(queue.messages.len().saturating_sub(1));
+    let state = if queue.paused {
+        "paused"
+    } else {
+        "after this turn"
+    };
+    let mut out = vec![Line::from(format!("Waiting, {state}")).style(strong)];
+    let mut start = 0;
+    for (n, message) in queue.messages.iter().enumerate() {
+        let text = clean(&message.text);
+        if n != at {
+            out.push(Line::from(format!("  {}", fit(&line(&text), columns - 2))));
+            continue;
+        }
+        start = out.len();
+        for (row, range) in rows(&text, columns - 2).into_iter().enumerate() {
+            let mark = if row == 0 { ">" } else { " " };
+            out.push(pick(format!("{mark} {}", &text[range]), true));
+        }
+    }
+    if queue.next.is_some() {
+        let text = format!("-- More: poimen thread queue list {} --", talk.thread);
+        out.push(Line::from(fit(&text, columns)));
+    }
+    let first = (start + 1).saturating_sub(body.height as usize / 2);
+    let shown: Vec<_> = out.into_iter().skip(first).collect();
+    frame.render_widget(Paragraph::new(shown), body);
+}
+
 /// A request with all its words, and what the user can answer.
 fn card(frame: &mut Frame<'_>, talk: &mut Talk, body: Rect, strong: Style) {
     let columns = body.width as usize;
@@ -415,6 +480,25 @@ fn card(frame: &mut Frame<'_>, talk: &mut Talk, body: Rect, strong: Style) {
             text.push(Line::default());
             text.extend(wrapped(&clean(message), plain));
             text.push(Line::default());
+            if let Some((_, form)) = talk.form.as_mut().filter(|(id, _)| id == request) {
+                let (all, cursor) = form.rows(columns);
+                let cursor = text.len() + cursor;
+                let bold = plain.add_modifier(Modifier::BOLD);
+                text.extend(
+                    all.into_iter().map(|(row, label)| {
+                        Line::from(row).style(if label { bold } else { plain })
+                    }),
+                );
+                text[cursor].style = plain.add_modifier(Modifier::REVERSED);
+                let height = body.height as usize;
+                if std::mem::take(&mut form.moved) {
+                    *top = (*top).clamp((cursor + 1).saturating_sub(height), cursor);
+                }
+                *top = (*top).min(text.len().saturating_sub(height));
+                let shown: Vec<_> = text.into_iter().skip(*top).collect();
+                frame.render_widget(Paragraph::new(shown), body);
+                return;
+            }
             let id = talk.thread;
             let how = format!("Answer it with: poimen thread answer {id} {request} --form JSON");
             text.extend(wrapped(&how, plain));

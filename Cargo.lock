@@ -2820,6 +2820,7 @@ dependencies = [
  "poimen-sdk",
  "poimen-vt",
  "ratatui",
+ "serde_json",
 ]
 
 [[package]]

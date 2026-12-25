@@ -1,14 +1,18 @@
 //! Conversations with an agent (`:chat`). The daemon owns them; this shows
 //! what the SDK reads and sends what the user decides.
+mod form;
 mod link;
 mod text;
 mod view;
 
 use crossterm::event::{Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseEventKind};
+use form::{Form, Step};
 use link::{Link, Watch};
 use poimen_domain::thread::{ChoiceKind, Ending, ItemKind, ThreadChange, ThreadEvent};
 use poimen_protocol::v2::git::GitPath;
-use poimen_protocol::v2::threads::{Ask, RequestAnswer, ThreadInfo, ThreadRequest};
+use poimen_protocol::v2::threads::{
+    Ask, QueuedMessage, RequestAnswer, ThreadInfo, ThreadQueue, ThreadRequest,
+};
 use poimen_sdk::control::{Operation, Uuid};
 use std::collections::BTreeMap;
 use std::os::unix::ffi::OsStrExt;
@@ -43,6 +47,26 @@ enum Order {
         thread: Uuid,
         turn: Uuid,
     },
+    Steer {
+        thread: Uuid,
+        turn: Uuid,
+        id: Uuid,
+        text: String,
+    },
+    Edit {
+        thread: Uuid,
+        message: Uuid,
+        version: u64,
+        text: String,
+    },
+    Remove {
+        thread: Uuid,
+        message: Uuid,
+    },
+    Resume {
+        thread: Uuid,
+        version: u64,
+    },
 }
 impl Order {
     fn operation(self) -> Operation {
@@ -76,6 +100,30 @@ impl Order {
                 answer,
             },
             Self::Stop { thread, turn } => Operation::ThreadInterrupt { thread, turn },
+            Self::Steer {
+                thread,
+                turn,
+                id,
+                text,
+            } => Operation::ThreadSteer {
+                thread,
+                turn,
+                request_id: id,
+                text,
+            },
+            Self::Edit {
+                thread,
+                message,
+                version,
+                text,
+            } => Operation::ThreadMessageEdit {
+                thread,
+                message,
+                version,
+                text,
+            },
+            Self::Remove { thread, message } => Operation::ThreadMessageRemove { thread, message },
+            Self::Resume { thread, version } => Operation::ThreadQueueResume { thread, version },
         }
     }
 }
@@ -88,6 +136,7 @@ enum Update {
         events: Vec<ThreadEvent>,
         info: Box<ThreadInfo>,
         requests: Vec<ThreadRequest>,
+        queue: Option<ThreadQueue>,
     },
     /// Whether the daemon took an order, or the code of its refusal.
     Answer(Order, Result<(), String>),
@@ -139,6 +188,11 @@ enum Mode {
         choice: Option<Choice>,
         top: usize,
     },
+    /// The messages that wait, and the one to remove if the user is sure.
+    Queue {
+        at: usize,
+        remove: Option<Uuid>,
+    },
 }
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Choice {
@@ -160,6 +214,11 @@ struct Talk {
     mode: Mode,
     /// The message that the daemon did not confirm yet.
     sending: Option<String>,
+    queue: Option<ThreadQueue>,
+    /// The waiting message that the user changes, instead of the draft.
+    editing: Option<(QueuedMessage, Draft)>,
+    /// What the user filled in of a question.
+    form: Option<(Uuid, Form)>,
     /// The width of the rows of the items.
     columns: usize,
 }
@@ -174,8 +233,9 @@ pub(crate) struct Chat {
     selected: Option<Uuid>,
     talk: Option<Talk>,
     drafts: BTreeMap<Uuid, Draft>,
-    /// The UID of a message that may have arrived, with its text.
-    unsure: BTreeMap<Uuid, (Uuid, String)>,
+    /// The UID of a message that may have arrived, its text, and whether it was
+    /// a correction.
+    unsure: BTreeMap<Uuid, (Uuid, String, bool)>,
     /// A conversation that is being created.
     creating: Option<Uuid>,
     note: String,
@@ -252,6 +312,9 @@ impl Chat {
             spot: None,
             mode,
             sending: None,
+            queue: None,
+            editing: None,
+            form: None,
             columns: 0,
         });
         self.link.watch(Watch::Thread(thread));
@@ -296,6 +359,7 @@ impl Chat {
                 events,
                 info,
                 requests,
+                queue,
             } => {
                 if let Some(talk) = &mut self.talk {
                     talk.read(cut, events);
@@ -307,6 +371,15 @@ impl Chat {
                     }
                     talk.info = Some(*info);
                     talk.requests = requests;
+                    talk.queue = queue;
+                    let asks = |id: &Uuid| talk.requests.iter().any(|r| r.request == *id);
+                    if !talk.form.as_ref().is_some_and(|(id, _)| asks(id)) {
+                        talk.form = None;
+                    }
+                    if talk.queue.is_none() && matches!(talk.mode, Mode::Queue { .. }) {
+                        talk.mode = Mode::Read;
+                        self.note = "The queue is empty".into();
+                    }
                 }
             }
             Update::Answer(order, result) => self.answered(order, result),
@@ -314,6 +387,7 @@ impl Chat {
     }
 
     fn answered(&mut self, order: Order, result: Result<(), String>) {
+        let correction = matches!(order, Order::Steer { .. });
         match (order, result) {
             (Order::Create { id, .. }, result) => {
                 if self.creating.take() != Some(id) || self.talk.is_some() {
@@ -330,6 +404,9 @@ impl Chat {
             (
                 Order::Send {
                     thread, id, text, ..
+                }
+                | Order::Steer {
+                    thread, id, text, ..
                 },
                 result,
             ) => {
@@ -343,13 +420,38 @@ impl Chat {
                 let draft = self.drafts.entry(thread).or_default();
                 draft.text.insert_str(0, &text);
                 draft.at += text.len();
-                self.unsure.insert(thread, (id, text));
-                self.note = format!("Not sent: {why}");
+                self.unsure.insert(thread, (id, text, correction));
+                self.note = match &*why {
+                    "steering_unsupported" => "This agent takes no corrections".into(),
+                    why => format!("Not sent: {why}"),
+                };
             }
             (Order::Answer { .. }, Ok(())) => self.note = "Answered".into(),
             (Order::Answer { .. }, Err(why)) => self.note = format!("Not answered: {why}"),
             (Order::Stop { .. }, Ok(())) => self.note = "The agent was told to stop".into(),
             (Order::Stop { .. }, Err(why)) => self.note = format!("Not stopped: {why}"),
+            (Order::Edit { message, .. }, result) => {
+                let talk = self.talk.as_mut();
+                let talk = talk.filter(|t| {
+                    t.editing
+                        .as_ref()
+                        .is_some_and(|(m, _)| m.message == message)
+                });
+                match (result, talk) {
+                    // The text stays where it is, for the user to decide.
+                    (Err(why), _) => self.note = format!("Not changed: {why}"),
+                    (Ok(()), Some(talk)) => {
+                        talk.editing = None;
+                        talk.mode = Mode::Read;
+                        self.note = "Changed".into();
+                    }
+                    (Ok(()), None) => {}
+                }
+            }
+            (Order::Remove { .. }, Ok(())) => self.note = "Removed".into(),
+            (Order::Remove { .. }, Err(why)) => self.note = format!("Not removed: {why}"),
+            (Order::Resume { .. }, Ok(())) => self.note = "The queue goes on".into(),
+            (Order::Resume { .. }, Err(why)) => self.note = format!("Still paused: {why}"),
         }
     }
 
@@ -370,10 +472,16 @@ impl Chat {
 
     /// Text from the clipboard. It never acts as keys.
     fn paste(&mut self, text: &str) {
-        match &self.talk {
-            Some(talk) if talk.mode == Mode::Write => {
-                self.drafts.entry(talk.thread).or_default().insert(text);
-            }
+        match &mut self.talk {
+            Some(talk) if talk.mode == Mode::Write => match &mut talk.editing {
+                Some((_, draft)) => draft.insert(text),
+                None => self.drafts.entry(talk.thread).or_default().insert(text),
+            },
+            Some(Talk {
+                mode: Mode::Answer { .. },
+                form: Some((_, form)),
+                ..
+            }) => form.paste(text),
             _ => self.note = "Press i before you paste a message".into(),
         }
     }
@@ -407,6 +515,7 @@ impl Chat {
             Mode::Write => self.write_key(key.code, key.modifiers),
             Mode::Vendor(_) => self.vendor_key(key.code),
             Mode::Answer { .. } => self.answer_key(key.code),
+            Mode::Queue { .. } => self.queue_key(key.code),
             Mode::Read if !control => self.read_key(key.code),
             Mode::Read => {}
         }
@@ -490,8 +599,23 @@ impl Chat {
             KeyCode::Esc | KeyCode::Char('q') => self.list(),
             KeyCode::Char('?') => self.help = true,
             KeyCode::Char('i') => talk.mode = Mode::Write,
+            KeyCode::Char('Q') if talk.queue.is_some() => {
+                talk.mode = Mode::Queue {
+                    at: 0,
+                    remove: None,
+                }
+            }
+            KeyCode::Char('Q') => self.note = "Nothing waits in the queue".into(),
             KeyCode::Char('a') => match talk.requests.first() {
                 Some(first) => {
+                    if let Ask::Question { schema, .. } = &first.ask
+                        && talk
+                            .form
+                            .as_ref()
+                            .is_none_or(|(id, _)| *id != first.request)
+                    {
+                        talk.form = Form::new(schema).map(|form| (first.request, form));
+                    }
                     talk.mode = Mode::Answer {
                         request: first.request,
                         choice: None,
@@ -525,15 +649,24 @@ impl Chat {
 
     fn write_key(&mut self, code: KeyCode, modifiers: KeyModifiers) {
         let Some(talk) = &mut self.talk else { return };
-        let draft = self.drafts.entry(talk.thread).or_default();
+        let editing = talk.editing.is_some();
+        let draft = match &mut talk.editing {
+            Some((_, draft)) => draft,
+            None => self.drafts.entry(talk.thread).or_default(),
+        };
         let most = self.size.0;
         let control = modifiers.contains(KeyModifiers::CONTROL);
         let alt = modifiers.contains(KeyModifiers::ALT);
         match code {
-            KeyCode::Esc => talk.mode = Mode::Read,
+            KeyCode::Esc => {
+                talk.editing = None;
+                talk.mode = Mode::Read;
+            }
+            KeyCode::Char('t') if control && !editing => self.send(true),
             KeyCode::Enter if alt || modifiers.contains(KeyModifiers::SHIFT) => draft.insert("\n"),
             KeyCode::Char('j') if control => draft.insert("\n"),
-            KeyCode::Enter => self.send(),
+            KeyCode::Enter if editing => self.change(),
+            KeyCode::Enter => self.send(false),
             KeyCode::Char('u') if control => *draft = Draft::default(),
             KeyCode::Char('a') if control => draft.go(most, 0, Some(0)),
             KeyCode::Char('e') if control => draft.go(most, 0, Some(usize::MAX)),
@@ -550,7 +683,60 @@ impl Chat {
         }
     }
 
-    fn send(&mut self) {
+    /// Replace the waiting message with what the user wrote.
+    fn change(&mut self) {
+        let Some(talk) = &self.talk else { return };
+        let Some((message, draft)) = &talk.editing else {
+            return;
+        };
+        if !draft.text.trim().is_empty() {
+            self.order(Order::Edit {
+                thread: talk.thread,
+                message: message.message,
+                version: message.version,
+                text: draft.text.clone(),
+            });
+        }
+    }
+
+    fn queue_key(&mut self, code: KeyCode) {
+        let Some(talk) = &mut self.talk else { return };
+        let (Mode::Queue { at, remove }, Some(queue)) = (&mut talk.mode, &talk.queue) else {
+            return;
+        };
+        let last = queue.messages.len().saturating_sub(1);
+        *at = (*at).min(last);
+        let message = queue.messages.get(*at);
+        let sure = remove.take();
+        match (code, message) {
+            // The list may have changed since it was asked.
+            (KeyCode::Char('y'), _) if let Some(message) = sure => {
+                let thread = talk.thread;
+                self.order(Order::Remove { thread, message });
+            }
+            // Any other key says no.
+            _ if sure.is_some() => {}
+            (KeyCode::Esc | KeyCode::Char('q'), _) => talk.mode = Mode::Read,
+            (KeyCode::Char('j') | KeyCode::Down, _) => *at = (*at + 1).min(last),
+            (KeyCode::Char('k') | KeyCode::Up, _) => *at = at.saturating_sub(1),
+            (KeyCode::Char('d'), Some(message)) => *remove = Some(message.message),
+            (KeyCode::Char('e'), Some(message)) => {
+                let mut draft = Draft::default();
+                draft.insert(&message.text);
+                talk.editing = Some((message.clone(), draft));
+                talk.mode = Mode::Write;
+            }
+            (KeyCode::Char('r'), _) if queue.paused => {
+                let (thread, version) = (talk.thread, queue.version);
+                self.order(Order::Resume { thread, version });
+            }
+            (KeyCode::Char('r'), _) => self.note = "The queue is not paused".into(),
+            _ => {}
+        }
+    }
+
+    /// Send the draft, or give it to the turn that is going on.
+    fn send(&mut self, correction: bool) {
         let Some(talk) = &mut self.talk else { return };
         let draft = self.drafts.entry(talk.thread).or_default();
         if draft.text.trim().is_empty() {
@@ -564,6 +750,11 @@ impl Chat {
             self.note = "Wait until the message before arrives".into();
             return;
         }
+        let turn = talk.turn.filter(|_| info.phase != "idle");
+        if correction && turn.is_none() {
+            self.note = "The agent is not working".into();
+            return;
+        }
         if info.vendor.is_none() && talk.vendor.is_none() {
             self.choose_vendor();
             if self.talk.as_ref().is_none_or(|t| t.vendor.is_none()) {
@@ -575,16 +766,25 @@ impl Chat {
         let text = std::mem::take(self.drafts.entry(talk.thread).or_default()).text;
         // The same text again is the same message, if it arrived after all.
         let id = match self.unsure.remove(&talk.thread) {
-            Some((id, before)) if before == text => id,
+            Some((id, before, same)) if before == text && same == correction => id,
             _ => Uuid::now_v7(),
         };
         talk.sending = Some(text.clone());
         talk.spot = None;
-        let order = Order::Send {
-            thread: talk.thread,
-            id,
-            vendor: vendor.or(talk.vendor.clone()),
-            text,
+        let thread = talk.thread;
+        let order = match turn.filter(|_| correction) {
+            Some(turn) => Order::Steer {
+                thread,
+                turn,
+                id,
+                text,
+            },
+            None => Order::Send {
+                thread,
+                id,
+                vendor: vendor.or(talk.vendor.clone()),
+                text,
+            },
         };
         self.order(order);
     }
@@ -615,6 +815,30 @@ impl Chat {
         let Some(asked) = talk.requests.iter().find(|r| r.request == *request) else {
             return;
         };
+        if let Some((_, form)) = talk.form.as_mut().filter(|(id, _)| id == request)
+            && !matches!(code, KeyCode::Esc | KeyCode::PageDown | KeyCode::PageUp)
+        {
+            let answer = match form.key(code) {
+                Step::Stay => return,
+                Step::Reject => RequestAnswer::Reject,
+                Step::Send => match form.content() {
+                    Ok(content) => RequestAnswer::Form { content },
+                    Err(why) => {
+                        self.note = why;
+                        return;
+                    }
+                },
+            };
+            let order = Order::Answer {
+                thread: talk.thread,
+                request: *request,
+                id: Uuid::now_v7(),
+                answer,
+            };
+            talk.mode = Mode::Read;
+            self.order(order);
+            return;
+        }
         let options = match &asked.ask {
             Ask::Permission { options, .. } => &options[..],
             Ask::Question { .. } => &[],
