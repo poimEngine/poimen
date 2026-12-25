@@ -239,6 +239,7 @@ const HELP_ROWS: &[&str] = &[
     "  :plugins       Local Lua plugins: e approve | r reload | d stop",
     "  Space p        Multi-Role Patterns (:patterns / :pattern run <name> [task])",
     "  :work [workspace] | :work submit FILE REV GOAL  Follow runs and answer",
+    "  C / :chat [workspace]   Talk with an agent and answer what it asks (? there for its keys)",
     "  :catalog list | show KIND NAME | import | copy | assign | export",
     "Command Palette (:):",
     "  :spawn <role> | :role new | :skill new | :diff | :commit <msg> | :tasks",
@@ -352,7 +353,7 @@ impl ViewState {
         )
     }
 
-    fn effective_ascii(&self) -> bool {
+    pub(crate) fn effective_ascii(&self) -> bool {
         self.ascii_only || self.tui.ascii_only
     }
 }
@@ -366,6 +367,10 @@ struct Palette {
     border_inactive: Color,
     selection_bg: Color,
     selection_fg: Color,
+}
+
+pub(crate) fn accent(state: &ViewState) -> Color {
+    resolve_palette(&state.theme).accent_nav
 }
 
 fn resolve_palette(theme: &ThemeConfig) -> Palette {

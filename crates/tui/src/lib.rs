@@ -2,6 +2,7 @@
 
 pub mod activity;
 mod backend;
+mod chat;
 pub mod commands;
 pub mod focus;
 pub mod git_changes;

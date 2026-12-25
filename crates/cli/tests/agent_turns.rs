@@ -14,6 +14,9 @@ use std::process::{Child, Command, Output, Stdio};
 use std::time::{Duration, Instant};
 use std::{fs, thread};
 
+mod support;
+use support::{MiniVtScreen, wait_screen_contains};
+
 const BIN: &str = env!("CARGO_BIN_EXE_poimen");
 const AGENT: &str = concat!(
     env!("CARGO_MANIFEST_DIR"),
@@ -1611,4 +1614,168 @@ fn a_command_that_is_not_right_does_nothing() {
         assert!(serde_json::from_str::<Value>(&error).is_ok(), "{error}");
     }
     assert_eq!(d.info(id.parse().unwrap()).last, 0);
+}
+
+/// `poimen tui` in a terminal of 80x24 with nothing but a keyboard.
+struct Tui {
+    pty: poimen_holder::pty::Pty,
+    input: poimen_holder::pty::Input,
+    output: std::sync::mpsc::Receiver<Vec<u8>>,
+    screen: MiniVtScreen,
+}
+impl Tui {
+    fn open(d: &Daemon, flags: &[&str]) -> Self {
+        let root = d.root.display();
+        let mut args = vec!["-i".into(), format!("HOME={root}"), "SHELL=/bin/sh".into()];
+        args.extend(["PATH=/usr/bin:/bin".into(), "TERM=xterm-256color".into()]);
+        args.extend([BIN.into(), "--runtime-dir".into(), format!("{root}/run")]);
+        args.push("tui".into());
+        args.extend(flags.iter().map(|f| f.to_string()));
+        let size = poimen_holder::pty::Size { rows: 24, cols: 80 };
+        let spawned = poimen_holder::pty::Pty::spawn("/usr/bin/env", &args, Some(&d.root), size);
+        let (pty, mut reader, input) = spawned.unwrap();
+        let (tx, output) = std::sync::mpsc::channel();
+        thread::spawn(move || {
+            let mut buf = [0; 4096];
+            while let Ok(n @ 1..) = std::io::Read::read(&mut reader, &mut buf) {
+                if tx.send(buf[..n].to_vec()).is_err() {
+                    break;
+                }
+            }
+        });
+        let screen = MiniVtScreen::new(24, 80);
+        Self {
+            pty,
+            input,
+            output,
+            screen,
+        }
+    }
+    fn press(&mut self, keys: &str) {
+        self.input.write_all(keys.as_bytes()).unwrap();
+        self.input.flush().unwrap();
+    }
+    /// Esc alone. With another key right behind it would be Alt and that key.
+    fn escape(&mut self, then: &str) {
+        self.press("\u{1b}");
+        self.see(then);
+    }
+    fn see(&mut self, text: &str) {
+        wait_screen_contains(&self.output, &mut self.screen, text);
+    }
+}
+
+#[test]
+fn a_conversation_goes_from_the_terminal_to_the_commands_and_back() {
+    for flags in [&["--ascii"][..], &[]] {
+        let mut d = Daemon::start(&format!("tui{}", flags.len()));
+        let vendor = |name| format!("[vendors.{name}]\ncommand = {AGENT:?}\nargs = [{name:?}]\n");
+        let mut config = "schema_version = 1\n".to_owned();
+        for name in ["permission", "steps"] {
+            config += &(vendor(name) + "acp_mode = \"ask\"\n");
+        }
+        fs::write(d.root.join(".config/poimen/config.toml"), config).unwrap();
+        // In a terminal, Esc and Ctrl-C are still for its program.
+        let program = "stty raw -echo; echo ready; exec cat -v";
+        assert!(
+            d.run(&["start", "--", "/bin/sh", "-c", program])
+                .status
+                .success()
+        );
+        let mut tui = Tui::open(&d, flags);
+        tui.see("ready");
+        tui.press("\u{1b}");
+        tui.see("^[");
+        tui.press("\u{3}");
+        tui.see("^C");
+        tui.press("\u{1c}C");
+        tui.see("No conversations in this workspace");
+        tui.press("n");
+        tui.see("> permission");
+        tui.press("\r");
+        tui.see("Enter send");
+        // Two lines from the keyboard, and more from the clipboard.
+        tui.press("rm\u{1b}\r-rf \u{1b}[200~x\ry\u{1b}[2Jz\u{1b}[201~");
+        tui.see("y [2Jz");
+        tui.press("\r");
+        tui.see("! The agent asks: Terminal");
+        let list = d.one(&["list", "w1"])["page"]["threads"].clone();
+        assert_eq!(list.as_array().unwrap().len(), 1);
+        let id: Uuid = list[0]["thread"].as_str().unwrap().parse().unwrap();
+        assert_eq!(d.text(id, ItemKind::UserMessage), "rm\n-rf x\ny [2Jz");
+        let agent = d.pids("permission");
+        assert_eq!(agent.len(), 1);
+        tui.escape("i write");
+        tui.press("a");
+        tui.see("2 Allow all (the agent may remember it, even later)");
+        tui.press("1");
+        tui.see("> 1 Allow");
+        tui.press("\r");
+        tui.see("<yes>Hello rm");
+        tui.see("Tool: echo hi");
+        tui.see("| ready |");
+        // The commands go on with it, and what they do appears here.
+        let name = id.to_string();
+        d.one(&["send", &name, "--", "from the commands"]);
+        tui.see("! The agent asks");
+        let asked = d.asked(id, 1).pop().unwrap().request.to_string();
+        d.one(&["answer", &name, &asked, "--reject"]);
+        tui.see("<no>Hello from the commands");
+        // A restart in the middle of a request changes nothing.
+        tui.press("ithird\r");
+        tui.see("! The agent asks");
+        d.crash(Duration::from_secs(1));
+        tui.escape("i write");
+        tui.press("a1\r");
+        tui.see("<yes>Hello third");
+        until("not ended", || d.endings(id).len() == 3);
+        assert_eq!(d.pids("permission"), agent);
+        assert_eq!(d.endings(id), [Ending::Done; 3]);
+        // Leaving the screen or the TUI does not stop the agent.
+        tui.press("\u{1c}");
+        tui.see("NAV:");
+        if flags == ["--ascii"] {
+            let text = tui.screen.text();
+            assert!(text.is_ascii(), "{text}");
+        }
+        tui.press("q");
+        until("the TUI goes on", || tui.pty.try_wait().unwrap().is_some());
+        assert_eq!(d.pids("permission"), agent);
+        // And it opens where it was.
+        let mut tui = Tui::open(&d, flags);
+        tui.see("^C");
+        tui.press("\u{1c}:chat w1\r");
+        tui.see("[ready]");
+        tui.press("\r");
+        tui.see("<yes>Hello third");
+        tui.pty.kill().unwrap();
+        d.one(&["close", &name]);
+    }
+}
+
+#[test]
+fn a_turn_is_stopped_from_the_terminal_and_the_message_stays() {
+    let d = Daemon::start("tui-stop");
+    let id = d.thread().to_string();
+    d.one(&["send", &id, "--vendor", "cancel", "--", "x"]);
+    let mut tui = Tui::open(&d, &["--ascii"]);
+    tui.see("[RW]");
+    tui.press("\u{1c}C");
+    tui.see("[working]");
+    tui.press("\ridraft");
+    tui.see("draft");
+    tui.press("\u{3}");
+    tui.see("-- The turn ended (stopped) --");
+    tui.escape("i write");
+    tui.escape("[ready]");
+    tui.press("\r");
+    tui.see("draft");
+    assert_eq!(d.endings(id.parse().unwrap()), [Ending::Cancelled]);
+    // The conversation goes away under it.
+    d.one(&["close", &id]);
+    until("not deleted", || {
+        d.talk(&["delete", &id, "--yes"], "").is_ok()
+    });
+    tui.see("Not available: not_found");
+    tui.pty.kill().unwrap();
 }

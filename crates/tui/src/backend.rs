@@ -14,8 +14,8 @@ use crate::mouse::encode_pty_mouse;
 use crate::split::{PaneLayout, SplitAxis};
 use crate::workspace_tree::{Directory, TreeRow, build_tab_bar};
 use crossterm::event::{
-    self, DisableMouseCapture, EnableMouseCapture, Event, KeyCode, KeyEventKind, MouseButton,
-    MouseEventKind,
+    self, DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, EnableMouseCapture,
+    Event, KeyCode, KeyEventKind, MouseButton, MouseEventKind,
 };
 use crossterm::execute;
 use crossterm::terminal::{
@@ -374,6 +374,8 @@ fn holder_call(
 struct TerminalGuard {
     terminal: Terminal<CrosstermBackend<Stdout>>,
     mouse_enabled: bool,
+    /// Whether pasted text comes whole instead of as keys. Only the chat uses it.
+    paste: bool,
 }
 
 impl TerminalGuard {
@@ -404,7 +406,23 @@ impl TerminalGuard {
         Ok(Self {
             terminal,
             mouse_enabled,
+            paste: false,
         })
+    }
+
+    fn set_paste(&mut self, whole: bool) {
+        if self.paste == whole {
+            return;
+        }
+        let backend = self.terminal.backend_mut();
+        let ok = if whole {
+            execute!(backend, EnableBracketedPaste).is_ok()
+        } else {
+            execute!(backend, DisableBracketedPaste).is_ok()
+        };
+        if ok {
+            self.paste = whole;
+        }
     }
 
     fn set_mouse_enabled(&mut self, enabled: bool) {
@@ -424,6 +442,7 @@ impl TerminalGuard {
 
 impl Drop for TerminalGuard {
     fn drop(&mut self) {
+        self.set_paste(false);
         if self.mouse_enabled {
             let _ = execute!(self.terminal.backend_mut(), DisableMouseCapture);
         }
@@ -1174,6 +1193,9 @@ pub fn run_tui(runtime_dir: &Path, poimen_exe: &Path, ascii_only: bool) -> Resul
     let mut guard = TerminalGuard::enter(initial_cfg.tui.mouse)?;
 
     let mut work: Option<crate::work::Console> = None;
+    // It stays when it is closed, with the messages that were not sent.
+    let mut chat: Option<crate::chat::Chat> = None;
+    let mut want_chat: Option<Option<String>> = None;
     let mut notices = crate::plugins::Notices::default();
     notices.poll(&mut |r| daemon.call(r)); // from here on, everything is news
     let mut remote_term: Option<crate::remote::RemoteTerm> = None;
@@ -1431,6 +1453,33 @@ pub fn run_tui(runtime_dir: &Path, poimen_exe: &Path, ascii_only: bool) -> Resul
         } else if let Some(console) = &mut work {
             needs_draw |= console.tick(&mut state.work, &mut state.overlay_selected);
         }
+        if let Some(name) = want_chat.take() {
+            needs_draw = true;
+            let config = current_cfg.as_ref().map(|c| c.get().config.clone());
+            let named = name.map(|n| n.parse::<WorkspaceId>());
+            match named.transpose().map(|n| n.or(state.active_workspace)) {
+                Err(_) => state.status_message = Some("usage: :chat [workspace]".into()),
+                Ok(None) => state.status_message = Some("no workspace, use :chat w1".into()),
+                Ok(Some(workspace)) => {
+                    let here = (Some(workspace) == state.active_workspace)
+                        .then(|| active_workspace_cwd(&state))
+                        .flatten();
+                    let cwd = here.or_else(|| std::env::current_dir().ok());
+                    let socket = poimen_daemon::socket_path(&runtime_dir);
+                    chat.get_or_insert_with(|| crate::chat::Chat::new(&socket))
+                        .open(
+                            workspace.to_string(),
+                            cwd.unwrap_or_default(),
+                            &config.unwrap_or_default(),
+                        );
+                    state.overlay = OverlayMode::None;
+                    guard.set_paste(true);
+                }
+            }
+        }
+        if let Some(chat) = chat.as_mut().filter(|c| c.is_open()) {
+            needs_draw |= chat.tick();
+        }
         if let Some((machine, target, write)) = want_remote.take() {
             begin_remote(
                 &mut daemon,
@@ -1501,8 +1550,12 @@ pub fn run_tui(runtime_dir: &Path, poimen_exe: &Path, ascii_only: bool) -> Resul
             let mut layout_metrics = LayoutMetrics::default();
             guard
                 .terminal
-                .draw(|f| {
-                    layout_metrics = render_with_layout(f, &state);
+                .draw(|f| match chat.as_mut().filter(|c| c.is_open()) {
+                    Some(chat) => {
+                        let ascii = state.effective_ascii();
+                        crate::chat::draw(f, chat, ascii, crate::layout::accent(&state));
+                    }
+                    None => layout_metrics = render_with_layout(f, &state),
                 })
                 .map_err(|e| format!("draw error: {e}"))?;
             needs_draw = false;
@@ -1522,9 +1575,24 @@ pub fn run_tui(runtime_dir: &Path, poimen_exe: &Path, ascii_only: bool) -> Resul
         }
 
         if event::poll(Duration::from_millis(20)).map_err(|e| format!("poll error: {e}"))? {
-            let pending_action: Option<Action> = match event::read()
-                .map_err(|e| format!("read event: {e}"))?
-            {
+            let mut event = event::read().map_err(|e| format!("read event: {e}"))?;
+            if let Some(chat) = chat.as_mut().filter(|c| c.is_open()) {
+                needs_draw = true;
+                let after = chat.event(&event);
+                if after != crate::chat::After::Stay {
+                    chat.close();
+                    guard.set_paste(false);
+                    router.focus = match after {
+                        crate::chat::After::Navigation => FocusMode::Nav,
+                        _ => FocusMode::Pty,
+                    };
+                }
+                // Nothing behind it sees more than a change of size.
+                if !matches!(event, Event::Resize(..)) {
+                    event = Event::FocusLost;
+                }
+            }
+            let pending_action: Option<Action> = match event {
                 Event::Key(key) => {
                     if key.kind == KeyEventKind::Release {
                         None
@@ -2360,6 +2428,10 @@ pub fn run_tui(runtime_dir: &Path, poimen_exe: &Path, ascii_only: bool) -> Resul
                             }
                             Action::None
                         }
+                        Ok(PaletteCommand::Chat(workspace)) => {
+                            want_chat = Some(workspace);
+                            Action::None
+                        }
                         Ok(PaletteCommand::Catalog(args)) => {
                             state.catalog_pending = None;
                             state.overlay = OverlayMode::Catalog;
@@ -3073,6 +3145,7 @@ pub fn run_tui(runtime_dir: &Path, poimen_exe: &Path, ascii_only: bool) -> Resul
                         state.overlay_selected = 0;
                         state.overlay = OverlayMode::Plugins;
                     }
+                    Action::OpenChat => want_chat = Some(None),
                     Action::OpenPatternsOverlay => {
                         if state.overlay == OverlayMode::Patterns {
                             state.overlay = OverlayMode::None;
