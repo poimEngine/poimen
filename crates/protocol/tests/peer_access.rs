@@ -115,6 +115,7 @@ fn the_daemon_and_the_network_helper_understand_each_other() {
         reply: v2::Reply::Error {
             code: "forbidden".into(),
             message: "no".into(),
+            decision: None,
         },
     };
     assert!(matches!(round(&served), ToNetd::Served { id: 4, .. }));

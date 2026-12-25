@@ -50,7 +50,59 @@ impl Ending {
     }
 }
 
-/// `item` is unique in its turn. A result has the item of its call in `of`.
+/// What the agent means with an option. It never says what the option covers.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum ChoiceKind {
+    AllowOnce,
+    /// The agent remembers it, maybe after this conversation.
+    AllowAlways,
+    RejectOnce,
+    RejectAlways,
+}
+
+impl ChoiceKind {
+    pub fn allows(self) -> bool {
+        matches!(self, Self::AllowOnce | Self::AllowAlways)
+    }
+}
+
+/// An option in the words of the agent.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct Choice {
+    pub id: String,
+    pub name: String,
+    pub kind: ChoiceKind,
+}
+
+/// What the agent wants to know before it goes on.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum Ask {
+    /// Whether it may use a tool.
+    Permission {
+        title: String,
+        /// The command, the changes or the arguments of the tool.
+        detail: String,
+        /// Bytes of the detail that were not kept. A mark is in their place.
+        omitted: u64,
+        options: Vec<Choice>,
+    },
+}
+
+impl Ask {
+    pub fn title(&self) -> &str {
+        match self {
+            Self::Permission { title, .. } => title,
+        }
+    }
+}
+
+/// `item` is unique in its turn. A result has the item of its call in `of`, and
+/// so does a request about a tool.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(tag = "op", rename_all = "snake_case")]
@@ -109,6 +161,12 @@ pub enum AgentEvent {
     Close {
         item: String,
         ending: Ending,
+    },
+    /// An open item that only the user closes. `Close` withdraws it.
+    Ask {
+        item: String,
+        of: Option<String>,
+        ask: Ask,
     },
     EndTurn(Ending),
 }

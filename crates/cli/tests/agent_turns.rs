@@ -1,7 +1,9 @@
 //! Turns with an offline ACP agent through the daemon and its real holder.
 use poimen_domain::thread::{Ending, ItemKind, ThreadChange};
 use poimen_protocol::v2::git::GitPath;
-use poimen_protocol::v2::threads::{ThreadInfo, ThreadQueue};
+use poimen_protocol::v2::threads::{
+    Ask, RequestAnswer, RequestDecision, ThreadInfo, ThreadQueue, ThreadRequest,
+};
 use poimen_sdk::{ControlClient, control::*};
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::UnixStream;
@@ -46,6 +48,10 @@ fn config() -> String {
         "limit",
         "files",
         "permission",
+        "two_permissions",
+        "only_allow",
+        "withdraws",
+        "self_approve",
         "cancel",
         "wait",
         "deaf",
@@ -136,14 +142,16 @@ impl Daemon {
             .unwrap()
     }
     fn try_call(&self, op: Operation) -> Result<Reply, String> {
+        self.raw_call(op).map_err(|e| match e {
+            ControlError::Rejected { code, .. } => code,
+            other => panic!("{other}"),
+        })
+    }
+    fn raw_call(&self, op: Operation) -> Result<Reply, ControlError> {
         let end = Instant::now() + Duration::from_secs(10);
         ControlClient::connect_until(&self.root.join("run/daemon.sock"), end)
             .unwrap()
             .call_until(op, end)
-            .map_err(|e| match e {
-                ControlError::Rejected { code, .. } => code,
-                other => panic!("{other}"),
-            })
     }
     fn call(&self, op: Operation) -> Reply {
         self.try_call(op).unwrap()
@@ -174,6 +182,44 @@ impl Daemon {
             request_id,
             text: text.into(),
         })
+    }
+    /// Every request of the thread after waiting for `count` without an answer.
+    fn asked(&self, thread: Uuid, count: usize) -> Vec<ThreadRequest> {
+        let read = |thread, resolved| {
+            let (after, wait_ms) = (0, 0);
+            let Reply::ThreadRequests { page } = self.call(Operation::ThreadRequests {
+                thread,
+                resolved,
+                after,
+                wait_ms,
+            }) else {
+                panic!()
+            };
+            page.requests
+        };
+        until("not asked", || {
+            let pending = read(None, false);
+            pending.iter().filter(|r| r.thread == thread).count() == count
+                && self.info(thread).requests == count as u32
+        });
+        read(Some(thread), true)
+    }
+    fn answer(
+        &self,
+        request: &ThreadRequest,
+        request_id: Uuid,
+        answer: RequestAnswer,
+    ) -> Result<RequestDecision, ControlError> {
+        let answer = Operation::ThreadAnswer {
+            thread: request.thread,
+            request: request.request,
+            request_id,
+            answer,
+        };
+        match self.raw_call(answer)? {
+            Reply::ThreadRequest { request } => Ok(request.decision.unwrap()),
+            other => panic!("{other:?}"),
+        }
     }
     fn interrupt(&self, thread: Uuid, turn: Uuid) -> String {
         self.message(Operation::ThreadInterrupt { thread, turn })
@@ -210,6 +256,9 @@ impl Daemon {
     }
     /// The agents of this daemon, by the folder where they work.
     fn agents(&self, scenario: &str) -> usize {
+        self.pids(scenario).len()
+    }
+    fn pids(&self, scenario: &str) -> Vec<u32> {
         let end = format!("fake-agent/acp {scenario}");
         command_lines()
             .iter()
@@ -217,7 +266,8 @@ impl Daemon {
             .filter(|(pid, _)| {
                 poimen_local::process::working_dir(*pid).is_some_and(|d| d == self.root)
             })
-            .count()
+            .map(|(pid, _)| *pid)
+            .collect()
     }
     fn thread(&self) -> Uuid {
         let request_id = Uuid::now_v7();
@@ -383,14 +433,10 @@ fn a_failed_agent_ends_its_turn_and_its_processes_without_leaking_a_secret() {
 #[test]
 fn refusals_and_cancellation_reach_the_agent() {
     let d = Daemon::start("refused");
-    for (scenario, text) in [
-        ("files", "fs/read_text_fileterminal/create"),
-        ("permission", "touch file"),
-    ] {
-        let (thread, ending) = d.turn(scenario);
-        assert_eq!(ending, Ending::Done, "{scenario}");
-        assert_eq!(d.text(thread, ItemKind::Request), text);
-    }
+    let (thread, ending) = d.turn("files");
+    assert_eq!(ending, Ending::Done);
+    let refused = "fs/read_text_fileterminal/create";
+    assert_eq!(d.text(thread, ItemKind::Request), refused);
     let thread = d.thread();
     let turn = Uuid::now_v7();
     assert_eq!(d.interrupt(thread, turn), "not_found");
@@ -473,6 +519,217 @@ fn an_agent_from_before_a_crash_is_gone_before_the_next_one_starts() {
     });
     assert_eq!(d.endings(alone), [Ending::Failed]);
     assert_eq!(d.waiting(closed), ["x"]);
+}
+
+fn option(id: &str) -> RequestAnswer {
+    RequestAnswer::Option { id: id.into() }
+}
+/// The code of the refusal, without anybody who answered before.
+fn code(answer: Result<RequestDecision, ControlError>) -> String {
+    match answer {
+        Err(ControlError::Rejected { code, .. }) => code,
+        other => panic!("{other:?}"),
+    }
+}
+
+#[test]
+fn of_many_answers_at_once_the_agent_gets_one_and_the_others_see_it() {
+    let d = Daemon::start("answers");
+    let thread = d.thread();
+    // Whoever waits for requests is told.
+    let follow = Operation::ThreadRequests {
+        thread: None,
+        resolved: false,
+        after: 0,
+        wait_ms: 10_000,
+    };
+    let page = thread::scope(|s| {
+        let watcher = s.spawn(|| d.call(follow));
+        assert_eq!(d.send(thread, "permission", "touch file"), "working");
+        watcher.join().unwrap()
+    });
+    let Reply::ThreadRequests { page } = page else {
+        panic!()
+    };
+    let request = &page.requests[0];
+    let Ask::Permission {
+        title,
+        detail,
+        options,
+        ..
+    } = &request.ask;
+    assert_eq!(title, "Terminal");
+    assert!(detail.contains("touch file"), "{detail}");
+    let names: Vec<_> = options.iter().map(|o| (&*o.id, &*o.name)).collect();
+    let offered = [("yes", "Allow"), ("always", "Allow all"), ("no", "Reject")];
+    assert_eq!(names, offered);
+    let other = d.answer(request, Uuid::now_v7(), option("Allow"));
+    assert_eq!(code(other), "invalid_option");
+    assert_eq!(d.text(thread, ItemKind::AgentMessage), "");
+
+    let start = std::sync::Barrier::new(9);
+    let answers: Vec<_> = thread::scope(|s| {
+        let clients: Vec<_> = (0..9)
+            .map(|n| {
+                let (d, start) = (&d, &start);
+                s.spawn(move || {
+                    let answer = match n % 3 {
+                        0 => option("yes"),
+                        1 => option("always"),
+                        _ => RequestAnswer::Reject,
+                    };
+                    let id = Uuid::now_v7();
+                    start.wait();
+                    (id, answer.clone(), d.answer(request, id, answer))
+                })
+            })
+            .collect();
+        clients.into_iter().map(|c| c.join().unwrap()).collect()
+    });
+    let won: Vec<_> = answers.iter().filter(|a| a.2.is_ok()).collect();
+    let [(id, answer, Ok(decision))] = &won[..] else {
+        panic!("{answers:?}")
+    };
+    assert_eq!(decision.request_id, *id);
+    assert!(decision.by.ends_with("/operator") && decision.at_ms >= request.asked_at_ms);
+    for (_, _, other) in answers.iter().filter(|a| a.0 != *id) {
+        assert!(matches!(other, Err(ControlError::Answered(first)) if first == decision));
+    }
+    until("not ended", || d.endings(thread) == [Ending::Done]);
+    let chosen = decision.option.as_deref().unwrap();
+    let said = format!("<{chosen}>Hello touch fileDone.");
+    assert_eq!(d.text(thread, ItemKind::AgentMessage), said);
+    // Only the same order is the same answer, also after the turn.
+    let again = d.answer(request, *id, answer.clone()).unwrap();
+    assert_eq!(again, *decision);
+    let last = &d.asked(thread, 0)[0];
+    assert_eq!((&*last.state, &last.decision), ("answered", &Some(again)));
+}
+
+#[test]
+fn a_request_can_always_be_rejected_and_several_can_wait() {
+    let d = Daemon::start("reject");
+    let new = Uuid::now_v7;
+    let two = d.thread();
+    d.send(two, "two_permissions", "x");
+    let asked = d.asked(two, 2);
+    // In another order than they came.
+    let no = d.answer(&asked[1], new(), RequestAnswer::Reject).unwrap();
+    assert_eq!(no.option.as_deref(), Some("no"));
+    d.says(two, "second<no>");
+    assert_eq!(d.asked(two, 1).len(), 2);
+    d.answer(&asked[0], new(), option("yes")).unwrap();
+    until("not ended", || d.endings(two) == [Ending::Done]);
+    let ends = |thread, wanted: &str| {
+        let changes = d.changes(thread);
+        changes.into_iter().find_map(|c| match c {
+            ThreadChange::ItemClosed { item, ending } if item == wanted => Some(ending),
+            _ => None,
+        })
+    };
+    assert_eq!(ends(two, &asked[0].item), Some(Ending::Done));
+    assert_eq!(ends(two, &asked[1].item), Some(Ending::Failed));
+
+    // Without an option for it, the agent only hears that there is no answer.
+    let only = d.thread();
+    d.send(only, "only_allow", "x");
+    let asked = d.asked(only, 1);
+    let no = d.answer(&asked[0], new(), RequestAnswer::Reject).unwrap();
+    assert_eq!(no.option, None);
+    until("not ended", || d.endings(only) == [Ending::Done]);
+    let said = d.text(only, ItemKind::AgentMessage);
+    assert!(said.starts_with("<cancelled>"), "{said}");
+    // A request is only of its own conversation.
+    let mut foreign = asked[0].clone();
+    foreign.thread = two;
+    assert_eq!(code(d.answer(&foreign, new(), option("yes"))), "not_found");
+}
+
+#[test]
+fn a_request_that_nobody_needs_any_more_cannot_be_approved() {
+    let mut d = Daemon::start("withdrawn");
+    let refused = |d: &Daemon, asked: &ThreadRequest| {
+        let now = d.asked(asked.thread, 0);
+        let now = now.iter().find(|r| r.request == asked.request).unwrap();
+        assert_eq!((&*now.state, &now.decision), ("cancelled", &None));
+        for answer in [option("yes"), RequestAnswer::Reject] {
+            assert_eq!(code(d.answer(asked, Uuid::now_v7(), answer)), "conflict");
+        }
+    };
+    // The user stops the turn.
+    let (thread, turn) = (d.thread(), Uuid::now_v7());
+    d.send_as(thread, turn, Some("permission"), "x");
+    let asked = d.asked(thread, 1);
+    assert_eq!(asked[0].turn, turn);
+    d.interrupt(thread, turn);
+    refused(&d, &asked[0]);
+    until("not cancelled", || d.endings(thread) == [Ending::Cancelled]);
+    d.says(thread, "stopping <cancelled>");
+    // The user closes the agent.
+    d.send(thread, "permission", "x");
+    let asked = d.asked(thread, 1);
+    d.call(Operation::ThreadClose { thread });
+    refused(&d, asked.last().unwrap());
+    // The agent withdraws one, and ends its turn without waiting for another.
+    let thread = d.thread();
+    d.send(thread, "withdraws", "x");
+    let first = d.asked(thread, 1);
+    d.step("withdraw");
+    until("the second", || {
+        d.asked(thread, 1).last().unwrap().request != first[0].request
+    });
+    let all = d.asked(thread, 1);
+    assert_eq!((all.len(), &*all[0].state), (2, "cancelled"));
+    d.step("leave");
+    until("not ended", || d.endings(thread) == [Ending::Done]);
+    all.iter().for_each(|r| refused(&d, r));
+    // Its process is gone, with the daemon looking and without it.
+    for crash in [false, true] {
+        let thread = d.thread();
+        d.send(thread, "permission", "x");
+        let asked = d.asked(thread, 1);
+        let agent = d.pids("permission");
+        assert_eq!(agent.len(), 1);
+        if crash {
+            d.child.kill().unwrap();
+        }
+        assert!(
+            Command::new("kill")
+                .arg("-9")
+                .arg(agent[0].to_string())
+                .status()
+                .unwrap()
+                .success()
+        );
+        if crash {
+            d.crash(Duration::ZERO);
+        }
+        until("not failed", || d.endings(thread) == [Ending::Failed]);
+        refused(&d, &asked[0]);
+        until("the agent stayed", || d.pids("permission").is_empty());
+    }
+}
+
+#[test]
+fn an_agent_cannot_answer_for_the_user() {
+    let d = Daemon::start("self");
+    let thread = d.thread();
+    d.send(thread, "self_approve", "x");
+    let asked = d.asked(thread, 1);
+    let (request, new) = (asked[0].request, Uuid::now_v7());
+    // Written whole before the agent can see it.
+    fs::write(d.root.join("part"), format!("{thread} {request} {new}")).unwrap();
+    fs::rename(d.root.join("part"), d.root.join("asked")).unwrap();
+    until("no verdict", || {
+        !d.text(thread, ItemKind::AgentMessage).is_empty()
+    });
+    assert_eq!(
+        d.text(thread, ItemKind::AgentMessage),
+        "permission_denied\n"
+    );
+    assert_eq!(d.asked(thread, 1)[0].state, "pending");
+    d.answer(&asked[0], new, RequestAnswer::Reject).unwrap();
+    d.says(thread, "permission_denied\n<no>");
 }
 
 #[test]

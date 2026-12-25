@@ -13,7 +13,10 @@ pub use poimen_domain::{
 };
 use pulls::{PullDraft, PullPublication, RepoLink};
 use serde::{Deserialize, Serialize};
-use threads::{SentMessage, ThreadEvents, ThreadInfo, ThreadPage, ThreadQueue};
+use threads::{
+    RequestAnswer, RequestDecision, SentMessage, ThreadEvents, ThreadInfo, ThreadPage, ThreadQueue,
+    ThreadRequest, ThreadRequests,
+};
 pub use uuid::Uuid;
 
 pub const VERSIONS: &[u32] = &[2, 1];
@@ -67,6 +70,8 @@ pub const CAPABILITIES: &[&str] = &[
     "thread_interrupt",
     "thread_close",
     "thread_steer",
+    "thread_requests",
+    "thread_answer",
 ];
 pub const MAX_WAIT_MS: u32 = 15_000;
 pub const MAX_DEADLINE_MS: u64 = 60_000;
@@ -446,6 +451,27 @@ pub enum Operation {
         request_id: Uuid,
         text: String,
     },
+    /// What the agents ask and nobody answered, of every thread or of one.
+    /// While there is nothing after place `after`, wait.
+    ThreadRequests {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        thread: Option<Uuid>,
+        /// Also the answered and the cancelled ones.
+        #[serde(default)]
+        resolved: bool,
+        #[serde(default)]
+        after: u64,
+        #[serde(default)]
+        wait_ms: u32,
+    },
+    /// Answer a request. Only the first answer reaches the agent. The others
+    /// get `conflict` with its decision.
+    ThreadAnswer {
+        thread: Uuid,
+        request: Uuid,
+        request_id: Uuid,
+        answer: RequestAnswer,
+    },
 }
 
 impl Operation {
@@ -500,6 +526,8 @@ impl Operation {
             Self::ThreadInterrupt { .. } => "thread_interrupt",
             Self::ThreadClose { .. } => "thread_close",
             Self::ThreadSteer { .. } => "thread_steer",
+            Self::ThreadRequests { .. } => "thread_requests",
+            Self::ThreadAnswer { .. } => "thread_answer",
         }
     }
 }
@@ -618,9 +646,18 @@ pub enum Reply {
     ThreadQueue {
         queue: ThreadQueue,
     },
+    ThreadRequests {
+        page: ThreadRequests,
+    },
+    ThreadRequest {
+        request: Box<ThreadRequest>,
+    },
     Error {
         code: String,
         message: String,
+        /// The answer that came before this one.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        decision: Option<RequestDecision>,
     },
 }
 

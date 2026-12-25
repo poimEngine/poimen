@@ -1719,6 +1719,77 @@
             "text"
           ],
           "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "description": "What the agents ask and nobody answered, of every thread or of one.\nWhile there is nothing after place `after`, wait.",
+          "properties": {
+            "after": {
+              "default": 0,
+              "format": "uint64",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "method": {
+              "const": "thread_requests",
+              "type": "string"
+            },
+            "resolved": {
+              "default": false,
+              "description": "Also the answered and the cancelled ones.",
+              "type": "boolean"
+            },
+            "thread": {
+              "format": "uuid",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "wait_ms": {
+              "default": 0,
+              "format": "uint32",
+              "minimum": 0,
+              "type": "integer"
+            }
+          },
+          "required": [
+            "method"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "description": "Answer a request. Only the first answer reaches the agent. The others\nget `conflict` with its decision.",
+          "properties": {
+            "answer": {
+              "$ref": "#/$defs/RequestAnswer"
+            },
+            "method": {
+              "const": "thread_answer",
+              "type": "string"
+            },
+            "request": {
+              "format": "uuid",
+              "type": "string"
+            },
+            "request_id": {
+              "format": "uuid",
+              "type": "string"
+            },
+            "thread": {
+              "format": "uuid",
+              "type": "string"
+            }
+          },
+          "required": [
+            "method",
+            "thread",
+            "request",
+            "request_id",
+            "answer"
+          ],
+          "type": "object"
         }
       ]
     },
@@ -1779,6 +1850,40 @@
         "y"
       ],
       "type": "object"
+    },
+    "RequestAnswer": {
+      "oneOf": [
+        {
+          "description": "The `id` of one of its options.",
+          "properties": {
+            "id": {
+              "type": "string"
+            },
+            "kind": {
+              "const": "option",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "id"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "Always possible, this time only.",
+          "properties": {
+            "kind": {
+              "const": "reject",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind"
+          ],
+          "type": "object"
+        }
+      ]
     },
     "Selector": {
       "additionalProperties": false,

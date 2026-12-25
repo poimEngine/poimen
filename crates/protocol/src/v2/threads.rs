@@ -2,7 +2,8 @@
 //! the resources that `list_resources` and `watch` show.
 use super::git::GitPath;
 pub use poimen_domain::thread::{
-    Ending, ItemKind, MAX_THREAD_TITLE, MAX_TOOL_RESULT, ThreadChange, ThreadEvent,
+    Ask, Choice, ChoiceKind, Ending, ItemKind, MAX_THREAD_TITLE, MAX_TOOL_RESULT, ThreadChange,
+    ThreadEvent,
 };
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
@@ -39,6 +40,9 @@ pub struct ThreadInfo {
     /// The open agent takes corrections during a turn.
     #[serde(default)]
     pub steering: bool,
+    /// Requests of the agent that wait for an answer.
+    #[serde(default)]
+    pub requests: u32,
 }
 
 /// Longest message, as JSON.
@@ -80,6 +84,59 @@ pub struct ThreadQueue {
     pub paused: bool,
     /// In the order in which they will be sent.
     pub messages: Vec<QueuedMessage>,
+    /// There are more: pass it as `after`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next: Option<u64>,
+}
+
+/// Something that the agent needs from the user before it goes on.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct ThreadRequest {
+    pub thread: Uuid,
+    pub request: Uuid,
+    /// The order in which this machine got its requests. It never changes.
+    pub place: u64,
+    pub turn: Uuid,
+    /// Where it is in the events of its turn.
+    pub item: String,
+    pub asked_at_ms: i64,
+    /// `pending`, `answered` or `cancelled`.
+    pub state: String,
+    pub ask: Ask,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub decision: Option<RequestDecision>,
+}
+
+/// Who decided and what. It never holds the words of the request.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct RequestDecision {
+    /// The one of the answer.
+    pub request_id: Uuid,
+    /// The option that the agent got. `None` when it was rejected and the agent
+    /// has no option for that.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub option: Option<String>,
+    pub by: String,
+    pub at_ms: i64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum RequestAnswer {
+    /// The `id` of one of its options.
+    Option { id: String },
+    /// Always possible, this time only.
+    Reject,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct ThreadRequests {
+    /// Oldest first.
+    pub requests: Vec<ThreadRequest>,
     /// There are more: pass it as `after`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub next: Option<u64>,

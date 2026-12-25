@@ -1,9 +1,12 @@
 //! Conversations. Only the operator can use them, also after their workspace
 //! is gone: otherwise nobody could delete their text.
 use super::*;
+use crate::ThreadError;
 use crate::server::conversation;
 use crate::store::ThreadRecord;
-use poimen_protocol::v2::threads::{ThreadEvents, ThreadInfo, ThreadPage, ThreadStorage};
+use poimen_protocol::v2::threads::{
+    RequestAnswer, ThreadEvents, ThreadInfo, ThreadPage, ThreadStorage,
+};
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
 
 const PAGE: usize = 50;
@@ -43,6 +46,7 @@ fn info(shared: &Shared, record: ThreadRecord) -> ThreadInfo {
         queued: record.queued,
         paused: record.paused,
         agent: record.agent || live.is_some(),
+        requests: record.requests,
     }
 }
 
@@ -221,6 +225,57 @@ impl Session<'_> {
         check(deadline)?;
         let message = conversation::steer(self.shared, thread, turn, request, text)?;
         Ok(Reply::ThreadMessage { message })
+    }
+
+    pub(super) fn thread_requests(
+        &self,
+        conn: &UnixStream,
+        deadline: u64,
+        thread: Option<Uuid>,
+        resolved: bool,
+        after: u64,
+        wait_ms: u32,
+    ) -> Outcome<Reply> {
+        if wait_ms > v2::MAX_WAIT_MS || after > i64::MAX as u64 {
+            return Err("invalid_request");
+        }
+        let wait = (wait_ms as u64).min(deadline.saturating_sub(now()?));
+        let until = Instant::now() + Duration::from_millis(wait);
+        let key = (self.principal.clone(), String::new(), Uuid::now_v7());
+        let mut page = Default::default();
+        self.shared.control.wait(conn, key, until, || {
+            check(deadline)?;
+            let found = self.threads()?.thread_requests(thread, resolved, after);
+            page = found.map_err(|e| e.code())?;
+            let new = !page.requests.is_empty();
+            Ok(new.then_some(Reply::ThreadRequests { page: page.clone() }))
+        })?;
+        Ok(Reply::ThreadRequests { page })
+    }
+
+    /// An agent cannot call this, neither for its own requests nor for others.
+    pub(super) fn thread_answer(
+        &self,
+        deadline: u64,
+        thread: Uuid,
+        request: Uuid,
+        request_id: Uuid,
+        answer: &RequestAnswer,
+    ) -> Outcome<Reply> {
+        self.thread_operator()?;
+        check(deadline)?;
+        let by = &self.principal;
+        match conversation::answer(self.shared, thread, request, request_id, answer, by) {
+            Ok(request) => Ok(Reply::ThreadRequest {
+                request: request.into(),
+            }),
+            Err(ThreadError::Answered(first)) => Ok(Reply::Error {
+                code: "conflict".into(),
+                message: "someone answered this request before".into(),
+                decision: Some(first),
+            }),
+            Err(e) => Err(e.code()),
+        }
     }
 
     pub(super) fn thread_close(&self, deadline: u64, thread: Uuid) -> Outcome<Reply> {

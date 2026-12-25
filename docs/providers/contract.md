@@ -64,8 +64,12 @@ depend on a particular agent. It cannot run in a terminal.
 * **Client capabilities.** None. Requests under `fs/` and `terminal/` get error
   `-32601` and stay in the conversation as refused. The agent still has its own
   tools, so this does not isolate it.
-* **Permissions.** Every request is rejected with the option `reject_once` of
-  the agent, or with `cancelled` if there is none, and stays in the conversation.
+* **Permissions.** A request waits for the user, up to 32 in a turn, and the
+  agent gets the `optionId` that they chose. A rejection uses its `reject_once`,
+  or `cancelled` if there is none. After `session/cancel` every request that
+  waits gets `cancelled`. `$/cancel_request` withdraws one. Two options with the
+  same ID, an unknown `kind` or more than 16 KiB of options are a fault, because
+  the user could not know what they choose.
 * **End of a turn.** Only `end_turn` completes it. `cancelled` counts only after
   a cancellation of the user. Every other reason, an error, or the end of the
   process fails the turn. If the user had already asked for the end, the end of

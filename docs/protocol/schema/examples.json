@@ -1558,18 +1558,24 @@
       }
     }
   },
-  "thread_close": {
+  "thread_answer": {
     "invalid_request": {
       "deadline_ms": 800000,
-      "id": 50,
+      "id": 51,
       "operation": {
-        "method": "thread_close",
+        "answer": {
+          "id": "allow",
+          "kind": "option"
+        },
+        "method": "thread_answer",
         "principal": "untrusted",
+        "request": "01990402-0000-7000-8000-000000000017",
+        "request_id": "01990402-0000-7000-8000-000000000018",
         "thread": "01990402-0000-7000-8000-000000000014"
       }
     },
     "rejection": {
-      "id": 50,
+      "id": 51,
       "result": {
         "code": "invalid_request",
         "message": "invalid_request",
@@ -1578,14 +1584,86 @@
     },
     "request": {
       "deadline_ms": 800000,
-      "id": 50,
+      "id": 51,
+      "operation": {
+        "answer": {
+          "id": "allow",
+          "kind": "option"
+        },
+        "method": "thread_answer",
+        "request": "01990402-0000-7000-8000-000000000017",
+        "request_id": "01990402-0000-7000-8000-000000000018",
+        "thread": "01990402-0000-7000-8000-000000000014"
+      }
+    },
+    "response": {
+      "id": 51,
+      "result": {
+        "request": {
+          "ask": {
+            "detail": "cargo test",
+            "kind": "permission",
+            "omitted": 0,
+            "options": [
+              {
+                "id": "allow",
+                "kind": "allow_once",
+                "name": "Yes"
+              },
+              {
+                "id": "reject",
+                "kind": "reject_once",
+                "name": "No"
+              }
+            ],
+            "title": "Terminal"
+          },
+          "asked_at_ms": 1800000000000,
+          "decision": {
+            "at_ms": 1800000005000,
+            "by": "uid:1000/operator",
+            "option": "allow",
+            "request_id": "01990402-0000-7000-8000-000000000018"
+          },
+          "item": "ask-2",
+          "place": 1,
+          "request": "01990402-0000-7000-8000-000000000017",
+          "state": "answered",
+          "thread": "01990402-0000-7000-8000-000000000014",
+          "turn": "01990402-0000-7000-8000-000000000015"
+        },
+        "type": "thread_request"
+      }
+    }
+  },
+  "thread_close": {
+    "invalid_request": {
+      "deadline_ms": 800000,
+      "id": 52,
+      "operation": {
+        "method": "thread_close",
+        "principal": "untrusted",
+        "thread": "01990402-0000-7000-8000-000000000014"
+      }
+    },
+    "rejection": {
+      "id": 52,
+      "result": {
+        "code": "invalid_request",
+        "message": "invalid_request",
+        "type": "error"
+      }
+    },
+    "request": {
+      "deadline_ms": 800000,
+      "id": 52,
       "operation": {
         "method": "thread_close",
         "thread": "01990402-0000-7000-8000-000000000014"
       }
     },
     "response": {
-      "id": 50,
+      "id": 52,
       "result": {
         "thread": {
           "agent": true,
@@ -1597,6 +1675,7 @@
           "phase": "idle",
           "queued": 0,
           "reason": "created",
+          "requests": 0,
           "steering": true,
           "thread": "01990402-0000-7000-8000-000000000014",
           "title": "Parser",
@@ -1652,6 +1731,7 @@
           "phase": "idle",
           "queued": 0,
           "reason": "created",
+          "requests": 0,
           "steering": true,
           "thread": "01990402-0000-7000-8000-000000000014",
           "title": "Fix the parser",
@@ -1735,6 +1815,7 @@
           "phase": "idle",
           "queued": 0,
           "reason": "created",
+          "requests": 0,
           "steering": true,
           "thread": "01990402-0000-7000-8000-000000000014",
           "title": "Fix the parser",
@@ -1833,6 +1914,7 @@
               "phase": "idle",
               "queued": 0,
               "reason": "created",
+              "requests": 0,
               "steering": true,
               "thread": "01990402-0000-7000-8000-000000000014",
               "title": "Fix the parser",
@@ -2230,6 +2312,7 @@
           "phase": "idle",
           "queued": 0,
           "reason": "created",
+          "requests": 0,
           "steering": true,
           "thread": "01990402-0000-7000-8000-000000000014",
           "title": "Parser",
@@ -2237,6 +2320,74 @@
           "workspace": "w1"
         },
         "type": "thread"
+      }
+    }
+  },
+  "thread_requests": {
+    "invalid_request": {
+      "deadline_ms": 800000,
+      "id": 50,
+      "operation": {
+        "after": 0,
+        "method": "thread_requests",
+        "principal": "untrusted",
+        "resolved": false,
+        "wait_ms": 10000
+      }
+    },
+    "rejection": {
+      "id": 50,
+      "result": {
+        "code": "invalid_request",
+        "message": "invalid_request",
+        "type": "error"
+      }
+    },
+    "request": {
+      "deadline_ms": 800000,
+      "id": 50,
+      "operation": {
+        "after": 0,
+        "method": "thread_requests",
+        "resolved": false,
+        "wait_ms": 10000
+      }
+    },
+    "response": {
+      "id": 50,
+      "result": {
+        "page": {
+          "requests": [
+            {
+              "ask": {
+                "detail": "cargo test",
+                "kind": "permission",
+                "omitted": 0,
+                "options": [
+                  {
+                    "id": "allow",
+                    "kind": "allow_once",
+                    "name": "Yes"
+                  },
+                  {
+                    "id": "reject",
+                    "kind": "reject_once",
+                    "name": "No"
+                  }
+                ],
+                "title": "Terminal"
+              },
+              "asked_at_ms": 1800000000000,
+              "item": "ask-2",
+              "place": 1,
+              "request": "01990402-0000-7000-8000-000000000017",
+              "state": "pending",
+              "thread": "01990402-0000-7000-8000-000000000014",
+              "turn": "01990402-0000-7000-8000-000000000015"
+            }
+          ]
+        },
+        "type": "thread_requests"
       }
     }
   },

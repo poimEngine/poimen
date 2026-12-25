@@ -2,10 +2,13 @@
 use poimen_daemon::{Store, ThreadError, state_db_path};
 use poimen_domain::{
     session::SessionId,
-    thread::{AgentEvent, Ending, ItemKind, MAX_TOOL_RESULT, ThreadChange, ThreadEvent},
+    thread::{
+        AgentEvent, Ask, Choice, ChoiceKind, Ending, ItemKind, MAX_TOOL_RESULT, ThreadChange,
+        ThreadEvent,
+    },
     topology::MachineId,
 };
-use poimen_protocol::v2::threads::SentMessage;
+use poimen_protocol::v2::threads::{RequestAnswer, SentMessage};
 use rusqlite::Connection;
 use std::{fs, path::Path, path::PathBuf};
 use uuid::Uuid;
@@ -98,6 +101,28 @@ fn text(item: &str, text: &str) -> AgentEvent {
     AgentEvent::Text {
         item: item.into(),
         text: text.into(),
+    }
+}
+fn ask(item: &str, detail: &str) -> AgentEvent {
+    let choice = |id: &str, kind| Choice {
+        id: id.into(),
+        name: id.into(),
+        kind,
+    };
+    let options = vec![
+        choice("never", ChoiceKind::RejectAlways),
+        choice("yes", ChoiceKind::AllowOnce),
+        choice("no", ChoiceKind::RejectOnce),
+    ];
+    AgentEvent::Ask {
+        item: item.into(),
+        of: None,
+        ask: Ask::Permission {
+            title: detail.into(),
+            detail: detail.into(),
+            omitted: 0,
+            options,
+        },
     }
 }
 fn all(store: &Store, thread: Uuid, mut after: u64) -> Vec<ThreadEvent> {
@@ -340,12 +365,19 @@ fn deleting_a_thread_leaves_no_text_in_the_files() {
         store.delete_thread(&me(), thread),
         Err(ThreadError::Conflict)
     ));
-    let end = vec![AgentEvent::EndTurn(Ending::Done)];
+    let end = vec![
+        ask("last", "FORGETCOMMAND"),
+        AgentEvent::EndTurn(Ending::Done),
+    ];
     store.apply_agent_frame(&me(), attempt, 401, end).unwrap();
     // The process could still have text of this thread in its own log.
     assert!(store.delete_thread(&me(), thread).is_err());
     store.interrupt_thread(&me(), thread, vec![]).unwrap();
-    assert!(dir.holds("FORGETTEXT") && dir.holds("FORGETTITLE"));
+    assert!(
+        ["TEXT", "TITLE", "COMMAND"]
+            .iter()
+            .all(|w| dir.holds(&format!("FORGET{w}")))
+    );
     let kept = all(&store, other, 0);
 
     store.delete_thread(&me(), thread).unwrap();
@@ -461,6 +493,7 @@ fn no_text_reaches_the_resources_or_the_event_log() {
         AgentEvent::ProviderSession("PRIVATE".into()),
         open("PRIVATE", ItemKind::AgentMessage),
         text("PRIVATE", "PRIVATE"),
+        ask("PRIVATE-ask", "PRIVATE"),
         AgentEvent::EndTurn(Ending::Done),
     ];
     store.apply_agent_frame(&me(), attempt, 1, events).unwrap();
@@ -505,7 +538,7 @@ fn a_database_from_before_threads_gets_them_and_keeps_its_rows() {
     drop(store);
     dir.db()
         .execute_batch(
-            "DROP TABLE thread_messages; DROP TABLE thread_queues;
+            "DROP TABLE thread_requests; DROP TABLE thread_messages; DROP TABLE thread_queues;
              DROP TABLE thread_events; DROP TABLE thread_items; DROP TABLE thread_attempts;
              DROP TABLE threads; DROP INDEX one_unfinished_turn;",
         )
@@ -674,4 +707,85 @@ fn a_full_queue_is_read_in_pages() {
     let sent = store.send_to_thread(&me(), other, Uuid::now_v7(), &long, Some("v"), false, QUOTA);
     assert_eq!(sent.unwrap().0.state, "queued");
     assert_eq!(waiting(&store, other), [long]);
+}
+
+#[test]
+fn an_answer_is_saved_once_and_survives_a_restart() {
+    let dir = Fixture::new();
+    let mut store = dir.open();
+    let (thread, attempt) = working(&mut store, 1);
+    let before = store.thread(thread).unwrap();
+    let events = vec![ask("a", "one"), ask("b", "two"), ask("c", "three")];
+    store.apply_agent_frame(&me(), attempt, 1, events).unwrap();
+    let asked = store.thread(thread).unwrap();
+    assert_eq!(asked.requests, 3);
+    // Whoever watches the resources finds out.
+    assert!(asked.resource.resource_version > before.resource.resource_version);
+    let list = |store: &Store, resolved| store.thread_requests(None, resolved, 0).unwrap().requests;
+    let all = list(&store, false);
+    let id = Uuid::now_v7();
+    let say = |store: &mut Store, n: usize, id, answer: &RequestAnswer, waits| {
+        store.answer_request(&me(), thread, all[n].request, id, answer, "me", waits)
+    };
+    let option = |id: &str| RequestAnswer::Option { id: id.into() };
+    // Nobody would get it.
+    let gone = say(&mut store, 0, id, &option("yes"), false);
+    assert!(matches!(gone, Err(ThreadError::Conflict)));
+    let (first, new) = say(&mut store, 0, id, &option("yes"), true).unwrap();
+    assert!(new && first.state == "answered");
+    drop(store);
+    let mut store = dir.open();
+    // The same order, also when the agent is gone.
+    let again = say(&mut store, 0, id, &option("yes"), false).unwrap();
+    assert_eq!(again, (first.clone(), false));
+    for (id, answer) in [(id, option("no")), (Uuid::now_v7(), option("yes"))] {
+        let other = say(&mut store, 0, id, &answer, true);
+        assert!(
+            matches!(other, Err(ThreadError::Answered(d)) if Some(&d) == first.decision.as_ref())
+        );
+    }
+    // A rejection never becomes one that the agent remembers.
+    let (no, _) = say(&mut store, 1, Uuid::now_v7(), &RequestAnswer::Reject, true).unwrap();
+    assert_eq!(no.decision.unwrap().option.as_deref(), Some("no"));
+    assert_eq!(list(&store, false), all[2..]);
+    // Its turn ends well without it, and it does not look approved.
+    finish(&mut store, attempt, 2, Ending::Done);
+    let late = say(&mut store, 2, Uuid::now_v7(), &option("yes"), true);
+    assert!(matches!(late, Err(ThreadError::Conflict)));
+    let states: Vec<_> = list(&store, true).into_iter().map(|r| r.state).collect();
+    assert_eq!(states, ["answered", "answered", "cancelled"]);
+    let after = all[1].place;
+    let rest = store.thread_requests(Some(thread), true, after).unwrap();
+    assert_eq!(rest.requests.len(), 1);
+    let ends: Vec<_> = self::all(&store, thread, 0)
+        .into_iter()
+        .filter_map(|e| match e.change {
+            ThreadChange::ItemClosed { item, ending } if item != "user" => Some(ending),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(ends, [Ending::Done, Ending::Failed, Ending::Cancelled]);
+    assert_eq!(store.thread(thread).unwrap().requests, 0);
+}
+
+#[test]
+fn long_requests_are_read_in_pages() {
+    let dir = Fixture::new();
+    let mut store = dir.open();
+    let (_, attempt) = working(&mut store, 1);
+    let long = "x".repeat(20 * 1024);
+    let events = (0..5).map(|n| ask(&format!("a{n}"), &long)).collect();
+    store.apply_agent_frame(&me(), attempt, 1, events).unwrap();
+    let (mut seen, mut after) = (0, 0);
+    loop {
+        let page = store.thread_requests(None, false, after).unwrap();
+        assert!(serde_json::to_vec(&page).unwrap().len() < 64 * 1024);
+        assert!(page.requests.iter().all(|r| r.place > after));
+        seen += page.requests.len();
+        match page.next {
+            Some(next) => after = next,
+            None => break,
+        }
+    }
+    assert_eq!(seen, 5);
 }
