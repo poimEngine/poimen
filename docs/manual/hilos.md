@@ -1,6 +1,6 @@
 # Conversar con un agente
 
-`poimen thread` crea y sigue conversaciones con agentes que hablan ACP (Agent Client Protocol). El daemon las guarda, así que puedes cerrar el cliente, reiniciar el daemon y continuar donde estabas.
+Puedes conversar con agentes que hablan ACP (Agent Client Protocol) desde la TUI (`:chat`) o con comandos JSON (`poimen thread`). Las dos vías usan las mismas conversaciones. El daemon las guarda, así que puedes cambiar de una a otra, cerrar el cliente o reiniciar el daemon y continuar donde estabas.
 
 ## Preparar un proveedor
 
@@ -15,7 +15,26 @@ acp_mode = "ask"   # el modo de permisos que el agente debe confirmar
 
 Los agentes externos pueden consumir cuota de tu cuenta.
 
-## Enviar y seguir
+## Conversar en la TUI
+
+En `poimen tui`, pulsa `Ctrl+\` y luego `C`, o escribe `:chat w1`. La lista muestra primero las conversaciones que esperan tu respuesta (`[asks you]`). Pulsa `n` para empezar una en el directorio de la terminal activa.
+
+| Dónde | Teclas |
+| --- | --- |
+| Lista | `j`/`k` mover, `Enter` abrir, `n` nueva, `Esc` cerrar |
+| Leer | `i` escribir, `a` ver lo que pide el agente, `j`/`k`, `PgUp`/`PgDn`, `g`/`G` mover, `Enter` desplegar una herramienta o su resultado, `Esc` volver a la lista |
+| Escribir | `Enter` enviar, `Alt+Enter` o `Ctrl+J` nueva línea, `Ctrl+U` borrar, `Esc` leer |
+| Permiso | `1`-`9` o `Tab` elegir, `x` rechazar, `Enter` confirmar, `j`/`k` leer, `Esc` decidir luego |
+| Siempre | `Ctrl+C` detener el turno, `Ctrl+\` salir a la navegación |
+
+- Un permiso muestra el comando o los cambios completos. Ninguna opción viene elegida, y las teclas que escribes en un mensaje nunca responden.
+- Pegar varias líneas las añade al mensaje sin enviarlo.
+- El borrador se conserva al cambiar de conversación o cerrar la vista, pero no al salir de la TUI.
+- Cerrar la vista o la TUI no detiene al agente.
+- La vista guarda los últimos 2 MiB de texto. Para leer lo anterior usa `poimen thread read`.
+- Las preguntas con formulario y la cola se gestionan por ahora con los comandos de abajo.
+
+## Enviar y seguir desde comandos
 
 Usa un espacio de `poimen workspace list`. Los ejemplos necesitan `jq`.
 

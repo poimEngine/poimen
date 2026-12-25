@@ -1,0 +1,372 @@
+use super::*;
+use poimen_domain::thread::Choice as Offered;
+use ratatui::{Terminal, backend::TestBackend};
+use std::sync::mpsc::{Receiver, channel};
+
+/// A chat whose orders stay here. Nothing answers at its socket.
+fn chat() -> (Chat, Receiver<Order>) {
+    let mut chat = Chat::new(Path::new("/nonexistent/poimen.sock"));
+    let (orders, taken) = channel();
+    chat.link.orders = orders;
+    chat.open("w1".into(), "/".into(), &Default::default());
+    chat.vendors = vec!["one".into(), "two".into()];
+    (chat, taken)
+}
+fn info(thread: Uuid) -> ThreadInfo {
+    ThreadInfo {
+        thread,
+        workspace: "w1".into(),
+        title: String::new(),
+        cwd: GitPath::new(b"/"),
+        created_at_ms: 0,
+        phase: "working".into(),
+        reason: String::new(),
+        last: 9,
+        bytes: 0,
+        vendor: Some("one".into()),
+        queued: 0,
+        paused: false,
+        agent: true,
+        steering: false,
+        requests: 0,
+    }
+}
+fn press(chat: &mut Chat, keys: &str) {
+    for c in keys.chars() {
+        let code = match c {
+            '\r' => KeyCode::Enter,
+            '\t' => KeyCode::Tab,
+            '\u{1b}' => KeyCode::Esc,
+            c => KeyCode::Char(c),
+        };
+        assert_eq!(
+            chat.key(KeyEvent::new(code, KeyModifiers::NONE)),
+            After::Stay
+        );
+    }
+}
+fn control(chat: &mut Chat, c: char) -> After {
+    chat.key(KeyEvent::new(KeyCode::Char(c), KeyModifiers::CONTROL))
+}
+fn screen(chat: &mut Chat) -> String {
+    let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
+    let draw = |f: &mut ratatui::Frame<'_>| draw(f, chat, true, ratatui::style::Color::Blue);
+    terminal.draw(draw).unwrap();
+    let cells = terminal.backend().buffer().content().chunks(80);
+    let rows = cells.map(|row| row.iter().map(|c| c.symbol()).collect::<String>());
+    rows.collect::<Vec<_>>().join("\n")
+}
+fn events(turn: Uuid, changes: Vec<ThreadChange>) -> Vec<ThreadEvent> {
+    let all = changes.into_iter().enumerate();
+    all.map(|(n, change)| ThreadEvent {
+        seq: n as u64 + 1,
+        turn,
+        change,
+    })
+    .collect()
+}
+fn said(id: &str, kind: ItemKind, text: &str) -> Vec<ThreadChange> {
+    vec![
+        ThreadChange::ItemOpened {
+            item: id.into(),
+            kind,
+            of: None,
+        },
+        ThreadChange::ItemText {
+            item: id.into(),
+            text: text.into(),
+        },
+        ThreadChange::ItemClosed {
+            item: id.into(),
+            ending: Ending::Done,
+        },
+    ]
+}
+fn news(chat: &mut Chat, turn: Uuid, changes: Vec<ThreadChange>, requests: Vec<ThreadRequest>) {
+    let thread = chat.talk.as_ref().unwrap().thread;
+    chat.apply(Update::Events {
+        cut: false,
+        events: events(turn, changes),
+        info: Box::new(info(thread)),
+        requests,
+    });
+}
+fn permission(thread: Uuid, detail: &str) -> ThreadRequest {
+    let option = |id: &str, name: &str, kind| Offered {
+        id: id.into(),
+        name: name.into(),
+        kind,
+    };
+    ThreadRequest {
+        thread,
+        request: Uuid::now_v7(),
+        place: 1,
+        turn: Uuid::now_v7(),
+        item: "ask".into(),
+        asked_at_ms: 0,
+        state: "pending".into(),
+        ask: Ask::Permission {
+            title: "Terminal\u{1b}[2J".into(),
+            detail: detail.into(),
+            omitted: 0,
+            options: vec![
+                option("yes", "Allow", ChoiceKind::AllowOnce),
+                option("always", "Allow all", ChoiceKind::AllowAlways),
+            ],
+        },
+        decision: None,
+    }
+}
+
+#[test]
+fn nothing_of_the_agent_obeys_and_the_screen_is_ascii() {
+    let (mut chat, _orders) = chat();
+    let thread = Uuid::now_v7();
+    chat.enter(thread, Mode::Read);
+    let bad = "a\u{1b}]0;x\u{7}\u{9b}2J\u{7f}\u{202e}b";
+    let mut all = vec![ThreadChange::TurnStarted];
+    for (n, kind) in [
+        ItemKind::UserMessage,
+        ItemKind::AgentMessage,
+        ItemKind::ReasoningSummary,
+        ItemKind::ToolCall,
+        ItemKind::ToolResult,
+        ItemKind::Plan,
+        ItemKind::Request,
+        ItemKind::Error,
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        all.extend(said(&n.to_string(), kind, bad));
+    }
+    let mut asked = permission(thread, &format!("{bad}\nrm -rf"));
+    if let Ask::Permission { options, .. } = &mut asked.ask {
+        options[0].name = bad.into();
+    }
+    news(&mut chat, Uuid::now_v7(), all, vec![asked]);
+    chat.talk.as_mut().unwrap().info.as_mut().unwrap().title = bad.into();
+    chat.paste(bad);
+    for keys in ["", "i", "\u{1b}a", "\u{1b}\u{1b}"] {
+        press(&mut chat, keys);
+        if chat.talk.is_none() {
+            let mut one = info(thread);
+            one.title = bad.into();
+            one.vendor = Some(bad.into());
+            chat.apply(Update::Threads(vec![one]));
+        }
+        chat.note = bad.into();
+        let screen = screen(&mut chat);
+        assert!(screen.contains("a ]0;x  2J b"), "{screen}");
+        let plain = |c: char| c == '\n' || (' '..='~').contains(&c);
+        assert!(screen.chars().all(plain), "{screen}");
+    }
+}
+
+#[test]
+fn a_permission_needs_a_choice_and_shows_every_word_first() {
+    let (mut chat, orders) = chat();
+    let (thread, turn) = (Uuid::now_v7(), Uuid::now_v7());
+    chat.enter(thread, Mode::Write);
+    let detail: String = (0..40).map(|n| format!("line {n}\n")).collect();
+    let asked = permission(thread, &detail);
+    news(&mut chat, turn, vec![], vec![asked.clone()]);
+    // While writing, no key answers.
+    press(&mut chat, "a1x");
+    assert!(screen(&mut chat).contains("The agent asks: Terminal [2J | Esc, then a to answer"));
+    press(&mut chat, "\u{1b}a\r");
+    assert_eq!(chat.note, "Choose an option first");
+    chat.note.clear();
+    let shown = screen(&mut chat);
+    assert!(shown.contains("Allow all (the agent may remember it, even later)"));
+    assert!(
+        shown.contains("more lines") && !shown.contains("line 39"),
+        "{shown}"
+    );
+    for _ in 0..60 {
+        press(&mut chat, "j");
+        screen(&mut chat);
+    }
+    let shown = screen(&mut chat);
+    assert!(shown.contains("line 39") && !shown.contains("more lines"));
+    // It stopped at the end.
+    press(&mut chat, "k9");
+    assert!(screen(&mut chat).contains("1 more lines"));
+    press(&mut chat, "2");
+    assert!(screen(&mut chat).contains("> 2 Allow all"));
+    assert!(orders.try_recv().is_err());
+    press(&mut chat, "1\r");
+    let answer = |order| match order {
+        Order::Answer {
+            request, answer, ..
+        } => (request, answer),
+        other => panic!("{other:?}"),
+    };
+    let yes = RequestAnswer::Option { id: "yes".into() };
+    assert_eq!(answer(orders.try_recv().unwrap()), (asked.request, yes));
+    press(&mut chat, "ax\r");
+    let no = (asked.request, RequestAnswer::Reject);
+    assert_eq!(answer(orders.try_recv().unwrap()), no);
+    // Somebody else answers it, and another one takes its place.
+    press(&mut chat, "a1");
+    let other = permission(thread, "other");
+    news(&mut chat, turn, vec![], vec![other.clone()]);
+    press(&mut chat, "\r");
+    assert!(orders.try_recv().is_err());
+    press(&mut chat, "a\t\t\t\r");
+    let no = (other.request, RequestAnswer::Reject);
+    assert_eq!(answer(orders.try_recv().unwrap()), no);
+}
+
+#[test]
+fn a_message_is_written_in_lines_and_never_lost() {
+    let (mut chat, orders) = chat();
+    let (thread, turn) = (Uuid::now_v7(), Uuid::now_v7());
+    chat.enter(thread, Mode::Read);
+    chat.paste("qq\n");
+    assert!(chat.drafts.is_empty());
+    press(&mut chat, "iuno");
+    chat.key(KeyEvent::new(KeyCode::Enter, KeyModifiers::ALT));
+    control(&mut chat, 'j');
+    chat.paste("dos\r\ntres");
+    let text = "uno\n\ndos\ntres";
+    // Before the conversation arrives it is not known who answers.
+    press(&mut chat, "\r");
+    assert!(orders.try_recv().is_err());
+    news(&mut chat, turn, vec![ThreadChange::TurnStarted], vec![]);
+    // It stays through a visit to the list.
+    press(&mut chat, "\u{1b}\u{1b}");
+    chat.enter(thread, Mode::Write);
+    news(&mut chat, turn, vec![ThreadChange::TurnStarted], vec![]);
+    assert!(screen(&mut chat).contains("tres"));
+    press(&mut chat, "\r");
+    let first = orders.try_recv().unwrap();
+    let Order::Send {
+        id,
+        text: sent,
+        vendor,
+        ..
+    } = &first
+    else {
+        panic!()
+    };
+    assert_eq!((&**sent, vendor.as_deref()), (text, Some("one")));
+    // One at a time. If it fails, it comes back before what was written later.
+    press(&mut chat, "new\r");
+    assert!(orders.try_recv().is_err());
+    chat.answered(first.clone(), Err("busy".into()));
+    assert_eq!(chat.drafts[&thread].text, format!("{text}new"));
+    assert!(screen(&mut chat).contains("Not sent: busy"));
+    for _ in 0..3 {
+        chat.key(KeyEvent::new(KeyCode::Backspace, KeyModifiers::NONE));
+    }
+    // The same text is the same message, and another one is not.
+    press(&mut chat, "\r");
+    assert_eq!(orders.try_recv().unwrap(), first);
+    chat.answered(first.clone(), Err("busy".into()));
+    press(&mut chat, "!\r");
+    let Order::Send { id: other, .. } = orders.try_recv().unwrap() else {
+        panic!()
+    };
+    assert_ne!(&other, id);
+    // Ctrl-C stops the turn that is on the screen, and Esc does not.
+    press(&mut chat, "\u{1b}");
+    assert!(orders.try_recv().is_err());
+    assert_eq!(control(&mut chat, 'c'), After::Stay);
+    assert_eq!(orders.try_recv().unwrap(), Order::Stop { thread, turn });
+    chat.talk.as_mut().unwrap().info.as_mut().unwrap().phase = "idle".into();
+    control(&mut chat, 'c');
+    assert!(orders.try_recv().is_err());
+    for mode in ['i', 'a', '?'] {
+        press(&mut chat, &mode.to_string());
+        assert_eq!(control(&mut chat, '\\'), After::Navigation);
+        press(&mut chat, "\u{1b}");
+    }
+}
+
+#[test]
+fn a_new_conversation_asks_who_answers() {
+    let (mut chat, orders) = chat();
+    chat.vendors.clear();
+    press(&mut chat, "n");
+    assert!(chat.note.contains("acp_mode"));
+    chat.vendors = vec!["one".into(), "two".into()];
+    press(&mut chat, "nn");
+    let new = orders.try_recv().unwrap();
+    assert!(orders.try_recv().is_err());
+    let Order::Create { id, .. } = new.clone() else {
+        panic!()
+    };
+    chat.answered(new, Ok(()));
+    press(&mut chat, "j\rhi");
+    let mut empty = info(id);
+    empty.vendor = None;
+    chat.apply(Update::Events {
+        cut: false,
+        events: vec![],
+        info: Box::new(empty),
+        requests: vec![],
+    });
+    press(&mut chat, "\r");
+    let Order::Send { vendor, thread, .. } = orders.try_recv().unwrap() else {
+        panic!()
+    };
+    assert_eq!((vendor.as_deref(), thread), (Some("two"), id));
+    // Those that wait for the user go first.
+    press(&mut chat, "\u{1b}\u{1b}");
+    let mut asks = info(Uuid::now_v7());
+    asks.requests = 1;
+    asks.title = "second".into();
+    chat.apply(Update::Threads(vec![info(id), asks]));
+    let shown = screen(&mut chat);
+    let place = |text: &str| shown.find(text).unwrap();
+    assert!(place("[asks you]") < place("[working]"), "{shown}");
+    assert!(place("second") < place("[working]"));
+}
+
+#[test]
+fn a_tool_unfolds_and_the_oldest_text_is_forgotten() {
+    let (mut chat, _orders) = chat();
+    let (thread, turn) = (Uuid::now_v7(), Uuid::now_v7());
+    chat.enter(thread, Mode::Read);
+    let mut all = said("t", ItemKind::ToolCall, "cargo test");
+    all.extend(said("r", ItemKind::ToolResult, "first\nsecond\nthird"));
+    news(&mut chat, turn, all, vec![]);
+    let shown = screen(&mut chat);
+    assert!(shown.contains("    Tool: cargo test") && !shown.contains("second"));
+    assert!(shown.contains("[+] Result: first (+2 lines)"), "{shown}");
+    press(&mut chat, "\r");
+    assert!(screen(&mut chat).contains("[-] Result"));
+    assert!(screen(&mut chat).contains("    third"));
+    press(&mut chat, "k\r");
+    assert!(!screen(&mut chat).contains("third"));
+    let end = vec![ThreadChange::TurnEnded {
+        ending: Ending::Cancelled,
+    }];
+    news(&mut chat, turn, end, vec![]);
+    press(&mut chat, "g");
+    let next = Uuid::now_v7();
+    for n in 0..5 {
+        let text = format!("{n}{}", "x ".repeat(KEPT / 8));
+        let one = said(&n.to_string(), ItemKind::AgentMessage, &text);
+        news(&mut chat, next, one, vec![]);
+    }
+    let talk = chat.talk.as_mut().unwrap();
+    let kept: usize = talk.items.iter().map(|i| i.text.len()).sum();
+    assert!(kept <= KEPT && kept > KEPT / 2 && talk.cut);
+    assert_eq!(talk.spot, Some((0, 0)));
+    let start = std::time::Instant::now();
+    assert!(screen(&mut chat).contains("Older text: poimen thread read"));
+    eprintln!("first draw {:?}", start.elapsed());
+    let start = std::time::Instant::now();
+    screen(&mut chat);
+    eprintln!("next draw {:?}", start.elapsed());
+    press(&mut chat, "G");
+    let one = said("big", ItemKind::AgentMessage, &"é".repeat(KEPT));
+    news(&mut chat, next, one, vec![]);
+    let kept: usize = {
+        let items = &chat.talk.as_ref().unwrap().items;
+        items.iter().map(|i| i.text.len()).sum()
+    };
+    assert!(kept <= KEPT, "{kept}");
+}

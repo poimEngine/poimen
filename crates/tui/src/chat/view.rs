@@ -1,0 +1,453 @@
+//! The chat on the whole screen. Everything of its own is ASCII, except the
+//! line above the message.
+use super::text::{clean, fit, line, rows, width};
+use super::*;
+use ratatui::Frame;
+use ratatui::layout::{Position, Rect};
+use ratatui::style::{Color, Modifier, Style};
+use ratatui::text::Line;
+use ratatui::widgets::{Clear, Paragraph};
+
+/// Rows of the message on the screen, at most.
+const COMPOSER: usize = 6;
+const HELP: &[&str] = &[
+    "Conversations",
+    "  j k           move            Enter   open",
+    "  n             new one         Esc     close",
+    "Reading",
+    "  i             write a message",
+    "  a             see what the agent asks, and answer",
+    "  j k PgUp PgDn move            g G     start and end",
+    "  Enter         unfold or fold a tool, its result or a thought",
+    "  Esc           back to the conversations; the agent goes on",
+    "Writing",
+    "  Enter         send            Alt-Enter or Ctrl-J   new line",
+    "  Ctrl-U        clear           Esc     read, and keep the message",
+    "Always",
+    "  Ctrl-C        stop the agent's turn",
+    "  Ctrl-\\        leave to the navigation",
+    "",
+    "The same conversations from a terminal: poimen thread --help",
+];
+
+fn state(info: &ThreadInfo) -> &str {
+    match &*info.phase {
+        "idle" => "ready",
+        "cancel_pending" => "stopping",
+        other => other,
+    }
+}
+
+/// The rows of an item.
+pub(super) fn item(item: &Item, columns: usize) -> Vec<String> {
+    use ItemKind::*;
+    let ending = match item.ending {
+        None => " ...",
+        Some(Ending::Done) => "",
+        Some(Ending::Failed) => " (failed)",
+        Some(Ending::Cancelled) => " (stopped)",
+    };
+    let label = match item.kind {
+        None => return vec![format!("-- The turn ended{ending} --"), String::new()],
+        Some(UserMessage) if item.id.starts_with("steer:") => "You, during the turn",
+        Some(UserMessage) => "You",
+        Some(AgentMessage) => "Agent",
+        Some(ReasoningSummary) => "Thought",
+        Some(ToolCall) => "Tool",
+        Some(ToolResult) => "Result",
+        Some(Plan) => "Plan",
+        Some(Request) => "Asks",
+        Some(Error) => "Error",
+    };
+    let text = item.text.trim_end_matches('\n');
+    if item.folds() || matches!(item.kind, Some(Request | Error)) {
+        let first = format!("{label}: {}", text.lines().next().unwrap_or_default());
+        let more = text.lines().count().saturating_sub(1);
+        let room = columns.saturating_sub(4 + ending.len());
+        let folds = item.folds() && (more > 0 || width(&first) > room);
+        if !folds || !item.open {
+            let mark = if folds { "[+] " } else { "    " };
+            let count = match more {
+                0 => String::new(),
+                1 => " (+1 line)".into(),
+                n => format!(" (+{n} lines)"),
+            };
+            if folds {
+                let first = fit(&first, room.saturating_sub(count.len()));
+                return vec![format!("{mark}{first}{count}{ending}")];
+            }
+            let all = format!("{label}: {text}{ending}");
+            let all = rows(&all, columns.saturating_sub(4).max(1))
+                .into_iter()
+                .map(|r| format!("{mark}{}", &all[r]));
+            return all.collect();
+        }
+        let mut out = vec![format!("[-] {label}{ending}")];
+        let inside = rows(text, columns.saturating_sub(4).max(1));
+        out.extend(inside.into_iter().map(|r| format!("    {}", &text[r])));
+        return out;
+    }
+    let mut out = vec![format!("{label}{ending}")];
+    let inside = rows(text, columns.max(1)).into_iter();
+    out.extend(inside.map(|r| text[r].to_owned()));
+    out.push(String::new());
+    out
+}
+
+pub(crate) fn draw(frame: &mut Frame<'_>, chat: &mut Chat, ascii: bool, accent: Color) {
+    let area = frame.area();
+    frame.render_widget(Clear, area);
+    if area.width < 20 || area.height < 6 {
+        frame.render_widget(Paragraph::new("Too small"), area);
+        return;
+    }
+    let strong = match ascii {
+        true => Style::default().add_modifier(Modifier::BOLD),
+        false => Style::default().fg(accent).add_modifier(Modifier::BOLD),
+    };
+    let bar = Style::default().add_modifier(Modifier::REVERSED);
+    let columns = area.width as usize;
+    let row = |at: u16| Rect::new(area.x, area.y + at, area.width, 1);
+    let padded = |text: String| {
+        let text = fit(&text, columns);
+        let rest = columns - width(&text);
+        Line::from(text + &" ".repeat(rest)).style(bar)
+    };
+    frame.render_widget(Paragraph::new(padded(header(chat))), row(0));
+    let hint = match (&chat.offline, chat.note.is_empty()) {
+        (Some(_), _) => " The daemon does not answer. Trying again".into(),
+        (None, false) => format!(" {}", line(&chat.note)),
+        (None, true) => hint(chat),
+    };
+    frame.render_widget(Paragraph::new(padded(hint)), row(area.height - 1));
+    let body = Rect::new(area.x, area.y + 1, area.width, area.height - 2);
+    chat.size = (columns, body.height as usize);
+    if chat.help {
+        let help = HELP.iter().map(|l| Line::from(*l));
+        frame.render_widget(Paragraph::new(help.collect::<Vec<_>>()), body);
+        return;
+    }
+    let Some(talk) = &mut chat.talk else {
+        frame.render_widget(Paragraph::new(list(chat, body)), body);
+        return;
+    };
+    match talk.mode {
+        Mode::Vendor(at) => {
+            let mut lines = vec![Line::from("Who answers? It stays with the conversation.")];
+            lines.push(Line::default());
+            lines.extend(chat.vendors.iter().enumerate().map(|(n, name)| {
+                let name = fit(&line(name), columns - 2);
+                pick(
+                    format!("{} {name}", if n == at { ">" } else { " " }),
+                    n == at,
+                )
+            }));
+            let first = (at + 3).saturating_sub(body.height as usize) as u16;
+            frame.render_widget(Paragraph::new(lines).scroll((first, 0)), body);
+        }
+        Mode::Answer { .. } => card(frame, talk, body, strong),
+        Mode::Read | Mode::Write => {
+            let draft = chat.drafts.entry(talk.thread).or_default();
+            conversation(frame, talk, draft, body, ascii, strong);
+        }
+    }
+}
+
+fn pick(text: String, selected: bool) -> Line<'static> {
+    let style = match selected {
+        true => Style::default().add_modifier(Modifier::REVERSED),
+        false => Style::default(),
+    };
+    Line::from(text).style(style)
+}
+
+fn header(chat: &Chat) -> String {
+    let Some(talk) = &chat.talk else {
+        return format!(" Chat {}", chat.workspace);
+    };
+    let mut out = format!(" Chat {}", chat.workspace);
+    let Some(info) = &talk.info else {
+        return out + " | loading";
+    };
+    let vendor = info.vendor.as_ref().or(talk.vendor.as_ref());
+    out += &format!(" | {}", state(info));
+    if let Some(vendor) = vendor {
+        out += &format!(" | {}", line(vendor));
+    }
+    if info.queued > 0 {
+        let paused = if info.paused { ", paused" } else { "" };
+        out += &format!(" | queue {}{paused}", info.queued);
+    }
+    out + &format!(" | {}", title(info))
+}
+
+fn title(info: &ThreadInfo) -> String {
+    match line(&info.title) {
+        title if title.trim().is_empty() => format!("({})", short(info.thread)),
+        title => title,
+    }
+}
+
+/// The end of a UID, because UIDs from the same moment start alike.
+fn short(id: Uuid) -> String {
+    let id = id.to_string();
+    id[id.len() - 8..].into()
+}
+
+fn hint(chat: &Chat) -> String {
+    let Some(talk) = &chat.talk else {
+        return " j/k move | Enter open | n new | ? help | Esc close".into();
+    };
+    let text = match talk.mode {
+        Mode::Read => "i write | j/k move | Enter unfold | Ctrl-C stop | ? help | Esc back",
+        Mode::Write => "Enter send | Alt-Enter new line | Ctrl-C stop | Esc read",
+        Mode::Vendor(_) => "j/k move | Enter choose | Esc later",
+        Mode::Answer { choice: None, .. } => {
+            "1-9 or Tab choose | x reject | j/k read | Esc not now"
+        }
+        Mode::Answer { .. } => "Enter confirm | 1-9, x change | j/k read | Esc not now",
+    };
+    format!(" {text}")
+}
+
+fn list(chat: &Chat, body: Rect) -> Vec<Line<'static>> {
+    let Some(all) = &chat.threads else {
+        return vec![Line::from("Loading")];
+    };
+    if all.is_empty() {
+        return vec![
+            Line::from("No conversations in this workspace."),
+            Line::from("Press n to start one."),
+        ];
+    }
+    let now = all.iter().position(|t| Some(t.thread) == chat.selected);
+    let height = body.height as usize;
+    let first = now.unwrap_or(0).saturating_sub(height.saturating_sub(1));
+    let shown = all.iter().enumerate().skip(first).take(height);
+    let lines = shown.map(|(at, info)| {
+        let selected = Some(at) == now;
+        let state = match info.requests {
+            0 => format!("[{}]", state(info)),
+            _ => "[asks you]".into(),
+        };
+        let vendor = info.vendor.as_deref().map(line).unwrap_or_default();
+        let vendor = fit(&vendor, 14);
+        let start = format!("{} {state:<11} ", if selected { ">" } else { " " });
+        let room = (body.width as usize).saturating_sub(start.len() + width(&vendor) + 2);
+        let title = fit(&title(info), room);
+        let gap = " ".repeat(room - width(&title) + 1);
+        pick(format!("{start}{title}{gap}{vendor}"), selected)
+    });
+    lines.collect()
+}
+
+fn conversation(
+    frame: &mut Frame<'_>,
+    talk: &mut Talk,
+    draft: &Draft,
+    body: Rect,
+    ascii: bool,
+    strong: Style,
+) {
+    let columns = body.width as usize;
+    let writing = talk.mode == Mode::Write;
+    let written = rows(&draft.text, columns);
+    let (cursor, column) = draft.place(columns);
+    let tall = match (writing, draft.text.is_empty()) {
+        (false, true) => 0,
+        _ => written.len().min(COMPOSER),
+    };
+    // What waits for the user is always in sight.
+    let mut notes = vec![];
+    if let Some(first) = talk.requests.first() {
+        let more = match talk.requests.len() {
+            1 => String::new(),
+            n => format!(" (1 of {n})"),
+        };
+        let key = if writing { "Esc, then a" } else { "a" };
+        let end = format!("{more} | {key} to answer");
+        let ask = format!("! The agent asks: {}", line(first.ask.title()));
+        let room = columns.saturating_sub(end.len());
+        notes.push(Line::from(fit(&ask, room) + &end).style(strong));
+    }
+    if let Some(text) = &talk.sending {
+        notes.push(Line::from(fit(
+            &format!("Sending: {}", line(text)),
+            columns,
+        )));
+    }
+    let below = notes.len() + tall + usize::from(tall > 0);
+    let height = (body.height as usize).saturating_sub(below);
+    let part = |at: usize, rows: usize| {
+        let at = (at as u16).min(body.height);
+        let rows = (rows as u16).min(body.height - at);
+        Rect::new(body.x, body.y + at, body.width, rows)
+    };
+    let text = transcript(talk, columns, height, strong);
+    frame.render_widget(Paragraph::new(text), part(0, height));
+    let count = notes.len();
+    frame.render_widget(Paragraph::new(notes), part(height, count));
+    if tall == 0 {
+        return;
+    }
+    let edge = if ascii { "-" } else { "\u{2500}" };
+    let at = height + count;
+    frame.render_widget(Paragraph::new(edge.repeat(columns)), part(at, 1));
+    let first = (cursor + 1).saturating_sub(tall);
+    let shown = written.into_iter().skip(first).take(tall);
+    let shown: Vec<_> = shown
+        .map(|r| Line::from(draft.text[r].to_owned()))
+        .collect();
+    frame.render_widget(Paragraph::new(shown), part(at + 1, tall));
+    if writing {
+        let x = column.min(columns - 1) as u16;
+        let y = part(at + 1 + cursor - first, 1).y;
+        frame.set_cursor_position(Position::new(body.x + x, y));
+    }
+}
+
+fn transcript(talk: &mut Talk, columns: usize, height: usize, strong: Style) -> Vec<Line<'static>> {
+    talk.lay_out(columns);
+    let total: usize = talk.items.iter().map(|i| i.rows.len()).sum();
+    if total == 0 {
+        let text = match &talk.info {
+            None => "Loading",
+            Some(_) => "Nothing here yet. Press i and write.",
+        };
+        return vec![Line::from(text)];
+    }
+    let cursor = talk.spot.map(|(item, row)| {
+        let before = talk.items[..item].iter();
+        before.map(|i| i.rows.len()).sum::<usize>() + row
+    });
+    let last = total.saturating_sub(height);
+    let first = cursor.map_or(last, |c| c.saturating_sub(height / 2).min(last));
+    let mut out = vec![];
+    let mut at = 0;
+    for item in &talk.items {
+        if at + item.rows.len() <= first {
+            at += item.rows.len();
+            continue;
+        }
+        for (row, text) in item.rows.iter().enumerate() {
+            if at >= first && out.len() < height {
+                let style = match () {
+                    _ if Some(at) == cursor => Style::default().add_modifier(Modifier::REVERSED),
+                    _ if row == 0 && !item.folds() => strong,
+                    _ => Style::default(),
+                };
+                // An empty row would hide the cursor.
+                let text = if text.is_empty() { " " } else { text };
+                out.push(Line::from(text.to_owned()).style(style));
+            }
+            at += 1;
+        }
+        if out.len() >= height {
+            break;
+        }
+    }
+    if first == 0 && talk.cut && !out.is_empty() {
+        let id = talk.thread;
+        let text = format!("-- Older text: poimen thread read {id} --");
+        out[0] = Line::from(fit(&text, columns)).style(strong);
+    }
+    out
+}
+
+/// A request with all its words, and what the user can answer.
+fn card(frame: &mut Frame<'_>, talk: &mut Talk, body: Rect, strong: Style) {
+    let columns = body.width as usize;
+    let Mode::Answer {
+        request,
+        choice,
+        top,
+    } = &mut talk.mode
+    else {
+        return;
+    };
+    let Some(asked) = talk.requests.iter().find(|r| r.request == *request) else {
+        return;
+    };
+    let wrapped = |text: &str, style: Style| {
+        let all = rows(text, columns).into_iter();
+        let all = all.map(|r| Line::from(text[r].to_owned()).style(style));
+        all.collect::<Vec<_>>()
+    };
+    let plain = Style::default();
+    let mut answers = vec![];
+    let mut text;
+    match &asked.ask {
+        Ask::Permission {
+            title,
+            detail,
+            omitted,
+            options,
+        } => {
+            text = wrapped(
+                &format!("The agent asks for permission: {}", clean(title)),
+                strong,
+            );
+            text.push(Line::default());
+            text.extend(wrapped(&clean(detail), plain));
+            if *omitted > 0 {
+                let words = format!("{omitted} bytes are missing here. Reject it if you doubt.");
+                text.extend(wrapped(&words, strong));
+            }
+            for (at, option) in options.iter().enumerate() {
+                let note = match option.kind {
+                    ChoiceKind::AllowAlways => " (the agent may remember it, even later)",
+                    ChoiceKind::RejectAlways => " (the agent may remember it)",
+                    _ => "",
+                };
+                // From the tenth on, only Tab reaches them.
+                let key = if at < 9 { at + 1 } else { 0 };
+                let key = if key == 0 {
+                    "-".into()
+                } else {
+                    key.to_string()
+                };
+                let name = format!("{key} {}{note}", line(&option.name));
+                answers.push((name, *choice == Some(Choice::Option(at))));
+            }
+        }
+        Ask::Question { message, .. } => {
+            text = wrapped("The agent has a question", strong);
+            text.push(Line::default());
+            text.extend(wrapped(&clean(message), plain));
+            text.push(Line::default());
+            let id = talk.thread;
+            let how = format!("Answer it with: poimen thread answer {id} {request} --form JSON");
+            text.extend(wrapped(&how, plain));
+        }
+    }
+    let reject = *choice == Some(Choice::Reject);
+    answers.push(("x Reject, only this time".into(), reject));
+    let mut below = vec![];
+    let mut chosen = 0;
+    for (name, selected) in answers {
+        let style = match selected {
+            true => plain.add_modifier(Modifier::REVERSED),
+            false => plain,
+        };
+        let mark = if selected { "> " } else { "  " };
+        below.extend(wrapped(&format!("{mark}{name}"), style));
+        if selected {
+            chosen = below.len();
+        }
+    }
+    let height = body.height as usize;
+    let options = below.len().min(height / 2);
+    let above = height - options - 1;
+    *top = (*top).min(text.len().saturating_sub(above));
+    let left = text.len().saturating_sub(*top + above);
+    let edge = match left {
+        0 => "-".repeat(columns),
+        n => fit(&format!("-- {n} more lines: j or PgDn --"), columns),
+    };
+    let skip = chosen.saturating_sub(options);
+    let mut out: Vec<_> = text.into_iter().skip(*top).take(above).collect();
+    out.resize(above, Line::default());
+    out.push(Line::from(edge).style(strong));
+    out.extend(below.into_iter().skip(skip).take(options));
+    frame.render_widget(Paragraph::new(out), body);
+}

@@ -14,8 +14,8 @@ use crate::mouse::encode_pty_mouse;
 use crate::split::{PaneLayout, SplitAxis};
 use crate::workspace_tree::{Directory, TreeRow, build_tab_bar};
 use crossterm::event::{
-    self, DisableMouseCapture, EnableMouseCapture, Event, KeyCode, KeyEventKind, MouseButton,
-    MouseEventKind,
+    self, DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, EnableMouseCapture,
+    Event, KeyCode, KeyEventKind, MouseButton, MouseEventKind,
 };
 use crossterm::execute;
 use crossterm::terminal::{
@@ -374,6 +374,8 @@ fn holder_call(
 struct TerminalGuard {
     terminal: Terminal<CrosstermBackend<Stdout>>,
     mouse_enabled: bool,
+    /// Whether pasted text comes whole instead of as keys. Only the chat uses it.
+    paste: bool,
 }
 
 impl TerminalGuard {
@@ -404,7 +406,23 @@ impl TerminalGuard {
         Ok(Self {
             terminal,
             mouse_enabled,
+            paste: false,
         })
+    }
+
+    fn set_paste(&mut self, whole: bool) {
+        if self.paste == whole {
+            return;
+        }
+        let backend = self.terminal.backend_mut();
+        let ok = if whole {
+            execute!(backend, EnableBracketedPaste).is_ok()
+        } else {
+            execute!(backend, DisableBracketedPaste).is_ok()
+        };
+        if ok {
+            self.paste = whole;
+        }
     }
 
     fn set_mouse_enabled(&mut self, enabled: bool) {
@@ -424,6 +442,7 @@ impl TerminalGuard {
 
 impl Drop for TerminalGuard {
     fn drop(&mut self) {
+        self.set_paste(false);
         if self.mouse_enabled {
             let _ = execute!(self.terminal.backend_mut(), DisableMouseCapture);
         }
@@ -1174,6 +1193,9 @@ pub fn run_tui(runtime_dir: &Path, poimen_exe: &Path, ascii_only: bool) -> Resul
     let mut guard = TerminalGuard::enter(initial_cfg.tui.mouse)?;
 
     let mut work: Option<crate::work::Console> = None;
+    // It stays when it is closed, with the messages that were not sent.
+    let mut chat: Option<crate::chat::Chat> = None;
+    let mut want_chat: Option<Option<String>> = None;
     let mut notices = crate::plugins::Notices::default();
     notices.poll(&mut |r| daemon.call(r)); // from here on, everything is news
     let mut remote_term: Option<crate::remote::RemoteTerm> = None;
@@ -1431,6 +1453,33 @@ pub fn run_tui(runtime_dir: &Path, poimen_exe: &Path, ascii_only: bool) -> Resul
         } else if let Some(console) = &mut work {
             needs_draw |= console.tick(&mut state.work, &mut state.overlay_selected);
         }
+        if let Some(name) = want_chat.take() {
+            needs_draw = true;
+            let config = current_cfg.as_ref().map(|c| c.get().config.clone());
+            let named = name.map(|n| n.parse::<WorkspaceId>());
+            match named.transpose().map(|n| n.or(state.active_workspace)) {
+                Err(_) => state.status_message = Some("usage: :chat [workspace]".into()),
+                Ok(None) => state.status_message = Some("no workspace, use :chat w1".into()),
+                Ok(Some(workspace)) => {
+                    let here = (Some(workspace) == state.active_workspace)
+                        .then(|| active_workspace_cwd(&state))
+                        .flatten();
+                    let cwd = here.or_else(|| std::env::current_dir().ok());
+                    let socket = poimen_daemon::socket_path(&runtime_dir);
+                    chat.get_or_insert_with(|| crate::chat::Chat::new(&socket))
+                        .open(
+                            workspace.to_string(),
+                            cwd.unwrap_or_default(),
+                            &config.unwrap_or_default(),
+                        );
+                    state.overlay = OverlayMode::None;
+                    guard.set_paste(true);
+                }
+            }
+        }
+        if let Some(chat) = chat.as_mut().filter(|c| c.is_open()) {
+            needs_draw |= chat.tick();
+        }
         if let Some((machine, target, write)) = want_remote.take() {
             begin_remote(
                 &mut daemon,
@@ -1501,8 +1550,12 @@ pub fn run_tui(runtime_dir: &Path, poimen_exe: &Path, ascii_only: bool) -> Resul
             let mut layout_metrics = LayoutMetrics::default();
             guard
                 .terminal
-                .draw(|f| {
-                    layout_metrics = render_with_layout(f, &state);
+                .draw(|f| match chat.as_mut().filter(|c| c.is_open()) {
+                    Some(chat) => {
+                        let ascii = state.effective_ascii();
+                        crate::chat::draw(f, chat, ascii, crate::layout::accent(&state));
+                    }
+                    None => layout_metrics = render_with_layout(f, &state),
                 })
                 .map_err(|e| format!("draw error: {e}"))?;
             needs_draw = false;
@@ -1522,565 +1575,270 @@ pub fn run_tui(runtime_dir: &Path, poimen_exe: &Path, ascii_only: bool) -> Resul
         }
 
         if event::poll(Duration::from_millis(20)).map_err(|e| format!("poll error: {e}"))? {
-            let pending_action: Option<Action> = match event::read()
-                .map_err(|e| format!("read event: {e}"))?
-            {
-                Event::Key(key) => {
-                    if key.kind == KeyEventKind::Release {
-                        None
-                    } else if state.overlay == OverlayMode::Work {
+            let event = event::read().map_err(|e| format!("read event: {e}"))?;
+            let talking = chat.as_mut().filter(|c| c.is_open());
+            let pending_action: Option<Action> = match (event, talking) {
+                (Event::Key(key), Some(chat)) if key.kind != KeyEventKind::Release => {
+                    needs_draw = true;
+                    let after = chat.key(key);
+                    if after != crate::chat::After::Stay {
+                        chat.close();
+                        guard.set_paste(false);
+                        router.focus = match after {
+                            crate::chat::After::Navigation => FocusMode::Nav,
+                            _ => FocusMode::Pty,
+                        };
+                    }
+                    None
+                }
+                (Event::Paste(text), Some(chat)) => {
+                    needs_draw = true;
+                    chat.paste(&text);
+                    None
+                }
+                (Event::Mouse(mouse), Some(chat)) => {
+                    if matches!(
+                        mouse.kind,
+                        MouseEventKind::ScrollDown | MouseEventKind::ScrollUp
+                    ) {
                         needs_draw = true;
-                        if work.as_mut().is_none_or(|console| {
-                            console.key(key, &mut state.work, &mut state.overlay_selected)
-                        }) {
-                            state.overlay = OverlayMode::None;
-                            router.focus = FocusMode::Pty;
-                        }
-                        None
-                    } else if state.overlay == OverlayMode::Remote {
-                        needs_draw = true;
-                        // Ctrl-\ (or Esc, while it is still connecting) leaves; everything else goes
-                        // to the other machine's terminal, which owns the keyboard like any pane.
-                        let ctrl = key.modifiers.contains(event::KeyModifiers::CONTROL);
-                        let leave = ctrl
-                            && matches!(key.code, KeyCode::Char('\\') | KeyCode::Char('4'))
-                            || (remote_term.is_none() && key.code == KeyCode::Esc);
-                        if leave {
-                            state.overlay = OverlayMode::None;
-                            router.focus = FocusMode::Pty;
-                        } else if let Some(term) = remote_term.as_mut() {
-                            term.input(&crate::focus::encode_key_event(key));
-                        }
-                        None
-                    } else if state.overlay != OverlayMode::None {
-                        needs_draw = true;
-                        let active_cfg = current_cfg
-                            .as_ref()
-                            .map(|c| c.get().config.clone())
-                            .unwrap_or_default();
-                        match key.code {
-                            KeyCode::Char('y') if state.overlay == OverlayMode::Catalog => {
-                                if let Some((args, receipt)) = state.catalog_pending.take()
-                                    && let Some(root) = cfg_root.as_deref()
-                                {
-                                    match catalog_command(
-                                        root,
-                                        &args,
-                                        poimen_config::catalog::Review::Accept(&receipt),
-                                    ) {
-                                        Ok(report) => {
-                                            project_cfg = detect_project_config();
-                                            reload_config_quiet(
-                                                &mut state,
-                                                &mut current_cfg,
-                                                &mut router,
-                                                &mut guard,
-                                                root,
-                                                project_cfg.as_deref(),
-                                                euid,
-                                            );
-                                            state.status_message = Some(format!(
-                                                "Catalog saved ({})",
-                                                report.imported.join(", ")
-                                            ));
-                                            state.overlay = OverlayMode::None;
-                                            router.focus = FocusMode::Pty;
-                                        }
-                                        Err(e) => {
-                                            state.catalog_lines = format_catalog_lines(&[e]);
-                                            state.overlay_selected = 0;
-                                        }
-                                    }
-                                }
-                                None
-                            }
-                            KeyCode::Esc | KeyCode::Char('q') => {
-                                state.catalog_pending = None;
-                                state.catalog_lines.clear();
+                        chat.scroll(mouse.kind == MouseEventKind::ScrollDown);
+                    }
+                    None
+                }
+                (Event::Key(_), Some(_)) => None,
+                (event, _) => match event {
+                    Event::Key(key) => {
+                        if key.kind == KeyEventKind::Release {
+                            None
+                        } else if state.overlay == OverlayMode::Work {
+                            needs_draw = true;
+                            if work.as_mut().is_none_or(|console| {
+                                console.key(key, &mut state.work, &mut state.overlay_selected)
+                            }) {
                                 state.overlay = OverlayMode::None;
                                 router.focus = FocusMode::Pty;
-                                None
                             }
-                            KeyCode::Char('R') => {
-                                state.overlay = OverlayMode::Roles;
-                                state.overlay_selected = 0;
-                                refresh_roles_and_skills_rows(
-                                    &mut state,
-                                    &active_cfg,
-                                    cfg_root.as_deref(),
-                                );
-                                None
-                            }
-                            KeyCode::Char('S') => {
-                                state.overlay = OverlayMode::Skills;
-                                state.overlay_selected = 0;
-                                refresh_roles_and_skills_rows(
-                                    &mut state,
-                                    &active_cfg,
-                                    cfg_root.as_deref(),
-                                );
-                                None
-                            }
-                            KeyCode::Char('G') => {
-                                refresh_changes_modal(&runtime_dir, &mut state, true);
-                                state.overlay = OverlayMode::Changes;
-                                None
-                            }
-                            KeyCode::Char('T') => {
-                                refresh_all_sessions_memory(&runtime_dir, &mut state, &mut holders);
-                                state.overlay = OverlayMode::Tasks;
-                                state.overlay_selected = 0;
-                                None
-                            }
-                            KeyCode::Char('M') => {
-                                refresh_machines_modal(&mut state, &active_cfg);
-                                state.overlay = OverlayMode::Machines;
-                                state.overlay_selected = 0;
-                                None
-                            }
-                            KeyCode::Char('P') => {
-                                state.pattern_rows =
-                                    active_cfg.patterns.values().cloned().collect();
-                                state.overlay = OverlayMode::Patterns;
-                                state.overlay_selected = 0;
-                                None
-                            }
-                            KeyCode::Char('?') => {
-                                state.overlay_selected = 0;
-                                state.overlay = if state.overlay == OverlayMode::Help {
-                                    OverlayMode::None
-                                } else {
-                                    OverlayMode::Help
-                                };
-                                None
-                            }
-                            KeyCode::Char('j')
-                            | KeyCode::Down
-                            | KeyCode::Char('k')
-                            | KeyCode::Up => {
-                                move_overlay(
-                                    &runtime_dir,
-                                    &mut state,
-                                    matches!(key.code, KeyCode::Down | KeyCode::Char('j')),
-                                    true,
-                                );
-                                None
-                            }
-                            KeyCode::Char(key @ ('s' | 'u'))
-                                if state.overlay == OverlayMode::Changes =>
-                            {
-                                change_selected_file(&runtime_dir, &mut state, key == 's');
-                                None
-                            }
-                            KeyCode::Char('r') if state.overlay == OverlayMode::Changes => {
-                                refresh_changes_modal(&runtime_dir, &mut state, false);
-                                state.status_message = Some("refreshed git changes".into());
-                                None
-                            }
-                            KeyCode::Char('c') if state.overlay == OverlayMode::Changes => {
+                            None
+                        } else if state.overlay == OverlayMode::Remote {
+                            needs_draw = true;
+                            // Ctrl-\ (or Esc, while it is still connecting) leaves; everything else goes
+                            // to the other machine's terminal, which owns the keyboard like any pane.
+                            let ctrl = key.modifiers.contains(event::KeyModifiers::CONTROL);
+                            let leave = ctrl
+                                && matches!(key.code, KeyCode::Char('\\') | KeyCode::Char('4'))
+                                || (remote_term.is_none() && key.code == KeyCode::Esc);
+                            if leave {
                                 state.overlay = OverlayMode::None;
-                                router.command_input = "commit ".to_string();
-                                router.focus = FocusMode::Command;
-                                Some(Action::OpenCommandPalette)
+                                router.focus = FocusMode::Pty;
+                            } else if let Some(term) = remote_term.as_mut() {
+                                term.input(&crate::focus::encode_key_event(key));
                             }
-                            KeyCode::Char('r') if state.overlay == OverlayMode::Tasks => {
-                                refresh_all_sessions_memory(&runtime_dir, &mut state, &mut holders);
-                                state.status_message = Some("refreshed tasks telemetry".into());
-                                None
-                            }
-                            KeyCode::Enter if state.overlay == OverlayMode::Tasks => {
-                                if let Some(sid) =
-                                    state.sessions.get(state.overlay_selected).map(|s| s.id)
-                                {
-                                    state.overlay = OverlayMode::None;
-                                    focus_session_anywhere(
-                                        &mut state,
-                                        &mut tab_layouts,
-                                        sid,
-                                        &mut tracker,
-                                    );
-                                    router.focus = FocusMode::Pty;
-                                }
-                                None
-                            }
-                            KeyCode::Char('m') if state.overlay == OverlayMode::Machines => {
-                                state.remote_tree.hidden = !state.remote_tree.hidden;
-                                // Looking again right away when they come back.
-                                remote_poller.last = None;
-                                state.status_message = Some(
-                                    if state.remote_tree.hidden {
-                                        "other machines hidden from the sidebar"
-                                    } else {
-                                        "other machines shown in the sidebar"
-                                    }
-                                    .into(),
-                                );
-                                None
-                            }
-                            KeyCode::Char('a') if state.overlay == OverlayMode::Machines => {
-                                // Ask first: approving lets a machine into the network.
-                                state.pending_confirm =
-                                    state.pending.first().map(|p| p.code.clone());
-                                None
-                            }
-                            KeyCode::Char('y') if state.overlay == OverlayMode::Machines => {
-                                // Only the request on screen, and only if it is still the first.
-                                if let Some(code) = state.pending_confirm.clone()
-                                    && state.pending.first().is_some_and(|p| p.code == code)
-                                {
-                                    answer_and_refresh(&mut daemon, &mut state, &code, true);
-                                }
-                                None
-                            }
-                            KeyCode::Char('n') if state.overlay == OverlayMode::Machines => {
-                                state.pending_confirm = None;
-                                None
-                            }
-                            KeyCode::Char('d') if state.overlay == OverlayMode::Machines => {
-                                if let Some(code) = state.pending.first().map(|p| p.code.clone()) {
-                                    answer_and_refresh(&mut daemon, &mut state, &code, false);
-                                }
-                                None
-                            }
-                            KeyCode::Enter if state.overlay == OverlayMode::Machines => {
-                                if let Some(m) =
-                                    state.machine_rows.get(state.overlay_selected).cloned()
-                                {
-                                    state.overlay = OverlayMode::None;
-                                    attach_machine_in_tui(
-                                        &mut daemon,
-                                        &runtime_dir,
-                                        &mut state,
-                                        &mut tab_layouts,
-                                        &mut router,
-                                        &m,
-                                    );
-                                }
-                                None
-                            }
-                            code
-                            @ (KeyCode::Enter | KeyCode::Char('e' | 'y' | 'n' | 'd' | 'r'))
-                                if state.overlay == OverlayMode::Plugins =>
-                            {
-                                let row = state.overlay_selected;
-                                state.plugins.key(code, row, &mut |r| daemon.call(r));
-                                None
-                            }
-                            KeyCode::Enter if state.overlay == OverlayMode::Patterns => {
-                                if let Some(p) =
-                                    state.pattern_rows.get(state.overlay_selected).cloned()
-                                {
-                                    state.overlay = OverlayMode::None;
-                                    run_pattern_in_tui(
-                                        &mut daemon,
-                                        &runtime_dir,
-                                        &mut state,
-                                        &mut tab_layouts,
-                                        &mut router,
-                                        &active_cfg,
-                                        cfg_root.as_deref(),
-                                        &p.name,
-                                        None,
-                                    );
-                                }
-                                None
-                            }
-                            KeyCode::Char('x') if state.overlay == OverlayMode::Tasks => {
-                                if let Some(sid) =
-                                    state.sessions.get(state.overlay_selected).map(|s| s.id)
-                                {
-                                    close_single_session(
-                                        &mut daemon,
-                                        &runtime_dir,
-                                        &mut state,
-                                        &mut tab_layouts,
-                                        &mut holders,
-                                        &mut last_pane_sizes,
-                                        &mut dirty_panes,
-                                        sid,
-                                    );
-                                    if state.overlay_selected >= state.sessions.len()
-                                        && !state.sessions.is_empty()
+                            None
+                        } else if state.overlay != OverlayMode::None {
+                            needs_draw = true;
+                            let active_cfg = current_cfg
+                                .as_ref()
+                                .map(|c| c.get().config.clone())
+                                .unwrap_or_default();
+                            match key.code {
+                                KeyCode::Char('y') if state.overlay == OverlayMode::Catalog => {
+                                    if let Some((args, receipt)) = state.catalog_pending.take()
+                                        && let Some(root) = cfg_root.as_deref()
                                     {
-                                        state.overlay_selected = state.sessions.len() - 1;
+                                        match catalog_command(
+                                            root,
+                                            &args,
+                                            poimen_config::catalog::Review::Accept(&receipt),
+                                        ) {
+                                            Ok(report) => {
+                                                project_cfg = detect_project_config();
+                                                reload_config_quiet(
+                                                    &mut state,
+                                                    &mut current_cfg,
+                                                    &mut router,
+                                                    &mut guard,
+                                                    root,
+                                                    project_cfg.as_deref(),
+                                                    euid,
+                                                );
+                                                state.status_message = Some(format!(
+                                                    "Catalog saved ({})",
+                                                    report.imported.join(", ")
+                                                ));
+                                                state.overlay = OverlayMode::None;
+                                                router.focus = FocusMode::Pty;
+                                            }
+                                            Err(e) => {
+                                                state.catalog_lines = format_catalog_lines(&[e]);
+                                                state.overlay_selected = 0;
+                                            }
+                                        }
                                     }
+                                    None
                                 }
-                                None
-                            }
-                            KeyCode::Enter if state.overlay == OverlayMode::Roles => {
-                                if let Some(role_name) = state
-                                    .role_rows
-                                    .get(state.overlay_selected)
-                                    .map(|r| r.name.clone())
-                                {
+                                KeyCode::Esc | KeyCode::Char('q') => {
+                                    state.catalog_pending = None;
+                                    state.catalog_lines.clear();
                                     state.overlay = OverlayMode::None;
-                                    spawn_role_in_tui(
-                                        &mut daemon,
-                                        &runtime_dir,
+                                    router.focus = FocusMode::Pty;
+                                    None
+                                }
+                                KeyCode::Char('R') => {
+                                    state.overlay = OverlayMode::Roles;
+                                    state.overlay_selected = 0;
+                                    refresh_roles_and_skills_rows(
                                         &mut state,
-                                        &mut tab_layouts,
-                                        &mut router,
                                         &active_cfg,
                                         cfg_root.as_deref(),
-                                        &role_name,
-                                        BTreeMap::new(),
-                                        None,
                                     );
+                                    None
                                 }
-                                None
-                            }
-                            KeyCode::Char(' ') | KeyCode::Enter
-                                if state.overlay == OverlayMode::Skills =>
-                            {
-                                if let Some(row) =
-                                    state.skill_rows.get(state.overlay_selected).cloned()
-                                {
-                                    toggle_skill_global_in_tui(
+                                KeyCode::Char('S') => {
+                                    state.overlay = OverlayMode::Skills;
+                                    state.overlay_selected = 0;
+                                    refresh_roles_and_skills_rows(
                                         &mut state,
-                                        &mut current_cfg,
+                                        &active_cfg,
                                         cfg_root.as_deref(),
-                                        project_cfg.as_deref(),
-                                        euid,
-                                        &row.name,
-                                        !row.is_global,
                                     );
-                                }
-                                None
-                            }
-                            _ => None,
-                        }
-                    } else {
-                        if !matches!(router.focus, FocusMode::Command | FocusMode::Filter) {
-                            state.status_message = None;
-                        }
-                        needs_draw = true;
-                        state.agent_offset = None;
-                        let in_tree = router.focus == FocusMode::Nav;
-                        let action = router.handle_key(key);
-                        if in_tree
-                            && key.code == KeyCode::Enter
-                            && action == Action::FocusPty
-                            && state.empty_tree_target()
-                        {
-                            Some(Action::TreeAdd)
-                        } else {
-                            Some(action)
-                        }
-                    }
-                }
-                Event::Mouse(_) if router.editing_label() => None,
-                Event::Mouse(mouse) if state.tui.mouse => {
-                    let col = mouse.column;
-                    let row = mouse.row;
-                    match mouse.kind {
-                        MouseEventKind::Down(MouseButton::Left) => {
-                            router.prefix_armed = false;
-                            router.leader_seq.clear();
-                            match last_layout.hit_test(col, row) {
-                                Some(HitAction::DismissStatus) => {
-                                    state.status_message = None;
-                                    needs_draw = true;
                                     None
                                 }
-                                Some(HitAction::ToggleFocusMode) => {
-                                    router.focus = match router.focus {
-                                        FocusMode::Pty => FocusMode::Nav,
-                                        _ => FocusMode::Pty,
-                                    };
-                                    needs_draw = true;
+                                KeyCode::Char('G') => {
+                                    refresh_changes_modal(&runtime_dir, &mut state, true);
+                                    state.overlay = OverlayMode::Changes;
                                     None
                                 }
-                                Some(HitAction::ToggleReadOnly) => {
-                                    needs_draw = true;
-                                    Some(Action::ToggleReadOnly)
-                                }
-                                Some(HitAction::ActivateTreeRow(idx)) => {
-                                    state.tree_selected = idx;
-                                    if let Some(row) = state.tree_rows().get(idx).cloned() {
-                                        want_remote = activate_remote_row(&mut state, &row);
-                                    }
-                                    needs_draw = true;
-                                    None
-                                }
-                                Some(HitAction::ToggleWorkspace(ws)) => {
-                                    if !state.collapsed_workspaces.remove(&ws) {
-                                        state.collapsed_workspaces.insert(ws);
-                                    }
-                                    state.active_workspace = Some(ws);
-                                    needs_draw = true;
-                                    None
-                                }
-                                Some(HitAction::SelectTab(tab))
-                                    if !state.sessions.iter().any(|s| s.tab == Some(tab)) =>
-                                {
-                                    let rows = state.tree_rows();
-                                    rows.iter()
-                                        .position(
-                                            |row| matches!(row, TreeRow::Tab{id,..} if *id==tab),
-                                        )
-                                        .map(|idx| {
-                                            state.tree_selected = idx;
-                                            needs_draw = true;
-                                            Action::TreeAdd
-                                        })
-                                }
-                                Some(HitAction::SelectTab(tab)) => {
-                                    switch_to_tab(&mut state, &mut tab_layouts, tab, None);
-                                    router.focus = FocusMode::Pty;
-                                    state.status_message = None;
-                                    needs_draw = true;
-                                    None
-                                }
-                                Some(HitAction::CloseTab(tab)) => {
-                                    close_tab_sessions(
-                                        &mut daemon,
+                                KeyCode::Char('T') => {
+                                    refresh_all_sessions_memory(
                                         &runtime_dir,
                                         &mut state,
-                                        &mut tab_layouts,
                                         &mut holders,
-                                        &mut last_pane_sizes,
-                                        &mut dirty_panes,
-                                        tab,
                                     );
-                                    needs_draw = true;
+                                    state.overlay = OverlayMode::Tasks;
+                                    state.overlay_selected = 0;
                                     None
                                 }
-                                Some(HitAction::ClosePane(sid)) => {
-                                    close_single_session(
-                                        &mut daemon,
-                                        &runtime_dir,
-                                        &mut state,
-                                        &mut tab_layouts,
-                                        &mut holders,
-                                        &mut last_pane_sizes,
-                                        &mut dirty_panes,
-                                        sid,
-                                    );
-                                    needs_draw = true;
+                                KeyCode::Char('M') => {
+                                    refresh_machines_modal(&mut state, &active_cfg);
+                                    state.overlay = OverlayMode::Machines;
+                                    state.overlay_selected = 0;
                                     None
                                 }
-                                Some(HitAction::FocusAgent(sid)) => {
-                                    focus_session_anywhere(
-                                        &mut state,
-                                        &mut tab_layouts,
-                                        sid,
-                                        &mut tracker,
-                                    );
-                                    router.focus = FocusMode::Pty;
-                                    state.status_message = None;
-                                    needs_draw = true;
+                                KeyCode::Char('P') => {
+                                    state.pattern_rows =
+                                        active_cfg.patterns.values().cloned().collect();
+                                    state.overlay = OverlayMode::Patterns;
+                                    state.overlay_selected = 0;
                                     None
                                 }
-                                Some(HitAction::SelectSession(idx)) => {
-                                    if let Some(s) = state.sessions.get(idx).cloned() {
-                                        focus_session_anywhere(
-                                            &mut state,
-                                            &mut tab_layouts,
-                                            s.id,
-                                            &mut tracker,
-                                        );
-                                        router.focus = FocusMode::Pty;
-                                        state.status_message = None;
-                                        needs_draw = true;
-                                    }
-                                    None
-                                }
-                                Some(HitAction::FocusPane(sid)) => {
-                                    let already_focused = state.panes.focused() == Some(sid)
-                                        && router.focus == FocusMode::Pty;
-                                    if !already_focused {
-                                        focus_session_anywhere(
-                                            &mut state,
-                                            &mut tab_layouts,
-                                            sid,
-                                            &mut tracker,
-                                        );
-                                        router.focus = FocusMode::Pty;
-                                        state.status_message = None;
-                                        needs_draw = true;
-                                        None
+                                KeyCode::Char('?') => {
+                                    state.overlay_selected = 0;
+                                    state.overlay = if state.overlay == OverlayMode::Help {
+                                        OverlayMode::None
                                     } else {
-                                        forward_mouse_to_pane(
-                                            &state,
-                                            &last_layout,
-                                            sid,
-                                            mouse.kind,
-                                            mouse.modifiers,
-                                            col,
-                                            row,
-                                        )
-                                        .map(Action::SendPty)
-                                    }
+                                        OverlayMode::Help
+                                    };
+                                    None
                                 }
-                                Some(HitAction::NewSession) => {
-                                    needs_draw = true;
-                                    Some(Action::NewSession)
+                                KeyCode::Char('j')
+                                | KeyCode::Down
+                                | KeyCode::Char('k')
+                                | KeyCode::Up => {
+                                    move_overlay(
+                                        &runtime_dir,
+                                        &mut state,
+                                        matches!(key.code, KeyCode::Down | KeyCode::Char('j')),
+                                        true,
+                                    );
+                                    None
                                 }
-                                Some(HitAction::NewWorkspace) => {
-                                    needs_draw = true;
-                                    Some(Action::NewWorkspace)
+                                KeyCode::Char(key @ ('s' | 'u'))
+                                    if state.overlay == OverlayMode::Changes =>
+                                {
+                                    change_selected_file(&runtime_dir, &mut state, key == 's');
+                                    None
                                 }
-                                Some(HitAction::NewTab) => {
-                                    needs_draw = true;
-                                    Some(Action::NewTab)
+                                KeyCode::Char('r') if state.overlay == OverlayMode::Changes => {
+                                    refresh_changes_modal(&runtime_dir, &mut state, false);
+                                    state.status_message = Some("refreshed git changes".into());
+                                    None
                                 }
-                                Some(HitAction::SplitVertical) => {
-                                    needs_draw = true;
-                                    Some(Action::SplitVertical)
-                                }
-                                Some(HitAction::SplitHorizontal) => {
-                                    needs_draw = true;
-                                    Some(Action::SplitHorizontal)
-                                }
-                                Some(HitAction::NextPane) => {
-                                    needs_draw = true;
-                                    Some(Action::NextPane)
-                                }
-                                Some(HitAction::ToggleZoom) => {
-                                    needs_draw = true;
-                                    Some(Action::ToggleZoom)
-                                }
-                                Some(HitAction::ToggleSidebar) => {
-                                    needs_draw = true;
-                                    Some(Action::ToggleSidebar)
-                                }
-                                Some(HitAction::JumpNextAttention) => {
-                                    needs_draw = true;
-                                    Some(Action::JumpNextAttention)
-                                }
-                                Some(HitAction::OpenCommandPalette) => {
+                                KeyCode::Char('c') if state.overlay == OverlayMode::Changes => {
                                     state.overlay = OverlayMode::None;
-                                    router.command_input.clear();
+                                    router.command_input = "commit ".to_string();
                                     router.focus = FocusMode::Command;
-                                    needs_draw = true;
                                     Some(Action::OpenCommandPalette)
                                 }
-                                Some(HitAction::OpenRolesOverlay) => {
-                                    needs_draw = true;
-                                    Some(Action::OpenRolesOverlay)
+                                KeyCode::Char('r') if state.overlay == OverlayMode::Tasks => {
+                                    refresh_all_sessions_memory(
+                                        &runtime_dir,
+                                        &mut state,
+                                        &mut holders,
+                                    );
+                                    state.status_message = Some("refreshed tasks telemetry".into());
+                                    None
                                 }
-                                Some(HitAction::OpenSkillsOverlay) => {
-                                    needs_draw = true;
-                                    Some(Action::OpenSkillsOverlay)
+                                KeyCode::Enter if state.overlay == OverlayMode::Tasks => {
+                                    if let Some(sid) =
+                                        state.sessions.get(state.overlay_selected).map(|s| s.id)
+                                    {
+                                        state.overlay = OverlayMode::None;
+                                        focus_session_anywhere(
+                                            &mut state,
+                                            &mut tab_layouts,
+                                            sid,
+                                            &mut tracker,
+                                        );
+                                        router.focus = FocusMode::Pty;
+                                    }
+                                    None
                                 }
-                                Some(HitAction::OpenChangesOverlay) => {
-                                    needs_draw = true;
-                                    Some(Action::OpenChangesOverlay)
+                                KeyCode::Char('m') if state.overlay == OverlayMode::Machines => {
+                                    state.remote_tree.hidden = !state.remote_tree.hidden;
+                                    // Looking again right away when they come back.
+                                    remote_poller.last = None;
+                                    state.status_message = Some(
+                                        if state.remote_tree.hidden {
+                                            "other machines hidden from the sidebar"
+                                        } else {
+                                            "other machines shown in the sidebar"
+                                        }
+                                        .into(),
+                                    );
+                                    None
                                 }
-                                Some(HitAction::OpenTasksOverlay) => {
-                                    needs_draw = true;
-                                    Some(Action::OpenTasksOverlay)
+                                KeyCode::Char('a') if state.overlay == OverlayMode::Machines => {
+                                    // Ask first: approving lets a machine into the network.
+                                    state.pending_confirm =
+                                        state.pending.first().map(|p| p.code.clone());
+                                    None
                                 }
-                                Some(HitAction::OpenMachinesOverlay) => {
-                                    needs_draw = true;
-                                    Some(Action::OpenMachinesOverlay)
+                                KeyCode::Char('y') if state.overlay == OverlayMode::Machines => {
+                                    // Only the request on screen, and only if it is still the first.
+                                    if let Some(code) = state.pending_confirm.clone()
+                                        && state.pending.first().is_some_and(|p| p.code == code)
+                                    {
+                                        answer_and_refresh(&mut daemon, &mut state, &code, true);
+                                    }
+                                    None
                                 }
-                                Some(HitAction::OpenPatternsOverlay) => {
-                                    needs_draw = true;
-                                    Some(Action::OpenPatternsOverlay)
+                                KeyCode::Char('n') if state.overlay == OverlayMode::Machines => {
+                                    state.pending_confirm = None;
+                                    None
                                 }
-                                Some(HitAction::AttachMachineIndex(idx)) => {
-                                    if let Some(m) = state.machine_rows.get(idx).cloned() {
+                                KeyCode::Char('d') if state.overlay == OverlayMode::Machines => {
+                                    if let Some(code) =
+                                        state.pending.first().map(|p| p.code.clone())
+                                    {
+                                        answer_and_refresh(&mut daemon, &mut state, &code, false);
+                                    }
+                                    None
+                                }
+                                KeyCode::Enter if state.overlay == OverlayMode::Machines => {
+                                    if let Some(m) =
+                                        state.machine_rows.get(state.overlay_selected).cloned()
+                                    {
                                         state.overlay = OverlayMode::None;
                                         attach_machine_in_tui(
                                             &mut daemon,
@@ -2090,16 +1848,21 @@ pub fn run_tui(runtime_dir: &Path, poimen_exe: &Path, ascii_only: bool) -> Resul
                                             &mut router,
                                             &m,
                                         );
-                                        needs_draw = true;
                                     }
                                     None
                                 }
-                                Some(HitAction::RunPatternIndex(idx)) => {
-                                    let active_cfg = current_cfg
-                                        .as_ref()
-                                        .map(|c| c.get().config.clone())
-                                        .unwrap_or_default();
-                                    if let Some(p) = state.pattern_rows.get(idx).cloned() {
+                                code @ (KeyCode::Enter
+                                | KeyCode::Char('e' | 'y' | 'n' | 'd' | 'r'))
+                                    if state.overlay == OverlayMode::Plugins =>
+                                {
+                                    let row = state.overlay_selected;
+                                    state.plugins.key(code, row, &mut |r| daemon.call(r));
+                                    None
+                                }
+                                KeyCode::Enter if state.overlay == OverlayMode::Patterns => {
+                                    if let Some(p) =
+                                        state.pattern_rows.get(state.overlay_selected).cloned()
+                                    {
                                         state.overlay = OverlayMode::None;
                                         run_pattern_in_tui(
                                             &mut daemon,
@@ -2112,59 +1875,36 @@ pub fn run_tui(runtime_dir: &Path, poimen_exe: &Path, ascii_only: bool) -> Resul
                                             &p.name,
                                             None,
                                         );
-                                        needs_draw = true;
                                     }
                                     None
                                 }
-                                Some(HitAction::SelectChangeIndex(idx)) => {
-                                    state.overlay_selected = idx;
-                                    refresh_selected_diff(&runtime_dir, &mut state);
-                                    needs_draw = true;
+                                KeyCode::Char('x') if state.overlay == OverlayMode::Tasks => {
+                                    if let Some(sid) =
+                                        state.sessions.get(state.overlay_selected).map(|s| s.id)
+                                    {
+                                        close_single_session(
+                                            &mut daemon,
+                                            &runtime_dir,
+                                            &mut state,
+                                            &mut tab_layouts,
+                                            &mut holders,
+                                            &mut last_pane_sizes,
+                                            &mut dirty_panes,
+                                            sid,
+                                        );
+                                        if state.overlay_selected >= state.sessions.len()
+                                            && !state.sessions.is_empty()
+                                        {
+                                            state.overlay_selected = state.sessions.len() - 1;
+                                        }
+                                    }
                                     None
                                 }
-                                Some(HitAction::FocusTaskSession(sid)) => {
-                                    state.overlay = OverlayMode::None;
-                                    focus_session_anywhere(
-                                        &mut state,
-                                        &mut tab_layouts,
-                                        sid,
-                                        &mut tracker,
-                                    );
-                                    router.focus = FocusMode::Pty;
-                                    needs_draw = true;
-                                    None
-                                }
-                                Some(HitAction::StopTaskSession(sid)) => {
-                                    close_single_session(
-                                        &mut daemon,
-                                        &runtime_dir,
-                                        &mut state,
-                                        &mut tab_layouts,
-                                        &mut holders,
-                                        &mut last_pane_sizes,
-                                        &mut dirty_panes,
-                                        sid,
-                                    );
-                                    needs_draw = true;
-                                    None
-                                }
-                                Some(HitAction::OpenHelpOverlay) => {
-                                    needs_draw = true;
-                                    Some(Action::OpenHelpOverlay)
-                                }
-                                Some(HitAction::CloseOverlay) => {
-                                    state.overlay = OverlayMode::None;
-                                    router.focus = FocusMode::Pty;
-                                    needs_draw = true;
-                                    None
-                                }
-                                Some(HitAction::SpawnRoleIndex(idx)) => {
-                                    let active_cfg = current_cfg
-                                        .as_ref()
-                                        .map(|c| c.get().config.clone())
-                                        .unwrap_or_default();
-                                    if let Some(role_name) =
-                                        state.role_rows.get(idx).map(|r| r.name.clone())
+                                KeyCode::Enter if state.overlay == OverlayMode::Roles => {
+                                    if let Some(role_name) = state
+                                        .role_rows
+                                        .get(state.overlay_selected)
+                                        .map(|r| r.name.clone())
                                     {
                                         state.overlay = OverlayMode::None;
                                         spawn_role_in_tui(
@@ -2179,13 +1919,15 @@ pub fn run_tui(runtime_dir: &Path, poimen_exe: &Path, ascii_only: bool) -> Resul
                                             BTreeMap::new(),
                                             None,
                                         );
-                                        needs_draw = true;
                                     }
                                     None
                                 }
-                                Some(HitAction::ToggleSkillIndex(idx)) => {
-                                    if let Some(row) = state.skill_rows.get(idx).cloned() {
-                                        state.overlay_selected = idx;
+                                KeyCode::Char(' ') | KeyCode::Enter
+                                    if state.overlay == OverlayMode::Skills =>
+                                {
+                                    if let Some(row) =
+                                        state.skill_rows.get(state.overlay_selected).cloned()
+                                    {
                                         toggle_skill_global_in_tui(
                                             &mut state,
                                             &mut current_cfg,
@@ -2195,104 +1937,456 @@ pub fn run_tui(runtime_dir: &Path, poimen_exe: &Path, ascii_only: bool) -> Resul
                                             &row.name,
                                             !row.is_global,
                                         );
-                                        needs_draw = true;
                                     }
                                     None
                                 }
-                                Some(HitAction::PrefillRoleNew) => {
-                                    state.overlay = OverlayMode::None;
-                                    router.command_input = "role new ".to_string();
-                                    router.focus = FocusMode::Command;
-                                    needs_draw = true;
-                                    Some(Action::OpenCommandPalette)
-                                }
-                                Some(HitAction::PrefillSkillNew) => {
-                                    state.overlay = OverlayMode::None;
-                                    router.command_input = "skill new ".to_string();
-                                    router.focus = FocusMode::Command;
-                                    needs_draw = true;
-                                    Some(Action::OpenCommandPalette)
-                                }
-                                Some(HitAction::ReloadConfig) => {
-                                    needs_draw = true;
-                                    Some(Action::ReloadConfig)
-                                }
-                                Some(HitAction::QuitDetach) => Some(Action::QuitDetach),
-                                None => None,
+                                _ => None,
                             }
-                        }
-                        MouseEventKind::ScrollUp | MouseEventKind::ScrollDown
-                            if state.overlay != OverlayMode::None =>
-                        {
-                            move_overlay(
-                                &runtime_dir,
-                                &mut state,
-                                mouse.kind == MouseEventKind::ScrollDown,
-                                false,
-                            );
+                        } else {
+                            if !matches!(router.focus, FocusMode::Command | FocusMode::Filter) {
+                                state.status_message = None;
+                            }
                             needs_draw = true;
-                            None
-                        }
-                        // A modal owns the complete mouse gesture, including
-                        // button releases, drag events and the wheel.
-                        _ if state.overlay != OverlayMode::None => None,
-                        MouseEventKind::ScrollDown | MouseEventKind::ScrollUp
-                            if last_layout.sidebar_contains(col, row) =>
-                        {
-                            let down = mouse.kind == MouseEventKind::ScrollDown;
-                            needs_draw = true;
-                            if last_layout.agents_rect.is_some_and(|r| {
-                                r.contains(ratatui::layout::Position::new(col, row))
-                            }) {
-                                let start = last_layout.agent_start;
-                                state.agent_offset = Some(if down {
-                                    start.saturating_add(1)
-                                } else {
-                                    start.saturating_sub(1)
-                                });
-                                None
-                            } else if state.has_topology() {
-                                router.focus = FocusMode::Nav;
-                                let last = state.tree_rows().len().saturating_sub(1);
-                                state.tree_selected = if down {
-                                    (state.tree_selected + 1).min(last)
-                                } else {
-                                    state.tree_selected.saturating_sub(1)
-                                };
-                                None
+                            state.agent_offset = None;
+                            let in_tree = router.focus == FocusMode::Nav;
+                            let action = router.handle_key(key);
+                            if in_tree
+                                && key.code == KeyCode::Enter
+                                && action == Action::FocusPty
+                                && state.empty_tree_target()
+                            {
+                                Some(Action::TreeAdd)
                             } else {
-                                Some(if down {
-                                    Action::SelectNext
-                                } else {
-                                    Action::SelectPrev
-                                })
+                                Some(action)
                             }
                         }
-                        other => state
-                            .panes
-                            .focused()
-                            .and_then(|sid| {
-                                forward_mouse_to_pane(
-                                    &state,
-                                    &last_layout,
-                                    sid,
-                                    other,
-                                    mouse.modifiers,
-                                    col,
-                                    row,
-                                )
-                            })
-                            .map(Action::SendPty),
                     }
-                }
-                Event::Resize(_, _) => {
-                    for &sid in holders.keys() {
-                        dirty_panes.insert(sid);
+                    Event::Mouse(_) if router.editing_label() => None,
+                    Event::Mouse(mouse) if state.tui.mouse => {
+                        let col = mouse.column;
+                        let row = mouse.row;
+                        match mouse.kind {
+                            MouseEventKind::Down(MouseButton::Left) => {
+                                router.prefix_armed = false;
+                                router.leader_seq.clear();
+                                match last_layout.hit_test(col, row) {
+                                    Some(HitAction::DismissStatus) => {
+                                        state.status_message = None;
+                                        needs_draw = true;
+                                        None
+                                    }
+                                    Some(HitAction::ToggleFocusMode) => {
+                                        router.focus = match router.focus {
+                                            FocusMode::Pty => FocusMode::Nav,
+                                            _ => FocusMode::Pty,
+                                        };
+                                        needs_draw = true;
+                                        None
+                                    }
+                                    Some(HitAction::ToggleReadOnly) => {
+                                        needs_draw = true;
+                                        Some(Action::ToggleReadOnly)
+                                    }
+                                    Some(HitAction::ActivateTreeRow(idx)) => {
+                                        state.tree_selected = idx;
+                                        if let Some(row) = state.tree_rows().get(idx).cloned() {
+                                            want_remote = activate_remote_row(&mut state, &row);
+                                        }
+                                        needs_draw = true;
+                                        None
+                                    }
+                                    Some(HitAction::ToggleWorkspace(ws)) => {
+                                        if !state.collapsed_workspaces.remove(&ws) {
+                                            state.collapsed_workspaces.insert(ws);
+                                        }
+                                        state.active_workspace = Some(ws);
+                                        needs_draw = true;
+                                        None
+                                    }
+                                    Some(HitAction::SelectTab(tab))
+                                        if !state.sessions.iter().any(|s| s.tab == Some(tab)) =>
+                                    {
+                                        let rows = state.tree_rows();
+                                        rows.iter()
+                                        .position(
+                                            |row| matches!(row, TreeRow::Tab{id,..} if *id==tab),
+                                        )
+                                        .map(|idx| {
+                                            state.tree_selected = idx;
+                                            needs_draw = true;
+                                            Action::TreeAdd
+                                        })
+                                    }
+                                    Some(HitAction::SelectTab(tab)) => {
+                                        switch_to_tab(&mut state, &mut tab_layouts, tab, None);
+                                        router.focus = FocusMode::Pty;
+                                        state.status_message = None;
+                                        needs_draw = true;
+                                        None
+                                    }
+                                    Some(HitAction::CloseTab(tab)) => {
+                                        close_tab_sessions(
+                                            &mut daemon,
+                                            &runtime_dir,
+                                            &mut state,
+                                            &mut tab_layouts,
+                                            &mut holders,
+                                            &mut last_pane_sizes,
+                                            &mut dirty_panes,
+                                            tab,
+                                        );
+                                        needs_draw = true;
+                                        None
+                                    }
+                                    Some(HitAction::ClosePane(sid)) => {
+                                        close_single_session(
+                                            &mut daemon,
+                                            &runtime_dir,
+                                            &mut state,
+                                            &mut tab_layouts,
+                                            &mut holders,
+                                            &mut last_pane_sizes,
+                                            &mut dirty_panes,
+                                            sid,
+                                        );
+                                        needs_draw = true;
+                                        None
+                                    }
+                                    Some(HitAction::FocusAgent(sid)) => {
+                                        focus_session_anywhere(
+                                            &mut state,
+                                            &mut tab_layouts,
+                                            sid,
+                                            &mut tracker,
+                                        );
+                                        router.focus = FocusMode::Pty;
+                                        state.status_message = None;
+                                        needs_draw = true;
+                                        None
+                                    }
+                                    Some(HitAction::SelectSession(idx)) => {
+                                        if let Some(s) = state.sessions.get(idx).cloned() {
+                                            focus_session_anywhere(
+                                                &mut state,
+                                                &mut tab_layouts,
+                                                s.id,
+                                                &mut tracker,
+                                            );
+                                            router.focus = FocusMode::Pty;
+                                            state.status_message = None;
+                                            needs_draw = true;
+                                        }
+                                        None
+                                    }
+                                    Some(HitAction::FocusPane(sid)) => {
+                                        let already_focused = state.panes.focused() == Some(sid)
+                                            && router.focus == FocusMode::Pty;
+                                        if !already_focused {
+                                            focus_session_anywhere(
+                                                &mut state,
+                                                &mut tab_layouts,
+                                                sid,
+                                                &mut tracker,
+                                            );
+                                            router.focus = FocusMode::Pty;
+                                            state.status_message = None;
+                                            needs_draw = true;
+                                            None
+                                        } else {
+                                            forward_mouse_to_pane(
+                                                &state,
+                                                &last_layout,
+                                                sid,
+                                                mouse.kind,
+                                                mouse.modifiers,
+                                                col,
+                                                row,
+                                            )
+                                            .map(Action::SendPty)
+                                        }
+                                    }
+                                    Some(HitAction::NewSession) => {
+                                        needs_draw = true;
+                                        Some(Action::NewSession)
+                                    }
+                                    Some(HitAction::NewWorkspace) => {
+                                        needs_draw = true;
+                                        Some(Action::NewWorkspace)
+                                    }
+                                    Some(HitAction::NewTab) => {
+                                        needs_draw = true;
+                                        Some(Action::NewTab)
+                                    }
+                                    Some(HitAction::SplitVertical) => {
+                                        needs_draw = true;
+                                        Some(Action::SplitVertical)
+                                    }
+                                    Some(HitAction::SplitHorizontal) => {
+                                        needs_draw = true;
+                                        Some(Action::SplitHorizontal)
+                                    }
+                                    Some(HitAction::NextPane) => {
+                                        needs_draw = true;
+                                        Some(Action::NextPane)
+                                    }
+                                    Some(HitAction::ToggleZoom) => {
+                                        needs_draw = true;
+                                        Some(Action::ToggleZoom)
+                                    }
+                                    Some(HitAction::ToggleSidebar) => {
+                                        needs_draw = true;
+                                        Some(Action::ToggleSidebar)
+                                    }
+                                    Some(HitAction::JumpNextAttention) => {
+                                        needs_draw = true;
+                                        Some(Action::JumpNextAttention)
+                                    }
+                                    Some(HitAction::OpenCommandPalette) => {
+                                        state.overlay = OverlayMode::None;
+                                        router.command_input.clear();
+                                        router.focus = FocusMode::Command;
+                                        needs_draw = true;
+                                        Some(Action::OpenCommandPalette)
+                                    }
+                                    Some(HitAction::OpenRolesOverlay) => {
+                                        needs_draw = true;
+                                        Some(Action::OpenRolesOverlay)
+                                    }
+                                    Some(HitAction::OpenSkillsOverlay) => {
+                                        needs_draw = true;
+                                        Some(Action::OpenSkillsOverlay)
+                                    }
+                                    Some(HitAction::OpenChangesOverlay) => {
+                                        needs_draw = true;
+                                        Some(Action::OpenChangesOverlay)
+                                    }
+                                    Some(HitAction::OpenTasksOverlay) => {
+                                        needs_draw = true;
+                                        Some(Action::OpenTasksOverlay)
+                                    }
+                                    Some(HitAction::OpenMachinesOverlay) => {
+                                        needs_draw = true;
+                                        Some(Action::OpenMachinesOverlay)
+                                    }
+                                    Some(HitAction::OpenPatternsOverlay) => {
+                                        needs_draw = true;
+                                        Some(Action::OpenPatternsOverlay)
+                                    }
+                                    Some(HitAction::AttachMachineIndex(idx)) => {
+                                        if let Some(m) = state.machine_rows.get(idx).cloned() {
+                                            state.overlay = OverlayMode::None;
+                                            attach_machine_in_tui(
+                                                &mut daemon,
+                                                &runtime_dir,
+                                                &mut state,
+                                                &mut tab_layouts,
+                                                &mut router,
+                                                &m,
+                                            );
+                                            needs_draw = true;
+                                        }
+                                        None
+                                    }
+                                    Some(HitAction::RunPatternIndex(idx)) => {
+                                        let active_cfg = current_cfg
+                                            .as_ref()
+                                            .map(|c| c.get().config.clone())
+                                            .unwrap_or_default();
+                                        if let Some(p) = state.pattern_rows.get(idx).cloned() {
+                                            state.overlay = OverlayMode::None;
+                                            run_pattern_in_tui(
+                                                &mut daemon,
+                                                &runtime_dir,
+                                                &mut state,
+                                                &mut tab_layouts,
+                                                &mut router,
+                                                &active_cfg,
+                                                cfg_root.as_deref(),
+                                                &p.name,
+                                                None,
+                                            );
+                                            needs_draw = true;
+                                        }
+                                        None
+                                    }
+                                    Some(HitAction::SelectChangeIndex(idx)) => {
+                                        state.overlay_selected = idx;
+                                        refresh_selected_diff(&runtime_dir, &mut state);
+                                        needs_draw = true;
+                                        None
+                                    }
+                                    Some(HitAction::FocusTaskSession(sid)) => {
+                                        state.overlay = OverlayMode::None;
+                                        focus_session_anywhere(
+                                            &mut state,
+                                            &mut tab_layouts,
+                                            sid,
+                                            &mut tracker,
+                                        );
+                                        router.focus = FocusMode::Pty;
+                                        needs_draw = true;
+                                        None
+                                    }
+                                    Some(HitAction::StopTaskSession(sid)) => {
+                                        close_single_session(
+                                            &mut daemon,
+                                            &runtime_dir,
+                                            &mut state,
+                                            &mut tab_layouts,
+                                            &mut holders,
+                                            &mut last_pane_sizes,
+                                            &mut dirty_panes,
+                                            sid,
+                                        );
+                                        needs_draw = true;
+                                        None
+                                    }
+                                    Some(HitAction::OpenHelpOverlay) => {
+                                        needs_draw = true;
+                                        Some(Action::OpenHelpOverlay)
+                                    }
+                                    Some(HitAction::CloseOverlay) => {
+                                        state.overlay = OverlayMode::None;
+                                        router.focus = FocusMode::Pty;
+                                        needs_draw = true;
+                                        None
+                                    }
+                                    Some(HitAction::SpawnRoleIndex(idx)) => {
+                                        let active_cfg = current_cfg
+                                            .as_ref()
+                                            .map(|c| c.get().config.clone())
+                                            .unwrap_or_default();
+                                        if let Some(role_name) =
+                                            state.role_rows.get(idx).map(|r| r.name.clone())
+                                        {
+                                            state.overlay = OverlayMode::None;
+                                            spawn_role_in_tui(
+                                                &mut daemon,
+                                                &runtime_dir,
+                                                &mut state,
+                                                &mut tab_layouts,
+                                                &mut router,
+                                                &active_cfg,
+                                                cfg_root.as_deref(),
+                                                &role_name,
+                                                BTreeMap::new(),
+                                                None,
+                                            );
+                                            needs_draw = true;
+                                        }
+                                        None
+                                    }
+                                    Some(HitAction::ToggleSkillIndex(idx)) => {
+                                        if let Some(row) = state.skill_rows.get(idx).cloned() {
+                                            state.overlay_selected = idx;
+                                            toggle_skill_global_in_tui(
+                                                &mut state,
+                                                &mut current_cfg,
+                                                cfg_root.as_deref(),
+                                                project_cfg.as_deref(),
+                                                euid,
+                                                &row.name,
+                                                !row.is_global,
+                                            );
+                                            needs_draw = true;
+                                        }
+                                        None
+                                    }
+                                    Some(HitAction::PrefillRoleNew) => {
+                                        state.overlay = OverlayMode::None;
+                                        router.command_input = "role new ".to_string();
+                                        router.focus = FocusMode::Command;
+                                        needs_draw = true;
+                                        Some(Action::OpenCommandPalette)
+                                    }
+                                    Some(HitAction::PrefillSkillNew) => {
+                                        state.overlay = OverlayMode::None;
+                                        router.command_input = "skill new ".to_string();
+                                        router.focus = FocusMode::Command;
+                                        needs_draw = true;
+                                        Some(Action::OpenCommandPalette)
+                                    }
+                                    Some(HitAction::ReloadConfig) => {
+                                        needs_draw = true;
+                                        Some(Action::ReloadConfig)
+                                    }
+                                    Some(HitAction::QuitDetach) => Some(Action::QuitDetach),
+                                    None => None,
+                                }
+                            }
+                            MouseEventKind::ScrollUp | MouseEventKind::ScrollDown
+                                if state.overlay != OverlayMode::None =>
+                            {
+                                move_overlay(
+                                    &runtime_dir,
+                                    &mut state,
+                                    mouse.kind == MouseEventKind::ScrollDown,
+                                    false,
+                                );
+                                needs_draw = true;
+                                None
+                            }
+                            // A modal owns the complete mouse gesture, including
+                            // button releases, drag events and the wheel.
+                            _ if state.overlay != OverlayMode::None => None,
+                            MouseEventKind::ScrollDown | MouseEventKind::ScrollUp
+                                if last_layout.sidebar_contains(col, row) =>
+                            {
+                                let down = mouse.kind == MouseEventKind::ScrollDown;
+                                needs_draw = true;
+                                if last_layout.agents_rect.is_some_and(|r| {
+                                    r.contains(ratatui::layout::Position::new(col, row))
+                                }) {
+                                    let start = last_layout.agent_start;
+                                    state.agent_offset = Some(if down {
+                                        start.saturating_add(1)
+                                    } else {
+                                        start.saturating_sub(1)
+                                    });
+                                    None
+                                } else if state.has_topology() {
+                                    router.focus = FocusMode::Nav;
+                                    let last = state.tree_rows().len().saturating_sub(1);
+                                    state.tree_selected = if down {
+                                        (state.tree_selected + 1).min(last)
+                                    } else {
+                                        state.tree_selected.saturating_sub(1)
+                                    };
+                                    None
+                                } else {
+                                    Some(if down {
+                                        Action::SelectNext
+                                    } else {
+                                        Action::SelectPrev
+                                    })
+                                }
+                            }
+                            other => state
+                                .panes
+                                .focused()
+                                .and_then(|sid| {
+                                    forward_mouse_to_pane(
+                                        &state,
+                                        &last_layout,
+                                        sid,
+                                        other,
+                                        mouse.modifiers,
+                                        col,
+                                        row,
+                                    )
+                                })
+                                .map(Action::SendPty),
+                        }
                     }
-                    needs_draw = true;
-                    None
-                }
-                _ => None,
+                    Event::Resize(_, _) => {
+                        for &sid in holders.keys() {
+                            dirty_panes.insert(sid);
+                        }
+                        needs_draw = true;
+                        None
+                    }
+                    _ => None,
+                },
             };
 
             if let Some(action) = pending_action {
@@ -2358,6 +2452,10 @@ pub fn run_tui(runtime_dir: &Path, poimen_exe: &Path, ascii_only: bool) -> Resul
                                 }
                                 Err(e) => state.status_message = Some(e),
                             }
+                            Action::None
+                        }
+                        Ok(PaletteCommand::Chat(workspace)) => {
+                            want_chat = Some(workspace);
                             Action::None
                         }
                         Ok(PaletteCommand::Catalog(args)) => {
@@ -3073,6 +3171,7 @@ pub fn run_tui(runtime_dir: &Path, poimen_exe: &Path, ascii_only: bool) -> Resul
                         state.overlay_selected = 0;
                         state.overlay = OverlayMode::Plugins;
                     }
+                    Action::OpenChat => want_chat = Some(None),
                     Action::OpenPatternsOverlay => {
                         if state.overlay == OverlayMode::Patterns {
                             state.overlay = OverlayMode::None;

@@ -61,6 +61,8 @@ pub enum PaletteCommand {
         write: bool,
     },
     Work(Vec<String>),
+    /// `:chat [workspace]`: the conversations with agents.
+    Chat(Option<String>),
     Catalog(Vec<String>),
     OpenPatternsOverlay,
     RunPattern {
@@ -262,6 +264,11 @@ pub fn parse_command(raw: &str) -> Result<PaletteCommand, String> {
         "work" => Ok(PaletteCommand::Work(
             parts[1..].iter().map(|s| s.to_string()).collect(),
         )),
+        "chat" | "chats" => match parts[1..] {
+            [] => Ok(PaletteCommand::Chat(None)),
+            [workspace] => Ok(PaletteCommand::Chat(Some(workspace.to_string()))),
+            _ => Err("usage: :chat [workspace]".to_string()),
+        },
         "catalog" => Ok(PaletteCommand::Catalog(
             parts[1..].iter().map(|s| s.to_string()).collect(),
         )),
