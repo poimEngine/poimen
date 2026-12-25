@@ -15,6 +15,16 @@ acp_mode = "ask"   # el modo de permisos que el agente debe confirmar
 
 Los agentes externos pueden consumir cuota de tu cuenta.
 
+Antes del primer turno, Poimen comprueba que el agente puede trabajar:
+
+| Qué falta | Qué ves | Qué hacer |
+| --- | --- | --- |
+| El programa | `agent_not_found`; el mensaje no se envía y una cola queda en pausa | Instala el adaptador o corrige `command`. |
+| Una versión probada | `This agent is too old. Install … or later.` | Actualiza el adaptador: `claude-agent-acp` 0.119.2 o `codex-acp` 2.18.0 como mínimo. Las posteriores se aceptan. |
+| Una cuenta | `The agent has no account to work with. …` | Inicia sesión con el comando del propio agente o dale una clave de API, y envía el mensaje otra vez. |
+
+Poimen se lo pregunta al agente. No lee ni copia tus credenciales.
+
 ## Modos de permiso
 
 Un modo dice cuánto puede hacer el agente sin preguntarte:
@@ -26,7 +36,7 @@ Un modo dice cuánto puede hacer el agente sin preguntarte:
 | `edit` | Editar archivos y preguntar lo demás | `acceptEdits` | `workspace-write` |
 | `full` | Todo, sin preguntar | `bypassPermissions` | `agent-full-access` |
 
-Los nombres salen del código de los adaptadores `claude-agent-acp` 0.99.1 y `codex-acp` 2.18.0. Todavía no se han probado con agentes reales. El `read-only` de Codex pide permiso para editar, por eso equivale a `ask`.
+Los nombres salen del código de los adaptadores `claude-agent-acp` 0.119.2 y `codex-acp` 2.18.0. Todavía no se han probado con agentes reales. El `read-only` de Codex pide permiso para editar, por eso equivale a `ask`.
 
 ```toml
 [vendors.mi-claude]
@@ -52,6 +62,8 @@ poimen thread mode "$T" edit                         # cambiarlo
 
 - El cambio vale desde el siguiente turno, también para los mensajes en cola. El turno en curso sigue con su modo: detenlo con `poimen thread stop` o `Ctrl+C`.
 - En la respuesta, `available` lista los modos que puedes elegir, `limited_by` dice quién pone el límite (`machine`, `role` o `none`) y `problem` por qué no se puede enviar.
+- Si aceptas un plan de Claude, el agente cambia de modo por su cuenta: Poimen lo permite solo en ese turno y solo hasta un modo de `acp_modes` dentro del límite. Si eliges una opción que pasa de ahí, el turno falla. El siguiente turno vuelve al modo de la conversación.
+- Si rechazas un permiso, Codex termina el turno y queda como cancelado. Claude sigue y decide qué hacer.
 - Si la cola no puede seguir por su modo, queda en pausa. Cambia el modo o la configuración y reanúdala.
 
 ## Conversar en la TUI

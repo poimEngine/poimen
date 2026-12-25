@@ -865,6 +865,7 @@ chmod 600 ~/.config/poimen/config.toml ~/.config/poimen/init.lua 2>/dev/null || 
 
 | Fecha | Issues / PRs | Cambios reflejados en este manual |
 |---|---|---|
+| 2026-12-26 | Issue #329 (comprobaciones al empezar) | Si el agente ACP no está instalado, es demasiado antiguo o no tiene cuenta, Poimen lo dice antes del primer turno y explica qué hacer. Funcionan los adaptadores reales de Claude y Codex, y aceptar un plan de Claude ya no corta el turno. Ver [Preparar un proveedor](hilos.md#preparar-un-proveedor). |
 | 2026-12-25 | Issue #327 (modos de permiso, comandos y `:chat`) | `poimen thread create --role --mode` y `poimen thread mode`. En `:chat`, `M` muestra y cambia el modo, y la cabecera dice cuál se aplica. |
 | 2026-12-25 | Issue #327 (modos de permiso, base) | Nuevas claves `acp_modes` en `[vendors.<nombre>]` y `permission_ceiling` en `[threads]`: limitan lo que un agente ACP puede hacer sin preguntar. Sin ellas todo sigue igual. Ver [Modos de permiso](hilos.md#modos-de-permiso). |
 | 2026-12-25 | Issue #330 (cola y formularios en `:chat`) | La vista también gestiona la cola (`Q`), corrige un turno en curso (`Ctrl+T`) y responde a las preguntas del agente con un formulario. |
