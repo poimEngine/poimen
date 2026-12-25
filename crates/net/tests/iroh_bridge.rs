@@ -372,3 +372,47 @@ fn the_advertised_addresses_are_not_loopback_when_there_is_a_route() {
         assert!(v4.iter().all(|a| !a.ip().is_loopback()), "{:?}", n.addrs);
     }
 }
+
+/// A machine that is sent out first gets the message that says why, and from then on nothing it
+/// sends is delivered. The message is long so that it is still on its way when the door closes.
+#[test]
+fn a_machine_sent_out_hears_why_and_is_not_heard_again() {
+    const PARTS: u8 = 8;
+    for listed in [true, false] {
+        for round in 0..5 {
+            let (ka, kb) = (SecretKey::generate(), SecretKey::generate());
+            let (ida, idb) = (ka.public(), kb.public());
+            let allow: Vec<EndpointId> = if listed { vec![idb] } else { vec![] };
+            let a = node(ka, &allow, &[], Limits::default());
+            let b = node(kb, &[ida], &[(ida, a.addrs.clone())], Limits::default());
+            a.net.guests(!listed).unwrap();
+            assert!(a.net.settle(WAIT));
+            b.net.send_timeout(frame(ida, b"hello"), WAIT).unwrap();
+            a.inbox.recv_timeout(WAIT).unwrap().expect("hello");
+
+            for part in 0..PARTS {
+                let body = vec![part; 60 * 1024];
+                a.net.send_timeout(frame(idb, &body), WAIT).unwrap();
+            }
+            assert!(a.net.drain(WAIT));
+            if listed {
+                a.net.revoke(&idb.to_string()).unwrap();
+            } else {
+                a.net.guests(false).unwrap();
+            }
+            assert!(a.net.settle(WAIT));
+            for _ in 0..200 {
+                let _ = b.net.send(frame(ida, b"after"));
+            }
+            for part in 0..PARTS {
+                let got = b.inbox.recv_timeout(WAIT).unwrap();
+                assert!(
+                    got.is_some_and(|f| f.payload[0] == part),
+                    "listed {listed}, round {round}: part {part} never arrived"
+                );
+            }
+            let after = a.inbox.recv_timeout(Duration::from_millis(300)).unwrap();
+            assert!(after.is_none(), "listed {listed}, round {round}: {after:?}");
+        }
+    }
+}

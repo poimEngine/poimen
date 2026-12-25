@@ -18,13 +18,23 @@ fn unique_dir() -> PathBuf {
     ))
 }
 
+/// Run `poimen`, again while a loaded machine leaves the daemon no time to measure memory: that
+/// refusal did nothing and says to come back later.
 fn poimen(runtime: &Path, args: &[&str]) -> Output {
-    Command::new(BIN)
-        .arg("--runtime-dir")
-        .arg(runtime)
-        .args(args)
-        .output()
-        .expect("run poimen")
+    let deadline = Instant::now() + Duration::from_secs(20);
+    loop {
+        let out = Command::new(BIN)
+            .arg("--runtime-dir")
+            .arg(runtime)
+            .args(args)
+            .output()
+            .expect("run poimen");
+        let refused = String::from_utf8_lossy(&out.stderr).contains("resource_capacity");
+        if !refused || Instant::now() >= deadline {
+            return out;
+        }
+        thread::sleep(Duration::from_millis(100));
+    }
 }
 
 fn start_daemon(runtime: &Path) -> Child {
@@ -272,7 +282,12 @@ fn agent_cli_unique_names_prompt_blocked_stalled_and_durable_bus() {
             "while IFS= read -r line; do printf 'TURN_DONE:%s\\n' \"$line\"; done",
         ],
     );
-    assert_eq!(responder.status.code(), Some(0));
+    assert_eq!(
+        responder.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&responder.stderr)
+    );
     let prompt_ok = poimen(
         &runtime,
         &[
@@ -313,7 +328,12 @@ fn agent_cli_unique_names_prompt_blocked_stalled_and_durable_bus() {
             "printf 'Do you want to proceed? [y/N]\\n'; sleep 60",
         ],
     );
-    assert_eq!(blocked.status.code(), Some(0));
+    assert_eq!(
+        blocked.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&blocked.stderr)
+    );
     let wait_blk = poimen(
         &runtime,
         &[
@@ -350,7 +370,12 @@ fn agent_cli_unique_names_prompt_blocked_stalled_and_durable_bus() {
             "stty -echo; printf 'READY_SILENT\\n'; sleep 60",
         ],
     );
-    assert_eq!(stalled.status.code(), Some(0));
+    assert_eq!(
+        stalled.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&stalled.stderr)
+    );
     assert_eq!(
         poimen(
             &runtime,
