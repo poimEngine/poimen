@@ -157,7 +157,7 @@ class Managed(unittest.TestCase):
                      "--revision","abc","--","Compare samples")["uid"]
         pending=self.cli("work","wait","w1",uid,"--timeout-ms","8000")
         self.assertEqual(pending["goal"],"Compare samples")
-        self.until(lambda:(self.home/"asked").exists())
+        self.until(lambda:(self.home/"asked").exists() and (self.home/"asked").read_text())  # created, then written: wait for the content
         q=(self.home/"asked").read_text()
         self.assertEqual(pending["pending"],[q])
         self.assertFalse(pending["timed_out"])
@@ -173,7 +173,7 @@ Path(os.environ['HOME'],'peer').write_text(json.loads(p.stderr)['error']['code']
 """
         sp.run([BINARY,"start","--workspace","w1","--","/usr/bin/python3","-c",peer,q],
                cwd=self.home,env=self.env,check=True,capture_output=True,timeout=8)
-        self.until(lambda:(self.home/"peer").exists())
+        self.until(lambda:(self.home/"peer").exists() and (self.home/"peer").read_text())  # created, then written: wait for the content
         self.assertEqual((self.home/"peer").read_text(),"forbidden")
         self.cli("workspace","new")
         self.cli("work","question","w2",q,ok=False)
@@ -197,7 +197,7 @@ Path(os.environ['HOME'],'peer').write_text(json.loads(p.stderr)['error']['code']
         (self.home/"claude").write_bytes((fixture/"operator.py").read_bytes())
         uid=self.cli("work","submit",str(fixture/"prompt.toml"),"--workspace","w1",
                      "--revision","abc","--","Compare samples")["uid"]
-        self.until(lambda:(self.home/"asked").exists())
+        self.until(lambda:(self.home/"asked").exists() and (self.home/"asked").read_text())  # created, then written: wait for the content
         q=(self.home/"asked").read_text()
         self.cli("work","cancel","w1",uid)
         self.cli("work","answer","w1",q,"--","late",ok=False)
