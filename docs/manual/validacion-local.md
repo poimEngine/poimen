@@ -33,7 +33,7 @@ El programa comprueba primero los sockets Unix y el acceso a un PTY. Ejecuta `ca
 
 ## Cómo comparar
 
-Compara las cinco rondas en el mismo hardware y sin otras cargas. Publica el JSON de cada revisión con `dirty=false`. La suma RSS incluye cliente, daemon, holders, shells y descendientes. Puede contar páginas compartidas varias veces. Es una muestra tras el calentamiento, sin medir pico ni ahorro de RAM. Las metas son hasta 118,66 MiB y P95 de eco por debajo de 0,5 ms en cada ronda. El cumplimiento de cada meta se informa aparte de la integridad del ensayo.
+Compara las cinco rondas en el mismo hardware y sin otras cargas. Publica el JSON de cada revisión con `dirty=false`. La suma RSS incluye cliente, daemon, holders, shells y descendientes. Puede contar páginas compartidas varias veces, y depende de cómo esté el ejecutable en la caché de archivos: el mismo ejecutable dio unos 117 MiB recién compilado, 115 al releerlo del disco y 125 justo después de `install`. Para comparar dos versiones, cópialas igual y al mismo disco antes de cada ronda, y alterna el orden. El PSS de los procesos `poimen` reparte las páginas compartidas y varía menos. Es una muestra tras el calentamiento, sin medir pico ni ahorro de RAM. Las metas son hasta 118,66 MiB y P95 de eco por debajo de 0,5 ms en cada ronda. El cumplimiento de cada meta se informa aparte de la integridad del ensayo.
 
 Quedan fuera la certificación de macOS y musl, la comparación de políticas, la pérdida de un holder, el reinicio del host y los contratos futuros de red y protocolo v2. Para volver a la referencia anterior basta con usar su checkout y su toolchain. El ensayo no instala ni reemplaza el binario de usuario.
 

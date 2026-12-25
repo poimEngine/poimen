@@ -220,7 +220,10 @@ mod tests {
     use super::*;
 
     fn journal(bytes: u64, frame: u64, frames: usize) -> Journal {
-        let mut j = Journal::create(&std::env::temp_dir()).unwrap();
+        // Tests share a process, and the clock of macOS can give two of them the same name.
+        let mut j = (0..100)
+            .find_map(|_| Journal::create(&std::env::temp_dir()).ok())
+            .unwrap();
         j.limits = Limits {
             bytes,
             frame,

@@ -251,13 +251,20 @@ mod tests {
         assert!(!disconnected(&ours).unwrap());
         peer.shutdown(std::net::Shutdown::Write).unwrap();
         assert!(!disconnected(&ours).unwrap(), "a half-close is not an end");
+        // A child that another test is starting can hold a copy until its exec.
+        let ends = |fd: &dyn AsRawFd| {
+            (0..500).any(|_| {
+                std::thread::sleep(Duration::from_millis(10));
+                disconnected(&fd.as_raw_fd()).unwrap()
+            })
+        };
         drop(peer);
-        assert!(disconnected(&ours).unwrap());
+        assert!(ends(&ours));
 
         let (reader, writer) = io::pipe().unwrap();
         assert!(!disconnected(&reader).unwrap());
         drop(writer);
-        assert!(disconnected(&reader).unwrap());
+        assert!(ends(&reader));
         assert!(!disconnected(&std::fs::File::open("/dev/null").unwrap()).unwrap());
     }
 

@@ -26,6 +26,8 @@ cd /home/apolo/poimEngine/poimen
 ~/.cargo/bin/cargo +1.96.1 build --release --locked --bin poimen
 ```
 
+La primera compilación tarda unos minutos, porque optimiza el ejecutable completo para que cada terminal ocupe menos memoria. Para probar un cambio, usa `cargo build` sin `--release`.
+
 El binario queda en:
 ```text
 /home/apolo/poimEngine/poimen/target/release/poimen
@@ -1023,3 +1025,4 @@ La salida estándar contiene un informe JSON. `queue_ms` mide la espera, `worker
 | 2026-12-25 | Cliente SSH (`poimen mesh ssh PAR [usuario]`) | Abre `ssh` hacia otro equipo de tu red por el túnel: `poimen mesh ssh <id> ana` equivale a `ssh ana@…` con el túnel como conexión. El equipo se recuerda por su id (`HostKeyAlias`), así que su huella no depende de una dirección; las claves y el agente son los tuyos. Si el otro equipo no te dio el permiso, lo dice con palabras y `ssh` no arranca. |
 | 2026-12-25 | Prueba de SSH entre dos equipos de un clúster | `poimen mesh ssh` llegó a un `sshd` real que solo escuchaba en `127.0.0.1`, con la huella guardada por id; 64 MiB en cada sentido llegaron íntegros, sin permiso `ssh` se detiene con un mensaje claro y `mesh ssh PAR off` cortó una sesión abierta en 235 ms. Sin probar: relay, NAT y una sesión interactiva con terminal. |
 | 2026-12-25 | Issue #179 y #361 (Poimen en macOS arm64) | Poimen funciona en macOS sin definir `XDG_RUNTIME_DIR`: abre varios terminales, mide su memoria y al cerrar uno termina sus procesos. En Linux y macOS, el daemon y los terminales contestan antes: `poimen inspect` baja de 30 a 12 ms en Linux. Sin probar: Mac con Intel y la app Terminal. |
+| 2026-12-25 | Issue #179 (memoria del ejecutable) | Seis terminales y un cliente ocupan unos 2 MiB menos y Poimen responde igual de rápido. Compilar en `release` tarda más: de unos 2 a 4 minutos y medio en el equipo de referencia. |
