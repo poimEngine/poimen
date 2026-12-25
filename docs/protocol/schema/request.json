@@ -1871,6 +1871,24 @@
           "type": "object"
         },
         {
+          "description": "The fields of a question, by name.",
+          "properties": {
+            "content": {
+              "additionalProperties": true,
+              "type": "object"
+            },
+            "kind": {
+              "const": "form",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "content"
+          ],
+          "type": "object"
+        },
+        {
           "description": "Always possible, this time only.",
           "properties": {
             "kind": {

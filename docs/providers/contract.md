@@ -61,7 +61,7 @@ depend on a particular agent. It cannot run in a terminal.
 * **Start.** `initialize`, `session/new` and `session/set_mode`, in this order.
   A prompt is possible only after the agent answered with version 1, listed the
   chosen permission mode and confirmed it. A later change of mode is a fault.
-* **Client capabilities.** None. Requests under `fs/` and `terminal/` get error
+* **Client capabilities.** Only `elicitation.form`. Requests under `fs/` and `terminal/` get error
   `-32601` and stay in the conversation as refused. The agent still has its own
   tools, so this does not isolate it.
 * **Permissions.** A request waits for the user, up to 32 in a turn, and the
@@ -70,6 +70,9 @@ depend on a particular agent. It cannot run in a terminal.
   waits gets `cancelled`. `$/cancel_request` withdraws one. Two options with the
   same ID, an unknown `kind` or more than 16 KiB of options are a fault, because
   the user could not know what they choose.
+* **Questions.** `elicitation/create` with a form waits like a permission and
+  gets `accept` with the content, or `decline`. A form over 48 KiB is a fault.
+  Without a turn, and for a page to open (`url`), the answer is `cancel`.
 * **End of a turn.** Only `end_turn` completes it. `cancelled` counts only after
   a cancellation of the user. Every other reason, an error, or the end of the
   process fails the turn. If the user had already asked for the end, the end of

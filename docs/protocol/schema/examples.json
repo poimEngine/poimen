@@ -1620,6 +1620,7 @@
           },
           "asked_at_ms": 1800000000000,
           "decision": {
+            "accepted": true,
             "at_ms": 1800000005000,
             "by": "uid:1000/operator",
             "option": "allow",
@@ -2381,6 +2382,37 @@
               "item": "ask-2",
               "place": 1,
               "request": "01990402-0000-7000-8000-000000000017",
+              "state": "pending",
+              "thread": "01990402-0000-7000-8000-000000000014",
+              "turn": "01990402-0000-7000-8000-000000000015"
+            },
+            {
+              "ask": {
+                "kind": "question",
+                "message": "Which color?",
+                "schema": {
+                  "properties": {
+                    "color": {
+                      "oneOf": [
+                        {
+                          "const": "blue",
+                          "title": "Blue"
+                        }
+                      ],
+                      "title": "Color",
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "color"
+                  ],
+                  "type": "object"
+                }
+              },
+              "asked_at_ms": 1800000000000,
+              "item": "ask-2",
+              "place": 2,
+              "request": "01990402-0000-7000-8000-000000000019",
               "state": "pending",
               "thread": "01990402-0000-7000-8000-000000000014",
               "turn": "01990402-0000-7000-8000-000000000015"

@@ -7,7 +7,7 @@ use poimen_domain::{
     session::SessionId,
     thread::{
         AgentEvent, Ask, ChoiceKind, Ending, ItemKind, MAX_EVENT_TEXT, MAX_ITEM_NAME,
-        MAX_THREAD_TITLE, STEER_ITEM, THREAD_MARK, ThreadChange, ThreadEvent, chunks, clip,
+        MAX_THREAD_TITLE, STEER_ITEM, THREAD_MARK, ThreadChange, ThreadEvent, chunks, clip, fills,
     },
     topology::{MachineId, WorkspaceId},
 };
@@ -113,6 +113,8 @@ pub enum ThreadError {
     CursorExpired,
     /// The agent did not offer that option.
     InvalidOption,
+    /// It is for another kind of request, or does not fill in the form.
+    InvalidAnswer,
     /// Someone else answered first.
     Answered(RequestDecision),
     Resource(ResourceError),
@@ -124,6 +126,7 @@ impl ThreadError {
             Self::Missing => "not_found",
             Self::Conflict | Self::Answered(_) => "conflict",
             Self::InvalidOption => "invalid_option",
+            Self::InvalidAnswer => "invalid_answer",
             Self::VendorRequired => "vendor_required",
             Self::QueueFull => "queue_full",
             Self::QuotaExceeded => "quota_exceeded",
@@ -591,8 +594,18 @@ fn live_attempt(db: &Connection, thread: Uuid) -> Result<Option<String>> {
 
 /// The option that the agent gets for `answer`, and how its item ends.
 fn choose(ask: &Ask, answer: &RequestAnswer) -> Result<(Option<String>, Ending)> {
-    let Ask::Permission { options, .. } = ask;
+    let options = match (ask, answer) {
+        (Ask::Permission { options, .. }, _) => options,
+        (Ask::Question { schema, .. }, RequestAnswer::Form { content })
+            if fills(schema, content) =>
+        {
+            return Ok((None, Ending::Done));
+        }
+        (Ask::Question { .. }, RequestAnswer::Reject) => return Ok((None, Ending::Failed)),
+        _ => return Err(ThreadError::InvalidAnswer),
+    };
     let found = match answer {
+        RequestAnswer::Form { .. } => return Err(ThreadError::InvalidAnswer),
         RequestAnswer::Option { id } => {
             let found = options.iter().find(|o| o.id == *id);
             Some(found.ok_or(ThreadError::InvalidOption)?)
@@ -1272,8 +1285,16 @@ impl Store {
         let tx = self.thread_tx()?;
         let old = read_request(&tx, thread, uid)?;
         let (option, ending) = choose(&old.ask, answer)?;
+        // It recognises a repeated answer. What the user wrote is not kept.
+        let given = digest(&serde_json::to_string(answer)?);
         if let Some(first) = &old.decision {
-            if first.request_id == request_id && first.option == option {
+            let same: bool = tx.query_row(
+                "SELECT json_extract(decision,'$.digest') IS ?2
+                 FROM thread_requests WHERE uid=?1",
+                params![uid.to_string(), given],
+                |r| r.get(0),
+            )?;
+            if first.request_id == request_id && same {
                 return Ok((old, false));
             }
             return Err(ThreadError::Answered(first.clone()));
@@ -1283,13 +1304,16 @@ impl Store {
         }
         let decision = RequestDecision {
             request_id,
+            accepted: ending == Ending::Done,
             option,
             by: by.into(),
             at_ms: now_ms() as i64,
         };
+        let mut row = serde_json::to_value(&decision)?;
+        row["digest"] = given.into();
         tx.execute(
             "UPDATE thread_requests SET state='answered',decision=?2 WHERE uid=?1",
-            params![uid.to_string(), serde_json::to_string(&decision)?],
+            params![uid.to_string(), row.to_string()],
         )?;
         close_item(&tx, thread, old.turn, old.item, ending)?;
         touch(&tx, owner, thread)?;

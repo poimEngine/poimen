@@ -52,6 +52,7 @@ fn config() -> String {
         "only_allow",
         "quiet_after",
         "goes_on",
+        "question",
         "steer_asks",
         "withdraws",
         "self_approve",
@@ -570,7 +571,10 @@ fn of_many_answers_at_once_the_agent_gets_one_and_the_others_see_it() {
         detail,
         options,
         ..
-    } = &request.ask;
+    } = &request.ask
+    else {
+        panic!()
+    };
     assert_eq!(title, "Terminal");
     assert!(detail.contains("touch file"), "{detail}");
     let names: Vec<_> = options.iter().map(|o| (&*o.id, &*o.name)).collect();
@@ -751,6 +755,12 @@ fn a_request_and_its_agent_survive_a_restart_and_the_answer_arrives_once() {
     d.says(thread, "<yes>");
     until("not ended", || d.endings(thread) == [Ending::Done]);
     assert_eq!(d.waiting(thread), ["later"]);
+    // The lines after the answer are not taken for repeated ones.
+    d.resume(thread);
+    let later = d.asked(thread, 1).remove(1);
+    d.answer(&later, new(), RequestAnswer::Reject).unwrap();
+    d.says(thread, "<yes><no>");
+    assert_eq!(d.pids("quiet_after"), agent);
     fs::remove_file(d.root.join("go")).unwrap();
 
     // It dies after saving the answer and before sending it.
@@ -767,8 +777,7 @@ fn a_request_and_its_agent_survive_a_restart_and_the_answer_arrives_once() {
     state["acp"]["asked"] = serde_json::json!({});
     let chosen = r#"{"jsonrpc":"2.0","id":"ask-1","result":{"outcome":{"outcome":"selected","optionId":"always"}}}"#;
     state["lines"] = serde_json::json!([chosen]);
-    let decision =
-        serde_json::json!({"request_id": new(), "option": "always", "by": "me", "at_ms": 1});
+    let decision = serde_json::json!({"request_id": new(), "accepted": true, "option": "always", "by": "me", "at_ms": 1});
     db.execute(
         "UPDATE thread_connections SET state=?1",
         [state.to_string()],
@@ -791,6 +800,60 @@ fn a_request_and_its_agent_survive_a_restart_and_the_answer_arrives_once() {
     d.answer(&again, new(), RequestAnswer::Reject).unwrap();
     d.says(thread, "<always><no>");
     assert_eq!(d.pids("quiet_after"), agent);
+}
+
+#[test]
+fn a_question_takes_only_the_form_of_the_agent_and_the_words_are_not_kept_twice() {
+    let mut d = Daemon::start("question");
+    let new = Uuid::now_v7;
+    let form = |content: serde_json::Value| RequestAnswer::Form {
+        content: content.as_object().unwrap().clone(),
+    };
+    let thread = d.thread();
+    d.send(thread, "question", "x");
+    let asked = d.asked(thread, 1).remove(0);
+    let Ask::Question { message, schema } = &asked.ask else {
+        panic!()
+    };
+    assert_eq!(message, "Which?");
+    let offered = &schema["properties"]["color"]["oneOf"];
+    assert_eq!(offered[1]["title"], "Blue");
+    for bad in [
+        form(serde_json::json!({"color": "green"})),
+        form(serde_json::json!({"other": "x"})),
+        option("blue"),
+    ] {
+        assert_eq!(code(d.answer(&asked, new(), bad)), "invalid_answer");
+    }
+    d.crash(Duration::ZERO);
+    let id = new();
+    let good = form(serde_json::json!({"color": "blue", "other": SECRET}));
+    let decision = d.answer(&asked, id, good.clone()).unwrap();
+    assert!(decision.accepted && decision.option.is_none());
+    until("not ended", || d.endings(thread) == [Ending::Done]);
+    d.says(
+        thread,
+        &format!("{{\"color\": \"blue\", \"other\": \"{SECRET}\"}}"),
+    );
+    assert_eq!(d.answer(&asked, id, good).unwrap(), decision);
+    let changed = d.answer(&asked, id, form(serde_json::json!({"color": "red"})));
+    assert!(matches!(changed, Err(ControlError::Answered(_))));
+    let last = d.asked(thread, 0);
+    assert!(!format!("{last:?}").contains(SECRET));
+    // The user does not want to answer.
+    d.send(thread, "question", "x");
+    let asked = d.asked(thread, 1).remove(1);
+    let no = d.answer(&asked, new(), RequestAnswer::Reject).unwrap();
+    assert!(!no.accepted);
+    until("not ended", || d.endings(thread).len() == 2);
+    let said = d.text(thread, ItemKind::AgentMessage);
+    assert!(said.ends_with("\"decline\""), "{said}");
+    // And a form is not an answer to a permission.
+    let other = d.thread();
+    d.send(other, "permission", "x");
+    let asked = d.asked(other, 1).remove(0);
+    let wrong = d.answer(&asked, new(), form(serde_json::json!({})));
+    assert_eq!(code(wrong), "invalid_answer");
 }
 
 #[test]
