@@ -49,6 +49,15 @@ Stored apart from the resource and terminal grants (`peer_ssh`: one row per peer
 
 `poimen mesh ssh PEER [USER] [ssh arguments...]` runs the system's `ssh` with two options added: `ProxyCommand` (`poimen mesh ssh-proxy PEER`, with the runtime directory) and `HostKeyAlias=poimen-<first 12 of the id>`, and the destination `[USER@]poimen-<12>`, so the machine's host key is remembered by its id and never by an address. `ssh` keeps its own keys, agent and `known_hosts`; the tunnel only replaces the TCP connection. The proxy asks the daemon for the one-use ticket the terminals use (never from an agent pane), shows it to the helper's client door with `kind: ssh`, sends `open`, reads the answer (a refusal is printed in words and `ssh` stops) and then moves stdin and stdout. The helper dials `poimen/ssh/v1` on a connection of its own to that machine, separate from its terminal connection, and joins the stream byte for byte. `mesh ssh PEER on|off` is still the grant.
 
+## Tried on two machines
+
+On two pods of a cluster (different nodes, a real `openssh-server` listening only on `127.0.0.1:22` of the host, key login, no relay), from `main` at `d510131`:
+
+- `poimen mesh ssh HOST tester hostname` reached the host's `sshd`, which saw the connection come from its own loopback; the host key was kept in `known_hosts` under the alias, not an address.
+- Without the grant the proxy printed `that machine has not allowed this one to use SSH` and `ssh` stopped.
+- 64 MiB sent and received through the tunnel arrived with the same SHA-256 both ways (the download took about 10 s; an informal figure, not a benchmark).
+- Taking the grant back (`mesh ssh PEER off`) with a quiet session open ended it 235 ms later, measured from the command to `ssh` being gone; a new login was refused again.
+
 ## Not done yet
 
-Tests on real machines and a real `sshd` (the end-to-end test uses a TCP server standing in for it), and showing the host's stop code to the person: today `ssh` just sees the connection close.
+Relay and NAT (the cluster test was direct), an interactive session with a terminal (`ssh -t`) checked by hand, throughput measurements, and showing the host's stop code to the person: today `ssh` just sees the connection close.
