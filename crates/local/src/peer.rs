@@ -14,17 +14,8 @@ pub fn process_gone(pid: u32) -> bool {
     if unsafe { libc::kill(pid, 0) } == -1 {
         return io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH);
     }
-    #[cfg(target_os = "linux")]
-    if let Ok(stat) = std::fs::read(format!("/proc/{pid}/stat")) {
-        // comm may contain non-UTF8 bytes; only the text after the last `)` matters.
-        return stat.rsplit(|b| *b == b')').next().is_some_and(|tail| {
-            matches!(
-                tail.split(u8::is_ascii_whitespace).find(|f| !f.is_empty()),
-                Some(b"Z" | b"X")
-            )
-        });
-    }
-    false
+    // A zombie still answers signals.
+    matches!(crate::process::look(pid as u32), Ok(None))
 }
 
 pub fn current_uid() -> u32 {
@@ -136,33 +127,8 @@ pub fn process_birth(pid: u32) -> io::Result<String> {
 }
 
 #[cfg(target_os = "macos")]
-fn process_info(pid: u32) -> io::Result<libc::proc_bsdinfo> {
-    let mut info = std::mem::MaybeUninit::<libc::proc_bsdinfo>::uninit();
-    let size = size_of::<libc::proc_bsdinfo>() as i32;
-    // SAFETY: proc_pidinfo gets a writable buffer of the advertised size.
-    let read = unsafe {
-        libc::proc_pidinfo(
-            pid as i32,
-            libc::PROC_PIDTBSDINFO,
-            0,
-            info.as_mut_ptr().cast(),
-            size,
-        )
-    };
-    if read != size {
-        return Err(io::Error::last_os_error());
-    }
-    // SAFETY: the complete record was returned.
-    Ok(unsafe { info.assume_init() })
-}
-
-#[cfg(target_os = "macos")]
 pub fn process_birth(pid: u32) -> io::Result<String> {
-    let info = process_info(pid)?;
-    Ok(format!(
-        "{}:{}",
-        info.pbi_start_tvsec, info.pbi_start_tvusec
-    ))
+    crate::process::birth(pid)
 }
 
 #[cfg(not(any(target_os = "macos", target_os = "linux")))]
@@ -221,14 +187,11 @@ fn parent_pid(pid: u32) -> io::Result<u32> {
         .ok_or_else(|| io::Error::other("missing parent PID"))
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(not(target_os = "linux"))]
 fn parent_pid(pid: u32) -> io::Result<u32> {
-    Ok(process_info(pid)?.pbi_ppid)
-}
-
-#[cfg(not(any(target_os = "macos", target_os = "linux")))]
-fn parent_pid(_: u32) -> io::Result<u32> {
-    Err(io::Error::other("peer ancestry unavailable"))
+    crate::process::look(pid)?
+        .map(|p| p.parent)
+        .ok_or_else(|| io::Error::other("missing parent PID"))
 }
 
 #[cfg(test)]

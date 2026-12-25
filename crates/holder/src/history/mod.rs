@@ -1,7 +1,7 @@
 //! One history belongs to one holder incarnation. Never replay disk bytes as
 //! terminal input. The reader stages cells and commits them only after verification.
-use crate::process_scope::read_proc_rss_bytes;
 use poimen_local::history::{HistoryReceipt, HistoryStore};
+use poimen_local::process::resident_bytes;
 use poimen_protocol::holder::{HistoryAction, HistoryInfo};
 use poimen_vt::Screen;
 use std::io::{self, Read};
@@ -82,7 +82,7 @@ impl History {
             return Err(io::Error::other("history policy unavailable"));
         };
         self.revision = self.revision.wrapping_add(1);
-        let before = read_proc_rss_bytes(std::process::id());
+        let before = resident_bytes(std::process::id());
         self.reclaimed = None;
         match action {
             HistoryAction::Compact { target_bytes } => {
@@ -118,7 +118,7 @@ impl History {
         }
         self.last_error = None;
         self.reclaimed = before
-            .zip(read_proc_rss_bytes(std::process::id()))
+            .zip(resident_bytes(std::process::id()))
             .map(|(a, b)| a.saturating_sub(b));
         Ok(())
     }

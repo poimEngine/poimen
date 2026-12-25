@@ -1,6 +1,6 @@
 //! Replace a file in one step, so readers see the old bytes or the new ones.
 use crate::paths::{component, open_beneath, open_child};
-use std::ffi::{CStr, CString};
+use std::ffi::CString;
 use std::fs::{File, Metadata, Permissions};
 use std::io::{self, Read, Write};
 use std::os::fd::{AsRawFd, FromRawFd};
@@ -174,7 +174,8 @@ fn copy_attributes(from: &File, to: &File) -> io::Result<()> {
         names => names?,
     };
     for name in names.split_inclusive(|&b| b == 0) {
-        let name = CStr::from_bytes_with_nul(name).map_err(|_| io::ErrorKind::InvalidData)?;
+        let name =
+            std::ffi::CStr::from_bytes_with_nul(name).map_err(|_| io::ErrorKind::InvalidData)?;
         if name.to_bytes().starts_with(b"security.") {
             continue;
         }

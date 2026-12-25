@@ -8,6 +8,7 @@ pub mod deadline;
 pub mod history;
 mod paste;
 mod paths;
+pub mod process;
 mod replace;
 mod runtime;
 pub use paste::bracketed_paste;
