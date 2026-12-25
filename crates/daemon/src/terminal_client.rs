@@ -55,6 +55,7 @@ impl Remote {
             &mut stream,
             &ClientHello {
                 ticket: ticket.to_owned(),
+                kind: Default::default(),
             },
         )
         .map_err(|e| format!("cannot start the terminal: {e:?}"))?;
@@ -99,6 +100,7 @@ impl Remote {
             &mut stream,
             &ClientHello {
                 ticket: ticket.to_owned(),
+                kind: Default::default(),
             },
         )
         .map_err(ask)?;

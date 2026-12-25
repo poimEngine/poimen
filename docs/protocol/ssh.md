@@ -1,6 +1,6 @@
 # SSH between machines
 
-Defined in `crates/protocol/src/ssh.rs`. The contract is only the opening messages and the decision, no socket and no grant lookup; the grant, the host and the stream over iroh serve it, and the `poimen mesh ssh` command (the client) comes in a later change.
+Defined in `crates/protocol/src/ssh.rs`. The contract is only the opening messages and the decision, no socket and no grant lookup; the grant, the host, the stream over iroh and the `poimen mesh ssh` command (the client) serve it.
 
 ## What it is
 
@@ -45,4 +45,10 @@ Stored apart from the resource and terminal grants (`peer_ssh`: one row per peer
 
 ## Not done yet
 
-The client command (`poimen mesh ssh PEER`, which launches `ssh` through this stream) and tests on real machines and a real `sshd`.
+## The client
+
+`poimen mesh ssh PEER [USER] [ssh arguments...]` runs the system's `ssh` with two options added: `ProxyCommand` (`poimen mesh ssh-proxy PEER`, with the runtime directory) and `HostKeyAlias=poimen-<first 12 of the id>`, and the destination `[USER@]poimen-<12>`, so the machine's host key is remembered by its id and never by an address. `ssh` keeps its own keys, agent and `known_hosts`; the tunnel only replaces the TCP connection. The proxy asks the daemon for the one-use ticket the terminals use (never from an agent pane), shows it to the helper's client door with `kind: ssh`, sends `open`, reads the answer (a refusal is printed in words and `ssh` stops) and then moves stdin and stdout. The helper dials `poimen/ssh/v1` on a connection of its own to that machine, separate from its terminal connection, and joins the stream byte for byte. `mesh ssh PEER on|off` is still the grant.
+
+## Not done yet
+
+Tests on real machines and a real `sshd` (the end-to-end test uses a TCP server standing in for it), and showing the host's stop code to the person: today `ssh` just sees the connection close.

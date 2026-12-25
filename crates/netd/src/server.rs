@@ -5,7 +5,7 @@
 //! is the helper: nothing here outlives its daemon.
 use crate::mesh::{Mesh, MeshSettings, Serve};
 use crate::network::{Metrics, Network, Persist};
-use poimen_protocol::netd::{ClientHello, FromNetd, NetdConfig, ToNetd};
+use poimen_protocol::netd::{ClientHello, DoorKind, FromNetd, NetdConfig, ToNetd};
 use poimen_protocol::v2;
 use poimen_protocol::{
     ErrorCode, FleetRowInfo, PendingJoinInfo, RequestBody, ResponseBody, read_frame, write_frame,
@@ -140,7 +140,10 @@ fn client_door(path: &str, tickets: Tickets, net: Arc<crate::net::Net>) -> Optio
                             }
                             let Some(peer) = peer else { return };
                             let _ = conn.set_read_timeout(None);
-                            let _ = net.terminal(&peer, conn);
+                            let _ = match hello.kind {
+                                DoorKind::Terminal => net.terminal(&peer, conn),
+                                DoorKind::Ssh => net.ssh(&peer, conn),
+                            };
                         });
                     }
                     Err(_) => std::thread::sleep(Duration::from_millis(100)),
