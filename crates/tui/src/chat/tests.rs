@@ -589,6 +589,10 @@ fn the_mode_is_chosen_from_what_the_agent_has_and_says_what_it_covers() {
     now.current = Some("pl\u{1b}an".into());
     chat.apply(Update::Access(Box::new(now.clone())));
     assert!(screen(&mut chat).contains("| one | ask next, now pl an |"));
+    // One that comes late, of the conversation before.
+    let late = access(Uuid::now_v7(), &[Deny]);
+    chat.apply(Update::Access(Box::new(late)));
+    assert!(screen(&mut chat).contains("now pl an"));
     press(&mut chat, "M");
     assert_eq!(taken.reads(), [read]);
     let shown = screen(&mut chat);

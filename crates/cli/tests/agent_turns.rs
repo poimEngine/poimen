@@ -1734,6 +1734,8 @@ fn a_conversation_goes_from_the_terminal_to_the_commands_and_back() {
         tui.see("> permission");
         tui.press("\r");
         tui.see("Enter send");
+        // Before it loads, Enter only says so.
+        tui.see("| ready |");
         // Two lines from the keyboard, and more from the clipboard.
         tui.press("rm\u{1b}\r-rf \u{1b}[200~x\ry\u{1b}[2Jz\u{1b}[201~");
         tui.see("y [2Jz");
