@@ -10,6 +10,7 @@ mod plugin;
 mod pr;
 pub mod roles_cli;
 mod ssh;
+mod thread;
 mod validation;
 mod work;
 
@@ -94,6 +95,11 @@ COMMANDS:
   work list W | show/cancel/resume W RUN | wait W RUN [--timeout-ms N]
   work ask [--request-id UUIDv7] -- QUESTION... | question W UID [--wait-ms N]
   work answer W UID [--request-id UUIDv7] -- TEXT... | result W RUN NODE
+  thread create W [--cwd DIR] [--title TEXT] | list [W] | show/close THREAD | rename THREAD TITLE
+  thread send THREAD [--vendor V] [-- TEXT...] | read/follow THREAD [--after N] | delete THREAD --yes
+  thread steer THREAD [-- TEXT...] | stop THREAD | queue <list|edit|remove|clear|resume> THREAD
+  thread requests [THREAD] | answer THREAD REQUEST (--option ID | --form JSON|- | --reject)
+                               Talk with an agent whose vendor has `acp_mode` (JSON)
   pattern <list|show|plan|run> Inspect flows, preview typed plans, or launch classic patterns
   pattern start FILE|@NAME --workspace W --revision REV [--request-id UUIDv7] -- GOAL...
   pattern <status|cancel|resume> W RUN
@@ -309,6 +315,14 @@ where
                     message,
                 })?;
             work::run(&runtime, &rest)
+        }
+        "thread" => {
+            let (runtime, rest) =
+                extract_runtime_dir(runtime_override, rest).map_err(|message| CliError::Usage {
+                    json: true,
+                    message,
+                })?;
+            thread::run(&runtime, &rest)
         }
         "pattern" if rest.first().is_some_and(|s| s == "plan") => {
             roles_cli::plan_pattern(&rest[1..])
