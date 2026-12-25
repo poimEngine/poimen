@@ -205,6 +205,10 @@ pub fn explain_key<'a>(resolved: &'a Resolved, key: &str) -> Result<(String, &'a
             src("mesh"),
         )),
         "threads.quota_mib" => Ok((c.threads.quota_mib.to_string(), src("threads.quota_mib"))),
+        "threads.permission_ceiling" => Ok((
+            c.threads.permission_ceiling.as_str().to_string(),
+            src("threads.permission_ceiling"),
+        )),
         "theme.preset" => Ok((c.theme.preset.as_str().to_string(), src("theme"))),
         "keymap.prefix" => Ok((c.keymap.prefix.clone(), src("keymap"))),
         other => Err(format!("unknown configuration key {other:?}")),

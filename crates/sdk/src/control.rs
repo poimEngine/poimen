@@ -264,6 +264,10 @@ fn matches_request(op: &Operation, reply: &Reply) -> bool {
             | Operation::ThreadClose { thread },
             Reply::Thread { thread: info },
         ) => *thread == info.thread,
+        (
+            Operation::ThreadAccess { thread, .. } | Operation::ThreadSetMode { thread, .. },
+            Reply::ThreadAccess { access },
+        ) => *thread == access.thread,
         (Operation::ThreadList { workspace, .. }, Reply::Threads { page }) => workspace
             .as_ref()
             .is_none_or(|w| page.threads.iter().all(|t| t.workspace == *w)),

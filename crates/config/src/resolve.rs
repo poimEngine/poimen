@@ -19,7 +19,7 @@ pub struct Resolved {
     pub sources: BTreeMap<&'static str, Source>,
 }
 
-const KEYS: [&str; 18] = [
+const KEYS: [&str; 19] = [
     "validation",
     "session.default_shell_profile",
     "session.max_concurrent",
@@ -37,6 +37,7 @@ const KEYS: [&str; 18] = [
     "skills",
     "mesh",
     "threads.quota_mib",
+    "threads.permission_ceiling",
     "plugins",
 ];
 
@@ -59,6 +60,7 @@ fn set_keys(p: &Partial) -> Vec<&'static str> {
         p.skills.is_set(),
         p.mesh.is_set(),
         p.threads_quota_mib.is_some(),
+        p.threads_ceiling.is_some(),
         !p.plugins.is_empty(),
     ];
     KEYS.iter()
@@ -176,6 +178,13 @@ pub fn resolve_with_lua(
             return Err(err(
                 "threads.quota_mib",
                 "project files cannot set the quota of conversations; it is user scope only".into(),
+            ));
+        }
+        if p.threads_ceiling.is_some() {
+            return Err(err(
+                "threads.permission_ceiling",
+                "project files cannot set the limit of conversations; tighten the ceiling of a role"
+                    .into(),
             ));
         }
         if !p.plugins.is_empty() {

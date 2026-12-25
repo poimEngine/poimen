@@ -226,6 +226,12 @@ def turn():
             elif text != "silent":
                 send(id=order["id"], result={"outcome": "injected"})
                 say(f"<{text}>")
+    elif scenario.startswith("modes"):
+        # The mode in which each message runs. It ends when the test says so.
+        text = prompt["params"]["prompt"][0]["text"]
+        say(f"{text} in {mode}. ")
+        wait_for(text)
+        return "end_turn"
     elif scenario == "steps":
         # Goes on when the test creates a file with the name of the message.
         text = prompt["params"]["prompt"][0]["text"]
@@ -262,6 +268,7 @@ if scenario == "approve":
     sys.exit(0)
 
 turns = 0
+mode = "auto"
 while True:
     # Without a turn this one never stops talking.
     while scenario == "stubborn_too" and turns and not select.select([sys.stdin], [], [], 0.002)[0]:
@@ -271,7 +278,7 @@ while True:
     if scenario == "exit_in_" + str(method).rpartition("/")[2]:
         sys.exit(0)
     if method == "initialize":
-        while scenario == "slow_start" and not os.path.exists("start"):
+        while scenario in ("slow_start", "modes_slow") and not os.path.exists("start"):
             time.sleep(0.01)
         assert prompt["params"]["clientCapabilities"] == {"elicitation": {"form": {}}}, prompt
         version = 2 if scenario == "version" else 1
@@ -281,13 +288,17 @@ while True:
     elif method == "session/new":
         result = {"sessionId": SESSION}
         if scenario != "no_modes":
-            modes = [{"id": m, "name": m} for m in ("auto", "ask")]
+            names = ("auto", "ask", "plan", "write") if scenario in ("modes", "modes_slow") else ("auto", "ask")
+            modes = [{"id": m, "name": m} for m in names]
             result["modes"] = {"currentModeId": "auto", "availableModes": modes}
         send(id=prompt["id"], result=result)
     elif method == "session/set_mode":
         if scenario == "mode_refused":
             send(id=prompt["id"], error={"code": -32602, "message": SECRET})
         else:
+            mode = prompt["params"]["modeId"]
+            if scenario == "modes_slow" and mode != "ask":
+                wait_for(mode)
             send(id=prompt["id"], result={})
     elif method == "session/prompt":
         reason = turn()

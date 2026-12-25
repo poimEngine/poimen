@@ -149,6 +149,12 @@ impl Asked {
 pub struct Acp {
     cwd: String,
     mode: String,
+    /// The mode for the next turn, chosen while the agent was changing to `mode`.
+    #[serde(default)]
+    next_mode: Option<String>,
+    /// All of its modes. One saved by an older daemon does not have them.
+    #[serde(default)]
+    modes: Vec<String>,
     session: String,
     phase: Phase,
     /// The request that moves the phase. There is never more than one waiting.
@@ -280,6 +286,8 @@ impl Acp {
         let mut acp = Self {
             cwd: cwd.into(),
             mode: mode.into(),
+            next_mode: None,
+            modes: vec![],
             session: String::new(),
             phase: Phase::Initialize,
             request: 0,
@@ -300,6 +308,35 @@ impl Acp {
             }),
         );
         (acp, first)
+    }
+
+    /// The mode that the agent confirmed.
+    pub fn mode(&self) -> Option<&str> {
+        self.started().then_some(&*self.mode)
+    }
+
+    /// Use `mode` from the next turn on. The agent takes no prompt until it
+    /// confirms it. During a turn this does nothing.
+    pub fn set_mode(&mut self, mode: &str) -> Result<Option<String>, Fault> {
+        if !self.modes.is_empty() && !self.modes.iter().any(|m| m == mode) {
+            return Err(Fault::Mode);
+        }
+        match self.phase {
+            Phase::Prompt { .. } => return Ok(None),
+            Phase::SetMode => self.next_mode = Some(mode.into()),
+            Phase::Ready if self.mode != mode => {
+                self.mode = mode.into();
+                return Ok(Some(self.ask_mode()));
+            }
+            _ => self.mode = mode.into(),
+        }
+        Ok(None)
+    }
+
+    fn ask_mode(&mut self) -> String {
+        self.phase = Phase::SetMode;
+        let params = json!({"sessionId": self.session, "modeId": self.mode});
+        self.ask("session/set_mode", params)
     }
 
     pub fn ready(&self) -> bool {
@@ -497,16 +534,24 @@ impl Acp {
                 }
                 self.session = session.into();
                 let modes = result["modes"]["availableModes"].as_array();
-                if !modes.is_some_and(|m| m.iter().any(|m| m["id"] == *self.mode)) {
+                self.modes = modes
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|m| m["id"].as_str().map(str::to_owned))
+                    .collect();
+                if !self.modes.contains(&self.mode) {
                     return Err(Fault::Mode);
                 }
                 step.events
                     .push(AgentEvent::ProviderSession(session.into()));
-                self.phase = Phase::SetMode;
-                let params = json!({"sessionId": self.session, "modeId": self.mode});
-                step.send.push(self.ask("session/set_mode", params));
+                step.send.push(self.ask_mode());
             }
-            (Phase::SetMode, None) if message.get("result").is_some() => self.phase = Phase::Ready,
+            (Phase::SetMode, None) if message.get("result").is_some() => {
+                self.phase = Phase::Ready;
+                if let Some(next) = self.next_mode.take() {
+                    step.send.extend(self.set_mode(&next)?);
+                }
+            }
             (Phase::Prompt { cancelled }, None) => {
                 self.phase = Phase::Ready;
                 self.finish(text(result, "stopReason")?, cancelled, &mut step.events)?;
@@ -924,6 +969,38 @@ mod tests {
         acp.prompt("go").unwrap();
         assert_eq!(acp.prompt("twice"), None);
         acp
+    }
+
+    #[test]
+    fn a_change_of_mode_is_confirmed_before_the_next_prompt() {
+        let sent = |line: &str| serde_json::from_str::<Value>(line).unwrap()["params"].clone();
+        let mut acp = ready();
+        acp.modes = vec!["ask".into(), "plan".into(), "write".into()];
+        assert_eq!(acp.mode(), Some("ask"));
+        assert_eq!(acp.set_mode("ask"), Ok(None));
+        assert_eq!(acp.set_mode("unknown"), Err(Fault::Mode));
+        let line = acp.set_mode("plan").unwrap().unwrap();
+        assert_eq!(sent(&line)["modeId"], "plan");
+        assert_eq!(acp.mode(), None);
+        assert_eq!(acp.prompt("early"), None);
+        // Another change before the agent confirms this one.
+        assert_eq!(acp.set_mode("write"), Ok(None));
+        let step = acp.receive(&result(&acp, json!({}))).unwrap();
+        assert_eq!(sent(&step.send[0])["modeId"], "write");
+        assert_eq!(acp.mode(), None);
+        assert_eq!(acp.prompt("early"), None);
+        assert_eq!(acp.receive(&result(&acp, json!({}))), Ok(Step::default()));
+        assert_eq!(acp.mode(), Some("write"));
+        // The turn keeps its mode, and the agent cannot go back to another one.
+        acp.prompt("go").unwrap();
+        assert_eq!(acp.set_mode("ask"), Ok(None));
+        assert_eq!(acp.mode(), Some("write"));
+        let old = update("current_mode_update", json!({"currentModeId": "plan"}));
+        assert_eq!(acp.receive(&old), Err(Fault::Mode));
+        // Before the session exists there is nothing to confirm.
+        let (mut acp, _) = Acp::start("/w", "ask");
+        assert_eq!(acp.set_mode("plan"), Ok(None));
+        assert_eq!((&*acp.mode, acp.mode()), ("plan", None));
     }
 
     #[test]

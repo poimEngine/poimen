@@ -61,6 +61,8 @@ depend on a particular agent. It cannot run in a terminal.
 * **Start.** `initialize`, `session/new` and `session/set_mode`, in this order.
   A prompt is possible only after the agent answered with version 1, listed the
   chosen permission mode and confirmed it. A later change of mode is a fault.
+* **Change of mode.** Only between turns. `session/set_mode` goes to the open
+  agent before the turn is saved, and the prompt waits for its confirmation.
 * **Client capabilities.** Only `elicitation.form`. Requests under `fs/` and `terminal/` get error
   `-32601` and stay in the conversation as refused. The agent still has its own
   tools, so this does not isolate it.

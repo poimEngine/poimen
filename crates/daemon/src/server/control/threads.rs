@@ -4,21 +4,28 @@ use super::*;
 use crate::ThreadError;
 use crate::server::conversation;
 use crate::store::ThreadRecord;
+use poimen_config::PermissionCeiling;
 use poimen_protocol::v2::threads::{
-    RequestAnswer, ThreadEvents, ThreadInfo, ThreadPage, ThreadStorage,
+    PermissionMode, RequestAnswer, ThreadAccess, ThreadEvents, ThreadInfo, ThreadPage,
+    ThreadStorage,
 };
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
+use std::path::Path;
 
 const PAGE: usize = 50;
 
-/// The user's own configuration, without the one of any project.
-pub(in crate::server) fn user_config(uid: u32) -> Option<poimen_config::Config> {
+fn user_config(uid: u32) -> Option<poimen_config::Config> {
+    load_config(uid, None)
+}
+
+fn load_config(uid: u32, folder: Option<&Path>) -> Option<poimen_config::Config> {
+    let project = folder.map(|f| f.join(".poimen/config.toml"));
     poimen_config::config_root(
         std::env::var_os("XDG_CONFIG_HOME").as_deref(),
         std::env::var_os("HOME").as_deref(),
     )
     .ok()
-    .and_then(|root| poimen_config::load(&root, None, uid).ok())
+    .and_then(|root| poimen_config::load(&root, project.as_deref(), uid).ok())
     .map(|loaded| loaded.config)
 }
 
@@ -26,6 +33,44 @@ pub(in crate::server) fn user_config(uid: u32) -> Option<poimen_config::Config> 
 pub(in crate::server) fn threads_quota(uid: u32) -> u64 {
     let config = user_config(uid).unwrap_or_default();
     u64::from(config.threads.quota_mib) << 20
+}
+
+/// What limits a conversation.
+pub(in crate::server) struct Limits {
+    pub config: poimen_config::Config,
+    pub ceiling: PermissionCeiling,
+    by: &'static str,
+}
+
+/// Vendors and the limit of the machine come only from the user's own files.
+/// The project in the folder of the conversation can tighten its role.
+pub(in crate::server) fn limits(uid: u32, role: Option<&str>, folder: &Path) -> Outcome<Limits> {
+    let config = load_config(uid, role.map(|_| folder)).ok_or("invalid_config")?;
+    let mut ceiling = config.threads.permission_ceiling;
+    let mut by = "machine";
+    if let Some(role) = role {
+        let role = config.roles.get(role).ok_or("unknown_role")?.ceiling();
+        if role < ceiling {
+            (ceiling, by) = (role, "role");
+        }
+    }
+    if ceiling == PermissionCeiling::Full {
+        by = "none";
+    }
+    Ok(Limits {
+        config,
+        ceiling,
+        by,
+    })
+}
+
+pub(in crate::server) fn level(mode: PermissionMode) -> PermissionCeiling {
+    match mode {
+        PermissionMode::Deny => PermissionCeiling::Deny,
+        PermissionMode::Ask => PermissionCeiling::Ask,
+        PermissionMode::Edit => PermissionCeiling::Edit,
+        PermissionMode::Full => PermissionCeiling::Full,
+    }
 }
 
 /// Without the lock of the store.
@@ -47,6 +92,8 @@ fn info(shared: &Shared, record: ThreadRecord) -> ThreadInfo {
         paused: record.paused,
         agent: record.agent || live.is_some(),
         requests: record.requests,
+        role: record.role,
+        mode: record.mode,
     }
 }
 
@@ -63,6 +110,7 @@ impl Session<'_> {
         Ok(lock(&self.shared.store))
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn thread_create(
         &self,
         deadline: u64,
@@ -70,14 +118,25 @@ impl Session<'_> {
         request: Uuid,
         title: &str,
         cwd: &git::GitPath,
+        role: Option<&str>,
+        mode: Option<PermissionMode>,
     ) -> Outcome<Reply> {
         self.operator(workspace)?;
         let id = workspace.parse().map_err(|_| "invalid_request")?;
         let cwd = std::ffi::OsString::from_vec(cwd.bytes().ok_or("invalid_request")?);
+        self.thread_operator()?;
+        // A repeated request does not depend on what the configuration says now.
+        let new = lock(&self.shared.store).thread(request).is_err();
+        if new && (role.is_some() || mode.is_some()) {
+            let limits = limits(self.shared.cfg.owner_uid, role, cwd.as_ref())?;
+            if mode.is_some_and(|m| level(m) > limits.ceiling) {
+                return Err("mode_above_ceiling");
+            }
+        }
         let mut store = self.threads()?;
         check(deadline)?;
         let thread = store
-            .create_thread(&self.machine, id, request, title, cwd.as_ref())
+            .create_thread(&self.machine, id, request, title, cwd.as_ref(), role, mode)
             .map_err(|e| e.code())?;
         drop(store);
         self.shared.control.signal();
@@ -91,6 +150,81 @@ impl Session<'_> {
         Ok(Reply::Thread {
             thread: info(self.shared, thread),
         })
+    }
+
+    pub(super) fn thread_access(&self, thread: Uuid, vendor: Option<&str>) -> Outcome<Reply> {
+        let record = self.threads()?.thread(thread).map_err(|e| e.code())?;
+        let name = record.vendor.as_deref().or(vendor);
+        let limits = limits(
+            self.shared.cfg.owner_uid,
+            record.role.as_deref(),
+            &record.cwd,
+        )?;
+        let vendor = name.map(|name| {
+            let vendor = limits.config.vendors.get(name).filter(|v| !v.disabled);
+            vendor.ok_or("unknown_vendor")
+        });
+        let next = vendor.map(|vendor| {
+            let (level, native) = vendor?.mode(record.mode.map(level), limits.ceiling)?;
+            Ok((level, native.to_owned()))
+        });
+        let (next, problem) = match next.transpose() {
+            Ok(next) => (next, None),
+            Err(code) => (None, Some(code)),
+        };
+        let modes = vendor.and_then(Outcome::ok).map(|v| &v.acp_modes);
+        let named = |wanted| {
+            PermissionMode::ALL
+                .into_iter()
+                .find(|m| level(*m) == wanted)
+        };
+        Ok(Reply::ThreadAccess {
+            access: Box::new(ThreadAccess {
+                thread,
+                vendor: name.map(str::to_owned),
+                role: record.role.clone(),
+                chosen: record.mode,
+                ceiling: named(limits.ceiling).ok_or("internal")?,
+                limited_by: limits.by.into(),
+                available: PermissionMode::ALL
+                    .into_iter()
+                    .filter(|m| level(*m) <= limits.ceiling)
+                    .filter(|m| modes.is_some_and(|modes| modes.contains_key(&level(*m))))
+                    .collect(),
+                mode: next.as_ref().and_then(|(level, _)| named((*level)?)),
+                native: next.map(|(_, native)| native),
+                problem: problem.map(str::to_owned),
+                current: conversation::mode(self.shared, thread),
+                applies: "next_turn".into(),
+            }),
+        })
+    }
+
+    pub(super) fn thread_set_mode(
+        &self,
+        deadline: u64,
+        thread: Uuid,
+        mode: PermissionMode,
+    ) -> Outcome<Reply> {
+        let record = self.threads()?.thread(thread).map_err(|e| e.code())?;
+        let limits = limits(
+            self.shared.cfg.owner_uid,
+            record.role.as_deref(),
+            &record.cwd,
+        )?;
+        if level(mode) > limits.ceiling {
+            return Err("mode_above_ceiling");
+        }
+        if let Some(vendor) = &record.vendor {
+            let vendor = limits.config.vendors.get(vendor).ok_or("unknown_vendor")?;
+            vendor.mode(Some(level(mode)), limits.ceiling)?;
+        }
+        check(deadline)?;
+        self.threads()?
+            .set_thread_mode(&self.machine, thread, mode)
+            .map_err(|e| e.code())?;
+        self.shared.control.signal();
+        self.thread_access(thread, None)
     }
 
     pub(super) fn thread_list(
@@ -347,6 +481,8 @@ impl Session<'_> {
         let mut store = self.threads()?;
         check(deadline)?;
         let quota = self.shared.threads_quota;
+        let record = store.thread(thread).map_err(|e| e.code())?;
+        conversation::allowed(self.shared, &record)?;
         store
             .resume_queue(&self.machine, thread, version, quota)
             .map_err(|e| e.code())?;

@@ -51,7 +51,7 @@ fn thread(store: &mut Store, title: &str) -> Uuid {
     let uid = Uuid::now_v7();
     let ws = "w1".parse().unwrap();
     store
-        .create_thread(&me(), ws, uid, title, Path::new("/work"))
+        .create_thread(&me(), ws, uid, title, Path::new("/work"), None, None)
         .unwrap();
     uid
 }
@@ -401,7 +401,7 @@ fn deleting_a_thread_leaves_no_text_in_the_files() {
     assert!(!dir.holds("FORGET"));
     // Its UID never names another thread.
     let ws = "w1".parse().unwrap();
-    let again = store.create_thread(&me(), ws, thread, "new", Path::new("/work"));
+    let again = store.create_thread(&me(), ws, thread, "new", Path::new("/work"), None, None);
     assert!(matches!(again, Err(ThreadError::Conflict)));
     let missing = store.delete_thread(&me(), Uuid::now_v7());
     assert!(matches!(missing, Err(ThreadError::Missing)));
