@@ -864,6 +864,7 @@ chmod 600 ~/.config/poimen/config.toml ~/.config/poimen/init.lua 2>/dev/null || 
 
 | Fecha | Issues / PRs | Cambios reflejados en este manual |
 |---|---|---|
+| 2026-12-25 | Issue #327 (modos de permiso, comandos y `:chat`) | `poimen thread create --role --mode` y `poimen thread mode`. En `:chat`, `M` muestra y cambia el modo, y la cabecera dice cuál se aplica. |
 | 2026-12-25 | Issue #327 (modos de permiso, base) | Nuevas claves `acp_modes` en `[vendors.<nombre>]` y `permission_ceiling` en `[threads]`: limitan lo que un agente ACP puede hacer sin preguntar. Sin ellas todo sigue igual. Ver [Modos de permiso](hilos.md#modos-de-permiso). |
 | 2026-12-25 | Issue #330 (cola y formularios en `:chat`) | La vista también gestiona la cola (`Q`), corrige un turno en curso (`Ctrl+T`) y responde a las preguntas del agente con un formulario. |
 | 2026-12-25 | Issue #330 (vista `:chat`) | La TUI muestra las conversaciones con agentes ACP: `C` en `NAV` o `:chat`. Se leen mensajes y herramientas, se escribe en varias líneas, se responde a los permisos y se detiene el turno, solo con el teclado. |

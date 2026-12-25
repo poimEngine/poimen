@@ -2025,3 +2025,57 @@ fn a_turn_that_has_started_keeps_its_mode_until_the_agent_can_take_it() {
     d.step("two");
     until("not done", || d.endings(thread) == [Ending::Done; 2]);
 }
+
+#[test]
+fn the_mode_changes_from_the_terminal_and_from_the_commands() {
+    for flags in [&["--ascii"][..], &[]] {
+        let d = Daemon::start(&format!("tui-mode{}", flags.len()));
+        let made = d.one(&["create", "w1", "--role", "coder", "--mode", "edit"]);
+        let name = made["thread"]["thread"].as_str().unwrap().to_owned();
+        let id: Uuid = name.parse().unwrap();
+        // Before the first message the vendor can be tried out.
+        let access =
+            |args: &[&str]| d.one(&[&["mode", &name][..], args].concat())["access"].clone();
+        assert_eq!(access(&[])["available"], serde_json::json!([]));
+        assert_eq!(access(&["--vendor", "modes"])["native"], "write");
+        assert_eq!(
+            access(&["--vendor", "modes_ask"])["problem"],
+            "mode_unavailable"
+        );
+        d.one(&["send", &name, "--vendor", "modes", "--", "one"]);
+        d.says(id, "one in write. ");
+        let mut tui = Tui::open(&d, flags);
+        tui.see("[RW]");
+        tui.press("\u{1c}C");
+        tui.see("[working]");
+        tui.press("\r");
+        tui.see("| modes | edit |");
+        tui.press("M");
+        tui.see("> * edit");
+        tui.see("The role coder of this conversation allows edit at most");
+        tui.see("does not isolate your files");
+        tui.press("kk\r");
+        tui.see("From the next turn on: read-only");
+        tui.press("i");
+        tui.see("read-only next, now write");
+        assert_eq!(access(&[])["mode"], "deny");
+        d.step("one");
+        tui.see("| ready |");
+        tui.press("two\r");
+        tui.see("two in plan.");
+        // The commands change it too, and the screen follows.
+        assert_eq!(access(&["ask"])["applies"], "next_turn");
+        tui.see("ask next, now plan");
+        for (wrong, code) in [("full", "mode_above_ceiling"), ("all", "usage_error")] {
+            let failed = d.talk(&["mode", &name, wrong], "").unwrap_err();
+            assert!(failed.1.contains(code), "{failed:?}");
+        }
+        if flags == ["--ascii"] {
+            let text = tui.screen.text();
+            assert!(text.is_ascii(), "{text}");
+        }
+        tui.pty.kill().unwrap();
+        d.step("two");
+        until("not done", || d.endings(id).len() == 2);
+    }
+}

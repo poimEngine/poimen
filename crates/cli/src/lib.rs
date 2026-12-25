@@ -95,7 +95,8 @@ COMMANDS:
   work list W | show/cancel/resume W RUN | wait W RUN [--timeout-ms N]
   work ask [--request-id UUIDv7] -- QUESTION... | question W UID [--wait-ms N]
   work answer W UID [--request-id UUIDv7] -- TEXT... | result W RUN NODE
-  thread create W [--cwd DIR] [--title TEXT] | list [W] | show/close THREAD | rename THREAD TITLE
+  thread create W [--cwd DIR] [--title TEXT] [--role ROLE] [--mode MODE] | list [W]
+  thread show/close THREAD | rename THREAD TITLE | mode THREAD [deny|ask|edit|full]
   thread send THREAD [--vendor V] [-- TEXT...] | read/follow THREAD [--after N] | delete THREAD --yes
   thread steer THREAD [-- TEXT...] | stop THREAD | queue <list|edit|remove|clear|resume> THREAD
   thread requests [THREAD] | answer THREAD REQUEST (--option ID | --form JSON|- | --reject)
