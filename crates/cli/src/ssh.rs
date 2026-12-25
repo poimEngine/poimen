@@ -139,17 +139,32 @@ pub fn command(
 }
 
 pub fn run_ssh(runtime_dir: &Path, peer: &str, args: &[String]) -> Result<(), String> {
+    let code = run_ssh_with("ssh", runtime_dir, peer, args)?;
+    if code != 0 {
+        // `ssh` (or the proxy) already said what went wrong, and a script wants the remote command's
+        // own code, so leave with it and add nothing.
+        std::process::exit(code);
+    }
+    Ok(())
+}
+
+/// Run `program` as `ssh` and return its exit code.
+fn run_ssh_with(
+    program: impl AsRef<std::ffi::OsStr>,
+    runtime_dir: &Path,
+    peer: &str,
+    args: &[String],
+) -> Result<i32, String> {
     let exe = std::env::current_exe().map_err(|e| e.to_string())?;
     let line = command(&exe, runtime_dir, peer, args)?;
-    let status = Command::new("ssh")
+    let status = Command::new(program)
         .args(&line)
         .status()
         .map_err(|e| format!("cannot run ssh: {e}"))?;
-    if status.success() {
-        Ok(())
-    } else {
-        Err(format!("ssh ended with {status}"))
-    }
+    // Ended by a signal: there is no code, and that is an error of its own.
+    status
+        .code()
+        .ok_or_else(|| format!("ssh ended with {status}"))
 }
 
 #[cfg(test)]
@@ -183,6 +198,29 @@ mod tests {
         // No user: the system's own default applies.
         assert_eq!(line(&[]).unwrap()[4], "poimen-0123456789ab");
         assert_eq!(&line(&["-v"]).unwrap()[4..], ["poimen-0123456789ab", "-v"]);
+    }
+
+    #[test]
+    fn the_exit_code_of_ssh_is_the_one_returned() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("ssh-exit-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let args: Vec<String> = vec![];
+        for code in [0, 7, 255] {
+            let fake = dir.join(format!("ssh{code}"));
+            std::fs::write(&fake, format!("#!/bin/sh\nexit {code}\n")).unwrap();
+            std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o700)).unwrap();
+            assert_eq!(
+                run_ssh_with(&fake, Path::new("/run/x"), PEER, &args),
+                Ok(code)
+            );
+        }
+        // Killed by a signal: no code, so an error.
+        let killed = dir.join("killed");
+        std::fs::write(&killed, "#!/bin/sh\nkill -9 $$\n").unwrap();
+        std::fs::set_permissions(&killed, std::fs::Permissions::from_mode(0o700)).unwrap();
+        assert!(run_ssh_with(&killed, Path::new("/run/x"), PEER, &args).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
