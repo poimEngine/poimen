@@ -1285,6 +1285,9 @@ fn reason(code: &str) -> &str {
         }
         "vendor_required" => "the first message of a conversation has to name its vendor",
         "unknown_vendor" => "no enabled vendor with this name in your configuration",
+        "agent_not_found" => {
+            "the program of this vendor is not installed or not in the PATH of the daemon, so nothing was sent"
+        }
         "not_structured" => "this vendor has no `acp_mode`, so it only runs in a terminal",
         "unknown_role" => "no role with this name in your configuration or in the project",
         "mode_above_ceiling" => "this machine or the role of the conversation does not allow it",

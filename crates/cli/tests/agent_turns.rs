@@ -25,6 +25,7 @@ const AGENT: &str = concat!(
 );
 const LOST: &str =
     "The agent ended during its turn. Check what it did before you send the message again.";
+const SIGN_IN: &str = "The agent has no account to work with. Sign in with its own command or give it an API key, and send the message again.";
 const SECRET: &str = "sk-synthetic-0123456789abcdef";
 
 fn until(what: &str, mut done: impl FnMut() -> bool) {
@@ -83,6 +84,8 @@ fn config() -> String {
         "too_large",
         "exit_in_initialize",
         "exit_in_turn",
+        "old",
+        "signed_out",
         "missing",
         "terminal",
     ] {
@@ -475,7 +478,11 @@ fn a_failed_agent_ends_its_turn_and_its_processes_without_leaking_a_secret() {
         ("too_large", "The agent sent more than Poimen accepts."),
         ("exit_in_initialize", ended),
         ("exit_in_turn", LOST),
-        ("missing", "The agent could not be started."),
+        (
+            "old",
+            "This agent is too old. Install codex-acp 2.18.0 or later.",
+        ),
+        ("signed_out", SIGN_IN),
     ] {
         let (thread, ending) = d.turn(scenario);
         assert_eq!(ending, Ending::Failed, "{scenario}");
@@ -487,7 +494,7 @@ fn a_failed_agent_ends_its_turn_and_its_processes_without_leaking_a_secret() {
     let (thread, ending) = d.turn("secret");
     assert_eq!(ending, Ending::Failed);
     let error = d.text(thread, ItemKind::Error);
-    assert_eq!(error, "The agent answered with error -32000.");
+    assert_eq!(error, SIGN_IN);
     assert!(d.processes() > 0);
     until("the secret stayed", || !holds(&d.root, SECRET));
 }
@@ -1184,6 +1191,13 @@ fn what_cannot_be_sent_starts_nothing() {
     let thread = d.thread();
     assert_eq!(d.send(thread, "terminal", "x"), "not_structured");
     assert_eq!(d.send(thread, "nobody", "x"), "unknown_vendor");
+    assert_eq!(d.send(thread, "missing", "x"), "agent_not_found");
+    let vendor = Some("missing".into());
+    let Reply::ThreadAccess { access } = d.call(Operation::ThreadAccess { thread, vendor }) else {
+        panic!()
+    };
+    let problem = access.problem;
+    assert_eq!(problem.as_deref(), Some("agent_not_found"));
     let new = Uuid::now_v7;
     assert_eq!(d.send_as(thread, new(), None, "x"), "vendor_required");
     assert_eq!(
@@ -2007,6 +2021,42 @@ fn a_change_of_mode_starts_with_the_next_turn_also_after_a_restart() {
 }
 
 #[test]
+fn a_plan_that_the_user_accepts_changes_the_mode_of_its_turn_within_the_limits() {
+    let mut d = Daemon::start("plan");
+    d.configure("[threads]\npermission_ceiling = \"ask\"");
+    let yes = || RequestAnswer::Option { id: "yes".into() };
+    let accept = |d: &Daemon, thread| {
+        let all = d.asked(thread, 1);
+        let request = all.iter().find(|r| r.decision.is_none()).unwrap();
+        d.answer(request, Uuid::now_v7(), yes()).unwrap();
+    };
+    let thread = d.thread();
+    d.set_mode(thread, PermissionMode::Deny).unwrap();
+    assert_eq!(d.send(thread, "modes", "to-ask"), "working");
+    // What the user accepted and the limits are still there after a restart.
+    d.asked(thread, 1);
+    d.crash(Duration::ZERO);
+    accept(&d, thread);
+    d.says(thread, "<yes>to-ask in ask. ");
+    let access = d.access(thread);
+    assert_eq!(access.current.as_deref(), Some("ask"));
+    assert_eq!(access.mode, Some(PermissionMode::Deny));
+    d.step("to-ask");
+    until("not done", || d.endings(thread) == [Ending::Done]);
+    // It was only for that turn.
+    assert_eq!(d.send(thread, "modes", "next"), "working");
+    d.says(thread, "<yes>to-ask in ask. next in plan. ");
+    d.step("next");
+    until("not done", || d.endings(thread).len() == 2);
+    // The agent has `write`, but this machine does not allow it.
+    assert_eq!(d.send(thread, "modes", "to-write"), "working");
+    accept(&d, thread);
+    until("it went on", || {
+        d.endings(thread).last() == Some(&Ending::Failed)
+    });
+}
+
+#[test]
 fn a_turn_that_has_started_keeps_its_mode_until_the_agent_can_take_it() {
     let mut d = Daemon::start("slowmode");
     let thread = d.thread();
@@ -2080,4 +2130,38 @@ fn the_mode_changes_from_the_terminal_and_from_the_commands() {
         d.step("two");
         until("not done", || d.endings(id).len() == 2);
     }
+}
+
+#[test]
+fn an_agent_that_was_uninstalled_goes_on_and_the_next_one_waits_for_it() {
+    let d = Daemon::start("uninstalled");
+    let program = d.root.join("agent");
+    std::os::unix::fs::symlink(AGENT, &program).unwrap();
+    let vendor = "acp_mode = \"ask\"\nargs = [\"steps\"]\n";
+    let vendor = format!("[vendors.local]\ncommand = {program:?}\n{vendor}");
+    d.configure(&vendor);
+    let thread = d.thread();
+    assert_eq!(d.send(thread, "local", "one"), "working");
+    d.says(thread, "<one>");
+    fs::remove_file(&program).unwrap();
+    // The one that runs does not need it.
+    assert_eq!(d.send(thread, "local", "two"), "queued");
+    d.step("one");
+    d.step("two");
+    until("not done", || d.endings(thread) == [Ending::Done; 2]);
+    assert_eq!(d.access(thread).problem, None);
+    // What waited for a new one stays, with the reason.
+    assert_eq!(d.send(thread, "local", "three"), "working");
+    assert_eq!(d.send(thread, "local", "four"), "queued");
+    d.call(Operation::ThreadClose { thread });
+    until("not closed", || !d.info(thread).agent);
+    let version = d.queue(thread).version;
+    let resume = Operation::ThreadQueueResume { thread, version };
+    assert_eq!(d.try_call(resume).unwrap_err(), "agent_not_found");
+    assert_eq!(d.waiting(thread), ["four"]);
+    assert_eq!(d.access(thread).problem.as_deref(), Some("agent_not_found"));
+    std::os::unix::fs::symlink(AGENT, &program).unwrap();
+    d.step("four");
+    d.resume(thread);
+    until("not resumed", || d.endings(thread).len() == 4);
 }

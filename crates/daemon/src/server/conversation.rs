@@ -6,6 +6,7 @@ use crate::ThreadError;
 use crate::agent_channel::{AgentChannel, Received};
 use crate::store::ThreadRecord;
 use crate::transport::session_dir;
+use poimen_config::{VendorSpec, is_command_on_path};
 use poimen_domain::session::SessionId;
 use poimen_domain::thread::{AgentEvent, STEER_ITEM};
 use poimen_domain::topology::MachineId;
@@ -32,6 +33,8 @@ struct Agent {
     program: String,
     args: Vec<String>,
     mode: String,
+    /// All the modes that the limits allow.
+    allowed: Vec<String>,
 }
 
 /// Locked after `Shared::conversations` and before the store.
@@ -98,6 +101,14 @@ fn owner(shared: &Shared) -> MachineId {
     lock(&shared.registry).topology.machine().clone()
 }
 
+/// An agent that already runs does not need its program any more.
+pub(super) fn installed(thread: &ThreadRecord, vendor: &VendorSpec) -> Result<(), &'static str> {
+    if thread.agent || is_command_on_path(&vendor.command) {
+        return Ok(());
+    }
+    Err("agent_not_found")
+}
+
 /// Only the user's own files decide what runs. The mode is the one that the
 /// machine, the role and the conversation allow now.
 fn agent(shared: &Shared, thread: &ThreadRecord, vendor: &str) -> Result<Agent, &'static str> {
@@ -105,32 +116,36 @@ fn agent(shared: &Shared, thread: &ThreadRecord, vendor: &str) -> Result<Agent, 
     let vendor = limits.config.vendors.get(vendor).filter(|v| !v.disabled);
     let vendor = vendor.ok_or("unknown_vendor")?;
     let (_, mode) = vendor.mode(thread.mode.map(level), limits.ceiling)?;
+    installed(thread, vendor)?;
+    let allowed = vendor.acp_modes.range(..=limits.ceiling);
     Ok(Agent {
+        allowed: allowed.map(|(_, mode)| mode.clone()).collect(),
         program: vendor.command.clone(),
         args: vendor.args.clone(),
         mode: mode.into(),
     })
 }
 
-fn about_mode(code: &str) -> bool {
+/// The user has to fix these first. Until then the queue waits.
+fn fixable(code: &str) -> bool {
     matches!(
         code,
-        "unknown_role" | "mode_unavailable" | "mode_unclassified"
+        "unknown_role" | "mode_unavailable" | "mode_unclassified" | "agent_not_found"
     )
 }
 
-/// Whether the next message of the thread has a mode to run in.
+/// Whether the next message of the thread has an agent and a mode to run in.
 pub(super) fn allowed(shared: &Shared, thread: &ThreadRecord) -> Result<(), &'static str> {
     let vendor = thread.vendor.as_deref().unwrap_or_default();
     match agent(shared, thread, vendor) {
-        Err(code) if about_mode(code) => Err(code),
+        Err(code) if fixable(code) => Err(code),
         _ => Ok(()),
     }
 }
 
 /// Give an open agent the mode of the turn that is about to start. It is saved
 /// before that turn, so a new daemon never sends its message in another mode.
-fn fit(shared: &Shared, live: &Live, thread: Uuid, mode: &str) -> Result<(), &'static str> {
+fn fit(shared: &Shared, live: &Live, thread: Uuid, agent: &Agent) -> Result<(), &'static str> {
     let Some(talk) = live.get(&thread) else {
         return Ok(());
     };
@@ -140,7 +155,8 @@ fn fit(shared: &Shared, live: &Live, thread: Uuid, mode: &str) -> Result<(), &'s
         return Ok(());
     }
     let mut acp = talk.acp.clone();
-    let line = acp.set_mode(mode).map_err(|_| "mode_unavailable")?;
+    acp.allow(agent.allowed.clone());
+    let line = acp.set_mode(&agent.mode).map_err(|_| "mode_unavailable")?;
     let state = talk.connection(&acp, line.as_slice());
     lock(&shared.store)
         .save_connection(thread, state.as_deref())
@@ -199,7 +215,7 @@ pub(super) fn send(
     let agent = agent(shared, &record, name)?;
     let free = free(shared, &live, thread)?;
     if free {
-        fit(shared, &live, thread, &agent.mode)?;
+        fit(shared, &live, thread, &agent)?;
     }
     let (sent, started) = lock(&shared.store)
         .send_to_thread(
@@ -236,9 +252,9 @@ pub(super) fn next(shared: &Arc<Shared>, thread: Uuid) {
         record.vendor.as_deref().unwrap_or_default(),
     );
     let ready = match &agent {
-        Ok(agent) => fit(shared, &live, thread, &agent.mode),
+        Ok(agent) => fit(shared, &live, thread, agent),
         // Nothing goes to an agent whose limits are not known.
-        Err(code) if about_mode(code) || live.contains_key(&thread) => Err(*code),
+        Err(code) if fixable(code) || live.contains_key(&thread) => Err(*code),
         Err(_) => Ok(()),
     };
     if let Err(code) = ready {
@@ -283,7 +299,8 @@ fn run(
             return close(shared, thread, None, failure(NOT_STARTED));
         }
     };
-    let (acp, first) = Acp::start(&cwd, &agent.mode);
+    let (mut acp, first) = Acp::start(&cwd, &agent.mode);
+    acp.allow(agent.allowed.clone());
     let talk = Arc::new(Mutex::new(Talk {
         acp,
         session: None,

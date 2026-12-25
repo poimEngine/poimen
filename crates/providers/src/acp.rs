@@ -1,6 +1,6 @@
 //! Agent Client Protocol v1 as Poimen speaks it. This file only translates
 //! lines. Whoever owns the process moves them and stops the agent on a fault.
-use poimen_domain::thread::{AgentEvent, Ask, Choice, Ending, ItemKind, MAX_ITEM_NAME};
+use poimen_domain::thread::{AgentEvent, Ask, Choice, ChoiceKind, Ending, ItemKind, MAX_ITEM_NAME};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
@@ -17,12 +17,31 @@ const MAX_DETAIL: usize = 32 * 1024;
 const MAX_TITLE: usize = 1024;
 /// A whole question. Like options, it is never cut.
 const MAX_QUESTION: usize = 48 * 1024;
+/// The oldest version of each adapter that was tried with Poimen, and its command.
+const TRIED: [(&str, &str, [u64; 3]); 2] = [
+    (
+        "@agentclientprotocol/claude-agent-acp",
+        "claude-agent-acp 0.119.2",
+        [0, 119, 2],
+    ),
+    (
+        "@agentclientprotocol/codex-acp",
+        "codex-acp 2.18.0",
+        [2, 18, 0],
+    ),
+];
+/// ACP's error for an agent without an account or a key.
+const AUTH_REQUIRED: i64 = -32000;
+const SIGN_IN: &str = "The agent has no account to work with. Sign in with its own command or give it an API key, and send the message again.";
 
 /// The agent cannot be used any more. These texts are fixed because the words
 /// of an agent can contain credentials.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Fault {
     Version,
+    /// Older than this one, which is the first that was tried.
+    Old(&'static str),
+    SignIn,
     Mode,
     Message,
     TooLarge,
@@ -36,7 +55,8 @@ pub enum Fault {
 impl Fault {
     pub fn code(self) -> &'static str {
         match self {
-            Self::Version => "agent_version",
+            Self::Version | Self::Old(_) => "agent_version",
+            Self::SignIn => "agent_sign_in",
             Self::Mode => "agent_mode",
             Self::Message => "agent_message",
             Self::TooLarge => "agent_message_too_large",
@@ -55,6 +75,10 @@ impl std::fmt::Display for Fault {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(match self {
             Self::Version => "The agent does not speak ACP version 1.",
+            Self::Old(tried) => {
+                return write!(f, "This agent is too old. Install {tried} or later.");
+            }
+            Self::SignIn => SIGN_IN,
             Self::Mode => "The agent did not confirm or did not keep its permission mode.",
             Self::Message => "The agent sent a message that Poimen does not understand.",
             Self::TooLarge => "The agent sent more than Poimen accepts.",
@@ -122,12 +146,24 @@ struct Turn {
     thinking: bool,
     /// `None` when the tool has finished.
     tools: BTreeMap<String, Option<Tool>>,
+    /// The user accepted something that can change the mode.
+    #[serde(default)]
+    switching: bool,
+    /// The user rejected something, and some agents end the turn then.
+    #[serde(default)]
+    rejected: bool,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
 struct Asked {
     id: Value,
     question: bool,
+    /// The options that accept it.
+    #[serde(default)]
+    accepts: Vec<String>,
+    /// Accepting it can change the mode, as with a plan.
+    #[serde(default)]
+    switches: bool,
 }
 
 impl Asked {
@@ -155,6 +191,9 @@ pub struct Acp {
     /// All of its modes. One saved by an older daemon does not have them.
     #[serde(default)]
     modes: Vec<String>,
+    /// Those that the user can choose for this conversation.
+    #[serde(default)]
+    allowed: Vec<String>,
     session: String,
     phase: Phase,
     /// The request that moves the phase. There is never more than one waiting.
@@ -229,6 +268,8 @@ fn tool_output(content: &[Value]) -> Result<String, Fault> {
             text(part, "path")?,
             text(part, "newText")?
         )),
+        // Only a place on the screen of a client.
+        "terminal" => Ok(String::new()),
         _ => Err(Fault::Message),
     });
     Ok(parts.collect::<Result<Vec<_>, _>>()?.join("\n"))
@@ -255,6 +296,15 @@ fn detail(tool: &Value) -> Result<String, Fault> {
         parts.push(serde_json::to_string_pretty(input).map_err(|_| Fault::Message)?);
     }
     Ok(parts.join("\n"))
+}
+
+/// The version to install instead, if this is an older one. Others are not known.
+fn old(agent: &Value) -> Option<&'static str> {
+    let (_, tried, first) = TRIED.iter().find(|t| agent["name"] == t.0)?;
+    let version = agent["version"].as_str().unwrap_or_default();
+    let numbers = version.split(['-', '+']).next().unwrap_or_default();
+    let numbers: Option<Vec<u64>> = numbers.split('.').map(|n| n.parse().ok()).collect();
+    (numbers.is_none_or(|n| n[..] < first[..])).then_some(*tried)
 }
 
 fn choices(options: &Value) -> Result<Vec<Choice>, Fault> {
@@ -288,6 +338,7 @@ impl Acp {
             mode: mode.into(),
             next_mode: None,
             modes: vec![],
+            allowed: vec![],
             session: String::new(),
             phase: Phase::Initialize,
             request: 0,
@@ -308,6 +359,11 @@ impl Acp {
             }),
         );
         (acp, first)
+    }
+
+    /// The modes to which the agent can change when the user accepts that.
+    pub fn allow(&mut self, modes: Vec<String>) {
+        self.allowed = modes;
     }
 
     /// The mode that the agent confirmed.
@@ -380,6 +436,10 @@ impl Acp {
     /// `None` when it does not wait for this answer.
     pub fn answer(&mut self, item: &str, answer: Option<&Value>) -> Option<String> {
         let asked = self.asked.remove(item)?;
+        let chosen = answer.and_then(Value::as_str);
+        let accepted = asked.accepts.iter().any(|id| chosen == Some(id));
+        self.turn.switching |= accepted && asked.switches;
+        self.turn.rejected |= !accepted && !asked.question;
         Some(asked.reply(match answer {
             Some(content) if asked.question => json!({"action": "accept", "content": content}),
             None if asked.question => json!({"action": "decline"}),
@@ -453,7 +513,8 @@ impl Acp {
                         _ => (None, None),
                     };
                     if let Some(ask) = ask {
-                        self.wait(id, of, ask, &mut step.events)?;
+                        let switches = params["toolCall"]["kind"] == "switch_mode";
+                        self.wait(id, of, ask, switches, &mut step.events)?;
                         return Ok(step);
                     }
                 }
@@ -477,8 +538,8 @@ impl Acp {
             (Some("$/cancel_request"), None) => {
                 self.withdrawn(&message["params"]["requestId"], &mut step)
             }
-            // Extensions and messages about the transport can be ignored.
-            (Some(method), None) if method.starts_with(['_', '$']) => {}
+            // Nobody waits for an answer to any other notification.
+            (Some(_), None) => {}
             (None, Some(id)) if id.as_u64() == Some(self.request) => {
                 self.answered(&message, &mut step)?
             }
@@ -514,13 +575,19 @@ impl Acp {
                 self.phase = Phase::Ready;
                 self.asked.clear();
                 self.steers.values_mut().for_each(|item| *item = None);
-                step.events
-                    .extend(failure(&format!("The agent answered with error {code}.")));
+                step.events.extend(match code {
+                    AUTH_REQUIRED => failure(SIGN_IN),
+                    _ => failure(&format!("The agent answered with error {code}.")),
+                });
             }
+            (_, Some(AUTH_REQUIRED)) => return Err(Fault::SignIn),
             (_, Some(code)) => return Err(Fault::Refused(code)),
             (Phase::Initialize, None) => {
                 if result["protocolVersion"].as_u64() != Some(PROTOCOL_VERSION) {
                     return Err(Fault::Version);
+                }
+                if let Some(tried) = old(&result["agentInfo"]) {
+                    return Err(Fault::Old(tried));
                 }
                 self.steering = result["_meta"]["steering"]["supported"] == true;
                 self.phase = Phase::NewSession;
@@ -572,7 +639,7 @@ impl Acp {
         let steers: Vec<_> = self.steers.values_mut().filter_map(Option::take).collect();
         let failed = match reason {
             "end_turn" => None,
-            "cancelled" if cancelled => {
+            "cancelled" if cancelled || self.turn.rejected => {
                 events.push(AgentEvent::EndTurn(Ending::Cancelled));
                 return Ok(());
             }
@@ -658,6 +725,7 @@ impl Acp {
         id: &Value,
         of: Option<String>,
         ask: Ask,
+        switches: bool,
         events: &mut Vec<AgentEvent>,
     ) -> Result<(), Fault> {
         if self.asked.values().any(|old| old.id == *id) {
@@ -670,8 +738,22 @@ impl Acp {
         self.turn.items += 1;
         let item = format!("ask-{}", self.turn.items);
         let question = matches!(ask, Ask::Question { .. });
+        let accepts = match &ask {
+            Ask::Permission { options, .. } => options
+                .iter()
+                .filter(|o| matches!(o.kind, ChoiceKind::AllowOnce | ChoiceKind::AllowAlways))
+                .map(|o| o.id.clone())
+                .collect(),
+            Ask::Question { .. } => vec![],
+        };
         let id = id.clone();
-        self.asked.insert(item.clone(), Asked { id, question });
+        let asked = Asked {
+            id,
+            question,
+            accepts,
+            switches,
+        };
+        self.asked.insert(item.clone(), asked);
         events.push(AgentEvent::Ask { item, of, ask });
         Ok(())
     }
@@ -777,11 +859,16 @@ impl Acp {
         }
     }
 
-    fn keeps_mode(&self, mode: &Value) -> Result<(), Fault> {
+    fn keeps_mode(&mut self, mode: &Value) -> Result<(), Fault> {
         // Before it is confirmed the agent can still report the previous one.
-        if (self.ready() || self.in_turn()) && *mode != *self.mode {
-            return Err(Fault::Mode);
+        if !(self.ready() || self.in_turn()) || *mode == *self.mode {
+            return Ok(());
         }
+        match self.allowed.iter().find(|m| *mode == ***m) {
+            Some(mode) if self.in_turn() && self.turn.switching => self.mode = mode.clone(),
+            _ => return Err(Fault::Mode),
+        }
+        self.turn.switching = false;
         Ok(())
     }
 
@@ -896,8 +983,14 @@ impl Acp {
             events.push(AgentEvent::Text { item, text });
             tool.title = title.into();
         }
-        if let Some(content) = update["content"].as_array() {
+        if let Some(content) = update["content"].as_array()
+            && content.iter().any(|c| c["type"] != "terminal")
+        {
             tool.output = tool_output(content)?;
+        }
+        // Codex puts what a command writes here, in parts.
+        if let Some(more) = update["_meta"]["terminal_output_delta"]["data"].as_str() {
+            tool.output += more;
         }
         let ending = match update["status"].as_str() {
             Some("completed") => Ending::Done,
@@ -1250,14 +1343,13 @@ mod tests {
     }
 
     #[test]
-    fn only_extensions_are_ignored() {
+    fn what_poimen_does_not_understand_is_a_fault() {
         let mut acp = prompted();
         let note = line(json!({"method": "_vendor/note", "params": {}}));
         assert_eq!(acp.receive(&note).unwrap(), Step::default());
         let ask = line(json!({"id": 1, "method": "_vendor/ask"}));
         assert!(acp.receive(&ask).unwrap().send[0].contains("-32601"));
         for bad in [
-            line(json!({"method": "session/other"})),
             line(json!({"id": 99, "result": {"stopReason": "end_turn"}})),
             line(json!({"id": null, "method": "fs/read_text_file"})),
             line(json!([])),
@@ -1340,6 +1432,140 @@ mod tests {
         acp.prompt("next").unwrap();
         acp.cancel();
         assert_eq!(acp.steer("s", "x"), None);
+    }
+
+    #[test]
+    fn the_mode_changes_during_a_turn_only_when_the_user_accepts_it() {
+        let options = json!([
+            {"optionId": "yes", "name": "Yes", "kind": "allow_once"},
+            {"optionId": "no", "name": "No", "kind": "reject_once"},
+        ]);
+        let ask = |kind: &str| {
+            let call = json!({"toolCallId": "t", "title": "Plan", "kind": kind});
+            let params = json!({"sessionId": "s", "toolCall": call, "options": options});
+            line(json!({"id": 7, "method": "session/request_permission", "params": params}))
+        };
+        let change = |mode| update("current_mode_update", json!({"currentModeId": mode}));
+        let after = |kind, answer: &str, mode| {
+            let mut acp = prompted();
+            acp.allow(vec!["ask".into(), "write".into()]);
+            acp.receive(&ask(kind)).unwrap();
+            let item = acp.asked.keys().next().unwrap().clone();
+            acp.answer(&item, Some(&json!(answer))).unwrap();
+            (acp.receive(&change(mode)).err(), acp)
+        };
+        let (fault, mut acp) = after("switch_mode", "yes", "write");
+        assert_eq!((fault, acp.mode()), (None, Some("write")));
+        // It was for once, and the next turn can go back.
+        assert_eq!(acp.receive(&change("ask")), Err(Fault::Mode));
+        acp.receive(&result(&acp, json!({"stopReason": "end_turn"})))
+            .unwrap();
+        assert!(acp.set_mode("ask").unwrap().is_some());
+        for (kind, answer, mode) in [
+            ("switch_mode", "no", "write"),
+            ("switch_mode", "yes", "auto"),
+            ("execute", "yes", "write"),
+        ] {
+            let (fault, _) = after(kind, answer, mode);
+            assert_eq!(fault, Some(Fault::Mode), "{kind} {answer} {mode}");
+        }
+        // Not after the end of the turn either.
+        let (_, mut acp) = after("switch_mode", "yes", "ask");
+        acp.receive(&result(&acp, json!({"stopReason": "end_turn"})))
+            .unwrap();
+        assert_eq!(acp.receive(&change("write")), Err(Fault::Mode));
+    }
+
+    #[test]
+    fn an_agent_can_end_its_turn_after_a_rejection() {
+        let options = json!([
+            {"optionId": "yes", "name": "Yes", "kind": "allow_once"},
+            {"optionId": "no", "name": "No", "kind": "reject_once"},
+        ]);
+        for (answer, ending) in [
+            (Some("no"), Ending::Cancelled),
+            (None, Ending::Cancelled),
+            (Some("yes"), Ending::Failed),
+        ] {
+            let mut acp = prompted();
+            let params =
+                json!({"sessionId": "s", "toolCall": {"toolCallId": "t"}, "options": options});
+            let ask = json!({"id": 7, "method": "session/request_permission", "params": params});
+            acp.receive(&line(ask)).unwrap();
+            let item = acp.asked.keys().next().unwrap().clone();
+            acp.answer(&item, answer.map(|a| json!(a)).as_ref())
+                .unwrap();
+            let end = acp.receive(&result(&acp, json!({"stopReason": "cancelled"})));
+            let last = end.unwrap().events.pop();
+            assert_eq!(last, Some(AgentEvent::EndTurn(ending)), "{answer:?}");
+        }
+    }
+
+    #[test]
+    fn an_adapter_older_than_the_tried_one_does_not_start() {
+        let start = |name: &str, version: Value| {
+            let (mut acp, _) = Acp::start("/w", "ask");
+            let agent = json!({"name": format!("@agentclientprotocol/{name}"), "version": version});
+            let first = json!({"protocolVersion": 1, "agentInfo": agent});
+            acp.receive(&result(&acp, first)).err()
+        };
+        for good in ["2.18.0", "2.18.1", "2.100.0", "3.0.0-beta.1"] {
+            assert_eq!(start("codex-acp", json!(good)), None, "{good}");
+        }
+        for bad in [
+            json!("2.17.9"),
+            json!("2.9.0"),
+            json!("2.18"),
+            json!("x"),
+            json!(null),
+        ] {
+            let fault = Some(Fault::Old("codex-acp 2.18.0"));
+            assert_eq!(start("codex-acp", bad.clone()), fault, "{bad}");
+        }
+        assert_eq!(
+            start("claude-agent-acp", json!("0.99.1"))
+                .unwrap()
+                .to_string(),
+            "This agent is too old. Install claude-agent-acp 0.119.2 or later."
+        );
+        assert_eq!(start("another", json!("0.0.1")), None);
+    }
+
+    #[test]
+    fn news_that_nobody_has_to_answer_changes_nothing() {
+        let mut acp = prompted();
+        for method in [
+            "auth/status_update",
+            "quota/status_update",
+            "_x",
+            "$/x",
+            "new/one",
+        ] {
+            let news = line(json!({"method": method, "params": {"accounts": ["SECRET"]}}));
+            assert_eq!(acp.receive(&news).unwrap(), Step::default(), "{method}");
+        }
+        // But a new request is something that the agent waits for.
+        let asks = line(json!({"id": 1, "method": "new/one", "params": {"sessionId": "s"}}));
+        assert_eq!(acp.receive(&asks), Err(Fault::Message));
+    }
+
+    #[test]
+    fn the_output_of_a_command_of_codex_is_kept() {
+        let mut acp = prompted();
+        let screen = json!([{"type": "terminal", "terminalId": "t"}]);
+        let part = |status: &str, data: &str| {
+            let meta = json!({"terminal_output_delta": {"data": data}});
+            json!({"toolCallId": "t", "status": status, "content": screen, "_meta": meta})
+        };
+        acp.receive(&update("tool_call", part("in_progress", "one\n")))
+            .unwrap();
+        let step = acp.receive(&update("tool_call_update", part("failed", "two\n")));
+        let text = |e: &AgentEvent| match e {
+            AgentEvent::Text { item, text } if item == "result:t" => Some(text.clone()),
+            _ => None,
+        };
+        let all: Vec<_> = step.unwrap().events.iter().filter_map(text).collect();
+        assert_eq!(all, ["one\ntwo\n"]);
     }
 
     #[test]
