@@ -47,8 +47,8 @@ pub(super) struct Talk {
     closing: bool,
 }
 
-/// What a new daemon needs to go on with the agent. It is saved before the
-/// agent gets any line. If another version cannot read it, the turn fails.
+/// What a new daemon needs to go on with the agent. Lines are saved here before
+/// the agent gets them. If another version cannot read it, the turn fails.
 #[derive(Serialize, Deserialize)]
 struct Connection {
     acp: Acp,
@@ -74,17 +74,13 @@ impl Talk {
         serde_json::to_string(&connection).ok()
     }
 
-    /// Everything in `lines` is already saved. The message is saved here, so
-    /// that it never leaves twice.
-    fn flush(&mut self, shared: &Shared, thread: Uuid) -> io::Result<()> {
+    /// Everything in `lines` is already saved. The message is saved with its
+    /// turn: a new daemon gives it the same number, and it does not arrive twice.
+    fn flush(&mut self) -> io::Result<()> {
         if self.acp.ready()
             && let Some(message) = self.message.take()
         {
             self.lines.extend(self.acp.prompt(&message));
-            let state = self.connection(&self.acp, &[]);
-            lock(&shared.store)
-                .save_connection(thread, state.as_deref())
-                .map_err(|e| io::Error::other(e.code()))?;
         }
         if let Some(out) = &mut self.out {
             for line in self.lines.drain(..) {
@@ -201,7 +197,7 @@ fn run(
         let mut talk = lock(talk);
         talk.message = Some(message);
         // Without a process its reader ends the turn.
-        let _ = talk.flush(shared, thread);
+        let _ = talk.flush();
         return;
     }
     let cwd = lock(&shared.store).thread(thread).map(|t| t.cwd);
@@ -267,7 +263,7 @@ pub(super) fn interrupt(
         talk.acp = acp;
         talk.lines.extend(lines);
         // Without a process its reader ends the turn.
-        let _ = talk.flush(shared, thread);
+        let _ = talk.flush();
     }
     drop(guard);
     drop(live);
@@ -313,7 +309,7 @@ pub(super) fn steer(
     talk.acp = acp;
     talk.lines.extend(line);
     // Without a process its reader ends the turn.
-    let _ = talk.flush(shared, thread);
+    let _ = talk.flush();
     shared.control.signal();
     Ok(sent)
 }
@@ -360,7 +356,7 @@ pub(super) fn answer(
         talk.acp = acp;
         talk.lines.push(line);
         // Without a process its reader ends the turn.
-        let _ = talk.flush(shared, thread);
+        let _ = talk.flush();
     }
     drop(talk);
     drop(live);
@@ -402,7 +398,7 @@ pub(super) fn stop_agent(shared: &Arc<Shared>, thread: Uuid) -> Result<(), &'sta
 /// The agent takes no more messages, and a new daemon does not go on with it.
 fn leave(shared: &Shared, thread: Uuid, talk: &mut Talk) -> Result<(), ThreadError> {
     talk.closing = true;
-    lock(&shared.store).save_connection(thread, None)
+    lock(&shared.store).forget_connection(thread)
 }
 
 const NOT_STARTED: &str = "The agent could not be started.";
@@ -507,10 +503,9 @@ fn listen(
         return ended();
     };
     let mut started = {
-        let shared = weak.upgrade()?;
         let mut talk = lock(talk);
         talk.out = Some(out);
-        if talk.flush(&shared, thread).is_err() {
+        if talk.flush().is_err() {
             return ended();
         }
         talk.acp.started()
@@ -560,7 +555,7 @@ fn listen(
         shared.control.signal();
         talk.lines.extend(step.send);
         started |= talk.acp.ready();
-        if input.confirm(seq).is_err() || talk.flush(&shared, thread).is_err() {
+        if input.confirm(seq).is_err() || talk.flush().is_err() {
             return ended();
         }
         drop(talk);

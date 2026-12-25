@@ -33,6 +33,9 @@ def say(text):
 def receive():
     line = sys.stdin.readline()
     if not line:
+        while scenario == "stubborn_too":
+            say(".")
+            time.sleep(0.002)
         sys.exit(0)
     message = json.loads(line)
     if scenario == "counts":
@@ -201,7 +204,9 @@ def turn():
     elif scenario == "deaf":
         say("working")
         while True:
-            receive()
+            if receive().get("method") == "session/cancel":
+                wait_for("ask")
+                show(ask("session/request_permission", **permission("rm")))
     elif scenario == "steer":
         say("working")
         while True:
@@ -256,7 +261,11 @@ if scenario == "approve":
     approve()
     sys.exit(0)
 
+turns = 0
 while True:
+    # Without a turn this one never stops talking.
+    while scenario == "stubborn_too" and turns and not select.select([sys.stdin], [], [], 0.002)[0]:
+        say(".")
     prompt = receive()
     method = prompt.get("method")
     if scenario == "exit_in_" + str(method).rpartition("/")[2]:
@@ -282,5 +291,6 @@ while True:
             send(id=prompt["id"], result={})
     elif method == "session/prompt":
         reason = turn()
+        turns += 1
         if reason:
             send(id=prompt["id"], result={"stopReason": reason})

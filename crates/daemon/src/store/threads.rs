@@ -1357,12 +1357,11 @@ impl Store {
         Ok(Some(text))
     }
 
-    /// Replace what a new daemon needs to go on with the agent of the thread.
-    /// Save it before the agent gets anything. With `None` it is not used again.
-    pub fn save_connection(&mut self, thread: Uuid, state: Option<&str>) -> Result<()> {
+    /// No daemon goes on with the agent of the thread after this one.
+    pub fn forget_connection(&mut self, thread: Uuid) -> Result<()> {
         let tx = self.thread_tx()?;
         if let Some(attempt) = live_attempt(&tx, thread)? {
-            keep_connection(&tx, &attempt, state)?;
+            keep_connection(&tx, &attempt, None)?;
         }
         tx.commit()?;
         Ok(())

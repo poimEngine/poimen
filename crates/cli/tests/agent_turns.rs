@@ -602,7 +602,16 @@ fn an_agent_from_before_a_crash_is_gone_before_the_next_one_starts() {
             "{sent}"
         );
     };
+    // Whether a new daemon would go on with the agent.
+    let saved = |d: &Daemon, thread: Uuid| -> u32 {
+        let find = "SELECT count(*) FROM thread_connections JOIN thread_attempts
+             ON uid=attempt_uid WHERE thread_uid=?1";
+        let db = rusqlite::Connection::open(d.state()).unwrap();
+        db.query_row(find, [thread.to_string()], |r| r.get(0))
+            .unwrap()
+    };
     d.call(Operation::ThreadClose { thread: slow });
+    assert_eq!(saved(&d, slow), 0);
     send_slow(&d);
     until("not sent after closing", || {
         assert!(d.agents("stubborn") <= 1);
@@ -610,7 +619,12 @@ fn an_agent_from_before_a_crash_is_gone_before_the_next_one_starts() {
     });
     // What waited for a new agent also stops at a restart.
     let (closed, _) = d.turn("stubborn_too");
+    // It talks until the end, and that does not save its state again.
+    assert_eq!(saved(&d, closed), 1);
     d.call(Operation::ThreadClose { thread: closed });
+    for _ in 0..20 {
+        assert_eq!(saved(&d, closed), 0);
+    }
     assert_eq!(d.send(closed, "stubborn_too", "x"), "queued");
     assert!(!d.info(closed).paused);
     d.crash(Duration::from_millis(1500));
@@ -1000,8 +1014,11 @@ fn a_turn_can_be_interrupted_before_and_after_a_restart() {
     d.says(thread, "working");
     d.interrupt(thread, turn);
     d.crash(Duration::from_millis(300));
-    assert_eq!(d.interrupt(thread, turn), "cancel_pending");
     assert_eq!((d.endings(thread), d.agents("deaf")), (vec![], 1));
+    // It cannot ask for anything either.
+    d.step("ask");
+    d.says(thread, "working<cancelled>");
+    assert_eq!(d.interrupt(thread, turn), "cancel_pending");
     d.call(Operation::ThreadClose { thread });
     until("not cancelled", || d.endings(thread) == [Ending::Cancelled]);
 }
