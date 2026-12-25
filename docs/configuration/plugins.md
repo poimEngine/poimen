@@ -104,7 +104,7 @@ Measured on Linux x86-64 with a release build, 50 plugins and 5,000 calls. "Busy
 | Call, p95 and maximum | 0.04 and 1.7 ms | 0.03 and 15 ms |
 | Memory per process, median | 6.3 to 7.2 MiB RSS, 4.2 to 5.0 MiB PSS | the same |
 
-Repeat it with `crates/cli/examples/plugin_cost.rs`. macOS has not been verified or measured.
+Repeat it with `crates/cli/examples/plugin_cost.rs`. On macOS arm64, three rounds on a virtual machine gave a start p95 of 5.4 to 8.8 ms, a call p95 of about 0.09 ms and 3.7 MiB RSS per process. The machines are different, so this does not compare the platforms.
 
 What plugins add to six idle shells and one client on the same machine, two rounds each. CPU is the share of one core over 8 seconds. PSS divides each shared page among the processes that use it.
 
