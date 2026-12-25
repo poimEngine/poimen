@@ -1,0 +1,65 @@
+# Conversar con un agente
+
+`poimen thread` crea y sigue conversaciones con agentes que hablan ACP (Agent Client Protocol). El daemon las guarda, así que puedes cerrar el cliente, reiniciar el daemon y continuar donde estabas.
+
+## Preparar un proveedor
+
+El proveedor debe tener `acp_mode` en tu configuración de usuario. Usa un nombre propio para conservar el `claude` o `codex` de terminal:
+
+```toml
+# ~/.config/poimen/config.toml
+[vendors.mi-agente]
+command = "/ruta/al/adaptador-acp"
+acp_mode = "ask"   # el modo de permisos que el agente debe confirmar
+```
+
+Los agentes externos pueden consumir cuota de tu cuenta.
+
+## Enviar y seguir
+
+Usa un espacio de `poimen workspace list`. Los ejemplos necesitan `jq`.
+
+```sh
+T=$(poimen thread create w1 --cwd . --title "Revisar pagos" | jq -r .thread.thread)
+poimen thread send "$T" --vendor mi-agente -- "Revisa el módulo de pagos"
+poimen thread follow "$T"
+```
+
+- El proveedor se elige con el primer mensaje y ya no cambia.
+- Sin `--`, el texto se lee de la entrada estándar, útil para varias líneas: `poimen thread send "$T" < mensaje.md`.
+- `follow` escribe un evento por línea y termina cuando el agente no tiene nada más que hacer. Mientras espera un permiso, sigue abierto. Continúa solo si el daemon se reinicia. `--after N` empieza después del evento `N`.
+- `read` devuelve una página y termina. Con `--wait-ms` (máximo 15000) espera al siguiente evento.
+- `--request-id` con un UUIDv7 permite repetir `create`, `send`, `steer` o `answer` sin hacerlo dos veces.
+
+## Responder a permisos y preguntas
+
+```sh
+poimen thread requests                 # de todas las conversaciones; --all incluye las resueltas
+poimen thread answer "$T" "$REQUEST" --option yes
+poimen thread answer "$T" "$REQUEST" --form '{"color":"blue"}'   # o --form - para leerlo de stdin
+poimen thread answer "$T" "$REQUEST" --reject
+```
+
+Lee `ask.detail` antes de aceptar: contiene el comando o los cambios. El valor de `--option` es el `id` de una de las opciones de la petición. Con `allow_always` el agente puede recordar el permiso más allá de esta conversación. Solo cuenta la primera respuesta; las demás reciben `conflict`. Un agente no puede responderse a sí mismo.
+
+## Detener, corregir y usar la cola
+
+| Comando | Qué hace |
+| --- | --- |
+| `stop T` | Pide al agente que pare el turno y pone la cola en pausa. |
+| `steer T -- TEXTO` | Añade texto al turno en curso, si el agente lo admite. |
+| `queue list T` | Muestra los mensajes en espera y las versiones que piden los demás comandos. |
+| `queue edit T MENSAJE --version N -- TEXTO` | Cambia un mensaje en espera. |
+| `queue remove T MENSAJE` | Quita un mensaje. |
+| `queue clear T --version N` | Quita todos. |
+| `queue resume T --version N` | Reanuda una cola en pausa. |
+
+Un mensaje enviado durante un turno queda en cola. `stop` y `steer` actúan sobre el último turno; `--turn UID` nombra uno concreto.
+
+## Cerrar y borrar
+
+`close T` detiene el proceso del agente. El texto se conserva, pero el agente olvida la conversación. `delete T --yes` borra la conversación para siempre; antes hay que cerrar el agente.
+
+## Salida
+
+Cada comando escribe JSON y usa los códigos `0`, `1` y `2` del [contrato de la CLI](README.md#contrato-de-salida-de-la-cli-json). Los caracteres que tu terminal podría obedecer salen como `\u…`, sin perder nada. `jq -r` los restaura: no lo uses con texto del agente si lo vas a ver en la terminal.

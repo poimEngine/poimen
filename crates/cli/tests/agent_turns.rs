@@ -5,6 +5,8 @@ use poimen_protocol::v2::threads::{
     Ask, RequestAnswer, RequestDecision, ThreadInfo, ThreadQueue, ThreadRequest,
 };
 use poimen_sdk::{ControlClient, MachineId, control::*};
+use serde_json::Value;
+use std::io::Write;
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
@@ -1394,4 +1396,219 @@ fn a_correction_reaches_its_turn_once_or_says_that_it_did_not() {
     let (early, turn) = (d.thread(), Uuid::now_v7());
     d.send_as(early, turn, Some("slow_start"), "x");
     assert_eq!(d.steer(early, turn, ids[4], "x"), "not_ready");
+}
+
+impl Daemon {
+    /// The lines that `poimen thread` prints, with `input` in stdin.
+    fn talk(&self, args: &[&str], input: &str) -> Result<Vec<Value>, (i32, String)> {
+        let mut child = Self::isolate(&self.root, &mut Command::new(BIN))
+            .current_dir(&self.root)
+            .args(["thread", "--runtime-dir"])
+            .arg(self.root.join("run"))
+            .args(args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        // One that does not read it may be gone already.
+        let _ = child.stdin.take().unwrap().write_all(input.as_bytes());
+        let out = child.wait_with_output().unwrap();
+        if !out.status.success() {
+            let error = String::from_utf8(out.stderr).unwrap();
+            return Err((out.status.code().unwrap(), error));
+        }
+        let text = String::from_utf8(out.stdout).unwrap();
+        let obeyed = |c: char| c != '\n' && (c.is_control() || c == '\u{202e}');
+        assert!(!text.contains(obeyed), "{text:?}");
+        Ok(text
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect())
+    }
+    fn one(&self, args: &[&str]) -> Value {
+        self.talk(args, "").unwrap().remove(0)
+    }
+    /// The code of the error of a command.
+    fn refused(&self, args: &[&str]) -> String {
+        let (status, error) = self.talk(args, "").unwrap_err();
+        assert_eq!(status, 1, "{error}");
+        let error: Value = serde_json::from_str(&error).unwrap();
+        error["error"]["code"].as_str().unwrap().to_owned()
+    }
+}
+
+#[test]
+fn the_commands_lead_a_conversation_from_start_to_end() {
+    let mut d = Daemon::start("commands");
+    let id = Uuid::now_v7().to_string();
+    let create = ["create", "w1", "--title", "talk", "--request-id", &id];
+    let new = d.one(&create);
+    assert_eq!(new["thread"]["thread"], *id);
+    assert_eq!(d.one(&create), new);
+    let root = d.root.canonicalize().unwrap();
+    assert_eq!(new["thread"]["cwd"], root.to_str().unwrap());
+    assert_eq!(
+        d.one(&["list", "w1"])["page"]["threads"][0]["cwd"],
+        new["thread"]["cwd"]
+    );
+    // Several lines from stdin, with what a terminal would obey.
+    let text = "rm\n\u{1b}[2J\u{7f}\u{9b}2J\u{202e}x";
+    let turn = Uuid::now_v7().to_string();
+    let send = ["send", &id, "--vendor", "permission", "--request-id", &turn];
+    let sent = d.talk(&send, text).unwrap().remove(0);
+    assert_eq!(sent["message"]["state"], "working");
+    until("not asked", || {
+        d.one(&["show", &id])["thread"]["requests"] == 1
+    });
+    assert_eq!(d.talk(&send, text).unwrap()[0]["message"]["message"], *turn);
+    let asked = d.one(&["requests", &id])["page"]["requests"][0].clone();
+    assert!(
+        asked["ask"]["detail"]
+            .as_str()
+            .unwrap()
+            .contains("\u{9b}2J")
+    );
+    let request = asked["request"].as_str().unwrap();
+    // `follow` goes on through a restart, until the answer ends the turn.
+    let after = d.one(&["show", &id])["thread"]["last"].to_string();
+    let all = thread::scope(|s| {
+        let args = ["follow", &id];
+        let command = Daemon::isolate(&d.root, &mut Command::new(BIN))
+            .args(["thread", "--runtime-dir"])
+            .arg(d.root.join("run"))
+            .args(args)
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let output = s.spawn(move || command.wait_with_output().unwrap());
+        thread::sleep(Duration::from_millis(300));
+        assert!(!output.is_finished());
+        d.crash(Duration::from_millis(500));
+        let answer = ["answer", &id, request, "--option", "yes"];
+        let first = d.one(&answer);
+        assert_eq!(first["request"]["decision"]["accepted"], true);
+        assert_eq!(d.refused(&["answer", &id, request, "--reject"]), "conflict");
+        let output = output.join().unwrap();
+        assert!(output.status.success());
+        String::from_utf8(output.stdout).unwrap()
+    });
+    let events: Vec<Value> = all
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    let numbers: Vec<_> = events.iter().map(|e| e["seq"].as_u64().unwrap()).collect();
+    assert!(numbers.iter().copied().eq(1..=numbers.len() as u64));
+    assert_eq!(events.last().unwrap()["change"]["op"], "turn_ended");
+    let rest = d.talk(&["follow", &id, "--after", &after], "").unwrap();
+    assert_eq!(rest, events[after.parse().unwrap()..]);
+    let page = d.one(&["read", &id])["page"].clone();
+    assert_eq!(page["events"], Value::from(events));
+    // Nothing is going on, so there is nothing to wait for.
+    let last = page["last"].to_string();
+    assert!(
+        d.talk(&["follow", &id, "--after", &last], "")
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(
+        d.one(&["requests", &id, "--all"])["page"]["requests"][0]["state"],
+        "answered"
+    );
+    assert_eq!(d.one(&["rename", &id, "new"])["thread"]["title"], "new");
+    d.one(&["close", &id]);
+    until("not closed", || {
+        d.one(&["show", &id])["thread"]["agent"] == false
+    });
+    assert!(matches!(d.talk(&["delete", &id], ""), Err((2, _))));
+    d.one(&["delete", &id, "--yes"]);
+    assert_eq!(d.refused(&["show", &id]), "not_found");
+}
+
+#[test]
+fn the_commands_handle_the_queue_a_correction_and_a_form() {
+    let d = Daemon::start("commands-queue");
+    let id = d.thread().to_string();
+    assert_eq!(d.refused(&["stop", &id]), "conflict");
+    d.one(&["send", &id, "--vendor", "steer", "--", "one"]);
+    d.says(id.parse().unwrap(), "working");
+    d.one(&["steer", &id, "--", "to", "the", "left"]);
+    d.says(id.parse().unwrap(), "working<to the left>");
+    for text in ["two", "three"] {
+        assert_eq!(
+            d.one(&["send", &id, "--", text])["message"]["state"],
+            "queued"
+        );
+    }
+    let queue = || d.one(&["queue", "list", &id])["queue"].clone();
+    let texts = || {
+        let all = queue()["messages"].as_array().unwrap().clone();
+        all.iter().map(|m| m["text"].clone()).collect::<Vec<_>>()
+    };
+    let message = queue()["messages"][0].clone();
+    let uid = message["message"].as_str().unwrap();
+    let edit = |version: &str, text: &str| {
+        let args = ["queue", "edit", &id, uid, "--version", version, "--", text];
+        d.talk(&args, "")
+    };
+    let version = message["version"].to_string();
+    edit(&version, "2").unwrap();
+    assert!(edit(&version, "II").unwrap_err().1.contains("conflict"));
+    assert_eq!(texts(), ["2", "three"]);
+    d.one(&["queue", "remove", &id, uid]);
+    assert_eq!(texts(), ["three"]);
+    d.one(&["stop", &id]);
+    until("not stopped", || {
+        d.one(&["show", &id])["thread"]["phase"] == "idle"
+    });
+    // The queue is paused, so nothing else is coming.
+    d.talk(&["follow", &id], "").unwrap();
+    assert_eq!(queue()["paused"], true);
+    let version = || queue()["version"].to_string();
+    d.one(&["queue", "resume", &id, "--version", &version()]);
+    until("not resumed", || texts().is_empty());
+    d.one(&["send", &id, "--", "four"]);
+    d.one(&["queue", "clear", &id, "--version", &version()]);
+    assert!(texts().is_empty());
+
+    let other = d.thread().to_string();
+    d.one(&["send", &other, "--vendor", "question", "--", "x"]);
+    let asked = d.asked(other.parse().unwrap(), 1).remove(0);
+    let request = asked.request.to_string();
+    let answer = ["answer", &other, &request, "--form"];
+    let wrong = [&answer[..], &["{\"color\":\"green\"}"]].concat();
+    assert_eq!(d.refused(&wrong), "invalid_answer");
+    let form = [&answer[..], &["-"]].concat();
+    d.talk(&form, "{\"color\":\"blue\"}").unwrap();
+    d.says(other.parse().unwrap(), "{\"color\": \"blue\"}");
+}
+
+#[test]
+fn a_command_that_is_not_right_does_nothing() {
+    let d = Daemon::start("commands-usage");
+    let id = d.thread().to_string();
+    for args in [
+        &[][..],
+        &["talk"],
+        &["show"],
+        &["show", "x"],
+        &["show", &id, "--", "text"],
+        &["send", &id, "--vendor"],
+        &["send", &id, "--vendor", "steer", "--", " "],
+        &["send", &id, "--vendor", "steer"],
+        &["send", &id, "--vendor", "steer", "--other", "--", "x"],
+        &["send", &id, "--request-id", "x", "--", "x"],
+        &["read", &id, "--after", "1", "--after", "2"],
+        &["queue", "clear", &id],
+        &["queue", "clear"],
+        &["answer", &id, &id],
+        &["answer", &id, &id, "--reject", "--option", "yes"],
+        &["answer", &id, &id, "--form", "[]"],
+        &["requests", "--reject"],
+    ] {
+        let (status, error) = d.talk(args, "").unwrap_err();
+        assert_eq!(status, 2, "{args:?}: {error}");
+        assert!(serde_json::from_str::<Value>(&error).is_ok(), "{error}");
+    }
+    assert_eq!(d.info(id.parse().unwrap()).last, 0);
 }
