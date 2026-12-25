@@ -29,6 +29,8 @@ use uuid::Uuid;
 // process, and `processed` is the last frame of its holder that was applied.
 // A message keeps its row until the thread is deleted, so that its request can
 // be repeated. `digest` is of the text it was sent with, `text` only waits here.
+// A connection is what a new daemon needs to go on with the agent. It is only
+// there while the agent waits for the user or has not said anything since.
 pub(crate) const SCHEMA: &str = "
     CREATE TABLE IF NOT EXISTS threads (
         uid TEXT PRIMARY KEY, title TEXT NOT NULL, cwd BLOB NOT NULL,
@@ -42,6 +44,10 @@ pub(crate) const SCHEMA: &str = "
     CREATE INDEX IF NOT EXISTS thread_attempt_owner ON thread_attempts(thread_uid);
     CREATE UNIQUE INDEX IF NOT EXISTS one_live_thread_attempt
         ON thread_attempts(thread_uid) WHERE ended=0;
+    CREATE TABLE IF NOT EXISTS thread_connections (
+        attempt_uid TEXT PRIMARY KEY REFERENCES thread_attempts(uid) ON DELETE CASCADE,
+        state TEXT NOT NULL
+    ) STRICT;
     CREATE TABLE IF NOT EXISTS thread_items (
         thread_uid TEXT NOT NULL REFERENCES threads(uid) ON DELETE CASCADE,
         turn_uid TEXT NOT NULL, item TEXT NOT NULL, kind TEXT NOT NULL,
@@ -556,6 +562,31 @@ fn steered(db: &Connection, thread: Uuid, uid: Uuid) -> Result<String> {
         Some("done") => "delivered".into(),
         Some(other) => other.into(),
     })
+}
+
+fn keep_connection(tx: &Transaction<'_>, attempt: &str, state: Option<&str>) -> Result<()> {
+    match state {
+        Some(state) => tx.execute(
+            "INSERT OR REPLACE INTO thread_connections VALUES(?1,?2)",
+            [attempt, state],
+        )?,
+        None => tx.execute(
+            "DELETE FROM thread_connections WHERE attempt_uid=?1",
+            [attempt],
+        )?,
+    };
+    Ok(())
+}
+
+/// The agent process that serves the thread now.
+fn live_attempt(db: &Connection, thread: Uuid) -> Result<Option<String>> {
+    Ok(db
+        .query_row(
+            "SELECT uid FROM thread_attempts WHERE thread_uid=?1 AND ended=0",
+            [thread.to_string()],
+            |r| r.get(0),
+        )
+        .optional()?)
 }
 
 /// The option that the agent gets for `answer`, and how its item ends.
@@ -1111,6 +1142,9 @@ impl Store {
             if unsent {
                 end_turn(&tx, owner, thread, turn, Ending::Cancelled)?;
             }
+            if let Some(attempt) = live_attempt(&tx, thread)? {
+                keep_connection(&tx, &attempt, None)?;
+            }
             // The agent can take its time, but nobody approves anything now.
             let asked: Vec<String> = tx
                 .prepare(
@@ -1146,6 +1180,7 @@ impl Store {
 
     /// Save a correction before the agent gets it, as an open item of its turn.
     /// How the item closes says whether it was delivered.
+    #[allow(clippy::too_many_arguments)]
     pub fn correct_turn(
         &mut self,
         owner: &MachineId,
@@ -1154,6 +1189,7 @@ impl Store {
         uid: Uuid,
         text: &str,
         quota: u64,
+        connection: Option<&str>,
     ) -> Result<SentMessage> {
         let tx = self.thread_tx()?;
         let row = read_kind(&tx, thread, "Thread")?;
@@ -1176,6 +1212,9 @@ impl Store {
         let item = format!("{STEER_ITEM}{uid}");
         open_item(&tx, thread, turn, item.clone(), ItemKind::UserMessage, None)?;
         write_text(&tx, thread, turn, &item, text)?;
+        if let Some(attempt) = live_attempt(&tx, thread)? {
+            keep_connection(&tx, &attempt, connection)?;
+        }
         let sent = sent(&tx, thread, uid)?;
         tx.commit()?;
         Ok(sent)
@@ -1217,7 +1256,8 @@ impl Store {
 
     /// Save the first answer to a request, before the agent gets it. `true`
     /// when this call decided. Repeating the call returns the same decision.
-    /// Without an agent that `waits` nobody decides any more.
+    /// Without an agent that waits (`connection`) nobody decides any more.
+    /// Otherwise it is what a new daemon needs to send the answer.
     #[allow(clippy::too_many_arguments)]
     pub fn answer_request(
         &mut self,
@@ -1227,7 +1267,7 @@ impl Store {
         request_id: Uuid,
         answer: &RequestAnswer,
         by: &str,
-        waits: bool,
+        connection: impl FnOnce(&ThreadRequest) -> Option<String>,
     ) -> Result<(ThreadRequest, bool)> {
         let tx = self.thread_tx()?;
         let old = read_request(&tx, thread, uid)?;
@@ -1238,7 +1278,7 @@ impl Store {
             }
             return Err(ThreadError::Answered(first.clone()));
         }
-        if old.state != "pending" || !waits {
+        if old.state != "pending" {
             return Err(ThreadError::Conflict);
         }
         let decision = RequestDecision {
@@ -1254,6 +1294,9 @@ impl Store {
         close_item(&tx, thread, old.turn, old.item, ending)?;
         touch(&tx, owner, thread)?;
         let new = read_request(&tx, thread, uid)?;
+        let attempt = live_attempt(&tx, thread)?.ok_or(ThreadError::Conflict)?;
+        let state = connection(&new).ok_or(ThreadError::Conflict)?;
+        keep_connection(&tx, &attempt, Some(&state))?;
         tx.commit()?;
         Ok((new, true))
     }
@@ -1276,6 +1319,26 @@ impl Store {
         }
         tx.commit()?;
         Ok(uid)
+    }
+
+    /// The agent process that a new daemon can go on with: its attempt, its
+    /// last applied frame and the state of its connection.
+    pub fn saved_connection(&self, thread: Uuid) -> Result<Option<(Uuid, u64, String)>> {
+        let found: Option<(String, u64, String)> = self
+            .conn
+            .query_row(
+                "SELECT uid,processed,state FROM thread_attempts
+                 JOIN thread_connections ON attempt_uid=uid WHERE thread_uid=?1 AND ended=0",
+                [thread.to_string()],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .optional()?;
+        found
+            .map(|(uid, seq, state)| {
+                let uid = uid.parse().map_err(|_| ThreadError::Invalid)?;
+                Ok((uid, seq, state))
+            })
+            .transpose()
     }
 
     pub fn thread_attempt(&self, uid: Uuid) -> Result<ThreadAttempt> {
@@ -1342,6 +1405,9 @@ impl Store {
         if let Some(turn) = active_turn(&tx, thread)? {
             end_turn(&tx, owner, thread, turn, Ending::Failed)?;
         }
+        if let Some(attempt) = live_attempt(&tx, thread)? {
+            keep_connection(&tx, &attempt, None)?;
+        }
         tx.execute(
             "UPDATE thread_attempts SET ended=1 WHERE thread_uid=?1",
             [thread.to_string()],
@@ -1353,13 +1419,15 @@ impl Store {
     /// Apply one frame of the holder, with its number, in a single transaction.
     /// `false` means that it was applied before. After an error nothing changed,
     /// and only `Gap` is solved by sending another frame. A frame that says
-    /// nothing still has to come, with no events.
+    /// nothing still has to come, with no events. `connection` replaces the
+    /// saved one.
     pub fn apply_agent_frame(
         &mut self,
         owner: &MachineId,
         attempt: Uuid,
         seq: u64,
         events: Vec<AgentEvent>,
+        connection: Option<&str>,
     ) -> Result<bool> {
         let state = self.thread_attempt(attempt)?;
         if seq <= state.processed {
@@ -1375,6 +1443,7 @@ impl Store {
         let thread = state.thread;
         let tx = self.thread_tx()?;
         apply(&tx, owner, thread, events)?;
+        keep_connection(&tx, &attempt.to_string(), connection)?;
         tx.execute(
             "UPDATE thread_attempts SET processed=?2 WHERE uid=?1",
             params![attempt.to_string(), seq as i64],

@@ -2,6 +2,7 @@
 """Offline ACP v1 agent. Its argument selects what it does. No model, network or account."""
 import json
 import os
+import select
 import signal
 import socket
 import subprocess
@@ -128,6 +129,25 @@ def turn():
         text = prompt["params"]["prompt"][0]["text"]
         if show(ask("session/request_permission", **permission(text))) == "cancelled":
             return "cancelled"
+    elif scenario == "steer_asks":
+        params = {"sessionId": SESSION, **permission("rm")}
+        send(id=5, method="session/request_permission", params=params)
+        order = receive()
+        wait_for("go")
+        send(id=order["id"], result={"outcome": "injected"})
+        show(receive())
+        return "end_turn"
+    elif scenario == "goes_on":
+        show(ask("session/request_permission", **permission("rm")))
+        receive()
+    elif scenario == "quiet_after":
+        answer = ask("session/request_permission", **permission("rm"))
+        wait_for("go")
+        # The same answer again would be waiting here.
+        if select.select([sys.stdin], [], [], 0.5)[0]:
+            say("twice ")
+        show(answer)
+        return "end_turn"
     elif scenario == "only_allow":
         show(ask("session/request_permission", **permission("rm", OPTIONS[:2])))
     elif scenario == "two_permissions":
@@ -217,7 +237,7 @@ while True:
             time.sleep(0.01)
         assert not any(prompt["params"]["clientCapabilities"].values()), prompt
         version = 2 if scenario == "version" else 1
-        meta = {"_meta": {"steering": {"supported": True}}} if scenario == "steer" else {}
+        meta = {"_meta": {"steering": {"supported": True}}} if scenario.startswith("steer") else {}
         result = {"protocolVersion": version, "agentCapabilities": {}, **meta}
         send(id=prompt["id"], result=result)
     elif method == "session/new":

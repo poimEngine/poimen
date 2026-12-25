@@ -50,6 +50,9 @@ fn config() -> String {
         "permission",
         "two_permissions",
         "only_allow",
+        "quiet_after",
+        "goes_on",
+        "steer_asks",
         "withdraws",
         "self_approve",
         "cancel",
@@ -126,6 +129,16 @@ impl Daemon {
             UnixStream::connect(root.join("run/daemon.sock")).is_ok()
         });
         child
+    }
+    fn state(&self) -> PathBuf {
+        fn find(dir: &Path) -> Option<PathBuf> {
+            let mut all = fs::read_dir(dir).unwrap().flatten().map(|e| e.path());
+            all.find_map(|path| match path.is_dir() {
+                true => find(&path),
+                false => path.ends_with("state.db").then_some(path),
+            })
+        }
+        find(&self.root.join(".local/state")).unwrap()
     }
     fn crash(&mut self, down: Duration) {
         self.child.kill().unwrap();
@@ -708,6 +721,123 @@ fn a_request_that_nobody_needs_any_more_cannot_be_approved() {
         refused(&d, &asked[0]);
         until("the agent stayed", || d.pids("permission").is_empty());
     }
+}
+
+#[test]
+fn a_request_and_its_agent_survive_a_restart_and_the_answer_arrives_once() {
+    let mut d = Daemon::start("survives");
+    let new = Uuid::now_v7;
+    let started = |d: &Daemon| {
+        let thread = d.thread();
+        d.send(thread, "quiet_after", "x");
+        let asked = d.asked(thread, 1).remove(0);
+        (thread, asked, d.pids("quiet_after"))
+    };
+    // Twice without an answer, and with another message that waits.
+    let (thread, asked, agent) = started(&d);
+    d.send(thread, "quiet_after", "later");
+    for _ in 0..2 {
+        d.crash(Duration::from_millis(200));
+        assert_eq!(d.asked(thread, 1), std::slice::from_ref(&asked));
+        assert_eq!(d.pids("quiet_after"), agent);
+    }
+    // The daemon dies when the agent already has the answer.
+    let answer = d.answer(&asked, new(), option("yes")).unwrap();
+    d.crash(Duration::ZERO);
+    let other = d.answer(&asked, new(), RequestAnswer::Reject);
+    assert!(matches!(other, Err(ControlError::Answered(first)) if first == answer));
+    assert_eq!(d.pids("quiet_after"), agent);
+    d.step("go");
+    d.says(thread, "<yes>");
+    until("not ended", || d.endings(thread) == [Ending::Done]);
+    assert_eq!(d.waiting(thread), ["later"]);
+    fs::remove_file(d.root.join("go")).unwrap();
+
+    // It dies after saving the answer and before sending it.
+    d.call(Operation::ThreadClose { thread });
+    until("the agent stayed", || !d.info(thread).agent);
+    let (thread, asked, _) = started(&d);
+    d.child.kill().unwrap();
+    d.child.wait().unwrap();
+    let db = rusqlite::Connection::open(d.state()).unwrap();
+    let state: String = db
+        .query_row("SELECT state FROM thread_connections", [], |r| r.get(0))
+        .unwrap();
+    let mut state: serde_json::Value = serde_json::from_str(&state).unwrap();
+    state["acp"]["asked"] = serde_json::json!({});
+    let chosen = r#"{"jsonrpc":"2.0","id":"ask-1","result":{"outcome":{"outcome":"selected","optionId":"always"}}}"#;
+    state["lines"] = serde_json::json!([chosen]);
+    let decision =
+        serde_json::json!({"request_id": new(), "option": "always", "by": "me", "at_ms": 1});
+    db.execute(
+        "UPDATE thread_connections SET state=?1",
+        [state.to_string()],
+    )
+    .unwrap();
+    db.execute(
+        "UPDATE thread_requests SET state='answered',decision=?1 WHERE uid=?2",
+        [decision.to_string(), asked.request.to_string()],
+    )
+    .unwrap();
+    drop(db);
+    d.crash(Duration::ZERO);
+    d.step("go");
+    d.says(thread, "<always>");
+    until("not ended", || d.endings(thread) == [Ending::Done]);
+    // The next turn uses the same agent, with its numbers in order.
+    let agent = d.pids("quiet_after");
+    d.send(thread, "quiet_after", "again");
+    let again = d.asked(thread, 1).remove(1);
+    d.answer(&again, new(), RequestAnswer::Reject).unwrap();
+    d.says(thread, "<always><no>");
+    assert_eq!(d.pids("quiet_after"), agent);
+}
+
+#[test]
+fn what_happens_while_a_request_waits_also_survives_a_restart() {
+    let mut d = Daemon::start("meanwhile");
+    let (two, new) = (d.thread(), Uuid::now_v7);
+    d.send(two, "two_permissions", "x");
+    let asked = d.asked(two, 2);
+    d.answer(&asked[1], new(), RequestAnswer::Reject).unwrap();
+    d.says(two, "second<no>");
+    // This agent got a correction and did not confirm it yet.
+    let (corrected, turn, id) = (d.thread(), new(), new());
+    d.send_as(corrected, turn, Some("steer_asks"), "x");
+    let request = d.asked(corrected, 1).remove(0);
+    assert_eq!(d.steer(corrected, turn, id, "left"), "delivering");
+    d.crash(Duration::ZERO);
+    d.answer(&asked[0], new(), option("yes")).unwrap();
+    until("not ended", || d.endings(two) == [Ending::Done]);
+    d.step("go");
+    until("not delivered", || {
+        d.steer(corrected, turn, id, "left") == "delivered"
+    });
+    d.answer(&request, new(), option("yes")).unwrap();
+    until("not ended", || d.endings(corrected) == [Ending::Done]);
+    d.says(corrected, "<yes>");
+}
+
+#[test]
+fn after_a_restart_a_request_can_be_interrupted_and_a_later_crash_fails_the_turn() {
+    let mut d = Daemon::start("after");
+    let (thread, turn) = (d.thread(), Uuid::now_v7());
+    d.send_as(thread, turn, Some("permission"), "x");
+    let asked = d.asked(thread, 1);
+    d.crash(Duration::ZERO);
+    d.interrupt(thread, turn);
+    until("not cancelled", || d.endings(thread) == [Ending::Cancelled]);
+    let late = d.answer(&asked[0], Uuid::now_v7(), option("yes"));
+    assert_eq!(code(late), "conflict");
+    // Once the agent goes on, what it does is not known after a crash.
+    let thread = d.thread();
+    d.send(thread, "goes_on", "x");
+    let asked = d.asked(thread, 1);
+    d.answer(&asked[0], Uuid::now_v7(), option("yes")).unwrap();
+    d.says(thread, "<yes>");
+    d.crash(Duration::ZERO);
+    until("not failed", || d.endings(thread) == [Ending::Failed]);
+    until("the agent stayed", || d.pids("goes_on").is_empty());
 }
 
 #[test]
