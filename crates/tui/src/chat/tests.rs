@@ -4,13 +4,34 @@ use ratatui::{Terminal, backend::TestBackend};
 use std::sync::mpsc::{Receiver, channel};
 
 /// A chat whose orders stay here. Nothing answers at its socket.
-fn chat() -> (Chat, Receiver<Order>) {
+/// The orders of the user. The reads of the mode are in `reads`.
+struct Taken {
+    all: Receiver<Order>,
+    reads: std::cell::RefCell<Vec<Order>>,
+}
+impl Taken {
+    fn try_recv(&self) -> Result<Order, std::sync::mpsc::TryRecvError> {
+        loop {
+            match self.all.try_recv()? {
+                read @ Order::Access { .. } => self.reads.borrow_mut().push(read),
+                order => return Ok(order),
+            }
+        }
+    }
+    /// Those since the last time.
+    fn reads(&self) -> Vec<Order> {
+        assert!(self.try_recv().is_err());
+        self.reads.take()
+    }
+}
+fn chat() -> (Chat, Taken) {
     let mut chat = Chat::new(Path::new("/nonexistent/poimen.sock"));
     let (orders, taken) = channel();
     chat.link.orders = orders;
     chat.open("w1".into(), "/".into(), &Default::default());
     chat.vendors = vec!["one".into(), "two".into()];
-    (chat, taken)
+    let reads = Default::default();
+    (chat, Taken { all: taken, reads })
 }
 fn info(thread: Uuid) -> ThreadInfo {
     ThreadInfo {
@@ -532,4 +553,82 @@ fn a_question_is_answered_with_its_form() {
     // When it is over, its words are gone.
     news(&mut chat, turn, vec![], vec![]);
     assert!(chat.talk.as_ref().unwrap().form.is_none());
+}
+
+fn access(thread: Uuid, available: &[PermissionMode]) -> ThreadAccess {
+    ThreadAccess {
+        thread,
+        vendor: Some("one".into()),
+        role: None,
+        chosen: None,
+        ceiling: PermissionMode::Full,
+        limited_by: "none".into(),
+        available: available.into(),
+        mode: Some(PermissionMode::Ask),
+        native: Some("default".into()),
+        problem: None,
+        current: None,
+        applies: "next_turn".into(),
+    }
+}
+
+#[test]
+fn the_mode_is_chosen_from_what_the_agent_has_and_says_what_it_covers() {
+    use PermissionMode::{Ask, Deny, Edit};
+    let (mut chat, taken) = chat();
+    let (thread, turn) = (Uuid::now_v7(), Uuid::now_v7());
+    chat.enter(thread, Mode::Read);
+    news(&mut chat, turn, vec![ThreadChange::TurnStarted], vec![]);
+    let vendor = Some("one".to_string());
+    let read = Order::Access { thread, vendor };
+    assert_eq!(taken.reads(), std::slice::from_ref(&read));
+    // The same news again does not ask again.
+    news(&mut chat, turn, vec![], vec![]);
+    assert_eq!(taken.reads(), []);
+    let mut now = access(thread, &[Deny, Ask, Edit]);
+    now.current = Some("pl\u{1b}an".into());
+    chat.apply(Update::Access(Box::new(now.clone())));
+    assert!(screen(&mut chat).contains("| one | ask next, now pl an |"));
+    // One that comes late, of the conversation before.
+    let late = access(Uuid::now_v7(), &[Deny]);
+    chat.apply(Update::Access(Box::new(late)));
+    assert!(screen(&mut chat).contains("now pl an"));
+    press(&mut chat, "M");
+    assert_eq!(taken.reads(), [read]);
+    let shown = screen(&mut chat);
+    assert!(shown.contains("> * ask "), "{shown}");
+    assert!(
+        shown.contains("This one goes on in pl an: Ctrl-C stops"),
+        "{shown}"
+    );
+    assert!(shown.contains("does not isolate your files"), "{shown}");
+    assert!(!shown.contains("full access"), "{shown}");
+    press(&mut chat, "jjj\r");
+    let mode = Edit;
+    assert_eq!(taken.try_recv().unwrap(), Order::Allow { thread, mode });
+    chat.apply(Update::Answer(Order::Allow { thread, mode }, Ok(())));
+    assert!(screen(&mut chat).contains("From the next turn on: edit"));
+    // Who limits it, and a conversation that cannot go on.
+    now.available = vec![Deny];
+    (now.ceiling, now.limited_by) = (Ask, "role".into());
+    (now.role, now.mode, now.native) = (Some("reader".into()), None, None);
+    now.problem = Some("mode_unavailable".into());
+    chat.apply(Update::Access(Box::new(now.clone())));
+    let shown = screen(&mut chat);
+    assert!(
+        shown.contains("No message can be sent (mode_unavailable) | M to see why"),
+        "{shown}"
+    );
+    press(&mut chat, "Mj");
+    let shown = screen(&mut chat);
+    assert!(
+        shown.contains("The role reader of this conversation allows ask at most"),
+        "{shown}"
+    );
+    // Nothing to choose: Enter does nothing.
+    now.available = vec![];
+    chat.apply(Update::Access(Box::new(now)));
+    assert!(screen(&mut chat).contains("no mode that is allowed here"));
+    press(&mut chat, "\r\u{1b}");
+    assert!(taken.try_recv().is_err());
 }

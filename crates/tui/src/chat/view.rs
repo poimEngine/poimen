@@ -20,6 +20,7 @@ const HELP: &[&str] = &[
     "  j k PgUp PgDn move            g G     start and end",
     "  Enter         unfold or fold a tool, its result or a thought",
     "  Q             the messages that wait: change, remove, go on",
+    "  M             what the agent can do without asking",
     "  Esc           back to the conversations; the agent goes on",
     "Writing",
     "  Enter         send            Alt-Enter or Ctrl-J   new line",
@@ -31,6 +32,32 @@ const HELP: &[&str] = &[
     "",
     "The same conversations from a terminal: poimen thread --help",
 ];
+
+/// The name of a mode and what it allows.
+pub(super) fn level(mode: PermissionMode) -> (&'static str, &'static str) {
+    match mode {
+        PermissionMode::Deny => ("read-only", "reads and plans, changes nothing"),
+        PermissionMode::Ask => ("ask", "asks before each action"),
+        PermissionMode::Edit => ("edit", "edits files, asks before the rest"),
+        PermissionMode::Full => ("full access", "does everything without asking"),
+    }
+}
+
+/// The mode of the next turn, and the one of this turn if it is another.
+fn allowed(access: &ThreadAccess) -> String {
+    let next = match (access.mode, &access.native) {
+        (Some(mode), _) => level(mode).0.into(),
+        (None, Some(native)) => line(native),
+        (None, None) if access.problem.is_some() => "no mode".into(),
+        (None, None) => return String::new(),
+    };
+    match &access.current {
+        Some(now) if access.native.as_ref() != Some(now) => {
+            format!("{next} next, now {}", line(now))
+        }
+        _ => next,
+    }
+}
 
 fn state(info: &ThreadInfo) -> &str {
     match &*info.phase {
@@ -149,6 +176,7 @@ pub(crate) fn draw(frame: &mut Frame<'_>, chat: &mut Chat, ascii: bool, accent: 
         }
         Mode::Answer { .. } => card(frame, talk, body, strong),
         Mode::Queue { at, .. } => queue(frame, talk, at, body, strong),
+        Mode::Access(at) => access(frame, talk, at, body, strong),
         Mode::Read | Mode::Write => {
             let draft = match &talk.editing {
                 Some((_, draft)) => draft.clone(),
@@ -179,6 +207,10 @@ fn header(chat: &Chat) -> String {
     out += &format!(" | {}", state(info));
     if let Some(vendor) = vendor {
         out += &format!(" | {}", line(vendor));
+    }
+    let allowed = talk.access.as_ref().map(allowed).unwrap_or_default();
+    if !allowed.is_empty() {
+        out += &format!(" | {allowed}");
     }
     if info.queued > 0 {
         let paused = if info.paused { ", paused" } else { "" };
@@ -224,6 +256,7 @@ fn hint(chat: &Chat) -> String {
         Mode::Answer { .. } if talk.form.is_some() => {
             "Tab/arrows move | Space mark | Enter next | PgUp/PgDn read | Esc not now"
         }
+        Mode::Access(_) => "j/k move | Enter use it from the next turn on | Esc back",
         Mode::Vendor(_) => "j/k move | Enter choose | Esc later",
         Mode::Answer { choice: None, .. } => {
             "1-9 or Tab choose | x reject | j/k read | Esc not now"
@@ -300,6 +333,11 @@ fn conversation(
             .as_ref()
             .map_or(queue.messages.len(), |i| i.queued as usize);
         let text = format!("The queue is paused with {waiting} | {key} to see it and go on");
+        notes.push(Line::from(fit(&text, columns)).style(strong));
+    }
+    if let Some(why) = talk.access.as_ref().and_then(|a| a.problem.as_ref()) {
+        let key = if writing { "Esc, then M" } else { "M" };
+        let text = format!("No message can be sent ({}) | {key} to see why", line(why));
         notes.push(Line::from(fit(&text, columns)).style(strong));
     }
     if let Some(text) = &talk.sending {
@@ -384,6 +422,62 @@ fn transcript(talk: &mut Talk, columns: usize, height: usize, strong: Style) -> 
         out[0] = Line::from(fit(&text, columns)).style(strong);
     }
     out
+}
+
+/// What the agent may do, who limits it and what that does not cover.
+fn access(frame: &mut Frame<'_>, talk: &Talk, at: usize, body: Rect, strong: Style) {
+    let columns = body.width as usize;
+    let mut out = vec![Line::from("What can the agent do without asking you?").style(strong)];
+    let Some(access) = &talk.access else {
+        out.push(Line::from("Loading"));
+        frame.render_widget(Paragraph::new(out), body);
+        return;
+    };
+    out.push(Line::default());
+    for (n, mode) in access.available.iter().enumerate() {
+        let (name, what) = level(*mode);
+        let mark = if n == at { ">" } else { " " };
+        let now = if Some(*mode) == access.mode { "*" } else { " " };
+        let text = format!("{mark} {now} {name:<12} {what}");
+        out.push(pick(fit(&text, columns), n == at));
+    }
+    let mut say = |text: String| {
+        out.push(Line::default());
+        let all = rows(&text, columns).into_iter();
+        out.extend(all.map(|r| Line::from(text[r].to_owned())));
+    };
+    if access.available.is_empty() {
+        say(match (&access.vendor, &access.native) {
+            (None, _) => "Choose first who answers: press Esc and then i.".into(),
+            (_, Some(native)) => format!(
+                "This agent always uses its mode {}. To choose, give it acp_modes in config.toml.",
+                line(native)
+            ),
+            _ => {
+                "This agent has no mode that is allowed here. See acp_modes in config.toml.".into()
+            }
+        });
+    }
+    let ceiling = level(access.ceiling).0;
+    match (&*access.limited_by, &access.role) {
+        ("role", Some(role)) => say(format!(
+            "The role {} of this conversation allows {ceiling} at most.",
+            line(role)
+        )),
+        ("machine", _) => say(format!("Your configuration allows {ceiling} at most.")),
+        _ => {}
+    }
+    if let Some(now) = access.current.as_ref()
+        && talk.info.as_ref().is_some_and(|i| i.phase != "idle")
+    {
+        say(format!(
+            "A change starts with the next turn. This one goes on in {}: Ctrl-C stops it.",
+            line(now)
+        ));
+    }
+    say("A mode does not isolate your files.".into());
+    say("The agent applies it to its own tools, together with its own settings.".into());
+    frame.render_widget(Paragraph::new(out), body);
 }
 
 /// The messages that wait. The selected one is whole.
