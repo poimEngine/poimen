@@ -20,13 +20,7 @@ fn unique_dir() -> PathBuf {
 }
 
 fn proc_alive(pid: u32) -> bool {
-    let Ok(stat) = fs::read_to_string(format!("/proc/{pid}/stat")) else {
-        return false;
-    };
-    let Some((_, rest)) = stat.rsplit_once(')') else {
-        return false;
-    };
-    rest.split_whitespace().next() != Some("Z")
+    poimen_local::process::process(pid).is_some()
 }
 
 fn poimen(runtime: &Path, args: &[&str]) -> Output {
@@ -381,20 +375,11 @@ fn interactive_tui_auto_starts_daemon_preserves_state_and_survives_detach() {
     }
     assert!(!proc_alive(shell_pid));
     // Stop the detached daemon started for this isolated test runtime dir.
-    if let Ok(entries) = fs::read_dir("/proc") {
-        let needle = runtime.display().to_string();
-        for e in entries.flatten() {
-            if let Ok(pid) = e.file_name().to_string_lossy().parse::<u32>()
-                && let Ok(cmd) = fs::read_to_string(format!("/proc/{pid}/cmdline"))
-                && cmd.contains(&needle)
-                && cmd.contains("daemon")
-            {
-                let _ = Command::new("kill")
-                    .args(["-KILL", &pid.to_string()])
-                    .status();
-            }
-        }
-    }
+    let run = runtime.display();
+    let _ = Command::new("pkill")
+        .args(["-KILL", "-f", "--"])
+        .arg(format!("{run}.*daemon"))
+        .status();
     let _ = fs::remove_dir_all(&runtime);
 }
 
@@ -445,19 +430,10 @@ fn interactive_tui_splits_zooms_and_keeps_both_sessions_alive_on_detach() {
 
     let _ = poimen(&runtime, &["stop", "s1"]);
     let _ = poimen(&runtime, &["stop", "s2"]);
-    if let Ok(entries) = fs::read_dir("/proc") {
-        let needle = runtime.display().to_string();
-        for e in entries.flatten() {
-            if let Ok(pid) = e.file_name().to_string_lossy().parse::<u32>()
-                && let Ok(cmd) = fs::read_to_string(format!("/proc/{pid}/cmdline"))
-                && cmd.contains(&needle)
-                && cmd.contains("daemon")
-            {
-                let _ = Command::new("kill")
-                    .args(["-KILL", &pid.to_string()])
-                    .status();
-            }
-        }
-    }
+    let run = runtime.display();
+    let _ = Command::new("pkill")
+        .args(["-KILL", "-f", "--"])
+        .arg(format!("{run}.*daemon"))
+        .status();
     let _ = fs::remove_dir_all(&runtime);
 }

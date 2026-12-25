@@ -36,7 +36,13 @@ fn a_directory_lists_its_entries_and_marks_what_git_ignores() {
     for name in ["a.log", "keep.log", "-n", ":(glob)*", "b c"] {
         fs::write(lab.repo.join(name), "12345").unwrap();
     }
-    fs::write(lab.repo.join(OsStr::from_bytes(b"raw-\xff")), "").unwrap();
+    // macOS only accepts names in UTF-8.
+    let odd: &[u8] = if cfg!(target_os = "macos") {
+        b"raw-x"
+    } else {
+        b"raw-\xff"
+    };
+    fs::write(lab.repo.join(OsStr::from_bytes(odd)), "").unwrap();
     fs::create_dir_all(lab.repo.join("out/deep")).unwrap();
     fs::write(lab.repo.join("out/deep/x"), "").unwrap();
     symlink("/etc", lab.repo.join("link")).unwrap();

@@ -1,4 +1,3 @@
-#[cfg(target_os = "linux")]
 #[test]
 fn memory_admission_under_contention() {
     let status = std::process::Command::new("python3")

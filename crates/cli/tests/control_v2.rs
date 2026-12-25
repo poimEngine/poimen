@@ -73,6 +73,19 @@ fn watch(cursor: &str, wait_ms: u32) -> Operation {
 fn call(client: &mut ControlClient, op: Operation) -> Reply {
     client.call_until(op, deadline()).unwrap()
 }
+/// The next change of a run. The daemon publishes the phase of the terminal when it can, and that
+/// only moves the cursor of this selection.
+fn next_change(client: &mut ControlClient, mut cursor: String, wait_ms: u32) -> Option<Frame> {
+    loop {
+        match call(client, watch(&cursor, wait_ms)) {
+            Reply::Watched { frame: Some(frame) } if matches!(frame.change, Change::Bookmark) => {
+                cursor = frame.cursor
+            }
+            Reply::Watched { frame } => return frame,
+            other => panic!("{other:?}"),
+        }
+    }
+}
 fn rejected(client: &mut ControlClient, op: Operation, expected: &str) {
     let error = client.call_until(op, deadline()).unwrap_err();
     assert!(
@@ -201,7 +214,7 @@ fn legacy_and_resource_clients_share_a_daemon_and_replay_after_restart() {
     assert_eq!(legacy.list_sessions().unwrap().len(), 1);
     let first = empty_cursor(&mut observer);
     let cursor = first.clone();
-    let waiter = thread::spawn(move || call(&mut observer, watch(&cursor, 3500)));
+    let waiter = thread::spawn(move || next_change(&mut observer, cursor, 3500));
     thread::sleep(Duration::from_millis(80));
     assert!(matches!(
         call(&mut writer, apply()),
@@ -210,15 +223,12 @@ fn legacy_and_resource_clients_share_a_daemon_and_replay_after_restart() {
             ..
         }
     ));
-    let Reply::Watched {
-        frame:
-            Some(Frame {
-                change: Change::Added { resource },
-                cursor: after,
-            }),
-    } = waiter.join().unwrap()
-    else {
-        panic!()
+    let (resource, after) = match waiter.join().unwrap() {
+        Some(Frame {
+            change: Change::Added { resource },
+            cursor,
+        }) => (resource, cursor),
+        other => panic!("{other:?}"),
     };
     assert_eq!(resource.uid, id(3));
     assert_eq!(resource.status.phase, "queued");
@@ -232,17 +242,10 @@ fn legacy_and_resource_clients_share_a_daemon_and_replay_after_restart() {
             ..
         }
     ));
-    let Reply::Watched {
-        frame: Some(replay),
-    } = call(&mut writer, watch(&first, 0))
-    else {
-        panic!()
-    };
+    let replay = next_change(&mut writer, first, 0).unwrap();
     assert_eq!(replay.cursor, after);
-    assert!(matches!(
-        call(&mut writer, watch(&after, 0)),
-        Reply::Watched { frame: None }
-    ));
+    let late = next_change(&mut writer, after.clone(), 0);
+    assert!(late.is_none(), "{late:?}");
     rejected(&mut writer, cancel(9), "conflict");
     assert!(matches!(
         call(&mut writer, cancel(1)),
@@ -266,13 +269,11 @@ fn legacy_and_resource_clients_share_a_daemon_and_replay_after_restart() {
         matches!(call(&mut writer,get),Reply::Resource{resource} if resource.status.phase=="cancelled")
     );
     assert!(matches!(
-        call(&mut writer, watch(&after, 0)),
-        Reply::Watched {
-            frame: Some(Frame {
-                change: Change::Modified { .. },
-                ..
-            })
-        }
+        next_change(&mut writer, after.clone(), 0),
+        Some(Frame {
+            change: Change::Modified { .. },
+            ..
+        })
     ));
     let mut wrong = watch(&after, 0);
     if let Operation::Watch { selector, .. } = &mut wrong {
@@ -763,7 +764,7 @@ fn managed_v1_socket_filters_workspace_and_refuses_foreign_sessions() {
         Create {
             workspace: Some(w2),
             tab: None,
-            program: "/bin/true".into(),
+            program: "/usr/bin/true".into(),
             cwd: None,
             args: vec![],
             extra_env: Default::default(),
@@ -850,7 +851,7 @@ fn ordinary_panel_creates_in_its_own_workspace_by_default() {
     let create = |workspace, tab| Create {
         workspace,
         tab,
-        program: "/bin/true".into(),
+        program: "/usr/bin/true".into(),
         cwd: None,
         args: vec![],
         extra_env: Default::default(),
@@ -888,7 +889,7 @@ fn setsid_inside_a_panel_does_not_make_the_client_an_operator() {
         d.run(&["workspace", "new"]);
         d.run(&["start", "--workspace", "w2", "--", "/bin/sleep", "30"]);
         let scope = format!("POIMEN_SETSID_TEST={}", d.socket().display());
-        // `setsid -w` leaves the PTY's session but stays a child of its shell.
+        // This leaves the PTY's session but stays a child of its shell.
         d.run(&[
             "start",
             "--workspace",
@@ -896,8 +897,10 @@ fn setsid_inside_a_panel_does_not_make_the_client_an_operator() {
             "--",
             "/usr/bin/env",
             &scope,
-            "/usr/bin/setsid",
-            "-w",
+            "/usr/bin/perl",
+            "-MPOSIX",
+            "-e",
+            "if (fork) { wait; exit } setsid; exec @ARGV",
             std::env::current_exe().unwrap().to_str().unwrap(),
             "--exact",
             TEST,

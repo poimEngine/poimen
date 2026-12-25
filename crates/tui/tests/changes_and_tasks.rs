@@ -549,6 +549,7 @@ fn rename_fields_keep_both_paths_and_do_not_consume_the_following_record() {
     fs::remove_dir_all(dir).unwrap();
 }
 
+#[cfg(not(target_os = "macos"))] // Its file systems only accept names in UTF-8.
 #[test]
 fn git_diff_output_is_limited_before_buffering_and_non_utf8_names_stay_distinct() {
     use std::ffi::OsStr;

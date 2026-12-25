@@ -52,7 +52,7 @@ fn runs_without_elevated_privileges_and_preserves_spaced_arguments() {
         seen.contains("[a b][c  d][e]"),
         "arguments were split or merged: {seen:?}"
     );
-    assert!(unsafe_euid_is_not_root());
+    assert_ne!(poimen_local::current_uid(), 0);
     let end = Instant::now() + Duration::from_secs(5);
     let exit = loop {
         if let Some(e) = pty.try_wait().unwrap() {
@@ -62,15 +62,6 @@ fn runs_without_elevated_privileges_and_preserves_spaced_arguments() {
         std::thread::sleep(Duration::from_millis(20));
     };
     assert_eq!(exit.code, 0);
-}
-
-fn unsafe_euid_is_not_root() -> bool {
-    std::fs::read_to_string("/proc/self/status")
-        .unwrap()
-        .lines()
-        .find(|l| l.starts_with("Uid:"))
-        .and_then(|l| l.split_whitespace().nth(2))
-        .is_some_and(|u| u != "0")
 }
 
 #[test]

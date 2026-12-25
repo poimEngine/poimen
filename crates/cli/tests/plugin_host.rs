@@ -3,10 +3,9 @@ use poimen_config::plugins::{Permission, Plugin};
 use poimen_daemon::plugins::{Failure, Host, Limits};
 use serde_json::json;
 use std::{
-    fs,
     io::{BufRead, BufReader},
     os::unix::net::UnixStream,
-    path::{Path, PathBuf},
+    path::Path,
     process::{Child, Command, Stdio},
     time::{Duration, Instant},
 };
@@ -190,11 +189,14 @@ fn nothing_outside_the_plugin_is_reachable() {
 #[test]
 fn the_process_gets_no_environment_terminal_or_extra_files() {
     let h = start("local x = 1").unwrap();
-    let proc = PathBuf::from(format!("/proc/{}", h.pid()));
-    assert!(fs::read(proc.join("environ")).unwrap().is_empty());
-    assert_eq!(fs::read_link(proc.join("cwd")).unwrap(), Path::new("/"));
-    for fd in fs::read_dir(proc.join("fd")).unwrap() {
-        let target = fs::read_link(fd.unwrap().path()).unwrap();
+    let proc = std::path::PathBuf::from(format!("/proc/{}", h.pid()));
+    assert!(std::fs::read(proc.join("environ")).unwrap().is_empty());
+    assert_eq!(
+        std::fs::read_link(proc.join("cwd")).unwrap(),
+        Path::new("/")
+    );
+    for fd in std::fs::read_dir(proc.join("fd")).unwrap() {
+        let target = std::fs::read_link(fd.unwrap().path()).unwrap();
         let target = target.to_string_lossy().into_owned();
         assert!(
             target == "/dev/null" || target.starts_with("socket:"),

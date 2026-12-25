@@ -41,7 +41,7 @@ poimen --help
 Para comprobar el binario en seis sesiones aisladas, sigue la [guía de validación local](validacion-local.md). Incluye reinicio del daemon, memoria, eco del PTY y limpieza de procesos.
 
 ### Directorio de ejecución (`runtime-dir`)
-La instancia habitual usa directorios privados separados. Los sockets y metadatos de procesos viven en `$XDG_RUNTIME_DIR/poimen`. El buzón, los contadores de IDs y el directorio de historial viven en `$XDG_STATE_HOME/poimen` o `~/.local/state/poimen`. Los ajustes siguen bajo `$XDG_CONFIG_HOME/poimen` o `~/.config/poimen`.
+La instancia habitual usa directorios privados separados. Los sockets y metadatos de procesos viven en `$XDG_RUNTIME_DIR/poimen`. macOS no define esa variable: allí Poimen usa la carpeta privada que el sistema da a cada usuario, `poimen` dentro de `getconf DARWIN_USER_DIR`. El buzón, los contadores de IDs y el directorio de historial viven en `$XDG_STATE_HOME/poimen` o `~/.local/state/poimen`. Los ajustes siguen bajo `$XDG_CONFIG_HOME/poimen` o `~/.config/poimen`.
 
 Para aislar una prueba en otra shell usa un directorio temporal privado y conserva la ruta mientras trabajes.
 
@@ -104,7 +104,7 @@ El árbol y la lista Agents muestran primero la etiqueta manual, después el nom
 La orden `:rename pane Revisión` escrita directamente en la paleta se aplica al panel enfocado. Los atajos del explorador permiten elegir otro destino sin cambiar de sesión.
 
 ### Marcas ASCII de agente y proceso
-Cada terminal muestra una marca corta entre corchetes en el borde del pane, en el explorador y en el panel `Agents`. Si hay un agente registrado, es la de su proveedor: `[Cl]` claude, `[Cx]` codex, `[Gm]` gemini, `[AI]` otro. Si no, es la del proceso en primer plano (Linux): `[Go]`, `[Rs]` (cargo, rustc), `[Py]`, `[Js]` (node, npm, deno, bun), `[vi]`, `[git]`, `[ssh]`, `[dk]`, `[mk]`, y `[sh]` para una shell en reposo. Un proceso desconocido no muestra marca. Son solo ASCII, así que funcionan con `--ascii` y a 80x24.
+Cada terminal muestra una marca corta entre corchetes en el borde del pane, en el explorador y en el panel `Agents`. Si hay un agente registrado, es la de su proveedor: `[Cl]` claude, `[Cx]` codex, `[Gm]` gemini, `[AI]` otro. Si no, es la del proceso en primer plano: `[Go]`, `[Rs]` (cargo, rustc), `[Py]`, `[Js]` (node, npm, deno, bun), `[vi]`, `[git]`, `[ssh]`, `[dk]`, `[mk]`, y `[sh]` para una shell en reposo. Un proceso desconocido no muestra marca. En macOS, un script aparece con el nombre de su intérprete: un agente en Node sin registrar muestra `[Js]`. Son solo ASCII, así que funcionan con `--ascii` y a 80x24.
 
 ### Comandos estilo LazyVim y Neo-tree
 - **Entrar al explorador Neo-tree (`NAV`):** `Ctrl-b e` o `Ctrl-b Tab` (o clic en el sidebar / pastilla de modo).
@@ -246,7 +246,7 @@ poimen.setup({
 ```
 ### Plugins locales (`poimen plugin`)
 
-El daemon ejecuta los plugins que apruebes con `poimen plugin`. Cada plugin va en `~/.config/poimen/plugins/<id>/`, con `plugin.toml` y `main.lua`. El formato completo está en [plugins.md](../configuration/plugins.md). La [guía de la Wiki](https://github.com/poimEngine/poimen/wiki/Plugins) instala el ejemplo `aviso` paso a paso y explica cómo quitarlo. Está comprobado en Linux x86-64; en macOS, todavía no.
+El daemon ejecuta los plugins que apruebes con `poimen plugin`. Cada plugin va en `~/.config/poimen/plugins/<id>/`, con `plugin.toml` y `main.lua`. El formato completo está en [plugins.md](../configuration/plugins.md). La [guía de la Wiki](https://github.com/poimEngine/poimen/wiki/Plugins) instala el ejemplo `aviso` paso a paso y explica cómo quitarlo. Está comprobado en Linux x86-64 y en macOS arm64.
 
 ```bash
 poimen plugin check aviso      # valida los archivos sin ejecutarlos
@@ -806,9 +806,10 @@ Si el lanzamiento falla antes de empezar, Poimen retira el worktree y la rama qu
 
 ## 8. Gestión de memoria (`lowmem`), cgroup v2 y benchmarks (`poimen-bench`)
 
-### Atribución y limpieza de procesos en Linux
+### Atribución y limpieza de procesos
 - Si el host ofrece **cgroup v2 delegado por usuario**, cada holder crea un sub-cgroup leaf propio, usa `cgroup.kill` en `poimen stop` (eliminando incluso procesos que llamaron a `setsid`) y borra el sub-cgroup al terminar.
-- Si no hay delegación cgroup v2 (o si exportas `POIMEN_DISABLE_CGROUP_SCOPE=1`), el holder hace fallback honesto a árbol `/proc` y reporta explícitamente `process_group_limited`.
+- Si no hay delegación cgroup v2 (o si exportas `POIMEN_DISABLE_CGROUP_SCOPE=1`), el holder hace fallback honesto al árbol de procesos y reporta explícitamente `process_group_limited`.
+- En **macOS** no hay cgroups, así que siempre se usa el árbol de procesos (`process_group_limited`). Un proceso que deja su sesión y también a su padre puede escapar al cierre. Un programa de root, como `sudo`, cuenta en la memoria, pero solo root puede terminarlo.
 - **`detach` nunca mata procesos**; solo `poimen stop` (o `Ctrl-b x`) limpia el árbol atribuible de esa sesión sin tocar sesiones hermanas.
 
 ### Políticas avanzadas (`poimen-lowmem`) y benchmarks (`poimen-bench`)
@@ -901,7 +902,7 @@ La consulta deja intactas las sesiones y las reservas. Si las políticas difiere
 
 ### Presupuesto para abrir terminales
 
-La CLI, la TUI y los agentes piden cada nueva sesión al daemon local. En Linux el daemon calcula un presupuesto del 70 % de la RAM total o del límite de cgroup v2 más bajo, el que sea menor. Puedes reducirlo al iniciar el daemon, por ejemplo con `POIMEN_MEMORY_BUDGET_MIB=2048 poimen daemon`. Un valor inválido o cero pausa los nuevos arranques y mantiene disponibles las sesiones en curso.
+La CLI, la TUI y los agentes piden cada nueva sesión al daemon local. En Linux el daemon calcula un presupuesto del 70 % de la RAM total o del límite de cgroup v2 más bajo, el que sea menor. En macOS es el 70 % de la RAM total, y como memoria disponible cuenta la libre, la de archivos y la descartable. Puedes reducirlo al iniciar el daemon, por ejemplo con `POIMEN_MEMORY_BUDGET_MIB=2048 poimen daemon`. Un valor inválido o cero pausa los nuevos arranques y mantiene disponibles las sesiones en curso.
 
 El daemon busca la ruta del proceso en `/proc/self/cgroup` y el montaje de cgroup v2 en `/proc/self/mountinfo`. Comprueba los límites de los directorios visibles hasta la raíz del montaje. Si falta una medición fiable, por ejemplo cuando la memoria depende de cgroup v1, la política comunitaria permite una primera terminal si no hay sesiones ni reservas pendientes y se cumplen todos los límites conocidos. Hasta recuperar los datos o cerrar esa terminal, los arranques adicionales esperan. Las políticas externas deben habilitar este comportamiento. La recuperación automática de memoria exige datos completos.
 
@@ -987,7 +988,7 @@ poimen validate --input Cargo.toml --workers 2 --max-concurrent 2 -- cargo test
 poimen validate --input Cargo.toml --exclusive --timeout-ms 30000 -- cargo fmt --check
 ```
 
-Los lanzadores del mismo usuario con el mismo `XDG_RUNTIME_DIR` comparten la cola, aunque trabajen en carpetas distintas. Usa el directorio absoluto privado de tu sesión de Linux, de tu propiedad y con permisos `0700`. Si aparece `unsafe_runtime`, comprueba los permisos y enlaces del directorio y de `poimen-validation-v1`. Evita borrar archivos de bloqueo mientras haya trabajos activos.
+Los lanzadores del mismo usuario con el mismo `XDG_RUNTIME_DIR` comparten la cola, aunque trabajen en carpetas distintas. Usa el directorio absoluto privado de tu sesión de Linux, de tu propiedad y con permisos `0700`. En macOS no hace falta definirlo. Si aparece `unsafe_runtime`, comprueba los permisos y enlaces del directorio y de `poimen-validation-v1`. Evita borrar archivos de bloqueo mientras haya trabajos activos.
 
 - Por defecto se usa la configuración de usuario. Para una sola orden, elige `--strict`, `--adaptive` o el par `--workers N --max-concurrent N`. Se respeta el menor límite entre el trabajo candidato y los trabajos activos. Con `--exclusive` esperas a que terminen los demás y reservas toda la capacidad hasta salir.
 - `--input` se puede repetir. Indica archivos regulares existentes. Si alguno cambia de identidad o metadatos durante la espera, recibirás `input_changed` y la orden no arrancará. Revisa los cambios antes de volver a lanzarla. La comprobación acaba justo antes de iniciar la orden.
@@ -1014,3 +1015,4 @@ La salida estándar contiene un informe JSON. `queue_ms` mide la espera, `worker
 | 2026-12-24 | Issue #179 (P45, plugins comprobados en Linux) | Guía del ejemplo `aviso` en la Wiki: instalar, activar, cambiar, recuperarse de un fallo y quitarlo. Con un plugin activo, el daemon ya no hace que cada terminal mida su memoria cada segundo: con seis terminales en reposo eso gastaba cerca de un 3 % de un núcleo. Falta comprobar macOS. |
 | 2026-12-24 | Anfitrión de SSH en el daemon (`[mesh] ssh_port`) | El daemon atiende los túneles SSH de los equipos con permiso: conecta solo a `127.0.0.1:ssh_port` (clave nueva `ssh_port` en `[mesh]`, solo en el archivo de usuario; sin ella el túnel está apagado), corta el túnel en menos de un segundo al quitar el permiso y admite 2 por equipo. Todavía no llega por la red: falta el transporte por iroh y `poimen mesh ssh` como cliente. |
 | 2026-12-25 | Túnel SSH por iroh en `poimen-net` | `poimen-net` ofrece el protocolo `poimen/ssh/v1` a los equipos de la lista y une cada flujo con el anfitrión del daemon; si quitas el permiso con `mesh ssh PAR off`, el flujo abierto acaba con el código 21. Ya se puede llegar al `sshd` desde otro equipo con un cliente propio; falta el comando `poimen mesh ssh` que lanza `ssh` por el túnel. |
+| 2026-12-25 | Issue #179 y #361 (Poimen en macOS arm64) | Poimen funciona en macOS sin definir `XDG_RUNTIME_DIR`: abre varios terminales, mide su memoria y al cerrar uno termina sus procesos. En Linux y macOS, el daemon y los terminales contestan antes: `poimen inspect` baja de 30 a 12 ms en Linux. Sin probar: Mac con Intel y la app Terminal. |

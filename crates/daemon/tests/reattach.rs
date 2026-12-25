@@ -156,13 +156,7 @@ fn write_fake_holder(base: &Path) -> PathBuf {
 }
 
 fn proc_alive(pid: u32) -> bool {
-    let Ok(stat) = fs::read_to_string(format!("/proc/{pid}/stat")) else {
-        return false;
-    };
-    let Some((_, rest)) = stat.rsplit_once(')') else {
-        return false;
-    };
-    rest.split_whitespace().next() != Some("Z")
+    poimen_local::process::process(pid).is_some()
 }
 
 struct Client {
