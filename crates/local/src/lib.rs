@@ -21,6 +21,7 @@ pub use runtime::{RuntimeFile, SocketPath};
 mod peer;
 pub use peer::{
     current_uid, disconnected, peer_lineage, peer_pid, peer_session, process_birth, process_gone,
+    wait_client,
 };
 
 use poimen_protocol::holder::{HolderRequest, HolderRequestBody};

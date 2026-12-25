@@ -391,7 +391,7 @@ fn serve_with_publisher(
                         let _ = thread::Builder::new().spawn(move || handle(s, conn));
                     }
                     Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
-                        thread::sleep(Duration::from_millis(10));
+                        poimen_local::wait_client(&listener, Duration::from_millis(10));
                     }
                     Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
                     Err(_) => break,

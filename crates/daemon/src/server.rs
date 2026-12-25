@@ -266,7 +266,7 @@ fn serve_inner(
                 let _ = thread::Builder::new().spawn(move || handle_client(s, conn, client_id));
             }
             Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
-                thread::sleep(Duration::from_millis(15));
+                poimen_local::wait_client(owned.listener(), Duration::from_millis(15));
             }
             Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
             Err(e) => return Err(e),

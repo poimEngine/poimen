@@ -1,6 +1,7 @@
 use std::io;
 use std::os::fd::AsRawFd;
-use std::os::unix::net::UnixStream;
+use std::os::unix::net::{UnixListener, UnixStream};
+use std::time::Duration;
 
 /// Only positive evidence of disappearance can end a session without an exit report.
 pub fn process_gone(pid: u32) -> bool {
@@ -120,6 +121,19 @@ pub fn disconnected(stream: &impl AsRawFd) -> io::Result<bool> {
         return Err(io::Error::last_os_error());
     }
     Ok(fd.revents & ended != 0)
+}
+
+/// Wait at most `limit` for a client. Unlike a sleep, it answers at once, and macOS can make the short
+/// sleeps of an idle process much longer.
+pub fn wait_client(listener: &UnixListener, limit: Duration) {
+    let mut fd = libc::pollfd {
+        fd: listener.as_raw_fd(),
+        events: libc::POLLIN,
+        revents: 0,
+    };
+    // SAFETY: fd is a valid, writable single-element array for the duration of poll. The caller
+    // accepts next, so an early return or an error costs nothing.
+    unsafe { libc::poll(&mut fd, 1, limit.as_millis() as libc::c_int) };
 }
 
 /// Check the process on this connection, independently of on-disk metadata.
