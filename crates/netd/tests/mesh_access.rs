@@ -67,6 +67,7 @@ impl Peer {
         let cfg = IrohConfig {
             secret,
             relays: vec![],
+            relay_roots: vec![],
             allowed: BTreeSet::from([id]),
             addresses: HashMap::from([(id, vec![([127, 0, 0, 1], port).into()])]),
             port: None,
@@ -168,6 +169,7 @@ fn granting_admits_a_peer_live_and_revoking_disconnects_it() {
             state_path: key_path.with_file_name("mesh-network.json"),
             key_path,
             relays: vec![],
+            relay_ca: None,
             allowed: vec![],
             port: Some(port),
             announce_secs: None,

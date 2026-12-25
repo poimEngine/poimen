@@ -29,6 +29,7 @@ impl Client {
         let cfg = IrohConfig {
             secret,
             relays: vec![],
+            relay_roots: vec![],
             allowed: BTreeSet::from([id]),
             addresses: HashMap::from([(id, addrs.to_vec())]),
             port: None,
@@ -125,6 +126,7 @@ fn a_granted_peer_reads_over_quic_and_loses_access_when_revoked() {
         MeshSettings {
             key_path: server_key,
             relays: vec![],
+            relay_ca: None,
             allowed: vec![client_id.clone()],
             addresses: vec![],
             port: None,
@@ -215,6 +217,7 @@ fn a_machine_outside_the_list_gets_no_answer() {
         MeshSettings {
             key_path: server_key,
             relays: vec![],
+            relay_ca: None,
             allowed: vec![],
             addresses: vec![],
             port: None,

@@ -12,6 +12,7 @@ async fn server(limits: AcceptLimits, allowed: BTreeSet<iroh::EndpointId>) -> Ir
     IrohTransport::bind(IrohConfig {
         secret: SecretKey::generate(),
         relays: vec![],
+        relay_roots: vec![],
         allowed,
         addresses: HashMap::new(),
         port: None,
@@ -106,6 +107,7 @@ async fn a_flood_of_strangers_is_bounded_and_a_listed_peer_still_gets_in() {
     let peer = IrohTransport::bind(IrohConfig {
         secret: peer_key,
         relays: vec![],
+        relay_roots: vec![],
         allowed: BTreeSet::from([guarded.id()]),
         addresses: HashMap::from([(guarded.id(), guarded.local_addrs())]),
         port: None,

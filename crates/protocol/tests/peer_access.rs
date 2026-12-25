@@ -91,6 +91,7 @@ fn the_daemon_and_the_network_helper_understand_each_other() {
             key_path: "/s/mesh.key".into(),
             state_path: "/s/mesh-network.json".into(),
             relays: vec!["https://r.example.com".into()],
+            relay_ca: None,
             allowed: vec!["a".repeat(64)],
             port: Some(7000),
             announce_secs: None,

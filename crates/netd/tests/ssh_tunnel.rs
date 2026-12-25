@@ -144,6 +144,7 @@ async fn a_peer_with_the_ssh_grant_reaches_the_sshd_over_iroh_and_loses_it_when_
             state_path: dir.join("mesh-network.json"),
             key_path,
             relays: vec![],
+            relay_ca: None,
             allowed: vec![],
             port: Some(port),
             announce_secs: None,

@@ -70,6 +70,8 @@ pub struct NetSettings {
     pub key_path: PathBuf,
     pub state_path: PathBuf,
     pub relays: Vec<String>,
+    /// `[mesh] relay_ca`: a PEM file of an authority trusted for relays.
+    pub relay_ca: Option<String>,
     /// Machines allowed to connect from the start.
     pub allowed: Vec<String>,
     pub port: Option<u16>,
@@ -345,6 +347,7 @@ fn run_generation(
         key_path: settings.key_path.display().to_string(),
         state_path: settings.state_path.display().to_string(),
         relays: settings.relays.clone(),
+        relay_ca: settings.relay_ca.clone(),
         allowed: settings.allowed.clone(),
         port: settings.port,
         announce_secs: settings.announce_secs,

@@ -40,6 +40,7 @@ fn main() {
             Mesh::start(
                 MeshSettings {
                     key_path: dir.join("mesh.key"),
+                    relay_ca: None,
                     relays: if mode == "relay" {
                         vec!["https://use1-1.relay.n0.iroh.link./".into()]
                     } else {

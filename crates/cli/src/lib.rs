@@ -1041,6 +1041,7 @@ fn net_settings() -> Option<poimen_daemon::NetSettings> {
             key_path,
             state_path,
             relays: cfg.relays,
+            relay_ca: cfg.relay_ca,
             allowed: cfg.allowed,
             port: None,
             announce_secs: None,
