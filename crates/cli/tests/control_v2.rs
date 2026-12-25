@@ -210,15 +210,15 @@ fn legacy_and_resource_clients_share_a_daemon_and_replay_after_restart() {
             ..
         }
     ));
-    let Reply::Watched {
-        frame:
-            Some(Frame {
-                change: Change::Added { resource },
-                cursor: after,
-            }),
-    } = waiter.join().unwrap()
-    else {
-        panic!()
+    let (resource, after) = match waiter.join().unwrap() {
+        Reply::Watched {
+            frame:
+                Some(Frame {
+                    change: Change::Added { resource },
+                    cursor,
+                }),
+        } => (resource, cursor),
+        other => panic!("{other:?}"),
     };
     assert_eq!(resource.uid, id(3));
     assert_eq!(resource.status.phase, "queued");
@@ -239,10 +239,8 @@ fn legacy_and_resource_clients_share_a_daemon_and_replay_after_restart() {
         panic!()
     };
     assert_eq!(replay.cursor, after);
-    assert!(matches!(
-        call(&mut writer, watch(&after, 0)),
-        Reply::Watched { frame: None }
-    ));
+    let idle = call(&mut writer, watch(&after, 0));
+    assert!(matches!(idle, Reply::Watched { frame: None }), "{idle:?}");
     rejected(&mut writer, cancel(9), "conflict");
     assert!(matches!(
         call(&mut writer, cancel(1)),
