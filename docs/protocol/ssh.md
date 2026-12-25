@@ -47,7 +47,7 @@ Stored apart from the resource and terminal grants (`peer_ssh`: one row per peer
 
 ## The client
 
-`poimen mesh ssh PEER [USER] [ssh arguments...]` runs the system's `ssh` with two options added: `ProxyCommand` (`poimen mesh ssh-proxy PEER`, with the runtime directory) and `HostKeyAlias=poimen-<first 12 of the id>`, and the destination `[USER@]poimen-<12>`, so the machine's host key is remembered by its id and never by an address. `ssh` keeps its own keys, agent and `known_hosts`; the tunnel only replaces the TCP connection. The proxy asks the daemon for the one-use ticket the terminals use (never from an agent pane), shows it to the helper's client door with `kind: ssh`, sends `open`, reads the answer (a refusal is printed in words and `ssh` stops) and then moves stdin and stdout. The helper dials `poimen/ssh/v1` on a connection of its own to that machine, separate from its terminal connection, and joins the stream byte for byte. `mesh ssh PEER on|off` is still the grant.
+`poimen mesh ssh PEER [USER] [ssh arguments...]` runs the system's `ssh` with two options added: `ProxyCommand` (`poimen mesh ssh-proxy PEER`, with the runtime directory) and `HostKeyAlias=poimen-<first 12 of the id>`, and the destination `[USER@]poimen-<12>`, so the machine's host key is remembered by its id and never by an address. `ssh` keeps its own keys, agent and `known_hosts`; the tunnel only replaces the TCP connection. The proxy asks the daemon for the one-use ticket the terminals use (never from an agent pane), shows it to the helper's client door with `kind: ssh`, sends `open`, reads the answer (a refusal is printed in words and `ssh` stops) and then moves stdin and stdout. The helper dials `poimen/ssh/v1` on a connection of its own to that machine, separate from its terminal connection, and joins the stream byte for byte. `mesh ssh PEER on|off` is still the grant. `poimen` leaves with the exit code of `ssh` (so the code of the remote command, or 255 when the connection failed), printing nothing of its own after it; a signal that kills `ssh` is reported as an error.
 
 ## Tried on two machines
 
@@ -60,4 +60,6 @@ On two pods of a cluster (different nodes, a real `openssh-server` listening onl
 
 ## Not done yet
 
-Relay and NAT (the cluster test was direct), an interactive session with a terminal (`ssh -t`) checked by hand, throughput measurements, and showing the host's stop code to the person: today `ssh` just sees the connection close.
+Relay and NAT (the cluster test was direct) and throughput measurements. The host's stop code cannot reach the person: after `opened` the stream is the raw SSH connection, so nothing can be added to it without corrupting it, and `ssh` just reports `closed by remote host`.
+
+An interactive session was checked on one machine with two private daemons and an `sshd` in a container (loopback only): window size 30x100 and, after a resize, 40x132; `TERM` and a tty on the host; Ctrl-C ends a running command and leaves the shell; `cat` echoes; and taking the grant back ends the open session with `closed by remote host`.
