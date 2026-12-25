@@ -296,7 +296,7 @@ impl Report {
         Self {
             start: Instant::now(),
             outcome: "queued",
-            reason: "earlier request",
+            reason: "too slow to measure",
             age: None,
             reused: 0,
         }

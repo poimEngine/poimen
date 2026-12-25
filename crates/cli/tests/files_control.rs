@@ -2,6 +2,7 @@
 //! and what stays out of reach.
 use poimen_sdk::{ControlError, control::*, files, git};
 use std::{
+    collections::BTreeSet,
     ffi::OsStr,
     fs,
     os::unix::ffi::OsStrExt,
@@ -10,7 +11,7 @@ use std::{
     process::Command,
     sync::atomic::{AtomicBool, Ordering},
     thread,
-    time::Instant,
+    time::{Duration, Instant},
 };
 mod lab;
 use lab::*;
@@ -404,6 +405,7 @@ fn a_save_cannot_leave_the_root_or_replace_a_special_file() {
 
     let done = AtomicBool::new(false);
     let (dir, held) = (lab.repo.join("dir"), lab.repo.join("held"));
+    let mut codes = BTreeSet::new();
     let (mut good, mut bad) = (0, 0);
     thread::scope(|scope| {
         scope.spawn(|| {
@@ -415,7 +417,12 @@ fn a_save_cannot_leave_the_root_or_replace_a_special_file() {
             }
         });
         let mut version = version;
-        for i in 0..600 {
+        // At least 600 tries, and more until both have happened: a busy machine can keep the
+        // directory away for a long while.
+        let end = Instant::now() + Duration::from_secs(20);
+        let mut i = 0;
+        while i < 600 || ((good == 0 || bad == 0) && Instant::now() < end) {
+            i += 1;
             let text = format!("save {i}");
             let name = path(b"dir/file");
             let saved = files::save(
@@ -432,7 +439,10 @@ fn a_save_cannot_leave_the_root_or_replace_a_special_file() {
                     version = new;
                     good += 1;
                 }
-                Err(ControlError::Rejected { .. }) => bad += 1,
+                Err(ControlError::Rejected { code, .. }) => {
+                    bad += 1;
+                    codes.insert(code);
+                }
                 Err(other) => {
                     done.store(true, Ordering::SeqCst);
                     panic!("{other:?}");
@@ -443,7 +453,7 @@ fn a_save_cannot_leave_the_root_or_replace_a_special_file() {
     });
     assert!(
         good > 0 && bad > 0,
-        "no race happened: {good} saved, {bad} refused"
+        "no race happened: {good} saved, {bad} refused ({codes:?})"
     );
     assert_eq!(fs::read(secret.join("file")).unwrap(), b"same");
     assert_eq!(fs::read_dir(&secret).unwrap().count(), 1);
