@@ -334,6 +334,7 @@ fn renders_wireguard_machines_and_patterns_modals_at_80x24_and_140x40() {
                 }),
                 note: String::new(),
                 writable: false,
+                assignment_phase: None,
             };
             let (_, out_r) = render_metrics(&state, w, h);
             for line in [

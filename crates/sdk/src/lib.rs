@@ -12,7 +12,9 @@ pub mod pulls;
 pub use control::{ControlClient, ControlError};
 pub mod output;
 pub mod policy;
+pub mod remote;
 pub use output::{OutputMatch, OutputReader};
+pub use remote::{InterventionMode, RemoteInterventionView};
 pub mod watch;
 pub mod work;
 
