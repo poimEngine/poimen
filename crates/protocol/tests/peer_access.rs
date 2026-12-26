@@ -1,4 +1,4 @@
-use poimen_protocol::{PeerGrantInfo, RequestBody, ResponseBody};
+use poimen_protocol::{PeerGrantInfo, PeerQuotaInfo, RequestBody, ResponseBody};
 
 fn round<T: serde::Serialize + serde::de::DeserializeOwned>(v: &T) -> T {
     serde_json::from_str(&serde_json::to_string(v).unwrap()).unwrap()
@@ -38,6 +38,7 @@ fn peer_access_messages_round_trip() {
         epoch: 3,
         changed: 1,
         ssh: vec!["b".repeat(64)],
+        quotas: vec![],
     };
     assert!(matches!(
         round(&answer),
@@ -157,4 +158,57 @@ fn ssh_access_travels_and_an_answer_without_it_still_reads() {
     assert!(matches!(old, ResponseBody::PeerAccess { ref ssh, .. } if ssh.is_empty()));
     let text = serde_json::to_string(&old).unwrap();
     assert!(!text.contains("ssh"), "{text}");
+}
+
+#[test]
+fn peer_quota_travels_and_older_answers_default_to_zero() {
+    let set = RequestBody::PeerQuota {
+        peer: "a".repeat(64),
+        memory_mib: 1024,
+        max_sessions: 2,
+    };
+    assert!(matches!(
+        round(&set),
+        RequestBody::PeerQuota {
+            memory_mib: 1024,
+            max_sessions: 2,
+            ..
+        }
+    ));
+    let off = RequestBody::PeerQuota {
+        peer: "a".repeat(64),
+        memory_mib: 0,
+        max_sessions: 0,
+    };
+    assert!(matches!(
+        round(&off),
+        RequestBody::PeerQuota {
+            memory_mib: 0,
+            max_sessions: 0,
+            ..
+        }
+    ));
+    let answer = ResponseBody::PeerAccess {
+        grants: vec![],
+        epoch: 5,
+        changed: 1,
+        ssh: vec![],
+        quotas: vec![PeerQuotaInfo {
+            peer: "a".repeat(64),
+            memory_mib: 512,
+            max_sessions: 1,
+        }],
+    };
+    assert!(matches!(
+        round(&answer),
+        ResponseBody::PeerAccess { ref quotas, .. }
+            if quotas.len() == 1 && quotas[0].memory_mib == 512 && quotas[0].max_sessions == 1
+    ));
+    // An answer from an older daemon without `quotas` reads as zero quota, and empty omits it.
+    let old: ResponseBody =
+        serde_json::from_str(r#"{"type":"peer_access","grants":[],"epoch":1,"changed":0}"#)
+            .unwrap();
+    assert!(matches!(old, ResponseBody::PeerAccess { ref quotas, .. } if quotas.is_empty()));
+    let text = serde_json::to_string(&old).unwrap();
+    assert!(!text.contains("quotas"), "{text}");
 }

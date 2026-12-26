@@ -208,6 +208,14 @@ pub enum RequestBody {
         peer: String,
         allow: bool,
     },
+    /// Offer a remote machine a capacity quota on this host (P15a, #159), or withdraw it with
+    /// `memory_mib = 0` and `max_sessions = 0`. Starts at zero by default and is independent of
+    /// observation, terminal administration, SSH, and file access. Operator only.
+    PeerQuota {
+        peer: String,
+        memory_mib: u64,
+        max_sessions: u32,
+    },
     /// Withdraw one workspace, or every workspace when `workspace` is `None`. Operator only.
     PeerRevoke {
         peer: String,
@@ -485,7 +493,7 @@ pub enum ResponseBody {
         members: Vec<String>,
         invitation: Option<String>,
     },
-    /// Answer to the three peer access requests. `changed` counts grants written or removed.
+    /// Answer to the peer access requests. `changed` counts grants written or removed.
     PeerAccess {
         grants: Vec<PeerGrantInfo>,
         epoch: u64,
@@ -493,6 +501,9 @@ pub enum ResponseBody {
         /// The machines (all of them, or the one asked about) that may tunnel to this machine's SSH.
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         ssh: Vec<String>,
+        /// Capacity quotas offered to remote machines (absent or empty means zero quota).
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        quotas: Vec<PeerQuotaInfo>,
     },
     MessageSent {
         message: AgentMessageInfo,
@@ -690,6 +701,14 @@ pub struct PeerGrantInfo {
 
 fn yes() -> bool {
     true
+}
+
+/// Capacity quota offered to one remote machine (P15a, #159, A23). Absent means zero quota.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PeerQuotaInfo {
+    pub peer: String,
+    pub memory_mib: u64,
+    pub max_sessions: u32,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
