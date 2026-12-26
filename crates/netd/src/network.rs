@@ -118,6 +118,8 @@ pub struct Network {
     persist: Persist,
     link: OnceLock<(Arc<Net>, Vec<String>)>,
     peer_hints: Mutex<BTreeMap<String, Vec<String>>>,
+    /// Under the role lock, retry unsaved routes on the next valid announcement.
+    routes_dirty: AtomicBool,
     pending: Mutex<Vec<PendingJoin>>,
     refusal: Mutex<Option<String>>,
     /// The authority has our request and a person there must decide: asking again adds nothing.
@@ -281,6 +283,7 @@ impl Network {
             persist,
             link: OnceLock::new(),
             peer_hints: Mutex::new(peer_hints),
+            routes_dirty: AtomicBool::new(false),
             pending: Mutex::new(Vec::new()),
             refusal: Mutex::new(None),
             held: Default::default(),
@@ -316,7 +319,10 @@ impl Network {
             },
             Role::None | Role::Joining(_) => return Ok(()),
         };
-        (self.persist)(&serde_json::to_string(&saved).map_err(other)?)
+        (self.persist)(&serde_json::to_string(&saved).map_err(other)?)?;
+        // Every state write includes all current routes.
+        self.routes_dirty.store(false, Ordering::Relaxed);
+        Ok(())
     }
 
     /// Machines that belong to the network now, this one apart. The link admits exactly these
@@ -752,16 +758,14 @@ impl Network {
             if !role_peers(&role, &self.me).iter().any(|p| p == peer) {
                 return;
             }
-            let changed = {
+            {
                 let mut map = self.peer_hints.lock().unwrap_or_else(|e| e.into_inner());
-                if map.get(peer) == Some(&hints) {
-                    false
-                } else {
+                if map.get(peer) != Some(&hints) {
                     map.insert(peer.to_owned(), hints.clone());
-                    true
+                    self.routes_dirty.store(true, Ordering::Relaxed);
                 }
-            };
-            if changed {
+            }
+            if self.routes_dirty.load(Ordering::Relaxed) {
                 let _ = self.save(&role);
             }
         }
@@ -2177,6 +2181,29 @@ mod tests {
                 ]
             )]
         );
+    }
+
+    #[test]
+    fn repeated_route_retries_a_failed_write_until_it_is_saved() {
+        let (mut net, peer, _, _, _) = authority_with_member_and_spy();
+        let writes = Arc::new(Mutex::new(Vec::new()));
+        let sink = writes.clone();
+        Arc::get_mut(&mut net).unwrap().persist = Box::new(move |state| {
+            let mut attempts = sink.lock().unwrap();
+            attempts.push(state.to_owned());
+            if attempts.len() == 1 {
+                return Err(io::Error::other("temporary write failure"));
+            }
+            Ok(())
+        });
+
+        let relay = "https://new-relay.example.com";
+        for expected_attempts in [1, 2, 2] {
+            net.handle_route(&peer, vec![relay.into()], vec![]);
+            assert_eq!(writes.lock().unwrap().len(), expected_attempts);
+        }
+        let saved: serde_json::Value = serde_json::from_str(&writes.lock().unwrap()[1]).unwrap();
+        assert_eq!(saved["peer_hints"][&peer], serde_json::json!([relay]));
     }
 
     #[test]
