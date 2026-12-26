@@ -13,6 +13,7 @@ pub use netd_client::{NetSettings, default_key_path, default_state_path, find_he
 mod peer_reads;
 pub use peer_reads::PeerReads;
 pub mod plugins;
+pub mod projections;
 mod queue;
 mod reconcile;
 mod server;
