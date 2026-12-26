@@ -34,6 +34,7 @@ fn node(
         bind: None,
         limits: Default::default(),
         terminals: None,
+        delegation: None,
         ssh: None,
     };
     let (net, inbox) = Net::start_with(
@@ -119,6 +120,7 @@ async fn revoking_a_peer_closes_its_link_and_refuses_it_again() {
         bind: None,
         limits: Default::default(),
         terminals: None,
+        delegation: None,
         ssh: None,
     };
     let a = IrohTransport::bind(cfg(ka, vec![idb], HashMap::new()))
@@ -230,6 +232,7 @@ async fn a_peer_route_keeps_relays_and_addresses_and_ignores_the_rest() {
         bind: None,
         limits: Default::default(),
         terminals: None,
+        delegation: None,
         ssh: None,
     })
     .await

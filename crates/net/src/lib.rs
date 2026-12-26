@@ -88,6 +88,14 @@ pub trait Transport: Send + 'static {
     ) -> impl Future<Output = io::Result<()>> + Send {
         async { Err(io::Error::new(io::ErrorKind::Unsupported, "no ssh")) }
     }
+    /// Like `terminal`, for a remote delegation RPC stream (`poimen/delegation/v1`).
+    fn delegation(
+        &self,
+        _peer: &str,
+        _local: std::os::unix::net::UnixStream,
+    ) -> impl Future<Output = io::Result<()>> + Send {
+        async { Err(io::Error::new(io::ErrorKind::Unsupported, "no delegation")) }
+    }
 }
 
 /// How a peer is reached right now, as the transport sees it.
@@ -117,6 +125,8 @@ enum Control {
     Terminal(String, std::os::unix::net::UnixStream),
     /// An SSH stream to join to `peer`.
     Ssh(String, std::os::unix::net::UnixStream),
+    /// A remote delegation stream to join to `peer`.
+    Delegation(String, std::os::unix::net::UnixStream),
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -328,6 +338,15 @@ impl Net {
         self.queue_control(Control::Ssh(peer.to_owned(), local))
     }
 
+    /// Join `local` to a remote delegation RPC stream on `peer`; an error drops it.
+    pub fn delegation(
+        &self,
+        peer: &str,
+        local: std::os::unix::net::UnixStream,
+    ) -> Result<(), Closed> {
+        self.queue_control(Control::Delegation(peer.to_owned(), local))
+    }
+
     /// Stop admitting `peer` and close its connection. `Err` means the bridge is busy or stopped.
     pub fn revoke(&self, peer: &str) -> Result<(), Closed> {
         self.queue_control(Control::Revoke(peer.to_owned()))
@@ -451,6 +470,9 @@ async fn control_loop<T: Transport>(
             }
             Control::Ssh(peer, local) => {
                 let _ = link.ssh(&peer, local).await;
+            }
+            Control::Delegation(peer, local) => {
+                let _ = link.delegation(&peer, local).await;
             }
             Control::Path(peer, answer) => {
                 let _ = answer.try_send(link.path(&peer).await);

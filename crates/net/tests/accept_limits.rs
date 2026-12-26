@@ -19,6 +19,7 @@ async fn server(limits: AcceptLimits, allowed: BTreeSet<iroh::EndpointId>) -> Ir
         bind: None,
         limits,
         terminals: None,
+        delegation: None,
         ssh: None,
     })
     .await
@@ -115,6 +116,7 @@ async fn a_flood_of_strangers_is_bounded_and_a_listed_peer_still_gets_in() {
         bind: None,
         limits: AcceptLimits::default(),
         terminals: None,
+        delegation: None,
         ssh: None,
     })
     .await

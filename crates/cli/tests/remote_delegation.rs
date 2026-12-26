@@ -1,0 +1,431 @@
+//! End-to-end test for authenticated remote delegation over `poimen-net` (`poimen/delegation/v1`):
+//! - Zero quota by default refuses remote delegation without launching anything on B (`zero_quota`).
+//! - After B's operator grants `poimen mesh quota <A> 512 1`, an authenticated agent pane on A
+//!   delegates via `poimen agent coord delegate --machine <B_prefix>`, polls `remote-status`,
+//!   verifies SHA-256 `Result` evidence + idempotent `ack_result`, enforces `quota_memory` and
+//!   `quota_sessions`, and cancels a long-running remote session via `remote-cancel`.
+//! - An agent in another workspace on A cannot query or cancel A's remote assignment.
+use std::fs;
+use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::thread;
+use std::time::{Duration, Instant};
+
+const BIN: &str = env!("CARGO_BIN_EXE_poimen");
+
+struct Sandbox(PathBuf);
+impl Sandbox {
+    fn new(label: &str) -> Self {
+        let dir = std::env::temp_dir().join(format!(
+            "poimen-remote-delegation-{label}-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(&dir)
+            .unwrap();
+        Self(dir)
+    }
+}
+impl Drop for Sandbox {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+struct Daemon(Child);
+impl Drop for Daemon {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+fn cmd(root: &Path) -> Command {
+    assert!(
+        Path::new(BIN).with_file_name("poimen-net").is_file(),
+        "poimen-net must be built alongside poimen"
+    );
+    let mut c = Command::new(BIN);
+    c.env("XDG_STATE_HOME", root.join("state"))
+        .env("XDG_CONFIG_HOME", root.join("config"))
+        .env("HOME", root)
+        .env_remove("POIMEN_RUNTIME_DIR");
+    c
+}
+
+fn run(root: &Path, args: &[&str]) -> std::process::Output {
+    let runtime = root.join("run");
+    cmd(root)
+        .args(["--runtime-dir", &runtime.display().to_string()])
+        .args(args)
+        .output()
+        .unwrap()
+}
+
+fn write_config(root: &Path, extra: &str) {
+    let dir = root.join("config").join("poimen");
+    fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(&dir)
+        .unwrap();
+    let file = dir.join("config.toml");
+    let body = format!("schema_version = 1\n[mesh]\nenabled = true\n{extra}");
+    fs::write(&file, body).unwrap();
+    fs::set_permissions(&file, fs::Permissions::from_mode(0o600)).unwrap();
+}
+
+fn start_daemon(root: &Path, extra_bin: Option<&Path>) -> Daemon {
+    let runtime = root.join("run");
+    let mut c = cmd(root);
+    if let Some(bin_dir) = extra_bin {
+        let existing = std::env::var("PATH").unwrap_or_default();
+        c.env("PATH", format!("{}:{existing}", bin_dir.display()));
+    }
+    let child = c
+        .args(["--runtime-dir", &runtime.display().to_string(), "daemon"])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let guard = Daemon(child);
+    let deadline = Instant::now() + Duration::from_secs(15);
+    while !run(root, &["mesh", "members"]).status.success()
+        && !run(root, &["mesh", "grants"]).status.success()
+    {
+        assert!(Instant::now() < deadline, "daemon did not start");
+        thread::sleep(Duration::from_millis(50));
+    }
+    guard
+}
+
+fn wait_for_file(path: &Path, label: &str) {
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while !path.is_file() {
+        assert!(Instant::now() < deadline, "timed out waiting for {label}");
+        thread::sleep(Duration::from_millis(100));
+    }
+}
+
+fn read_json(path: &Path) -> serde_json::Value {
+    let raw = fs::read_to_string(path).unwrap_or_else(|e| panic!("read {}: {e}", path.display()));
+    serde_json::from_str(&raw).unwrap_or_else(|e| panic!("parse {} ({raw:?}): {e}", path.display()))
+}
+
+#[test]
+fn remote_delegation_enforces_quotas_verifies_result_and_cancels_cleanly() {
+    let a = Sandbox::new("a");
+    let b = Sandbox::new("b");
+
+    // Destination B exposes a deterministic `claude` shim on PATH for the `tester` role so
+    // `Adapter::Claude` injects `POIMEN.md` and `TASK.json` cleanly without hitting the network.
+    let b_bin = b.0.join("bin");
+    fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(&b_bin)
+        .unwrap();
+    let worker_script = b_bin.join("claude");
+    fs::write(
+        &worker_script,
+        "#!/bin/sh\n\
+         if grep -q 'SLEEP-job' \"$POIMEN_SKILLS_DIR/TASK.json\" 2>/dev/null; then\n\
+           echo 'LONG_RUNNING_STARTED'\n\
+           sleep 30\n\
+           exit 0\n\
+         fi\n\
+         echo 'REMOTE_WORK_DONE:compute-42'\n\
+         exit 0\n",
+    )
+    .unwrap();
+    fs::set_permissions(&worker_script, fs::Permissions::from_mode(0o700)).unwrap();
+
+    write_config(&a.0, "");
+    write_config(&b.0, "\n[roles.tester]\nvendor = \"claude\"\n");
+
+    let _da = start_daemon(&a.0, None);
+    let _db = start_daemon(&b.0, Some(&b_bin));
+
+    let id_a = String::from_utf8(run(&a.0, &["mesh", "id"]).stdout)
+        .unwrap()
+        .trim()
+        .to_string();
+    let id_b = String::from_utf8(run(&b.0, &["mesh", "id"]).stdout)
+        .unwrap()
+        .trim()
+        .to_string();
+    let b_prefix = &id_b[..12];
+
+    assert!(run(&a.0, &["mesh", "create", "del-net"]).status.success());
+    let inv = run(&a.0, &["mesh", "invite", &id_b]);
+    assert!(inv.status.success());
+    let invite_token = String::from_utf8(inv.stdout).unwrap().trim().to_string();
+    let joined = run(&b.0, &["mesh", "join", &invite_token]);
+    assert!(
+        joined.status.success(),
+        "join failed: {}",
+        String::from_utf8_lossy(&joined.stderr)
+    );
+
+    // Wait until A sees B online in `mesh fleet --json`.
+    let deadline = Instant::now() + Duration::from_secs(20);
+    loop {
+        let out = run(&a.0, &["mesh", "fleet", "--json"]);
+        let text = String::from_utf8_lossy(&out.stdout);
+        if out.status.success()
+            && text.lines().any(|line| {
+                serde_json::from_str::<serde_json::Value>(line)
+                    .ok()
+                    .is_some_and(|r| r["id"] == id_b && r["state"] == "online")
+            })
+        {
+            break;
+        }
+        assert!(Instant::now() < deadline, "peer B did not come online");
+        thread::sleep(Duration::from_millis(200));
+    }
+
+    let runtime_a = a.0.join("run");
+    let step1_done = a.0.join("step1.done");
+    let gate_quota = a.0.join("quota.granted");
+    let step2_done = a.0.join("step2.done");
+
+    let zero_quota_out = a.0.join("zero_quota.json");
+    let ok_launch_out = a.0.join("ok_launch.json");
+    let status1_out = a.0.join("status1.json");
+    let status2_out = a.0.join("status2.json");
+    let over_mem_out = a.0.join("over_mem.json");
+    let long_launch_out = a.0.join("long_launch.json");
+    let over_sess_out = a.0.join("over_sess.json");
+    let cancel1_out = a.0.join("cancel1.json");
+    let cancel2_out = a.0.join("cancel2.json");
+
+    // Authenticated brain agent pane on A executes the full remote delegation lifecycle.
+    let agent_script = a.0.join("agent_driver.sh");
+    let driver = format!(
+        "#!/bin/sh\n\
+         POIMEN=\"{BIN}\"\n\
+         RT=\"{rt}\"\n\
+         # Phase 1: zero quota on B -> must fail with zero_quota\n\
+         \"$POIMEN\" --runtime-dir \"$RT\" agent coord delegate --machine \"{b_prefix}\" --role tester --name worker-denied --task \"check zero quota\" > \"{zero_quota}\" 2>&1\n\
+         touch \"{step1_done}\"\n\
+         # Wait until host grants quota on B\n\
+         while [ ! -f \"{gate_quota}\" ]; do sleep 0.1; done\n\
+         # Phase 2: happy-path launch + poll remote-status until finished + idempotent second poll\n\
+         \"$POIMEN\" --runtime-dir \"$RT\" agent coord delegate --machine \"{b_prefix}\" --role tester --name worker-ok --task \"compute-42\" --memory-mib 256 > \"{ok_launch}\" 2>&1\n\
+         UID_OK=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))[\"data\"][\"assignment_uid\"])' \"{ok_launch}\")\n\
+         for i in $(seq 1 80); do\n\
+           \"$POIMEN\" --runtime-dir \"$RT\" agent coord remote-status --assignment-uid \"$UID_OK\" > \"{status1}\" 2>&1\n\
+           ST=$(python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); print(d.get(\"data\",{{}}).get(\"state\",\"\"))' \"{status1}\" 2>/dev/null)\n\
+           if [ \"$ST\" = \"finished\" ]; then break; fi\n\
+           sleep 0.15\n\
+         done\n\
+         \"$POIMEN\" --runtime-dir \"$RT\" agent coord remote-status --assignment-uid \"$UID_OK\" > \"{status2}\" 2>&1\n\
+         # Phase 3: memory quota exceeded (1024 > 512)\n\
+         \"$POIMEN\" --runtime-dir \"$RT\" agent coord delegate --machine \"{b_prefix}\" --role tester --name worker-big --task \"too big\" --memory-mib 1024 > \"{over_mem}\" 2>&1\n\
+         # Phase 4: long-running task occupies max_sessions=1, concurrent launch fails quota_sessions, then remote-cancel stops it\n\
+         \"$POIMEN\" --runtime-dir \"$RT\" agent coord delegate --machine \"{b_prefix}\" --role tester --name worker-long --task \"SLEEP-job\" --memory-mib 256 > \"{long_launch}\" 2>&1\n\
+         UID_LONG=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))[\"data\"][\"assignment_uid\"])' \"{long_launch}\")\n\
+         \"$POIMEN\" --runtime-dir \"$RT\" agent coord delegate --machine \"{b_prefix}\" --role tester --name worker-extra --task \"overflow\" --memory-mib 128 > \"{over_sess}\" 2>&1\n\
+         \"$POIMEN\" --runtime-dir \"$RT\" agent coord remote-cancel --assignment-uid \"$UID_LONG\" --reason \"operator_stop\" > \"{cancel1}\" 2>&1\n\
+         \"$POIMEN\" --runtime-dir \"$RT\" agent coord remote-cancel --assignment-uid \"$UID_LONG\" --reason \"repeat\" > \"{cancel2}\" 2>&1\n\
+         touch \"{step2_done}\"\n\
+         sleep 2\n",
+        rt = runtime_a.display(),
+        zero_quota = zero_quota_out.display(),
+        step1_done = step1_done.display(),
+        gate_quota = gate_quota.display(),
+        ok_launch = ok_launch_out.display(),
+        status1 = status1_out.display(),
+        status2 = status2_out.display(),
+        over_mem = over_mem_out.display(),
+        long_launch = long_launch_out.display(),
+        over_sess = over_sess_out.display(),
+        cancel1 = cancel1_out.display(),
+        cancel2 = cancel2_out.display(),
+        step2_done = step2_done.display(),
+    );
+    fs::write(&agent_script, driver).unwrap();
+    fs::set_permissions(&agent_script, fs::Permissions::from_mode(0o700)).unwrap();
+
+    let spawn_a = cmd(&a.0)
+        .current_dir(&a.0)
+        .args([
+            "--runtime-dir",
+            &runtime_a.display().to_string(),
+            "spawn",
+            "brain",
+            "--vendor",
+            "simulator",
+            "--command",
+            &agent_script.display().to_string(),
+            "--name",
+            "orchestrator",
+            "--no-worktree",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        spawn_a.status.success(),
+        "spawn on A failed: {}",
+        String::from_utf8_lossy(&spawn_a.stderr)
+    );
+
+    // Wait for Phase 1 (zero quota) and verify B launched ZERO sessions.
+    wait_for_file(&step1_done, "phase 1 zero-quota probe");
+    let zq_raw = fs::read_to_string(&zero_quota_out).unwrap();
+    assert!(
+        zq_raw.contains("zero_quota"),
+        "expected zero_quota error when B offers no quota, got: {zq_raw}"
+    );
+    let b_list_before = run(&b.0, &["list"]);
+    assert!(b_list_before.status.success());
+    let b_sessions_before = String::from_utf8_lossy(&b_list_before.stdout);
+    assert!(
+        b_sessions_before.contains("no sessions"),
+        "B must have 0 sessions after zero_quota refusal: {b_sessions_before}"
+    );
+
+    // Operator on B now grants quota: 512 MiB, 1 active session.
+    let grant = run(&b.0, &["mesh", "quota", &id_a, "512", "1"]);
+    assert!(
+        grant.status.success(),
+        "mesh quota on B failed: {}",
+        String::from_utf8_lossy(&grant.stderr)
+    );
+    fs::write(&gate_quota, "ok\n").unwrap();
+
+    // Wait for Phases 2-4 to complete.
+    wait_for_file(&step2_done, "phases 2-4 remote delegation lifecycle");
+
+    // Verify Phase 2: launch + verified SHA-256 Result + idempotent ack_result.
+    let ok_launch = read_json(&ok_launch_out);
+    assert_eq!(ok_launch["ok"], true, "{ok_launch}");
+    assert_eq!(ok_launch["data"]["remote"], true, "{ok_launch}");
+    assert_eq!(ok_launch["data"]["machine"], id_b, "{ok_launch}");
+    assert_eq!(ok_launch["data"]["phase"], "committed", "{ok_launch}");
+    let uid_ok = ok_launch["data"]["assignment_uid"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    let st1 = read_json(&status1_out);
+    assert_eq!(st1["ok"], true, "{st1}");
+    assert_eq!(st1["data"]["state"], "finished", "{st1}");
+    assert_eq!(st1["data"]["ack_confirmed"], true, "{st1}");
+    let payload = st1["data"]["payload"].as_str().unwrap();
+    assert!(
+        payload.contains("REMOTE_WORK_DONE:compute-42"),
+        "expected remote worker output in payload, got: {payload:?}"
+    );
+    let sha = st1["data"]["sha256"].as_str().unwrap();
+    assert_eq!(
+        sha,
+        poimen_daemon::sha256_hex(payload.as_bytes()),
+        "SHA-256 digest must match exact payload bytes"
+    );
+    let result_uid = st1["data"]["result_uid"].as_str().unwrap();
+
+    // Idempotent second poll returns the same result_uid & sha256 with ack_confirmed == true.
+    let st2 = read_json(&status2_out);
+    assert_eq!(st2["ok"], true, "{st2}");
+    assert_eq!(st2["data"]["state"], "finished", "{st2}");
+    assert_eq!(st2["data"]["result_uid"], result_uid, "{st2}");
+    assert_eq!(st2["data"]["sha256"], sha, "{st2}");
+    assert_eq!(st2["data"]["ack_confirmed"], true, "{st2}");
+
+    // Verify Phase 3: memory quota exceeded (`quota_memory`).
+    let over_mem_raw = fs::read_to_string(&over_mem_out).unwrap();
+    assert!(
+        over_mem_raw.contains("quota_memory"),
+        "expected quota_memory refusal, got: {over_mem_raw}"
+    );
+
+    // Verify Phase 4: long-running launch, quota_sessions refusal, and remote-cancel stopping B.
+    let long_launch = read_json(&long_launch_out);
+    assert_eq!(long_launch["ok"], true, "{long_launch}");
+    let over_sess_raw = fs::read_to_string(&over_sess_out).unwrap();
+    assert!(
+        over_sess_raw.contains("quota_sessions"),
+        "expected quota_sessions refusal while max_sessions=1 is occupied, got: {over_sess_raw}"
+    );
+    let cancel1 = read_json(&cancel1_out);
+    assert_eq!(cancel1["ok"], true, "{cancel1}");
+    assert_eq!(cancel1["data"]["phase"], "closed", "{cancel1}");
+    assert_eq!(cancel1["data"]["stopped"], true, "{cancel1}");
+
+    let cancel2 = read_json(&cancel2_out);
+    assert_eq!(cancel2["ok"], true, "{cancel2}");
+    assert_eq!(cancel2["data"]["phase"], "closed", "{cancel2}");
+    assert_eq!(cancel2["data"]["stopped"], false, "{cancel2}");
+
+    // Verify B has NO running sessions left after cancel.
+    let b_list_after = run(&b.0, &["list"]);
+    assert!(b_list_after.status.success());
+    let b_sessions_after = String::from_utf8_lossy(&b_list_after.stdout);
+    let still_running = b_sessions_after
+        .lines()
+        .filter(|line| line.contains("running"))
+        .count();
+    assert_eq!(
+        still_running, 0,
+        "B must have 0 running sessions after remote-cancel: {b_sessions_after}"
+    );
+
+    // Phase 5: Workspace isolation on A — an agent in a second workspace cannot read w1's remote assignment.
+    let ws2_new = run(&a.0, &["workspace", "new"]);
+    assert!(
+        ws2_new.status.success(),
+        "workspace new failed: {}",
+        String::from_utf8_lossy(&ws2_new.stderr)
+    );
+    let ws2_val: serde_json::Value = serde_json::from_slice(&ws2_new.stdout).unwrap();
+    let ws2_id = ws2_val["workspace"].as_str().unwrap().to_string();
+
+    let ws2_rc = a.0.join("ws2.rc");
+    let ws2_script = a.0.join("ws2_probe.sh");
+    fs::write(
+        &ws2_script,
+        format!(
+            "#!/bin/sh\n\"{BIN}\" --runtime-dir \"{}\" agent coord remote-status --assignment-uid \"{uid_ok}\" > /dev/null 2>&1\necho $? > \"{}\"\nsleep 1\n",
+            runtime_a.display(),
+            ws2_rc.display(),
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&ws2_script, fs::Permissions::from_mode(0o700)).unwrap();
+    let spawn_ws2 = cmd(&a.0)
+        .current_dir(&a.0)
+        .args([
+            "--runtime-dir",
+            &runtime_a.display().to_string(),
+            "spawn",
+            "brain",
+            "--vendor",
+            "simulator",
+            "--command",
+            &ws2_script.display().to_string(),
+            "--name",
+            "outsider-ws2",
+            "--workspace",
+            &ws2_id,
+            "--no-worktree",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        spawn_ws2.status.success(),
+        "spawn w2 failed: {}",
+        String::from_utf8_lossy(&spawn_ws2.stderr)
+    );
+    wait_for_file(&ws2_rc, "ws2 isolation probe");
+    assert_ne!(
+        fs::read_to_string(&ws2_rc).unwrap().trim(),
+        "0",
+        "agent in w2 must NOT be able to query w1's remote assignment"
+    );
+}

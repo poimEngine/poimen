@@ -36,6 +36,7 @@ impl Client {
             bind: None,
             limits: Default::default(),
             terminals: None,
+            delegation: None,
             ssh: None,
         };
         let (net, inbox) = Net::start_with(

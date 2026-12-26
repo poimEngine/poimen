@@ -46,6 +46,7 @@ async fn server(
         bind: None,
         limits: Default::default(),
         terminals,
+        delegation: None,
         ssh: None,
     })
     .await

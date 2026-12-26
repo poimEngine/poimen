@@ -39,6 +39,8 @@ pub enum DoorKind {
     Terminal,
     /// `crate::ssh`: `open`, its answer, then [`crate::ssh::Chunk`]s.
     Ssh,
+    /// `crate::delegation`: authenticated daemon-to-daemon remote delegation RPCs.
+    Delegation,
 }
 
 impl DoorKind {

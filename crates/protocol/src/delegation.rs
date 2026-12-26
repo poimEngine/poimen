@@ -1,0 +1,175 @@
+//! Delegated remote agent execution protocol (`poimen/delegation/v1`) carried over a dedicated
+//! authenticated stream in `poimen-net` between origin daemon A and destination daemon B.
+//!
+//! Security invariants:
+//! - The requesting machine identity is NEVER read from the request body: destination B uses the
+//!   cryptographically authenticated Ed25519 peer ID from `DoorHello.peer`.
+//! - Destination B always validates its own local `peer_quotas` (`poimen mesh quota`) and local
+//!   capacity before launching any session, refusing with `zero_quota` / `quota_sessions` /
+//!   `quota_memory` / `capacity_wait` when unauthorized or full.
+//! - Payloads and identifiers are strictly bounded.
+use serde::{Deserialize, Serialize};
+use uuid::Uuid;
+
+/// Dedicated ALPN for authenticated daemon-to-daemon remote delegation RPCs.
+pub const ALPN: &str = "poimen/delegation/v1";
+/// Default memory reservation requested when the caller omits `--memory-mib`.
+pub const DEFAULT_REMOTE_MEMORY_MIB: u64 = 256;
+/// Maximum UTF-8 output bytes returned in a single `Status` result payload (256 KiB).
+pub const MAX_RESULT_PAYLOAD_BYTES: usize = 256 * 1024;
+/// Maximum task prompt length (64 KiB).
+pub const MAX_TASK_BYTES: usize = 64 * 1024;
+
+/// Request sent from origin daemon A to destination daemon B over `poimen/delegation/v1`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
+pub enum DelegationRequest {
+    /// Ask destination B to validate quota & capacity and launch one bounded remote agent session.
+    Launch {
+        assignment_uid: Uuid,
+        attempt_uid: Uuid,
+        fence: u64,
+        request_id: Uuid,
+        workspace: String,
+        name: String,
+        role: String,
+        task: String,
+        memory_mib: u64,
+        permission_ceiling: String,
+        read_only: bool,
+    },
+    /// Query status (and finished result + SHA-256 evidence, if ready) of a delegated attempt on B.
+    Status {
+        assignment_uid: Uuid,
+        attempt_uid: Uuid,
+        fence: u64,
+    },
+    /// Stop a `cancel_pending` delegated attempt on B and release its local reservation.
+    Cancel {
+        assignment_uid: Uuid,
+        attempt_uid: Uuid,
+        fence: u64,
+        reason: String,
+    },
+    /// Idempotently acknowledge receipt of a finished `Result` on B (`ack_result`).
+    AckResult {
+        result_uid: Uuid,
+        attempt_uid: Uuid,
+        fence: u64,
+        sha256: String,
+        request_id: Uuid,
+    },
+}
+
+impl DelegationRequest {
+    pub fn check(&self) -> Result<(), &'static str> {
+        match self {
+            Self::Launch {
+                fence,
+                workspace,
+                name,
+                role,
+                task,
+                memory_mib,
+                permission_ceiling,
+                ..
+            } => {
+                if *fence == 0
+                    || *memory_mib == 0
+                    || workspace.trim().is_empty()
+                    || workspace.len() > 64
+                    || name.trim().is_empty()
+                    || name.len() > 64
+                    || role.trim().is_empty()
+                    || role.len() > 64
+                    || task.trim().is_empty()
+                    || task.len() > MAX_TASK_BYTES
+                    || permission_ceiling.trim().is_empty()
+                {
+                    return Err("invalid_request");
+                }
+                Ok(())
+            }
+            Self::Status { fence, .. } => {
+                if *fence == 0 {
+                    return Err("invalid_request");
+                }
+                Ok(())
+            }
+            Self::Cancel { fence, reason, .. } => {
+                if *fence == 0 || reason.len() > 512 {
+                    return Err("invalid_request");
+                }
+                Ok(())
+            }
+            Self::AckResult { fence, sha256, .. } => {
+                if *fence == 0
+                    || sha256.len() != 64
+                    || !sha256.bytes().all(|b| b.is_ascii_hexdigit())
+                {
+                    return Err("invalid_request");
+                }
+                Ok(())
+            }
+        }
+    }
+}
+
+/// Reply returned by destination daemon B over `poimen/delegation/v1`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
+pub enum DelegationReply {
+    Launched {
+        assignment_uid: Uuid,
+        attempt_uid: Uuid,
+        fence: u64,
+        session_id: String,
+        pane_id: Option<String>,
+        workspace: String,
+    },
+    Status {
+        assignment_uid: Uuid,
+        attempt_uid: Uuid,
+        fence: u64,
+        state: String,
+        session_id: Option<String>,
+        result_uid: Option<Uuid>,
+        result_sha256: Option<String>,
+        result_payload: Option<String>,
+    },
+    Cancelled {
+        assignment_uid: Uuid,
+        attempt_uid: Uuid,
+        fence: u64,
+        stopped: bool,
+    },
+    ResultAcked {
+        result_uid: Uuid,
+        attempt_uid: Uuid,
+        fence: u64,
+        sha256: String,
+        resource_version: u64,
+    },
+    Refused {
+        code: String,
+        message: String,
+    },
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn alpn_is_stable_and_bounds_reject_zero_fence_or_bad_digest() {
+        assert_eq!(ALPN, "poimen/delegation/v1");
+        let bad = DelegationRequest::AckResult {
+            result_uid: Uuid::new_v4(),
+            attempt_uid: Uuid::new_v4(),
+            fence: 0,
+            sha256: "abc".into(),
+            request_id: Uuid::new_v4(),
+        };
+        assert!(bad.check().is_err());
+    }
+}

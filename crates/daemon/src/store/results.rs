@@ -479,6 +479,32 @@ impl Store {
         Ok(receipt)
     }
 
+    /// Destination B: look up an already-published `(result_uid, sha256, payload)` for
+    /// `(attempt_uid, fence)` so repeated status queries return the exact same `Result`.
+    pub fn remote_result_by_attempt(
+        &self,
+        attempt_uid: Uuid,
+        fence: u64,
+    ) -> Result<Option<(Uuid, String, Vec<u8>)>, ResourceError> {
+        let row: Option<(String, String, Vec<u8>)> = self
+            .conn
+            .query_row(
+                "SELECT result_uid,sha256,payload FROM remote_result_evidence
+                 WHERE attempt_uid=?1 AND fence=?2",
+                params![attempt_uid.to_string(), fence as i64],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .optional()?;
+        match row {
+            Some((raw_uid, sha, bytes)) => {
+                let uid = Uuid::parse_str(&raw_uid)
+                    .map_err(|_| ResourceError::Rejected(Rejection::Invalid))?;
+                Ok(Some((uid, sha, bytes)))
+            }
+            None => Ok(None),
+        }
+    }
+
     /// Destination B: read retained evidence bytes for `result_uid`, enforcing that only the
     /// owning origin peer (`origin == requester_peer`) can read it (A26/A27).
     pub fn read_remote_result_evidence(
