@@ -1057,6 +1057,9 @@ impl Session<'_> {
                 last,
                 page,
             } => self.files_save(&workspace, root, &path, version, (data, last), page),
+            Operation::ArtifactManifest { .. } | Operation::ArtifactChunk { .. } => {
+                Err("unsupported_capability")
+            }
             Operation::PullPrepare {
                 workspace,
                 worktree,
