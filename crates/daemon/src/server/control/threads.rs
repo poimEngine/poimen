@@ -165,7 +165,9 @@ impl Session<'_> {
             vendor.ok_or("unknown_vendor")
         });
         let next = vendor.map(|vendor| {
-            let (level, native) = vendor?.mode(record.mode.map(level), limits.ceiling)?;
+            let vendor = vendor?;
+            let (level, native) = vendor.mode(record.mode.map(level), limits.ceiling)?;
+            conversation::installed(&record, vendor)?;
             Ok((level, native.to_owned()))
         });
         let (next, problem) = match next.transpose() {
