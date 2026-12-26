@@ -315,6 +315,26 @@ fn boot(
             })
         })
     };
+    let bind = config
+        .bind
+        .as_deref()
+        .map(|s| {
+            s.parse::<std::net::IpAddr>().map_err(|e| {
+                io::Error::new(io::ErrorKind::InvalidInput, format!("bind {s:?}: {e}"))
+            })
+        })
+        .transpose()?;
+    let advertised = config
+        .advertise
+        .iter()
+        .map(|s| {
+            s.parse::<std::net::SocketAddr>()
+                .map(|a| a.to_string())
+                .map_err(|e| {
+                    io::Error::new(io::ErrorKind::InvalidInput, format!("advertise {s:?}: {e}"))
+                })
+        })
+        .collect::<io::Result<Vec<_>>>()?;
     let mesh = Mesh::start(
         MeshSettings {
             key_path: config.key_path.clone().into(),
@@ -323,6 +343,7 @@ fn boot(
             allowed,
             addresses: Vec::new(),
             port: config.port,
+            bind,
             announce_secs: config.announce_secs,
             door: config.door.clone(),
         },
@@ -336,10 +357,12 @@ fn boot(
             .unwrap_or_else(|e| e.into_inner())
             .at(Instant::now())
     }));
-    network.attach(
-        mesh.handle(),
-        mesh.local_addrs().iter().map(|a| a.to_string()).collect(),
-    );
+    let direct_addrs = if advertised.is_empty() {
+        mesh.local_addrs().iter().map(|a| a.to_string()).collect()
+    } else {
+        advertised
+    };
+    network.attach(mesh.handle(), direct_addrs);
     Ok((mesh, network))
 }
 

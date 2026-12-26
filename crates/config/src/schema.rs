@@ -62,6 +62,14 @@ pub struct Mesh {
     /// A PEM file with the certificate authority (or the certificate) of a relay of your own, trusted
     /// for relays on top of the usual public authorities. Absolute path. None: only the usual ones.
     pub relay_ca: Option<String>,
+    /// Fixed UDP port for `poimen-net` (`1..=65535`). None picks a free port on each start.
+    pub port: Option<u16>,
+    /// Specific local IPv4/IPv6 address to bind (for example a WireGuard `wg0` IP like `10.8.0.1`).
+    /// None binds all interfaces.
+    pub bind: Option<String>,
+    /// Explicit direct `IP:port` endpoints advertised in invitations and route announcements (for
+    /// example a VPS public IP behind 1:1 NAT or a WireGuard address). Empty advertises bound sockets.
+    pub advertise: Vec<String>,
 }
 
 /// Conversations with agents. User scope only.
@@ -499,6 +507,9 @@ pub(crate) mod raw {
         pub allowed: Option<Vec<String>>,
         pub ssh_port: Option<u16>,
         pub relay_ca: Option<String>,
+        pub port: Option<u16>,
+        pub bind: Option<String>,
+        pub advertise: Option<Vec<String>>,
     }
 
     #[derive(Deserialize, Default)]
@@ -703,6 +714,9 @@ max_concurrent = 32
 # allowed = []   # peer ids (64 hex characters) that may connect; empty admits nobody
 # ssh_port = 22  # this machine's sshd on loopback, for peers given `poimen mesh ssh PEER on`; unset: off
 # relay_ca = "/home/you/relay-ca.pem"  # CA (or certificate) of a relay of your own, trusted for relays
+# port = 7845                          # fixed UDP port (useful on a VPS with public IP or WireGuard wg0)
+# bind = "10.8.0.1"                    # bind only this local IP (for example your WireGuard wg0 address)
+# advertise = ["203.0.113.10:7845"]    # explicit direct IP:port addresses announced to peers without a relay
 
 # Conversations with agents. User file only.
 # [threads]
@@ -930,6 +944,9 @@ pub(crate) struct PartialMesh {
     pub allowed: Option<Vec<String>>,
     pub ssh_port: Option<u16>,
     pub relay_ca: Option<String>,
+    pub port: Option<u16>,
+    pub bind: Option<String>,
+    pub advertise: Option<Vec<String>>,
 }
 
 impl PartialMesh {
@@ -939,6 +956,9 @@ impl PartialMesh {
             || self.allowed.is_some()
             || self.ssh_port.is_some()
             || self.relay_ca.is_some()
+            || self.port.is_some()
+            || self.bind.is_some()
+            || self.advertise.is_some()
     }
 }
 
@@ -1286,6 +1306,50 @@ impl Partial {
                 "must be a port from 1 to 65535".to_string(),
             ));
         }
+        if root.mesh.port == Some(0) {
+            return Err(err(
+                Some("mesh.port"),
+                "must be a port from 1 to 65535".to_string(),
+            ));
+        }
+        if let Some(ip_str) = &root.mesh.bind {
+            let ok = !ip_str.chars().any(|c| c.is_whitespace() || c.is_control())
+                && ip_str
+                    .parse::<std::net::IpAddr>()
+                    .is_ok_and(|ip| !ip.is_unspecified() && !ip.is_multicast());
+            if !ok {
+                return Err(err(
+                    Some("mesh.bind"),
+                    "must be a specific IPv4 or IPv6 address (for example 10.8.0.1)".to_string(),
+                ));
+            }
+        }
+        let advertise = match root.mesh.advertise {
+            None => None,
+            Some(list) => {
+                if list.len() > MAX_MESH_RELAYS {
+                    return Err(err(
+                        Some("mesh.advertise"),
+                        format!("at most {MAX_MESH_RELAYS} advertised addresses"),
+                    ));
+                }
+                for a in &list {
+                    let ok = !a.chars().any(|c| c.is_whitespace() || c.is_control())
+                        && a.parse::<std::net::SocketAddr>().is_ok_and(|sa| {
+                            sa.port() != 0 && !sa.ip().is_unspecified() && !sa.ip().is_multicast()
+                        });
+                    if !ok {
+                        return Err(err(
+                            Some("mesh.advertise"),
+                            format!(
+                                "invalid advertised address {a:?}: must be IP:port with a non-zero specific IP"
+                            ),
+                        ));
+                    }
+                }
+                Some(list)
+            }
+        };
         if let Some(path) = &root.mesh.relay_ca
             && (!path.starts_with('/') || path.len() > 4096 || path.chars().any(|c| c.is_control()))
         {
@@ -1298,6 +1362,9 @@ impl Partial {
             enabled: root.mesh.enabled,
             ssh_port: root.mesh.ssh_port,
             relay_ca: root.mesh.relay_ca,
+            port: root.mesh.port,
+            bind: root.mesh.bind,
+            advertise,
             relays: match root.mesh.relays {
                 None => None,
                 Some(list) => {
@@ -1691,6 +1758,15 @@ impl Partial {
         if other.mesh.relay_ca.is_some() {
             self.mesh.relay_ca = other.mesh.relay_ca;
         }
+        if other.mesh.port.is_some() {
+            self.mesh.port = other.mesh.port;
+        }
+        if other.mesh.bind.is_some() {
+            self.mesh.bind = other.mesh.bind;
+        }
+        if other.mesh.advertise.is_some() {
+            self.mesh.advertise = other.mesh.advertise;
+        }
         if other.threads_quota_mib.is_some() {
             self.threads_quota_mib = other.threads_quota_mib;
         }
@@ -1905,6 +1981,9 @@ impl Partial {
                 allowed: self.mesh.allowed.unwrap_or(base.mesh.allowed),
                 ssh_port: self.mesh.ssh_port.or(base.mesh.ssh_port),
                 relay_ca: self.mesh.relay_ca.or(base.mesh.relay_ca),
+                port: self.mesh.port.or(base.mesh.port),
+                bind: self.mesh.bind.or(base.mesh.bind),
+                advertise: self.mesh.advertise.unwrap_or(base.mesh.advertise),
             },
             threads: Threads {
                 quota_mib: self.threads_quota_mib.unwrap_or(base.threads.quota_mib),

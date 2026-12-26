@@ -43,6 +43,7 @@ async fn server(
         allowed,
         addresses: HashMap::new(),
         port: None,
+        bind: None,
         limits: Default::default(),
         terminals,
         ssh: None,
