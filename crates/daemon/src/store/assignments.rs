@@ -12,8 +12,9 @@ use poimen_domain::resource::{Mutation, Rejection, Resource, Spec, Status, Trans
 use poimen_domain::topology::MachineId;
 use rusqlite::{ErrorCode, OptionalExtension, Transaction, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use std::io;
-use uuid::Uuid;
+use uuid::{Uuid, Variant};
 
 pub const ASSIGNMENT_KIND: &str = "Assignment";
 pub const ASSIGNMENT_MARK: &str = "poimen_assignment";
@@ -28,6 +29,64 @@ pub(crate) const SCHEMA: &str = "
         reason TEXT NOT NULL,
         updated_at_ms INTEGER NOT NULL,
         PRIMARY KEY (origin, assignment_uid)
+    ) STRICT;
+
+    -- Origin-side fencing & commitment state (P18, #163, A12/A15/A16, control.sql).
+    CREATE TABLE IF NOT EXISTS node_fences (
+        run_uid TEXT NOT NULL,
+        node_uid TEXT NOT NULL,
+        last_fence INTEGER NOT NULL DEFAULT 0 CHECK (last_fence >= 0),
+        PRIMARY KEY (run_uid, node_uid)
+    ) STRICT;
+
+    CREATE TABLE IF NOT EXISTS assignment_claims (
+        uid TEXT PRIMARY KEY REFERENCES resources(uid),
+        run_uid TEXT NOT NULL,
+        node_uid TEXT NOT NULL,
+        destination TEXT NOT NULL,
+        attempt_uid TEXT UNIQUE,
+        fence INTEGER,
+        claim_until_ms INTEGER,
+        phase TEXT NOT NULL CHECK (phase IN
+            ('offered','claimed','committed','cancel_pending','closed','expired')),
+        FOREIGN KEY (run_uid, node_uid) REFERENCES node_fences(run_uid, node_uid),
+        UNIQUE (run_uid, node_uid, fence),
+        CHECK (phase NOT IN ('claimed','committed','cancel_pending')
+                OR (attempt_uid IS NOT NULL AND fence IS NOT NULL AND fence > 0)),
+        CHECK (phase <> 'claimed' OR claim_until_ms IS NOT NULL)
+    ) STRICT;
+
+    CREATE TRIGGER IF NOT EXISTS commitment_guard BEFORE UPDATE ON assignment_claims
+    WHEN OLD.phase IN ('committed','cancel_pending') AND (
+        NEW.phase NOT IN ('committed','cancel_pending','closed')
+        OR (OLD.phase = 'cancel_pending' AND NEW.phase = 'committed')
+        OR NEW.attempt_uid IS NOT OLD.attempt_uid OR NEW.fence IS NOT OLD.fence
+        OR NEW.destination <> OLD.destination OR NEW.run_uid <> OLD.run_uid OR NEW.node_uid <> OLD.node_uid)
+    BEGIN
+        SELECT RAISE(ABORT, 'commitment_locked');
+    END;
+
+    -- Destination-side local reservations and attempts (no foreign keys to origin DB).
+    CREATE TABLE IF NOT EXISTS remote_reservations (
+        attempt_uid TEXT PRIMARY KEY,
+        assignment_uid TEXT NOT NULL,
+        origin TEXT NOT NULL,
+        bytes INTEGER NOT NULL CHECK (bytes > 0),
+        cpu_millis INTEGER NOT NULL CHECK (cpu_millis >= 0),
+        expires_at_ms INTEGER NOT NULL,
+        phase TEXT NOT NULL CHECK (phase IN ('held','consumed','released'))
+    ) STRICT;
+
+    CREATE TABLE IF NOT EXISTS remote_attempts (
+        attempt_uid TEXT PRIMARY KEY,
+        origin TEXT NOT NULL,
+        assignment_uid TEXT NOT NULL,
+        fence INTEGER NOT NULL CHECK (fence > 0),
+        commit_request_id TEXT NOT NULL,
+        holder_uid TEXT UNIQUE,
+        phase TEXT NOT NULL CHECK (phase IN
+            ('claiming','committed','spawn_intended','running','failed_before_start','finished','ambiguous')),
+        UNIQUE (assignment_uid, fence)
     ) STRICT;
 ";
 
@@ -192,7 +251,26 @@ pub(super) fn stage_offer(
         return Err(ResourceError::Rejected(Rejection::Invalid));
     }
     match resources::insert(tx, &row) {
-        Ok(()) => Ok(row),
+        Ok(()) => {
+            tx.execute(
+                "INSERT OR IGNORE INTO node_fences(run_uid,node_uid,last_fence) VALUES(?1,?2,0)",
+                params![
+                    spec_struct.run_uid.to_string(),
+                    spec_struct.node_uid.to_string()
+                ],
+            )?;
+            tx.execute(
+                "INSERT INTO assignment_claims(uid,run_uid,node_uid,destination,attempt_uid,fence,claim_until_ms,phase)
+                 VALUES(?1,?2,?3,?4,NULL,NULL,NULL,'offered')",
+                params![
+                    row.uid.to_string(),
+                    spec_struct.run_uid.to_string(),
+                    spec_struct.node_uid.to_string(),
+                    spec_struct.target,
+                ],
+            )?;
+            Ok(row)
+        }
         Err(ResourceError::Database(rusqlite::Error::SqliteFailure(err, _)))
             if err.code == ErrorCode::ConstraintViolation =>
         {
@@ -238,6 +316,10 @@ pub(super) fn stage_finish(
         .transition(authority, expected_version, Mutation::Observe(status), now)
         .map_err(ResourceError::Rejected)?;
     resources::write(tx, &next, expected_version, op)?;
+    tx.execute(
+        "UPDATE assignment_claims SET phase=?2 WHERE uid=?1",
+        params![uid.to_string(), phase.as_str()],
+    )?;
     Ok((next, op))
 }
 
@@ -436,5 +518,558 @@ fn row_to_pull_wait(row: &rusqlite::Row<'_>) -> rusqlite::Result<PullWait> {
         memory_bytes: row.get::<_, i64>(3)? as u64,
         reason: row.get(4)?,
         updated_at_ms: row.get(5)?,
+    })
+}
+
+/// Default claim preparation window on origin A (30 s, A15).
+pub const DEFAULT_CLAIM_TTL_MS: i64 = 30_000;
+
+/// Origin-side request to claim an offered (or claim-expired) `Assignment`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ClaimAssignment {
+    pub uid: Uuid,
+    pub requester_peer: String,
+    pub expected_version: u64,
+    pub attempt_uid: Uuid,
+    pub claim_ttl_ms: i64,
+    pub now_ms: i64,
+}
+
+/// Idempotent receipt returned by origin A when a claim succeeds.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ClaimReceipt {
+    pub uid: Uuid,
+    pub attempt_uid: Uuid,
+    pub fence: u64,
+    pub resource_version: u64,
+    pub claim_until_ms: i64,
+}
+
+/// Origin-side request to irrevocably commit start for a claimed `Assignment`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CommitStart {
+    pub uid: Uuid,
+    pub requester_peer: String,
+    pub expected_version: u64,
+    pub attempt_uid: Uuid,
+    pub fence: u64,
+    pub now_ms: i64,
+}
+
+/// Idempotent receipt returned by origin A when `commit_start` succeeds.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CommitStartReceipt {
+    pub uid: Uuid,
+    pub attempt_uid: Uuid,
+    pub fence: u64,
+    pub resource_version: u64,
+}
+
+/// Destination-side local capacity reservation (`remote_reservations`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RemoteReservation {
+    pub attempt_uid: Uuid,
+    pub assignment_uid: Uuid,
+    pub origin: String,
+    pub bytes: u64,
+    pub cpu_millis: u32,
+    pub expires_at_ms: i64,
+    pub phase: String,
+}
+
+/// Destination-side durable attempt lifecycle (`remote_attempts`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RemoteAttemptPhase {
+    Claiming,
+    Committed,
+    SpawnIntended,
+    Running,
+    FailedBeforeStart,
+    Finished,
+    Ambiguous,
+}
+
+impl RemoteAttemptPhase {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Claiming => "claiming",
+            Self::Committed => "committed",
+            Self::SpawnIntended => "spawn_intended",
+            Self::Running => "running",
+            Self::FailedBeforeStart => "failed_before_start",
+            Self::Finished => "finished",
+            Self::Ambiguous => "ambiguous",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw {
+            "claiming" => Some(Self::Claiming),
+            "committed" => Some(Self::Committed),
+            "spawn_intended" => Some(Self::SpawnIntended),
+            "running" => Some(Self::Running),
+            "failed_before_start" => Some(Self::FailedBeforeStart),
+            "finished" => Some(Self::Finished),
+            "ambiguous" => Some(Self::Ambiguous),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RemoteAttempt {
+    pub attempt_uid: Uuid,
+    pub origin: String,
+    pub assignment_uid: Uuid,
+    pub fence: u64,
+    pub commit_request_id: Uuid,
+    pub holder_uid: Option<String>,
+    pub phase: RemoteAttemptPhase,
+}
+
+fn check_effect_key(actor: &str, request_id: Uuid) -> Result<(), ResourceError> {
+    if actor.trim().is_empty()
+        || request_id.get_version_num() != 7
+        || request_id.get_variant() != Variant::RFC4122
+    {
+        return Err(ResourceError::Rejected(Rejection::Invalid));
+    }
+    Ok(())
+}
+
+fn effect_digest(value: &serde_json::Value) -> Result<String, ResourceError> {
+    let mut v = value.clone();
+    v.sort_all_objects();
+    Ok(format!("{:x}", Sha256::digest(serde_json::to_vec(&v)?)))
+}
+
+impl Store {
+    /// Origin A: atomically claim an `Assignment` on behalf of `claim.requester_peer`, allocating
+    /// a strictly increasing `fence` for `(run_uid, node_uid)`. Idempotent by `(actor, request_id)`.
+    pub fn claim_assignment(
+        &mut self,
+        actor: &str,
+        request_id: Uuid,
+        authority: &MachineId,
+        claim: ClaimAssignment,
+    ) -> Result<ClaimReceipt, ResourceError> {
+        check_effect_key(actor, request_id)?;
+        if claim.attempt_uid.get_version_num() != 7
+            || claim.attempt_uid.get_variant() != Variant::RFC4122
+            || claim.claim_ttl_ms <= 0
+            || claim.now_ms < 0
+        {
+            return Err(ResourceError::Rejected(Rejection::Invalid));
+        }
+        let digest = effect_digest(&serde_json::to_value((
+            "claim-v1",
+            authority.as_str(),
+            claim.uid,
+            &claim.requester_peer,
+            claim.expected_version,
+            claim.attempt_uid,
+        ))?)?;
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let req_key = request_id.to_string();
+        if let Some((old_digest, receipt_json)) = tx
+            .query_row(
+                "SELECT args_digest,receipt FROM effects WHERE actor=?1 AND request_id=?2",
+                params![actor, &req_key],
+                |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
+            )
+            .optional()?
+        {
+            if old_digest != digest {
+                return Err(ResourceError::IdempotencyConflict);
+            }
+            return Ok(serde_json::from_str(&receipt_json)?);
+        }
+
+        let current = resources::read(&tx, claim.uid)?;
+        let spec = parse_assignment(&current)?;
+        if current.owner_machine != authority.as_str() || spec.target != claim.requester_peer {
+            return Err(ResourceError::Rejected(Rejection::WrongOwner));
+        }
+        if current.deletion_timestamp.is_some()
+            || current.resource_version != claim.expected_version
+        {
+            return Err(ResourceError::Rejected(Rejection::Conflict));
+        }
+        let (cur_phase, cur_claim_until): (String, Option<i64>) = tx.query_row(
+            "SELECT phase,claim_until_ms FROM assignment_claims WHERE uid=?1",
+            [claim.uid.to_string()],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )?;
+        let can_claim = match cur_phase.as_str() {
+            "offered" => true,
+            "claimed" => cur_claim_until.is_some_and(|until| claim.now_ms > until),
+            _ => false,
+        };
+        if !can_claim {
+            return Err(ResourceError::Rejected(Rejection::Conflict));
+        }
+
+        tx.execute(
+            "UPDATE node_fences SET last_fence=last_fence+1 WHERE run_uid=?1 AND node_uid=?2",
+            params![spec.run_uid.to_string(), spec.node_uid.to_string()],
+        )?;
+        let fence: u64 = tx.query_row(
+            "SELECT last_fence FROM node_fences WHERE run_uid=?1 AND node_uid=?2",
+            params![spec.run_uid.to_string(), spec.node_uid.to_string()],
+            |r| r.get(0),
+        )?;
+        let claim_until_ms = claim
+            .now_ms
+            .checked_add(claim.claim_ttl_ms)
+            .ok_or(ResourceError::Rejected(Rejection::Invalid))?;
+
+        let status = Status {
+            phase: AssignmentPhase::Claimed.as_str().into(),
+            observed_generation: current.generation,
+            conditions: current.status.conditions.clone(),
+            reason: format!("claimed:fence={fence}"),
+            updated_at: claim.now_ms,
+        };
+        let (next, op) = current
+            .transition(
+                authority,
+                claim.expected_version,
+                Mutation::Observe(status),
+                claim.now_ms,
+            )
+            .map_err(ResourceError::Rejected)?;
+        resources::write(&tx, &next, claim.expected_version, op)?;
+        let update_res = tx.execute(
+            "UPDATE assignment_claims SET attempt_uid=?2,fence=?3,claim_until_ms=?4,phase='claimed'
+             WHERE uid=?1",
+            params![
+                claim.uid.to_string(),
+                claim.attempt_uid.to_string(),
+                fence as i64,
+                claim_until_ms,
+            ],
+        );
+        match update_res {
+            Ok(1) => {}
+            Ok(_) => return Err(ResourceError::Rejected(Rejection::Conflict)),
+            Err(rusqlite::Error::SqliteFailure(err, _))
+                if err.code == ErrorCode::ConstraintViolation =>
+            {
+                return Err(ResourceError::Rejected(Rejection::Conflict));
+            }
+            Err(e) => return Err(ResourceError::Database(e)),
+        }
+
+        let receipt = ClaimReceipt {
+            uid: claim.uid,
+            attempt_uid: claim.attempt_uid,
+            fence,
+            resource_version: next.resource_version,
+            claim_until_ms,
+        };
+        tx.execute(
+            "INSERT INTO effects(actor,request_id,args_digest,state,receipt) VALUES(?1,?2,?3,'done',?4)",
+            params![actor, req_key, digest, serde_json::to_string(&receipt)?],
+        )?;
+        tx.commit()?;
+        Ok(receipt)
+    }
+
+    /// Origin A: irrevocably commit start for a claimed `Assignment`. Enforces A's clock
+    /// (`commit.now_ms <= claim_until_ms`), matching `attempt_uid` and `fence`, and locks the
+    /// commitment under `commitment_guard`. Idempotent by `(actor, request_id)`.
+    pub fn commit_assignment_start(
+        &mut self,
+        actor: &str,
+        request_id: Uuid,
+        authority: &MachineId,
+        commit: CommitStart,
+    ) -> Result<CommitStartReceipt, ResourceError> {
+        check_effect_key(actor, request_id)?;
+        if commit.fence == 0 || commit.now_ms < 0 {
+            return Err(ResourceError::Rejected(Rejection::Invalid));
+        }
+        let digest = effect_digest(&serde_json::to_value((
+            "commit-start-v1",
+            authority.as_str(),
+            commit.uid,
+            &commit.requester_peer,
+            commit.expected_version,
+            commit.attempt_uid,
+            commit.fence,
+        ))?)?;
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let req_key = request_id.to_string();
+        if let Some((old_digest, receipt_json)) = tx
+            .query_row(
+                "SELECT args_digest,receipt FROM effects WHERE actor=?1 AND request_id=?2",
+                params![actor, &req_key],
+                |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
+            )
+            .optional()?
+        {
+            if old_digest != digest {
+                return Err(ResourceError::IdempotencyConflict);
+            }
+            return Ok(serde_json::from_str(&receipt_json)?);
+        }
+
+        let current = resources::read(&tx, commit.uid)?;
+        let spec = parse_assignment(&current)?;
+        if current.owner_machine != authority.as_str() || spec.target != commit.requester_peer {
+            return Err(ResourceError::Rejected(Rejection::WrongOwner));
+        }
+        if current.deletion_timestamp.is_some()
+            || current.resource_version != commit.expected_version
+        {
+            return Err(ResourceError::Rejected(Rejection::Conflict));
+        }
+        let (cur_phase, cur_attempt, cur_fence, cur_until): (
+            String,
+            Option<String>,
+            Option<i64>,
+            Option<i64>,
+        ) = tx.query_row(
+            "SELECT phase,attempt_uid,fence,claim_until_ms FROM assignment_claims WHERE uid=?1",
+            [commit.uid.to_string()],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+        )?;
+        if cur_phase != "claimed"
+            || cur_attempt.as_deref() != Some(&commit.attempt_uid.to_string())
+            || cur_fence != Some(commit.fence as i64)
+        {
+            return Err(ResourceError::Rejected(Rejection::Conflict));
+        }
+        // A's clock decides whether the claim window is still valid (A16).
+        if cur_until.is_none_or(|until| commit.now_ms > until) {
+            return Err(ResourceError::DeadlineExpired);
+        }
+
+        let status = Status {
+            phase: AssignmentPhase::Committed.as_str().into(),
+            observed_generation: current.generation,
+            conditions: current.status.conditions.clone(),
+            reason: format!("committed:fence={}", commit.fence),
+            updated_at: commit.now_ms,
+        };
+        let (next, op) = current
+            .transition(
+                authority,
+                commit.expected_version,
+                Mutation::Observe(status),
+                commit.now_ms,
+            )
+            .map_err(ResourceError::Rejected)?;
+        resources::write(&tx, &next, commit.expected_version, op)?;
+        tx.execute(
+            "UPDATE assignment_claims SET phase='committed',claim_until_ms=NULL WHERE uid=?1",
+            [commit.uid.to_string()],
+        )?;
+
+        let receipt = CommitStartReceipt {
+            uid: commit.uid,
+            attempt_uid: commit.attempt_uid,
+            fence: commit.fence,
+            resource_version: next.resource_version,
+        };
+        tx.execute(
+            "INSERT INTO effects(actor,request_id,args_digest,state,receipt) VALUES(?1,?2,?3,'done',?4)",
+            params![actor, req_key, digest, serde_json::to_string(&receipt)?],
+        )?;
+        tx.commit()?;
+        Ok(receipt)
+    }
+
+    /// Origin A: recover a previously committed effect receipt for the SAME actor and `request_id`
+    /// (`lookup_effect`, A16/A17/A32). Returns `None` if no effect was committed.
+    pub fn lookup_effect_receipt(
+        &self,
+        actor: &str,
+        request_id: Uuid,
+    ) -> Result<Option<(String, String)>, ResourceError> {
+        check_effect_key(actor, request_id)?;
+        let row = self
+            .conn
+            .query_row(
+                "SELECT state,receipt FROM effects WHERE actor=?1 AND request_id=?2",
+                params![actor, request_id.to_string()],
+                |r| Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?)),
+            )
+            .optional()?;
+        Ok(row.and_then(|(s, r)| r.map(|body| (s, body))))
+    }
+
+    // ---- Destination B durable reservation & attempt helpers ----
+
+    pub fn hold_remote_reservation(&self, res: &RemoteReservation) -> io::Result<()> {
+        self.conn
+            .execute(
+                "INSERT INTO remote_reservations(attempt_uid,assignment_uid,origin,bytes,cpu_millis,expires_at_ms,phase)
+                 VALUES(?1,?2,?3,?4,?5,?6,'held')
+                 ON CONFLICT(attempt_uid) DO UPDATE SET
+                   bytes=excluded.bytes,
+                   cpu_millis=excluded.cpu_millis,
+                   expires_at_ms=excluded.expires_at_ms,
+                   phase='held'",
+                params![
+                    res.attempt_uid.to_string(),
+                    res.assignment_uid.to_string(),
+                    res.origin,
+                    res.bytes as i64,
+                    i64::from(res.cpu_millis),
+                    res.expires_at_ms,
+                ],
+            )
+            .map_err(db_err)?;
+        Ok(())
+    }
+
+    pub fn remote_reservation(&self, attempt_uid: Uuid) -> io::Result<Option<RemoteReservation>> {
+        self.conn
+            .query_row(
+                "SELECT attempt_uid,assignment_uid,origin,bytes,cpu_millis,expires_at_ms,phase
+                 FROM remote_reservations WHERE attempt_uid=?1",
+                [attempt_uid.to_string()],
+                |r| {
+                    let au = Uuid::parse_str(&r.get::<_, String>(0)?).map_err(|e| {
+                        rusqlite::Error::FromSqlConversionFailure(
+                            0,
+                            rusqlite::types::Type::Text,
+                            Box::new(e),
+                        )
+                    })?;
+                    let asu = Uuid::parse_str(&r.get::<_, String>(1)?).map_err(|e| {
+                        rusqlite::Error::FromSqlConversionFailure(
+                            1,
+                            rusqlite::types::Type::Text,
+                            Box::new(e),
+                        )
+                    })?;
+                    Ok(RemoteReservation {
+                        attempt_uid: au,
+                        assignment_uid: asu,
+                        origin: r.get(2)?,
+                        bytes: r.get::<_, i64>(3)? as u64,
+                        cpu_millis: r.get::<_, i64>(4)? as u32,
+                        expires_at_ms: r.get(5)?,
+                        phase: r.get(6)?,
+                    })
+                },
+            )
+            .optional()
+            .map_err(db_err)
+    }
+
+    pub fn set_remote_reservation_phase(&self, attempt_uid: Uuid, phase: &str) -> io::Result<()> {
+        self.conn
+            .execute(
+                "UPDATE remote_reservations SET phase=?2 WHERE attempt_uid=?1",
+                params![attempt_uid.to_string(), phase],
+            )
+            .map_err(db_err)?;
+        Ok(())
+    }
+
+    pub fn record_remote_attempt(&self, attempt: &RemoteAttempt) -> io::Result<()> {
+        self.conn
+            .execute(
+                "INSERT INTO remote_attempts(attempt_uid,origin,assignment_uid,fence,commit_request_id,holder_uid,phase)
+                 VALUES(?1,?2,?3,?4,?5,?6,?7)",
+                params![
+                    attempt.attempt_uid.to_string(),
+                    attempt.origin,
+                    attempt.assignment_uid.to_string(),
+                    attempt.fence as i64,
+                    attempt.commit_request_id.to_string(),
+                    attempt.holder_uid,
+                    attempt.phase.as_str(),
+                ],
+            )
+            .map_err(db_err)?;
+        Ok(())
+    }
+
+    pub fn remote_attempt_for_assignment(
+        &self,
+        origin: &str,
+        assignment_uid: Uuid,
+    ) -> io::Result<Option<RemoteAttempt>> {
+        self.conn
+            .query_row(
+                "SELECT attempt_uid,origin,assignment_uid,fence,commit_request_id,holder_uid,phase
+                 FROM remote_attempts WHERE origin=?1 AND assignment_uid=?2
+                 ORDER BY fence DESC LIMIT 1",
+                params![origin, assignment_uid.to_string()],
+                row_to_remote_attempt,
+            )
+            .optional()
+            .map_err(db_err)
+    }
+
+    pub fn set_remote_attempt_phase(
+        &self,
+        attempt_uid: Uuid,
+        phase: RemoteAttemptPhase,
+    ) -> io::Result<()> {
+        self.conn
+            .execute(
+                "UPDATE remote_attempts SET phase=?2 WHERE attempt_uid=?1",
+                params![attempt_uid.to_string(), phase.as_str()],
+            )
+            .map_err(db_err)?;
+        Ok(())
+    }
+
+    pub fn bind_remote_attempt_holder(
+        &self,
+        attempt_uid: Uuid,
+        holder_uid: &str,
+    ) -> io::Result<()> {
+        let changed = self
+            .conn
+            .execute(
+                "UPDATE remote_attempts SET holder_uid=?2,phase='running'
+                 WHERE attempt_uid=?1 AND phase='spawn_intended' AND holder_uid IS NULL",
+                params![attempt_uid.to_string(), holder_uid],
+            )
+            .map_err(db_err)?;
+        if changed != 1 {
+            return Err(io::Error::other(
+                "cannot bind holder: attempt not in spawn_intended or already bound",
+            ));
+        }
+        Ok(())
+    }
+}
+
+fn row_to_remote_attempt(r: &rusqlite::Row<'_>) -> rusqlite::Result<RemoteAttempt> {
+    let parse_u = |col: usize, raw: String| {
+        Uuid::parse_str(&raw).map_err(|e| {
+            rusqlite::Error::FromSqlConversionFailure(col, rusqlite::types::Type::Text, Box::new(e))
+        })
+    };
+    let attempt_uid = parse_u(0, r.get(0)?)?;
+    let assignment_uid = parse_u(2, r.get(2)?)?;
+    let commit_request_id = parse_u(4, r.get(4)?)?;
+    let phase_str: String = r.get(6)?;
+    let phase = RemoteAttemptPhase::parse(&phase_str).ok_or_else(|| {
+        rusqlite::Error::FromSqlConversionFailure(
+            6,
+            rusqlite::types::Type::Text,
+            Box::new(io::Error::other("invalid remote_attempt phase")),
+        )
+    })?;
+    Ok(RemoteAttempt {
+        attempt_uid,
+        origin: r.get(1)?,
+        assignment_uid,
+        fence: r.get::<_, i64>(3)? as u64,
+        commit_request_id,
+        holder_uid: r.get(5)?,
+        phase,
     })
 }
