@@ -46,6 +46,18 @@ pub struct PeerAccessRow {
     pub terminals: Option<Access>,
 }
 
+/// Upper bounds for an offered remote quota so a typo cannot overflow or create absurd budgets.
+pub const MAX_PEER_QUOTA_MIB: u64 = 16 * 1024 * 1024;
+pub const MAX_PEER_QUOTA_SESSIONS: u32 = 1024;
+
+/// Capacity quota offered by this machine to one remote peer (P15a, #159, A23).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PeerQuota {
+    pub peer: String,
+    pub memory_mib: u64,
+    pub max_sessions: u32,
+}
+
 #[derive(Debug, PartialEq, Eq)]
 pub enum Denied {
     /// No grant for this peer and workspace.
@@ -65,6 +77,11 @@ pub(crate) const SCHEMA: &str = "
         PRIMARY KEY (peer, workspace)
     ) WITHOUT ROWID;
     CREATE TABLE IF NOT EXISTS peer_ssh (peer TEXT PRIMARY KEY) WITHOUT ROWID;
+    CREATE TABLE IF NOT EXISTS peer_quotas (
+        peer TEXT PRIMARY KEY,
+        memory_mib INTEGER NOT NULL CHECK (memory_mib > 0),
+        max_sessions INTEGER NOT NULL CHECK (max_sessions > 0)
+    ) WITHOUT ROWID;
     CREATE TABLE IF NOT EXISTS peer_epoch (id INTEGER PRIMARY KEY CHECK(id=1), epoch INTEGER NOT NULL);
     INSERT OR IGNORE INTO peer_epoch VALUES(1, 1);
 ";
@@ -112,10 +129,13 @@ impl Store {
                 params![peer, workspace],
             )
             .map_err(db_err)?;
-        // SSH is not tied to a workspace: only taking everything back removes it.
+        // SSH and capacity quotas are per-machine, not per-workspace: only revoking the peer takes them.
         if workspace.is_none() {
             gone += tx
                 .execute("DELETE FROM peer_ssh WHERE peer=?1", [peer])
+                .map_err(db_err)?;
+            gone += tx
+                .execute("DELETE FROM peer_quotas WHERE peer=?1", [peer])
                 .map_err(db_err)?;
         }
         tx.execute("UPDATE peer_epoch SET epoch=epoch+1", [])
@@ -164,6 +184,75 @@ impl Store {
             .prepare("SELECT peer FROM peer_ssh WHERE (?1 IS NULL OR peer=?1) ORDER BY peer")
             .map_err(db_err)?;
         let rows = stmt.query_map([peer], |r| r.get(0)).map_err(db_err)?;
+        rows.collect::<Result<_, _>>().map_err(db_err)
+    }
+
+    /// Set the capacity quota offered to `peer` (P15a, #159, A23), or withdraw it with both fields
+    /// equal to zero. Bumps `peer_epoch`, also when nothing changed: revocation is never silent.
+    pub fn set_peer_quota(&self, peer: &str, memory_mib: u64, max_sessions: u32) -> io::Result<()> {
+        let clear = memory_mib == 0 && max_sessions == 0;
+        let valid_offer = memory_mib > 0
+            && memory_mib <= MAX_PEER_QUOTA_MIB
+            && max_sessions > 0
+            && max_sessions <= MAX_PEER_QUOTA_SESSIONS;
+        if !valid_peer(peer) || (!clear && !valid_offer) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "invalid peer quota",
+            ));
+        }
+        let tx = self.conn.unchecked_transaction().map_err(db_err)?;
+        if clear {
+            tx.execute("DELETE FROM peer_quotas WHERE peer=?1", [peer])
+        } else {
+            tx.execute(
+                "INSERT OR REPLACE INTO peer_quotas VALUES(?1,?2,?3)",
+                params![peer, memory_mib as i64, i64::from(max_sessions)],
+            )
+        }
+        .map_err(db_err)?;
+        tx.execute("UPDATE peer_epoch SET epoch=epoch+1", [])
+            .map_err(db_err)?;
+        tx.commit().map_err(db_err)
+    }
+
+    /// Capacity quota offered to `peer`; `None` means zero quota (the default).
+    pub fn peer_quota(&self, peer: &str) -> io::Result<Option<PeerQuota>> {
+        self.conn
+            .query_row(
+                "SELECT peer,memory_mib,max_sessions FROM peer_quotas WHERE peer=?1",
+                [peer],
+                |r| {
+                    Ok(PeerQuota {
+                        peer: r.get(0)?,
+                        memory_mib: r.get::<_, i64>(1)? as u64,
+                        max_sessions: r.get::<_, i64>(2)? as u32,
+                    })
+                },
+            )
+            .map(Some)
+            .or_else(|e| match e {
+                rusqlite::Error::QueryReturnedNoRows => Ok(None),
+                e => Err(e),
+            })
+            .map_err(db_err)
+    }
+
+    /// Every peer with a non-zero quota, or only `peer` if it has one.
+    pub fn peer_quotas_all(&self, peer: Option<&str>) -> io::Result<Vec<PeerQuota>> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT peer,memory_mib,max_sessions FROM peer_quotas WHERE (?1 IS NULL OR peer=?1) ORDER BY peer")
+            .map_err(db_err)?;
+        let rows = stmt
+            .query_map([peer], |r| {
+                Ok(PeerQuota {
+                    peer: r.get(0)?,
+                    memory_mib: r.get::<_, i64>(1)? as u64,
+                    max_sessions: r.get::<_, i64>(2)? as u32,
+                })
+            })
+            .map_err(db_err)?;
         rows.collect::<Result<_, _>>().map_err(db_err)
     }
 
@@ -226,12 +315,12 @@ impl Store {
         }))
     }
 
-    /// Whether `peer` holds any access at all, to read or to use terminals.
+    /// Whether `peer` holds any access at all (reads, terminals, SSH, or offered quota).
     pub fn peer_has_access(&self, peer: &str) -> io::Result<bool> {
         let any: i64 = self
             .conn
             .query_row(
-                "SELECT (SELECT COUNT(*) FROM peer_grants WHERE peer=?1) + (SELECT COUNT(*) FROM peer_terminals WHERE peer=?1) + (SELECT COUNT(*) FROM peer_ssh WHERE peer=?1)",
+                "SELECT (SELECT COUNT(*) FROM peer_grants WHERE peer=?1) + (SELECT COUNT(*) FROM peer_terminals WHERE peer=?1) + (SELECT COUNT(*) FROM peer_ssh WHERE peer=?1) + (SELECT COUNT(*) FROM peer_quotas WHERE peer=?1)",
                 [peer],
                 |r| r.get(0),
             )
@@ -239,11 +328,11 @@ impl Store {
         Ok(any > 0)
     }
 
-    /// Every peer with any access, to read or to use terminals: the machines admitted at start.
+    /// Every peer with any access: the machines admitted at start.
     pub fn peers_with_access(&self) -> io::Result<Vec<String>> {
         let mut stmt = self
             .conn
-            .prepare("SELECT peer FROM peer_grants UNION SELECT peer FROM peer_terminals UNION SELECT peer FROM peer_ssh")
+            .prepare("SELECT peer FROM peer_grants UNION SELECT peer FROM peer_terminals UNION SELECT peer FROM peer_ssh UNION SELECT peer FROM peer_quotas")
             .map_err(db_err)?;
         let rows = stmt.query_map([], |r| r.get(0)).map_err(db_err)?;
         rows.collect::<Result<_, _>>().map_err(db_err)
@@ -390,4 +479,97 @@ impl Store {
 pub enum PeerDenied {
     Denied(Denied),
     Store(io::Error),
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn temp_store(name: &str) -> (Store, std::path::PathBuf) {
+        let dir =
+            std::env::temp_dir().join(format!("poimen-peer-quota-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let store = Store::open(&dir.join("state.db")).unwrap();
+        (store, dir)
+    }
+
+    #[test]
+    fn quota_starts_at_zero_is_strictly_separate_from_other_grants_and_validates_bounds() {
+        let (store, dir) = temp_store("separate");
+        let peer_a = "a".repeat(64);
+        let peer_b = "b".repeat(64);
+
+        // Default quota is zero for every peer.
+        assert_eq!(store.peer_quota(&peer_a).unwrap(), None);
+        assert!(store.peer_quotas_all(None).unwrap().is_empty());
+
+        // Observation, terminal administration (write), and SSH never grant a capacity quota.
+        store.grant_peer(&peer_a, "w1", &[]).unwrap();
+        store
+            .set_peer_terminals(&peer_a, "w1", Some(Access::Write))
+            .unwrap();
+        store.set_peer_ssh(&peer_a, true).unwrap();
+        assert_eq!(store.peer_quota(&peer_a).unwrap(), None);
+
+        // Conversely, offering a quota to peer_b never grants reads, terminals, or SSH.
+        let epoch_before = store.peer_epoch().unwrap();
+        store.set_peer_quota(&peer_b, 1024, 2).unwrap();
+        assert_eq!(store.peer_epoch().unwrap(), epoch_before + 1);
+        assert_eq!(
+            store.peer_quota(&peer_b).unwrap(),
+            Some(PeerQuota {
+                peer: peer_b.clone(),
+                memory_mib: 1024,
+                max_sessions: 2,
+            })
+        );
+        assert!(store.peer_has_access(&peer_b).unwrap());
+        assert!(store.peers_with_access().unwrap().contains(&peer_b));
+        assert!(matches!(
+            store.peer_scope(
+                &peer_b,
+                "local",
+                &Selector {
+                    workspace: "w1".into(),
+                    ..Default::default()
+                },
+            ),
+            Err(PeerDenied::Denied(Denied::NoGrant))
+        ));
+        assert_eq!(store.peer_terminal_access(&peer_b, "w1").unwrap(), None);
+        assert!(!store.peer_ssh(&peer_b).unwrap());
+
+        // Invalid inputs are refused without bumping peer_epoch or modifying stored quotas.
+        let e = store.peer_epoch().unwrap();
+        for (who, mib, sessions) in [
+            ("short", 512, 1),
+            (&peer_b, 0, 1),
+            (&peer_b, 512, 0),
+            (&peer_b, MAX_PEER_QUOTA_MIB + 1, 1),
+            (&peer_b, 512, MAX_PEER_QUOTA_SESSIONS + 1),
+        ] {
+            assert_eq!(
+                store.set_peer_quota(who, mib, sessions).unwrap_err().kind(),
+                io::ErrorKind::InvalidInput
+            );
+        }
+        assert_eq!(store.peer_epoch().unwrap(), e);
+        assert_eq!(store.peer_quota(&peer_b).unwrap().unwrap().memory_mib, 1024);
+
+        // Workspace revocation preserves the per-machine quota; full peer revocation removes it.
+        store.revoke_peer(&peer_b, Some("w1")).unwrap();
+        assert!(store.peer_quota(&peer_b).unwrap().is_some());
+        let gone = store.revoke_peer(&peer_b, None).unwrap();
+        assert_eq!(gone, 1);
+        assert_eq!(store.peer_quota(&peer_b).unwrap(), None);
+        assert!(!store.peer_has_access(&peer_b).unwrap());
+
+        // Explicit withdrawal to zero also bumps epoch even when already zero.
+        let e2 = store.peer_epoch().unwrap();
+        store.set_peer_quota(&peer_b, 0, 0).unwrap();
+        assert_eq!(store.peer_epoch().unwrap(), e2 + 1);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

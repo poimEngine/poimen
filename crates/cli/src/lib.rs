@@ -85,8 +85,9 @@ COMMANDS:
   mesh relay --host HOST [--contact EMAIL]   Print the configuration of a relay for your own machines
   mesh doctor                  Say why two machines do not connect, step by step
   mesh grant PEER WORKSPACE [--kind KIND]...  Let a remote machine observe a workspace (all kinds by default)
+  mesh quota PEER MIB SESSIONS | PEER off     Offer or withdraw remote execution capacity for a peer (zero by default)
   mesh revoke PEER [WORKSPACE] Withdraw a remote machine's access, effective on its next read
-  mesh grants [PEER]           List what remote machines may observe
+  mesh grants [PEER]           List what remote machines may observe, administer, or run
   pr show [--remote NAME] [--base BRANCH] [--json]   Review what a pull request from this branch would publish
   pr create [--title TEXT] [--description-file FILE|-] [--draft] [--accept RECEIPT]
                                Push this branch and open its pull request, after you confirm
@@ -1154,7 +1155,7 @@ fn mesh_config() -> Option<poimen_config::Mesh> {
     cfg.enabled.then_some(cfg)
 }
 
-const MESH_USAGE: &str = "usage: poimen mesh id | grant PEER WORKSPACE [--kind KIND]... | terminals PEER WORKSPACE observe|write|off | ssh PEER on|off | ssh PEER [USER] [SSH_ARGS]... | terminal PEER SESSION [--write] | sessions PEER | revoke PEER [WORKSPACE] | grants [PEER] | create NETWORK | invite MEMBER | join INVITATION [--wait SECS] | remove MEMBER | members | fleet [--json] | enable [--relay URL]... | disable | relay --host HOST [--contact EMAIL] | doctor | pair | pending | approve CODE|ID | deny CODE|ID";
+const MESH_USAGE: &str = "usage: poimen mesh id | grant PEER WORKSPACE [--kind KIND]... | terminals PEER WORKSPACE observe|write|off | ssh PEER on|off | ssh PEER [USER] [SSH_ARGS]... | quota PEER MIB SESSIONS | quota PEER off | terminal PEER SESSION [--write] | sessions PEER | revoke PEER [WORKSPACE] | grants [PEER] | create NETWORK | invite MEMBER | join INVITATION [--wait SECS] | remove MEMBER | members | fleet [--json] | enable [--relay URL]... | disable | relay --host HOST [--contact EMAIL] | doctor | pair | pending | approve CODE|ID | deny CODE|ID";
 
 fn run_mesh(runtime_dir: &Path, args: &[String]) -> Result<(), String> {
     match args.first().map(String::as_str) {
@@ -1185,7 +1186,9 @@ fn run_mesh(runtime_dir: &Path, args: &[String]) -> Result<(), String> {
             [_, peer] => ssh::run_proxy(runtime_dir, peer),
             _ => Err(MESH_USAGE.to_string()),
         },
-        Some("grant" | "terminals" | "ssh" | "revoke" | "grants") => mesh_access(runtime_dir, args),
+        Some("grant" | "terminals" | "ssh" | "quota" | "revoke" | "grants") => {
+            mesh_access(runtime_dir, args)
+        }
         Some("fleet") => mesh_fleet(runtime_dir, args),
         Some("enable" | "disable") => mesh_switch(args),
         Some("relay") => mesh_relay(runtime_dir, args),
@@ -1549,6 +1552,23 @@ fn mesh_access(runtime_dir: &Path, args: &[String]) -> Result<(), String> {
                 _ => return Err(usage()),
             },
         },
+        [cmd, peer, level] if cmd == "quota" && level == "off" => RequestBody::PeerQuota {
+            peer: peer.clone(),
+            memory_mib: 0,
+            max_sessions: 0,
+        },
+        [cmd, peer, mib, sessions] if cmd == "quota" => {
+            let memory_mib: u64 = mib.parse().map_err(|_| usage())?;
+            let max_sessions: u32 = sessions.parse().map_err(|_| usage())?;
+            if memory_mib == 0 || max_sessions == 0 {
+                return Err(usage());
+            }
+            RequestBody::PeerQuota {
+                peer: peer.clone(),
+                memory_mib,
+                max_sessions,
+            }
+        }
         [cmd, peer] if cmd == "revoke" => RequestBody::PeerRevoke {
             peer: peer.clone(),
             workspace: None,
@@ -1572,23 +1592,40 @@ fn mesh_access(runtime_dir: &Path, args: &[String]) -> Result<(), String> {
         RequestBody::PeerSsh { allow, .. } => Some(*allow),
         _ => None,
     };
+    let quota_set = match &request {
+        RequestBody::PeerQuota {
+            memory_mib,
+            max_sessions,
+            ..
+        } => Some((*memory_mib, *max_sessions)),
+        _ => None,
+    };
     let mut client = DaemonClient::connect(runtime_dir)?;
     match client.call(request)? {
         ResponseBody::PeerAccess {
             grants,
             changed,
             ssh,
+            quotas,
             ..
         } => {
             if let Some(allow) = ssh_switch {
                 println!("ssh {}", if allow { "on" } else { "off" });
                 return Ok(());
             }
+            if let Some((mib, sessions)) = quota_set {
+                if mib == 0 {
+                    println!("quota off");
+                } else {
+                    println!("quota {mib} MiB {sessions} sessions");
+                }
+                return Ok(());
+            }
             if revoking {
                 println!("revoked {changed} grant(s)");
             } else if granting {
                 println!("granted");
-            } else if grants.is_empty() && ssh.is_empty() {
+            } else if grants.is_empty() && ssh.is_empty() && quotas.is_empty() {
                 println!("no peer grants");
             }
             if !revoking {
@@ -1610,6 +1647,12 @@ fn mesh_access(runtime_dir: &Path, args: &[String]) -> Result<(), String> {
                 }
                 for peer in ssh {
                     println!("{peer} ssh");
+                }
+                for q in quotas {
+                    println!(
+                        "{} quota {} MiB {} sessions",
+                        q.peer, q.memory_mib, q.max_sessions
+                    );
                 }
             }
             Ok(())

@@ -32,9 +32,9 @@ use poimen_domain::bus::{
 use poimen_domain::session::{AttachError, ClientId, Event, Session, SessionId};
 use poimen_domain::topology::{PaneId, TabId, Topology, WorkspaceId};
 use poimen_protocol::{
-    AccessRoleInfo, ErrorCode, FrameError, MessageKindInfo, PeerGrantInfo, Request, RequestBody,
-    Response, ResponseBody, SessionInfo, SessionTopology, StateInfo, WaitStatusInfo, negotiate,
-    read_frame, write_frame,
+    AccessRoleInfo, ErrorCode, FrameError, MessageKindInfo, PeerGrantInfo, PeerQuotaInfo, Request,
+    RequestBody, Response, ResponseBody, SessionInfo, SessionTopology, StateInfo, WaitStatusInfo,
+    negotiate, read_frame, write_frame,
 };
 use poimen_sdk::{
     AdmissionDecision, AdmissionRequest, CommunityGovernor, HostMemorySnapshot, ResourceGovernor,
@@ -507,6 +507,11 @@ fn handle_client(shared: Arc<Shared>, mut conn: UnixStream, client_id: ClientId)
                 access,
             } => handle_peer_terminals(&shared, &peer, &workspace, access),
             RequestBody::PeerSsh { peer, allow } => handle_peer_ssh(&shared, &peer, allow),
+            RequestBody::PeerQuota {
+                peer,
+                memory_mib,
+                max_sessions,
+            } => handle_peer_quota(&shared, &peer, memory_mib, max_sessions),
             RequestBody::TerminalTicket { peer } => handle_terminal_ticket(&shared, &peer),
             RequestBody::PeerRevoke { peer, workspace } => {
                 handle_peer_revoke(&shared, &peer, workspace.as_deref())
@@ -1585,6 +1590,16 @@ fn peer_access(shared: &Shared, peer: Option<&str>, changed: u64) -> ResponseBod
             epoch,
             changed,
             ssh: store.peer_ssh_all(peer).unwrap_or_default(),
+            quotas: store
+                .peer_quotas_all(peer)
+                .unwrap_or_default()
+                .into_iter()
+                .map(|q| PeerQuotaInfo {
+                    peer: q.peer,
+                    memory_mib: q.memory_mib,
+                    max_sessions: q.max_sessions,
+                })
+                .collect(),
         },
         Err(e) => err(ErrorCode::Internal, format!("cannot list peer access: {e}")),
     }
@@ -1706,6 +1721,39 @@ fn handle_peer_ssh(shared: &Shared, peer: &str, allow: bool) -> ResponseBody {
             err(ErrorCode::InvalidRequest, e.to_string())
         }
         Err(e) => err(ErrorCode::Internal, format!("cannot set ssh access: {e}")),
+    }
+}
+
+/// Set or withdraw a remote machine's capacity quota on this host (P15a, #159). Local sessions
+/// keep running untouched when a quota is changed or withdrawn.
+fn handle_peer_quota(
+    shared: &Shared,
+    peer: &str,
+    memory_mib: u64,
+    max_sessions: u32,
+) -> ResponseBody {
+    let set = lock(&shared.store).set_peer_quota(peer, memory_mib, max_sessions);
+    match set {
+        Ok(()) => {
+            eprintln!(
+                "poimen peer quota peer={peer} memory_mib={memory_mib} max_sessions={max_sessions}"
+            );
+            if let Some(netd) = shared.netd.get() {
+                if memory_mib > 0 {
+                    netd.allow(peer);
+                } else if lock(&shared.store)
+                    .peer_has_access(peer)
+                    .is_ok_and(|any| !any)
+                {
+                    netd.revoke(peer);
+                }
+            }
+            peer_access(shared, Some(peer), 1)
+        }
+        Err(e) if e.kind() == io::ErrorKind::InvalidInput => {
+            err(ErrorCode::InvalidRequest, e.to_string())
+        }
+        Err(e) => err(ErrorCode::Internal, format!("cannot set peer quota: {e}")),
     }
 }
 
@@ -2136,6 +2184,7 @@ fn allowed_for_pane(
         | RequestBody::PeerGrant { .. }
         | RequestBody::PeerTerminals { .. }
         | RequestBody::PeerSsh { .. }
+        | RequestBody::PeerQuota { .. }
         | RequestBody::TerminalTicket { .. }
         | RequestBody::PeerRevoke { .. }
         | RequestBody::PeerGrants { .. }
@@ -2193,6 +2242,11 @@ mod tests {
             RequestBody::PeerSsh {
                 peer: peer.clone(),
                 allow: true,
+            },
+            RequestBody::PeerQuota {
+                peer: peer.clone(),
+                memory_mib: 512,
+                max_sessions: 2,
             },
             RequestBody::PeerGrants { peer: None },
         ] {

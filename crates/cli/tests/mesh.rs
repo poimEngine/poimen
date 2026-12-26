@@ -272,6 +272,116 @@ mod access {
     }
 
     #[test]
+    fn an_operator_offers_and_withdraws_peer_quota_without_touching_local_sessions() {
+        let root = sandbox("quota");
+        let runtime = root.join("run");
+        let rt = runtime.display().to_string();
+        let mut daemon = start(&root);
+
+        // Start a real local session and record its PID.
+        let started = cmd(&root)
+            .args(["--runtime-dir", &rt, "start", "--", "sleep", "60"])
+            .output()
+            .unwrap();
+        assert!(started.status.success(), "{started:?}");
+        let session_id = out(&started)
+            .split_whitespace()
+            .next()
+            .expect("session id")
+            .to_string();
+        let inspect = |id: &str| {
+            let o = cmd(&root)
+                .args(["--runtime-dir", &rt, "inspect", id])
+                .output()
+                .unwrap();
+            assert!(o.status.success(), "{o:?}");
+            out(&o)
+        };
+        let pid_line = |text: &str| {
+            text.lines()
+                .find(|l| l.starts_with("pid:") || l.contains("pid "))
+                .unwrap_or("")
+                .to_string()
+        };
+        let before = inspect(&session_id);
+        assert!(before.contains("running"), "{before}");
+        let before_pid = pid_line(&before);
+
+        // Observation, terminal administration, and SSH leave the offered quota at zero.
+        assert!(run(&root, &["grant", PEER, "w1"]).status.success());
+        assert!(
+            run(&root, &["terminals", PEER, "w1", "write"])
+                .status
+                .success()
+        );
+        assert!(run(&root, &["ssh", PEER, "on"]).status.success());
+        let listed = out(&run(&root, &["grants", PEER]));
+        assert!(
+            !listed.contains("quota"),
+            "other grants must not enable quota: {listed}"
+        );
+
+        // Offer a quota, check listing, update it, and survive a daemon restart.
+        let on = run(&root, &["quota", PEER, "512", "2"]);
+        assert!(
+            on.status.success() && out(&on).contains("quota 512 MiB 2 sessions"),
+            "{on:?}"
+        );
+        assert!(
+            out(&run(&root, &["grants"])).contains(&format!("{PEER} quota 512 MiB 2 sessions"))
+        );
+        assert!(run(&root, &["quota", PEER, "1024", "4"]).status.success());
+
+        drop(daemon);
+        daemon = start(&root);
+        assert!(
+            out(&run(&root, &["grants", PEER]))
+                .contains(&format!("{PEER} quota 1024 MiB 4 sessions"))
+        );
+
+        // Workspace revocation preserves the per-machine quota.
+        assert!(run(&root, &["revoke", PEER, "w1"]).status.success());
+        assert!(
+            out(&run(&root, &["grants", PEER]))
+                .contains(&format!("{PEER} quota 1024 MiB 4 sessions"))
+        );
+
+        // Withdrawing the quota returns to zero and leaves the local session alive with the same PID.
+        let off = run(&root, &["quota", PEER, "off"]);
+        assert!(
+            off.status.success() && out(&off).contains("quota off"),
+            "{off:?}"
+        );
+        assert!(!out(&run(&root, &["grants", PEER])).contains("quota"));
+        let after = inspect(&session_id);
+        assert!(after.contains("running"), "{after}");
+        assert_eq!(pid_line(&after), before_pid);
+
+        // Full peer revoke removes the quota too.
+        assert!(run(&root, &["quota", PEER, "256", "1"]).status.success());
+        let all = run(&root, &["revoke", PEER]);
+        assert!(all.status.success(), "{all:?}");
+        assert!(out(&run(&root, &["grants"])).contains("no peer grants"));
+
+        // Invalid quotas are refused.
+        for bad in [
+            &["quota", PEER, "0", "2"][..],
+            &["quota", PEER, "512", "0"][..],
+            &["quota", "short", "512", "2"][..],
+            &["quota", PEER, "999999999", "2"][..],
+            &["quota", PEER, "512", "5000"][..],
+        ] {
+            assert!(!run(&root, bad).status.success(), "{bad:?}");
+        }
+
+        let _ = cmd(&root)
+            .args(["--runtime-dir", &rt, "stop", &session_id])
+            .output();
+        drop(daemon);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
     fn an_operator_gives_and_takes_back_terminal_access_apart_from_reads() {
         let root = sandbox("terminals");
         let _daemon = start(&root);
