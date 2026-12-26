@@ -183,10 +183,10 @@ fn announce_loop(network: &Network, stop: &AtomicBool, every: Duration) {
             }
             thread::sleep(Duration::from_millis(100));
         }
-        network.heartbeat();
         if round.is_multiple_of(4) {
             network.announce();
         }
+        network.heartbeat();
         round = round.wrapping_add(1);
         wait = beat;
     }

@@ -730,7 +730,8 @@ impl Transport for IrohTransport {
         match (sent.is_ok(), peers.get_mut(&id)) {
             // Keep the stream for the next frame, unless the peer was revoked meanwhile.
             (true, Some(peer)) if peer.conn.stable_id() == conn.stable_id() => peer.out = Some(out),
-            (false, _) => {
+            // Only drop the connection that failed; a newer connection from the peer must stay.
+            (false, Some(peer)) if peer.conn.stable_id() == conn.stable_id() => {
                 peers.remove(&id);
             }
             _ => {}
@@ -749,7 +750,10 @@ impl Transport for IrohTransport {
             return None;
         }
         let paths = conn.paths();
-        let selected = paths.iter().find(|p| p.is_selected())?;
+        let selected = paths
+            .iter()
+            .find(|p| p.is_selected())
+            .or_else(|| paths.iter().next())?;
         let kind = if selected.is_ip() {
             crate::PathKind::Direct
         } else if selected.is_relay() {
