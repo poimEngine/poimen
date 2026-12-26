@@ -1306,10 +1306,11 @@ fn start_net(
         let sessions = weak
             .upgrade()
             .map_or(0, |s| lock(&s.registry).sessions.len() as u32);
-        let (total, available) = poimen_local::process::machine_memory();
-        // The peer reads zero as unknown.
-        let mib = |bytes: Option<u64>| bytes.unwrap_or(0) >> 20;
-        (sessions, mib(total), mib(available))
+        // What admission works with: a container tells its own limit, not the machine it is on.
+        // The peer reads a total of zero as unknown.
+        let (total, available) = crate::admission::host::measure()
+            .map_or((0, 0), |m| (m.total_bytes >> 20, m.available_bytes >> 20));
+        (sessions, total, available)
     });
     // The door for terminals that peers watch, opened before the helper so it can use it at once.
     let door = open_terminal_door(shared, &shared.cfg.runtime_dir.clone(), settings.ssh_port);

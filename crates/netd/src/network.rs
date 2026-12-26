@@ -24,11 +24,20 @@ pub const UNKNOWN_AFTER: Duration = Duration::from_secs(75);
 pub const OFFLINE_AFTER: Duration = Duration::from_secs(300);
 
 /// What a machine tells its peers about itself: load and nothing else.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Metrics {
     pub sessions: u32,
     pub mem_total_mib: u64,
     pub mem_available_mib: u64,
+}
+
+impl Metrics {
+    /// Total and available memory. A machine that could not measure it says zero, and more free
+    /// than there is makes no sense: neither is a figure anyone should count on.
+    pub fn memory_mib(&self) -> Option<(u64, u64)> {
+        (self.mem_total_mib > 0 && self.mem_available_mib <= self.mem_total_mib)
+            .then_some((self.mem_total_mib, self.mem_available_mib))
+    }
 }
 
 pub type Sample = Box<dyn Fn() -> Metrics + Send + Sync>;
@@ -1588,6 +1597,22 @@ mod tests {
         assert!(gone.age.unwrap() >= Duration::from_secs(300));
         assert_eq!(gone.metrics.unwrap().mem_available_mib, 9_000);
         assert!(at(900).age.unwrap() > gone.age.unwrap());
+    }
+
+    #[test]
+    fn memory_nobody_measured_is_unknown_and_not_zero() {
+        let of = |total, available| {
+            Metrics {
+                sessions: 1,
+                mem_total_mib: total,
+                mem_available_mib: available,
+            }
+            .memory_mib()
+        };
+        assert_eq!(of(0, 0), None);
+        assert_eq!(of(8_000, 9_000), None);
+        // A machine with nothing left did measure it.
+        assert_eq!(of(8_000, 0), Some((8_000, 0)));
     }
 
     #[test]

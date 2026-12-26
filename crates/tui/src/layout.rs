@@ -1911,10 +1911,26 @@ fn render_modal_overlay(
         }
         OverlayMode::Tasks => {
             let total_mem: u64 = state.sessions.iter().filter_map(|s| s.memory_bytes).sum();
-            let mem_tag = if total_mem > 0 {
-                format!(" | RAM: {}", format_bytes_human(total_mem))
-            } else {
-                String::new()
+            // A sum that leaves someone out says so.
+            let unknown = state
+                .sessions
+                .iter()
+                .filter(|s| {
+                    s.memory_bytes.is_none()
+                        && matches!(
+                            s.state,
+                            StateInfo::Starting | StateInfo::Running | StateInfo::Stopping
+                        )
+                })
+                .count();
+            let mem_tag = match (total_mem, unknown) {
+                (0, 0) => String::new(),
+                (0, _) => " | RAM: unknown".to_string(),
+                (_, 0) => format!(" | RAM: {}", format_bytes_human(total_mem)),
+                _ => format!(
+                    " | RAM: {} + {unknown} unknown",
+                    format_bytes_human(total_mem)
+                ),
             };
             format!(
                 " Tasks / lowmem ({}){} — Enter Focus | x Stop | Esc close ",
