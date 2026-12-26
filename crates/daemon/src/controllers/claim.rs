@@ -4,10 +4,35 @@
 use crate::controllers::pull::{ClaimCandidate, LocalCapacity, WaitReason};
 use crate::store::Store;
 use crate::store::assignments::{
-    ClaimReceipt, CommitStartReceipt, DEFAULT_CLAIM_TTL_MS, RemoteAttempt, RemoteAttemptPhase,
-    RemoteReservation,
+    AssignmentPhase, ClaimReceipt, CommitStartReceipt, DEFAULT_CLAIM_TTL_MS, RemoteAttempt,
+    RemoteAttemptPhase, RemoteReservation, StopAckReceipt,
 };
 use uuid::Uuid;
+
+/// Threshold beyond which a remote observation is marked `unknown_stale` (75 s, A08/A25).
+pub const STALE_OBSERVATION_MS: i64 = 75_000;
+
+/// Separates stale remote observation age from authoritative state (A08): `UnknownStale` never
+/// modifies or replaces a committed assignment or authoritative result.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ObservationFreshness {
+    Fresh { age_ms: i64 },
+    UnknownStale { age_ms: i64 },
+}
+
+impl ObservationFreshness {
+    pub fn classify(age_ms: i64) -> Self {
+        if age_ms >= STALE_OBSERVATION_MS {
+            Self::UnknownStale { age_ms }
+        } else {
+            Self::Fresh { age_ms }
+        }
+    }
+
+    pub const fn is_stale(self) -> bool {
+        matches!(self, Self::UnknownStale { .. })
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ClaimTransportError {
@@ -41,6 +66,23 @@ pub trait OriginClaimClient {
         &mut self,
         request_id: Uuid,
     ) -> Result<Option<CommitStartReceipt>, ClaimTransportError>;
+
+    /// Re-read the authoritative `Assignment` `(phase, resource_version)` on A so B respects
+    /// `cancel_pending` or prior closure before spawning (P18a, A16/A32).
+    fn assignment_status(
+        &mut self,
+        assignment_uid: Uuid,
+    ) -> Result<(AssignmentPhase, u64), ClaimTransportError>;
+
+    /// Confirm stop of a `cancel_pending` attempt back to origin A (P18a, A16).
+    fn ack_stop(
+        &mut self,
+        request_id: Uuid,
+        assignment_uid: Uuid,
+        expected_version: u64,
+        attempt_uid: Uuid,
+        fence: u64,
+    ) -> Result<StopAckReceipt, ClaimTransportError>;
 }
 
 /// Outcome of one destination-side claim/commit/spawn reconciliation step.
@@ -77,6 +119,9 @@ pub enum ClaimOutcome {
     /// Spawn intent was persisted previously without a confirmed holder; requires explicit
     /// reconciliation instead of spawning a second holder.
     Ambiguous { attempt_uid: Uuid, fence: u64 },
+    /// Origin requested cancellation (`cancel_pending`); B stopped (or abstained from spawning),
+    /// released its local reservation, and acknowledged the stop back to A.
+    CancelledAndAcked { attempt_uid: Uuid, fence: u64 },
     /// Origin refused the claim or commit (conflict, forbidden, deadline expired).
     Rejected(String),
 }
@@ -170,6 +215,9 @@ impl ClaimController {
                     });
                 }
                 RemoteAttemptPhase::Committed => {
+                    if let Some(cancelled) = self.respect_origin_cancel(store, &existing, client)? {
+                        return Ok(cancelled);
+                    }
                     return self.ensure_admitted_and_spawn(
                         store,
                         &existing,
@@ -195,6 +243,11 @@ impl ClaimController {
                                 .map_err(|e| e.to_string())?;
                             let mut committed = existing;
                             committed.phase = RemoteAttemptPhase::Committed;
+                            if let Some(cancelled) =
+                                self.respect_origin_cancel(store, &committed, client)?
+                            {
+                                return Ok(cancelled);
+                            }
                             return self.ensure_admitted_and_spawn(
                                 store,
                                 &committed,
@@ -335,6 +388,140 @@ impl ClaimController {
                     .set_remote_attempt_phase(attempt_uid, RemoteAttemptPhase::FailedBeforeStart);
                 Ok(ClaimOutcome::Rejected(code))
             }
+        }
+    }
+
+    /// Stop an already-running holder when origin A enters `cancel_pending`, release local
+    /// reservation, mark the attempt `Finished`, and send `ack_stop` to origin A.
+    pub fn handle_cancel_pending<C, K>(
+        &self,
+        store: &Store,
+        origin: &str,
+        assignment_uid: Uuid,
+        client: &mut C,
+        mut stop_holder: K,
+    ) -> Result<ClaimOutcome, String>
+    where
+        C: OriginClaimClient,
+        K: FnMut(&str) -> Result<(), String>,
+    {
+        let attempt = store
+            .remote_attempt_for_assignment(origin, assignment_uid)
+            .map_err(|e| e.to_string())?
+            .ok_or_else(|| "no local attempt for assignment".to_string())?;
+        let (phase, version) = match client.assignment_status(assignment_uid) {
+            Ok(st) => st,
+            Err(ClaimTransportError::NetworkCut) => {
+                return Ok(ClaimOutcome::CommitUncertain {
+                    attempt_uid: attempt.attempt_uid,
+                    fence: attempt.fence,
+                    commit_request_id: attempt.commit_request_id,
+                });
+            }
+            Err(ClaimTransportError::Rejected(code)) => return Ok(ClaimOutcome::Rejected(code)),
+        };
+        if phase != AssignmentPhase::CancelPending {
+            return Ok(ClaimOutcome::Rejected("not_cancel_pending".into()));
+        }
+        if let Some(holder) = attempt.holder_uid.as_deref()
+            && attempt.phase == RemoteAttemptPhase::Running
+        {
+            stop_holder(holder)?;
+        }
+        store
+            .set_remote_reservation_phase(attempt.attempt_uid, "released")
+            .map_err(|e| e.to_string())?;
+        store
+            .set_remote_attempt_phase(attempt.attempt_uid, RemoteAttemptPhase::Finished)
+            .map_err(|e| e.to_string())?;
+        match client.ack_stop(
+            Uuid::now_v7(),
+            assignment_uid,
+            version,
+            attempt.attempt_uid,
+            attempt.fence,
+        ) {
+            Ok(_) => Ok(ClaimOutcome::CancelledAndAcked {
+                attempt_uid: attempt.attempt_uid,
+                fence: attempt.fence,
+            }),
+            Err(ClaimTransportError::NetworkCut) => Ok(ClaimOutcome::CommitUncertain {
+                attempt_uid: attempt.attempt_uid,
+                fence: attempt.fence,
+                commit_request_id: attempt.commit_request_id,
+            }),
+            Err(ClaimTransportError::Rejected(code)) => Ok(ClaimOutcome::Rejected(code)),
+        }
+    }
+
+    fn respect_origin_cancel<C>(
+        &self,
+        store: &Store,
+        attempt: &RemoteAttempt,
+        client: &mut C,
+    ) -> Result<Option<ClaimOutcome>, String>
+    where
+        C: OriginClaimClient,
+    {
+        let (phase, version) = match client.assignment_status(attempt.assignment_uid) {
+            Ok(st) => st,
+            Err(ClaimTransportError::NetworkCut) => {
+                return Ok(Some(ClaimOutcome::CommitUncertain {
+                    attempt_uid: attempt.attempt_uid,
+                    fence: attempt.fence,
+                    commit_request_id: attempt.commit_request_id,
+                }));
+            }
+            Err(ClaimTransportError::Rejected(code)) => {
+                return Ok(Some(ClaimOutcome::Rejected(code)));
+            }
+        };
+        match phase {
+            AssignmentPhase::CancelPending => {
+                store
+                    .set_remote_reservation_phase(attempt.attempt_uid, "released")
+                    .map_err(|e| e.to_string())?;
+                store
+                    .set_remote_attempt_phase(attempt.attempt_uid, RemoteAttemptPhase::Finished)
+                    .map_err(|e| e.to_string())?;
+                match client.ack_stop(
+                    Uuid::now_v7(),
+                    attempt.assignment_uid,
+                    version,
+                    attempt.attempt_uid,
+                    attempt.fence,
+                ) {
+                    Ok(_) => Ok(Some(ClaimOutcome::CancelledAndAcked {
+                        attempt_uid: attempt.attempt_uid,
+                        fence: attempt.fence,
+                    })),
+                    Err(ClaimTransportError::NetworkCut) => {
+                        Ok(Some(ClaimOutcome::CommitUncertain {
+                            attempt_uid: attempt.attempt_uid,
+                            fence: attempt.fence,
+                            commit_request_id: attempt.commit_request_id,
+                        }))
+                    }
+                    Err(ClaimTransportError::Rejected(code)) => {
+                        Ok(Some(ClaimOutcome::Rejected(code)))
+                    }
+                }
+            }
+            AssignmentPhase::Closed | AssignmentPhase::Expired => {
+                store
+                    .set_remote_reservation_phase(attempt.attempt_uid, "released")
+                    .map_err(|e| e.to_string())?;
+                store
+                    .set_remote_attempt_phase(
+                        attempt.attempt_uid,
+                        RemoteAttemptPhase::FailedBeforeStart,
+                    )
+                    .map_err(|e| e.to_string())?;
+                Ok(Some(ClaimOutcome::Rejected(
+                    "cancelled_before_start".into(),
+                )))
+            }
+            _ => Ok(None),
         }
     }
 

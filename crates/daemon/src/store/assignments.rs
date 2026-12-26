@@ -521,6 +521,54 @@ fn row_to_pull_wait(row: &rusqlite::Row<'_>) -> rusqlite::Result<PullWait> {
     })
 }
 
+/// Origin-side request to cancel an `Assignment` (P18a, #164, A15/A16/A32).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CancelAssignment {
+    pub uid: Uuid,
+    pub expected_version: u64,
+    pub reason: String,
+    pub now_ms: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CancelOutcome {
+    pub uid: Uuid,
+    pub phase: AssignmentPhase,
+    pub resource_version: u64,
+}
+
+/// Destination-side acknowledgement that a `cancel_pending` attempt has stopped cleanly.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AckAssignmentStop {
+    pub uid: Uuid,
+    pub requester_peer: String,
+    pub expected_version: u64,
+    pub attempt_uid: Uuid,
+    pub fence: u64,
+    pub now_ms: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StopAckReceipt {
+    pub uid: Uuid,
+    pub attempt_uid: Uuid,
+    pub fence: u64,
+    pub resource_version: u64,
+}
+
+/// Summary of an origin-side `assignment_claims` row.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AssignmentClaimRecord {
+    pub uid: Uuid,
+    pub run_uid: Uuid,
+    pub node_uid: Uuid,
+    pub destination: String,
+    pub attempt_uid: Option<Uuid>,
+    pub fence: Option<u64>,
+    pub claim_until_ms: Option<i64>,
+    pub phase: AssignmentPhase,
+}
+
 /// Default claim preparation window on origin A (30 s, A15).
 pub const DEFAULT_CLAIM_TTL_MS: i64 = 30_000;
 
@@ -882,6 +930,307 @@ impl Store {
         )?;
         tx.commit()?;
         Ok(receipt)
+    }
+
+    /// Origin A: cancel an `Assignment` (P18a, #164, A16/A32).
+    ///
+    /// - Before commitment (`offered` or `claimed`): transitions directly to `closed`, preventing
+    ///   any later `claim` or `commit_start`.
+    /// - After commitment (`committed`): transitions to `cancel_pending`, keeping `attempt_uid`
+    ///   and `fence` locked until destination B confirms stop via [`Store::acknowledge_assignment_stop`].
+    pub fn request_assignment_cancel(
+        &mut self,
+        actor: &str,
+        request_id: Uuid,
+        authority: &MachineId,
+        cancel: CancelAssignment,
+    ) -> Result<CancelOutcome, ResourceError> {
+        check_effect_key(actor, request_id)?;
+        if cancel.reason.trim().is_empty() || cancel.now_ms < 0 {
+            return Err(ResourceError::Rejected(Rejection::Invalid));
+        }
+        let digest = effect_digest(&serde_json::to_value((
+            "cancel-assignment-v1",
+            authority.as_str(),
+            cancel.uid,
+            cancel.expected_version,
+            &cancel.reason,
+        ))?)?;
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let req_key = request_id.to_string();
+        if let Some((old_digest, receipt_json)) = tx
+            .query_row(
+                "SELECT args_digest,receipt FROM effects WHERE actor=?1 AND request_id=?2",
+                params![actor, &req_key],
+                |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
+            )
+            .optional()?
+        {
+            if old_digest != digest {
+                return Err(ResourceError::IdempotencyConflict);
+            }
+            return Ok(serde_json::from_str(&receipt_json)?);
+        }
+
+        let current = resources::read(&tx, cancel.uid)?;
+        let _ = parse_assignment(&current)?;
+        if current.owner_machine != authority.as_str() {
+            return Err(ResourceError::Rejected(Rejection::WrongOwner));
+        }
+        if current.resource_version != cancel.expected_version {
+            return Err(ResourceError::Rejected(Rejection::Conflict));
+        }
+        let cur_phase_raw: String = tx.query_row(
+            "SELECT phase FROM assignment_claims WHERE uid=?1",
+            [cancel.uid.to_string()],
+            |r| r.get(0),
+        )?;
+        let next_phase = match cur_phase_raw.as_str() {
+            "offered" | "claimed" => AssignmentPhase::Closed,
+            "committed" => AssignmentPhase::CancelPending,
+            _ => return Err(ResourceError::Rejected(Rejection::Conflict)),
+        };
+
+        let status = Status {
+            phase: next_phase.as_str().into(),
+            observed_generation: current.generation,
+            conditions: current.status.conditions.clone(),
+            reason: cancel.reason,
+            updated_at: cancel.now_ms,
+        };
+        let (next, op) = current
+            .transition(
+                authority,
+                cancel.expected_version,
+                Mutation::Observe(status),
+                cancel.now_ms,
+            )
+            .map_err(ResourceError::Rejected)?;
+        resources::write(&tx, &next, cancel.expected_version, op)?;
+        tx.execute(
+            "UPDATE assignment_claims SET phase=?2,claim_until_ms=NULL WHERE uid=?1",
+            params![cancel.uid.to_string(), next_phase.as_str()],
+        )?;
+
+        let outcome = CancelOutcome {
+            uid: cancel.uid,
+            phase: next_phase,
+            resource_version: next.resource_version,
+        };
+        tx.execute(
+            "INSERT INTO effects(actor,request_id,args_digest,state,receipt) VALUES(?1,?2,?3,'done',?4)",
+            params![actor, req_key, digest, serde_json::to_string(&outcome)?],
+        )?;
+        tx.commit()?;
+        Ok(outcome)
+    }
+
+    /// Origin A: accept stop acknowledgement from the committed destination for a `cancel_pending`
+    /// assignment, transitioning it to terminal `closed` and freeing `(run_uid, node_uid)`.
+    pub fn acknowledge_assignment_stop(
+        &mut self,
+        actor: &str,
+        request_id: Uuid,
+        authority: &MachineId,
+        ack: AckAssignmentStop,
+    ) -> Result<StopAckReceipt, ResourceError> {
+        check_effect_key(actor, request_id)?;
+        if ack.fence == 0 || ack.now_ms < 0 {
+            return Err(ResourceError::Rejected(Rejection::Invalid));
+        }
+        let digest = effect_digest(&serde_json::to_value((
+            "ack-stop-v1",
+            authority.as_str(),
+            ack.uid,
+            &ack.requester_peer,
+            ack.expected_version,
+            ack.attempt_uid,
+            ack.fence,
+        ))?)?;
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let req_key = request_id.to_string();
+        if let Some((old_digest, receipt_json)) = tx
+            .query_row(
+                "SELECT args_digest,receipt FROM effects WHERE actor=?1 AND request_id=?2",
+                params![actor, &req_key],
+                |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
+            )
+            .optional()?
+        {
+            if old_digest != digest {
+                return Err(ResourceError::IdempotencyConflict);
+            }
+            return Ok(serde_json::from_str(&receipt_json)?);
+        }
+
+        let current = resources::read(&tx, ack.uid)?;
+        let spec = parse_assignment(&current)?;
+        if current.owner_machine != authority.as_str() || spec.target != ack.requester_peer {
+            return Err(ResourceError::Rejected(Rejection::WrongOwner));
+        }
+        if current.resource_version != ack.expected_version {
+            return Err(ResourceError::Rejected(Rejection::Conflict));
+        }
+        let (cur_phase, cur_attempt, cur_fence): (String, Option<String>, Option<i64>) = tx
+            .query_row(
+                "SELECT phase,attempt_uid,fence FROM assignment_claims WHERE uid=?1",
+                [ack.uid.to_string()],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )?;
+        if cur_phase != "cancel_pending"
+            || cur_attempt.as_deref() != Some(&ack.attempt_uid.to_string())
+            || cur_fence != Some(ack.fence as i64)
+        {
+            return Err(ResourceError::Rejected(Rejection::Conflict));
+        }
+
+        let status = Status {
+            phase: AssignmentPhase::Closed.as_str().into(),
+            observed_generation: current.generation,
+            conditions: current.status.conditions.clone(),
+            reason: format!("cancelled_acked:fence={}", ack.fence),
+            updated_at: ack.now_ms,
+        };
+        let (next, op) = current
+            .transition(
+                authority,
+                ack.expected_version,
+                Mutation::Observe(status),
+                ack.now_ms,
+            )
+            .map_err(ResourceError::Rejected)?;
+        resources::write(&tx, &next, ack.expected_version, op)?;
+        tx.execute(
+            "UPDATE assignment_claims SET phase='closed' WHERE uid=?1",
+            [ack.uid.to_string()],
+        )?;
+
+        let receipt = StopAckReceipt {
+            uid: ack.uid,
+            attempt_uid: ack.attempt_uid,
+            fence: ack.fence,
+            resource_version: next.resource_version,
+        };
+        tx.execute(
+            "INSERT INTO effects(actor,request_id,args_digest,state,receipt) VALUES(?1,?2,?3,'done',?4)",
+            params![actor, req_key, digest, serde_json::to_string(&receipt)?],
+        )?;
+        tx.commit()?;
+        Ok(receipt)
+    }
+
+    /// Origin A: read the authoritative `assignment_claims` row for `uid`.
+    pub fn assignment_claim_record(
+        &self,
+        uid: Uuid,
+    ) -> Result<Option<AssignmentClaimRecord>, ResourceError> {
+        let row = self
+            .conn
+            .query_row(
+                "SELECT uid,run_uid,node_uid,destination,attempt_uid,fence,claim_until_ms,phase
+                 FROM assignment_claims WHERE uid=?1",
+                [uid.to_string()],
+                |r| {
+                    let parse_u = |col: usize, raw: String| {
+                        Uuid::parse_str(&raw).map_err(|e| {
+                            rusqlite::Error::FromSqlConversionFailure(
+                                col,
+                                rusqlite::types::Type::Text,
+                                Box::new(e),
+                            )
+                        })
+                    };
+                    let uid = parse_u(0, r.get(0)?)?;
+                    let run_uid = parse_u(1, r.get(1)?)?;
+                    let node_uid = parse_u(2, r.get(2)?)?;
+                    let attempt_uid = r
+                        .get::<_, Option<String>>(4)?
+                        .map(|s| parse_u(4, s))
+                        .transpose()?;
+                    let phase_raw: String = r.get(7)?;
+                    let phase = AssignmentPhase::parse(&phase_raw).ok_or_else(|| {
+                        rusqlite::Error::FromSqlConversionFailure(
+                            7,
+                            rusqlite::types::Type::Text,
+                            Box::new(io::Error::other("invalid assignment_claims phase")),
+                        )
+                    })?;
+                    Ok(AssignmentClaimRecord {
+                        uid,
+                        run_uid,
+                        node_uid,
+                        destination: r.get(3)?,
+                        attempt_uid,
+                        fence: r.get::<_, Option<i64>>(5)?.map(|v| v as u64),
+                        claim_until_ms: r.get(6)?,
+                        phase,
+                    })
+                },
+            )
+            .optional()?;
+        Ok(row)
+    }
+
+    /// Origin A: reconcile origin state after a complete shutdown/restart against destination B's
+    /// preserved [`RemoteAttempt`] record (attempt UID, idempotency key, owner/destination).
+    ///
+    /// Verifies that the destination's preserved attempt matches A's locked assignment & idempotency
+    /// receipt without creating any duplicate assignment or re-launching the measurement.
+    pub fn reconcile_origin_from_peer_attempt(
+        &self,
+        authority: &MachineId,
+        peer_id: &str,
+        remote: &RemoteAttempt,
+    ) -> Result<AssignmentClaimRecord, ResourceError> {
+        if remote.origin != authority.as_str() {
+            return Err(ResourceError::Rejected(Rejection::WrongOwner));
+        }
+        let rec = self
+            .assignment_claim_record(remote.assignment_uid)?
+            .ok_or(ResourceError::Missing)?;
+        if rec.destination != peer_id {
+            return Err(ResourceError::Rejected(Rejection::WrongOwner));
+        }
+        if rec.attempt_uid != Some(remote.attempt_uid) || rec.fence != Some(remote.fence) {
+            return Err(ResourceError::Rejected(Rejection::Conflict));
+        }
+        // Confirm the commit_start idempotency receipt survived A's restart too.
+        let Some((state, receipt_json)) =
+            self.lookup_effect_receipt(peer_id, remote.commit_request_id)?
+        else {
+            return Err(ResourceError::Missing);
+        };
+        if state != "done" {
+            return Err(ResourceError::Rejected(Rejection::Conflict));
+        }
+        let receipt: CommitStartReceipt = serde_json::from_str(&receipt_json)?;
+        if receipt.uid != remote.assignment_uid
+            || receipt.attempt_uid != remote.attempt_uid
+            || receipt.fence != remote.fence
+        {
+            return Err(ResourceError::Rejected(Rejection::Conflict));
+        }
+        Ok(rec)
+    }
+
+    /// Destination B: list all preserved remote attempts owned by `origin` (survives both A and B
+    /// restarts so A can reconcile against B without launching duplicates).
+    pub fn remote_attempts_for_origin(&self, origin: &str) -> io::Result<Vec<RemoteAttempt>> {
+        let mut stmt = self
+            .conn
+            .prepare(
+                "SELECT attempt_uid,origin,assignment_uid,fence,commit_request_id,holder_uid,phase
+                 FROM remote_attempts WHERE origin=?1 ORDER BY fence ASC",
+            )
+            .map_err(db_err)?;
+        let rows = stmt
+            .query_map([origin], row_to_remote_attempt)
+            .map_err(db_err)?;
+        rows.collect::<Result<_, _>>().map_err(db_err)
     }
 
     /// Origin A: recover a previously committed effect receipt for the SAME actor and `request_id`

@@ -105,6 +105,44 @@ impl OriginClaimClient for MockOrigin<'_> {
             .map_err(|e| ClaimTransportError::Rejected(e.code().into()))?;
         Ok(found.map(|(_, json)| serde_json::from_str(&json).unwrap()))
     }
+
+    fn assignment_status(
+        &mut self,
+        assignment_uid: Uuid,
+    ) -> Result<(AssignmentPhase, u64), ClaimTransportError> {
+        let doc = self
+            .store_a
+            .resource(assignment_uid)
+            .map_err(|e| ClaimTransportError::Rejected(e.code().into()))?;
+        let phase = AssignmentPhase::parse(&doc.status.phase)
+            .ok_or_else(|| ClaimTransportError::Rejected("invalid_phase".into()))?;
+        Ok((phase, doc.resource_version))
+    }
+
+    fn ack_stop(
+        &mut self,
+        request_id: Uuid,
+        assignment_uid: Uuid,
+        expected_version: u64,
+        attempt_uid: Uuid,
+        fence: u64,
+    ) -> Result<StopAckReceipt, ClaimTransportError> {
+        self.store_a
+            .acknowledge_assignment_stop(
+                &self.requester,
+                request_id,
+                &self.authority_a,
+                crate::store::assignments::AckAssignmentStop {
+                    uid: assignment_uid,
+                    requester_peer: self.requester.clone(),
+                    expected_version,
+                    attempt_uid,
+                    fence,
+                    now_ms: self.origin_clock_ms,
+                },
+            )
+            .map_err(|e| ClaimTransportError::Rejected(e.code().into()))
+    }
 }
 
 fn setup_offer(store_a: &mut Store) -> ClaimCandidate {
