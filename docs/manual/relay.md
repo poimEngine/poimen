@@ -87,6 +87,13 @@ Reinicia el daemon. El mismo relay en todos los equipos es lo más sencillo: cad
 
 ## Si un equipo cambia de relay
 
-Cada miembro anuncia a los demás sus relays y direcciones al arrancar y cada minuto (mensaje `route`). Si un equipo pasa a otro relay y reinicia el daemon, sus pares lo encuentran en el nuevo relay a partir del siguiente anuncio, sin tocar su configuración. Solo se hace caso a los anuncios de los miembros de la red, con un máximo de 4 relays y 8 direcciones.
+Cada miembro anuncia a los demás sus relays y direcciones al arrancar y cada minuto (mensaje `route`). Solo se hace caso a los anuncios de los miembros de la red, con un máximo de 4 relays y 8 direcciones.
 
-Limitación: la sustitución del relay con un corte real entre dos relays está probada en la simulación del laboratorio (EXP-0005, unos 42 s de recuperación con dos relays). Con dos relays reales con TLS (`relay_ca`) y dos daemons de Poimen en una misma máquina se comprobó que un equipo que pasa de un relay a otro vuelve a verse `online`, pero ahí los equipos se hablan por ruta directa: el camino por relay y el corte real entre redes distintas siguen sin probarse.
+**Cámbialo en dos pasos**, no de golpe: primero añade el relay nuevo **sin quitar el viejo** (`relays = ["https://viejo", "https://nuevo"]`), reinicia el daemon y espera un minuto a que los demás reciban el anuncio; después quita el viejo. Si pasas directamente al relay nuevo, el equipo no sabe dónde están los demás, ellos no saben dónde está él y queda aislado hasta que vuelvas a un relay que ambos conozcan (issue #426).
+
+Probado en un clúster con dos relays reales con TLS (`relay_ca`), dos equipos que **solo** podían hablarse por el relay (una `NetworkPolicy` lo imponía) y `poimen` de `main`:
+
+- La red se formó, los equipos se vieron `online` con la vía `relay`, y `mesh ssh` funcionó por el relay: 16 MiB íntegros en cada sentido (unos 0,7 s cada uno, con el arranque de `ssh`) y un corte de 90 ms al quitar el permiso.
+- Con los dos relays anunciados, al parar el relay 1 el otro equipo volvió a recibir señales frescas por el relay 2 unos 44 s después (cerca de los 42 s de la simulación del laboratorio, EXP-0005), y `mesh ssh` funcionó con el relay 1 caído.
+- Quitar el relay viejo de golpe aisló al equipo (ver arriba).
+- Sin probar: NAT simétrico real. La prueba fue sin camino directo, no con equipos tras NATs distintos.
