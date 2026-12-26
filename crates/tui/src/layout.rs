@@ -72,6 +72,8 @@ pub struct RemoteView {
     /// Shown instead of the screen while connecting, and under it once the stream has ended.
     pub note: String,
     pub writable: bool,
+    /// Optional delegated assignment phase (`offered`, `claimed`, `committed`, `cancel_pending`, ...).
+    pub assignment_phase: Option<String>,
 }
 
 /// What one machine answered when asked which terminals it lets this one open.
@@ -1789,15 +1791,12 @@ fn render_remote_body(frame: &mut Frame<'_>, inner: Rect, state: &ViewState, asc
 /// The status line under a remote terminal: which machine, how it is reached, whether this
 /// side may type, and how to leave. ASCII only, so it reads the same everywhere.
 pub fn remote_status(state: &ViewState) -> String {
-    let r = &state.remote;
+    remote_status_for(&state.remote, &state.remote_tree)
+}
+
+pub fn remote_status_for(r: &RemoteView, tree: &RemoteTree) -> String {
     let found = (r.machine.len() >= 4)
-        .then(|| {
-            state
-                .remote_tree
-                .machines
-                .iter()
-                .find(|m| m.id.starts_with(&r.machine))
-        })
+        .then(|| tree.machines.iter().find(|m| m.id.starts_with(&r.machine)))
         .flatten();
     let name: String = found
         .map_or(r.machine.as_str(), |m| m.id.as_str())
@@ -1819,7 +1818,27 @@ pub fn remote_status(state: &ViewState) -> String {
     } else {
         "WATCH"
     };
-    format!(" @{name} | {route} | {mode} | Ctrl-\\ leaves")
+    match r.assignment_phase.as_deref() {
+        Some("cancel_pending") => {
+            let full = format!(" @{name} | {route} | {mode} | CANCEL_PENDING | Ctrl-\\ leaves");
+            if full.len() <= 80 {
+                full
+            } else {
+                let short_name: String = name.chars().take(8).collect();
+                format!(" @{short_name} | {mode} | CANCEL_PENDING | Ctrl-\\ leaves")
+            }
+        }
+        Some(phase) if !phase.is_empty() => {
+            let full = format!(" @{name} | {route} | {mode} | {phase} | Ctrl-\\ leaves");
+            if full.len() <= 80 {
+                full
+            } else {
+                let short_name: String = name.chars().take(8).collect();
+                format!(" @{short_name} | {mode} | {phase} | Ctrl-\\ leaves")
+            }
+        }
+        _ => format!(" @{name} | {route} | {mode} | Ctrl-\\ leaves"),
+    }
 }
 
 fn vt_style(fg: ScreenColor, bg: ScreenColor, flags: u8) -> Style {
@@ -2787,5 +2806,57 @@ fn short_state(s: &StateInfo) -> String {
         } => format!("sig:{sig}"),
         StateInfo::Terminated { .. } => "term".to_string(),
         StateInfo::Failed => "fail".to_string(),
+    }
+}
+
+#[cfg(test)]
+mod remote_intervention_tests {
+    use super::*;
+
+    fn sample_screen() -> ScreenSnapshot {
+        ScreenSnapshot {
+            seq: 1,
+            output_offset: 0,
+            rows: 24,
+            cols: 80,
+            cursor_row: 0,
+            cursor_col: 0,
+            cursor_visible: true,
+            alt_screen: false,
+            mouse_reporting: false,
+            mouse_sgr: false,
+            lines: vec![],
+        }
+    }
+
+    #[test]
+    fn remote_status_shows_fleet_watch_write_cancel_pending_within_80_ascii_cols() {
+        let mut tree = RemoteTree::default();
+        tree.machines.push(RemoteMachine {
+            id: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".into(),
+            via: Some("direct".into()),
+            rtt_ms: Some(14),
+            listing: RemoteListing::Loading,
+        });
+        let mut remote = RemoteView {
+            title: "remote".into(),
+            machine: "aaaa".into(),
+            screen: Some(sample_screen()),
+            note: String::new(),
+            writable: false,
+            assignment_phase: None,
+        };
+        let watch = remote_status_for(&remote, &tree);
+        assert!(watch.is_ascii() && watch.len() <= 80, "{watch:?}");
+        assert!(watch.contains("WATCH"), "{watch:?}");
+        assert!(watch.contains("Ctrl-\\ leaves"), "{watch:?}");
+
+        remote.writable = true;
+        remote.assignment_phase = Some("cancel_pending".into());
+        let cancel = remote_status_for(&remote, &tree);
+        assert!(cancel.is_ascii() && cancel.len() <= 80, "{cancel:?}");
+        assert!(cancel.contains("WRITE"), "{cancel:?}");
+        assert!(cancel.contains("CANCEL_PENDING"), "{cancel:?}");
+        assert!(cancel.contains("Ctrl-\\ leaves"), "{cancel:?}");
     }
 }
