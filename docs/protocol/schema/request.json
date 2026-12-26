@@ -1084,6 +1084,68 @@
         },
         {
           "additionalProperties": false,
+          "description": "Fetch the authorized artifact manifest for a delegated attempt (P17, A27).",
+          "properties": {
+            "artifact_uid": {
+              "format": "uuid",
+              "type": "string"
+            },
+            "method": {
+              "const": "artifact_manifest",
+              "type": "string"
+            },
+            "workspace": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "method",
+            "workspace",
+            "artifact_uid"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "description": "Pull one resumable chunk (at most `ARTIFACT_CHUNK_BYTES`) of an authorized artifact file.",
+          "properties": {
+            "artifact_uid": {
+              "format": "uuid",
+              "type": "string"
+            },
+            "max_bytes": {
+              "format": "uint32",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "method": {
+              "const": "artifact_chunk",
+              "type": "string"
+            },
+            "offset": {
+              "format": "uint64",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "path": {
+              "type": "string"
+            },
+            "workspace": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "method",
+            "workspace",
+            "artifact_uid",
+            "path",
+            "offset",
+            "max_bytes"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
           "description": "Show what a pull request from this branch would publish. Sends nothing.",
           "properties": {
             "base": {

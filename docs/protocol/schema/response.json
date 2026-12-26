@@ -1,5 +1,147 @@
 {
   "$defs": {
+    "ArtifactChunk": {
+      "additionalProperties": false,
+      "properties": {
+        "artifact_uid": {
+          "format": "uuid",
+          "type": "string"
+        },
+        "data": {
+          "description": "Standard base64-encoded binary slice (at most [`ARTIFACT_CHUNK_BYTES`] decoded bytes).",
+          "type": "string"
+        },
+        "eof": {
+          "type": "boolean"
+        },
+        "next_offset": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "offset": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "path": {
+          "type": "string"
+        },
+        "total_size": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "artifact_uid",
+        "path",
+        "offset",
+        "total_size",
+        "data",
+        "eof"
+      ],
+      "type": "object"
+    },
+    "ArtifactEntry": {
+      "additionalProperties": false,
+      "properties": {
+        "path": {
+          "description": "Relative UTF-8 path inside the attempt root (never absolute, no `..`, no symlinks).",
+          "type": "string"
+        },
+        "sha256": {
+          "description": "Lowercase hex SHA-256 of the file's bytes.",
+          "type": "string"
+        },
+        "size": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "path",
+        "size",
+        "sha256"
+      ],
+      "type": "object"
+    },
+    "ArtifactKind": {
+      "enum": [
+        "input",
+        "output"
+      ],
+      "type": "string"
+    },
+    "ArtifactManifest": {
+      "additionalProperties": false,
+      "properties": {
+        "artifact_uid": {
+          "format": "uuid",
+          "type": "string"
+        },
+        "attempt_uid": {
+          "format": "uuid",
+          "type": "string"
+        },
+        "entries": {
+          "items": {
+            "$ref": "#/$defs/ArtifactEntry"
+          },
+          "type": "array"
+        },
+        "expires_at": {
+          "description": "Expiration timestamp in UTC milliseconds.",
+          "format": "int64",
+          "type": "integer"
+        },
+        "input_revision": {
+          "type": "string"
+        },
+        "kind": {
+          "$ref": "#/$defs/ArtifactKind"
+        },
+        "producer": {
+          "type": "string"
+        },
+        "run_uid": {
+          "format": "uuid",
+          "type": "string"
+        },
+        "sha256": {
+          "description": "Lowercase hex SHA-256 over the canonical sorted entry list (`path`, `size`, `sha256`).",
+          "type": "string"
+        },
+        "size": {
+          "description": "Sum of `entries[i].size`.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "target": {
+          "description": "Destination machine authorized to pull these entries.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "artifact_uid",
+        "producer",
+        "run_uid",
+        "attempt_uid",
+        "input_revision",
+        "size",
+        "sha256",
+        "kind",
+        "target",
+        "expires_at",
+        "entries"
+      ],
+      "type": "object"
+    },
     "Ask": {
       "description": "What the agent wants to know before it goes on.",
       "oneOf": [
@@ -1378,6 +1520,38 @@
           "required": [
             "type",
             "saved"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "manifest": {
+              "$ref": "#/$defs/ArtifactManifest"
+            },
+            "type": {
+              "const": "artifact_manifest",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "manifest"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "chunk": {
+              "$ref": "#/$defs/ArtifactChunk"
+            },
+            "type": {
+              "const": "artifact_chunk",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "chunk"
           ],
           "type": "object"
         },

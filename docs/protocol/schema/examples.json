@@ -65,6 +65,109 @@
       }
     }
   },
+  "artifact_chunk": {
+    "invalid_request": {
+      "deadline_ms": 800000,
+      "id": 31,
+      "operation": {
+        "artifact_uid": "01990402-0000-7000-8000-00000000003c",
+        "max_bytes": 32768,
+        "method": "artifact_chunk",
+        "offset": 0,
+        "path": "samples/a.csv",
+        "principal": "untrusted",
+        "workspace": "w1"
+      }
+    },
+    "rejection": {
+      "id": 31,
+      "result": {
+        "code": "invalid_request",
+        "message": "invalid_request",
+        "type": "error"
+      }
+    },
+    "request": {
+      "deadline_ms": 800000,
+      "id": 31,
+      "operation": {
+        "artifact_uid": "01990402-0000-7000-8000-00000000003c",
+        "max_bytes": 32768,
+        "method": "artifact_chunk",
+        "offset": 0,
+        "path": "samples/a.csv",
+        "workspace": "w1"
+      }
+    },
+    "response": {
+      "id": 31,
+      "result": {
+        "chunk": {
+          "artifact_uid": "01990402-0000-7000-8000-00000000003c",
+          "data": "dCxtcwoxLDEwLjUK",
+          "eof": true,
+          "offset": 0,
+          "path": "samples/a.csv",
+          "total_size": 12
+        },
+        "type": "artifact_chunk"
+      }
+    }
+  },
+  "artifact_manifest": {
+    "invalid_request": {
+      "deadline_ms": 800000,
+      "id": 30,
+      "operation": {
+        "artifact_uid": "01990402-0000-7000-8000-00000000003c",
+        "method": "artifact_manifest",
+        "principal": "untrusted",
+        "workspace": "w1"
+      }
+    },
+    "rejection": {
+      "id": 30,
+      "result": {
+        "code": "invalid_request",
+        "message": "invalid_request",
+        "type": "error"
+      }
+    },
+    "request": {
+      "deadline_ms": 800000,
+      "id": 30,
+      "operation": {
+        "artifact_uid": "01990402-0000-7000-8000-00000000003c",
+        "method": "artifact_manifest",
+        "workspace": "w1"
+      }
+    },
+    "response": {
+      "id": 30,
+      "result": {
+        "manifest": {
+          "artifact_uid": "01990402-0000-7000-8000-00000000003c",
+          "attempt_uid": "01990402-0000-7000-8000-00000000003d",
+          "entries": [
+            {
+              "path": "samples/a.csv",
+              "sha256": "1212121212121212121212121212121212121212121212121212121212121212",
+              "size": 12
+            }
+          ],
+          "expires_at": 1800000600000,
+          "input_revision": "rev-1",
+          "kind": "input",
+          "producer": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "run_uid": "01990402-0000-7000-8000-000000000003",
+          "sha256": "efefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefef",
+          "size": 12,
+          "target": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+        },
+        "type": "artifact_manifest"
+      }
+    }
+  },
   "cancel": {
     "invalid_request": {
       "deadline_ms": 800000,
@@ -1211,7 +1314,7 @@
   "pull_links": {
     "invalid_request": {
       "deadline_ms": 800000,
-      "id": 32,
+      "id": 34,
       "operation": {
         "add": "https://github.com/acme/tool/issues/12",
         "method": "pull_links",
@@ -1221,7 +1324,7 @@
       }
     },
     "rejection": {
-      "id": 32,
+      "id": 34,
       "result": {
         "code": "invalid_request",
         "message": "invalid_request",
@@ -1230,7 +1333,7 @@
     },
     "request": {
       "deadline_ms": 800000,
-      "id": 32,
+      "id": 34,
       "operation": {
         "add": "https://github.com/acme/tool/issues/12",
         "method": "pull_links",
@@ -1239,7 +1342,7 @@
       }
     },
     "response": {
-      "id": 32,
+      "id": 34,
       "result": {
         "links": [
           {
@@ -1259,7 +1362,7 @@
   "pull_prepare": {
     "invalid_request": {
       "deadline_ms": 800000,
-      "id": 30,
+      "id": 32,
       "operation": {
         "base": "main",
         "env": {
@@ -1272,7 +1375,7 @@
       }
     },
     "rejection": {
-      "id": 30,
+      "id": 32,
       "result": {
         "code": "invalid_request",
         "message": "invalid_request",
@@ -1281,7 +1384,7 @@
     },
     "request": {
       "deadline_ms": 800000,
-      "id": 30,
+      "id": 32,
       "operation": {
         "base": "main",
         "env": {
@@ -1293,7 +1396,7 @@
       }
     },
     "response": {
-      "id": 30,
+      "id": 32,
       "result": {
         "draft": {
           "base": "main",
@@ -1333,7 +1436,7 @@
   "pull_propose": {
     "invalid_request": {
       "deadline_ms": 800000,
-      "id": 31,
+      "id": 33,
       "operation": {
         "description": "It lost the last line.",
         "method": "pull_propose",
@@ -1344,7 +1447,7 @@
       }
     },
     "rejection": {
-      "id": 31,
+      "id": 33,
       "result": {
         "code": "invalid_request",
         "message": "invalid_request",
@@ -1353,7 +1456,7 @@
     },
     "request": {
       "deadline_ms": 800000,
-      "id": 31,
+      "id": 33,
       "operation": {
         "description": "It lost the last line.",
         "method": "pull_propose",
@@ -1363,7 +1466,7 @@
       }
     },
     "response": {
-      "id": 31,
+      "id": 33,
       "result": {
         "type": "pull_proposed",
         "worktree": "01990402-0000-7000-8000-00000000000f"
@@ -1373,7 +1476,7 @@
   "pull_publish": {
     "invalid_request": {
       "deadline_ms": 800000,
-      "id": 33,
+      "id": 35,
       "operation": {
         "base": "main",
         "description": "It lost the last line.",
@@ -1392,7 +1495,7 @@
       }
     },
     "rejection": {
-      "id": 33,
+      "id": 35,
       "result": {
         "code": "invalid_request",
         "message": "invalid_request",
@@ -1401,7 +1504,7 @@
     },
     "request": {
       "deadline_ms": 800000,
-      "id": 33,
+      "id": 35,
       "operation": {
         "base": "main",
         "description": "It lost the last line.",
@@ -1419,7 +1522,7 @@
       }
     },
     "response": {
-      "id": 33,
+      "id": 35,
       "result": {
         "publication": {
           "created": false,
@@ -1433,7 +1536,7 @@
   "pull_publish_cancel": {
     "invalid_request": {
       "deadline_ms": 800000,
-      "id": 35,
+      "id": 37,
       "operation": {
         "method": "pull_publish_cancel",
         "principal": "untrusted",
@@ -1442,7 +1545,7 @@
       }
     },
     "rejection": {
-      "id": 35,
+      "id": 37,
       "result": {
         "code": "invalid_request",
         "message": "invalid_request",
@@ -1451,7 +1554,7 @@
     },
     "request": {
       "deadline_ms": 800000,
-      "id": 35,
+      "id": 37,
       "operation": {
         "method": "pull_publish_cancel",
         "request_id": "01990402-0000-7000-8000-000000000013",
@@ -1459,7 +1562,7 @@
       }
     },
     "response": {
-      "id": 35,
+      "id": 37,
       "result": {
         "publication": {
           "created": false,
@@ -1473,7 +1576,7 @@
   "pull_publish_status": {
     "invalid_request": {
       "deadline_ms": 800000,
-      "id": 34,
+      "id": 36,
       "operation": {
         "method": "pull_publish_status",
         "principal": "untrusted",
@@ -1483,7 +1586,7 @@
       }
     },
     "rejection": {
-      "id": 34,
+      "id": 36,
       "result": {
         "code": "invalid_request",
         "message": "invalid_request",
@@ -1492,7 +1595,7 @@
     },
     "request": {
       "deadline_ms": 800000,
-      "id": 34,
+      "id": 36,
       "operation": {
         "method": "pull_publish_status",
         "request_id": "01990402-0000-7000-8000-000000000013",
@@ -1501,7 +1604,7 @@
       }
     },
     "response": {
-      "id": 34,
+      "id": 36,
       "result": {
         "publication": {
           "created": true,
@@ -1561,7 +1664,7 @@
   "thread_access": {
     "invalid_request": {
       "deadline_ms": 800000,
-      "id": 37,
+      "id": 39,
       "operation": {
         "method": "thread_access",
         "principal": "untrusted",
@@ -1569,7 +1672,7 @@
       }
     },
     "rejection": {
-      "id": 37,
+      "id": 39,
       "result": {
         "code": "invalid_request",
         "message": "invalid_request",
@@ -1578,14 +1681,14 @@
     },
     "request": {
       "deadline_ms": 800000,
-      "id": 37,
+      "id": 39,
       "operation": {
         "method": "thread_access",
         "thread": "01990402-0000-7000-8000-000000000014"
       }
     },
     "response": {
-      "id": 37,
+      "id": 39,
       "result": {
         "access": {
           "applies": "next_turn",
@@ -1610,7 +1713,7 @@
   "thread_answer": {
     "invalid_request": {
       "deadline_ms": 800000,
-      "id": 53,
+      "id": 55,
       "operation": {
         "answer": {
           "id": "allow",
@@ -1624,7 +1727,7 @@
       }
     },
     "rejection": {
-      "id": 53,
+      "id": 55,
       "result": {
         "code": "invalid_request",
         "message": "invalid_request",
@@ -1633,7 +1736,7 @@
     },
     "request": {
       "deadline_ms": 800000,
-      "id": 53,
+      "id": 55,
       "operation": {
         "answer": {
           "id": "allow",
@@ -1646,7 +1749,7 @@
       }
     },
     "response": {
-      "id": 53,
+      "id": 55,
       "result": {
         "request": {
           "ask": {
@@ -1689,7 +1792,7 @@
   "thread_close": {
     "invalid_request": {
       "deadline_ms": 800000,
-      "id": 54,
+      "id": 56,
       "operation": {
         "method": "thread_close",
         "principal": "untrusted",
@@ -1697,7 +1800,7 @@
       }
     },
     "rejection": {
-      "id": 54,
+      "id": 56,
       "result": {
         "code": "invalid_request",
         "message": "invalid_request",
@@ -1706,14 +1809,14 @@
     },
     "request": {
       "deadline_ms": 800000,
-      "id": 54,
+      "id": 56,
       "operation": {
         "method": "thread_close",
         "thread": "01990402-0000-7000-8000-000000000014"
       }
     },
     "response": {
-      "id": 54,
+      "id": 56,
       "result": {
         "thread": {
           "agent": true,
@@ -1741,7 +1844,7 @@
   "thread_create": {
     "invalid_request": {
       "deadline_ms": 800000,
-      "id": 36,
+      "id": 38,
       "operation": {
         "cwd": "L3dvcmsvcHJvamVjdA==",
         "method": "thread_create",
@@ -1754,7 +1857,7 @@
       }
     },
     "rejection": {
-      "id": 36,
+      "id": 38,
       "result": {
         "code": "invalid_request",
         "message": "invalid_request",
@@ -1763,7 +1866,7 @@
     },
     "request": {
       "deadline_ms": 800000,
-      "id": 36,
+      "id": 38,
       "operation": {
         "cwd": "L3dvcmsvcHJvamVjdA==",
         "method": "thread_create",
@@ -1775,7 +1878,7 @@
       }
     },
     "response": {
-      "id": 36,
+      "id": 38,
       "result": {
         "thread": {
           "agent": true,
@@ -1803,7 +1906,7 @@
   "thread_delete": {
     "invalid_request": {
       "deadline_ms": 800000,
-      "id": 43,
+      "id": 45,
       "operation": {
         "method": "thread_delete",
         "principal": "untrusted",
@@ -1811,7 +1914,7 @@
       }
     },
     "rejection": {
-      "id": 43,
+      "id": 45,
       "result": {
         "code": "invalid_request",
         "message": "invalid_request",
@@ -1820,14 +1923,14 @@
     },
     "request": {
       "deadline_ms": 800000,
-      "id": 43,
+      "id": 45,
       "operation": {
         "method": "thread_delete",
         "thread": "01990402-0000-7000-8000-000000000014"
       }
     },
     "response": {
-      "id": 43,
+      "id": 45,
       "result": {
         "thread": "01990402-0000-7000-8000-000000000014",
         "type": "thread_deleted"
@@ -1837,7 +1940,7 @@
   "thread_get": {
     "invalid_request": {
       "deadline_ms": 800000,
-      "id": 39,
+      "id": 41,
       "operation": {
         "method": "thread_get",
         "principal": "untrusted",
@@ -1845,7 +1948,7 @@
       }
     },
     "rejection": {
-      "id": 39,
+      "id": 41,
       "result": {
         "code": "invalid_request",
         "message": "invalid_request",
@@ -1854,14 +1957,14 @@
     },
     "request": {
       "deadline_ms": 800000,
-      "id": 39,
+      "id": 41,
       "operation": {
         "method": "thread_get",
         "thread": "01990402-0000-7000-8000-000000000014"
       }
     },
     "response": {
-      "id": 39,
+      "id": 41,
       "result": {
         "thread": {
           "agent": true,
@@ -1889,7 +1992,7 @@
   "thread_interrupt": {
     "invalid_request": {
       "deadline_ms": 800000,
-      "id": 50,
+      "id": 52,
       "operation": {
         "method": "thread_interrupt",
         "principal": "untrusted",
@@ -1898,7 +2001,7 @@
       }
     },
     "rejection": {
-      "id": 50,
+      "id": 52,
       "result": {
         "code": "invalid_request",
         "message": "invalid_request",
@@ -1907,7 +2010,7 @@
     },
     "request": {
       "deadline_ms": 800000,
-      "id": 50,
+      "id": 52,
       "operation": {
         "method": "thread_interrupt",
         "thread": "01990402-0000-7000-8000-000000000014",
@@ -1915,7 +2018,7 @@
       }
     },
     "response": {
-      "id": 50,
+      "id": 52,
       "result": {
         "message": {
           "ahead": 0,
@@ -1931,7 +2034,7 @@
   "thread_list": {
     "invalid_request": {
       "deadline_ms": 800000,
-      "id": 40,
+      "id": 42,
       "operation": {
         "method": "thread_list",
         "principal": "untrusted",
@@ -1939,7 +2042,7 @@
       }
     },
     "rejection": {
-      "id": 40,
+      "id": 42,
       "result": {
         "code": "invalid_request",
         "message": "invalid_request",
@@ -1948,14 +2051,14 @@
     },
     "request": {
       "deadline_ms": 800000,
-      "id": 40,
+      "id": 42,
       "operation": {
         "method": "thread_list",
         "workspace": "w1"
       }
     },
     "response": {
-      "id": 40,
+      "id": 42,
       "result": {
         "page": {
           "storage": {
@@ -1992,7 +2095,7 @@
   "thread_message_edit": {
     "invalid_request": {
       "deadline_ms": 800000,
-      "id": 46,
+      "id": 48,
       "operation": {
         "message": "01990402-0000-7000-8000-000000000016",
         "method": "thread_message_edit",
@@ -2003,7 +2106,7 @@
       }
     },
     "rejection": {
-      "id": 46,
+      "id": 48,
       "result": {
         "code": "invalid_request",
         "message": "invalid_request",
@@ -2012,7 +2115,7 @@
     },
     "request": {
       "deadline_ms": 800000,
-      "id": 46,
+      "id": 48,
       "operation": {
         "message": "01990402-0000-7000-8000-000000000016",
         "method": "thread_message_edit",
@@ -2022,7 +2125,7 @@
       }
     },
     "response": {
-      "id": 46,
+      "id": 48,
       "result": {
         "message": {
           "ahead": 1,
@@ -2038,7 +2141,7 @@
   "thread_message_remove": {
     "invalid_request": {
       "deadline_ms": 800000,
-      "id": 47,
+      "id": 49,
       "operation": {
         "message": "01990402-0000-7000-8000-000000000016",
         "method": "thread_message_remove",
@@ -2047,7 +2150,7 @@
       }
     },
     "rejection": {
-      "id": 47,
+      "id": 49,
       "result": {
         "code": "invalid_request",
         "message": "invalid_request",
@@ -2056,7 +2159,7 @@
     },
     "request": {
       "deadline_ms": 800000,
-      "id": 47,
+      "id": 49,
       "operation": {
         "message": "01990402-0000-7000-8000-000000000016",
         "method": "thread_message_remove",
@@ -2064,7 +2167,7 @@
       }
     },
     "response": {
-      "id": 47,
+      "id": 49,
       "result": {
         "message": {
           "ahead": 0,
@@ -2080,7 +2183,7 @@
   "thread_queue": {
     "invalid_request": {
       "deadline_ms": 800000,
-      "id": 45,
+      "id": 47,
       "operation": {
         "after": 0,
         "method": "thread_queue",
@@ -2091,7 +2194,7 @@
       }
     },
     "rejection": {
-      "id": 45,
+      "id": 47,
       "result": {
         "code": "invalid_request",
         "message": "invalid_request",
@@ -2100,7 +2203,7 @@
     },
     "request": {
       "deadline_ms": 800000,
-      "id": 45,
+      "id": 47,
       "operation": {
         "after": 0,
         "method": "thread_queue",
@@ -2110,7 +2213,7 @@
       }
     },
     "response": {
-      "id": 45,
+      "id": 47,
       "result": {
         "queue": {
           "messages": [
@@ -2132,7 +2235,7 @@
   "thread_queue_clear": {
     "invalid_request": {
       "deadline_ms": 800000,
-      "id": 48,
+      "id": 50,
       "operation": {
         "method": "thread_queue_clear",
         "principal": "untrusted",
@@ -2141,7 +2244,7 @@
       }
     },
     "rejection": {
-      "id": 48,
+      "id": 50,
       "result": {
         "code": "invalid_request",
         "message": "invalid_request",
@@ -2150,7 +2253,7 @@
     },
     "request": {
       "deadline_ms": 800000,
-      "id": 48,
+      "id": 50,
       "operation": {
         "method": "thread_queue_clear",
         "thread": "01990402-0000-7000-8000-000000000014",
@@ -2158,7 +2261,7 @@
       }
     },
     "response": {
-      "id": 48,
+      "id": 50,
       "result": {
         "queue": {
           "messages": [],
@@ -2173,7 +2276,7 @@
   "thread_queue_resume": {
     "invalid_request": {
       "deadline_ms": 800000,
-      "id": 49,
+      "id": 51,
       "operation": {
         "method": "thread_queue_resume",
         "principal": "untrusted",
@@ -2182,7 +2285,7 @@
       }
     },
     "rejection": {
-      "id": 49,
+      "id": 51,
       "result": {
         "code": "invalid_request",
         "message": "invalid_request",
@@ -2191,7 +2294,7 @@
     },
     "request": {
       "deadline_ms": 800000,
-      "id": 49,
+      "id": 51,
       "operation": {
         "method": "thread_queue_resume",
         "thread": "01990402-0000-7000-8000-000000000014",
@@ -2199,7 +2302,7 @@
       }
     },
     "response": {
-      "id": 49,
+      "id": 51,
       "result": {
         "queue": {
           "messages": [],
@@ -2214,7 +2317,7 @@
   "thread_read": {
     "invalid_request": {
       "deadline_ms": 800000,
-      "id": 41,
+      "id": 43,
       "operation": {
         "after": 0,
         "method": "thread_read",
@@ -2224,7 +2327,7 @@
       }
     },
     "rejection": {
-      "id": 41,
+      "id": 43,
       "result": {
         "code": "invalid_request",
         "message": "invalid_request",
@@ -2233,7 +2336,7 @@
     },
     "request": {
       "deadline_ms": 800000,
-      "id": 41,
+      "id": 43,
       "operation": {
         "after": 0,
         "method": "thread_read",
@@ -2242,7 +2345,7 @@
       }
     },
     "response": {
-      "id": 41,
+      "id": 43,
       "result": {
         "page": {
           "events": [
@@ -2336,7 +2439,7 @@
   "thread_rename": {
     "invalid_request": {
       "deadline_ms": 800000,
-      "id": 42,
+      "id": 44,
       "operation": {
         "method": "thread_rename",
         "principal": "untrusted",
@@ -2345,7 +2448,7 @@
       }
     },
     "rejection": {
-      "id": 42,
+      "id": 44,
       "result": {
         "code": "invalid_request",
         "message": "invalid_request",
@@ -2354,7 +2457,7 @@
     },
     "request": {
       "deadline_ms": 800000,
-      "id": 42,
+      "id": 44,
       "operation": {
         "method": "thread_rename",
         "thread": "01990402-0000-7000-8000-000000000014",
@@ -2362,7 +2465,7 @@
       }
     },
     "response": {
-      "id": 42,
+      "id": 44,
       "result": {
         "thread": {
           "agent": true,
@@ -2390,7 +2493,7 @@
   "thread_requests": {
     "invalid_request": {
       "deadline_ms": 800000,
-      "id": 52,
+      "id": 54,
       "operation": {
         "after": 0,
         "method": "thread_requests",
@@ -2400,7 +2503,7 @@
       }
     },
     "rejection": {
-      "id": 52,
+      "id": 54,
       "result": {
         "code": "invalid_request",
         "message": "invalid_request",
@@ -2409,7 +2512,7 @@
     },
     "request": {
       "deadline_ms": 800000,
-      "id": 52,
+      "id": 54,
       "operation": {
         "after": 0,
         "method": "thread_requests",
@@ -2418,7 +2521,7 @@
       }
     },
     "response": {
-      "id": 52,
+      "id": 54,
       "result": {
         "page": {
           "requests": [
@@ -2489,7 +2592,7 @@
   "thread_send": {
     "invalid_request": {
       "deadline_ms": 800000,
-      "id": 44,
+      "id": 46,
       "operation": {
         "method": "thread_send",
         "principal": "untrusted",
@@ -2500,7 +2603,7 @@
       }
     },
     "rejection": {
-      "id": 44,
+      "id": 46,
       "result": {
         "code": "invalid_request",
         "message": "invalid_request",
@@ -2509,7 +2612,7 @@
     },
     "request": {
       "deadline_ms": 800000,
-      "id": 44,
+      "id": 46,
       "operation": {
         "method": "thread_send",
         "request_id": "01990402-0000-7000-8000-000000000016",
@@ -2519,7 +2622,7 @@
       }
     },
     "response": {
-      "id": 44,
+      "id": 46,
       "result": {
         "message": {
           "ahead": 1,
@@ -2535,7 +2638,7 @@
   "thread_set_mode": {
     "invalid_request": {
       "deadline_ms": 800000,
-      "id": 38,
+      "id": 40,
       "operation": {
         "method": "thread_set_mode",
         "mode": "deny",
@@ -2544,7 +2647,7 @@
       }
     },
     "rejection": {
-      "id": 38,
+      "id": 40,
       "result": {
         "code": "invalid_request",
         "message": "invalid_request",
@@ -2553,7 +2656,7 @@
     },
     "request": {
       "deadline_ms": 800000,
-      "id": 38,
+      "id": 40,
       "operation": {
         "method": "thread_set_mode",
         "mode": "deny",
@@ -2561,7 +2664,7 @@
       }
     },
     "response": {
-      "id": 38,
+      "id": 40,
       "result": {
         "access": {
           "applies": "next_turn",
@@ -2586,7 +2689,7 @@
   "thread_steer": {
     "invalid_request": {
       "deadline_ms": 800000,
-      "id": 51,
+      "id": 53,
       "operation": {
         "method": "thread_steer",
         "principal": "untrusted",
@@ -2597,7 +2700,7 @@
       }
     },
     "rejection": {
-      "id": 51,
+      "id": 53,
       "result": {
         "code": "invalid_request",
         "message": "invalid_request",
@@ -2606,7 +2709,7 @@
     },
     "request": {
       "deadline_ms": 800000,
-      "id": 51,
+      "id": 53,
       "operation": {
         "method": "thread_steer",
         "request_id": "01990402-0000-7000-8000-000000000016",
@@ -2616,7 +2719,7 @@
       }
     },
     "response": {
-      "id": 51,
+      "id": 53,
       "result": {
         "message": {
           "ahead": 0,
