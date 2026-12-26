@@ -73,6 +73,38 @@ relay_ca = "/home/tu-usuario/relay-ca.pem"   # ruta absoluta; solo en el archivo
 - Quien tenga la clave de esa CA podría hacerse pasar por tu relay. Eso no le da acceso al contenido (va cifrado de extremo a extremo entre los equipos), pero sí a los metadatos que ve cualquier relay. Guarda la clave de la CA fuera de los equipos, o usa el propio certificado del servidor como `relay_ca`.
 - Sin `relay_ca` el cliente rechaza el certificado (en el relay se ve `UnknownCA`).
 
+## Sin IP pública: un túnel de Cloudflare
+
+`poimen mesh tunnel` arranca un relay en tu propio equipo y lo publica en una dirección `https://` temporal de Cloudflare. No necesitas servidor, dominio, cuenta ni puertos abiertos.
+
+Instala una vez, solo en el equipo que hará de relay (A):
+
+```bash
+cargo install iroh-relay --version =1.7.0 --features server
+# y cloudflared: https://developers.cloudflare.com/tunnel/downloads/
+```
+
+**Conectar B por primera vez**
+
+```bash
+poimen mesh id                          # en B: copia su id
+poimen mesh tunnel --allow <id-de-B>    # en A: déjalo abierto; muestra la dirección cuando ya existe (puede tardar más de un minuto)
+poimen mesh enable --relay <dirección>  # en A (otro terminal) y en B; reinicia el daemon en los dos
+poimen mesh create casa                 # en A, si aún no tienes red
+poimen mesh invite <id-de-B>            # en A
+poimen mesh join poimen-invite-1:...    # en B
+poimen mesh terminals <id-de-B> w1 write  # en A: deja a B usar los terminales de w1
+```
+
+En la TUI de B, abre el terminal desde la sidebar o con `Ctrl+\` y `:remote <id-de-A> s1 write`.
+
+- **Quién entra:** este equipo, los miembros de tu red y los que añadas con `--allow`. El relay rechaza a los demás aunque conozcan la dirección. La lista se fija al arrancar: para añadir otro equipo, vuelve a ejecutarlo.
+- **La dirección es temporal:** cambia cada vez que ejecutas el comando y hay que repetir `mesh enable --relay` en cada equipo. `mesh enable --relay` sustituye los relays que hubiera; si ya usas uno, pásalo también con otro `--relay`. Cloudflare ofrece estos túneles para pruebas, sin garantía de servicio.
+- **Al cerrar:** Ctrl-C o cerrar el terminal detiene el relay y el túnel. Si uno de los dos falla, se cierra el otro y verás por qué. En macOS, un `kill -9` a `poimen` los deja abiertos.
+- **Qué ve Cloudflare:** direcciones, ids, horarios y volumen. El contenido va cifrado entre los equipos.
+- **Velocidad:** cada tecla cruza el túnel dos veces, así que es más lento que una conexión directa. El túnel no lleva UDP, y por eso los equipos encontrarán menos rutas directas.
+- Usa la configuración limpia de `cloudflared`: no lee ni cambia la tuya.
+
 ## Usarlo desde Poimen
 
 En el archivo de usuario de **cada** equipo:

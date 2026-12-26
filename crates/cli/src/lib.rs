@@ -11,6 +11,7 @@ mod pr;
 pub mod roles_cli;
 mod ssh;
 mod thread;
+mod tunnel;
 mod validation;
 mod work;
 
@@ -83,6 +84,7 @@ COMMANDS:
   mesh fleet [--json]          Show the other machines of the network: state, route, latency and load
   mesh enable [--relay URL]... [--port PORT] [--bind IP] [--advertise IP:PORT]... | disable   Switch the network link on or off in your configuration
   mesh relay --host HOST [--contact EMAIL]   Print the configuration of a relay for your own machines
+  mesh tunnel [--allow ID]...  Run a relay for your machines behind a temporary Cloudflare address
   mesh doctor                  Say why two machines do not connect, step by step
   mesh grant PEER WORKSPACE [--kind KIND]...  Let a remote machine observe a workspace (all kinds by default)
   mesh quota PEER MIB SESSIONS | PEER off     Offer or withdraw remote execution capacity for a peer (zero by default)
@@ -1157,13 +1159,12 @@ fn mesh_config() -> Option<poimen_config::Mesh> {
     cfg.enabled.then_some(cfg)
 }
 
-const MESH_USAGE: &str = "usage: poimen mesh id | grant PEER WORKSPACE [--kind KIND]... | terminals PEER WORKSPACE observe|write|off | ssh PEER on|off | ssh PEER [USER] [SSH_ARGS]... | quota PEER MIB SESSIONS | quota PEER off | terminal PEER SESSION [--write] | sessions PEER | revoke PEER [WORKSPACE] | grants [PEER] | create NETWORK | invite MEMBER | join INVITATION [--wait SECS] | remove MEMBER | members | fleet [--json] | enable [--relay URL]... [--port PORT] [--bind IP] [--advertise IP:PORT]... | disable | relay --host HOST [--contact EMAIL] | doctor | pair | pending | approve CODE|ID | deny CODE|ID";
+const MESH_USAGE: &str = "usage: poimen mesh id | grant PEER WORKSPACE [--kind KIND]... | terminals PEER WORKSPACE observe|write|off | ssh PEER on|off | ssh PEER [USER] [SSH_ARGS]... | quota PEER MIB SESSIONS | quota PEER off | terminal PEER SESSION [--write] | sessions PEER | revoke PEER [WORKSPACE] | grants [PEER] | create NETWORK | invite MEMBER | join INVITATION [--wait SECS] | remove MEMBER | members | fleet [--json] | enable [--relay URL]... [--port PORT] [--bind IP] [--advertise IP:PORT]... | disable | relay --host HOST [--contact EMAIL] | tunnel [--allow ID]... | doctor | pair | pending | approve CODE|ID | deny CODE|ID";
 
 fn run_mesh(runtime_dir: &Path, args: &[String]) -> Result<(), String> {
     match args.first().map(String::as_str) {
         Some("id") if args.len() == 1 => {
-            let key = poimen_daemon::default_key_path().map_err(|e| e.to_string())?;
-            print!("{}", helper(&["id", "--key", &key.display().to_string()])?);
+            print!("{}", machine_id()?);
             Ok(())
         }
         Some("sessions") => match args {
@@ -1194,6 +1195,17 @@ fn run_mesh(runtime_dir: &Path, args: &[String]) -> Result<(), String> {
         Some("fleet") => mesh_fleet(runtime_dir, args),
         Some("enable" | "disable") => mesh_switch(args),
         Some("relay") => mesh_relay(runtime_dir, args),
+        Some("tunnel") => {
+            let mut allow = Vec::new();
+            let mut rest = args[1..].iter();
+            while let Some(flag) = rest.next() {
+                match (flag.as_str(), rest.next()) {
+                    ("--allow", Some(id)) => allow.push(id.clone()),
+                    _ => return Err(MESH_USAGE.to_string()),
+                }
+            }
+            tunnel::run(runtime_dir, machine_id()?.trim().to_owned(), allow)
+        }
         Some("doctor") if args.len() == 1 => mesh_doctor(runtime_dir),
         Some("pair" | "approve" | "deny") => mesh_network(runtime_dir, args),
         Some("pending") if args.len() == 1 => mesh_pending(runtime_dir),
@@ -1383,6 +1395,11 @@ fn announce_pairing_code(invitation: &str) -> bool {
 }
 
 /// Run the network helper for a one-shot answer (`id`, `code`) and return what it printed.
+fn machine_id() -> Result<String, String> {
+    let key = poimen_daemon::default_key_path().map_err(|e| e.to_string())?;
+    helper(&["id", "--key", &key.display().to_string()])
+}
+
 fn helper(args: &[&str]) -> Result<String, String> {
     let program = poimen_daemon::find_helper().ok_or_else(|| {
         "the network helper poimen-net was not found: put it next to poimen".to_string()
