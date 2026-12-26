@@ -119,3 +119,119 @@ impl View {
         Ok(progress)
     }
 }
+
+/// Composite key isolating resources by origin so identical sequences or UIDs from two origins
+/// never collide in a unified projection (P16, #160, A13/A14).
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub struct ResourceKey {
+    pub origin: String,
+    pub uid: String,
+}
+
+impl ResourceKey {
+    pub fn new(origin: impl Into<String>, uid: impl Into<String>) -> Self {
+        Self {
+            origin: origin.into(),
+            uid: uid.into(),
+        }
+    }
+}
+
+/// Outcome of one bounded pull against an origin inside [`UnifiedView`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum UnifiedProgress {
+    Listing,
+    Replaced,
+    Changed(ResourceKey),
+    Bookmark,
+    Idle,
+    Relist,
+}
+
+/// Multi-origin projection uniting independent per-origin `List + Watch` views (P16, #160).
+///
+/// Each origin keeps its own [`Scope`], opaque cursor, and pending snapshot buffer:
+/// - Equal sequence numbers or UIDs on two origins never collide (`ResourceKey { origin, uid }`).
+/// - An expired cursor relists only that origin and replaces its slice atomically once complete.
+/// - A revoked origin (`Error::Forbidden` or [`Self::purge_origin`]) purges only that origin's
+///   rows and cursor while leaving every other origin intact.
+#[derive(Default)]
+pub struct UnifiedView {
+    origins: BTreeMap<String, View>,
+}
+
+impl UnifiedView {
+    /// Pull one bounded step for `current.origin`. On `Error::Forbidden`, that origin's view and
+    /// cursor are purged immediately before returning the error.
+    pub fn pull(
+        &mut self,
+        source: &mut impl Source,
+        current: &Scope,
+    ) -> Result<UnifiedProgress, Error> {
+        let origin = current.origin.clone();
+        let view = self.origins.entry(origin.clone()).or_default();
+        match view.pull(source, current) {
+            Ok(Progress::Listing) => Ok(UnifiedProgress::Listing),
+            Ok(Progress::Replaced) => Ok(UnifiedProgress::Replaced),
+            Ok(Progress::Changed(uid)) => {
+                Ok(UnifiedProgress::Changed(ResourceKey::new(origin, uid)))
+            }
+            Ok(Progress::Bookmark) => Ok(UnifiedProgress::Bookmark),
+            Ok(Progress::Idle) => Ok(UnifiedProgress::Idle),
+            Ok(Progress::Relist) => Ok(UnifiedProgress::Relist),
+            Err(Error::Forbidden) => {
+                self.origins.remove(&origin);
+                Err(Error::Forbidden)
+            }
+            Err(other) => Err(other),
+        }
+    }
+
+    /// Remove all cached rows and the cursor for `origin`. Returns `true` if it was present.
+    pub fn purge_origin(&mut self, origin: &str) -> bool {
+        self.origins.remove(origin).is_some()
+    }
+
+    /// Current opaque Watch cursor for `origin`, if its snapshot is ready.
+    pub fn cursor(&self, origin: &str) -> Option<&str> {
+        self.origins.get(origin).and_then(View::cursor)
+    }
+
+    /// Look up one resource by `(origin, uid)` without cross-origin collisions.
+    pub fn get(&self, origin: &str, uid: &str) -> Option<&Resource> {
+        self.origins.get(origin).and_then(|v| v.rows().get(uid))
+    }
+
+    /// Rows currently projected for one origin.
+    pub fn origin_rows(&self, origin: &str) -> Option<&BTreeMap<String, Resource>> {
+        self.origins.get(origin).map(View::rows)
+    }
+
+    /// Active origins tracked by this unified view.
+    pub fn origins(&self) -> impl Iterator<Item = &str> {
+        self.origins.keys().map(String::as_str)
+    }
+
+    /// Total number of projected resources across all origins.
+    pub fn len(&self) -> usize {
+        self.origins.values().map(|v| v.rows().len()).sum()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    /// Unified, deterministically ordered snapshot across all active origins.
+    pub fn snapshot(&self) -> BTreeMap<ResourceKey, Resource> {
+        let mut out = BTreeMap::new();
+        for (origin, view) in &self.origins {
+            for (uid, resource) in view.rows() {
+                out.insert(
+                    ResourceKey::new(origin.clone(), uid.clone()),
+                    resource.clone(),
+                );
+            }
+        }
+        out
+    }
+}
