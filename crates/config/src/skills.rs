@@ -162,7 +162,7 @@ pub fn builtin_skills() -> BTreeMap<String, SkillDoc> {
         ),
         (
             "poimen-comms",
-            "Global agent protocol guide: discover yourself and peer agents, inspect topology/worktrees/machines, and coordinate over Poimen's durable bus and waits.",
+            "Global agent protocol guide: discover yourself and peer agents, inspect topology/worktrees/machines/fleet, coordinate over Poimen's durable bus and waits, and delegate locally or across connected machines.",
             "# Poimen Agent Communication & Discovery Protocol\n\n\
 You are running inside a managed **Poimen** pane. Every `poimen` CLI command automatically connects to your daemon via `$POIMEN_SOCKET` and returns structured JSON (exit `0` ok stdout, `1` runtime error JSON stderr, `2` usage error).\n\n\
 ## 1. Know Yourself & Discover Peer Agents\n\
@@ -191,7 +191,16 @@ You are running inside a managed **Poimen** pane. Every `poimen` CLI command aut
 - Run `poimen agent coord identity` and `poimen agent coord capacity`. If authorized, request a child with `poimen agent coord delegate --role tester --name checks --task \"Run tests\"`. Never create raw panes to bypass a refusal.\n\
 - Agree on a unique result key. The worker runs `poimen agent coord deliver --target lead --key test-42 --payload \"passed\"`. The recipient runs `poimen agent coord wait --target checks --key test-42 --timeout-ms 2000`. Use `read` with the same target and key to retrieve the result. A pending wait survives a timeout. A delivery still needs review.\n\
 - For a verified result, agree on `--key`, `--input-revision` and `--format` (text, json object or table/v1). The recipient uses `poimen agent coord expect --target checks` with those fields. The producer uses `poimen agent coord submit --target lead` with the same fields, `--payload` and `--sha256` (lowercase hex digest of the exact UTF-8 bytes). Check `artifact_ref`. Never downgrade a rejected result to a plain delivery or a manual wait. Avoid circular waits.\n\
-- For a local MCP client start `poimen mcp` over stdio in this agent session. The tools use the same operation names prefixed with `poimen_`.",
+- For a local MCP client start `poimen mcp` over stdio in this agent session. The tools use the same operation names prefixed with `poimen_`.\n\n\
+## 6. Multi-Machine Fleet & Remote Delegation\n\
+- **Inspect connected machines and local offered quotas (read-only):** `poimen agent coord fleet` (MCP: `poimen_fleet`) returns `network_enabled`, `local_id`, connected `machines` (`id`, `state`, `transport`, `rtt_ms`, memory/sessions), and `local_offered_quotas`. Use an online peer's hex ID (or unique prefix of >= 4 hex chars) as `--machine`.\n\
+- **Delegate to another machine (only when `can_spawn` is true and not read-only):**\n  `poimen agent coord delegate --machine <PEER_ID_OR_PREFIX> --role <ROLE> --name <NAME> --task \"<TASK>\" [--memory-mib <MIB>]` (MCP: `poimen_delegate`). Returns `assignment_uid`, `attempt_uid`, `fence`, `machine`, and `session`.\n\
+- **Poll remote progress and fetch SHA-256 verified result (with automatic idempotent `ack_result`):**\n  `poimen agent coord remote-status --assignment-uid <UUID>` (MCP: `poimen_remote_status`).\n\
+- **Cancel a running remote assignment cleanly:**\n  `poimen agent coord remote-cancel --assignment-uid <UUID> [--reason \"<WHY>\"]` (MCP: `poimen_remote_cancel`).\n\
+- **Quota and security boundaries across machines:**\n\
+  - Every target machine offers **zero quota by default** (`zero_quota`) until its human operator explicitly grants capacity with `poimen mesh quota <PEER> <MIB> <SESSIONS>`. Agents cannot run `poimen mesh grant`, `mesh quota`, or `mesh revoke`.\n\
+  - Remote workers run in an isolated private directory (`0700`) with `can_spawn = false` and permission ceilings intersected (never escalated); local secrets and credentials are never forwarded.\n\
+  - Each workspace only sees and cancels its own remote assignments. Never try to bypass `zero_quota`, `quota_memory`, or `quota_sessions` via raw SSH or raw panes; report the refusal to the user so they can adjust quota.",
         ),
         (
             "poimen-bus",
@@ -200,8 +209,8 @@ You are running inside a managed **Poimen** pane. Every `poimen` CLI command aut
         ),
         (
             "poimen-orchestrate",
-            "Use when spawning, inspecting, or coordinating panes and agents via the Poimen JSON CLI.",
-            "# Poimen Orchestration\n\n- Inspect topology and peers via `poimen agent whoami`, `poimen agent list`, `poimen workspace list`, `poimen tab list`, and `poimen pane list`.\n- Check `poimen agent coord capacity`. Use `poimen agent coord delegate --role tester --name checks --task \"Test the patch\"` only if authorized.\n- Check exit codes strictly: `0` ok JSON stdout, `1` runtime error JSON stderr, `2` usage error.",
+            "Use when spawning, inspecting, or coordinating local or remote panes and agents via the Poimen JSON CLI.",
+            "# Poimen Orchestration\n\n- Inspect topology and peers via `poimen agent whoami`, `poimen agent list`, `poimen workspace list`, `poimen tab list`, and `poimen pane list`.\n- Check local slots with `poimen agent coord capacity` and connected mesh machines with `poimen agent coord fleet`.\n- Delegate locally with `poimen agent coord delegate --role tester --name checks --task \"Test the patch\"` or remotely with `--machine <PEER_ID_OR_PREFIX> [--memory-mib <MIB>]` only if authorized; track remote work with `poimen agent coord remote-status --assignment-uid <UUID>` and stop it with `poimen agent coord remote-cancel --assignment-uid <UUID>`.\n- Respect `zero_quota` / `quota_memory` / `quota_sessions` refusals (only the target machine's operator can run `poimen mesh quota`).\n- Check exit codes strictly: `0` ok JSON stdout, `1` runtime error JSON stderr, `2` usage error.",
         ),
     ];
 
