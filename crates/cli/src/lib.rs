@@ -81,7 +81,7 @@ COMMANDS:
   machine <list>               List local and configured private WireGuard machines
   mesh id                      Print this machine's peer id for the network link (needs poimen-net)
   mesh fleet [--json]          Show the other machines of the network: state, route, latency and load
-  mesh enable [--relay URL]... | disable   Switch the network link on or off in your configuration
+  mesh enable [--relay URL]... [--port PORT] [--bind IP] [--advertise IP:PORT]... | disable   Switch the network link on or off in your configuration
   mesh relay --host HOST [--contact EMAIL]   Print the configuration of a relay for your own machines
   mesh doctor                  Say why two machines do not connect, step by step
   mesh grant PEER WORKSPACE [--kind KIND]...  Let a remote machine observe a workspace (all kinds by default)
@@ -1129,7 +1129,9 @@ fn net_settings() -> Option<poimen_daemon::NetSettings> {
             relays: cfg.relays,
             relay_ca: cfg.relay_ca,
             allowed: cfg.allowed,
-            port: None,
+            port: cfg.port,
+            bind: cfg.bind,
+            advertise: cfg.advertise,
             announce_secs: None,
             door: None,
             client_door: None,
@@ -1155,7 +1157,7 @@ fn mesh_config() -> Option<poimen_config::Mesh> {
     cfg.enabled.then_some(cfg)
 }
 
-const MESH_USAGE: &str = "usage: poimen mesh id | grant PEER WORKSPACE [--kind KIND]... | terminals PEER WORKSPACE observe|write|off | ssh PEER on|off | ssh PEER [USER] [SSH_ARGS]... | quota PEER MIB SESSIONS | quota PEER off | terminal PEER SESSION [--write] | sessions PEER | revoke PEER [WORKSPACE] | grants [PEER] | create NETWORK | invite MEMBER | join INVITATION [--wait SECS] | remove MEMBER | members | fleet [--json] | enable [--relay URL]... | disable | relay --host HOST [--contact EMAIL] | doctor | pair | pending | approve CODE|ID | deny CODE|ID";
+const MESH_USAGE: &str = "usage: poimen mesh id | grant PEER WORKSPACE [--kind KIND]... | terminals PEER WORKSPACE observe|write|off | ssh PEER on|off | ssh PEER [USER] [SSH_ARGS]... | quota PEER MIB SESSIONS | quota PEER off | terminal PEER SESSION [--write] | sessions PEER | revoke PEER [WORKSPACE] | grants [PEER] | create NETWORK | invite MEMBER | join INVITATION [--wait SECS] | remove MEMBER | members | fleet [--json] | enable [--relay URL]... [--port PORT] [--bind IP] [--advertise IP:PORT]... | disable | relay --host HOST [--contact EMAIL] | doctor | pair | pending | approve CODE|ID | deny CODE|ID";
 
 fn run_mesh(runtime_dir: &Path, args: &[String]) -> Result<(), String> {
     match args.first().map(String::as_str) {
@@ -1202,15 +1204,32 @@ fn run_mesh(runtime_dir: &Path, args: &[String]) -> Result<(), String> {
     }
 }
 
-/// `poimen mesh enable [--relay URL]...` and `disable`: switch the link on or off in the user's
-/// configuration, which the daemon reads when it starts.
+/// `poimen mesh enable [--relay URL]... [--port PORT] [--bind IP] [--advertise IP:PORT]...` and
+/// `disable`: switch the link on or off in the user's configuration, which the daemon reads when it
+/// starts.
 fn mesh_switch(args: &[String]) -> Result<(), String> {
     let on = args.first().is_some_and(|c| c == "enable");
-    let mut relays: Option<Vec<String>> = None;
+    let mut patch = poimen_config::mesh::MeshPatch {
+        enabled: on,
+        ..Default::default()
+    };
     let mut rest = args[1..].iter();
     while let Some(flag) = rest.next() {
         match (on, flag.as_str(), rest.next()) {
-            (true, "--relay", Some(url)) => relays.get_or_insert_with(Vec::new).push(url.clone()),
+            (true, "--relay", Some(url)) => {
+                patch.relays.get_or_insert_with(Vec::new).push(url.clone())
+            }
+            (true, "--port", Some(raw)) => {
+                let port: u16 = raw
+                    .parse()
+                    .map_err(|_| format!("invalid --port {raw:?}: expected 1..=65535"))?;
+                patch.port = Some(port);
+            }
+            (true, "--bind", Some(ip)) => patch.bind = Some(ip.clone()),
+            (true, "--advertise", Some(addr)) => patch
+                .advertise
+                .get_or_insert_with(Vec::new)
+                .push(addr.clone()),
             _ => return Err(MESH_USAGE.to_string()),
         }
     }
@@ -1220,24 +1239,41 @@ fn mesh_switch(args: &[String]) -> Result<(), String> {
     )
     .map_err(|e| e.to_string())?;
     let path = user_file(&root);
-    let (enabled, relays) =
-        poimen_config::mesh::set_mesh_in_toml(&path, on, relays).map_err(|e| e.to_string())?;
+    let written =
+        poimen_config::mesh::set_mesh_options_in_toml(&path, patch).map_err(|e| e.to_string())?;
     println!(
         "network link {} in {}",
-        if enabled {
+        if written.enabled {
             "switched on"
         } else {
             "switched off"
         },
         path.display()
     );
-    if enabled {
-        if relays.is_empty() {
-            println!("no relay set: only machines that reach each other directly will connect");
-            println!(
-                "  to set one: poimen mesh enable --relay https://<your relay host>  (see: poimen mesh relay)"
-            );
-        } else if relays
+    if written.enabled {
+        let direct_configured =
+            written.port.is_some() || written.bind.is_some() || !written.advertise.is_empty();
+        if written.relays.is_empty() {
+            if direct_configured {
+                println!(
+                    "direct mode configured (no relay): {}",
+                    mesh_help::direct_summary(
+                        written.bind.as_deref(),
+                        written.port,
+                        &written.advertise
+                    )
+                );
+            } else {
+                println!("no relay set: only machines that reach each other directly will connect");
+                println!(
+                    "  for a VPS with public IP or WireGuard (no relay): poimen mesh enable --port 7845 [--bind <ip>]"
+                );
+                println!(
+                    "  or with a relay: poimen mesh enable --relay https://<your relay host>  (see: poimen mesh relay)"
+                );
+            }
+        } else if written
+            .relays
             .iter()
             .any(|r| r.contains(mesh_help::PUBLIC_RELAY_MARK))
         {
@@ -1302,6 +1338,9 @@ fn mesh_doctor(runtime_dir: &Path) -> Result<(), String> {
         helper_found: poimen_daemon::find_helper().is_some(),
         enabled: mesh.enabled,
         relays: &mesh.relays,
+        port: mesh.port,
+        bind: mesh.bind.as_deref(),
+        advertise: &mesh.advertise,
         daemon,
     });
     for check in &checks {

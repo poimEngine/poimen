@@ -158,3 +158,108 @@ fn a_relay_ca_is_an_absolute_path_from_the_user_file_only() {
         assert!(err.to_string().contains("relay_ca"), "{bad}: {err}");
     }
 }
+
+#[test]
+fn direct_mode_port_bind_and_advertise_are_validated_and_user_only() {
+    use poimen_config::mesh::{MeshPatch, set_mesh_options_in_toml};
+
+    assert_eq!(Config::default().mesh.port, None);
+    assert_eq!(Config::default().mesh.bind, None);
+    assert!(Config::default().mesh.advertise.is_empty());
+
+    let toml = r#"
+schema_version = 1
+[mesh]
+enabled = true
+port = 7845
+bind = "10.8.0.1"
+advertise = ["203.0.113.10:7845", "[fd00::1]:7845"]
+"#;
+    let r = resolve(Some((toml, "user.toml")), None).unwrap();
+    assert_eq!(r.config.mesh.port, Some(7845));
+    assert_eq!(r.config.mesh.bind.as_deref(), Some("10.8.0.1"));
+    assert_eq!(
+        r.config.mesh.advertise,
+        vec!["203.0.113.10:7845", "[fd00::1]:7845"]
+    );
+    // Project scope cannot set any [mesh] direct-mode keys.
+    assert!(resolve(None, Some((toml, "proj.toml"))).is_err());
+
+    // Invalid port = 0.
+    let err = resolve(
+        Some(("schema_version = 1\n[mesh]\nport = 0\n", "user.toml")),
+        None,
+    )
+    .unwrap_err();
+    assert!(err.to_string().contains("mesh.port"), "{err}");
+
+    // Invalid bind addresses (unspecified, multicast, hostname, with port).
+    for bad in [
+        "0.0.0.0",
+        "::",
+        "224.0.0.1",
+        "wg0",
+        "10.8.0.1:7845",
+        " 10.8.0.1",
+    ] {
+        let doc = format!("schema_version = 1\n[mesh]\nbind = \"{bad}\"\n");
+        let err = resolve(Some((&doc, "user.toml")), None).expect_err(bad);
+        assert!(err.to_string().contains("mesh.bind"), "{bad}: {err}");
+    }
+
+    // Invalid advertise addresses (missing port, port 0, unspecified IP, multicast, >8 entries).
+    for bad in [
+        "10.8.0.1",
+        "10.8.0.1:0",
+        "0.0.0.0:7845",
+        "[::]:7845",
+        "224.0.0.1:7845",
+        "example.com:7845",
+    ] {
+        let doc = format!("schema_version = 1\n[mesh]\nadvertise = [\"{bad}\"]\n");
+        let err = resolve(Some((&doc, "user.toml")), None).expect_err(bad);
+        assert!(err.to_string().contains("mesh.advertise"), "{bad}: {err}");
+    }
+    let too_many = (1..=9)
+        .map(|i| format!("\"10.8.0.{i}:7845\""))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let doc = format!("schema_version = 1\n[mesh]\nadvertise = [{too_many}]\n");
+    let err = resolve(Some((&doc, "user.toml")), None).unwrap_err();
+    assert!(err.to_string().contains("mesh.advertise"), "{err}");
+
+    // `set_mesh_options_in_toml` writes valid options and refuses invalid ones atomically.
+    let dir = std::env::temp_dir().join(format!("poimen-mesh-direct-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("config.toml");
+    let written = set_mesh_options_in_toml(
+        &path,
+        MeshPatch {
+            enabled: true,
+            relays: None,
+            port: Some(7845),
+            bind: Some("10.8.0.1".into()),
+            advertise: Some(vec!["10.8.0.1:7845".into()]),
+        },
+    )
+    .unwrap();
+    assert_eq!(written.port, Some(7845));
+    assert_eq!(written.bind.as_deref(), Some("10.8.0.1"));
+    assert_eq!(written.advertise, vec!["10.8.0.1:7845"]);
+
+    let before = std::fs::read_to_string(&path).unwrap();
+    assert!(
+        set_mesh_options_in_toml(
+            &path,
+            MeshPatch {
+                enabled: true,
+                bind: Some("0.0.0.0".into()),
+                ..Default::default()
+            }
+        )
+        .is_err()
+    );
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), before);
+    let _ = std::fs::remove_dir_all(&dir);
+}

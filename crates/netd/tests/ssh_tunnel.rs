@@ -147,6 +147,8 @@ async fn a_peer_with_the_ssh_grant_reaches_the_sshd_over_iroh_and_loses_it_when_
             relay_ca: None,
             allowed: vec![],
             port: Some(port),
+            bind: None,
+            advertise: Vec::new(),
             announce_secs: None,
             door: None,
             client_door: None,

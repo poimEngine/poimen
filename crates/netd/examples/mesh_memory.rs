@@ -49,6 +49,7 @@ fn main() {
                     allowed: vec![],
                     addresses: vec![],
                     port: None,
+                    bind: None,
                     announce_secs: None,
                     door: None,
                 },
