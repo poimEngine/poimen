@@ -4,6 +4,7 @@ mod access;
 pub mod adapters;
 mod admission;
 pub mod agent_channel;
+pub mod artifacts;
 mod cleanup;
 pub mod controllers;
 mod git;

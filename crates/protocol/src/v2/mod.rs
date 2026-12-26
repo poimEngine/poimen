@@ -1,10 +1,12 @@
 //! Authenticated local resource control. The v1 session and holder APIs
 //! continue to use their existing negotiations and their own connections.
 use crate::watch::{Frame, Page};
+pub mod artifacts;
 pub mod files;
 pub mod git;
 pub mod pulls;
 pub mod threads;
+use artifacts::{ArtifactChunk, ArtifactManifest};
 use files::{FileContent, FileList, FileMatches, FileSaved};
 use git::{GitCommitState, GitDiff, GitPage, GitPath, GitSection, GitStatus, GitWorktree};
 pub use poimen_domain::{
@@ -74,6 +76,8 @@ pub const CAPABILITIES: &[&str] = &[
     "thread_answer",
     "thread_access",
     "thread_set_mode",
+    "artifact_manifest",
+    "artifact_chunk",
 ];
 pub const MAX_WAIT_MS: u32 = 15_000;
 pub const MAX_DEADLINE_MS: u64 = 60_000;
@@ -291,6 +295,19 @@ pub enum Operation {
         last: bool,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         page: Option<GitPage>,
+    },
+    /// Fetch the authorized artifact manifest for a delegated attempt (P17, A27).
+    ArtifactManifest {
+        workspace: String,
+        artifact_uid: Uuid,
+    },
+    /// Pull one resumable chunk (at most `ARTIFACT_CHUNK_BYTES`) of an authorized artifact file.
+    ArtifactChunk {
+        workspace: String,
+        artifact_uid: Uuid,
+        path: String,
+        offset: u64,
+        max_bytes: u32,
     },
     /// Show what a pull request from this branch would publish. Sends nothing.
     PullPrepare {
@@ -527,6 +544,8 @@ impl Operation {
             Self::FilesFind { .. } => "files_find",
             Self::FilesRead { .. } => "files_read",
             Self::FilesSave { .. } => "files_save",
+            Self::ArtifactManifest { .. } => "artifact_manifest",
+            Self::ArtifactChunk { .. } => "artifact_chunk",
             Self::PullPrepare { .. } => "pull_prepare",
             Self::PullPropose { .. } => "pull_propose",
             Self::PullLinks { .. } => "pull_links",
@@ -638,6 +657,12 @@ pub enum Reply {
     },
     FilesSaved {
         saved: FileSaved,
+    },
+    ArtifactManifest {
+        manifest: Box<ArtifactManifest>,
+    },
+    ArtifactChunk {
+        chunk: ArtifactChunk,
     },
     PullDraft {
         draft: Box<PullDraft>,
