@@ -25,6 +25,12 @@ Antes del primer turno, Poimen comprueba que el agente puede trabajar:
 
 Poimen se lo pregunta al agente. No lee ni copia tus credenciales.
 
+Los dos adaptadores se instalan con `npm install -g @agentclientprotocol/claude-agent-acp @agentclientprotocol/codex-acp`.
+
+- **Codex** usa la sesión que ya tiene su comando (`codex login`).
+- **Claude** necesita una clave de API en este modo. Defínela como `ANTHROPIC_API_KEY` en el entorno desde el que arranca el daemon, no en la configuración de Poimen. Para usar tu suscripción, lanza Claude en una terminal (`poimen spawn`). Falta probarlo con una clave real: la prueba usó un modelo simulado.
+- Cada conversación abierta ocupa unos 250 o 260 MiB con cualquiera de los dos, aparte de lo que usa Poimen. `poimen thread close` los libera.
+
 ## Modos de permiso
 
 Un modo dice cuánto puede hacer el agente sin preguntarte:
@@ -36,11 +42,18 @@ Un modo dice cuánto puede hacer el agente sin preguntarte:
 | `edit` | Editar archivos y preguntar lo demás | `acceptEdits` | `workspace-write` |
 | `full` | Todo, sin preguntar | `bypassPermissions` | `agent-full-access` |
 
-Los nombres salen del código de los adaptadores `claude-agent-acp` 0.119.2 y `codex-acp` 2.18.0. Todavía no se han probado con agentes reales. El `read-only` de Codex pide permiso para editar, por eso equivale a `ask`.
+Probado con los adaptadores `claude-agent-acp` 0.119.2 y `codex-acp` 2.18.0. En la práctica:
+
+- `deny` con Claude no prohíbe: el agente pide permiso antes de escribir o ejecutar, y puedes rechazarlo.
+- `edit` con Claude también ejecuta sin preguntar órdenes sencillas sobre archivos, como `touch`.
+- El `read-only` de Codex pide permiso para editar, por eso equivale a `ask`.
+
+La [tabla de lo comprobado](../providers/contract.md#agents-that-were-tried) dice qué funciona con cada agente y cómo repetir la prueba.
 
 ```toml
 [vendors.mi-claude]
 command = "claude-agent-acp"
+args = ["--hide-claude-auth"]   # solo con clave de API
 acp_mode = "default"   # el modo si no eliges otro
 acp_modes = { deny = "plan", ask = "default", edit = "acceptEdits" }
 
