@@ -4,6 +4,7 @@ pub mod access;
 pub mod bus;
 pub mod flow;
 pub mod lifecycle;
+pub mod placement;
 pub mod resource;
 pub mod session;
 pub mod thread;
