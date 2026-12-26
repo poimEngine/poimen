@@ -28,6 +28,8 @@ pub const ALPN: &[u8] = b"poimen/control/v2";
 pub const TERMINAL_ALPN: &[u8] = b"poimen/terminal/v1";
 /// SSH tunnels to this machine's `sshd`, on connections of their own.
 pub const SSH_ALPN: &[u8] = b"poimen/ssh/v1";
+/// Remote delegation RPCs between daemons, on connections of their own.
+pub const DELEGATION_ALPN: &[u8] = b"poimen/delegation/v1";
 /// Terminal streams one connection may have open at once.
 const MAX_TERMINAL_STREAMS: usize = 8;
 /// SSH streams one connection may have open at once (the daemon holds the real per-peer cap).
@@ -72,6 +74,8 @@ pub struct IrohConfig {
     pub terminals: Option<TerminalConnector>,
     /// Where SSH tunnels that peers open are served. `None`: the SSH protocol is not offered.
     pub ssh: Option<SshConnector>,
+    /// Where remote delegation RPCs from peers are served. `None`: delegation is not offered.
+    pub delegation: Option<TerminalConnector>,
 }
 
 /// The live allow list. Removing a key closes nothing by itself; [`IrohTransport::revoke`] does.
@@ -165,6 +169,8 @@ pub struct IrohTransport {
     terminal_out: Mutex<HashMap<EndpointId, Connection>>,
     /// The same for SSH tunnels, which travel on connections of their own.
     ssh_out: Mutex<HashMap<EndpointId, Connection>>,
+    /// The same for remote delegation RPC streams.
+    delegation_out: Mutex<HashMap<EndpointId, Connection>>,
 }
 
 type TerminalConns = Arc<std::sync::Mutex<HashMap<EndpointId, Vec<Connection>>>>;
@@ -435,6 +441,9 @@ impl IrohTransport {
                 if cfg.ssh.is_some() {
                     alpns.push(SSH_ALPN.to_vec());
                 }
+                if cfg.delegation.is_some() {
+                    alpns.push(DELEGATION_ALPN.to_vec());
+                }
                 alpns
             })
             .relay_mode(mode)
@@ -497,6 +506,17 @@ impl IrohTransport {
                 },
             ),
             None => router,
+        };
+        let router = match cfg.delegation.clone() {
+            Some(connector) => router.accept(
+                DELEGATION_ALPN,
+                Terminals {
+                    allowed: allowed.clone(),
+                    route: Route::Terminal(connector),
+                    conns: terminal_conns.clone(),
+                },
+            ),
+            None => router,
         }
         .spawn();
         Ok(Self {
@@ -513,6 +533,7 @@ impl IrohTransport {
             terminal_conns,
             terminal_out: Mutex::new(HashMap::new()),
             ssh_out: Mutex::new(HashMap::new()),
+            delegation_out: Mutex::new(HashMap::new()),
         })
     }
 
@@ -582,7 +603,7 @@ impl IrohTransport {
         if let Some(peer) = self.shared.peers.lock().await.remove(&id) {
             send_out(&self.shared, peer, b"revoked");
         }
-        for cache in [&self.terminal_out, &self.ssh_out] {
+        for cache in [&self.terminal_out, &self.ssh_out, &self.delegation_out] {
             if let Some(conn) = cache.lock().await.remove(&id) {
                 conn.close(7u32.into(), b"revoked");
             }
@@ -841,6 +862,15 @@ impl Transport for IrohTransport {
 
     async fn ssh(&self, peer: &str, local: std::os::unix::net::UnixStream) -> io::Result<()> {
         self.stream(peer, local, SSH_ALPN, &self.ssh_out).await
+    }
+
+    async fn delegation(
+        &self,
+        peer: &str,
+        local: std::os::unix::net::UnixStream,
+    ) -> io::Result<()> {
+        self.stream(peer, local, DELEGATION_ALPN, &self.delegation_out)
+            .await
     }
 
     async fn revoke(&self, peer: &str) {

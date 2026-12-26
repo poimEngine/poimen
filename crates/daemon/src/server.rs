@@ -7,6 +7,7 @@ use crate::store::coordination::Scope;
 use poimen_protocol::coordination::{COORDINATION, EVIDENCE};
 mod control;
 mod conversation;
+mod delegation;
 mod page;
 mod patterns;
 mod plugins;
@@ -1518,6 +1519,7 @@ fn open_terminal_door(
         shared: Arc::downgrade(shared),
         port: ssh_port,
     }));
+    let del_shared = Arc::downgrade(shared);
     let (expected, flag) = (token.clone(), stop.clone());
     let spawned = thread::Builder::new()
         .name("poimen-terminals".into())
@@ -1525,7 +1527,12 @@ fn open_terminal_door(
             while !flag.load(Ordering::SeqCst) {
                 match listener.accept() {
                     Ok((conn, _)) => {
-                        let (host, ssh, expected) = (host.clone(), ssh.clone(), expected.clone());
+                        let (host, ssh, del_shared, expected) = (
+                            host.clone(),
+                            ssh.clone(),
+                            del_shared.clone(),
+                            expected.clone(),
+                        );
                         thread::spawn(move || {
                             let _ = conn.set_nonblocking(false);
                             let _ = conn.set_read_timeout(Some(Duration::from_secs(10)));
@@ -1545,6 +1552,11 @@ fn open_terminal_door(
                             match hello.kind {
                                 DoorKind::Terminal => host.serve(&hello.peer, conn),
                                 DoorKind::Ssh => ssh.serve(&hello.peer, conn),
+                                DoorKind::Delegation => {
+                                    if let Some(shared) = del_shared.upgrade() {
+                                        delegation::serve(&shared, &hello.peer, conn);
+                                    }
+                                }
                             }
                         });
                     }

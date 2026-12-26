@@ -177,7 +177,7 @@ mod tests {
     #[test]
     fn tools_have_a_closed_input_schema_and_no_identity_selector() {
         let tools = tools();
-        assert_eq!(tools.len(), 15);
+        assert_eq!(tools.len(), 17);
         for tool in tools {
             assert_eq!(tool.input_schema["additionalProperties"], false);
             for field in ["op", "workspace", "from", "pane", "program", "can_spawn"] {

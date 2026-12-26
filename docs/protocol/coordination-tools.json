@@ -104,10 +104,26 @@
       "name": "poimen_ack"
     },
     {
-      "description": "Ask the daemon to start a named child with a configured role.",
+      "description": "Ask the daemon to start a named child with a configured role (locally or on a remote mesh peer).",
       "inputSchema": {
         "additionalProperties": false,
         "properties": {
+          "machine": {
+            "description": "Optional remote peer machine ID (or unique prefix >= 4 hex chars). Omit for local delegation.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "memory_mib": {
+            "description": "Optional memory budget in MiB when delegating remotely (defaults to 256 MiB).",
+            "format": "uint64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
           "name": {
             "type": "string"
           },
@@ -126,6 +142,44 @@
         "type": "object"
       },
       "name": "poimen_delegate"
+    },
+    {
+      "description": "Query a delegated remote assignment's live status and recover verified SHA-256 results once finished.",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "assignment_uid": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "assignment_uid"
+        ],
+        "type": "object"
+      },
+      "name": "poimen_remote_status"
+    },
+    {
+      "description": "Request cancellation (`cancel_pending`) of a delegated remote assignment and stop the remote session.",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "assignment_uid": {
+            "type": "string"
+          },
+          "reason": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "assignment_uid"
+        ],
+        "type": "object"
+      },
+      "name": "poimen_remote_cancel"
     },
     {
       "description": "Publish a result under a unique key for one recipient.",

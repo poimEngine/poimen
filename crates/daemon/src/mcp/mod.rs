@@ -8,15 +8,39 @@ use std::time::Instant;
 
 const MAX_ACTIVE: usize = 4;
 const MAX_DEPTH: u8 = 3;
-type Result<T> = std::result::Result<T, ErrorCode>;
 
-fn storage(error: io::Error) -> ErrorCode {
-    match error.kind() {
+struct CoordErr {
+    code: ErrorCode,
+    message: String,
+}
+
+impl From<ErrorCode> for CoordErr {
+    fn from(code: ErrorCode) -> Self {
+        Self {
+            code,
+            message: "coordination request rejected".into(),
+        }
+    }
+}
+
+impl CoordErr {
+    fn with_msg(code: ErrorCode, message: impl Into<String>) -> Self {
+        Self {
+            code,
+            message: message.into(),
+        }
+    }
+}
+
+type Result<T> = std::result::Result<T, CoordErr>;
+
+fn storage(error: io::Error) -> CoordErr {
+    CoordErr::from(match error.kind() {
         io::ErrorKind::InvalidData => ErrorCode::InvalidEvidence,
         io::ErrorKind::AlreadyExists => ErrorCode::IdempotencyConflict,
         io::ErrorKind::InvalidInput => ErrorCode::InvalidRequest,
         _ => ErrorCode::Internal,
-    }
+    })
 }
 
 pub(super) fn handle(
@@ -27,16 +51,16 @@ pub(super) fn handle(
 ) -> ResponseBody {
     let actor = peer_pane(shared, lineage).ok().flatten();
     let result = actor
-        .ok_or(ErrorCode::PermissionDenied)
+        .ok_or_else(|| CoordErr::from(ErrorCode::PermissionDenied))
         .and_then(|pane| execute(shared, conn, pane, action));
     match result {
         Ok(data) => ResponseBody::Coordination { data },
-        Err(code) => {
-            if code == ErrorCode::PermissionDenied {
+        Err(e) => {
+            if e.code == ErrorCode::PermissionDenied {
                 let _ = lock(&shared.store).audit_denial(actor, "coordination");
                 eprintln!("poimen denied operation=coordination actor={actor:?}");
             }
-            err(code, "coordination request rejected")
+            err(e.code, e.message)
         }
     }
 }
@@ -82,7 +106,7 @@ fn execute(
             .find(|a| a.name == target || a.pane.to_string() == target)
             .map(|a| a.pane)
             .filter(|p| *p != pane && p.workspace() == ws)
-            .ok_or(ErrorCode::PermissionDenied)
+            .ok_or_else(|| CoordErr::from(ErrorCode::PermissionDenied))
     };
     match action {
         Identity {} => Ok(
@@ -119,9 +143,9 @@ fn execute(
             };
             let machines = match netd.call(RequestBody::MeshFleet, Duration::from_secs(5)) {
                 Ok(ResponseBody::MeshFleet { rows }) => rows,
-                Ok(ResponseBody::Error { code, .. }) => return Err(code),
-                Ok(_) => return Err(ErrorCode::Internal),
-                Err(_) => return Err(ErrorCode::InvalidState),
+                Ok(ResponseBody::Error { code, .. }) => return Err(code.into()),
+                Ok(_) => return Err(ErrorCode::Internal.into()),
+                Err(_) => return Err(ErrorCode::InvalidState.into()),
             };
             Ok(json!({
                 "network_enabled": true,
@@ -152,13 +176,13 @@ fn execute(
                 "brief" => MessageKindInfo::Brief,
                 "question" => MessageKindInfo::Question,
                 "update" => MessageKindInfo::Update,
-                "system" => return Err(ErrorCode::PermissionDenied),
-                _ => return Err(ErrorCode::InvalidRequest),
+                "system" => return Err(ErrorCode::PermissionDenied.into()),
+                _ => return Err(ErrorCode::InvalidRequest.into()),
             };
             match handle_send_message(shared, ws, pane, Some(to), kind, &payload) {
                 ResponseBody::MessageSent { message } => Ok(json!({"message":message})),
-                ResponseBody::Error { code, .. } => Err(code),
-                _ => Err(ErrorCode::Internal),
+                ResponseBody::Error { code, .. } => Err(code.into()),
+                _ => Err(ErrorCode::Internal.into()),
             }
         }
         Inbox { unread, cursor } => {
@@ -166,7 +190,7 @@ fn execute(
                 .map(|value| {
                     let (after, through) =
                         value.split_once(':').ok_or(ErrorCode::InvalidRequest)?;
-                    Ok(PageCursor {
+                    Ok::<_, ErrorCode>(PageCursor {
                         after: after.parse().map_err(|_| ErrorCode::InvalidRequest)?,
                         through: through.parse().map_err(|_| ErrorCode::InvalidRequest)?,
                     })
@@ -179,14 +203,14 @@ fn execute(
                 ResponseBody::MessagesPage { messages, cursor } => Ok(
                     json!({"messages":messages,"cursor":format!("{}:{}",cursor.after,cursor.through)}),
                 ),
-                ResponseBody::Error { code, .. } => Err(code),
-                _ => Err(ErrorCode::Internal),
+                ResponseBody::Error { code, .. } => Err(code.into()),
+                _ => Err(ErrorCode::Internal.into()),
             }
         }
         Ack { message_id } => match handle_ack_message(shared, &message_id, pane) {
             ResponseBody::MessageAcked { message_id } => Ok(json!({"message_id":message_id})),
-            ResponseBody::Error { code, .. } => Err(code),
-            _ => Err(ErrorCode::Internal),
+            ResponseBody::Error { code, .. } => Err(code.into()),
+            _ => Err(ErrorCode::Internal.into()),
         },
         Waits {} => {
             let waits = lock(&shared.store)
@@ -203,7 +227,7 @@ fn execute(
                 .filter(|w| w.waiter == pane)
                 .ok_or(ErrorCode::PermissionDenied)?;
             if wait.status != WaitStatusInfo::Pending {
-                return Err(ErrorCode::InvalidState);
+                return Err(ErrorCode::InvalidState.into());
             }
             let wait = store
                 .update_wait(id, WaitStatusInfo::Canceled, "canceled")
@@ -293,7 +317,25 @@ fn execute(
                 Exchange::Expect(spec),
             )
         }
-        Delegate { name, role, task } => delegate(shared, conn, pane, scope, name, role, task),
+        Delegate {
+            name,
+            role,
+            task,
+            machine: Some(machine),
+            memory_mib,
+        } => delegate_remote(shared, pane, scope, name, role, task, machine, memory_mib),
+        Delegate {
+            name,
+            role,
+            task,
+            machine: None,
+            ..
+        } => delegate(shared, conn, pane, scope, name, role, task),
+        RemoteStatus { assignment_uid } => remote_status(shared, pane, assignment_uid),
+        RemoteCancel {
+            assignment_uid,
+            reason,
+        } => remote_cancel(shared, pane, assignment_uid, reason),
     }
 }
 
@@ -307,7 +349,7 @@ fn wait(
     action: Exchange<'_>,
 ) -> Result<Value> {
     if timeout_ms > 3000 {
-        return Err(ErrorCode::InvalidRequest);
+        return Err(ErrorCode::InvalidRequest.into());
     }
     let deadline = Instant::now() + Duration::from_millis(timeout_ms.into());
     let mut store = lock(&shared.store);
@@ -356,14 +398,14 @@ fn delegate(
 ) -> Result<Value> {
     use poimen_config::{PermissionCeiling, config_root, validate_slug};
     if !parent.policy.can_spawn || parent.depth >= MAX_DEPTH || parent.policy.read_only {
-        return Err(ErrorCode::PermissionDenied);
+        return Err(ErrorCode::PermissionDenied.into());
     }
     validate_slug(&name).map_err(|_| ErrorCode::InvalidRequest)?;
     validate_payload(&task).map_err(|_| ErrorCode::InvalidRequest)?;
     let gate = family_gate(shared, &parent.root);
     let _gate = gate.try_lock().map_err(|_| ErrorCode::ResourceCapacity)?;
     if slots(shared, &parent)? == 0 {
-        return Err(ErrorCode::ResourceCapacity);
+        return Err(ErrorCode::ResourceCapacity.into());
     }
     let ws = pane.workspace();
     if lock(&shared.store)
@@ -372,7 +414,7 @@ fn delegate(
         .iter()
         .any(|a| a.name == name)
     {
-        return Err(ErrorCode::IdempotencyConflict);
+        return Err(ErrorCode::IdempotencyConflict.into());
     }
     let root = config_root(
         std::env::var_os("XDG_CONFIG_HOME").as_deref(),
@@ -381,7 +423,7 @@ fn delegate(
     .map_err(|_| ErrorCode::InvalidState)?;
     let cwd = PathBuf::from(&parent.cwd);
     if !cwd.is_absolute() || !cwd.is_dir() {
-        return Err(ErrorCode::InvalidState);
+        return Err(ErrorCode::InvalidState.into());
     }
     let project = cwd.join(".poimen/config.toml");
     let cfg = poimen_config::load(&root, Some(&project), shared.cfg.owner_uid)
@@ -411,7 +453,7 @@ fn delegate(
     let plan = crate::adapters::Plan::check(&cfg, &role, provider, false)
         .map_err(|_| ErrorCode::InvalidRequest)?;
     if !plan.injects_instructions() {
-        return Err(ErrorCode::InvalidRequest);
+        return Err(ErrorCode::InvalidRequest.into());
     }
     let model = role
         .model
@@ -482,12 +524,540 @@ fn delegate(
                 let _ = std::fs::remove_dir_all(&prepared.directory);
                 abandon();
             }
-            Err(code)
+            Err(code.into())
         }
         _ => {
             let _ = std::fs::remove_dir_all(&prepared.directory);
             abandon();
-            Err(ErrorCode::Internal)
+            Err(ErrorCode::Internal.into())
         }
+    }
+}
+
+fn now_epoch_ms() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0)
+}
+
+fn origin_machine_id(shared: &Shared) -> poimen_domain::topology::MachineId {
+    shared
+        .netd
+        .get()
+        .and_then(|n| n.id())
+        .and_then(|id| poimen_domain::topology::MachineId::parse(&id).ok())
+        .unwrap_or_else(poimen_domain::topology::MachineId::local)
+}
+
+fn resolve_online_peer(shared: &Shared, query: &str) -> Result<String> {
+    let q = query.trim().to_ascii_lowercase();
+    if q.len() < 4 || !q.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(CoordErr::with_msg(
+            ErrorCode::InvalidRequest,
+            "machine must be a hex peer ID or prefix of at least 4 hex characters",
+        ));
+    }
+    let netd = shared.netd.get().ok_or_else(|| {
+        CoordErr::with_msg(
+            ErrorCode::InvalidState,
+            "network link is off: enable [mesh] before delegating remotely",
+        )
+    })?;
+    let rows = match netd.call(RequestBody::MeshFleet, Duration::from_secs(5)) {
+        Ok(ResponseBody::MeshFleet { rows }) => rows,
+        Ok(ResponseBody::Error { code, message }) => return Err(CoordErr::with_msg(code, message)),
+        _ => {
+            return Err(CoordErr::with_msg(
+                ErrorCode::InvalidState,
+                "cannot query mesh fleet",
+            ));
+        }
+    };
+    let matches: Vec<_> = rows
+        .into_iter()
+        .filter(|r| r.id.to_ascii_lowercase().starts_with(&q))
+        .collect();
+    match matches.as_slice() {
+        [] => Err(CoordErr::with_msg(
+            ErrorCode::InvalidRequest,
+            format!("no mesh peer matching {query:?} in fleet"),
+        )),
+        [one] if one.state != "online" => Err(CoordErr::with_msg(
+            ErrorCode::InvalidState,
+            format!(
+                "target machine {} is {} (must be online)",
+                one.id, one.state
+            ),
+        )),
+        [one] => Ok(one.id.clone()),
+        _ => Err(CoordErr::with_msg(
+            ErrorCode::InvalidRequest,
+            format!("ambiguous peer prefix {query:?}; supply more hex characters"),
+        )),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn delegate_remote(
+    shared: &Shared,
+    pane: PaneId,
+    parent: Scope,
+    name: String,
+    role_name: String,
+    task: String,
+    machine_query: String,
+    memory_mib: Option<u64>,
+) -> Result<Value> {
+    use crate::store::assignments::{
+        AssignmentOffer, AssignmentPhase, ClaimAssignment, CommitStart, DEFAULT_CLAIM_TTL_MS,
+        FinishAssignment,
+    };
+    use poimen_config::validate_slug;
+    use poimen_protocol::delegation::{
+        DEFAULT_REMOTE_MEMORY_MIB, DelegationReply, DelegationRequest,
+    };
+
+    if !parent.policy.can_spawn || parent.depth >= MAX_DEPTH || parent.policy.read_only {
+        return Err(ErrorCode::PermissionDenied.into());
+    }
+    validate_slug(&name).map_err(|_| ErrorCode::InvalidRequest)?;
+    validate_payload(&task).map_err(|_| ErrorCode::InvalidRequest)?;
+    let mem_mib = memory_mib.unwrap_or(DEFAULT_REMOTE_MEMORY_MIB);
+    if mem_mib == 0 {
+        return Err(CoordErr::with_msg(
+            ErrorCode::InvalidRequest,
+            "memory_mib must be > 0",
+        ));
+    }
+    let target_peer = resolve_online_peer(shared, &machine_query)?;
+    let authority_a = origin_machine_id(shared);
+    let ws = pane.workspace();
+    let run_uid = uuid::Uuid::now_v7();
+    let node_uid = uuid::Uuid::now_v7();
+    let assignment_uid = uuid::Uuid::now_v7();
+    let attempt_uid = uuid::Uuid::now_v7();
+    let launch_req_id = uuid::Uuid::now_v7();
+    let now_ms = now_epoch_ms();
+
+    // 1. Offer + claim on origin A (fenced, single active assignment per node).
+    let claimed = {
+        let mut store = lock(&shared.store);
+        store
+            .offer_assignment(
+                &parent.policy.name,
+                uuid::Uuid::now_v7(),
+                &authority_a,
+                AssignmentOffer {
+                    uid: assignment_uid,
+                    workspace: ws.to_string(),
+                    name: name.clone(),
+                    run_uid,
+                    node_uid,
+                    target: target_peer.clone(),
+                    memory_bytes: mem_mib.saturating_mul(1024 * 1024),
+                    cpu_millis: 1000,
+                    input_revision: Some("remote-v1".into()),
+                },
+            )
+            .map_err(|e| CoordErr::with_msg(ErrorCode::Internal, format!("offer failed: {e:?}")))?;
+        store
+            .claim_assignment(
+                &target_peer,
+                uuid::Uuid::now_v7(),
+                &authority_a,
+                ClaimAssignment {
+                    uid: assignment_uid,
+                    requester_peer: target_peer.clone(),
+                    expected_version: 1,
+                    attempt_uid,
+                    claim_ttl_ms: DEFAULT_CLAIM_TTL_MS,
+                    now_ms,
+                },
+            )
+            .map_err(|e| CoordErr::with_msg(ErrorCode::Internal, format!("claim failed: {e:?}")))?
+    };
+
+    // 2. Ask destination B over authenticated `poimen/delegation/v1` to validate quota & launch.
+    let rpc = delegation::call_peer(
+        shared,
+        &target_peer,
+        &DelegationRequest::Launch {
+            assignment_uid,
+            attempt_uid,
+            fence: claimed.fence,
+            request_id: launch_req_id,
+            workspace: ws.to_string(),
+            name: name.clone(),
+            role: role_name.clone(),
+            task,
+            memory_mib: mem_mib,
+            permission_ceiling: parent.policy.permission_ceiling.clone(),
+            read_only: parent.policy.read_only,
+        },
+    );
+
+    let abort_offer = |reason: &str| {
+        let _ = lock(&shared.store).finish_assignment(
+            &parent.policy.name,
+            uuid::Uuid::now_v7(),
+            &authority_a,
+            FinishAssignment {
+                uid: assignment_uid,
+                expected_version: claimed.resource_version,
+                phase: AssignmentPhase::Closed,
+                reason: reason.to_owned(),
+            },
+        );
+    };
+
+    match rpc {
+        Ok(DelegationReply::Launched {
+            session_id,
+            pane_id,
+            workspace,
+            ..
+        }) => {
+            lock(&shared.store)
+                .commit_assignment_start(
+                    &target_peer,
+                    launch_req_id,
+                    &authority_a,
+                    CommitStart {
+                        uid: assignment_uid,
+                        requester_peer: target_peer.clone(),
+                        expected_version: claimed.resource_version,
+                        attempt_uid,
+                        fence: claimed.fence,
+                        now_ms: now_epoch_ms(),
+                    },
+                )
+                .map_err(|e| {
+                    CoordErr::with_msg(ErrorCode::Internal, format!("commit_start failed: {e:?}"))
+                })?;
+            Ok(json!({
+                "remote": true,
+                "machine": target_peer,
+                "name": name,
+                "role": role_name,
+                "assignment_uid": assignment_uid.to_string(),
+                "attempt_uid": attempt_uid.to_string(),
+                "fence": claimed.fence,
+                "session": session_id,
+                "pane": pane_id,
+                "workspace": workspace,
+                "phase": "committed",
+            }))
+        }
+        Ok(DelegationReply::Refused { code, message }) => {
+            abort_offer(&format!("refused:{code}"));
+            let mapped = match code.as_str() {
+                "zero_quota" | "forbidden" => ErrorCode::PermissionDenied,
+                "quota_sessions" | "quota_memory" | "capacity_wait" => ErrorCode::ResourceCapacity,
+                "conflict" => ErrorCode::IdempotencyConflict,
+                "invalid_request" => ErrorCode::InvalidRequest,
+                _ => ErrorCode::InvalidState,
+            };
+            Err(CoordErr::with_msg(mapped, format!("{code}: {message}")))
+        }
+        Ok(_) => {
+            abort_offer("unexpected_reply");
+            Err(CoordErr::with_msg(
+                ErrorCode::Internal,
+                "unexpected delegation reply from peer",
+            ))
+        }
+        Err(msg) => {
+            abort_offer("transport_error");
+            Err(CoordErr::with_msg(ErrorCode::InvalidState, msg))
+        }
+    }
+}
+
+fn remote_status(shared: &Shared, pane: PaneId, assignment_uid_str: String) -> Result<Value> {
+    use crate::store::results::{AcceptRemoteResult, sha256_hex};
+    use poimen_protocol::delegation::{DelegationReply, DelegationRequest};
+
+    let assignment_uid: uuid::Uuid = assignment_uid_str.parse().map_err(|_| {
+        CoordErr::with_msg(ErrorCode::InvalidRequest, "invalid assignment_uid UUID")
+    })?;
+    let authority_a = origin_machine_id(shared);
+    let rec = {
+        let store = lock(&shared.store);
+        let rec = store
+            .assignment_claim_record(assignment_uid)
+            .map_err(|e| CoordErr::with_msg(ErrorCode::Internal, format!("lookup failed: {e:?}")))?
+            .ok_or_else(|| {
+                CoordErr::with_msg(ErrorCode::InvalidRequest, "unknown assignment_uid")
+            })?;
+        let doc = store
+            .resource(assignment_uid)
+            .map_err(|e| CoordErr::with_msg(ErrorCode::Internal, format!("read failed: {e:?}")))?;
+        if doc.workspace != pane.workspace().to_string() {
+            return Err(ErrorCode::PermissionDenied.into());
+        }
+        rec
+    };
+    let (Some(attempt_uid), Some(fence)) = (rec.attempt_uid, rec.fence) else {
+        return Ok(json!({
+            "assignment_uid": assignment_uid.to_string(),
+            "machine": rec.destination,
+            "phase": rec.phase.as_str(),
+            "state": rec.phase.as_str(),
+        }));
+    };
+
+    // If A already accepted and acked the receipt for this (attempt_uid, fence), return it cleanly.
+    if let Ok(Some(existing)) = lock(&shared.store).result_receipt(attempt_uid, fence)
+        && existing.ack_confirmed
+    {
+        return Ok(json!({
+            "assignment_uid": assignment_uid.to_string(),
+            "attempt_uid": attempt_uid.to_string(),
+            "fence": fence,
+            "machine": rec.destination,
+            "phase": "closed",
+            "state": "finished",
+            "result_uid": existing.result_uid.to_string(),
+            "sha256": existing.digest,
+            "ack_confirmed": true,
+        }));
+    }
+
+    let reply = delegation::call_peer(
+        shared,
+        &rec.destination,
+        &DelegationRequest::Status {
+            assignment_uid,
+            attempt_uid,
+            fence,
+        },
+    )
+    .map_err(|m| CoordErr::with_msg(ErrorCode::InvalidState, m))?;
+
+    match reply {
+        DelegationReply::Status {
+            state,
+            session_id,
+            result_uid: Some(result_uid),
+            result_sha256: Some(expected_sha),
+            result_payload: Some(payload_text),
+            ..
+        } => {
+            if sha256_hex(payload_text.as_bytes()) != expected_sha {
+                return Err(CoordErr::with_msg(
+                    ErrorCode::InvalidEvidence,
+                    "remote result payload digest mismatch",
+                ));
+            }
+            let acceptance = lock(&shared.store)
+                .accept_remote_result(
+                    "coord-remote-status",
+                    uuid::Uuid::now_v7(),
+                    &authority_a,
+                    AcceptRemoteResult {
+                        result_uid,
+                        assignment_uid,
+                        source_peer: rec.destination.clone(),
+                        attempt_uid,
+                        fence,
+                        artifact_ref: format!(
+                            "remote-output:{}",
+                            session_id.as_deref().unwrap_or("unknown")
+                        ),
+                        expected_sha256: expected_sha.clone(),
+                        payload: payload_text.as_bytes().to_vec(),
+                        wait_id: None,
+                        now_ms: now_epoch_ms(),
+                    },
+                )
+                .map_err(|e| {
+                    CoordErr::with_msg(
+                        ErrorCode::InvalidEvidence,
+                        format!("accept_remote_result failed: {e:?}"),
+                    )
+                })?;
+
+            // Send idempotent ack_result back to B.
+            let ack_ok = matches!(
+                delegation::call_peer(
+                    shared,
+                    &rec.destination,
+                    &DelegationRequest::AckResult {
+                        result_uid,
+                        attempt_uid,
+                        fence,
+                        sha256: expected_sha.clone(),
+                        request_id: acceptance.receipt.ack_request_id,
+                    },
+                ),
+                Ok(DelegationReply::ResultAcked {
+                    resource_version, ..
+                }) if {
+                    let _ = lock(&shared.store).mark_result_ack_confirmed(
+                        attempt_uid,
+                        fence,
+                        resource_version,
+                    );
+                    true
+                }
+            );
+            Ok(json!({
+                "assignment_uid": assignment_uid.to_string(),
+                "attempt_uid": attempt_uid.to_string(),
+                "fence": fence,
+                "machine": rec.destination,
+                "phase": "closed",
+                "state": state,
+                "session": session_id,
+                "result_uid": result_uid.to_string(),
+                "sha256": expected_sha,
+                "payload": payload_text,
+                "ack_confirmed": ack_ok,
+            }))
+        }
+        DelegationReply::Status {
+            state, session_id, ..
+        } => Ok(json!({
+            "assignment_uid": assignment_uid.to_string(),
+            "attempt_uid": attempt_uid.to_string(),
+            "fence": fence,
+            "machine": rec.destination,
+            "phase": rec.phase.as_str(),
+            "state": state,
+            "session": session_id,
+        })),
+        DelegationReply::Refused { code, message } => Err(CoordErr::with_msg(
+            ErrorCode::InvalidState,
+            format!("{code}: {message}"),
+        )),
+        _ => Err(CoordErr::with_msg(
+            ErrorCode::Internal,
+            "unexpected status reply from peer",
+        )),
+    }
+}
+
+fn remote_cancel(
+    shared: &Shared,
+    pane: PaneId,
+    assignment_uid_str: String,
+    reason: Option<String>,
+) -> Result<Value> {
+    use crate::store::assignments::{AckAssignmentStop, AssignmentPhase, CancelAssignment};
+    use poimen_protocol::delegation::{DelegationReply, DelegationRequest};
+
+    let assignment_uid: uuid::Uuid = assignment_uid_str.parse().map_err(|_| {
+        CoordErr::with_msg(ErrorCode::InvalidRequest, "invalid assignment_uid UUID")
+    })?;
+    let authority_a = origin_machine_id(shared);
+    let reason = reason.unwrap_or_else(|| "agent_cancelled".into());
+
+    let (rec, cur_ver) = {
+        let store = lock(&shared.store);
+        let rec = store
+            .assignment_claim_record(assignment_uid)
+            .map_err(|e| CoordErr::with_msg(ErrorCode::Internal, format!("lookup failed: {e:?}")))?
+            .ok_or_else(|| {
+                CoordErr::with_msg(ErrorCode::InvalidRequest, "unknown assignment_uid")
+            })?;
+        let doc = store
+            .resource(assignment_uid)
+            .map_err(|e| CoordErr::with_msg(ErrorCode::Internal, format!("read failed: {e:?}")))?;
+        if doc.workspace != pane.workspace().to_string() {
+            return Err(ErrorCode::PermissionDenied.into());
+        }
+        (rec, doc.resource_version)
+    };
+
+    let cancel_ver = if rec.phase == AssignmentPhase::CancelPending {
+        cur_ver
+    } else if rec.phase == AssignmentPhase::Closed {
+        return Ok(json!({
+            "assignment_uid": assignment_uid.to_string(),
+            "machine": rec.destination,
+            "phase": "closed",
+            "stopped": false,
+        }));
+    } else {
+        let out = lock(&shared.store)
+            .request_assignment_cancel(
+                "coord-remote-cancel",
+                uuid::Uuid::now_v7(),
+                &authority_a,
+                CancelAssignment {
+                    uid: assignment_uid,
+                    expected_version: cur_ver,
+                    reason: reason.clone(),
+                    now_ms: now_epoch_ms(),
+                },
+            )
+            .map_err(|e| {
+                CoordErr::with_msg(ErrorCode::InvalidState, format!("cancel failed: {e:?}"))
+            })?;
+        if out.phase == AssignmentPhase::Closed {
+            return Ok(json!({
+                "assignment_uid": assignment_uid.to_string(),
+                "machine": rec.destination,
+                "phase": "closed",
+                "stopped": false,
+            }));
+        }
+        out.resource_version
+    };
+
+    let (Some(attempt_uid), Some(fence)) = (rec.attempt_uid, rec.fence) else {
+        return Ok(json!({
+            "assignment_uid": assignment_uid.to_string(),
+            "machine": rec.destination,
+            "phase": "cancel_pending",
+            "stopped": false,
+        }));
+    };
+
+    let reply = delegation::call_peer(
+        shared,
+        &rec.destination,
+        &DelegationRequest::Cancel {
+            assignment_uid,
+            attempt_uid,
+            fence,
+            reason,
+        },
+    )
+    .map_err(|m| CoordErr::with_msg(ErrorCode::InvalidState, m))?;
+
+    match reply {
+        DelegationReply::Cancelled { stopped, .. } => {
+            let _ = lock(&shared.store).acknowledge_assignment_stop(
+                &rec.destination,
+                uuid::Uuid::now_v7(),
+                &authority_a,
+                AckAssignmentStop {
+                    uid: assignment_uid,
+                    requester_peer: rec.destination.clone(),
+                    expected_version: cancel_ver,
+                    attempt_uid,
+                    fence,
+                    now_ms: now_epoch_ms(),
+                },
+            );
+            Ok(json!({
+                "assignment_uid": assignment_uid.to_string(),
+                "attempt_uid": attempt_uid.to_string(),
+                "fence": fence,
+                "machine": rec.destination,
+                "phase": "closed",
+                "stopped": stopped,
+            }))
+        }
+        DelegationReply::Refused { code, message } => Err(CoordErr::with_msg(
+            ErrorCode::InvalidState,
+            format!("{code}: {message}"),
+        )),
+        _ => Err(CoordErr::with_msg(
+            ErrorCode::Internal,
+            "unexpected cancel reply from peer",
+        )),
     }
 }

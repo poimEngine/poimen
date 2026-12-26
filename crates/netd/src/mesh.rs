@@ -90,6 +90,7 @@ impl Mesh {
             limits: Default::default(),
             terminals: settings.door.clone().map(terminal_connector),
             ssh: settings.door.clone().map(crate::ssh_bridge::connector),
+            delegation: settings.door.clone().map(delegation_connector),
         };
         let (local_tx, local_rx) = std::sync::mpsc::channel();
         let (net, inbox) = Net::start_with(
@@ -206,6 +207,19 @@ impl Drop for Mesh {
 fn terminal_connector(
     door: poimen_protocol::netd::DoorConfig,
 ) -> iroh_transport::TerminalConnector {
+    door_connector(door, poimen_protocol::netd::DoorKind::Terminal)
+}
+
+fn delegation_connector(
+    door: poimen_protocol::netd::DoorConfig,
+) -> iroh_transport::TerminalConnector {
+    door_connector(door, poimen_protocol::netd::DoorKind::Delegation)
+}
+
+fn door_connector(
+    door: poimen_protocol::netd::DoorConfig,
+    kind: poimen_protocol::netd::DoorKind,
+) -> iroh_transport::TerminalConnector {
     Arc::new(move |peer: &str| {
         let mut stream = std::os::unix::net::UnixStream::connect(&door.path)?;
         poimen_protocol::write_frame(
@@ -213,7 +227,7 @@ fn terminal_connector(
             &poimen_protocol::netd::DoorHello {
                 token: door.token.clone(),
                 peer: peer.to_owned(),
-                kind: Default::default(),
+                kind,
             },
         )
         .map_err(|e| io::Error::other(format!("{e:?}")))?;

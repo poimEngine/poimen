@@ -4,6 +4,7 @@
 //! See `docs/protocol/local.md`.
 
 pub mod coordination;
+pub mod delegation;
 mod frame;
 pub mod holder;
 mod message;

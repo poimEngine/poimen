@@ -46,6 +46,7 @@ async fn server(allowed: BTreeSet<iroh::EndpointId>, ssh: Option<SshConnector>) 
         bind: None,
         limits: Default::default(),
         terminals: None,
+        delegation: None,
         ssh,
     })
     .await
@@ -189,6 +190,7 @@ async fn a_machine_opens_a_tunnel_to_another_through_its_own_transport() {
         bind: None,
         limits: Default::default(),
         terminals: None,
+        delegation: None,
         ssh: None,
     })
     .await

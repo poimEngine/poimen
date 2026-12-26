@@ -143,6 +143,7 @@ fn client_door(path: &str, tickets: Tickets, net: Arc<crate::net::Net>) -> Optio
                             let _ = match hello.kind {
                                 DoorKind::Terminal => net.terminal(&peer, conn),
                                 DoorKind::Ssh => net.ssh(&peer, conn),
+                                DoorKind::Delegation => net.delegation(&peer, conn),
                             };
                         });
                     }

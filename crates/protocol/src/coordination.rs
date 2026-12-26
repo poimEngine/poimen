@@ -44,11 +44,25 @@ pub enum Coordination {
     },
     /// Acknowledge one processed inbox message.
     Ack { message_id: String },
-    /// Ask the daemon to start a named child with a configured role.
+    /// Ask the daemon to start a named child with a configured role (locally or on a remote mesh peer).
     Delegate {
         name: String,
         role: String,
         task: String,
+        /// Optional remote peer machine ID (or unique prefix >= 4 hex chars). Omit for local delegation.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        machine: Option<String>,
+        /// Optional memory budget in MiB when delegating remotely (defaults to 256 MiB).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        memory_mib: Option<u64>,
+    },
+    /// Query a delegated remote assignment's live status and recover verified SHA-256 results once finished.
+    RemoteStatus { assignment_uid: String },
+    /// Request cancellation (`cancel_pending`) of a delegated remote assignment and stop the remote session.
+    RemoteCancel {
+        assignment_uid: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reason: Option<String>,
     },
     /// Publish a result under a unique key for one recipient.
     Deliver {

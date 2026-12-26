@@ -41,7 +41,7 @@ def worker():
         assert "tools" in init["result"]["capabilities"], init
         rpc("notifications/initialized", {}, notify=True)
         tools = rpc("tools/list", {})["result"]["tools"]
-        assert len(tools) == 15 and all(t["name"].startswith("poimen_") for t in tools)
+        assert len(tools) == 17 and all(t["name"].startswith("poimen_") for t in tools)
         (directory / "ready").touch()
         while True:
             if not (directory / "request").exists():
