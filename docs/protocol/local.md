@@ -173,6 +173,12 @@ After `hello`, a client can probe the daemon's governor. The request uses positi
 
 `decision` is `allow`, `queue` or `deny`. The latter two include a reason string. `compiled` is added by the client when printing JSON. Prior requests and replies are unchanged. Older daemons can reject the unknown request. Treat this as a failed probe, never as permission to launch. Downstream Rust consumers matching either enum exhaustively need a new arm.
 
+### Memory of the machine and its sessions
+
+`{"id":2,"type":"resources"}` answers what admission would measure now: the total and what sets it (`limited_by` is `machine` or `cgroup_v2`), available memory, budget, the memory of the daemon, its plugins and the holders, and what is left of the budget and of the available memory. Each session that has not ended carries its use, `source` (`cgroup_v2` or `rss`), reservation, the part of it not in use yet, and the age of the reading. A session is charged the larger of its use and its reservation.
+
+`null` is unknown, never zero, and `problem` says why. While any session is unknown, `budget_left_bytes` and `available_left_bytes` are `null` too. The request takes no admission lock, does not touch the cached readings of admission and reserves nothing. It covers every workspace, so an agent's pane is refused. Older daemons cannot read it and answer `invalid_request` with id 0.
+
 ### Reading session state
 
 `list` returns the last confirmed state of every session and schedules a

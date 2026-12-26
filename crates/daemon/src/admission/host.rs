@@ -12,6 +12,8 @@ pub(super) struct Reading {
     pub available: Option<u64>,
     pub budget: Option<u64>,
     pub incomplete: bool,
+    /// A cgroup limit below the machine's memory sets the total.
+    pub limited: bool,
 }
 
 impl Reading {
@@ -33,6 +35,7 @@ impl Reading {
             available,
             budget: None,
             incomplete,
+            limited: false,
         }
     }
 
@@ -53,6 +56,7 @@ impl Reading {
                 self.incomplete = true;
                 continue;
             };
+            self.limited |= self.total.is_none_or(|total| limit < total);
             self.total = Some(limit.min(self.total.unwrap_or(limit)));
             if let Some(current) = fs::read_to_string(path.join("memory.current"))
                 .ok()
@@ -127,6 +131,7 @@ mod tests {
         assert!(read(None).snapshot().is_none());
         assert_eq!(read(None).budget, Some(700_000));
         fs::write(root.join("parent/memory.current"), "600000").unwrap();
+        assert!(read(None).limited);
         let measured = read(None).snapshot().unwrap();
         assert_eq!(
             (

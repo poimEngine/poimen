@@ -115,6 +115,48 @@ depend on a particular agent. It cannot run in a terminal.
 * **Errors** have a fixed text and the numeric code. The words of the agent and
   its error output are never copied, because they can contain credentials.
 
+### Agents that were tried
+
+On 2026-12-26, Linux x86-64, Node 25.9. The model was a server on the same machine, so
+the agents are real and the model is not. Codex was also tried with an account.
+
+| | Claude | Codex |
+| --- | --- | --- |
+| Adapter | `claude-agent-acp` 0.119.2 | `codex-acp` 2.18.0 |
+| Agent | the one it brings, and Claude Code 2.1.358 | 0.180.0, which it brings, and 0.179.0 |
+| Turn with a tool and its output | yes | yes |
+| Permission: accept and reject | yes; after a rejection the turn goes on | yes; a rejection ends the turn |
+| Interruption | yes, the command stops too | yes, the command stops too |
+| Correction during a turn | yes | yes |
+| New daemon while a permission waits | yes, same process, runs once | yes, same process, runs once |
+| `deny` | `plan`: asks before it writes a file or runs a command | not there |
+| `ask` | asks for both | asks for both |
+| `edit` | writes, and also runs simple commands on files, such as `touch` | writes, asks for commands that leave its sandbox |
+| `full` | does both | does both |
+| Plan to accept | yes | not there |
+| Without an account | refused before the message leaves | refused before the message leaves |
+| Launch in a terminal | yes | yes |
+| With a real account | not tried | tool, permission, interruption and new daemon |
+| Memory (PSS) with a permission waiting | 249 to 259 MiB, 2 processes | 256 to 258 MiB, 2 processes |
+
+Claude needs an API key: run its adapter with `--hide-claude-auth`, so that it does not
+offer a subscription. Codex uses the session of its own command. The memory is that of the
+adapter with its agent and is not part of what Poimen uses.
+
+To repeat it, or to try another version:
+
+```sh
+npm install --prefix DIR --ignore-scripts \
+  @agentclientprotocol/claude-agent-acp@0.119.2 @agentclientprotocol/codex-acp@2.18.0
+python3 -B tests/fixtures/real-agents/certify.py target/release/poimen DIR/node_modules
+```
+
+It needs Linux, about 900 MiB of disk and a minute. It is never part of CI. `--claude PATH`
+and `--codex PATH` choose the agent. `--account codex` spends the quota of your account.
+`--record DIR` writes the conversations. Those in `tests/fixtures/real-agents/recorded` were
+read before they were added: the folders are not real and lists of commands and models are
+empty. `cargo test --locked -p poimen-providers --test recorded` repeats them in CI.
+
 `tests/fixtures/fake-agent/acp SCENARIO` is an offline agent that speaks this
 protocol. `cargo test --locked -p poimen-providers --test acp` runs it.
 

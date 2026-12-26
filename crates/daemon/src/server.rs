@@ -490,6 +490,7 @@ fn handle_client(shared: Arc<Shared>, mut conn: UnixStream, client_id: ClientId)
                 estimate_mib,
                 budget_mib,
             } => policy_probe(shared.governor.as_ref(), estimate_mib, budget_mib),
+            RequestBody::Resources => shared.resources(),
             RequestBody::ResolvePane { pane } => handle_resolve_pane(&shared, pane),
             RequestBody::Inspect { session } => handle_inspect(&shared, session),
             RequestBody::Attach { session } => handle_attach(&shared, session, client_id),
@@ -2130,6 +2131,8 @@ fn allowed_for_pane(
         RequestBody::GrantAccess { .. }
         | RequestBody::RevokeAccess { .. }
         // Giving a remote machine access is the operator's call, never an agent's.
+        // It covers the sessions of every workspace.
+        | RequestBody::Resources
         | RequestBody::PeerGrant { .. }
         | RequestBody::PeerTerminals { .. }
         | RequestBody::PeerSsh { .. }
