@@ -19,6 +19,7 @@ pub mod watch;
 pub mod work;
 
 pub use client::{PoimenClient, SdkError};
+pub use poimen_domain::placement;
 pub use poimen_domain::session::SessionId;
 pub use poimen_domain::topology::{MachineId, PaneId, TabId, WorkspaceId};
 pub use poimen_protocol::{

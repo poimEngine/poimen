@@ -1159,7 +1159,7 @@ fn mesh_config() -> Option<poimen_config::Mesh> {
     cfg.enabled.then_some(cfg)
 }
 
-const MESH_USAGE: &str = "usage: poimen mesh id | grant PEER WORKSPACE [--kind KIND]... | terminals PEER WORKSPACE observe|write|off | ssh PEER on|off | ssh PEER [USER] [SSH_ARGS]... | quota PEER MIB SESSIONS | quota PEER off | terminal PEER SESSION [--write] | sessions PEER | revoke PEER [WORKSPACE] | grants [PEER] | create NETWORK | invite MEMBER | join INVITATION [--wait SECS] | remove MEMBER | members | fleet [--json] | enable [--relay URL]... [--port PORT] [--bind IP] [--advertise IP:PORT]... | disable | relay --host HOST [--contact EMAIL] | tunnel [--allow ID]... | doctor | pair | pending | approve CODE|ID | deny CODE|ID";
+const MESH_USAGE: &str = "usage: poimen mesh id | grant PEER WORKSPACE [--kind KIND]... | terminals PEER WORKSPACE observe|write|off | ssh PEER on|off | ssh PEER [USER] [SSH_ARGS]... | quota PEER MIB SESSIONS | quota PEER off | terminal PEER SESSION [--write] | sessions PEER | revoke PEER [WORKSPACE] | grants [PEER] | create NETWORK | invite MEMBER | join INVITATION [--wait SECS] | remove MEMBER | members | fleet [--json] | propose --memory-mib MIB [--role worker|lead] [--transfer-bytes N] [--transfer-files N] [--quota PEER=MIB[:SESSIONS]]... [--max-rtt-ms MS] [--json] | enable [--relay URL]... [--port PORT] [--bind IP] [--advertise IP:PORT]... | disable | relay --host HOST [--contact EMAIL] | tunnel [--allow ID]... | doctor | pair | pending | approve CODE|ID | deny CODE|ID";
 
 fn run_mesh(runtime_dir: &Path, args: &[String]) -> Result<(), String> {
     match args.first().map(String::as_str) {
@@ -1193,6 +1193,7 @@ fn run_mesh(runtime_dir: &Path, args: &[String]) -> Result<(), String> {
             mesh_access(runtime_dir, args)
         }
         Some("fleet") => mesh_fleet(runtime_dir, args),
+        Some("propose") => mesh_propose(runtime_dir, args),
         Some("enable" | "disable") => mesh_switch(args),
         Some("relay") => mesh_relay(runtime_dir, args),
         Some("tunnel") => {
@@ -1489,6 +1490,242 @@ fn mesh_fleet(runtime_dir: &Path, args: &[String]) -> Result<(), String> {
         ResponseBody::Error { code, message } => Err(fmt_daemon_error(code, &message)),
         other => Err(format!("unexpected reply: {other:?}")),
     }
+}
+
+/// Deterministic placement proposal over the local daemon's live telemetry and connected mesh
+/// fleet (P22 / #168, A23). Plain ASCII (<= 80 columns) or `--json`; never starts or migrates
+/// processes.
+fn mesh_propose(runtime_dir: &Path, args: &[String]) -> Result<(), String> {
+    use poimen_domain::placement::{
+        CandidateMachine, PlacementDemand, PlacementRole, TransferSummary, propose_machine,
+    };
+
+    let mut memory_mib: Option<u64> = None;
+    let mut role = PlacementRole::Worker;
+    let mut transfer_bytes: u64 = 0;
+    let mut transfer_files: u32 = 0;
+    let mut max_rtt_ms: Option<u64> = None;
+    let mut json = false;
+    // Peer quotas supplied explicitly for remote machines: (hex_prefix_lower, mem_mib, max_sessions).
+    let mut peer_quotas: Vec<(String, u64, u32)> = Vec::new();
+
+    let mut rest = args[1..].iter();
+    while let Some(flag) = rest.next() {
+        match flag.as_str() {
+            "--json" => json = true,
+            "--memory-mib" => {
+                let raw = rest.next().ok_or_else(|| MESH_USAGE.to_string())?;
+                memory_mib = Some(
+                    raw.parse::<u64>()
+                        .map_err(|_| format!("invalid --memory-mib value {raw:?}"))?,
+                );
+            }
+            "--role" => {
+                let raw = rest.next().ok_or_else(|| MESH_USAGE.to_string())?;
+                role = match raw.as_str() {
+                    "worker" => PlacementRole::Worker,
+                    "lead" => PlacementRole::Lead,
+                    _ => return Err(format!("invalid --role {raw:?}: expected worker or lead")),
+                };
+            }
+            "--transfer-bytes" => {
+                let raw = rest.next().ok_or_else(|| MESH_USAGE.to_string())?;
+                transfer_bytes = raw
+                    .parse::<u64>()
+                    .map_err(|_| format!("invalid --transfer-bytes value {raw:?}"))?;
+            }
+            "--transfer-files" => {
+                let raw = rest.next().ok_or_else(|| MESH_USAGE.to_string())?;
+                transfer_files = raw
+                    .parse::<u32>()
+                    .map_err(|_| format!("invalid --transfer-files value {raw:?}"))?;
+            }
+            "--max-rtt-ms" => {
+                let raw = rest.next().ok_or_else(|| MESH_USAGE.to_string())?;
+                max_rtt_ms = Some(
+                    raw.parse::<u64>()
+                        .map_err(|_| format!("invalid --max-rtt-ms value {raw:?}"))?,
+                );
+            }
+            "--quota" => {
+                let raw = rest.next().ok_or_else(|| MESH_USAGE.to_string())?;
+                let (peer, spec) = raw.split_once('=').ok_or_else(|| {
+                    format!("invalid --quota {raw:?}: expected PEER=MIB[:SESSIONS]")
+                })?;
+                let (mib_s, sess_s) = match spec.split_once(':') {
+                    Some((m, s)) => (m, Some(s)),
+                    None => (spec, None),
+                };
+                let mib: u64 = mib_s
+                    .parse()
+                    .map_err(|_| format!("invalid memory MiB in --quota {raw:?}"))?;
+                let sess: u32 = match sess_s {
+                    Some(s) => s
+                        .parse()
+                        .map_err(|_| format!("invalid sessions in --quota {raw:?}"))?,
+                    None => 1,
+                };
+                peer_quotas.push((peer.trim().to_ascii_lowercase(), mib, sess));
+            }
+            _ => return Err(MESH_USAGE.to_string()),
+        }
+    }
+
+    let mem_mib = memory_mib.ok_or_else(|| "missing required --memory-mib MIB".to_string())?;
+    let demand = PlacementDemand {
+        memory_bytes: mem_mib.saturating_mul(1024 * 1024),
+        cpu_millis: None,
+        disk_bytes: None,
+        gpu_required: false,
+        provider: None,
+        role,
+        transfer: TransferSummary {
+            files: transfer_files,
+            bytes: transfer_bytes,
+            manifest_valid: true,
+            contains_secrets: false,
+        },
+        max_cost_cents: None,
+        max_rtt_ms,
+    };
+
+    let mut client = DaemonClient::connect(runtime_dir)?;
+    let (local_mem, local_sessions) = match client.call(RequestBody::Resources)? {
+        ResponseBody::Resources { machine, sessions } => (machine, sessions),
+        ResponseBody::Error { code, message } => return Err(fmt_daemon_error(code, &message)),
+        other => return Err(format!("unexpected reply: {other:?}")),
+    };
+
+    let local_id = machine_id()
+        .ok()
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "local".into());
+    let local_managed_used = local_mem.budget_bytes.and_then(|b| {
+        local_mem
+            .budget_left_bytes
+            .map(|left| b.saturating_sub(left))
+    });
+    let local_unconsumed: u64 = local_sessions.iter().filter_map(|s| s.pending_bytes).sum();
+
+    let mut candidates = vec![CandidateMachine {
+        machine_id: local_id,
+        is_local: true,
+        online: true,
+        execution_authorized: true,
+        sample_age_secs: Some(0),
+        quota_memory_free_bytes: None,
+        quota_max_sessions: None,
+        active_sessions: local_sessions.len() as u32,
+        budget_bytes: local_mem.budget_bytes,
+        managed_used_bytes: local_managed_used,
+        host_available_bytes: local_mem.available_bytes,
+        unconsumed_reservations_bytes: local_unconsumed,
+        cpu_available_millis: None,
+        disk_available_bytes: None,
+        gpu_available: None,
+        available_providers: Vec::new(),
+        estimated_cost_cents: None,
+        rtt_ms: Some(0),
+        deadline_feasible: true,
+    }];
+
+    // Add connected mesh peers if the network link is running.
+    if let Ok(ResponseBody::MeshFleet { rows }) = client.call(RequestBody::MeshFleet) {
+        for r in rows {
+            let id_lower = r.id.to_ascii_lowercase();
+            let matched_quota = peer_quotas
+                .iter()
+                .find(|(prefix, _, _)| !prefix.is_empty() && id_lower.starts_with(prefix));
+            let total_bytes = r.mem_total_mib.map(|m| m.saturating_mul(1024 * 1024));
+            let avail_bytes = r.mem_available_mib.map(|m| m.saturating_mul(1024 * 1024));
+            let est_budget = total_bytes.map(|t| t.saturating_mul(70).saturating_div(100));
+            candidates.push(CandidateMachine {
+                machine_id: r.id,
+                is_local: false,
+                online: r.state == "online",
+                execution_authorized: matched_quota.is_some(),
+                sample_age_secs: r.age_secs,
+                quota_memory_free_bytes: matched_quota
+                    .map(|(_, mib, _)| mib.saturating_mul(1024 * 1024)),
+                quota_max_sessions: matched_quota.map(|(_, _, sess)| *sess),
+                active_sessions: r.sessions.unwrap_or(0),
+                budget_bytes: est_budget,
+                managed_used_bytes: est_budget.map(|_| 0),
+                host_available_bytes: avail_bytes,
+                unconsumed_reservations_bytes: 0,
+                cpu_available_millis: None,
+                disk_available_bytes: None,
+                gpu_available: None,
+                available_providers: Vec::new(),
+                estimated_cost_cents: None,
+                rtt_ms: r.rtt_ms,
+                deadline_feasible: true,
+            });
+        }
+    }
+
+    let proposal = propose_machine(&demand, &candidates);
+    if json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&proposal).map_err(|e| e.to_string())?
+        );
+        return Ok(());
+    }
+
+    match &proposal.selected {
+        Some(win) => {
+            let short = &win.machine_id[..12.min(win.machine_id.len())];
+            let where_s = if win.is_local { "local" } else { "remote" };
+            println!(
+                "PROPOSE  {short} ({where_s}) | margin {} MiB | sessions {}",
+                win.margin_bytes >> 20,
+                win.active_sessions
+            );
+        }
+        None => {
+            println!("PROPOSE  NONE (keep local or wait)");
+        }
+    }
+    println!("REASON   {}", proposal.tie_break_detail);
+    println!(
+        "DATA     {} bytes ({} files) | confirm: manual | no live migration",
+        proposal.data_to_move.bytes, proposal.data_to_move.files
+    );
+    if !proposal.candidates.is_empty() {
+        println!(
+            "\n{:<12} {:<6} {:>10} {:>8} {:<8}",
+            "ELIGIBLE", "LOC", "MARGIN", "SESS", "LIMIT"
+        );
+        for c in &proposal.candidates {
+            println!(
+                "{:<12} {:<6} {:>7} MiB {:>8} {:<8}",
+                &c.machine_id[..12.min(c.machine_id.len())],
+                if c.is_local { "local" } else { "remote" },
+                c.margin_bytes >> 20,
+                c.active_sessions,
+                format!("{:?}", c.bottleneck).to_ascii_lowercase(),
+            );
+        }
+    }
+    if !proposal.excluded.is_empty() {
+        println!("\n{:<12} {:<20} REASON", "EXCLUDED", "CODE");
+        for e in &proposal.excluded {
+            let tag = if e.refresh_telemetry {
+                " [refresh]"
+            } else {
+                ""
+            };
+            println!(
+                "{:<12} {:<20} {}{tag}",
+                &e.machine_id[..12.min(e.machine_id.len())],
+                format!("{:?}", e.code).to_ascii_lowercase(),
+                e.reason
+            );
+        }
+    }
+    Ok(())
 }
 
 /// Create a network, invite a machine, join one, remove a member, or show the network. Like the
