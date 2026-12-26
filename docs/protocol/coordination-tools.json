@@ -33,6 +33,16 @@
       "name": "poimen_capacity"
     },
     {
+      "description": "Inspect connected mesh machines, reachability, available memory, and local offered quotas.",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {},
+        "required": [],
+        "type": "object"
+      },
+      "name": "poimen_fleet"
+    },
+    {
       "description": "Send a direct brief, question or update to a workspace peer.",
       "inputSchema": {
         "additionalProperties": false,

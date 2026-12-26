@@ -96,6 +96,40 @@ fn execute(
             "slots":if scope.policy.can_spawn && !scope.policy.read_only && scope.depth<MAX_DEPTH {slots(shared,&scope)?} else {0},
             "policy":shared.governor.name()}),
         ),
+        Fleet {} => {
+            let quotas: Vec<_> = lock(&shared.store)
+                .peer_quotas_all(None)
+                .map_err(storage)?
+                .into_iter()
+                .map(|q| {
+                    json!({
+                        "peer": q.peer,
+                        "memory_mib": q.memory_mib,
+                        "max_sessions": q.max_sessions,
+                    })
+                })
+                .collect();
+            let Some(netd) = shared.netd.get() else {
+                return Ok(json!({
+                    "network_enabled": false,
+                    "local_id": null,
+                    "machines": [],
+                    "local_offered_quotas": quotas,
+                }));
+            };
+            let machines = match netd.call(RequestBody::MeshFleet, Duration::from_secs(5)) {
+                Ok(ResponseBody::MeshFleet { rows }) => rows,
+                Ok(ResponseBody::Error { code, .. }) => return Err(code),
+                Ok(_) => return Err(ErrorCode::Internal),
+                Err(_) => return Err(ErrorCode::InvalidState),
+            };
+            Ok(json!({
+                "network_enabled": true,
+                "local_id": netd.id(),
+                "machines": machines,
+                "local_offered_quotas": quotas,
+            }))
+        }
         List {} => {
             let agents = lock(&shared.store).list_agents(Some(ws)).map_err(storage)?;
             let reg = lock(&shared.registry);

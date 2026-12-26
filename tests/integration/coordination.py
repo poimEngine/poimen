@@ -41,7 +41,7 @@ def worker():
         assert "tools" in init["result"]["capabilities"], init
         rpc("notifications/initialized", {}, notify=True)
         tools = rpc("tools/list", {})["result"]["tools"]
-        assert len(tools) == 14 and all(t["name"].startswith("poimen_") for t in tools)
+        assert len(tools) == 15 and all(t["name"].startswith("poimen_") for t in tools)
         (directory / "ready").touch()
         while True:
             if not (directory / "request").exists():
@@ -218,6 +218,13 @@ def check(binary, root):
         assert late["wait"]["id"] == pending["wait"]["id"] and late["wait"]["status"] == "resolved"
         assert late["artifact_ref"] == f"poimen:message:{late['message_id']}:sha256:{digest}"
         assert late["evidence"]["sha256"] == digest and late["evidence"]["accepted_at_ms"]
+        fleet_cli = call("lead", "cli", "fleet")
+        fleet_mcp = call("lead", "mcp", "fleet")
+        assert fleet_cli == fleet_mcp
+        assert fleet_cli["network_enabled"] is False
+        assert fleet_cli["local_id"] is None
+        assert fleet_cli["machines"] == []
+        assert fleet_cli["local_offered_quotas"] == []
         assert call("worker", "mcp", "submit", target="lead", key="after", **proof) == late
         changed = dict(proof, payload="{}", sha256=hashlib.sha256(b"{}").hexdigest())
         assert call("worker", "cli", "submit", target="lead", key="after", **changed)["code"] == "idempotency_conflict"

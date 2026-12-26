@@ -28,6 +28,8 @@ pub enum Coordination {
     List {},
     /// Inspect local delegation limits and remaining slots.
     Capacity {},
+    /// Inspect connected mesh machines, reachability, available memory, and local offered quotas.
+    Fleet {},
     /// Send a direct brief, question or update to a workspace peer.
     Send {
         target: String,

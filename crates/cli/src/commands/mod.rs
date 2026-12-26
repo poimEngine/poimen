@@ -4,7 +4,7 @@ use std::path::Path;
 
 pub fn coordinate(runtime: &Path, args: &[String]) -> Result<(), CliError> {
     let usage = || {
-        CliError::Usage{json:true,message:"usage: poimen agent coord <identity|list|capacity|send|inbox|ack|delegate|deliver|wait|submit|expect|read|waits|cancel> [--target NAME] [--key KEY] [--payload TEXT] [--input-revision REV --format text|json|table/v1] [--sha256 HEX] [--kind KIND] [--unread] [--cursor CURSOR] [--message-id ID] [--name NAME --role ROLE --task TEXT] [--timeout-ms 0..3000] [--wait-id ID]".into()}
+        CliError::Usage{json:true,message:"usage: poimen agent coord <identity|list|capacity|fleet|send|inbox|ack|delegate|deliver|wait|submit|expect|read|waits|cancel> [--target NAME] [--key KEY] [--payload TEXT] [--input-revision REV --format text|json|table/v1] [--sha256 HEX] [--kind KIND] [--unread] [--cursor CURSOR] [--message-id ID] [--name NAME --role ROLE --task TEXT] [--timeout-ms 0..3000] [--wait-id ID]".into()}
     };
     let (op, options) = args.split_first().ok_or_else(usage)?;
     let mut input = json!({"op":op});
