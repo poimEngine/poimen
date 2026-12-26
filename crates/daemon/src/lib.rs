@@ -30,8 +30,9 @@ pub use reconcile::{ReconcileReport, reconcile};
 pub use server::serve_until_with_net;
 pub use server::{Config, serve, serve_until, serve_until_with_governor};
 pub use store::assignments::{
-    ASSIGNMENT_KIND, AssignmentOffer, AssignmentPhase, AssignmentSpec, FinishAssignment, PullWait,
-    parse_assignment,
+    ASSIGNMENT_KIND, AssignmentOffer, AssignmentPhase, AssignmentSpec, ClaimAssignment,
+    ClaimReceipt, CommitStart, CommitStartReceipt, DEFAULT_CLAIM_TTL_MS, FinishAssignment,
+    PullWait, RemoteAttempt, RemoteAttemptPhase, RemoteReservation, parse_assignment,
 };
 pub use store::peers::{Denied, PeerDenied, PeerGrant, valid_peer};
 pub use store::{RequestOutcome, RequestReconcileReport, Store, state_db_path};

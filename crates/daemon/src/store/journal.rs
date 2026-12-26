@@ -16,6 +16,8 @@ const TABLES: &[&str] = &[
     "agents",
     "access_grants",
     "resources",
+    "node_fences",
+    "assignment_claims",
     "managed_patterns",
     "pattern_outputs",
     "pattern_questions",
