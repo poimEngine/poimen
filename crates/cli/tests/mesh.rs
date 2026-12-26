@@ -599,6 +599,8 @@ mod network {
             !out(&run(&a, &["members"])).contains("epoch 2"),
             "joined before approval"
         );
+        // A person takes longer than the 10 s an ordinary request is given.
+        thread::sleep(Duration::from_secs(11));
         let approved = run(&a, &["approve", &code]);
         assert!(approved.status.success(), "{}", err(&approved));
         let status = joiner.wait().unwrap();

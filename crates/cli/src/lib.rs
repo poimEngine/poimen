@@ -33,7 +33,7 @@ use poimen_sdk::{CommunityGovernor, ResourceGovernor};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::{Arc, atomic::AtomicBool};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 const USAGE: &str = "\
 poimen — persistent runtime for coding agents and shells
@@ -1508,8 +1508,19 @@ fn mesh_network(runtime_dir: &Path, args: &[String]) -> Result<(), String> {
         }
         _ => return Err(usage()),
     };
+    // The daemon answers within what a join was given plus 15 s: outwait it, so that its answer is
+    // the one shown and not a time-out of this end.
+    let wait_ms = match &request {
+        RequestBody::MeshJoin { wait_ms, .. } => *wait_ms,
+        _ => 0,
+    };
+    let patience = Duration::from_millis(u64::from(wait_ms)) + Duration::from_secs(20);
     let mut client = DaemonClient::connect(runtime_dir)?;
-    match client.call(request)? {
+    let reply = client
+        .0
+        .call_until(request, Instant::now() + patience)
+        .map_err(|e| e.to_string())?;
+    match reply {
         ResponseBody::MeshNetwork {
             role,
             network_id,
