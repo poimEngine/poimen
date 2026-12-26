@@ -1324,6 +1324,21 @@ impl Store {
         Ok(())
     }
 
+    /// Reserve once. A duplicate preparation must never overwrite an active reservation.
+    pub(crate) fn prepare_remote_attempt(
+        &self,
+        attempt: &RemoteAttempt,
+        res: &RemoteReservation,
+    ) -> io::Result<()> {
+        let tx = self.conn.unchecked_transaction().map_err(db_err)?;
+        self.record_remote_attempt(attempt)?;
+        if self.remote_reservation(attempt.attempt_uid)?.is_some() {
+            return Err(io::Error::other("remote reservation already exists"));
+        }
+        self.hold_remote_reservation(res)?;
+        tx.commit().map_err(db_err)
+    }
+
     pub fn record_remote_attempt(&self, attempt: &RemoteAttempt) -> io::Result<()> {
         self.conn
             .execute(

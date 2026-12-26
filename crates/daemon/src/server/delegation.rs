@@ -10,7 +10,9 @@ use crate::holder_client::connect_and_hello;
 use crate::store::assignments::{RemoteAttempt, RemoteAttemptPhase, RemoteReservation};
 use crate::store::results::{AckRemoteResult, PublishRemoteResult};
 use poimen_domain::topology::MachineId;
-use poimen_protocol::delegation::{DelegationReply, DelegationRequest, MAX_RESULT_PAYLOAD_BYTES};
+use poimen_protocol::delegation::{
+    DelegationReply, DelegationRequest, LaunchId, MAX_RESULT_PAYLOAD_BYTES, StartPermit,
+};
 use poimen_protocol::holder::{
     HolderRequest, HolderRequestBody, HolderResponse, HolderResponseBody,
 };
@@ -45,6 +47,14 @@ pub(super) fn call_peer(
     target_peer: &str,
     request: &DelegationRequest,
 ) -> Result<DelegationReply, String> {
+    let mut stream = open_peer(shared, target_peer)?;
+    write_frame(&mut stream, request)
+        .map_err(|e| format!("delegation request write failed: {e:?}"))?;
+    read_frame::<_, DelegationReply>(&mut stream)
+        .map_err(|e| format!("delegation reply failed: {e:?}"))
+}
+
+pub(super) fn open_peer(shared: &Shared, target_peer: &str) -> Result<UnixStream, String> {
     let netd = shared
         .netd
         .get()
@@ -64,10 +74,7 @@ pub(super) fn call_peer(
         },
     )
     .map_err(|e| format!("delegation hello failed: {e:?}"))?;
-    write_frame(&mut stream, request)
-        .map_err(|e| format!("delegation request write failed: {e:?}"))?;
-    read_frame::<_, DelegationReply>(&mut stream)
-        .map_err(|e| format!("delegation reply failed: {e:?}"))
+    Ok(stream)
 }
 
 /// Destination B: serve one authenticated `DoorKind::Delegation` RPC stream from `peer`.
@@ -94,7 +101,7 @@ pub(super) fn serve(shared: &Arc<Shared>, peer: &str, mut conn: UnixStream) {
             attempt_uid,
             fence,
             request_id,
-            workspace,
+            workspace: _,
             name,
             role,
             task,
@@ -110,7 +117,6 @@ pub(super) fn serve(shared: &Arc<Shared>, peer: &str, mut conn: UnixStream) {
                 attempt_uid,
                 fence,
                 request_id,
-                workspace,
                 name,
                 role,
                 task,
@@ -154,7 +160,6 @@ struct LaunchArgs {
     attempt_uid: Uuid,
     fence: u64,
     request_id: Uuid,
-    workspace: String,
     name: String,
     role: String,
     task: String,
@@ -174,7 +179,7 @@ fn local_machine_id(shared: &Shared) -> MachineId {
 
 fn handle_launch(
     shared: &Arc<Shared>,
-    conn: &UnixStream,
+    mut conn: &UnixStream,
     peer: &str,
     args: LaunchArgs,
 ) -> DelegationReply {
@@ -186,96 +191,36 @@ fn handle_launch(
         return refused("invalid_request", "invalid permission_ceiling");
     };
 
-    // Idempotent replay: if this exact (assignment_uid, attempt_uid, fence) already launched a
-    // holder on B, return the existing session without launching a duplicate.
-    if let Ok(Some(existing)) =
-        lock(&shared.store).remote_attempt_for_assignment(peer, args.assignment_uid)
-        && existing.attempt_uid == args.attempt_uid
-        && existing.fence == args.fence
-        && let Some(holder_uid) = existing.holder_uid
-    {
-        return DelegationReply::Launched {
-            assignment_uid: args.assignment_uid,
-            attempt_uid: args.attempt_uid,
-            fence: args.fence,
-            session_id: holder_uid,
-            pane_id: None,
-            workspace: args.workspace,
-        };
-    }
-
-    // Step 1: Enforce destination B's offered peer quota (`poimen mesh quota`).
-    let quota = match lock(&shared.store).peer_quota(peer) {
-        Ok(Some(q)) => q,
-        Ok(None) => {
-            return refused(
-                "zero_quota",
-                "target machine offers zero quota to this peer; run `poimen mesh quota <PEER> <MIB> <SESSIONS>` on the target machine",
-            );
-        }
-        Err(e) => return refused("internal", format!("quota lookup failed: {e}")),
+    // Refresh known holders without holding the store across registry operations.
+    let Ok(prior) = lock(&shared.store).remote_attempts_for_origin(peer) else {
+        return refused("internal", "cannot check active attempts");
     };
-
-    // Refresh any tracked remote attempts for `peer` so finished sessions release quota slots.
-    let prior_attempts = lock(&shared.store)
-        .remote_attempts_for_origin(peer)
-        .unwrap_or_default();
-    let mut active_sessions = 0u32;
-    let mut used_bytes = 0u64;
-    for att in prior_attempts {
-        if !matches!(
-            att.phase,
-            RemoteAttemptPhase::Claiming
-                | RemoteAttemptPhase::Committed
-                | RemoteAttemptPhase::SpawnIntended
-                | RemoteAttemptPhase::Running
-        ) {
-            continue;
-        }
-        let still_live = if let Some(sid_str) = &att.holder_uid
-            && let Ok(sid) = sid_str.parse::<SessionId>()
+    for att in prior {
+        if att.phase == RemoteAttemptPhase::Running
+            && let Some(sid) = att.holder_uid.and_then(|id| id.parse::<SessionId>().ok())
         {
             refresh_entry(&shared.registry, sid);
-            lock(&shared.registry)
+            if lock(&shared.registry)
                 .sessions
                 .get(&sid)
-                .is_some_and(|e| !e.session.state().is_final())
-        } else {
-            true
-        };
-        if still_live {
-            active_sessions = active_sessions.saturating_add(1);
-            if let Ok(Some(res)) = lock(&shared.store).remote_reservation(att.attempt_uid) {
-                used_bytes = used_bytes.saturating_add(res.bytes);
+                .is_some_and(|e| e.session.state().is_final())
+            {
+                let store = lock(&shared.store);
+                let _ =
+                    store.set_remote_attempt_phase(att.attempt_uid, RemoteAttemptPhase::Finished);
+                let _ = store.set_remote_reservation_phase(att.attempt_uid, "released");
             }
-        } else {
-            let store = lock(&shared.store);
-            let _ = store.set_remote_reservation_phase(att.attempt_uid, "released");
-            let _ = store.set_remote_attempt_phase(att.attempt_uid, RemoteAttemptPhase::Finished);
         }
     }
-
-    if active_sessions >= quota.max_sessions {
-        return refused(
-            "quota_sessions",
-            format!(
-                "peer active remote sessions ({active_sessions}) reached quota max_sessions ({})",
-                quota.max_sessions
-            ),
-        );
-    }
+    let launch = LaunchId {
+        assignment_uid: args.assignment_uid,
+        attempt_uid: args.attempt_uid,
+        fence: args.fence,
+        request_id: args.request_id,
+    };
     let requested_bytes = args.memory_mib.saturating_mul(1024 * 1024);
-    let quota_bytes = quota.memory_mib.saturating_mul(1024 * 1024);
-    if used_bytes.saturating_add(requested_bytes) > quota_bytes {
-        return refused(
-            "quota_memory",
-            format!(
-                "requested {} MiB exceeds remaining peer memory quota (used {} / {} MiB)",
-                args.memory_mib,
-                used_bytes / (1024 * 1024),
-                quota.memory_mib
-            ),
-        );
+    if let Some(err) = quota_error(&lock(&shared.store), peer, requested_bytes, None) {
+        return err;
     }
 
     // Step 2: Load B's own configuration, intersect role ceilings, and prepare private attempt dir.
@@ -376,35 +321,10 @@ fn handle_launch(
         Err(e) => return refused("invalid_state", format!("prepare failed: {e}")),
     };
 
-    // Step 3: Persist local reservation + `spawn_intended` BEFORE launching holder (A15/A16).
-    let now_ms = now_epoch_ms();
-    {
-        let store = lock(&shared.store);
-        let res = RemoteReservation {
-            attempt_uid: args.attempt_uid,
-            assignment_uid: args.assignment_uid,
-            origin: peer.to_owned(),
-            bytes: requested_bytes,
-            cpu_millis: 1000,
-            expires_at_ms: now_ms.saturating_add(crate::DEFAULT_CLAIM_TTL_MS),
-            phase: "held".into(),
-        };
-        if let Err(e) = store.hold_remote_reservation(&res) {
-            return refused("internal", format!("cannot hold reservation: {e}"));
-        }
-        let attempt = RemoteAttempt {
-            attempt_uid: args.attempt_uid,
-            origin: peer.to_owned(),
-            assignment_uid: args.assignment_uid,
-            fence: args.fence,
-            commit_request_id: args.request_id,
-            holder_uid: None,
-            phase: RemoteAttemptPhase::SpawnIntended,
-        };
-        if let Err(e) = store.record_remote_attempt(&attempt) {
-            let _ = store.set_remote_reservation_phase(args.attempt_uid, "released");
-            return refused("conflict", format!("cannot record remote attempt: {e}"));
-        }
+    // No holder may be launched until A has durably committed this exact attempt.
+    if let Some(err) = prepare_start(&shared.store, &mut conn, peer, launch, requested_bytes) {
+        let _ = std::fs::remove_dir_all(&prepared.directory);
+        return err;
     }
 
     let scope = Scope {
@@ -430,7 +350,12 @@ fn handle_launch(
         ResponseBody::Created { info } => {
             let sid = info.id.to_string();
             let store = lock(&shared.store);
-            let _ = store.bind_remote_attempt_holder(args.attempt_uid, &sid);
+            if store
+                .bind_remote_attempt_holder(args.attempt_uid, &sid)
+                .is_err()
+            {
+                return refused("ambiguous", "cannot record remote holder");
+            }
             let _ = store.set_remote_reservation_phase(args.attempt_uid, "consumed");
             let workspace = info
                 .topology
@@ -446,6 +371,14 @@ fn handle_launch(
                 workspace,
             }
         }
+        ResponseBody::Error {
+            code: ErrorCode::AmbiguousRecovery | ErrorCode::Internal,
+            ..
+        } => {
+            let _ = lock(&shared.store)
+                .set_remote_attempt_phase(args.attempt_uid, RemoteAttemptPhase::Ambiguous);
+            refused("ambiguous", "cannot confirm holder start")
+        }
         ResponseBody::Error { code, message } => {
             let store = lock(&shared.store);
             let _ = store.set_remote_reservation_phase(args.attempt_uid, "released");
@@ -460,15 +393,141 @@ fn handle_launch(
             };
             refused(err_code, message)
         }
-        _ => {
-            let store = lock(&shared.store);
-            let _ = store.set_remote_reservation_phase(args.attempt_uid, "released");
-            let _ = store
-                .set_remote_attempt_phase(args.attempt_uid, RemoteAttemptPhase::FailedBeforeStart);
-            let _ = std::fs::remove_dir_all(&prepared.directory);
-            refused("internal", "unexpected create response")
+        _ => refused("ambiguous", "unexpected create response"),
+    }
+}
+
+fn quota_error(
+    store: &Store,
+    peer: &str,
+    bytes: u64,
+    exclude: Option<Uuid>,
+) -> Option<DelegationReply> {
+    let quota = match store.peer_quota(peer) {
+        Ok(Some(q)) => q,
+        Ok(None) => {
+            return Some(refused(
+                "zero_quota",
+                "target offers zero quota; run poimen mesh quota <PEER> <MIB> <SESSIONS> on the target",
+            ));
+        }
+        Err(_) => return Some(refused("internal", "quota lookup failed")),
+    };
+    let Ok(prior) = store.remote_attempts_for_origin(peer) else {
+        return Some(refused("internal", "cannot check active attempts"));
+    };
+    let mut sessions = 0u32;
+    let mut used = 0u64;
+    for att in prior {
+        if Some(att.attempt_uid) == exclude
+            || matches!(
+                att.phase,
+                RemoteAttemptPhase::Finished | RemoteAttemptPhase::FailedBeforeStart
+            )
+        {
+            continue;
+        }
+        let Ok(Some(res)) = store.remote_reservation(att.attempt_uid) else {
+            return Some(refused("internal", "cannot verify remote reservation"));
+        };
+        // A crashed preparation cannot consume quota forever. An expired permit is rejected below.
+        if att.phase == RemoteAttemptPhase::Claiming && res.expires_at_ms < now_epoch_ms() {
+            continue;
+        }
+        sessions = sessions.saturating_add(1);
+        used = used.saturating_add(res.bytes);
+    }
+    if sessions >= quota.max_sessions {
+        return Some(refused(
+            "quota_sessions",
+            format!("peer reached quota max_sessions ({})", quota.max_sessions),
+        ));
+    }
+    if used.saturating_add(bytes) > quota.memory_mib.saturating_mul(1024 * 1024) {
+        return Some(refused(
+            "quota_memory",
+            "request exceeds remaining peer memory quota",
+        ));
+    }
+    None
+}
+
+pub(super) fn prepare_start(
+    store: &Mutex<Store>,
+    stream: &mut (impl io::Read + io::Write),
+    peer: &str,
+    launch: LaunchId,
+    bytes: u64,
+) -> Option<DelegationReply> {
+    let LaunchId {
+        assignment_uid,
+        attempt_uid,
+        fence,
+        request_id,
+    } = launch;
+    let attempt = RemoteAttempt {
+        attempt_uid,
+        origin: peer.into(),
+        assignment_uid,
+        fence,
+        commit_request_id: request_id,
+        holder_uid: None,
+        phase: RemoteAttemptPhase::Claiming,
+    };
+    let res = RemoteReservation {
+        attempt_uid,
+        assignment_uid,
+        origin: peer.into(),
+        bytes,
+        cpu_millis: 1000,
+        expires_at_ms: now_epoch_ms().saturating_add(crate::DEFAULT_CLAIM_TTL_MS),
+        phase: "held".into(),
+    };
+    {
+        let db = lock(store);
+        if !matches!(
+            db.remote_attempt_for_assignment(peer, assignment_uid),
+            Ok(None)
+        ) {
+            return Some(refused(
+                "conflict",
+                "assignment already prepared; query remote-status",
+            ));
+        }
+        if let Some(err) = quota_error(&db, peer, bytes, None) {
+            return Some(err);
+        }
+        if db.prepare_remote_attempt(&attempt, &res).is_err() {
+            return Some(refused("conflict", "cannot reserve remote attempt"));
         }
     }
+    let permitted = write_frame(stream, &DelegationReply::Prepared { launch }).is_ok()
+        && matches!(read_frame::<_, StartPermit>(stream), Ok(p) if p.committed == launch);
+
+    // Serialize the last check and spawn intent with cancellation. No network I/O under this lock.
+    let db = lock(store);
+    if !matches!(db.remote_attempt_for_assignment(peer, assignment_uid), Ok(Some(current)) if current == attempt)
+    {
+        return Some(refused("conflict", "preparation no longer active"));
+    }
+    let error = if !permitted || now_epoch_ms() > res.expires_at_ms {
+        refused(
+            "invalid_request",
+            "missing, mismatched or expired start permit",
+        )
+    } else if let Some(err) = quota_error(&db, peer, bytes, Some(attempt_uid)) {
+        err
+    } else if db
+        .set_remote_attempt_phase(attempt_uid, RemoteAttemptPhase::SpawnIntended)
+        .is_ok()
+    {
+        return None;
+    } else {
+        refused("internal", "cannot record spawn intent")
+    };
+    let _ = db.set_remote_attempt_phase(attempt_uid, RemoteAttemptPhase::FailedBeforeStart);
+    let _ = db.set_remote_reservation_phase(attempt_uid, "released");
+    Some(error)
 }
 
 fn read_session_snapshot(dir: &Path, session: SessionId) -> Vec<u8> {
@@ -556,7 +615,7 @@ fn handle_status(
                 assignment_uid,
                 attempt_uid,
                 fence,
-                state: "finished".into(),
+                state: "ambiguous".into(),
                 session_id: Some(sid_str),
                 result_uid: None,
                 result_sha256: None,
@@ -635,34 +694,69 @@ fn handle_cancel(
     fence: u64,
     _reason: &str,
 ) -> DelegationReply {
-    let attempt = match lock(&shared.store).remote_attempt_for_assignment(peer, assignment_uid) {
+    confirm_stop(
+        &shared.store,
+        peer,
+        assignment_uid,
+        attempt_uid,
+        fence,
+        |sid| {
+            refresh_entry(&shared.registry, sid);
+            let done = lock(&shared.registry)
+                .sessions
+                .get(&sid)
+                .is_some_and(|entry| entry.session.state().is_final());
+            done || matches!(handle_stop(shared, sid), ResponseBody::Stopping { .. })
+        },
+    )
+}
+
+pub(super) fn confirm_stop(
+    store: &Mutex<Store>,
+    peer: &str,
+    assignment_uid: Uuid,
+    attempt_uid: Uuid,
+    fence: u64,
+    stop: impl FnOnce(SessionId) -> bool,
+) -> DelegationReply {
+    let mut db = lock(store);
+    let attempt = match db.remote_attempt_for_assignment(peer, assignment_uid) {
         Ok(Some(a)) if a.attempt_uid == attempt_uid && a.fence == fence => a,
         Ok(Some(_)) => return refused("conflict", "attempt_uid or fence mismatch"),
         Ok(None) => return refused("not_found", "unknown remote assignment for peer"),
         Err(e) => return refused("internal", format!("attempt lookup failed: {e}")),
     };
-    let mut stopped = false;
-    if let Some(sid_str) = &attempt.holder_uid
-        && let Ok(sid) = sid_str.parse::<SessionId>()
-    {
-        refresh_entry(&shared.registry, sid);
-        let is_live = lock(&shared.registry)
-            .sessions
-            .get(&sid)
-            .is_some_and(|e| !e.session.state().is_final());
-        if is_live {
-            let _ = handle_stop(shared, sid);
-            stopped = true;
+    let phase = match attempt.phase {
+        RemoteAttemptPhase::Claiming | RemoteAttemptPhase::FailedBeforeStart => {
+            RemoteAttemptPhase::FailedBeforeStart
         }
+        RemoteAttemptPhase::Finished => RemoteAttemptPhase::Finished,
+        RemoteAttemptPhase::Running => {
+            drop(db);
+            if !attempt
+                .holder_uid
+                .and_then(|id| id.parse().ok())
+                .is_some_and(stop)
+            {
+                return refused("cancel_pending", "holder stop unconfirmed");
+            }
+            db = lock(store);
+            RemoteAttemptPhase::Finished
+        }
+        _ => return refused("cancel_pending", "start not yet reconciled"),
+    };
+    if db.set_remote_attempt_phase(attempt_uid, phase).is_err()
+        || db
+            .set_remote_reservation_phase(attempt_uid, "released")
+            .is_err()
+    {
+        return refused("cancel_pending", "cannot record stop");
     }
-    let store = lock(&shared.store);
-    let _ = store.set_remote_reservation_phase(attempt_uid, "released");
-    let _ = store.set_remote_attempt_phase(attempt_uid, RemoteAttemptPhase::Finished);
     DelegationReply::Cancelled {
         assignment_uid,
         attempt_uid,
         fence,
-        stopped,
+        stopped: true,
     }
 }
 
