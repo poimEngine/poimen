@@ -3,6 +3,7 @@
 pub mod claim;
 pub mod patterns;
 pub mod pull;
+pub mod result;
 pub use crate::queue::Outcome;
 use crate::{
     ResourceError, Store,
