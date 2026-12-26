@@ -516,11 +516,12 @@ impl Network {
             role = next;
             // The request is lost if the authority could not be reached yet. The one before must
             // have left, or they would pile up behind a slow dial.
-            if waited.timed_out() && !self.held.load(Ordering::SeqCst) && net.drain(Duration::ZERO)
+            if waited.timed_out()
+                && !self.held.load(Ordering::SeqCst)
+                && net.drain(Duration::ZERO)
+                && let Ok(frame) = request()
             {
-                if let Ok(frame) = request() {
-                    let _ = net.send(frame);
-                }
+                let _ = net.send(frame);
             }
         }
         drop(role);
