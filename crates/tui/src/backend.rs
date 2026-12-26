@@ -681,6 +681,7 @@ fn begin_remote(
                 screen: None,
                 note: "connecting...".into(),
                 writable: false,
+                assignment_phase: None,
             };
             *pending = Some(rx);
             state.overlay = OverlayMode::Remote;
