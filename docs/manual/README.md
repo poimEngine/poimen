@@ -929,6 +929,34 @@ Poimen reserva un 15 % para coordinación. Estima 256 MiB para Lead, 128 para Ac
 
 Si recibes `queued: resource_capacity`, el daemon ya ha reintentado brevemente y la solicitud terminó sin crear otra terminal. Cierra una sesión que ya no uses o libera memoria y vuelve a intentarlo. El daemon no conserva el comando para ejecutarlo más tarde. `resource_denied` indica una negativa explícita de la política.
 
+### Ver la memoria en uso y reservada
+
+`poimen resources` muestra las cifras con las que el daemon decide si cabe otra terminal. Solo consulta: no reserva memoria ni retrasa los arranques.
+
+```text
+limit      cgroup_v2
+total      512 MiB
+available  499 MiB, 379 MiB after reservations
+budget     358 MiB, 189 MiB left
+poimen     41 MiB
+
+SESSION  STATE     ROLE          USED SOURCE     RESERVED   PENDING     AGE
+s1       running   active       7 MiB rss         128 MiB   120 MiB    6 ms
+```
+
+- `limit`: `machine` si manda la RAM del equipo y `cgroup_v2` si manda un límite menor, como el de un contenedor.
+- `available`: memoria libre y la que queda tras descontar lo reservado que aún no se usa.
+- `budget`: presupuesto de Poimen y lo que queda. Lead puede usarlo entero y las demás clases dejan libre un 15 %.
+- `poimen`: lo que ocupan el daemon, los plugins y los holders.
+- `PENDING`: parte de la reserva aún sin usar. Cada sesión cuenta por su uso o por su reserva, lo que sea mayor.
+- `AGE`: antigüedad de la lectura.
+
+En el ejemplo, otra terminal necesita 128 MiB más 256 libres, 384 en total. Quedan 379, así que espera con `host headroom`.
+
+Lo que no se puede medir aparece como `unknown`, con el motivo. Mientras falte una sesión, tampoco se da por libre ninguna cantidad. `--json` da un único objeto con las cifras en bytes y `null` en lo desconocido.
+
+La precisión depende de la fuente. `cgroup_v2` (Linux) es la cuenta del sistema e incluye la caché de archivos de la sesión. `rss` suma la memoria de cada proceso y puede contar dos veces la que comparten; en macOS es la única fuente. El comando se rechaza desde el panel de un agente porque muestra las sesiones de todos los workspaces. Un daemon anterior no lo conoce: reinícialo con esta versión.
+
 ### Diagnosticar una espera de memoria
 
 Para observar las decisiones de una instancia nueva, inicia `POIMEN_ADMISSION_LOG=1 poimen daemon`. Desde otra terminal abre sesiones en esa misma instancia. El daemon escribe un objeto JSON en su salida de error por cada intento que entra en admisión. La opción queda desactivada por defecto. El registro omite órdenes, argumentos y claves de solicitud.
@@ -1044,3 +1072,4 @@ La salida estándar contiene un informe JSON. `queue_ms` mide la espera, `worker
 | 2026-12-25 | Issue #411 (avisos al rechazar y al expulsar) | Un equipo rechazado en `mesh pair` o dado de baja con `mesh remove` recibe el motivo antes de que se cierre la conexión, también con el equipo muy cargado. Antes el aviso podía perderse: `mesh join` esperaba hasta agotar el plazo y el equipo dado de baja seguía figurando como miembro en su propia vista. Si no responde en un segundo, la conexión se cierra igualmente. |
 | 2026-12-26 | Issue #314 (motivo al rechazar un terminal) | Si el equipo o el disco van tan lentos que Poimen no puede medir la memoria en 750 ms, `start` responde `queued: resource_capacity (too slow to measure)`. Antes culpaba a una petición anterior (`earlier request`) aunque no hubiera ninguna. No se ha creado nada: vuelve a intentarlo. |
 | 2026-12-26 | Issue #167 (memoria de otros equipos) | `poimen mesh fleet` y Hosts muestran `-` cuando un equipo no pudo medir su memoria, en vez de `0`. Un equipo dentro de un contenedor con límite anuncia ese límite y no la RAM de toda la máquina. En `:tasks`, el total avisa si falta alguna terminal: `RAM: 24.0 MiB + 1 unknown`. |
+| 2026-12-26 | Issue #167 (`poimen resources`) | `poimen resources [--json]` muestra la memoria del equipo, el presupuesto y, por sesión, el uso, su fuente, la reserva pendiente y la antigüedad de la lectura. Lo que no se puede medir sale como `unknown`. |
