@@ -512,3 +512,47 @@ fn project_cannot_publish_or_shadow_global_skills_or_undo_a_user_disable() {
     assert_eq!(resolved.config.skills.disabled, vec!["y", "x"]);
     fs::remove_dir_all(root).unwrap();
 }
+
+#[test]
+fn poimen_comms_and_orchestrate_document_remote_fleet_and_delegation() {
+    let skills = builtin_skills();
+    let comms = &skills["poimen-comms"];
+    assert!(comms.is_global);
+    let md = comms.to_markdown();
+    assert!(
+        md.len() < 32 * 1024,
+        "poimen-comms must stay compact, got {} bytes",
+        md.len()
+    );
+    for needle in [
+        "poimen agent coord fleet",
+        "poimen_fleet",
+        "poimen agent coord delegate --machine",
+        "poimen_delegate",
+        "poimen agent coord remote-status",
+        "poimen_remote_status",
+        "poimen agent coord remote-cancel",
+        "poimen_remote_cancel",
+        "zero_quota",
+        "poimen mesh quota",
+    ] {
+        assert!(
+            comms.body.contains(needle),
+            "poimen-comms missing remote delegation guidance: {needle}"
+        );
+    }
+
+    let orch = &skills["poimen-orchestrate"];
+    for needle in [
+        "poimen agent coord fleet",
+        "--machine",
+        "remote-status",
+        "remote-cancel",
+        "zero_quota",
+    ] {
+        assert!(
+            orch.body.contains(needle),
+            "poimen-orchestrate missing remote delegation guidance: {needle}"
+        );
+    }
+}
