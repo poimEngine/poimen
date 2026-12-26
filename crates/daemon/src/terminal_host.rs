@@ -9,6 +9,7 @@
 //!   refuses input once that grant is revoked, even if this code were slow;
 //! - an observer never resizes or types, and a terminal that does not exist and one the peer has no
 //!   access to get the same refusal.
+use crate::auth::{MAX_INTERACTIVE_GRANT_TTL_MS, WriterLease, WriterRegistry};
 use crate::holder_client::connect_and_hello;
 use poimen_domain::session::SessionId;
 use poimen_protocol::holder::{
@@ -26,7 +27,14 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+fn now_epoch_ms() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0)
+}
 
 /// How often an open stream looks at whether the peer's access moved while the terminal is quiet.
 const WATCH_EVERY: Duration = Duration::from_millis(200);
@@ -69,6 +77,7 @@ pub trait Env: Send + Sync + 'static {
 pub struct Host<E: Env> {
     env: Arc<E>,
     open: Mutex<HashMap<String, usize>>,
+    writers: WriterRegistry,
 }
 
 /// One open stream: who ends it first says why, and only once.
@@ -124,7 +133,20 @@ impl<E: Env> Host<E> {
         Arc::new(Self {
             env,
             open: Mutex::new(HashMap::new()),
+            writers: WriterRegistry::new(),
         })
+    }
+
+    /// Currently active exclusive remote writer lease for `session`, if any (P20, #166).
+    pub fn active_writer(&self, session: SessionId) -> Option<WriterLease> {
+        self.writers.active_writer(session, now_epoch_ms())
+    }
+
+    /// Revoke interactive remote write control on `session` immediately: closes the active writer
+    /// stream with [`CloseReason::WriteRevoked`] while leaving the local session process running
+    /// under local authority (P20, #166, A26).
+    pub fn revoke_interactive_writer(&self, session: SessionId) -> Option<WriterLease> {
+        self.writers.revoke_writer(session)
     }
 
     /// Streams `peer` holds open right now.
@@ -186,8 +208,42 @@ impl<E: Env> Host<E> {
         let Some(_slot) = Slot::take(self, peer) else {
             return refuse(Refusal::TooMany);
         };
+        // Enforce single-writer exclusivity per session (P20, #166, A17/A26): if another remote
+        // writer already holds input on this session, refuse write so only ONE writer retains
+        // control while observers remain unaffected.
+        let writer_lease = if mode == Mode::Write {
+            let close_stream = stream.clone();
+            match self.writers.acquire_writer(
+                found.session,
+                peer,
+                "",
+                now_epoch_ms(),
+                MAX_INTERACTIVE_GRANT_TTL_MS,
+                Some(Box::new(move || {
+                    close_stream.close(CloseReason::WriteRevoked);
+                })),
+            ) {
+                Ok(lease) => Some(lease),
+                Err(_) => return refuse(Refusal::ReadOnly),
+            }
+        } else {
+            None
+        };
+        let _writer_guard = writer_lease.as_ref().map(|lease| WriterGuard {
+            host: self.clone(),
+            session: found.session,
+            lease_epoch: lease.lease_epoch,
+        });
         let _ = reader.set_read_timeout(None);
-        if let Err(e) = self.run(peer, found, mode, epoch, &stream, reader) {
+        if let Err(e) = self.run(
+            peer,
+            found,
+            mode,
+            epoch,
+            writer_lease.as_ref().map(|l| l.lease_epoch),
+            &stream,
+            reader,
+        ) {
             eprintln!("poimen terminal for peer {peer}: {e}");
             stream.close(CloseReason::HostStopping);
         }
@@ -226,12 +282,14 @@ impl<E: Env> Host<E> {
         let _ = out.shutdown(std::net::Shutdown::Both);
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn run(
         &self,
         peer: &str,
         found: Target,
         mode: Mode,
         epoch: u64,
+        writer_lease_epoch: Option<u64>,
         stream: &Arc<Stream>,
         mut reader: UnixStream,
     ) -> io::Result<()> {
@@ -251,7 +309,13 @@ impl<E: Env> Host<E> {
             other => return Err(io::Error::other(format!("holder subscribe: {other:?}"))),
         };
         let grant = match mode {
-            Mode::Write => Some(self.env.grant_writer(session, peer)?),
+            Mode::Write => {
+                let g = self.env.grant_writer(session, peer)?;
+                if let Some(lease_epoch) = writer_lease_epoch {
+                    self.writers.bind_grant_id(session, lease_epoch, g.clone());
+                }
+                Some(g)
+            }
             Mode::Observe => None,
         };
         // From here the grant is ours to give back, however the stream ends.
@@ -431,6 +495,20 @@ impl<E: Env> Drop for Slot<E> {
                 open.remove(&self.peer);
             }
         }
+    }
+}
+
+struct WriterGuard<E: Env> {
+    host: Arc<Host<E>>,
+    session: SessionId,
+    lease_epoch: u64,
+}
+
+impl<E: Env> Drop for WriterGuard<E> {
+    fn drop(&mut self) {
+        self.host
+            .writers
+            .release_writer(self.session, self.lease_epoch);
     }
 }
 

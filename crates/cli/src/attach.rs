@@ -410,7 +410,7 @@ pub fn run_remote_terminal(
         Some(CloseReason::Exited) => "the program in that terminal ended",
         Some(CloseReason::AccessRevoked) => "that machine took your access to terminals back",
         Some(CloseReason::WriteRevoked) => {
-            "that machine took back your right to type; open it again to watch"
+            "that machine revoked interactive write control (remote process stays running under local authority); open it again without --write to watch"
         }
         Some(CloseReason::HostStopping) => "that machine stopped serving the terminal",
         Some(CloseReason::Requested) => "",
