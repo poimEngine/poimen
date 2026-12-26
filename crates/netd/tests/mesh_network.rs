@@ -457,3 +457,104 @@ fn join_waiting(node: &Node, invitation: &str, wait_ms: u32) -> ResponseBody {
         wait_ms,
     })
 }
+
+/// Both the authority and a member remember each other's latest announced route on disk (#426):
+/// when A moves to a new address and restarts, A still finds B and tells B where A moved; when B
+/// then restarts too, B finds A at the new address instead of the old one from the invitation.
+#[test]
+fn authority_and_member_persist_updated_routes_across_restarts() {
+    let root = std::env::temp_dir().join(format!("mesh-routes-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    let (mut a, mut b) = (Node::new(root.join("a")), Node::new(root.join("b")));
+    assert!(matches!(
+        a.call(RequestBody::MeshCreate {
+            network_id: "net-routes".into()
+        }),
+        ResponseBody::MeshNetwork { .. }
+    ));
+    let for_b = invite(&a, &b);
+    assert!(matches!(join(&b, &for_b), ResponseBody::MeshNetwork { .. }));
+
+    let wait_online = |node: &Node, peer_id: &str, what: &str| {
+        let deadline = Instant::now() + Duration::from_secs(20);
+        loop {
+            let reply = node.call(RequestBody::MeshFleet);
+            if let ResponseBody::MeshFleet { ref rows } = reply
+                && rows
+                    .iter()
+                    .any(|r| r.id == peer_id && r.state == "online" && r.transport.is_some())
+            {
+                return;
+            }
+            assert!(Instant::now() < deadline, "{what}: {reply:?}");
+            std::thread::sleep(Duration::from_millis(150));
+        }
+    };
+    wait_online(&a, &b.id, "A never saw B online");
+    wait_online(&b, &a.id, "B never saw A online");
+
+    // Wait until A has persisted B's announced route on disk, then move A to a brand new port.
+    let b_port = format!(":{}", b.port);
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let saved = std::fs::read_to_string(a.dir.join("mesh-network.json")).unwrap_or_default();
+        if saved.contains(&b_port) {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "A did not persist B's route: {saved}"
+        );
+        std::thread::sleep(Duration::from_millis(100));
+    }
+
+    let old_a_port = a.port;
+    a.stop();
+    a.port = free_port();
+    assert_ne!(a.port, old_a_port);
+    a.start();
+    // A finds B using B's saved route and announces A's new port; B saves A's new port.
+    wait_online(&a, &b.id, "restarted A on new port never reached B");
+    let new_a_port = format!(":{}", a.port);
+    let deadline = Instant::now() + Duration::from_secs(15);
+    loop {
+        let saved = std::fs::read_to_string(b.dir.join("mesh-network.json")).unwrap_or_default();
+        if saved.contains(&new_a_port) {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "B did not persist A's updated route ({new_a_port}): {saved}"
+        );
+        std::thread::sleep(Duration::from_millis(100));
+    }
+
+    // Now B also stops and moves to a new port: A cannot dial B's old port, so B must reach A
+    // using A's persisted *updated* route (not the stale invitation port).
+    b.stop();
+    b.port = free_port();
+    b.start();
+    wait_online(
+        &b,
+        &a.id,
+        "restarted B never reached A at its updated route",
+    );
+    wait_online(&a, &b.id, "A never saw restarted B online");
+    let new_b_port = format!(":{}", b.port);
+    let deadline = Instant::now() + Duration::from_secs(15);
+    loop {
+        let saved = std::fs::read_to_string(a.dir.join("mesh-network.json")).unwrap_or_default();
+        if saved.contains(&new_b_port) {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "A did not persist B's updated route ({new_b_port}): {saved}"
+        );
+        std::thread::sleep(Duration::from_millis(100));
+    }
+
+    a.stop();
+    b.stop();
+    let _ = std::fs::remove_dir_all(&root);
+}

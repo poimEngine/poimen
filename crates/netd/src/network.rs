@@ -13,6 +13,7 @@ use crate::net::membership::{
 use crate::net::{Frame, Net};
 use poimen_protocol::peer::{PeerMessage, Rejection};
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 use std::io;
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -68,17 +69,23 @@ pub struct FleetRow {
 enum Saved {
     Authority {
         state: AuthorityState,
+        /// Where each member was last reachable (relays and socket addresses), so a restart with
+        /// another relay list still reaches them and announces the new route (#426).
+        #[serde(default)]
+        peer_hints: BTreeMap<String, Vec<String>>,
     },
     Member {
         registry: Registry,
-        /// Where the authority was last reachable, so a restart can find it again.
+        /// Where the authority was last reachable, kept alongside `peer_hints` for older binaries.
         #[serde(default)]
         hints: Vec<String>,
+        /// Where each member was last reachable (relays and socket addresses), so a restart with
+        /// another relay list still reaches them and announces the new route (#426).
+        #[serde(default)]
+        peer_hints: BTreeMap<String, Vec<String>>,
     },
     /// This machine was removed: it keeps the list that says so and talks to nobody.
-    Removed {
-        registry: Registry,
-    },
+    Removed { registry: Registry },
 }
 
 enum Role {
@@ -107,7 +114,7 @@ pub struct Network {
     changed: Condvar,
     persist: Persist,
     link: OnceLock<(Arc<Net>, Vec<String>)>,
-    hints: Mutex<Vec<String>>,
+    peer_hints: Mutex<BTreeMap<String, Vec<String>>>,
     pending: Mutex<Vec<PendingJoin>>,
     refusal: Mutex<Option<String>>,
     /// Held while the pairing door is being opened or someone at it is being answered, so that a
@@ -141,19 +148,74 @@ impl PendingJoin {
 }
 
 /// Where a peer says it can be reached, keeping only what is safe to dial: up to four well
-/// formed `https` relay URLs and up to eight socket addresses. Junk is dropped, not trusted.
+/// formed `https` relay URLs and up to eight socket addresses. Junk and duplicates are dropped.
 fn usable_hints(relays: Vec<String>, addresses: Vec<String>) -> Vec<String> {
-    let relays = relays
-        .into_iter()
-        .filter(|r| {
-            r.starts_with("https://") && r.len() <= 256 && !r.chars().any(char::is_whitespace)
-        })
-        .take(4);
-    let addresses = addresses
-        .into_iter()
-        .filter(|a| a.parse::<std::net::SocketAddr>().is_ok())
-        .take(8);
-    relays.chain(addresses).collect()
+    let mut out = Vec::new();
+    let mut relay_count = 0;
+    for r in relays {
+        if relay_count >= 4 {
+            break;
+        }
+        if r.starts_with("https://")
+            && r.len() <= 256
+            && !r.chars().any(char::is_whitespace)
+            && !out.contains(&r)
+        {
+            out.push(r);
+            relay_count += 1;
+        }
+    }
+    let mut addr_count = 0;
+    for a in addresses {
+        if addr_count >= 8 {
+            break;
+        }
+        if a.parse::<std::net::SocketAddr>().is_ok() && !out.contains(&a) {
+            out.push(a);
+            addr_count += 1;
+        }
+    }
+    out
+}
+
+/// Filter a mixed list of saved hints with the same rules as [`usable_hints`].
+fn sanitize_hints(entries: Vec<String>) -> Vec<String> {
+    let mut relays = Vec::new();
+    let mut addresses = Vec::new();
+    for entry in entries {
+        if entry.starts_with("https://") {
+            relays.push(entry);
+        } else {
+            addresses.push(entry);
+        }
+    }
+    usable_hints(relays, addresses)
+}
+
+/// Keep only safe hints belonging to current peers.
+fn sanitize_peer_hints(
+    raw: BTreeMap<String, Vec<String>>,
+    peers: &[String],
+) -> BTreeMap<String, Vec<String>> {
+    let mut out = BTreeMap::new();
+    for (peer, entries) in raw {
+        if !peers.iter().any(|p| p == &peer) {
+            continue;
+        }
+        let clean = sanitize_hints(entries);
+        if !clean.is_empty() {
+            out.insert(peer, clean);
+        }
+    }
+    out
+}
+
+fn role_peers(role: &Role, me: &str) -> Vec<String> {
+    match role {
+        Role::Authority(a) => a.members().into_iter().filter(|m| m != me).collect(),
+        Role::Member(r) => r.members().iter().filter(|m| *m != me).cloned().collect(),
+        Role::None | Role::Joining(_) | Role::Removed(_) => vec![],
+    }
 }
 
 impl Network {
@@ -165,20 +227,40 @@ impl Network {
         persist: Persist,
     ) -> io::Result<Arc<Self>> {
         let me = key.public().to_string();
-        let mut hints = Vec::new();
+        let mut peer_hints = BTreeMap::new();
         let role = match saved {
             None => Role::None,
             Some(text) => match serde_json::from_str::<Saved>(text).map_err(other)? {
-                Saved::Authority { state } => Role::Authority(
-                    Authority::restore(SecretKey::from_bytes(&key.to_bytes()), state)
-                        .map_err(|e| other(format!("{e:?}")))?,
-                ),
+                Saved::Authority {
+                    state,
+                    peer_hints: saved_hints,
+                } => {
+                    let authority =
+                        Authority::restore(SecretKey::from_bytes(&key.to_bytes()), state)
+                            .map_err(|e| other(format!("{e:?}")))?;
+                    let role = Role::Authority(authority);
+                    let peers = role_peers(&role, &me);
+                    peer_hints = sanitize_peer_hints(saved_hints, &peers);
+                    role
+                }
                 Saved::Member {
                     registry,
-                    hints: saved,
+                    hints: legacy_hints,
+                    peer_hints: saved_hints,
                 } => {
-                    hints = saved;
-                    Role::Member(registry.restore().map_err(|e| other(format!("{e:?}")))?)
+                    let registry = registry.restore().map_err(|e| other(format!("{e:?}")))?;
+                    let authority = registry.authority().to_owned();
+                    let role = Role::Member(registry);
+                    let peers = role_peers(&role, &me);
+                    peer_hints = sanitize_peer_hints(saved_hints, &peers);
+                    if !peer_hints.contains_key(&authority) && peers.iter().any(|p| p == &authority)
+                    {
+                        let clean = sanitize_hints(legacy_hints);
+                        if !clean.is_empty() {
+                            peer_hints.insert(authority, clean);
+                        }
+                    }
+                    role
                 }
                 Saved::Removed { registry } => {
                     Role::Removed(registry.restore().map_err(|e| other(format!("{e:?}")))?)
@@ -193,7 +275,7 @@ impl Network {
             changed: Condvar::new(),
             persist,
             link: OnceLock::new(),
-            hints: Mutex::new(hints),
+            peer_hints: Mutex::new(peer_hints),
             pending: Mutex::new(Vec::new()),
             refusal: Mutex::new(None),
             door: Mutex::new(()),
@@ -208,11 +290,20 @@ impl Network {
     }
 
     fn save(&self, role: &Role) -> io::Result<()> {
+        let peer_hints = self
+            .peer_hints
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
         let saved = match role {
-            Role::Authority(a) => Saved::Authority { state: a.state() },
+            Role::Authority(a) => Saved::Authority {
+                state: a.state(),
+                peer_hints,
+            },
             Role::Member(r) => Saved::Member {
                 registry: r.clone(),
-                hints: self.hints.lock().unwrap_or_else(|e| e.into_inner()).clone(),
+                hints: peer_hints.get(r.authority()).cloned().unwrap_or_default(),
+                peer_hints,
             },
             Role::Removed(r) => Saved::Removed {
                 registry: r.clone(),
@@ -225,28 +316,30 @@ impl Network {
     /// Machines that belong to the network now, this one apart. The link admits exactly these
     /// (plus whoever holds a grant or is listed in the configuration).
     pub fn peers(&self) -> Vec<String> {
-        match &*self.lock() {
-            Role::Authority(a) => a.members().into_iter().filter(|m| *m != self.me).collect(),
-            Role::Member(r) => r
-                .members()
-                .iter()
-                .filter(|m| **m != self.me)
-                .cloned()
-                .collect(),
-            Role::None | Role::Joining(_) | Role::Removed(_) => vec![],
-        }
+        role_peers(&self.lock(), &self.me)
     }
 
-    /// Connect to the running link: admit every current member and remember where to find us.
+    /// Connect to the running link: admit every current member and restore remembered routes.
     pub fn attach(&self, net: Arc<Net>, listen: Vec<String>) {
-        for peer in self.peers() {
-            let _ = net.allow(&peer);
+        let (peers, saved) = {
+            let role = self.lock();
+            let peers = role_peers(&role, &self.me);
+            let saved = self
+                .peer_hints
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone();
+            (peers, saved)
+        };
+        for peer in &peers {
+            let _ = net.allow(peer);
         }
-        // After a restart the authority's address is not in the link: put it back.
-        if let Role::Member(r) = &*self.lock() {
-            let hints = self.hints.lock().unwrap_or_else(|e| e.into_inner()).clone();
-            if !hints.is_empty() {
-                let _ = net.hint(r.authority(), hints);
+        // After a restart, peers' relays and addresses are not in the link yet: put them back.
+        for peer in &peers {
+            if let Some(hints) = saved.get(peer)
+                && !hints.is_empty()
+            {
+                let _ = net.hint(peer, hints.clone());
             }
         }
         let _ = self.link.set((net, listen));
@@ -313,6 +406,10 @@ impl Network {
             let (authority, _first) =
                 Authority::create(SecretKey::from_bytes(&self.key), network_id)
                     .map_err(|e| other(format!("{e:?}")))?;
+            self.peer_hints
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clear();
             let next = Role::Authority(authority);
             self.save(&next)?;
             *role = next;
@@ -421,6 +518,10 @@ impl Network {
             let signed = authority
                 .revoke(member)
                 .map_err(|e| other(format!("{e:?}")))?;
+            self.peer_hints
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(member);
             self.save(&role)?;
             signed
         };
@@ -543,6 +644,11 @@ impl Network {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .insert(peer.to_owned(), (std::time::Instant::now(), metrics));
+        // The member just spoke to us, so do not keep it in backoff from an earlier outage.
+        self.backoff
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(peer);
     }
 
     /// One row per other member, ordered by id, as of `now`. The row of a machine that went quiet
@@ -602,15 +708,35 @@ impl Network {
 
     /// A member says where it can be reached. Only members are believed, the lists are bounded and
     /// only well-formed entries are kept: a relay must be an `https://` URL, an address a socket address.
+    /// Remembered on disk when it changes, so a restart with another relay list still reaches peers.
     fn handle_route(&self, peer: &str, relays: Vec<String>, addresses: Vec<String>) {
-        if !self.peers().iter().any(|p| p == peer) {
+        let hints = usable_hints(relays, addresses);
+        if hints.is_empty() {
             return;
         }
-        let Some((net, _)) = self.link.get() else {
-            return;
-        };
-        let hints = usable_hints(relays, addresses);
-        if !hints.is_empty() {
+        {
+            let role = self.lock();
+            if !role_peers(&role, &self.me).iter().any(|p| p == peer) {
+                return;
+            }
+            let changed = {
+                let mut map = self.peer_hints.lock().unwrap_or_else(|e| e.into_inner());
+                if map.get(peer) == Some(&hints) {
+                    false
+                } else {
+                    map.insert(peer.to_owned(), hints.clone());
+                    true
+                }
+            };
+            if changed {
+                let _ = self.save(&role);
+            }
+        }
+        self.backoff
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(peer);
+        if let Some((net, _)) = self.link.get() {
             let _ = net.hint(peer, hints);
         }
     }
@@ -630,8 +756,7 @@ impl Network {
         match message {
             PeerMessage::Join { token, member } => self.handle_join(peer, &token, &member),
             PeerMessage::Joined { payload, signature } => {
-                self.handle_joined(peer, Signed { payload, signature });
-                vec![]
+                self.handle_joined(peer, Signed { payload, signature })
             }
             PeerMessage::Membership { payload, signature } => {
                 self.handle_list(peer, Signed { payload, signature })
@@ -961,22 +1086,35 @@ impl Network {
         }
     }
 
-    fn handle_joined(&self, peer: &str, signed: Signed) {
+    fn handle_joined(&self, peer: &str, signed: Signed) -> Vec<Frame> {
         let mut role = self.lock();
         let Role::Joining(invitation) = &*role else {
-            return;
+            return vec![];
         };
         if peer != invitation.authority {
-            return;
+            return vec![];
         }
+        let mut joined = false;
         match Registry::join(&signed, &invitation.authority, &invitation.network_id) {
             Ok(registry) if registry.is_member(&self.me) => {
-                *self.hints.lock().unwrap_or_else(|e| e.into_inner()) =
-                    invitation.addresses.clone();
+                let auth_hints =
+                    usable_hints(invitation.relays.clone(), invitation.addresses.clone());
+                {
+                    let mut map = self.peer_hints.lock().unwrap_or_else(|e| e.into_inner());
+                    map.clear();
+                    if !auth_hints.is_empty() {
+                        map.insert(invitation.authority.clone(), auth_hints);
+                    }
+                }
                 let next = Role::Member(registry);
                 if self.save(&next).is_ok() {
                     *role = next;
+                    joined = true;
                 } else {
+                    self.peer_hints
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .clear();
                     *role = Role::None;
                 }
             }
@@ -989,6 +1127,11 @@ impl Network {
             }
         }
         self.changed.notify_all();
+        if joined {
+            frame(peer, &self.route_message()).into_iter().collect()
+        } else {
+            vec![]
+        }
     }
 
     fn handle_list(&self, peer: &str, signed: Signed) -> Vec<Frame> {
@@ -1031,6 +1174,14 @@ impl Network {
         let removed = !members.contains(&self.me);
         if removed && let Role::Member(registry) = std::mem::replace(&mut *role, Role::None) {
             *role = Role::Removed(registry);
+        }
+        {
+            let mut map = self.peer_hints.lock().unwrap_or_else(|e| e.into_inner());
+            if removed {
+                map.clear();
+            } else {
+                map.retain(|id, _| members.contains(id) && *id != self.me);
+            }
         }
         let saved = self.save(&role);
         drop(role);
@@ -1858,5 +2009,282 @@ mod tests {
             "{at:?}"
         );
         assert!(!at.1.iter().any(|h| h.starts_with("http://")), "{at:?}");
+    }
+
+    #[test]
+    fn member_remembers_invitation_and_peer_relays_across_a_restart_with_another_relay() {
+        let auth_key = SecretKey::generate();
+        let auth_id = id(&auth_key);
+        let authority = Network::open(
+            SecretKey::from_bytes(&auth_key.to_bytes()),
+            None,
+            vec!["https://relay-1.example.com".into()],
+            Box::new(|_| Ok(())),
+        )
+        .unwrap();
+        authority.create("net-1").unwrap();
+        let spy_a = Spy::default();
+        let (link_a, _inbox_a) = Net::start(spy_a, crate::net::Limits::default()).unwrap();
+        authority.attach(Arc::new(link_a), vec!["10.0.0.1:7000".into()]);
+
+        let bob_key = SecretKey::generate();
+        let bob_id = id(&bob_key);
+        let line = authority.invite(&bob_id).unwrap();
+        let invitation = Invitation::decode(&line).unwrap();
+        let joined_frames = authority.handle(
+            &bob_id,
+            PeerMessage::Join {
+                token: invitation.token.clone(),
+                member: bob_id.clone(),
+            },
+        );
+        let Some(PeerMessage::Joined { payload, signature }) =
+            decode(&joined_frames).into_iter().next()
+        else {
+            panic!("expected joined");
+        };
+
+        let saved_log = Arc::new(Mutex::new(Vec::<String>::new()));
+        let sink = saved_log.clone();
+        let bob = Network::open(
+            SecretKey::from_bytes(&bob_key.to_bytes()),
+            None,
+            vec!["https://relay-1.example.com".into()],
+            Box::new(move |s| {
+                sink.lock().unwrap().push(s.to_owned());
+                Ok(())
+            }),
+        )
+        .unwrap();
+        *bob.lock() = Role::Joining(invitation);
+        // Accepting Joined saves the authority's relays and immediately announces our route back.
+        let reply = bob.handle(&auth_id, PeerMessage::Joined { payload, signature });
+        assert!(
+            matches!(
+                decode(&reply).as_slice(),
+                [PeerMessage::Route { relays, .. }] if relays == &vec!["https://relay-1.example.com".to_string()]
+            ),
+            "expected immediate route back to authority, got {:?}",
+            decode(&reply)
+        );
+        let saved = saved_log
+            .lock()
+            .unwrap()
+            .last()
+            .cloned()
+            .expect("member state was saved");
+
+        // Bob restarts on relay-2 only, dropping relay-1 from its own config: it still hints
+        // relay-1 for the authority so it can reach A and announce relay-2 (#426).
+        let restarted = Network::open(
+            SecretKey::from_bytes(&bob_key.to_bytes()),
+            Some(&saved),
+            vec!["https://relay-2.example.com".into()],
+            Box::new(|_| Ok(())),
+        )
+        .unwrap();
+        let spy_b = Spy::default();
+        let hints_b = spy_b.hints.clone();
+        let (link_b, _inbox_b) = Net::start(spy_b, crate::net::Limits::default()).unwrap();
+        restarted.attach(Arc::new(link_b), vec!["10.0.0.2:7000".into()]);
+        restarted
+            .link
+            .get()
+            .unwrap()
+            .0
+            .settle(Duration::from_secs(5));
+        let seen = hints_b.lock().unwrap().clone();
+        assert_eq!(
+            seen,
+            vec![(
+                auth_id.clone(),
+                vec![
+                    "https://relay-1.example.com".to_string(),
+                    "10.0.0.1:7000".to_string()
+                ]
+            )]
+        );
+    }
+
+    #[test]
+    fn authority_persists_peer_routes_without_redundant_writes_and_prunes_removed_members() {
+        let auth_key = SecretKey::generate();
+        let bob_key = SecretKey::generate();
+        let bob_id = id(&bob_key);
+        let saved_log = Arc::new(Mutex::new(Vec::<String>::new()));
+        let sink = saved_log.clone();
+        let authority = Network::open(
+            SecretKey::from_bytes(&auth_key.to_bytes()),
+            None,
+            vec!["https://relay-1.example.com".into()],
+            Box::new(move |s| {
+                sink.lock().unwrap().push(s.to_owned());
+                Ok(())
+            }),
+        )
+        .unwrap();
+        authority.create("net-1").unwrap();
+        let line = authority.invite(&bob_id).unwrap();
+        let token = Invitation::decode(&line).unwrap().token;
+        authority.handle(
+            &bob_id,
+            PeerMessage::Join {
+                token,
+                member: bob_id.clone(),
+            },
+        );
+        let writes_before = saved_log.lock().unwrap().len();
+        authority.handle(
+            &bob_id,
+            PeerMessage::Route {
+                relays: vec!["https://relay-bob.example.com".into()],
+                addresses: vec!["10.0.0.9:7000".into()],
+            },
+        );
+        assert_eq!(saved_log.lock().unwrap().len(), writes_before + 1);
+        // Repeating the same route does not rewrite disk every minute.
+        authority.handle(
+            &bob_id,
+            PeerMessage::Route {
+                relays: vec!["https://relay-bob.example.com".into()],
+                addresses: vec!["10.0.0.9:7000".into()],
+            },
+        );
+        assert_eq!(saved_log.lock().unwrap().len(), writes_before + 1);
+
+        // Restarting the authority on a different relay restores Bob's remembered route.
+        let saved = saved_log.lock().unwrap().last().cloned().unwrap();
+        let restarted = Network::open(
+            SecretKey::from_bytes(&auth_key.to_bytes()),
+            Some(&saved),
+            vec!["https://relay-other.example.com".into()],
+            Box::new(|_| Ok(())),
+        )
+        .unwrap();
+        let spy = Spy::default();
+        let hints = spy.hints.clone();
+        let (link, _inbox) = Net::start(spy, crate::net::Limits::default()).unwrap();
+        restarted.attach(Arc::new(link), vec![]);
+        restarted
+            .link
+            .get()
+            .unwrap()
+            .0
+            .settle(Duration::from_secs(5));
+        assert_eq!(
+            hints.lock().unwrap().clone(),
+            vec![(
+                bob_id.clone(),
+                vec![
+                    "https://relay-bob.example.com".to_string(),
+                    "10.0.0.9:7000".to_string()
+                ]
+            )]
+        );
+
+        // Removing Bob drops its saved route from the persisted state.
+        authority.remove(&bob_id).unwrap();
+        let after_remove = saved_log.lock().unwrap().last().cloned().unwrap();
+        assert!(
+            !after_remove.contains("https://relay-bob.example.com"),
+            "removed member hints stayed on disk: {after_remove}"
+        );
+    }
+
+    #[test]
+    fn legacy_member_state_still_loads_and_tampered_saved_hints_are_filtered() {
+        let bob_key = SecretKey::generate();
+        let bob_id = id(&bob_key);
+        let (authority, auth_key, text, _) = authority_inviting(&bob_key);
+        let auth_id = id(&auth_key);
+        let invitation = Invitation::decode(&text).unwrap();
+        let joined = authority.handle(
+            &bob_id,
+            PeerMessage::Join {
+                token: invitation.token.clone(),
+                member: bob_id.clone(),
+            },
+        );
+        let Some(PeerMessage::Joined { payload, signature }) = decode(&joined).into_iter().next()
+        else {
+            panic!("expected joined");
+        };
+        let (b, log) = open(&bob_key, None);
+        *b.lock() = Role::Joining(invitation);
+        b.handle(&auth_id, PeerMessage::Joined { payload, signature });
+        let saved = log.lock().unwrap().last().cloned().unwrap();
+
+        // Simulate a state written by an older version: only `hints`, no `peer_hints`.
+        let mut legacy: serde_json::Value = serde_json::from_str(&saved).unwrap();
+        legacy.as_object_mut().unwrap().remove("peer_hints");
+        legacy["hints"] = serde_json::json!([
+            "10.0.0.1:7000",
+            "http://insecure.example.com",
+            "not-an-addr"
+        ]);
+        let restored = Network::open(
+            SecretKey::from_bytes(&bob_key.to_bytes()),
+            Some(&legacy.to_string()),
+            vec![],
+            Box::new(|_| Ok(())),
+        )
+        .unwrap();
+        let spy = Spy::default();
+        let hints = spy.hints.clone();
+        let (link, _inbox) = Net::start(spy, crate::net::Limits::default()).unwrap();
+        restored.attach(Arc::new(link), vec![]);
+        restored
+            .link
+            .get()
+            .unwrap()
+            .0
+            .settle(Duration::from_secs(5));
+        assert_eq!(
+            hints.lock().unwrap().clone(),
+            vec![(auth_id.clone(), vec!["10.0.0.1:7000".to_string()])]
+        );
+
+        // Non-members and bad entries in `peer_hints` are dropped on load.
+        let stranger = id(&SecretKey::generate());
+        let mut tampered: serde_json::Value = serde_json::from_str(&saved).unwrap();
+        tampered["peer_hints"] = serde_json::json!({
+            stranger: ["https://evil.example.com"],
+            auth_id.clone(): [
+                "http://plain.example.com",
+                "https://good-1.example.com",
+                "https://good-1.example.com",
+                "https://bad space",
+                "https://good-2.example.com",
+                "https://good-3.example.com",
+                "https://good-4.example.com",
+                "https://good-5.example.com",
+                "10.0.0.1:7000"
+            ]
+        });
+        let cleaned = Network::open(
+            SecretKey::from_bytes(&bob_key.to_bytes()),
+            Some(&tampered.to_string()),
+            vec![],
+            Box::new(|_| Ok(())),
+        )
+        .unwrap();
+        let spy2 = Spy::default();
+        let hints2 = spy2.hints.clone();
+        let (link2, _inbox2) = Net::start(spy2, crate::net::Limits::default()).unwrap();
+        cleaned.attach(Arc::new(link2), vec![]);
+        cleaned.link.get().unwrap().0.settle(Duration::from_secs(5));
+        assert_eq!(
+            hints2.lock().unwrap().clone(),
+            vec![(
+                auth_id,
+                vec![
+                    "https://good-1.example.com".to_string(),
+                    "https://good-2.example.com".to_string(),
+                    "https://good-3.example.com".to_string(),
+                    "https://good-4.example.com".to_string(),
+                    "10.0.0.1:7000".to_string(),
+                ]
+            )]
+        );
     }
 }
