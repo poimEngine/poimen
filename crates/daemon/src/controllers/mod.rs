@@ -1,6 +1,7 @@
 //! One pull-driven controller per authorized resource scope. The controller
 //! owns scheduling. Domain workers run outside of its borrow and database reads.
 pub mod patterns;
+pub mod pull;
 pub use crate::queue::Outcome;
 use crate::{
     ResourceError, Store,

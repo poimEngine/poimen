@@ -29,6 +29,7 @@ pub enum RequestOutcome {
     Ambiguous { session: SessionId, message: String },
 }
 
+pub(crate) mod assignments;
 pub(crate) mod attempts;
 mod effects;
 pub(crate) mod evidence;
@@ -207,6 +208,7 @@ impl Store {
             }
         }
         conn.execute_batch(peers::SCHEMA).map_err(db_err)?;
+        conn.execute_batch(assignments::SCHEMA).map_err(db_err)?;
         conn.execute_batch(ledger::SCHEMA).map_err(db_err)?;
         conn.execute_batch(pulls::SCHEMA).map_err(db_err)?;
         conn.execute_batch(plugins::SCHEMA).map_err(db_err)?;

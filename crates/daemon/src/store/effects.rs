@@ -29,6 +29,13 @@ pub enum ResourceCommand {
         expected_version: u64,
         change: Mutation,
     },
+    OfferAssignment(super::assignments::AssignmentOffer),
+    FinishAssignment {
+        uid: Uuid,
+        expected_version: u64,
+        phase: super::assignments::AssignmentPhase,
+        reason: String,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -232,6 +239,26 @@ fn stage(
             change,
         } => {
             let (row, op) = resources::apply(tx, uid, authority, expected_version, change)?;
+            (row, op != Transition::Unchanged)
+        }
+        ResourceCommand::OfferAssignment(offer) => {
+            let row = super::assignments::stage_offer(tx, authority, offer)?;
+            (row, true)
+        }
+        ResourceCommand::FinishAssignment {
+            uid,
+            expected_version,
+            phase,
+            reason,
+        } => {
+            let (row, op) = super::assignments::stage_finish(
+                tx,
+                authority,
+                uid,
+                expected_version,
+                phase,
+                reason,
+            )?;
             (row, op != Transition::Unchanged)
         }
     };
