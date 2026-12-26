@@ -4,8 +4,8 @@
 use poimen_domain::resource::{Spec, Status};
 use poimen_protocol::{
     v2::{
-        self, Node, Operation, Plan, Reply, Request, Resource, Response, Selector, Uuid, files,
-        git, pulls, threads,
+        self, Node, Operation, Plan, Reply, Request, Resource, Response, Selector, Uuid, artifacts,
+        files, git, pulls, threads,
     },
     watch::{Change, Frame, Next, Page},
 };
@@ -427,6 +427,51 @@ fn examples() -> Vec<(Operation, Reply)> {
                         "536e506bb90914c243a12b397b9a998f85ae2cbd9ba02dfd03a9e155ca5ca0f4".into(),
                     ),
                     next: None,
+                },
+            },
+        ),
+        (
+            Operation::ArtifactManifest {
+                workspace: "w1".into(),
+                artifact_uid: uid(60),
+            },
+            Reply::ArtifactManifest {
+                manifest: Box::new(artifacts::ArtifactManifest {
+                    artifact_uid: uid(60),
+                    producer: "a".repeat(64),
+                    run_uid: uid(3),
+                    attempt_uid: uid(61),
+                    input_revision: "rev-1".into(),
+                    size: 12,
+                    sha256: "ef".repeat(32),
+                    kind: artifacts::ArtifactKind::Input,
+                    target: "b".repeat(64),
+                    expires_at: 1_800_000_600_000,
+                    entries: vec![artifacts::ArtifactEntry {
+                        path: "samples/a.csv".into(),
+                        size: 12,
+                        sha256: "12".repeat(32),
+                    }],
+                }),
+            },
+        ),
+        (
+            Operation::ArtifactChunk {
+                workspace: "w1".into(),
+                artifact_uid: uid(60),
+                path: "samples/a.csv".into(),
+                offset: 0,
+                max_bytes: artifacts::ARTIFACT_CHUNK_BYTES as u32,
+            },
+            Reply::ArtifactChunk {
+                chunk: artifacts::ArtifactChunk {
+                    artifact_uid: uid(60),
+                    path: "samples/a.csv".into(),
+                    offset: 0,
+                    total_size: 12,
+                    data: artifacts::ArtifactChunk::encode(b"t,ms\n1,10.5\n"),
+                    next_offset: None,
+                    eof: true,
                 },
             },
         ),

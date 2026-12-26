@@ -243,6 +243,19 @@ fn matches_request(op: &Operation, reply: &Reply) -> bool {
             *root == content.root
         }
         (Operation::FilesSave { root, .. }, Reply::FilesSaved { saved }) => *root == saved.root,
+        (
+            Operation::ArtifactManifest { artifact_uid, .. },
+            Reply::ArtifactManifest { manifest },
+        ) => *artifact_uid == manifest.artifact_uid,
+        (
+            Operation::ArtifactChunk {
+                artifact_uid,
+                path,
+                offset,
+                ..
+            },
+            Reply::ArtifactChunk { chunk },
+        ) => *artifact_uid == chunk.artifact_uid && *path == chunk.path && *offset == chunk.offset,
         (Operation::PullPrepare { worktree, .. }, Reply::PullDraft { draft }) => {
             *worktree == draft.worktree
         }
