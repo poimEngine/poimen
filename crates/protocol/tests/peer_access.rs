@@ -95,6 +95,8 @@ fn the_daemon_and_the_network_helper_understand_each_other() {
             relay_ca: None,
             allowed: vec!["a".repeat(64)],
             port: Some(7000),
+            bind: None,
+            advertise: Vec::new(),
             announce_secs: None,
             door: None,
             client_door: None,

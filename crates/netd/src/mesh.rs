@@ -35,6 +35,8 @@ pub struct MeshSettings {
     pub addresses: Vec<(String, std::net::SocketAddr)>,
     /// Fixed UDP port to listen on. `None` picks a free one.
     pub port: Option<u16>,
+    /// Specific local IP to bind (for example a WireGuard `wg0` address). `None` binds all.
+    pub bind: Option<std::net::IpAddr>,
     /// Seconds between announcements of the newest membership list. `None` means 60.
     pub announce_secs: Option<u64>,
     /// The daemon's door for terminals that peers watch. `None`: terminals are not offered.
@@ -84,6 +86,7 @@ impl Mesh {
             allowed,
             addresses: addresses_by_peer(&settings.addresses)?,
             port: settings.port,
+            bind: settings.bind,
             limits: Default::default(),
             terminals: settings.door.clone().map(terminal_connector),
             ssh: settings.door.clone().map(crate::ssh_bridge::connector),

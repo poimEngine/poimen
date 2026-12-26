@@ -64,6 +64,8 @@ pub struct IrohConfig {
     pub addresses: HashMap<EndpointId, Vec<SocketAddr>>,
     /// Fixed UDP port to listen on (for a firewall rule or a test). `None` picks a free one.
     pub port: Option<u16>,
+    /// Specific local IP to bind (for example a WireGuard `wg0` address). `None` binds all.
+    pub bind: Option<std::net::IpAddr>,
     /// Cost control for handshakes from strangers (#239).
     pub limits: AcceptLimits,
     /// Where terminals that peers watch are served. `None`: the terminal protocol is not offered.
@@ -415,10 +417,12 @@ impl IrohTransport {
                 ),
             );
         }
-        if let Some(port) = cfg.port {
+        if cfg.bind.is_some() || cfg.port.is_some() {
+            let ip = cfg.bind.unwrap_or_else(|| [0, 0, 0, 0].into());
+            let port = cfg.port.unwrap_or(0);
             builder = builder
                 .clear_ip_transports()
-                .bind_addr(SocketAddr::from(([0, 0, 0, 0], port)))
+                .bind_addr(SocketAddr::new(ip, port))
                 .map_err(other)?;
         }
         let endpoint = builder

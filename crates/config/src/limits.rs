@@ -205,6 +205,12 @@ pub fn explain_key<'a>(resolved: &'a Resolved, key: &str) -> Result<(String, &'a
             src("mesh"),
         )),
         "mesh.relay_ca" => Ok((c.mesh.relay_ca.clone().unwrap_or_default(), src("mesh"))),
+        "mesh.port" => Ok((
+            c.mesh.port.map(|p| p.to_string()).unwrap_or_default(),
+            src("mesh"),
+        )),
+        "mesh.bind" => Ok((c.mesh.bind.clone().unwrap_or_default(), src("mesh"))),
+        "mesh.advertise" => Ok((c.mesh.advertise.join(","), src("mesh"))),
         "threads.quota_mib" => Ok((c.threads.quota_mib.to_string(), src("threads.quota_mib"))),
         "threads.permission_ceiling" => Ok((
             c.threads.permission_ceiling.as_str().to_string(),

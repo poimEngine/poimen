@@ -51,11 +51,29 @@ pub struct DaemonView {
 
 pub struct Inputs<'a> {
     pub helper_found: bool,
-    /// The user's `[mesh]` section: whether it is on and the relays configured.
+    /// The user's `[mesh]` section: whether it is on, relays, and optional direct-mode settings.
     pub enabled: bool,
     pub relays: &'a [String],
+    pub port: Option<u16>,
+    pub bind: Option<&'a str>,
+    pub advertise: &'a [String],
     /// `None` when the daemon cannot be reached.
     pub daemon: Option<DaemonView>,
+}
+
+/// Human-readable ASCII summary of direct-mode `[mesh]` settings (VPS public IP / WireGuard).
+pub fn direct_summary(bind: Option<&str>, port: Option<u16>, advertise: &[String]) -> String {
+    let mut parts = Vec::new();
+    if let Some(ip) = bind {
+        parts.push(format!("bind={ip}"));
+    }
+    if let Some(p) = port {
+        parts.push(format!("port={p}/udp"));
+    }
+    if !advertise.is_empty() {
+        parts.push(format!("advertise={}", advertise.join(",")));
+    }
+    parts.join(" ")
 }
 
 /// The checks, in the order a person would try them: build, configuration, daemon, network, peers.
@@ -88,7 +106,16 @@ pub fn diagnose(i: &Inputs<'_>) -> Vec<Check> {
             Some("run: poimen mesh enable"),
         ));
     }
+    let direct_configured = i.port.is_some() || i.bind.is_some() || !i.advertise.is_empty();
     match i.relays {
+        [] if direct_configured => out.push(Check::new(
+            Level::Ok,
+            format!(
+                "direct mode configured without relay ({})",
+                direct_summary(i.bind, i.port, i.advertise)
+            ),
+            None,
+        )),
         [] => out.push(Check::new(
             Level::Warn,
             "no relay is configured: only machines that can reach each other directly will connect",
@@ -273,14 +300,26 @@ mod tests {
         diagnose(&i)
     }
 
+    fn base_inputs<'a>(
+        helper_found: bool,
+        enabled: bool,
+        relays: &'a [String],
+        daemon: Option<DaemonView>,
+    ) -> Inputs<'a> {
+        Inputs {
+            helper_found,
+            enabled,
+            relays,
+            port: None,
+            bind: None,
+            advertise: &[],
+            daemon,
+        }
+    }
+
     #[test]
     fn a_build_without_the_network_stops_the_diagnosis_at_once() {
-        let checks = run(Inputs {
-            helper_found: false,
-            enabled: true,
-            relays: &[],
-            daemon: None,
-        });
+        let checks = run(base_inputs(false, true, &[], None));
         assert_eq!(checks.len(), 1);
         assert_eq!(checks[0].level, Level::Fail);
         assert!(!healthy(&checks));
@@ -289,12 +328,7 @@ mod tests {
     #[test]
     fn each_missing_step_says_what_to_run() {
         // Switched off: the fix is the next command.
-        let off = run(Inputs {
-            helper_found: true,
-            enabled: false,
-            relays: &[],
-            daemon: None,
-        });
+        let off = run(base_inputs(true, false, &[], None));
         assert!(
             off.iter()
                 .any(|c| c.level == Level::Fail
@@ -303,27 +337,27 @@ mod tests {
         // No daemon.
         assert!(off.iter().any(|c| c.what == "the daemon is not running"));
         // Switched on after the daemon started: tell the person to restart it.
-        let stale = run(Inputs {
-            helper_found: true,
-            enabled: true,
-            relays: &["https://relay.example.com".into()],
-            daemon: Some(DaemonView {
+        let stale = run(base_inputs(
+            true,
+            true,
+            &["https://relay.example.com".into()],
+            Some(DaemonView {
                 network: Err("the network link is off".into()),
                 fleet: vec![],
             }),
-        });
+        ));
         let fail = stale.iter().find(|c| c.level == Level::Fail).unwrap();
         assert!(fail.fix.as_deref().unwrap().contains("restart the daemon"));
         // Linked but in no network yet.
-        let alone = run(Inputs {
-            helper_found: true,
-            enabled: true,
-            relays: &["https://relay.example.com".into()],
-            daemon: Some(DaemonView {
+        let alone = run(base_inputs(
+            true,
+            true,
+            &["https://relay.example.com".into()],
+            Some(DaemonView {
                 network: Ok(("none".into(), 0)),
                 fleet: vec![],
             }),
-        });
+        ));
         assert!(
             alone
                 .iter()
@@ -334,33 +368,42 @@ mod tests {
 
     #[test]
     fn relays_are_judged_as_policy_says() {
-        let none = run(Inputs {
-            helper_found: true,
-            enabled: true,
-            relays: &[],
-            daemon: None,
-        });
+        let none = run(base_inputs(true, true, &[], None));
         assert!(
             none.iter()
                 .any(|c| c.level == Level::Warn && c.what.contains("no relay"))
         );
-        let public = run(Inputs {
+        // Direct mode (VPS fixed port or WireGuard bind/advertise) without relay is reported OK.
+        let direct = run(Inputs {
             helper_found: true,
             enabled: true,
-            relays: &["https://use1-1.relay.n0.iroh.link./".into()],
+            relays: &[],
+            port: Some(7845),
+            bind: Some("10.8.0.1"),
+            advertise: &[],
             daemon: None,
         });
+        assert!(direct.iter().any(|c| c.level == Level::Ok
+            && c.what.contains("direct mode")
+            && c.what.contains("bind=10.8.0.1")
+            && c.what.contains("port=7845/udp")));
+        let public = run(base_inputs(
+            true,
+            true,
+            &["https://use1-1.relay.n0.iroh.link./".into()],
+            None,
+        ));
         assert!(
             public
                 .iter()
                 .any(|c| c.level == Level::Warn && c.what.contains("public test relay"))
         );
-        let own = run(Inputs {
-            helper_found: true,
-            enabled: true,
-            relays: &["https://r.example.com".into()],
-            daemon: None,
-        });
+        let own = run(base_inputs(
+            true,
+            true,
+            &["https://r.example.com".into()],
+            None,
+        ));
         assert!(
             own.iter()
                 .any(|c| c.level == Level::Ok && c.what.contains("1 relay"))
@@ -370,15 +413,15 @@ mod tests {
     #[test]
     fn every_machine_state_has_its_own_explanation() {
         let base = |fleet| {
-            run(Inputs {
-                helper_found: true,
-                enabled: true,
-                relays: &["https://relay.example.com".into()],
-                daemon: Some(DaemonView {
+            run(base_inputs(
+                true,
+                true,
+                &["https://relay.example.com".into()],
+                Some(DaemonView {
                     network: Ok(("authority".into(), 2)),
                     fleet,
                 }),
-            })
+            ))
         };
         let text = |rows: Vec<FleetRowInfo>| {
             base(rows)
@@ -410,15 +453,15 @@ mod tests {
             row("offline", None, Some(900)),
             row("online", Some("relay"), Some(1)),
         ];
-        let checks = run(Inputs {
-            helper_found: true,
-            enabled: false,
-            relays: &[],
-            daemon: Some(DaemonView {
+        let checks = run(base_inputs(
+            true,
+            false,
+            &[],
+            Some(DaemonView {
                 network: Ok(("member".into(), 3)),
                 fleet: rows,
             }),
-        });
+        ));
         for c in &checks {
             for l in c.line().lines() {
                 assert!(l.is_ascii(), "{l}");
