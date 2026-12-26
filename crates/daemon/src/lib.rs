@@ -37,6 +37,12 @@ pub use store::assignments::{
     RemoteAttemptPhase, RemoteReservation, StopAckReceipt, parse_assignment,
 };
 pub use store::peers::{Denied, PeerDenied, PeerGrant, valid_peer};
+pub use store::results::{
+    AcceptRemoteResult, AckRemoteResult, AckResultReceipt, DEFAULT_OUTBOX_TTL_MS,
+    PublishRemoteResult, PublishedResultReceipt, RESULT_KIND, RemoteMailboxMessage,
+    RemoteMessageKind, RemoteResultPhase, RemoteResultSpec, ResultAcceptance, ResultReceiptRecord,
+    parse_remote_result, sha256_hex,
+};
 pub use store::{RequestOutcome, RequestReconcileReport, Store, state_db_path};
 pub use store::{ThreadAttempt, ThreadError, ThreadRecord};
 pub use transport::{
