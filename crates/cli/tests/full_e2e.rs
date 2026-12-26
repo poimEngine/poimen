@@ -1240,6 +1240,52 @@ fn policy_reports_the_daemon_and_never_starts_a_session() {
 }
 
 #[test]
+fn resources_shows_what_admission_counts_and_reserves_nothing() {
+    let runtime = temp_dir("resources");
+    let path = std::env::var("PATH").unwrap();
+    let run = |args: &[&str]| run_poimen(&runtime, &runtime, &runtime, &path, args);
+    assert_eq!(run(&["resources", "--bad"]).status.code(), Some(2));
+    assert_eq!(run(&["resources"]).status.code(), Some(1));
+    let daemon = daemon_with_budget(&runtime, &path, Some(700));
+    let read = || -> Value {
+        let out = run(&["resources", "--json"]);
+        assert!(out.status.success(), "{out:?}");
+        serde_json::from_slice(&out.stdout).unwrap()
+    };
+    let empty = read();
+    assert_eq!(empty["sessions"], serde_json::json!([]));
+    assert_eq!(empty["machine"]["budget_bytes"], 700u64 << 20);
+
+    let started = run(&["start", "--", "/bin/sleep", "30"]);
+    assert!(started.status.success(), "{started:?}");
+    let list = run(&["list"]).stdout;
+    let seen = read();
+    let (machine, session) = (&seen["machine"], &seen["sessions"][0]);
+    let number = |v: &Value| v.as_u64().unwrap_or_else(|| panic!("{seen}"));
+    assert_eq!(session["problem"], Value::Null, "{seen}");
+    assert!(["rss", "cgroup_v2"].contains(&session["source"].as_str().unwrap()));
+    // The use and the part still pending make up the reservation, once.
+    let reserved = number(&session["reserved_bytes"]);
+    assert_eq!(
+        number(&session["used_bytes"]) + number(&session["pending_bytes"]),
+        reserved
+    );
+    assert_eq!(
+        number(&machine["budget_left_bytes"]),
+        (700 << 20) - number(&machine["overhead_bytes"]) - reserved
+    );
+    let text = String::from_utf8(run(&["resources"]).stdout).unwrap();
+    assert!(text.contains("budget     700 MiB"), "{text}");
+    assert!(
+        text.is_ascii() && text.lines().all(|l| l.len() <= 80),
+        "{text}"
+    );
+    assert_eq!(run(&["list"]).stdout, list);
+    drop(daemon);
+    fs::remove_dir_all(runtime).unwrap();
+}
+
+#[test]
 fn private_environment_reaches_the_pty_without_appearing_in_holder_argv() {
     use poimen_protocol::{ErrorCode, RequestBody, ResponseBody};
     use poimen_sdk::PoimenClient;

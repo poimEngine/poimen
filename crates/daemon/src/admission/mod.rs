@@ -3,12 +3,14 @@
 pub(crate) mod host;
 mod measurements;
 mod roles;
+mod survey;
 use crate::store::attempts::Process;
 pub(crate) use measurements::{Cache, MAX_AGE, Report};
 use poimen_domain::session::{SessionId, State};
 use poimen_sdk::{AdmissionRequest, ResourceRole};
 pub(crate) use roles::RoleCache;
 use std::path::PathBuf;
+pub(crate) use survey::survey;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Candidate {

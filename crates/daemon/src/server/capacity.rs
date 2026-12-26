@@ -45,6 +45,17 @@ impl Drop for Turn<'_> {
     }
 }
 
+impl Shared {
+    /// Read the memory admission would read, holding the registry only to list the sessions.
+    pub(super) fn resources(&self) -> poimen_protocol::ResponseBody {
+        let targets = lock(&self.registry).admission_targets();
+        let plugins = lock(&self.plugins.pids).clone();
+        let deadline = Instant::now() + Duration::from_millis(750);
+        let (machine, sessions) = crate::admission::survey(&targets, &plugins, deadline);
+        poimen_protocol::ResponseBody::Resources { machine, sessions }
+    }
+}
+
 pub(super) struct Launch {
     pub uid: Uuid,
     pub id: SessionId,

@@ -148,6 +148,8 @@ pub enum RequestBody {
         estimate_mib: u32,
         budget_mib: u32,
     },
+    /// Memory of this machine and of each session, as admission counts it. Reserves nothing.
+    Resources,
     /// Available when the authenticated hello advertises RESOLVE_PANE.
     ResolvePane {
         #[serde(with = "pane_id")]
@@ -414,6 +416,10 @@ pub enum ResponseBody {
         active: String,
         decision: PolicyDecision,
         reason: Option<String>,
+    },
+    Resources {
+        machine: MachineMemory,
+        sessions: Vec<SessionMemory>,
     },
     Created {
         info: SessionInfo,
@@ -747,6 +753,43 @@ pub struct SessionTopology {
     pub tab: TabId,
     #[serde(with = "pane_id")]
     pub pane: PaneId,
+}
+
+/// Memory of the machine as admission counts it. `None` is unknown, never zero.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MachineMemory {
+    /// What sets the total: `machine`, or `cgroup_v2` when a limit below the machine's memory rules.
+    pub limited_by: Option<String>,
+    pub total_bytes: Option<u64>,
+    pub available_bytes: Option<u64>,
+    pub budget_bytes: Option<u64>,
+    /// The daemon, its plugins and the holders, which also come out of the budget.
+    pub overhead_bytes: Option<u64>,
+    /// Budget left once overhead and every session are counted.
+    pub budget_left_bytes: Option<u64>,
+    /// Available memory less what sessions reserved and do not use yet.
+    pub available_left_bytes: Option<u64>,
+    /// Why something above is unknown.
+    pub problem: Option<String>,
+}
+
+/// Memory of one session that has not ended. It is charged the larger of `used_bytes` and
+/// `reserved_bytes`, never both.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionMemory {
+    #[serde(with = "session_id")]
+    pub id: SessionId,
+    pub state: StateInfo,
+    pub role: String,
+    pub used_bytes: Option<u64>,
+    /// `cgroup_v2` or `rss`.
+    pub source: Option<String>,
+    pub reserved_bytes: u64,
+    /// The part of the reservation not in use yet.
+    pub pending_bytes: Option<u64>,
+    pub age_ms: Option<u64>,
+    /// Why the use is unknown.
+    pub problem: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

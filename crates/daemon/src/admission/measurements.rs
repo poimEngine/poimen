@@ -10,12 +10,12 @@ use std::time::{Duration, Instant};
 
 pub(crate) const MAX_AGE: Duration = Duration::from_millis(100);
 const MARGIN: u64 = 64 << 20;
-type Failure = &'static str;
+pub(super) type Failure = &'static str;
 
 #[derive(Default)]
 pub(crate) struct Cache(BTreeMap<SessionId, Entry>);
 
-struct Entry {
+pub(super) struct Entry {
     target: Candidate,
     child_birth: String,
     observation: Option<(Instant, SessionResourceSnapshot)>,
@@ -83,7 +83,17 @@ impl Batch {
 }
 
 impl Entry {
-    fn verify(&self) -> Result<(), Failure> {
+    pub(super) fn new(target: &Candidate) -> Result<Self, Failure> {
+        target.holder.as_ref().ok_or("missing holder")?;
+        Ok(Self {
+            child_birth: poimen_local::process_birth(target.child.ok_or("missing child")?)
+                .map_err(|_| "child identity changed")?,
+            target: target.clone(),
+            observation: None,
+        })
+    }
+
+    pub(super) fn verify(&self) -> Result<(), Failure> {
         let holder = self.target.holder.as_ref().ok_or("missing holder")?;
         holder
             .verify(holder.pid)
@@ -95,7 +105,7 @@ impl Entry {
         Ok(())
     }
 
-    fn observe(&mut self, fresh: bool, deadline: Instant) -> Result<Reading, Failure> {
+    pub(super) fn observe(&mut self, fresh: bool, deadline: Instant) -> Result<Reading, Failure> {
         if let Err(reason) = self.verify() {
             self.observation = None;
             return Err(reason);
@@ -137,40 +147,52 @@ impl Entry {
     }
 }
 
-type Reading = (Instant, SessionResourceSnapshot, bool);
+pub(super) type Reading = (Instant, SessionResourceSnapshot, bool);
 
 fn readings(
     entries: &mut [&mut Entry],
     fresh: bool,
     deadline: Instant,
 ) -> Result<Vec<Reading>, Failure> {
-    // Limit both thread count and concurrent /proc scans, even when the
-    // directory contains hundreds of sessions. Preserve registry order.
-    const WORKERS: usize = 4;
-    let read = |chunk: &mut [&mut Entry]| {
+    let chunks = in_chunks(entries, |chunk| {
         chunk
             .iter_mut()
             .map(|entry| entry.observe(fresh, deadline))
             .collect::<Result<Vec<_>, _>>()
-    };
-    if entries.len() < 2 {
-        return read(entries);
+    })?;
+    Ok(chunks
+        .into_iter()
+        .collect::<Result<Vec<_>, _>>()?
+        .into_iter()
+        .flatten()
+        .collect())
+}
+
+/// Give each worker a share of `items` and return what each made of it, in order.
+pub(super) fn in_chunks<T: Send, R: Send>(
+    items: &mut [T],
+    read: impl Fn(&mut [T]) -> R + Sync,
+) -> Result<Vec<R>, Failure> {
+    // Limit both thread count and concurrent /proc scans, even when the
+    // directory contains hundreds of sessions. Preserve registry order.
+    const WORKERS: usize = 4;
+    if items.len() < 2 {
+        return Ok(vec![read(items)]);
     }
+    let read = &read;
     std::thread::scope(|scope| {
         let mut jobs = Vec::new();
-        let size = entries.len().div_ceil(WORKERS);
-        for chunk in entries.chunks_mut(size) {
+        let size = items.len().div_ceil(WORKERS);
+        for chunk in items.chunks_mut(size) {
             jobs.push(
                 std::thread::Builder::new()
                     .spawn_scoped(scope, move || read(chunk))
                     .map_err(|_| "sampler unavailable")?,
             );
         }
-        let mut samples = Vec::new();
-        for job in jobs {
-            samples.extend(job.join().map_err(|_| "sampler unavailable")??);
-        }
-        Ok(samples)
+        jobs.into_iter()
+            .map(|job| job.join().map_err(|_| "sampler unavailable"))
+            .collect()
     })
 }
 
@@ -223,14 +245,11 @@ impl Cache {
                 continue;
             }
             let holder = target.holder.as_ref().ok_or("missing holder")?;
-            let child = target.child.ok_or("missing child")?;
+            target.child.ok_or("missing child")?;
             let entry = match self.0.entry(target.id) {
-                std::collections::btree_map::Entry::Vacant(slot) => slot.insert(Entry {
-                    child_birth: poimen_local::process_birth(child)
-                        .map_err(|_| "child identity changed")?,
-                    target: target.clone(),
-                    observation: None,
-                }),
+                std::collections::btree_map::Entry::Vacant(slot) => {
+                    slot.insert(Entry::new(target)?)
+                }
                 std::collections::btree_map::Entry::Occupied(slot) => slot.into_mut(),
             };
             // Session ids never migrate between process generations. A changed
@@ -413,6 +432,7 @@ mod tests {
                 available: Some(1024 << 20),
                 budget: Some(1024 << 20),
                 incomplete: false,
+                limited: false,
             },
             sessions: vec![sample().observation.unwrap().1],
             oldest: Instant::now(),

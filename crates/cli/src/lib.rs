@@ -56,6 +56,7 @@ COMMANDS:
                                Read one resource or wait for one change (JSON)
   policy [ESTIMATE_MIB BUDGET_MIB]
                                Probe the daemon's worker policy on an empty synthetic host (JSON)
+  resources [--json]           Show memory use and reservations as admission counts them
   start [--request-id <ID>] [--cwd <DIR>] [-- <CMD> [ARGS...]]
                                Start a new shell or command session
   list                         List sessions managed by the daemon
@@ -232,6 +233,11 @@ where
                     message,
                 })?;
             json_cli::run_policy(&runtime, &rest, governor.name())
+        }
+        "resources" => {
+            let (runtime, rest) =
+                extract_runtime_dir(runtime_override, rest).map_err(CliError::Message)?;
+            run_resources(&runtime, &rest)
         }
         "start" => run_start(runtime_override, &rest).map_err(CliError::Message),
         "list" => {
@@ -748,6 +754,85 @@ fn run_list(runtime_dir: &Path) -> Result<(), String> {
         ResponseBody::Error { code, message } => Err(fmt_daemon_error(code, &message)),
         other => Err(format!("unexpected reply to list: {other:?}")),
     }
+}
+
+fn run_resources(runtime_dir: &Path, args: &[String]) -> Result<(), CliError> {
+    let json = match args {
+        [] => false,
+        [flag] if flag == "--json" => true,
+        _ => {
+            return Err(CliError::Usage {
+                json: false,
+                message: "usage: poimen resources [--json]".into(),
+            });
+        }
+    };
+    let mut client = DaemonClient::connect(runtime_dir).map_err(CliError::Message)?;
+    let reply = client.call(RequestBody::Resources).map_err(|e| {
+        // A request the daemon cannot read is answered without its id.
+        CliError::Message(if e.ends_with("got 0") {
+            "the running daemon does not know this command: restart it with this version".into()
+        } else {
+            e
+        })
+    })?;
+    let (machine, sessions) = match reply {
+        ResponseBody::Resources { machine, sessions } => (machine, sessions),
+        ResponseBody::Error { code, message } => {
+            return Err(CliError::Message(fmt_daemon_error(code, &message)));
+        }
+        other => return Err(CliError::Message(format!("unexpected reply: {other:?}"))),
+    };
+    if json {
+        println!(
+            "{}",
+            serde_json::json!({ "ok": true, "machine": machine, "sessions": sessions })
+        );
+        return Ok(());
+    }
+    let unknown = || "unknown".to_string();
+    let mib = |bytes: Option<u64>| bytes.map_or_else(unknown, |b| format!("{} MiB", b >> 20));
+    println!("limit      {}", machine.limited_by.unwrap_or_else(unknown));
+    println!("total      {}", mib(machine.total_bytes));
+    println!(
+        "available  {}, {} after reservations",
+        mib(machine.available_bytes),
+        mib(machine.available_left_bytes)
+    );
+    println!(
+        "budget     {}, {} left",
+        mib(machine.budget_bytes),
+        mib(machine.budget_left_bytes)
+    );
+    println!("poimen     {}", mib(machine.overhead_bytes));
+    if let Some(why) = machine.problem {
+        println!("problem    {why}");
+    }
+    if sessions.is_empty() {
+        println!("no open sessions");
+        return Ok(());
+    }
+    println!(
+        "\n{:<8} {:<9} {:<7} {:>10} {:<9} {:>9} {:>9} {:>7}",
+        "SESSION", "STATE", "ROLE", "USED", "SOURCE", "RESERVED", "PENDING", "AGE"
+    );
+    for s in sessions {
+        println!(
+            "{:<8} {:<9} {:<7} {:>10} {:<9} {:>9} {:>9} {:>7}",
+            s.id.to_string(),
+            fmt_state(&s.state),
+            s.role,
+            mib(s.used_bytes),
+            s.source.unwrap_or_else(unknown),
+            mib(Some(s.reserved_bytes)),
+            mib(s.pending_bytes),
+            s.age_ms.map_or_else(unknown, |ms| format!("{ms} ms")),
+        );
+        if let Some(why) = s.problem {
+            println!("         {why}");
+        }
+    }
+    Ok(())
 }
 
 fn run_inspect(runtime_dir: &Path, id: SessionId) -> Result<(), String> {
