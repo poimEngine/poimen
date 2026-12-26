@@ -59,6 +59,12 @@ CREATE UNIQUE INDEX IF NOT EXISTS one_active_attempt ON resources(
 CREATE UNIQUE INDEX IF NOT EXISTS one_accepted_result ON resources(
     json_extract(spec,'$.run_uid'),json_extract(spec,'$.body.node_uid'))
     WHERE json_extract(spec,'$.poimen_lifecycle')='v1' AND kind='Result';
+-- Placement offers (P16a, #161, A10/A15): at most one active Assignment per
+-- (run_uid, node_uid) regardless of destination or concurrent placement races.
+CREATE UNIQUE INDEX IF NOT EXISTS one_active_assignment ON resources(
+    json_extract(spec,'$.run_uid'),json_extract(spec,'$.node_uid'))
+    WHERE json_extract(spec,'$.poimen_assignment')='v1' AND kind='Assignment'
+    AND phase IN ('offered','claimed','committed','cancel_pending');
 
 -- Launch authorization is never derived from a public Task or Run document.
 CREATE TABLE IF NOT EXISTS managed_patterns (

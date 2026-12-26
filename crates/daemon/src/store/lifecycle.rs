@@ -25,7 +25,10 @@ struct Member {
 }
 
 pub(super) fn check_generic(spec: &Spec) -> Outcome<()> {
-    if spec.contains_key("poimen_lifecycle") || spec.contains_key(THREAD_MARK) {
+    if spec.contains_key("poimen_lifecycle")
+        || spec.contains_key(THREAD_MARK)
+        || spec.contains_key(super::assignments::ASSIGNMENT_MARK)
+    {
         return Err(ResourceError::Lifecycle(Fault::InvalidTransition));
     }
     Ok(())
