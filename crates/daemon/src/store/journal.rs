@@ -21,6 +21,8 @@ const TABLES: &[&str] = &[
     "result_receipts",
     "remote_outbox",
     "remote_inbox",
+    "schedules",
+    "schedule_occurrences",
     "managed_patterns",
     "pattern_outputs",
     "pattern_questions",

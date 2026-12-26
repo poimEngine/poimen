@@ -18,6 +18,7 @@ pub mod plugins;
 pub mod projections;
 mod queue;
 mod reconcile;
+pub mod scheduler;
 mod server;
 mod ssh_host;
 mod store;
@@ -43,6 +44,10 @@ pub use store::results::{
     PublishRemoteResult, PublishedResultReceipt, RESULT_KIND, RemoteMailboxMessage,
     RemoteMessageKind, RemoteResultPhase, RemoteResultSpec, ResultAcceptance, ResultReceiptRecord,
     parse_remote_result, sha256_hex,
+};
+pub use store::schedules::{
+    CreateSchedule, OccurrenceRecord, OccurrenceStatus, ReserveOutcome, ScheduleError,
+    ScheduleRecord,
 };
 pub use store::{RequestOutcome, RequestReconcileReport, Store, state_db_path};
 pub use store::{ThreadAttempt, ThreadError, ThreadRecord};
