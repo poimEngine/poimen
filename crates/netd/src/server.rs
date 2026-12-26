@@ -14,10 +14,10 @@ use std::collections::HashMap;
 use std::io;
 use std::os::unix::net::UnixStream;
 use std::path::Path;
-use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc;
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// How long a peer's read waits for the daemon before it gets an error. A read is a store lookup:
 /// anything slower than this means the daemon is stuck, and the peer should hear that.
@@ -157,6 +157,28 @@ fn client_door(path: &str, tickets: Tickets, net: Arc<crate::net::Net>) -> Optio
     })
 }
 
+/// The last load the daemon sent, which it does every few seconds, and when it came.
+#[derive(Default)]
+struct Load {
+    at: Option<Instant>,
+    metrics: Metrics,
+}
+
+impl Load {
+    /// What to tell the others at `now`. Memory from a daemon that went quiet is no longer known:
+    /// the signal itself is fresh, so nobody else could tell.
+    fn at(&self, now: Instant) -> Metrics {
+        let old = |at| now.saturating_duration_since(at) > Duration::from_secs(30);
+        if self.at.is_none_or(old) {
+            return Metrics {
+                sessions: self.metrics.sessions,
+                ..Metrics::default()
+            };
+        }
+        self.metrics
+    }
+}
+
 /// Run the helper over `socket` until the daemon goes away.
 pub fn run(socket: UnixStream) -> io::Result<()> {
     let mut reader = socket.try_clone()?;
@@ -166,7 +188,7 @@ pub fn run(socket: UnixStream) -> io::Result<()> {
     else {
         return Err(io::Error::other("the daemon did not start with `start`"));
     };
-    let sample = Arc::new((AtomicU32::new(0), AtomicU64::new(0), AtomicU64::new(0)));
+    let sample = Arc::new(Mutex::new(Load::default()));
     let waiting: Waiting = Arc::new(Mutex::new(HashMap::new()));
     let (mesh, network) = match boot(&config, &out, &waiting, &sample) {
         Ok(up) => up,
@@ -215,9 +237,14 @@ pub fn run(socket: UnixStream) -> io::Result<()> {
                 mem_total_mib,
                 mem_available_mib,
             }) => {
-                sample.0.store(sessions, Ordering::Relaxed);
-                sample.1.store(mem_total_mib, Ordering::Relaxed);
-                sample.2.store(mem_available_mib, Ordering::Relaxed);
+                *sample.lock().unwrap_or_else(|e| e.into_inner()) = Load {
+                    at: Some(Instant::now()),
+                    metrics: Metrics {
+                        sessions,
+                        mem_total_mib,
+                        mem_available_mib,
+                    },
+                };
             }
             Ok(ToNetd::Served { id, reply }) => {
                 if let Some(tx) = waiting
@@ -240,7 +267,7 @@ fn boot(
     config: &NetdConfig,
     out: &Arc<Out>,
     waiting: &Waiting,
-    sample: &Arc<(AtomicU32, AtomicU64, AtomicU64)>,
+    sample: &Arc<Mutex<Load>>,
 ) -> io::Result<(Mesh, Arc<Network>)> {
     let key = crate::net::iroh_transport::load_or_create_key(Path::new(&config.key_path))?;
     let saved = read_state(&config.state_path)?;
@@ -303,10 +330,11 @@ fn boot(
         Some(network.clone()),
     )?;
     let sample = sample.clone();
-    network.set_sample(Box::new(move || Metrics {
-        sessions: sample.0.load(Ordering::Relaxed),
-        mem_total_mib: sample.1.load(Ordering::Relaxed),
-        mem_available_mib: sample.2.load(Ordering::Relaxed),
+    network.set_sample(Box::new(move || {
+        sample
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .at(Instant::now())
     }));
     network.attach(
         mesh.handle(),
@@ -382,6 +410,7 @@ pub fn answer(network: &Network, request: RequestBody) -> ResponseBody {
                 .into_iter()
                 .map(|row| {
                     let path = network.path(&row.id);
+                    let memory = row.metrics.and_then(|m| m.memory_mib());
                     FleetRowInfo {
                         transport: path.map(|p| {
                             match p.kind {
@@ -393,8 +422,8 @@ pub fn answer(network: &Network, request: RequestBody) -> ResponseBody {
                         rtt_ms: path.map(|p| p.rtt.as_millis() as u64),
                         age_secs: row.age.map(|a| a.as_secs()),
                         sessions: row.metrics.map(|m| m.sessions),
-                        mem_total_mib: row.metrics.map(|m| m.mem_total_mib),
-                        mem_available_mib: row.metrics.map(|m| m.mem_available_mib),
+                        mem_total_mib: memory.map(|(total, _)| total),
+                        mem_available_mib: memory.map(|(_, available)| available),
                         state: row.presence.to_string(),
                         id: row.id,
                     }
@@ -402,5 +431,27 @@ pub fn answer(network: &Network, request: RequestBody) -> ResponseBody {
                 .collect(),
         },
         _ => error("not a network request"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn memory_from_a_daemon_that_went_quiet_is_no_longer_told() {
+        let at = Instant::now();
+        let load = Load {
+            at: Some(at),
+            metrics: Metrics {
+                sessions: 2,
+                mem_total_mib: 8_000,
+                mem_available_mib: 5_000,
+            },
+        };
+        let after = |secs| load.at(at + Duration::from_secs(secs));
+        assert_eq!(after(30), load.metrics);
+        assert_eq!((after(31).sessions, after(31).memory_mib()), (2, None));
+        assert_eq!(Load::default().at(at).memory_mib(), None);
     }
 }
