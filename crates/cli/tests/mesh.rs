@@ -599,6 +599,8 @@ mod network {
             !out(&run(&a, &["members"])).contains("epoch 2"),
             "joined before approval"
         );
+        // A person takes longer than the 10 s an ordinary request is given.
+        thread::sleep(Duration::from_secs(11));
         let approved = run(&a, &["approve", &code]);
         assert!(approved.status.success(), "{}", err(&approved));
         let status = joiner.wait().unwrap();
@@ -1134,5 +1136,241 @@ mod easy {
             thread::sleep(Duration::from_millis(50));
         }
         guard
+    }
+}
+
+/// `mesh tunnel` with stand-ins for `cloudflared` and `iroh-relay`: no network is used.
+mod tunnel {
+    use super::*;
+
+    fn program(root: &Path, name: &str, script: &str) {
+        let dir = root.join("bin");
+        fs::create_dir_all(&dir).unwrap();
+        let file = dir.join(name);
+        fs::write(
+            &file,
+            format!(
+                "#!/bin/sh\necho $$ > {}/{name}.pid\n{script}\n",
+                root.display()
+            ),
+        )
+        .unwrap();
+        fs::set_permissions(&file, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    const CLOUDFLARED: &str = "echo \"home=$HOME secret=$SECRET $*\"\n\
+        echo '|  https://one-two.trycloudflare.com  |' >&2\nexec sleep 60";
+
+    fn tunnel(root: &Path, args: &[&str]) -> Command {
+        let mut c = cmd(root);
+        c.args([
+            "--runtime-dir",
+            &root.join("run").display().to_string(),
+            "mesh",
+            "tunnel",
+        ])
+        .args(args)
+        .env(
+            "PATH",
+            format!("{}:/usr/bin:/bin", root.join("bin").display()),
+        )
+        .env("SECRET", "leaked")
+        .env("POIMEN_TUNNEL_DNS", name_server())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+        c
+    }
+
+    /// Says "no such name" to the first question and gives an address from then on.
+    fn name_server() -> String {
+        let server = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let at = server.local_addr().unwrap().to_string();
+        thread::spawn(move || {
+            let mut asked = [0; 512];
+            let mut known = false;
+            while let Ok((_, from)) = server.recv_from(&mut asked) {
+                let (code, answers) = if known { (0, 1) } else { (3, 0) };
+                known = true;
+                let _ = server.send_to(
+                    &[asked[0], asked[1], 0x84, code, 0, 1, 0, answers, 0, 0, 0, 0],
+                    from,
+                );
+            }
+        });
+        at
+    }
+
+    fn pid(root: &Path, name: &str) -> i32 {
+        let file = root.join(format!("{name}.pid"));
+        let deadline = Instant::now() + Duration::from_secs(20);
+        loop {
+            if let Some(pid) = fs::read_to_string(&file)
+                .ok()
+                .and_then(|t| t.trim().parse().ok())
+            {
+                return pid;
+            }
+            assert!(Instant::now() < deadline, "{name} never started");
+            thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    fn alive(pid: i32) -> bool {
+        Command::new("kill")
+            .args(["-0", &pid.to_string()])
+            .stderr(Stdio::null())
+            .status()
+            .unwrap()
+            .success()
+    }
+
+    fn signal(signal: &str, pid: u32) {
+        assert!(
+            Command::new("kill")
+                .args([signal, &pid.to_string()])
+                .status()
+                .unwrap()
+                .success()
+        );
+    }
+
+    fn folders(root: &Path) -> Vec<PathBuf> {
+        fs::read_dir(root.join("state/poimen"))
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .filter(|p| {
+                p.file_name()
+                    .unwrap()
+                    .to_str()
+                    .unwrap()
+                    .starts_with("tunnel-")
+            })
+            .collect()
+    }
+
+    #[test]
+    fn it_serves_only_the_listed_machines_and_ends_what_it_started() {
+        let root = sandbox("tunnel");
+        program(&root, "cloudflared", CLOUDFLARED);
+        program(&root, "iroh-relay", "exec sleep 60");
+        let me =
+            String::from_utf8(cmd(&root).args(["mesh", "id"]).output().unwrap().stdout).unwrap();
+        let friend = "ab".repeat(32);
+        let mut child = tunnel(&root, &["--allow", &friend, "--allow", &friend])
+            .spawn()
+            .unwrap();
+        let (cf, relay) = (pid(&root, "cloudflared"), pid(&root, "iroh-relay"));
+
+        let folder = folders(&root).remove(0);
+        assert_eq!(
+            fs::metadata(&folder).unwrap().permissions().mode() & 0o777,
+            0o700
+        );
+        let config: toml::Table =
+            toml::from_str(&fs::read_to_string(folder.join("relay.toml")).unwrap()).unwrap();
+        let mut allowed: Vec<&str> = config["access"]["allowlist"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v.as_str().unwrap())
+            .collect();
+        allowed.sort();
+        let mut expected = vec![me.trim(), &friend];
+        expected.sort();
+        assert_eq!(allowed, expected);
+        let bind = config["http_bind_addr"].as_str().unwrap();
+        assert!(bind.starts_with("127.0.0.1:"), "{bind}");
+        assert_eq!(
+            config["relay_urls"][0].as_str(),
+            Some("https://one-two.trycloudflare.com/")
+        );
+        // The tunnel points at that relay, and gets neither the user's home nor their environment.
+        let said = fs::read_to_string(folder.join("cloudflared.log")).unwrap();
+        assert!(said.contains(&format!("--url http://{bind}")), "{said}");
+        assert!(
+            said.contains(&format!("home={}", folder.display())) && !said.contains("leaked"),
+            "{said}"
+        );
+
+        // The address is shown once it can be used, with what to run on each machine.
+        let mut stdout = child.stdout.take().unwrap();
+        let shown = thread::spawn(move || {
+            let mut text = String::new();
+            stdout.read_to_string(&mut text).unwrap();
+            text
+        });
+        thread::sleep(Duration::from_secs(3));
+        signal("-TERM", child.id());
+        assert!(child.wait().unwrap().success());
+        let shown = shown.join().unwrap();
+        assert!(
+            shown.contains("ready for 2 machine(s)")
+                && shown.contains("poimen mesh enable --relay https://one-two.trycloudflare.com\n")
+                && shown.contains("closed"),
+            "{shown}"
+        );
+        assert!(!alive(cf) && !alive(relay));
+        assert!(folders(&root).is_empty());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn if_the_relay_ends_the_tunnel_is_closed_and_its_last_words_are_shown() {
+        let root = sandbox("tunnel-relay");
+        program(&root, "cloudflared", CLOUDFLARED);
+        program(&root, "iroh-relay", "echo port taken >&2; exit 3");
+        let o = tunnel(&root, &[]).output().unwrap();
+        let said = String::from_utf8_lossy(&o.stderr).to_string();
+        assert!(!o.status.success());
+        assert!(
+            said.contains("iroh-relay ended") && said.contains("port taken"),
+            "{said}"
+        );
+        assert!(!alive(pid(&root, "cloudflared")));
+        assert!(folders(&root).is_empty());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// Even killed outright, it leaves no tunnel open.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn killing_it_outright_takes_the_tunnel_along() {
+        let root = sandbox("tunnel-kill");
+        program(&root, "cloudflared", CLOUDFLARED);
+        program(&root, "iroh-relay", "exec sleep 60");
+        let mut child = tunnel(&root, &[]).spawn().unwrap();
+        let pids = [pid(&root, "cloudflared"), pid(&root, "iroh-relay")];
+        child.kill().unwrap();
+        child.wait().unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while pids.iter().any(|p| alive(*p)) {
+            assert!(Instant::now() < deadline, "a program outlived it");
+            thread::sleep(Duration::from_millis(20));
+        }
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn it_says_what_to_install_and_refuses_a_bad_id() {
+        let root = sandbox("tunnel-none");
+        fs::create_dir_all(root.join("bin")).unwrap();
+        let said = |args: &[&str]| {
+            let mut c = tunnel(&root, args);
+            c.env("PATH", root.join("bin"));
+            let o = c.output().unwrap();
+            assert!(!o.status.success());
+            String::from_utf8_lossy(&o.stderr).to_string()
+        };
+        assert!(said(&[]).contains("cloudflared is not installed"));
+        assert!(said(&["--allow", "x\"]"]).contains("not a machine id"));
+        assert!(said(&["--allow"]).contains("usage"));
+        program(
+            &root,
+            "cloudflared",
+            "echo https://one-two.trycloudflare.com; exec /bin/sleep 60",
+        );
+        assert!(said(&[]).contains("cargo install iroh-relay"));
+        assert!(folders(&root).is_empty());
+        let _ = fs::remove_dir_all(&root);
     }
 }
