@@ -75,6 +75,10 @@ pub struct NetSettings {
     /// Machines allowed to connect from the start.
     pub allowed: Vec<String>,
     pub port: Option<u16>,
+    /// Specific local IPv4/IPv6 address to bind (`[mesh] bind`), e.g. a WireGuard `wg0` IP.
+    pub bind: Option<String>,
+    /// Explicit direct `IP:port` addresses advertised to peers (`[mesh] advertise`).
+    pub advertise: Vec<String>,
     pub announce_secs: Option<u64>,
     /// Set by the daemon when it starts the helper; callers leave it `None`.
     pub door: Option<poimen_protocol::netd::DoorConfig>,
@@ -350,6 +354,8 @@ fn run_generation(
         relay_ca: settings.relay_ca.clone(),
         allowed: settings.allowed.clone(),
         port: settings.port,
+        bind: settings.bind.clone(),
+        advertise: settings.advertise.clone(),
         announce_secs: settings.announce_secs,
         door: settings.door.clone(),
         client_door: settings.client_door.clone(),

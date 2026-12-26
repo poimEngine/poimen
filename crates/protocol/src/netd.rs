@@ -76,6 +76,12 @@ pub struct NetdConfig {
     pub allowed: Vec<String>,
     /// Fixed UDP port, for a firewall rule or a test.
     pub port: Option<u16>,
+    /// Specific local IPv4/IPv6 address to bind (for example a WireGuard `wg0` IP).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bind: Option<String>,
+    /// Explicit direct `IP:port` endpoints advertised in invitations and route announcements.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub advertise: Vec<String>,
     /// Seconds between announcements (60 when unset). Tests make it shorter.
     pub announce_secs: Option<u64>,
     /// Where the daemon serves terminals that peers watch. None: terminals are not served.

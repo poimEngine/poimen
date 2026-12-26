@@ -5,6 +5,26 @@ use crate::roles::{load_or_init_toml_table, save_toml_table_private};
 use std::io;
 use std::path::Path;
 
+/// Optional edits to `[mesh]` in the user's `config.toml`.
+#[derive(Debug, Default, Clone)]
+pub struct MeshPatch {
+    pub enabled: bool,
+    pub relays: Option<Vec<String>>,
+    pub port: Option<u16>,
+    pub bind: Option<String>,
+    pub advertise: Option<Vec<String>>,
+}
+
+/// Summary of the `[mesh]` section written to disk.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MeshWritten {
+    pub enabled: bool,
+    pub relays: Vec<String>,
+    pub port: Option<u16>,
+    pub bind: Option<String>,
+    pub advertise: Vec<String>,
+}
+
 /// Turn the network link on or off, and optionally replace the list of relays. Other sections of
 /// the file are kept (comments are not: the file is rewritten from its parsed form, as every other
 /// `poimen` command that edits it does). Returns the `[mesh]` section as written.
@@ -13,33 +33,55 @@ pub fn set_mesh_in_toml(
     enabled: bool,
     relays: Option<Vec<String>>,
 ) -> io::Result<(bool, Vec<String>)> {
+    let written = set_mesh_options_in_toml(
+        path,
+        MeshPatch {
+            enabled,
+            relays,
+            ..Default::default()
+        },
+    )?;
+    Ok((written.enabled, written.relays))
+}
+
+/// Apply `patch` to `[mesh]` in the user's `config.toml`, validating the resulting file with the
+/// same rules as a hand edit before saving.
+pub fn set_mesh_options_in_toml(path: &Path, patch: MeshPatch) -> io::Result<MeshWritten> {
     let mut root = load_or_init_toml_table(path)?;
     let mesh = root
         .entry("mesh".to_string())
         .or_insert_with(|| toml::Value::Table(toml::Table::new()))
         .as_table_mut()
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "[mesh] must be a table"))?;
-    mesh.insert("enabled".into(), toml::Value::Boolean(enabled));
-    if let Some(list) = relays {
+    mesh.insert("enabled".into(), toml::Value::Boolean(patch.enabled));
+    if let Some(list) = patch.relays {
         mesh.insert(
             "relays".into(),
             toml::Value::Array(list.into_iter().map(toml::Value::String).collect()),
         );
     }
-    let relays: Vec<String> = mesh
-        .get("relays")
-        .and_then(toml::Value::as_array)
-        .map(|a| {
-            a.iter()
-                .filter_map(toml::Value::as_str)
-                .map(str::to_owned)
-                .collect()
-        })
-        .unwrap_or_default();
-    // Refuse what a hand edit would be refused: a bad relay, a broken file.
+    if let Some(port) = patch.port {
+        mesh.insert("port".into(), toml::Value::Integer(i64::from(port)));
+    }
+    if let Some(bind) = patch.bind {
+        mesh.insert("bind".into(), toml::Value::String(bind));
+    }
+    if let Some(list) = patch.advertise {
+        mesh.insert(
+            "advertise".into(),
+            toml::Value::Array(list.into_iter().map(toml::Value::String).collect()),
+        );
+    }
+    // Refuse what a hand edit would be refused: a bad relay, port, bind, advertise or broken file.
     let text = toml::to_string_pretty(&root).map_err(io::Error::other)?;
-    crate::Config::parse(&text, &path.display().to_string())
+    let parsed = crate::Config::parse(&text, &path.display().to_string())
         .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e.to_string()))?;
     save_toml_table_private(path, &root)?;
-    Ok((enabled, relays))
+    Ok(MeshWritten {
+        enabled: parsed.mesh.enabled,
+        relays: parsed.mesh.relays,
+        port: parsed.mesh.port,
+        bind: parsed.mesh.bind,
+        advertise: parsed.mesh.advertise,
+    })
 }

@@ -19,6 +19,8 @@ struct Node {
     runtime: PathBuf,
     id: String,
     port: u16,
+    bind: Option<String>,
+    advertise: Vec<String>,
     shutdown: Arc<AtomicBool>,
     daemon: Option<JoinHandle<std::io::Result<()>>>,
 }
@@ -46,6 +48,31 @@ impl Node {
             runtime,
             id,
             port: free_port(),
+            bind: None,
+            advertise: Vec::new(),
+            shutdown: Arc::new(AtomicBool::new(false)),
+            daemon: None,
+        };
+        node.start();
+        node
+    }
+
+    fn new_with(dir: PathBuf, port: u16, bind: Option<String>, advertise: Vec<String>) -> Self {
+        std::fs::create_dir_all(&dir).unwrap();
+        let runtime = dir.join("run");
+        std::fs::create_dir_all(&runtime).unwrap();
+        std::fs::set_permissions(&runtime, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let id = load_or_create_key(&dir.join("mesh.key"))
+            .unwrap()
+            .public()
+            .to_string();
+        let mut node = Self {
+            dir,
+            runtime,
+            id,
+            port,
+            bind,
+            advertise,
             shutdown: Arc::new(AtomicBool::new(false)),
             daemon: None,
         };
@@ -69,6 +96,8 @@ impl Node {
             relay_ca: None,
             allowed: vec![],
             port: Some(self.port),
+            bind: self.bind.clone(),
+            advertise: self.advertise.clone(),
             announce_secs: Some(1),
             door: None,
             client_door: None,
@@ -553,6 +582,77 @@ fn authority_and_member_persist_updated_routes_across_restarts() {
         );
         std::thread::sleep(Duration::from_millis(100));
     }
+
+    a.stop();
+    b.stop();
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn fixed_bind_port_and_explicit_advertise_connect_directly_without_relay_across_restart() {
+    let root = std::env::temp_dir().join(format!("poimen-direct-wg-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    let fixed_port = free_port();
+    // Node A binds exclusively to 127.0.0.1:<fixed_port> (simulating a WireGuard wg0 IP or VPS
+    // public IP) with no relays at all, and explicitly advertises both that loopback address and a
+    // documentation-range public IP:port to prove `advertise` overrides default socket reporting.
+    let expected_addrs = vec![
+        format!("127.0.0.1:{fixed_port}"),
+        format!("198.51.100.10:{fixed_port}"),
+    ];
+    let mut a = Node::new_with(
+        root.join("a"),
+        fixed_port,
+        Some("127.0.0.1".into()),
+        expected_addrs.clone(),
+    );
+    let mut b = Node::new(root.join("b"));
+
+    assert!(matches!(
+        a.call(RequestBody::MeshCreate {
+            network_id: "wg-direct".into()
+        }),
+        ResponseBody::MeshNetwork { .. }
+    ));
+    let inv_line = invite(&a, &b);
+    let parsed_inv =
+        poimen_netd::net::membership::Invitation::decode(&inv_line).expect("valid invitation");
+    assert!(parsed_inv.relays.is_empty(), "must have no relays");
+    assert_eq!(
+        parsed_inv.addresses, expected_addrs,
+        "invitation must carry the explicit advertised direct endpoints"
+    );
+
+    assert!(matches!(
+        join(&b, &inv_line),
+        ResponseBody::MeshNetwork { .. }
+    ));
+
+    let wait_direct = |node: &Node, peer_id: &str, what: &str| {
+        let deadline = Instant::now() + Duration::from_secs(20);
+        loop {
+            let reply = node.call(RequestBody::MeshFleet);
+            if let ResponseBody::MeshFleet { ref rows } = reply
+                && rows.iter().any(|r| {
+                    r.id == peer_id
+                        && r.state == "online"
+                        && r.transport.as_deref() == Some("direct")
+                })
+            {
+                return;
+            }
+            assert!(Instant::now() < deadline, "{what}: {reply:?}");
+            std::thread::sleep(Duration::from_millis(150));
+        }
+    };
+    wait_direct(&a, &b.id, "A never saw B direct");
+    wait_direct(&b, &a.id, "B never saw A direct");
+
+    // Restart A on the SAME bind IP + fixed UDP port (simulating VPS/daemon restart without relay).
+    a.stop();
+    a.start();
+    wait_direct(&a, &b.id, "restarted A never reconnected direct to B");
+    wait_direct(&b, &a.id, "B never reconnected direct to restarted A");
 
     a.stop();
     b.stop();
