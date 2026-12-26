@@ -345,6 +345,7 @@ poimen mesh enable --relay https://relay.ejemplo.com                           #
 - Necesitas un nombre de dominio que apunte a esa máquina: el relay pide su certificado a Let's Encrypt y el cliente solo acepta relays `https://`. Abre TCP 80 y 443 y UDP 7842.
 - Instala y arranca `iroh-relay` con ese archivo (`cargo install iroh-relay --version =1.7.0 --features server`). La lista `allowlist` solo deja usarlo a tus equipos: añade el id de cada uno.
 - Sin relay, los dos equipos solo conectan si se alcanzan directamente.
+- ¿Sin IP pública ni dominio? Usa `poimen mesh tunnel` en A en lugar de estos dos comandos: [guía](relay.md#sin-ip-pública-un-túnel-de-cloudflare).
 
 **3. Crear la red en A**
 ```bash
@@ -424,6 +425,7 @@ poimen mesh disable               # apaga el enlace en este equipo
 ```bash
 poimen mesh enable --relay https://relay.ejemplo.com   # enciende el enlace y fija tu relay; reinicia el daemon
 poimen mesh relay --host relay.ejemplo.com --contact tu@correo > relay.toml   # configuración del relay propio
+poimen mesh tunnel [--allow ID]...                     # relay para tus equipos tras un túnel temporal de Cloudflare
 poimen mesh doctor                                     # qué falta, paso a paso
 ```
 
@@ -1092,3 +1094,5 @@ La salida estándar contiene un informe JSON. `queue_ms` mide la espera, `worker
 | 2026-12-26 | Issue #165 (P19, recuperación de resultados, buzón por destino y despertar idempotente, base) | Destino B publica recursos `Result` con evidencia retenida (`remote_result_evidence`) y buzón por destino (`remote_outbox`/`remote_inbox`), atiende `ack_result` idempotentemente y sobrevive a la compactación de `changes`; origen A (`controllers::result::ResultController`, `result_receipts`) relista tras `cursor_expired`, verifica intento, valla `fence` y SHA-256, persiste recibo + cierra asignación + resuelve espera del coordinador en una sola transacción y reintenta `ack_result` perdidos devolviendo el mismo recibo sin despertar dos veces. |
 | 2026-12-26 | Issue #166 (P20, intervención remota con escritor único, revocación y vista 80 columnas) | `poimen-daemon` añade `auth::WriterRegistry` (exclusividad estricta de un único escritor por sesión con toma de escritura explícita, TTL máximo de 5 min y revocación inmediata) integrado en `terminal_host::Host`: si dos usuarios compiten por entrada en el mismo terminal solo un escritor conserva el control y el segundo recibe rechazo manteniendo observación `[RO]`; revocar el control interactivo cierra el escritor (`WriteRevoked`) sin detener el proceso bajo autoridad local. `poimen-sdk` (`RemoteInterventionView`), la CLI (`mesh terminal`) y la TUI (`remote_status` a 80 cols ASCII con `Ctrl-\ leaves`) muestran flota, asignación, lectura/escritura y `CANCEL_PENDING`. |
 | 2026-12-26 | `mesh join` espera lo que pides | `poimen mesh join` se rendía a los 10 s aunque `--wait` o el emparejamiento por código dieran más tiempo. Ahora espera 30 s con una invitación, 120 s con un código o lo que indique `--wait` (hasta 120 s). |
+| 2026-12-26 | `poimen mesh tunnel` (relay sin IP pública) | Nuevo comando que arranca `iroh-relay` en este equipo y lo publica con un túnel temporal de Cloudflare: sin IP pública, dominio ni puertos abiertos. Solo entran los equipos de la red y los que añadas con `--allow`; el contenido sigue cifrado entre los equipos. Se cierra con Ctrl-C. Guía en `relay.md`. |
+| 2026-12-26 | `mesh join` insiste y las invitaciones sobreviven a un reinicio | `mesh join` repite la petición cada 5 s mientras le quede tiempo: antes la enviaba una sola vez y se perdía si el otro equipo aún no estaba conectado. Una invitación hecha para un equipo sigue sirviendo tras reiniciar el daemon que invita. |

@@ -480,6 +480,31 @@ fn pairing_without_knowing_the_id_needs_a_person_to_compare_a_code_and_approve()
     let _ = std::fs::remove_dir_all(&root);
 }
 
+/// The first request finds nobody: the machine asks again while it still has time.
+#[test]
+fn a_join_sent_before_the_authority_is_reachable_still_gets_in() {
+    let root = std::env::temp_dir().join(format!("mesh-early-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    let (mut a, b) = (Node::new(root.join("a")), Node::new(root.join("b")));
+    a.call(RequestBody::MeshCreate {
+        network_id: "net-1".into(),
+    });
+    let line = invite(&a, &b);
+    a.stop();
+    std::thread::scope(|s| {
+        let joined = s.spawn(|| join_waiting(&b, &line, 30_000));
+        // Longer than one attempt to connect.
+        std::thread::sleep(Duration::from_secs(7));
+        a.start();
+        let reply = joined.join().unwrap();
+        assert!(
+            matches!(reply, ResponseBody::MeshNetwork { ref role, epoch: 2, .. } if role == "member"),
+            "{reply:?}"
+        );
+    });
+    let _ = std::fs::remove_dir_all(&root);
+}
+
 fn join_waiting(node: &Node, invitation: &str, wait_ms: u32) -> ResponseBody {
     node.call(RequestBody::MeshJoin {
         invitation: invitation.to_owned(),

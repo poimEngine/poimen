@@ -15,6 +15,7 @@ use poimen_protocol::peer::{PeerMessage, Rejection};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::io;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -23,6 +24,8 @@ pub type Persist = Box<dyn Fn(&str) -> io::Result<()> + Send + Sync>;
 /// A machine with no signal for this long is `unknown`, and for [`OFFLINE_AFTER`] `offline` (A25).
 pub const UNKNOWN_AFTER: Duration = Duration::from_secs(75);
 pub const OFFLINE_AFTER: Duration = Duration::from_secs(300);
+/// How long a machine that wants to join waits for an answer before it asks again.
+const ASK_AGAIN: Duration = Duration::from_secs(5);
 
 /// What a machine tells its peers about itself: load and nothing else.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -117,6 +120,8 @@ pub struct Network {
     peer_hints: Mutex<BTreeMap<String, Vec<String>>>,
     pending: Mutex<Vec<PendingJoin>>,
     refusal: Mutex<Option<String>>,
+    /// The authority has our request and a person there must decide: asking again adds nothing.
+    held: AtomicBool,
     /// Held while the pairing door is being opened or someone at it is being answered, so that a
     /// heartbeat does not shut it halfway.
     door: Mutex<()>,
@@ -278,6 +283,7 @@ impl Network {
             peer_hints: Mutex::new(peer_hints),
             pending: Mutex::new(Vec::new()),
             refusal: Mutex::new(None),
+            held: Default::default(),
             door: Mutex::new(()),
             fleet: Mutex::new(Default::default()),
             sample: OnceLock::new(),
@@ -321,17 +327,29 @@ impl Network {
 
     /// Connect to the running link: admit every current member and restore remembered routes.
     pub fn attach(&self, net: Arc<Net>, listen: Vec<String>) {
-        let (peers, saved) = {
+        let (peers, invited, saved) = {
             let role = self.lock();
             let peers = role_peers(&role, &self.me);
+            // An invitation outlives a restart, so the machine it is for must still get in.
+            let invited: Vec<String> = match &*role {
+                Role::Authority(a) => {
+                    let t = now();
+                    let invites = a.state().invites.into_iter();
+                    invites
+                        .filter(|(_, member, until)| !member.is_empty() && *until > t)
+                        .map(|(_, member, _)| member)
+                        .collect()
+                }
+                _ => vec![],
+            };
             let saved = self
                 .peer_hints
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .clone();
-            (peers, saved)
+            (peers, invited, saved)
         };
-        for peer in &peers {
+        for peer in peers.iter().chain(&invited) {
             let _ = net.allow(peer);
         }
         // After a restart, peers' relays and addresses are not in the link yet: put them back.
@@ -458,6 +476,7 @@ impl Network {
             *role = Role::Joining(invitation.clone());
         }
         *self.refusal.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        self.held.store(false, Ordering::SeqCst);
         let _ = net.allow(&invitation.authority);
         // Its relays too, not only its addresses: behind a NAT the relay is the way in.
         let hints = usable_hints(invitation.relays.clone(), invitation.addresses.clone());
@@ -466,14 +485,19 @@ impl Network {
         }
         // The send below must find the authority admitted and its address known.
         net.settle(Duration::from_secs(5));
-        let frame = frame(
-            &invitation.authority,
-            &PeerMessage::Join {
-                token: invitation.token.clone(),
-                member: self.me.clone(),
-            },
-        )?;
-        if net.send_timeout(frame, Duration::from_secs(5)).is_err() {
+        let request = || {
+            frame(
+                &invitation.authority,
+                &PeerMessage::Join {
+                    token: invitation.token.clone(),
+                    member: self.me.clone(),
+                },
+            )
+        };
+        if net
+            .send_timeout(request()?, Duration::from_secs(5))
+            .is_err()
+        {
             *self.lock() = Role::None;
             return Err(other("could not send the join request"));
         }
@@ -485,11 +509,20 @@ impl Network {
                 *role = Role::None;
                 return Err(other("the authority did not answer in time"));
             }
-            role = self
+            let (next, waited) = self
                 .changed
-                .wait_timeout(role, left)
-                .unwrap_or_else(|e| e.into_inner())
-                .0;
+                .wait_timeout(role, left.min(ASK_AGAIN))
+                .unwrap_or_else(|e| e.into_inner());
+            role = next;
+            // The request is lost if the authority could not be reached yet. The one before must
+            // have left, or they would pile up behind a slow dial.
+            if waited.timed_out()
+                && !self.held.load(Ordering::SeqCst)
+                && net.drain(Duration::ZERO)
+                && let Ok(frame) = request()
+            {
+                let _ = net.send(frame);
+            }
         }
         drop(role);
         if matches!(*self.lock(), Role::None) {
@@ -767,7 +800,12 @@ impl Network {
                 self.handle_refusal(peer, detail);
                 vec![]
             }
-            PeerMessage::Pending { .. } => vec![],
+            PeerMessage::Pending { .. } => {
+                if matches!(&*self.lock(), Role::Joining(i) if i.authority == peer) {
+                    self.held.store(true, Ordering::SeqCst);
+                }
+                vec![]
+            }
             PeerMessage::Route { relays, addresses } => {
                 self.handle_route(peer, relays, addresses);
                 vec![]
@@ -807,6 +845,16 @@ impl Network {
         // A machine joins as itself: the key on the connection is the key it asks to add.
         if member != peer {
             return refuse("the member is not the machine on this connection");
+        }
+        // Already in: our answer was lost and it asked again. It gets the same one, not a refusal.
+        if let Role::Authority(authority) = &*self.lock()
+            && peer != self.me
+            && authority.state().current.members.iter().any(|m| m == peer)
+        {
+            let Signed { payload, signature } = authority.current();
+            return frame(peer, &PeerMessage::Joined { payload, signature })
+                .into_iter()
+                .collect();
         }
         // An open invitation does not add anyone by itself: the request waits for a person.
         {
@@ -1320,6 +1368,31 @@ mod tests {
             Some(PeerMessage::Joined { .. })
         ));
         assert_eq!(net.status().members.len(), 2);
+        // The answer was lost and he asks again: the same answer, and nothing else changes.
+        let epoch = net.status().epoch;
+        let again = net.handle(
+            &id(&bob),
+            PeerMessage::Join {
+                token: Invitation::decode(&text).unwrap().token,
+                member: id(&bob),
+            },
+        );
+        assert_eq!(again.len(), 1);
+        assert_eq!(again[0].payload, out[0].payload);
+        assert_eq!(net.status().epoch, epoch);
+        // Once removed, the spent invitation is worth nothing.
+        net.remove(&id(&bob)).unwrap();
+        let out = net.handle(
+            &id(&bob),
+            PeerMessage::Join {
+                token: Invitation::decode(&text).unwrap().token,
+                member: id(&bob),
+            },
+        );
+        assert!(matches!(
+            decode(&out).as_slice(),
+            [PeerMessage::Rejected { .. }]
+        ));
     }
 
     #[test]
