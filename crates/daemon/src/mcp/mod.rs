@@ -1118,3 +1118,6 @@ fn remote_cancel(
         )),
     }
 }
+
+#[cfg(test)]
+mod launch_tests;
