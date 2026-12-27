@@ -1,4 +1,5 @@
 //! Keyboard and mouse share the same actions. Text entered here never reaches a PTY or command history.
+pub(crate) mod ssh;
 use crate::layout::ViewState;
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use poimen_config::{Mesh, mesh::MeshOption};
@@ -16,14 +17,16 @@ pub enum Tab {
     Peers,
     Requests,
     Settings,
+    Ssh,
 }
 
-pub(crate) const TABS: [Tab; 5] = [
+pub(crate) const TABS: [Tab; 6] = [
     Tab::Hosts,
     Tab::Network,
     Tab::Peers,
     Tab::Requests,
     Tab::Settings,
+    Tab::Ssh,
 ];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -179,6 +182,7 @@ pub(crate) enum Screen {
     #[default]
     Menu,
     Edit(Item, String),
+    Ssh(ssh::Form),
     Switch(bool),
     Remove(String),
     Busy(String),
@@ -236,6 +240,18 @@ impl View {
 
     /// Insert clipboard text in the active form without interpreting it as keystrokes.
     pub fn paste(&mut self, input: &str) {
+        if let Screen::Ssh(form) = &mut self.screen {
+            let input = input.trim();
+            if input.chars().any(|c| c.is_control() || c.is_whitespace())
+                || form.input.len().saturating_add(input.len()) > ssh::MAX_INPUT
+            {
+                self.note = "Paste one destination or username only.".into();
+            } else {
+                form.input.push_str(input);
+                self.note.clear();
+            }
+            return;
+        }
         if let Screen::Edit(item, value) = &mut self.screen {
             if input.len().saturating_add(value.len()) > 16384 {
                 self.note = "Paste too long. No changes made.".into();
@@ -266,6 +282,7 @@ pub(crate) fn len(state: &ViewState) -> usize {
     match state.network.tab {
         Tab::Hosts => state.machine_rows.len(),
         Tab::Peers => state.fleet.rows.len(),
+        Tab::Ssh => ssh::rows(state).count(),
         Tab::Requests => state.pending.len(),
         _ => state.network.items().len(),
     }
@@ -288,6 +305,7 @@ pub enum Effect {
     Copy(String),
     Sidebar,
     Answer(String, bool),
+    Ssh,
 }
 
 pub(crate) fn request_index(state: &ViewState) -> Option<usize> {
@@ -310,6 +328,27 @@ pub fn key(state: &mut ViewState, key: KeyEvent) -> Effect {
         return Effect::Handled;
     }
     match &mut view.screen {
+        Screen::Ssh(form) => {
+            view.note.clear();
+            match code {
+                Enter if key.kind == crossterm::event::KeyEventKind::Press => return Effect::Ssh,
+                Backspace => {
+                    form.input.pop();
+                }
+                Char('u') if key.modifiers.contains(KeyModifiers::CONTROL) => form.input.clear(),
+                Char(c)
+                    if !key
+                        .modifiers
+                        .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
+                        && !c.is_control()
+                        && form.input.len() < ssh::MAX_INPUT =>
+                {
+                    form.input.push(c)
+                }
+                _ => {}
+            }
+            return Effect::Handled;
+        }
         Screen::Edit(item, value) => {
             view.note.clear();
             match code {
@@ -402,6 +441,19 @@ pub fn key(state: &mut ViewState, key: KeyEvent) -> Effect {
     match code {
         Char('m') => return Effect::Sidebar,
         Char('N') => select(state, self::Tab::Network),
+        Enter if tab == self::Tab::Ssh => {
+            let form = ssh::rows(state).nth(row).map(|row| row.form());
+            if let Some(form) = form {
+                state.network.note.clear();
+                state.network.screen = Screen::Ssh(form);
+            }
+        }
+        Char('s') if tab == self::Tab::Peers => {
+            if let Some(peer) = state.fleet.rows.get(row) {
+                state.network.note.clear();
+                state.network.screen = Screen::Ssh(ssh::Row::Peer(peer).form());
+            }
+        }
         Char('x') if tab == self::Tab::Peers => {
             if let Some(peer) = state.fleet.rows.get(row) {
                 state.network.screen = Screen::Remove(peer.id.clone());

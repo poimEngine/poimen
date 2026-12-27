@@ -58,6 +58,7 @@ pub enum PaletteCommand {
     OpenTasksOverlay,
     OpenMachinesOverlay,
     OpenNetwork,
+    OpenSsh(Option<String>),
     OpenPluginsOverlay,
     /// `:remote MACHINE SESSION [write]`: a terminal on another machine of the network.
     RemoteTerminal {
@@ -271,6 +272,11 @@ pub fn parse_command(raw: &str) -> Result<PaletteCommand, String> {
         }
         "tasks" | "top" | "lowmem" | "ps" => Ok(PaletteCommand::OpenTasksOverlay),
         "mesh" | "network" if parts.len() == 1 => Ok(PaletteCommand::OpenNetwork),
+        "ssh" => match parts[1..] {
+            [] => Ok(PaletteCommand::OpenSsh(None)),
+            [dest] => Ok(PaletteCommand::OpenSsh(Some(dest.to_string()))),
+            _ => Err("usage: :ssh [user@host:port]".into()),
+        },
         "hosts" | "machines" | "wg" => Ok(PaletteCommand::OpenMachinesOverlay),
         "plugins" | "plugin" => Ok(PaletteCommand::OpenPluginsOverlay),
         "remote" | "rt" => match parts[1..] {

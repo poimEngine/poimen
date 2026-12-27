@@ -1,6 +1,6 @@
 //! Hosts overview and full, independently navigable network lists.
 use super::*;
-use crate::network::{Screen, TABS, Tab};
+use crate::network::{Screen, TABS, Tab, ssh};
 use crossterm::event::KeyCode;
 
 pub(super) fn draw(
@@ -32,6 +32,7 @@ pub(super) fn draw(
         format!("Peers {}", state.fleet.rows.len()),
         format!("Requests {}", state.pending.len()),
         "Settings".into(),
+        "SSH".into(),
     ];
     for (tab, label) in TABS.into_iter().zip(labels) {
         let label = format!("[{label}]");
@@ -277,6 +278,43 @@ pub(super) fn draw(
                         }
                     }
                 }
+                Tab::Ssh => {
+                    lines.push(Line::styled("  SSH terminal", accent));
+                    lines.push(Line::from(
+                        "  Choose a destination and review it before connecting.",
+                    ));
+                    lines.push(Line::default());
+                    let targets: Vec<_> = ssh::rows(state).collect();
+                    for (i, _, target) in
+                        visible_rows(&targets, row, bottom.saturating_sub(lines.len()) as u16)
+                    {
+                        let text = match target {
+                            ssh::Row::New => {
+                                "[+ New connection]  user@host:port or SSH alias".into()
+                            }
+                            ssh::Row::Host(m) => format!(
+                                "Host     {:<16} {}",
+                                truncate_chars(&m.name, 16),
+                                target.form().input
+                            ),
+                            ssh::Row::Peer(p) => format!(
+                                "Network  {:<16} {}  via Poimen",
+                                truncate_id(&p.id),
+                                p.state
+                            ),
+                        };
+                        list_row(&mut lines, i, text, HitAction::NetworkRow(i));
+                    }
+                    if note.is_empty() {
+                        note = "SSH uses your system client. No remote Poimen required for hosts."
+                            .into();
+                    }
+                    hint = format!(
+                        "Tab section | j/k {}/{} | Enter review | Esc close",
+                        row + 1,
+                        targets.len()
+                    );
+                }
                 Tab::Peers => {
                     lines.push(Line::styled(FLEET_HEADER, bold));
                     if state.fleet.rows.is_empty() {
@@ -293,13 +331,43 @@ pub(super) fn draw(
                             list_row(&mut lines, i, fleet_row(peer), HitAction::NetworkRow(i));
                         }
                         hint = format!(
-                            "Tab section | j/k {}/{} | Enter ID | x remove | Esc close",
+                            "Tab section | j/k {}/{} | Enter ID | s SSH | x remove | Esc close",
                             row + 1,
                             state.fleet.rows.len()
                         );
                     }
                 }
             }
+        }
+        Screen::Ssh(form) => {
+            lines.push(Line::default());
+            if let Some(peer) = &form.peer {
+                lines.push(Line::styled(" SSH over Poimen", accent));
+                lines.push(Line::from(format!(" {peer}")));
+                lines.push(Line::from(
+                    " The remote machine must allow SSH from this one.",
+                ));
+                lines.push(Line::default());
+                lines.push(Line::styled(" Username (blank for default)", bold));
+            } else {
+                lines.push(Line::styled(" Direct SSH", accent));
+                lines.push(Line::from(
+                    " Use an SSH alias, user@host:port or user@[IPv6]:port.",
+                ));
+                lines.push(Line::default());
+                lines.push(Line::styled(" Destination", bold));
+            }
+            for line in wrap(&format!("{}_", form.input), width.saturating_sub(4).max(1)) {
+                lines.push(Line::styled(format!(" > {line}"), selected));
+            }
+            lines.push(Line::default());
+            lines.push(Line::from(
+                " Uses your SSH config, keys and agent. Check the host key.",
+            ));
+            lines.push(Line::from(
+                " Type exit in the remote shell to return to Poimen.",
+            ));
+            hint = "Enter connect | Ctrl-u clear | Esc back".into();
         }
         Screen::Edit(item, value) => {
             lines.push(Line::default());

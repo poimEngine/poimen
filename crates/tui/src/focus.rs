@@ -55,6 +55,7 @@ pub enum Action {
     OpenTasksOverlay,
     OpenMachinesOverlay,
     OpenNetwork,
+    OpenSsh(Option<String>),
     OpenPluginsOverlay,
     OpenPatternsOverlay,
     OpenChat,

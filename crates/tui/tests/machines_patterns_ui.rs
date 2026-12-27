@@ -691,3 +691,92 @@ fn long_lists_keep_join_codes_visible_and_actions_on_the_selected_machine() {
         matches!(network::key(&mut state,KeyCode::Char('y').into()),Effect::Answer(code,true) if code=="ABC-0048")
     );
 }
+
+#[test]
+fn ssh_is_visible_and_reviews_direct_and_network_logins_before_connecting() {
+    assert_eq!(parse_command(":ssh"), Ok(PaletteCommand::OpenSsh(None)));
+    assert_eq!(
+        parse_command(":ssh dev@box:2222"),
+        Ok(PaletteCommand::OpenSsh(Some("dev@box:2222".into())))
+    );
+    assert!(parse_command(":ssh dev@box command").is_err());
+    let press = |s: &mut ViewState, key: KeyCode| network::key(s, key.into());
+    for (w, h) in [(80, 24), (140, 40)] {
+        let mut state = hosts();
+        state.ascii_only = w == 80;
+        state.overlay = OverlayMode::None;
+        let (metrics, screen) = render_metrics(&state, w, h);
+        let x = screen.lines().next().unwrap().find("[SSH]").unwrap();
+        assert_eq!(metrics.hit_test(x as u16 + 1, 0), Some(HitAction::OpenSsh));
+        state.overlay = OverlayMode::Machines;
+        let id = "b".repeat(64);
+        state.fleet.rows.push(FleetRowInfo {
+            id: id.clone(),
+            state: "online".into(),
+            transport: None,
+            rtt_ms: None,
+            age_secs: None,
+            sessions: None,
+            mem_total_mib: None,
+            mem_available_mib: None,
+        });
+        press(&mut state, KeyCode::BackTab);
+        assert_eq!(state.network.tab, Tab::Ssh);
+        let (metrics, screen) = render_metrics(&state, w, h);
+        for text in ["[SSH]", "New connection", "hetzner-wg", "via Poimen"] {
+            assert!(screen.contains(text), "{text}\n{screen}");
+        }
+        assert_eq!(
+            metrics
+                .regions
+                .iter()
+                .filter(|r| matches!(r.action, HitAction::NetworkRow(_)))
+                .count(),
+            3
+        );
+        assert!(matches!(press(&mut state, KeyCode::Enter), Effect::Handled));
+        state.network.paste("dev@host:2222\r\n");
+        let (metrics, screen) = render_metrics(&state, w, h);
+        assert!(
+            screen.contains("dev@host:2222_") && screen.contains("Enter connect"),
+            "{screen}"
+        );
+        assert!(
+            metrics
+                .regions
+                .iter()
+                .any(|r| r.action == HitAction::NetworkKey(KeyCode::Enter))
+        );
+        assert!(
+            !metrics
+                .regions
+                .iter()
+                .any(|r| matches!(r.action, HitAction::NetworkRow(_)))
+        );
+        assert!(matches!(press(&mut state, KeyCode::Enter), Effect::Ssh));
+        press(&mut state, KeyCode::Esc);
+        state.overlay_selected = 1;
+        press(&mut state, KeyCode::Enter);
+        let (_, screen) = render_metrics(&state, w, h);
+        assert!(screen.contains("apolo@10.66.0.2:22_"), "{screen}");
+        press(&mut state, KeyCode::Esc);
+        state.overlay_selected = 2;
+        press(&mut state, KeyCode::Enter);
+        state.fleet.rows[0].id = "a".repeat(64);
+        state.network.paste("ana\nother");
+        let (_, screen) = render_metrics(&state, w, h);
+        assert!(
+            screen.contains(&id) && screen.contains("Paste one destination"),
+            "{screen}"
+        );
+        press(&mut state, KeyCode::Esc);
+        state.network.tab = Tab::Peers;
+        state.overlay_selected = 0;
+        press(&mut state, KeyCode::Char('s'));
+        let (_, screen) = render_metrics(&state, w, h);
+        assert!(
+            screen.contains(&"a".repeat(64)) && screen.contains("SSH over Poimen"),
+            "{screen}"
+        );
+    }
+}

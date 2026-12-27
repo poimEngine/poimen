@@ -96,6 +96,18 @@ Cuando hay sesiones con topología (`w1`/`w2`, `t1`/`t2`), la TUI muestra:
   - **Patterns multi-rol (`P` / `Space p` / `:patterns` / `:pattern run <nombre> [tarea]`):** 3 patrones integrados (`feature-flow`, `bugfix-fast`, `audit-hardening`) + patrones propios en TOML/Lua, vista previa en árbol ASCII (`11 §8` / `09 §3`) y lanzamiento `[Run]` de todo el equipo en tabs dedicados.
   - **Ayuda (`?`):** chuleta contextual K9s/Vim con `Ctrl+\`, `[RO]`, prefijo `Ctrl-b`, acordes `<Space>` y paleta `:`.
 
+### Abrir una terminal SSH
+
+Pulsa **[SSH]** en la barra superior o elige la pestaña **SSH** dentro de **Hosts** o **Network**. También puedes pulsar `Ctrl-b`, luego `:` y escribir `ssh`.
+
+- **Conexión directa**. Elige **New connection** y escribe un alias de OpenSSH, `ana@servidor:2222` o `ana@[2001:db8::1]:2222`. El usuario y el puerto son opcionales. También puedes abrir la ficha con `:ssh ana@servidor:2222`.
+- **Máquina configurada**. Las filas **Host** usan los datos de `[machines.<nombre>]`. Desde **SSH** abres una shell. Desde **Hosts → Attach** abres la TUI de Poimen instalada en el destino.
+- **Red de Poimen**. Elige una fila **Network** o pulsa `s` sobre una máquina en **Peers**. Comprueba el identificador completo e indica el usuario o deja el campo vacío. El equipo remoto debe tener configurado `[mesh] ssh_port` y conceder acceso con `poimen mesh ssh TU_ID on`. Los nombres `on` y `off` están reservados en este modo.
+
+Revisa el destino y pulsa **Enter connect**. `Ctrl-u` vacía el campo y `Esc` vuelve atrás. OpenSSH toma la terminal en primer plano y usa tu configuración local, incluidas las identidades y los saltos configurados para un alias. Comprueba la huella del servidor cuando te la pida. Introduce las credenciales solo en el cliente SSH. Al terminar la sesión con `exit` vuelves a la TUI.
+
+Consulta [qué operaciones están disponibles en la TUI y cuáles requieren la CLI](tui-y-cli.md).
+
 ### Renombrar y cerrar desde la terminal
 
 Para renombrar la **pestaña activa**, pulsa `Ctrl-b` y después `Mayús+T`, o haz clic en `[Rename tab]`. Para renombrar cualquier pestaña o workspace, haz clic derecho en su nombre. El diálogo muestra el identificador y el nombre actual. Puedes pegar texto y pulsar los botones del diálogo o usar `Ctrl-u` para vaciar el campo, `Enter` para guardar y `Esc` para cancelar. Si el daemon rechaza el nombre, puedes corregirlo en el mismo diálogo.

@@ -1,4 +1,4 @@
- poimen  apolo / api w1:t1 s1   NAV  [RW]  !1  16.0 MiB    [Hosts] [Network] [?]
+ poimen apolo / api w1:t1 s1  NAV  [RW] !1 16.0 MiB  [SSH] [Hosts] [Network] [?]
  [w1]  1:build:lead* ×  2:t2:worker-1! ×               [Rename tab] [+Tab] [+WS]
 ╭ Workspaces ────────╮╭ s1 @lead [w1:p1] (pid 1001) ────────────────────────[×]╮
 │▾ api w1 !       [×]││lead running...                                         │

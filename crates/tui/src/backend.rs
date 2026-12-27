@@ -419,6 +419,21 @@ impl TerminalGuard {
         })
     }
 
+    /// Give OpenSSH the operator's terminal for host keys, passwords and
+    /// resizing. The mesh proxy also needs the operator's daemon access.
+    fn run_ssh(self, mut command: Command) -> Result<(Self, String), String> {
+        let mouse = self.mouse_enabled;
+        drop(self);
+        let status = command.status();
+        let guard = Self::enter(mouse)?;
+        let message = match status {
+            Ok(s) if s.success() => "SSH session ended.".into(),
+            Ok(s) => format!("SSH ended with {s}. Check terminal output."),
+            Err(e) => format!("Cannot start SSH: {e}"),
+        };
+        Ok((guard, message))
+    }
+
     fn set_paste(&mut self, whole: bool) {
         if self.paste == whole {
             return;
@@ -1571,12 +1586,12 @@ pub fn run_tui(runtime_dir: &Path, poimen_exe: &Path, ascii_only: bool) -> Resul
             state.network.screen = Screen::Menu;
             state.pending_confirm = None;
             host_probes = None;
-        } else if state.network.tab == Tab::Hosts && state.machine_rows.is_empty() {
-            let cfg = current_cfg
-                .as_ref()
-                .map(|c| c.get().config.clone())
-                .unwrap_or_default();
-            host_probes = refresh_machines_modal(&mut state, &cfg);
+        } else if state.network.tab == Tab::Hosts
+            && host_probes.is_none()
+            && state.machine_rows.len() > 1
+            && let Some(cfg) = &current_cfg
+        {
+            host_probes = Some(probe_hosts(&cfg.get().config));
         }
         if let Some(rx) = &host_probes {
             for (index, presence) in rx.try_iter() {
@@ -1778,6 +1793,16 @@ pub fn run_tui(runtime_dir: &Path, poimen_exe: &Path, ascii_only: bool) -> Resul
                     };
                     match effect {
                         Effect::Pass | Effect::Handled => {}
+                        Effect::Ssh => {
+                            if let Screen::Ssh(form) = &state.network.screen {
+                                match form.command(&state.fleet.rows, poimen_exe, &runtime_dir) {
+                                    Err(message) => state.network.note = message.into(),
+                                    Ok(command) => {
+                                        (guard, state.network.note) = guard.run_ssh(command)?;
+                                    }
+                                }
+                            }
+                        }
                         Effect::Answer(code, approve) => {
                             answer_and_refresh(&mut daemon, &mut state, &code, approve)
                         }
@@ -2413,6 +2438,7 @@ pub fn run_tui(runtime_dir: &Path, poimen_exe: &Path, ascii_only: bool) -> Resul
                                     Some(Action::OpenTasksOverlay)
                                 }
                                 Some(HitAction::OpenNetwork) => Some(Action::OpenNetwork),
+                                Some(HitAction::OpenSsh) => Some(Action::OpenSsh(None)),
                                 Some(
                                     HitAction::NetworkTab(_)
                                     | HitAction::NetworkKey(_)
@@ -2677,6 +2703,7 @@ pub fn run_tui(runtime_dir: &Path, poimen_exe: &Path, ascii_only: bool) -> Resul
                         Ok(PaletteCommand::OpenTasksOverlay) => Action::OpenTasksOverlay,
                         Ok(PaletteCommand::OpenMachinesOverlay) => Action::OpenMachinesOverlay,
                         Ok(PaletteCommand::OpenNetwork) => Action::OpenNetwork,
+                        Ok(PaletteCommand::OpenSsh(dest)) => Action::OpenSsh(dest),
                         Ok(PaletteCommand::OpenPluginsOverlay) => Action::OpenPluginsOverlay,
                         Ok(PaletteCommand::RemoteTerminal {
                             machine,
@@ -3498,16 +3525,21 @@ pub fn run_tui(runtime_dir: &Path, poimen_exe: &Path, ascii_only: bool) -> Resul
                             OverlayMode::Tasks
                         };
                     }
-                    Action::OpenMachinesOverlay | Action::OpenNetwork => {
-                        let tab = if resolved_action == Action::OpenNetwork {
-                            Tab::Network
-                        } else {
-                            Tab::Hosts
+                    Action::OpenMachinesOverlay | Action::OpenNetwork | Action::OpenSsh(_) => {
+                        let tab = match resolved_action {
+                            Action::OpenSsh(_) => Tab::Ssh,
+                            Action::OpenNetwork => Tab::Network,
+                            _ => Tab::Hosts,
                         };
                         state.network.mesh = active_cfg.mesh.clone();
-                        state.machine_rows.clear();
+                        state.machine_rows = configured_machines(&active_cfg);
+                        host_probes = None;
                         refresh_network(&mut daemon, &mut state);
                         network::select(&mut state, tab);
+                        if let Action::OpenSsh(Some(input)) = resolved_action {
+                            state.network.screen =
+                                Screen::Ssh(network::ssh::Form { peer: None, input });
+                        }
                         state.overlay = OverlayMode::Machines;
                         needs_draw = true;
                     }
@@ -3896,10 +3928,7 @@ fn forward_mouse_to_pane(
     encode_pty_mouse(kind, modifiers, local_col, local_row, screen.mouse_sgr)
 }
 
-fn refresh_machines_modal(
-    state: &mut ViewState,
-    cfg: &Config,
-) -> Option<Receiver<(usize, MachinePresence)>> {
+fn configured_machines(cfg: &Config) -> Vec<MachineOverlayRow> {
     let mut rows = vec![MachineOverlayRow {
         name: "local".to_string(),
         address: "127.0.0.1".to_string(),
@@ -3927,10 +3956,10 @@ fn refresh_machines_modal(
             is_local: false,
         });
     }
-    state.machine_rows = rows;
-    if cfg.machines.is_empty() {
-        return None;
-    }
+    rows
+}
+
+fn probe_hosts(cfg: &Config) -> Receiver<(usize, MachinePresence)> {
     // A long list of slow VPN hosts must not delay opening Network or navigating the modal.
     let machines = cfg.machines.clone();
     let (tx, rx) = mpsc::channel();
@@ -3944,7 +3973,7 @@ fn refresh_machines_modal(
             }
         }
     });
-    Some(rx)
+    rx
 }
 
 fn machine_ssh_args(m: &MachineOverlayRow) -> Vec<String> {

@@ -242,6 +242,7 @@ const HELP_ROWS: &[&str] = &[
     "  F2 / Space r r Rename selected item | Ctrl-u clear | Enter save | Esc cancel",
     "  Space r s/n/l  Roles | Space s n/a/l Skills | Space g d Diff | Space l Tasks",
     "  Space m / M    Hosts (:hosts) | N Network (:mesh) | Tab switch sections",
+    "  :ssh [user@host:port]  SSH terminal | s on a peer for SSH over Poimen",
     "  Network        Enter choose | arrows move | Esc back | m toggle sidebar",
     "  In Hosts       a then y approve the first machine waiting to join | d deny it",
     "  In Hosts       m  show or hide other machines in the sidebar",
@@ -492,6 +493,7 @@ pub enum HitAction {
     OpenTasksOverlay,
     OpenMachinesOverlay,
     OpenNetwork,
+    OpenSsh,
     OpenPatternsOverlay,
     OpenHelpOverlay,
     CloseOverlay,
@@ -715,7 +717,7 @@ fn render_top_bar(
 
     let brand = " poimen ";
     let info = if state.has_topology() {
-        format!(" {} / {}  ", fit_label(&state.host_label, 12), active_label)
+        format!("{} / {} ", fit_label(&state.host_label, 12), active_label)
     } else {
         format!("| {} | {} | ", state.host_label, active_label)
     };
@@ -790,9 +792,7 @@ fn render_top_bar(
     }
 
     if !state.unseen_attention.is_empty() {
-        let sep = " ";
-        cursor_x = cursor_x.saturating_add(1);
-        let badge = format!(" !{} ", state.unseen_attention.len());
+        let badge = format!(" !{}", state.unseen_attention.len());
         let badge_w = badge.chars().count() as u16;
         if area.height > 0 && cursor_x < area_right {
             regions.push(HitRegion {
@@ -808,7 +808,6 @@ fn render_top_bar(
                 .fg(Color::Black)
                 .add_modifier(Modifier::BOLD)
         };
-        spans.push(Span::raw(sep));
         spans.push(Span::styled(badge, attn_style));
     }
 
@@ -816,7 +815,8 @@ fn render_top_bar(
     if let Some(bytes) = state.active_session().and_then(|s| s.memory_bytes) {
         let size = format_bytes_human(bytes);
         let memory = format!(" | mem: {size}");
-        let room = usize::from(area.width).saturating_sub(line.width() + 24);
+        // Keep the four compact header actions visible before adding memory.
+        let room = usize::from(area.width).saturating_sub(line.width() + 28);
         if !state.has_topology() || memory.len() <= room {
             line.push_span(memory);
         } else if size.len() < room {
@@ -830,6 +830,7 @@ fn render_top_bar(
             ("[?]", HitAction::OpenHelpOverlay),
             ("[Network]", HitAction::OpenNetwork),
             ("[Hosts]", HitAction::OpenMachinesOverlay),
+            ("[SSH]", HitAction::OpenSsh),
             ("[Skills]", HitAction::OpenSkillsOverlay),
             ("[Roles]", HitAction::OpenRolesOverlay),
             ("[Tasks]", HitAction::OpenTasksOverlay),
@@ -837,7 +838,7 @@ fn render_top_bar(
             ("[Patterns]", HitAction::OpenPatternsOverlay),
         ];
         let actions = if area.width < 100 {
-            &actions[..3]
+            &actions[..4]
         } else {
             &actions[..]
         };
@@ -2146,6 +2147,9 @@ fn render_modal_overlay(
         }
         OverlayMode::Machines if state.network.tab == crate::network::Tab::Hosts => {
             " Remote Machines / WireGuard + Poimen Network ".into()
+        }
+        OverlayMode::Machines if state.network.tab == crate::network::Tab::Ssh => {
+            " SSH terminals ".into()
         }
         OverlayMode::Machines => " Poimen Network ".into(),
         OverlayMode::Plugins => format!(
