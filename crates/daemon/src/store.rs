@@ -43,6 +43,7 @@ pub(crate) mod partitions;
 pub(crate) mod patterns;
 pub mod peers;
 pub(crate) mod plugins;
+pub(crate) mod pr_feedback;
 pub(crate) mod pulls;
 pub(crate) mod schedules;
 pub(crate) mod threads;
@@ -220,6 +221,7 @@ impl Store {
         conn.execute_batch(partitions::SCHEMA).map_err(db_err)?;
         conn.execute_batch(pulls::SCHEMA).map_err(db_err)?;
         conn.execute_batch(plugins::SCHEMA).map_err(db_err)?;
+        conn.execute_batch(pr_feedback::SCHEMA).map_err(db_err)?;
         conn.execute_batch(schedules::SCHEMA).map_err(db_err)?;
         conn.execute_batch(threads::SCHEMA).map_err(db_err)?;
         conn.execute_batch(worktrees::SCHEMA).map_err(db_err)?;

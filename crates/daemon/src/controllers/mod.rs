@@ -4,6 +4,7 @@ pub mod autonomy;
 pub mod claim;
 pub mod partitions;
 pub mod patterns;
+pub mod pr_feedback;
 pub mod pull;
 pub mod result;
 pub use crate::queue::Outcome;
