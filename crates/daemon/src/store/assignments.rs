@@ -159,7 +159,7 @@ pub struct AssignmentOffer {
     pub input_revision: Option<String>,
 }
 
-/// Origin-side command payload for transitioning an active `Assignment` to a terminal phase.
+/// Origin-side command payload for closing or expiring an unclaimed offer.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FinishAssignment {
     pub uid: Uuid,
@@ -301,7 +301,8 @@ pub(super) fn stage_finish(
     }
     let current_phase = AssignmentPhase::parse(&current.status.phase)
         .ok_or(ResourceError::Rejected(Rejection::Invalid))?;
-    if current_phase.is_terminal() {
+    // Once fenced, only the cancellation/stop and result paths can prove safe release.
+    if current_phase != AssignmentPhase::Offered {
         return Err(ResourceError::Rejected(Rejection::Conflict));
     }
     let now = now_ms() as i64;
@@ -347,7 +348,7 @@ impl Store {
         )
     }
 
-    /// Transition an active `Assignment` to a terminal phase (`closed` or `expired`), releasing
+    /// Transition an unclaimed offer to a terminal phase (`closed` or `expired`), releasing
     /// the `(run_uid, node_uid)` slot for a later placement offer.
     pub fn finish_assignment(
         &mut self,
@@ -1321,6 +1322,21 @@ impl Store {
             )
             .map_err(db_err)?;
         Ok(())
+    }
+
+    /// Reserve once. A duplicate preparation must never overwrite an active reservation.
+    pub(crate) fn prepare_remote_attempt(
+        &self,
+        attempt: &RemoteAttempt,
+        res: &RemoteReservation,
+    ) -> io::Result<()> {
+        let tx = self.conn.unchecked_transaction().map_err(db_err)?;
+        self.record_remote_attempt(attempt)?;
+        if self.remote_reservation(attempt.attempt_uid)?.is_some() {
+            return Err(io::Error::other("remote reservation already exists"));
+        }
+        self.hold_remote_reservation(res)?;
+        tx.commit().map_err(db_err)
     }
 
     pub fn record_remote_attempt(&self, attempt: &RemoteAttempt) -> io::Result<()> {

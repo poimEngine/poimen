@@ -743,6 +743,19 @@ poimen agent cancel-wait <WAIT_ID> --reason "Cancelado por el coordinador"
 
 ---
 
+### Si se corta la conexión al delegar en otra máquina
+
+Actualiza los daemons de ambos equipos antes de usar `delegate --machine`. Con una versión anterior, el lanzamiento se rechaza durante la preparación. El destino B espera a que el origen A guarde `commit_start` y le envíe el permiso para ese intento.
+
+Si el error incluye `assignment_uid`, guarda ese identificador. B podría estar ejecutando la tarea aunque A no haya recibido la respuesta. Desde el agente de origen, consulta el intento y, si quieres detenerlo, cancélalo con el mismo identificador.
+
+```sh
+poimen agent coord remote-status --assignment-uid <UUID>
+poimen agent coord remote-cancel --assignment-uid <UUID>
+```
+
+Si B indica `failed_before_start`, usa `remote-cancel` para cerrar el intento. Si la parada queda en `cancel_pending`, repite la cancelación al recuperar la conexión. Espera a que A indique `closed` antes de volver a delegar. Otra llamada a `delegate` crea una tarea distinta y podría duplicar el trabajo.
+
 ## 7b. Vendors, Roles, Patrones y Skills (inspirado en Shepherd + `lowmem`)
 
 Poimen incluye de serie **4 proveedores**, **8 roles**, **3 patrones multi-rol** y **17 skills** integrados y configurables en TOML (`config.toml` / `.poimen/config.toml`) y Lua (`~/.config/poimen/init.lua`):
@@ -1103,3 +1116,4 @@ La salida estándar contiene un informe JSON. `queue_ms` mide la espera, `worker
 | 2026-12-26 | Skills integradas `poimen-comms` y `poimen-orchestrate` actualizadas para flota y delegación remota | La skill global `poimen-comms` (inyectada automáticamente en `POIMEN.md` y `$POIMEN_SKILLS_DIR/poimen-comms/SKILL.md` en cada agente) y `poimen-orchestrate` enseñan ahora a consultar máquinas conectadas y cuotas con `poimen agent coord fleet` (`poimen_fleet`), lanzar delegación remota con `delegate --machine`, seguir/recoger resultados verificados por SHA-256 con `remote-status` (`poimen_remote_status`), cancelar con `remote-cancel` (`poimen_remote_cancel`) y respetar la cuota cero por defecto (`zero_quota`) y los límites de seguridad. |
 | 2026-12-27 | Issue #168 (P22 · M4, propuesta determinista de máquina: `poimen mesh propose` y `poimen_domain::placement`) | Nuevo motor puro determinista en `crates/domain/src/placement` (reexportado por `poimen-sdk`) y comando de solo lectura `poimen mesh propose --memory-mib MIB [--role worker|lead] [--transfer-bytes N] [--quota PEER=MIB[:SESSIONS]] [--json]`: aplica filtros duros (autorización, cuota cero, frescura de telemetría <= 30 s conservando obsoletas con petición de refresco, métricas ausentes nunca tratadas como 0, CPU/GPU/disco/proveedor/coste/secretos), calcula margen `min(Q, P, H)` con reserva del 15 % para `Lead` y suelos de host A22 (`256`/`128` MiB), desempata por mayor margen → menos sesiones → `machine_id` estable, informa de los datos a transferir con confirmación manual obligatoria sin migrar procesos vivos y ofrece `revalidate_at_target` (`capacity_wait` si cae la cuota antes de reservar). |
 | 2026-12-27 | Issue #169 (P24 · M4, programación de ejecuciones en UTC con deduplicación y ventana de 5 min) | Nuevo módulo `daemon::scheduler` (`CronExpr` de 5 campos en UTC sin dependencias externas, `Scheduler`, `SchedulerWakeup` por reloj y cambios autorizados) y tablas `STRICT` con diario en SQLite (`schedules`, `schedule_occurrences`): clave única `(schedule_uid, generation, scheduled_at_ms)` persistida antes de crear el `Run` (un instante solo produce un `Run`), índice único `idx_schedule_one_active_run` para impedir solapamientos, desactivación que conserva el trabajo en curso, incremento de `generation` solo para ocurrencias futuras y recuperación tras reinicio que omite ocurrencias de más de 5 minutos (`skipped_missed`) recuperando únicamente la última dentro de la ventana. |
+| 2026-12-27 | Delegación remota ante cortes (A32) | El destino espera el permiso de inicio. Si se pierde la respuesta, el origen conserva la asignación y muestra su identificador para consultar el resultado o confirmar la parada. |

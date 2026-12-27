@@ -24,7 +24,9 @@ pub const MAX_TASK_BYTES: usize = 64 * 1024;
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
 pub enum DelegationRequest {
-    /// Ask destination B to validate quota & capacity and launch one bounded remote agent session.
+    /// Prepare without starting. A distinct wire name makes one-step peers fail closed
+    /// in either direction. A permit is only valid on this same authenticated stream.
+    #[serde(rename = "prepare_launch")]
     Launch {
         assignment_uid: Uuid,
         attempt_uid: Uuid,
@@ -115,10 +117,30 @@ impl DelegationRequest {
     }
 }
 
+/// Identity of one launch and its durable commit_start receipt.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LaunchId {
+    pub assignment_uid: Uuid,
+    pub attempt_uid: Uuid,
+    pub fence: u64,
+    pub request_id: Uuid,
+}
+
+/// Sent only after the origin has committed. Never accepted as a standalone RPC.
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct StartPermit {
+    pub committed: LaunchId,
+}
+
 /// Reply returned by destination daemon B over `poimen/delegation/v1`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
 pub enum DelegationReply {
+    Prepared {
+        launch: LaunchId,
+    },
     Launched {
         assignment_uid: Uuid,
         attempt_uid: Uuid,
@@ -137,6 +159,8 @@ pub enum DelegationReply {
         result_sha256: Option<String>,
         result_payload: Option<String>,
     },
+    /// An older peer could return `stopped: true` without confirming termination.
+    #[serde(rename = "stop_confirmed")]
     Cancelled {
         assignment_uid: Uuid,
         attempt_uid: Uuid,
@@ -164,11 +188,11 @@ mod tests {
     fn alpn_is_stable_and_bounds_reject_zero_fence_or_bad_digest() {
         assert_eq!(ALPN, "poimen/delegation/v1");
         let bad = DelegationRequest::AckResult {
-            result_uid: Uuid::new_v4(),
-            attempt_uid: Uuid::new_v4(),
+            result_uid: Uuid::from_u128(1),
+            attempt_uid: Uuid::from_u128(2),
             fence: 0,
             sha256: "abc".into(),
-            request_id: Uuid::new_v4(),
+            request_id: Uuid::from_u128(3),
         };
         assert!(bad.check().is_err());
     }
