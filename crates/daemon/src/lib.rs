@@ -38,6 +38,9 @@ pub use store::assignments::{
     CommitStartReceipt, DEFAULT_CLAIM_TTL_MS, FinishAssignment, PullWait, RemoteAttempt,
     RemoteAttemptPhase, RemoteReservation, StopAckReceipt, parse_assignment,
 };
+pub use store::partitions::{
+    GroupLease, PartitionError, PartitionMessage, PublishOutcome, TopicRecord,
+};
 pub use store::peers::{Denied, PeerDenied, PeerGrant, valid_peer};
 pub use store::results::{
     AcceptRemoteResult, AckRemoteResult, AckResultReceipt, DEFAULT_OUTBOX_TTL_MS,
