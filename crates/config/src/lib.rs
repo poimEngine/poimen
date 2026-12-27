@@ -8,6 +8,7 @@ pub mod machines_patterns;
 pub mod mesh;
 pub mod patterns;
 pub mod plugins;
+pub mod policy;
 mod resolve;
 pub mod roles;
 mod schema;
@@ -25,6 +26,10 @@ pub use machines_patterns::{
     validate_private_wireguard_address,
 };
 pub use poimen_domain::validation::{ValidationLimits, ValidationMode};
+pub use policy::{
+    AutonomyOutcome, AutonomyPolicy, AutonomyRequest, MAX_POLICY_CONCURRENT,
+    MAX_POLICY_DURATION_SECS, PolicyPreview, PolicyViolation, evaluate_autonomy,
+};
 pub use resolve::{Resolved, Source, resolve, resolve_with_lua};
 pub use roles::{
     PermissionCeiling, ResolvedVendor, RoleResourceTier, RoleSpec, VendorSkillsMode, VendorSpec,
