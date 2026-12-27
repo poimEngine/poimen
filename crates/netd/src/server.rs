@@ -205,6 +205,9 @@ pub fn run(socket: UnixStream) -> io::Result<()> {
         id: mesh.id(),
         listen: mesh.local_addrs().iter().map(|a| a.to_string()).collect(),
     });
+    if let Some(epoch) = network.conflict_epoch() {
+        out.send(&FromNetd::MembershipConflict { epoch });
+    }
     let _keep = mesh; // dropped when the daemon goes away: stops the link and joins its threads
     let tickets = Tickets::default();
     let _door = config
@@ -351,6 +354,10 @@ fn boot(
         Some(serve),
         Some(network.clone()),
     )?;
+    let out_conflict = out.clone();
+    network.set_on_conflict(Box::new(move |epoch| {
+        out_conflict.send(&FromNetd::MembershipConflict { epoch });
+    }));
     let sample = sample.clone();
     network.set_sample(Box::new(move || {
         sample

@@ -136,4 +136,7 @@ pub enum FromNetd {
         peer: String,
         request: v2::Request,
     },
+    /// Two different authority-signed membership lists were observed for the same epoch (A25/P27).
+    /// The daemon must block new remote grants until the conflict is resolved.
+    MembershipConflict { epoch: u64 },
 }

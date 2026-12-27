@@ -1621,12 +1621,26 @@ fn handle_peer_grants(shared: &Shared, peer: Option<&str>, changed: u64) -> Resp
     peer_access(shared, peer, changed)
 }
 
+fn membership_conflict_block(shared: &Shared) -> Option<ResponseBody> {
+    shared.netd.get().and_then(|n| n.membership_conflict()).map(|epoch| {
+        err(
+            ErrorCode::InvalidState,
+            format!(
+                "membership conflict at epoch {epoch}: new remote grants are blocked until resolved"
+            ),
+        )
+    })
+}
+
 fn handle_peer_grant(
     shared: &Shared,
     peer: &str,
     workspace: &str,
     kinds: &[String],
 ) -> ResponseBody {
+    if let Some(blocked) = membership_conflict_block(shared) {
+        return blocked;
+    }
     // Bind first: a guard in the `match` head would still be held when `peer_access` locks again.
     let granted = lock(&shared.store).grant_peer(peer, workspace, kinds);
     match granted {
@@ -1667,6 +1681,11 @@ fn handle_peer_terminals(
     workspace: &str,
     access: Option<poimen_protocol::terminal::Access>,
 ) -> ResponseBody {
+    if access.is_some()
+        && let Some(blocked) = membership_conflict_block(shared)
+    {
+        return blocked;
+    }
     let set = lock(&shared.store).set_peer_terminals(peer, workspace, access);
     match set {
         Ok(()) => {
@@ -1713,6 +1732,9 @@ fn handle_terminal_ticket(shared: &Shared, peer: &str) -> ResponseBody {
 /// Let a remote machine tunnel to this machine's `sshd`, or take that back. Admits the machine now,
 /// and a machine left with nothing is disconnected, as for the other grants.
 fn handle_peer_ssh(shared: &Shared, peer: &str, allow: bool) -> ResponseBody {
+    if allow && let Some(blocked) = membership_conflict_block(shared) {
+        return blocked;
+    }
     let set = lock(&shared.store).set_peer_ssh(peer, allow);
     match set {
         Ok(()) => {
@@ -1744,6 +1766,11 @@ fn handle_peer_quota(
     memory_mib: u64,
     max_sessions: u32,
 ) -> ResponseBody {
+    if memory_mib > 0
+        && let Some(blocked) = membership_conflict_block(shared)
+    {
+        return blocked;
+    }
     let set = lock(&shared.store).set_peer_quota(peer, memory_mib, max_sessions);
     match set {
         Ok(()) => {
