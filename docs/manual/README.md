@@ -165,6 +165,13 @@ Cada terminal muestra una marca corta entre corchetes en el borde del pane, en e
   - `:rename [ws|tab|pane] <nombre>`: pone nombre al workspace, tab o terminal enfocado (sin nivel, la terminal; sin nombre, lo quita). 1–32 caracteres, único entre hermanos. El nombre se guarda en el daemon y sobrevive a reinicios.
   - `:ws new` · `:tabnew` · `:agent <nombre> [comando]` · `:vs` / `:sp` · `:nb` (siguiente bloqueado) · `:zoom` · `:neotree` · `:reload` · `:stop` · `:q` (detach) · `:help` (abre modal `?`).
 
+### Cambiar el tamaño de los panes
+- Con el teclado: `Ctrl-b <` y `Ctrl-b >` estrechan o ensanchan el pane activo, `Ctrl-b -` y `Ctrl-b +` lo hacen más bajo o más alto, y `Ctrl-b =` vuelve a repartir a partes iguales. También desde la paleta: `:resize <`, `:resize >`, `:resize +`, `:resize -` y `:resize =` (o `narrower`, `wider`, `taller`, `shorter`, `equal`).
+- Con el ratón: arrastra el borde que separa dos panes.
+- Ningún pane baja del 20 % del espacio de su división. El programa del pane recibe el tamaño nuevo al momento.
+- Si el pane no tiene ninguna división en esa dirección, la barra lo indica y no cambia nada.
+- Las proporciones duran mientras la TUI está abierta. Al desconectar (`Ctrl-b d`) y volver, cada división empieza otra vez al 50 %.
+
 ### Uso con ratón (elementos clickeables, activado por defecto)
 Toda la interfaz de `poimen tui` se puede manejar tanto con teclado como con **ratón** (`tui.mouse = true` por defecto):
 - **Sidebar (`Sessions`):** haz clic en cualquier sesión para seleccionarla y enfocarla en modo `PTY`, clic en `[+ New session]` para abrir una nueva, o usa la rueda del ratón sobre el sidebar para recorrer sesiones.
@@ -190,6 +197,9 @@ Toda la interfaz de `poimen tui` se puede manejar tanto con teclado como con **r
 | `Ctrl-b s` | Dividir el pane actual **horizontalmente** (arriba/abajo) |
 | `Ctrl-b o` | Rotar el foco al siguiente pane visible |
 | `Ctrl-b z` | Activar/desactivar **zoom** en el pane activo (`[ZOOM]`) |
+| `Ctrl-b <` / `Ctrl-b >` | Hacer el pane activo más estrecho o más ancho (5 % por pulsación) |
+| `Ctrl-b -` / `Ctrl-b +` | Hacer el pane activo más bajo o más alto |
+| `Ctrl-b =` | Repartir todos los panes a partes iguales |
 | `Ctrl-b n` | Crear una nueva sesión |
 | `Ctrl-b j` / `Ctrl-b k` | Siguiente / anterior sesión (en `NAV` también `↑`/`↓`) |
 | `Ctrl-b Tab` | Cambiar foco al sidebar (`NAV`) |
@@ -1207,3 +1217,4 @@ La salida estándar contiene un informe JSON. `queue_ms` mide la espera, `worker
 | 2026-12-27 | Issue #343 (P70 · scripts de ciclo de vida de worktrees `[worktree]` y limpieza segura) | Añade `[worktree]` (`setup`, `run`, `cleanup` y `timeout_secs` en `1..=3600`) en configuración de proyecto y usuario, almacenamiento de aprobaciones por huella SHA-256 en `state.db` (`worktree_script_approvals`) y comandos `poimen worktree scripts|approve|revoke|run|cleanup` (solo operador, bloqueados desde panes de agente). Los scripts se ejecutan en sesiones normales con admisión de memoria, salida visible y limpieza de procesos hijos al cerrar; modificar la configuración o el archivo del script invalida la autorización; si `setup` falla durante `poimen spawn`, el agente no arranca y el worktree queda intacto para revisión; `cleanup` rechaza borrar worktrees con cambios sin guardar o commits sin publicar. |
 | 2026-12-27 | Issue #345 (P72 · seguimiento de CI y comentarios de PR hacia el hilo) | Añade `pr_feedback_watches` y `pr_feedback_items` (`STRICT`) en `state.db`, `controllers::pr_feedback`, consulta mediante `gh api -i` sin tokens en el daemon y los comandos solo-operador `poimen pr watch` y `poimen pr feedback`. Todos los comentarios y registros externos se envuelven como datos no confiables (`UNTRUSTED_START_MARKER` / `UNTRUSTED_END_MARKER`, neutralizando delimitadores y secuencias de control) sin cambiar permisos; por defecto prepara borradores (auto-envío solo con autorización por hilo y máximo de repeticiones), entrega cada fallo/comentario una única vez, respeta límites de API (`X-RateLimit-*`/`Retry-After`), se detiene al cerrar/fusionar el PR y muestra la antigüedad del dato. |
 | 2026-12-27 | Issue #346 (P73 · cierre de M12: iniciar un hilo desde una issue con revisión previa y confirmación separada) | Añade `thread_issue_links` (`STRICT`) en `state.db`, `controllers::issue_threads`, lectura y mutación vía `gh` sin tokens en el daemon, comandos solo-operador `poimen issue preview|start|comment|assign|close` y `:issue <URL> [role]` en la TUI (80 cols ASCII). Exige revisar el texto y rol (`review_digest`) antes de iniciar el agente, aísla el contenido de la issue como datos externos separados de las instrucciones de Poimen, muestra hilos o PRs ya existentes antes de crear otro (exigiendo `--allow-duplicate`) y exige un token de confirmación aparte ligado a cada acción para comentar, asignar o cerrar la issue. |
+| 2026-12-28 | Issue #462 (cambiar el tamaño de los panes divididos) | Cada división guarda su proporción. `Ctrl-b <`/`>`/`-`/`+` la cambian en pasos del 5 %, `Ctrl-b =` la iguala, `:resize` hace lo mismo desde la paleta y arrastrar el borde entre panes la fija con el ratón. Mínimo del 20 % por pane. No se conserva al volver a conectar. |
