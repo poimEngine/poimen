@@ -628,3 +628,185 @@ fn label_precedes_agent_in_both_lists_and_both_names_remain_searchable() {
         "lead"
     );
 }
+
+#[test]
+fn active_tab_shortcuts_distinguish_shifted_keys_from_pane_actions() {
+    let mut router = InputRouter::default();
+    for (ch, expected) in [
+        ('T', Action::RenameTab),
+        ('X', Action::CloseTab),
+        ('D', Action::CloseWorkspace),
+        ('x', Action::StopSession),
+        ('d', Action::QuitDetach),
+    ] {
+        router.handle_key(key(KeyCode::Char('b'), KeyModifiers::CONTROL));
+        assert_eq!(router.handle_key(KeyCode::Char(ch).into()), expected);
+    }
+    assert_eq!(
+        router.handle_key(KeyCode::Char('T').into()),
+        Action::SendPty(vec![b'T'])
+    );
+    router.focus = FocusMode::Nav;
+    assert_eq!(
+        router.handle_key(KeyCode::Delete.into()),
+        Action::CloseSelected
+    );
+    for (seq, expected) in [
+        (" tr", Action::RenameTab),
+        (" tx", Action::CloseTab),
+        (" wx", Action::CloseWorkspace),
+    ] {
+        let mut action = Action::None;
+        for ch in seq.chars() {
+            action = router.handle_key(KeyCode::Char(ch).into());
+        }
+        assert_eq!(action, expected);
+    }
+    assert_eq!(
+        parse_command(":tab rename").unwrap(),
+        PaletteCommand::RenameTab
+    );
+    assert_eq!(
+        parse_command(":tab rename App web").unwrap(),
+        parse_command(":rename tab App web").unwrap()
+    );
+    assert_eq!(
+        parse_command(":tab close").unwrap(),
+        PaletteCommand::CloseTab
+    );
+    assert_eq!(
+        parse_command(":ws close").unwrap(),
+        PaletteCommand::CloseWorkspace
+    );
+    assert!(parse_command(":ws close w5").is_err());
+}
+
+#[test]
+fn tab_strip_follows_the_active_tab_and_reserves_clickable_controls() {
+    let (mut state, w1, ..) = multi_workspace_state();
+    let last = TabId::new(w1, 24);
+    for number in 4..=24 {
+        let mut s = state.sessions[0].clone();
+        s.id = SessionId::new(number);
+        s.tab = Some(TabId::new(w1, number));
+        s.names.tab = Some("開発の端末とても長いラベルのテスト".into());
+        state.sessions.push(s);
+    }
+    state.active_tab = Some(last);
+    state.panes = PaneLayout::single(SessionId::new(24));
+    for ascii in [true, false] {
+        state.ascii_only = ascii;
+        let (metrics, screen) = render_metrics(&state, 80, 24);
+        assert!(screen.contains("23:開"), "{screen}");
+        for action in [
+            HitAction::RenameTab,
+            HitAction::NewWorkspace,
+            HitAction::NewTab,
+            HitAction::SelectTab(last),
+            HitAction::CloseTab(last),
+        ] {
+            let rect = metrics
+                .regions
+                .iter()
+                .find(|r| r.action == action && r.rect.y == 1)
+                .unwrap()
+                .rect;
+            assert_eq!(metrics.hit_test(rect.x, rect.y), Some(action));
+            assert_eq!(metrics.hit_test(rect.right() - 1, rect.y), Some(action));
+        }
+        let ws = metrics
+            .regions
+            .iter()
+            .find(|r| r.action == HitAction::CloseWorkspace(w1))
+            .unwrap()
+            .rect;
+        assert_eq!(
+            metrics.hit_test(ws.x - 1, ws.y),
+            Some(HitAction::ToggleWorkspace(w1))
+        );
+        assert_eq!(
+            metrics.hit_test(ws.x, ws.y),
+            Some(HitAction::CloseWorkspace(w1))
+        );
+    }
+    state.tui.show_footer = false;
+    state.focus = FocusMode::Command;
+    state.command_input = "rename w1:t24 build".into();
+    let (_, screen) = render_metrics(&state, 80, 24);
+    assert!(
+        screen.contains("rename w1:t24 build  Enter save"),
+        "{screen}"
+    );
+}
+
+#[test]
+fn close_prompt_counts_hidden_sessions_and_empty_tabs_and_blocks_background_clicks() {
+    use poimen_protocol::TopologyEntry;
+    use poimen_tui::layout::close::ClosePrompt;
+    let (mut state, w1, _, t1, ..) = multi_workspace_state();
+    state.filter_input = "reviewer".into();
+    state.collapsed_workspaces.insert(w1);
+    state.directory.insert(
+        TopologyEntry {
+            workspace: w1,
+            tab: Some(TabId::new(w1, 12)),
+        },
+        None,
+    );
+    let prompt = ClosePrompt::capture(&state, w1, None);
+    assert_eq!(prompt.tabs.len(), 3);
+    assert_eq!(
+        prompt.sessions,
+        BTreeSet::from([SessionId::new(1), SessionId::new(2)])
+    );
+    assert_eq!(ClosePrompt::capture(&state, w1, Some(t1)).sessions.len(), 1);
+    let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
+    terminal
+        .draw(|frame| {
+            let mut metrics = render_with_layout(frame, &state);
+            let panes = metrics.panes.clone();
+            prompt.render(frame, &state, &mut metrics);
+            assert_eq!(metrics.panes, panes);
+            assert_eq!(metrics.regions.len(), 2);
+            for region in &metrics.regions {
+                assert!(matches!(
+                    region.action,
+                    HitAction::ConfirmClose | HitAction::CancelClose
+                ));
+                assert_eq!(
+                    metrics.hit_test(region.rect.x, region.rect.y),
+                    Some(region.action)
+                );
+            }
+        })
+        .unwrap();
+    let screen = terminal
+        .backend()
+        .buffer()
+        .content()
+        .iter()
+        .map(|c| c.symbol())
+        .collect::<String>();
+    assert!(screen.contains("Close workspace w1?"));
+    assert!(screen.contains("Stop 2 running sessions and remove 3 tabs."));
+    state.sessions.remove(0);
+    assert_ne!(prompt, ClosePrompt::capture(&state, w1, None));
+}
+
+#[test]
+fn workspace_explorer_at_80x24() {
+    let (mut state, ..) = multi_workspace_state();
+    state.sessions[0].names.workspace = Some("api".into());
+    state.sessions[1].names.workspace = Some("api".into());
+    state.sessions[0].names.tab = Some("build".into());
+    let (_, screen) = render_metrics(&state, 80, 24);
+    let lines = screen
+        .lines()
+        .map(str::trim_end)
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert_eq!(
+        format!("{lines}\n"),
+        include_str!("snapshots/workspaces-80x24.txt")
+    );
+}

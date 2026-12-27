@@ -34,6 +34,10 @@ pub enum Action {
     TreeExpandOrFocus,
     TreeAdd,
     RenameSelected,
+    RenameTab,
+    CloseSelected,
+    CloseTab,
+    CloseWorkspace,
     ApplyRename { target: String, name: String },
     ToggleSidebar,
     NewSession,
@@ -55,6 +59,7 @@ pub enum Action {
     OpenChat,
     OpenHelpOverlay,
     StopSession,
+    StopPane(poimen_domain::session::SessionId),
     SplitVertical,
     SplitHorizontal,
     NextPane,
@@ -176,6 +181,13 @@ impl InputRouter {
             if is_prefix {
                 // Pressing the prefix twice forwards the literal control byte to the shell.
                 return Action::SendPty(vec![self.prefix_literal_byte()]);
+            }
+            // These shifted shortcuts must precede case-insensitive pane bindings.
+            match key.code {
+                KeyCode::Char('T') => return Action::RenameTab,
+                KeyCode::Char('X') => return Action::CloseTab,
+                KeyCode::Char('D') => return Action::CloseWorkspace,
+                _ => {}
             }
             if matches_binding(key.code, &self.keymap.new_session) {
                 return Action::NewSession;
@@ -310,6 +322,7 @@ impl InputRouter {
             KeyCode::Char('h') | KeyCode::Left => return Action::TreeCollapse,
             KeyCode::Char('a') => return Action::TreeAdd,
             KeyCode::F(2) => return Action::RenameSelected,
+            KeyCode::Delete => return Action::CloseSelected,
             KeyCode::Char('t') => return Action::NewTab,
             _ => {}
         }
@@ -474,6 +487,15 @@ impl InputRouter {
             (" w", 'q') => {
                 self.leader_seq.clear();
                 Action::StopSession
+            }
+            (" t", 'r' | 'x') | (" w", 'x') => {
+                let action = match (seq, ch) {
+                    (" t", 'r') => Action::RenameTab,
+                    (" t", _) => Action::CloseTab,
+                    _ => Action::CloseWorkspace,
+                };
+                self.leader_seq.clear();
+                action
             }
             (" t", 'n') => {
                 self.leader_seq.clear();

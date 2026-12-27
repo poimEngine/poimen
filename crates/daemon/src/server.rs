@@ -290,6 +290,7 @@ fn send(conn: &mut UnixStream, id: u64, body: ResponseBody) -> Result<(), FrameE
                     poimen_protocol::RESOLVE_PANE.into(),
                     COORDINATION.into(),
                     EVIDENCE.into(),
+                    poimen_protocol::CLOSE_EMPTY.into(),
                 ],
                 response: Response { id, body },
             },
@@ -607,6 +608,13 @@ fn handle_client(shared: Arc<Shared>, mut conn: UnixStream, client_id: ClientId)
                 page::topology(&lock(&shared.registry).topology, cursor, scope)
             }
             RequestBody::CreateWorkspace => handle_create_workspace(&shared),
+            RequestBody::CloseEmpty { target, tabs } => handle_close_empty(
+                &mut lock(&shared.registry),
+                &shared.store,
+                &shared.cfg.runtime_dir,
+                target,
+                tabs,
+            ),
             RequestBody::SetLabel { target, label } => {
                 handle_set_label(&shared, &target, label.as_deref())
             }
@@ -947,6 +955,60 @@ fn handle_create_tab(shared: &Shared, workspace: WorkspaceId) -> ResponseBody {
     ResponseBody::TabCreated { tab }
 }
 
+fn handle_close_empty(
+    reg: &mut Registry,
+    store: &Mutex<Store>,
+    runtime: &std::path::Path,
+    target: poimen_protocol::TopologyEntry,
+    tabs: Vec<String>,
+) -> ResponseBody {
+    let Some(current) = reg.topology.workspaces().get(&target.workspace) else {
+        return err(ErrorCode::InvalidRequest, "unknown workspace");
+    };
+    let expected = current
+        .iter()
+        .filter(|id| target.tab.is_none_or(|t| t == **id));
+    if expected.map(ToString::to_string).ne(tabs) {
+        return err(
+            ErrorCode::InvalidState,
+            "tabs changed, review before closing",
+        );
+    }
+
+    // Stopped sessions keep their metadata for history, but no longer own a live pane.
+    let mut next = reg.topology.clone();
+    for entry in reg.sessions.values() {
+        if let Some(loc) = &entry.topology
+            && loc.workspace == target.workspace
+            && target.tab.is_none_or(|t| t == loc.tab)
+            && entry.session.state().is_final()
+        {
+            next.close_pane(loc.pane);
+        }
+    }
+    if !next.close_empty(target.workspace, target.tab) {
+        return err(
+            ErrorCode::InvalidState,
+            "target missing or still has live panes",
+        );
+    }
+    let persisted = PersistedTopology::from_state(&next, reg.next_id);
+    if let Err(e) = save_persisted_topology(runtime, &persisted) {
+        return err(
+            ErrorCode::Internal,
+            format!("failed to persist topology: {e}"),
+        );
+    }
+    reg.topology = next;
+    if let Err(e) = lock(store).clear_closed_labels(target) {
+        return err(
+            ErrorCode::Internal,
+            format!("closed, could not clear names: {e}"),
+        );
+    }
+    ResponseBody::Closed { target }
+}
+
 const MAX_LABEL_CHARS: usize = 32;
 
 /// Names a workspace (`w1`), tab (`w1:t1`) or pane (`w1:p1`). Ids never change; the name is display-only.
@@ -979,7 +1041,6 @@ fn handle_set_label(shared: &Shared, target: &str, label: Option<&str>) -> Respo
     } else {
         None
     };
-    drop(registry);
     let Some(scope) = scope else {
         return err(
             ErrorCode::InvalidRequest,
@@ -2244,6 +2305,7 @@ fn allowed_for_pane(
         | RequestBody::PluginReload { .. }
         | RequestBody::PluginNotices { .. }
         | RequestBody::SetLabel { .. }
+        | RequestBody::CloseEmpty { .. }
         | RequestBody::CreateWorkspace => false,
         // Handshake and authenticated coordination have separate checks.
         RequestBody::Hello { .. } | RequestBody::Coordinate { .. } => false,
@@ -2259,6 +2321,79 @@ fn allowed_for_pane(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn close_empty_checks_scope_membership_and_persistence() {
+        use poimen_protocol::TopologyEntry;
+        let runtime = std::env::temp_dir().join(format!("pm-{}", Uuid::now_v7()));
+        std::fs::create_dir(&runtime).unwrap();
+        let store = Mutex::new(Store::open(&runtime).unwrap());
+        let mut reg = Registry {
+            next_id: 1,
+            topology: Topology::new(
+                poimen_domain::topology::MachineId::local(),
+                Default::default(),
+            ),
+            sessions: BTreeMap::new(),
+        };
+        let (workspace, tab) = reg.topology.ensure_default_target();
+        let other = reg.topology.allocate_workspace();
+        let second = reg.topology.allocate_tab(workspace).unwrap();
+        let target = TopologyEntry {
+            workspace,
+            tab: None,
+        };
+        let req = RequestBody::CloseEmpty {
+            target,
+            tabs: vec![tab.to_string()],
+        };
+        assert!(!allowed_for_pane(
+            PaneId::new(workspace, 1),
+            &req,
+            |_| None,
+            |_| None
+        ));
+        let labels = [
+            ("w1", "ws", "one"),
+            ("w1:t1", "w1:t", "first"),
+            ("w1:t2", "w1:t", "second"),
+            ("w2", "ws", "two"),
+        ];
+        for (id, scope, name) in labels {
+            assert!(lock(&store).set_label(id, scope, Some(name)).unwrap());
+        }
+        assert!(matches!(
+            handle_close_empty(&mut reg, &store, &runtime, target, vec![tab.to_string()]),
+            ResponseBody::Error { .. }
+        ));
+        assert_eq!(lock(&store).list_labels().unwrap().len(), 4);
+        let one = TopologyEntry {
+            workspace,
+            tab: Some(tab),
+        };
+        assert!(matches!(
+            handle_close_empty(&mut reg, &store, &runtime, one, vec![tab.to_string()]),
+            ResponseBody::Closed { .. }
+        ));
+        assert_eq!(lock(&store).list_labels().unwrap().len(), 3);
+        assert!(reg.topology.workspaces()[&workspace].contains(&second));
+        assert!(matches!(
+            handle_close_empty(&mut reg, &store, &runtime, target, vec![second.to_string()]),
+            ResponseBody::Closed { .. }
+        ));
+        assert_eq!(
+            lock(&store).list_labels().unwrap(),
+            BTreeMap::from([(other.to_string(), "two".into())])
+        );
+        let (_, _, mut restored, _) =
+            reconcile_sessions(&runtime, crate::current_uid().unwrap(), &lock(&store)).unwrap();
+        assert_eq!(restored.workspaces(), reg.topology.workspaces());
+        assert!(!restored.workspaces().contains_key(&workspace));
+        assert!(restored.allocate_workspace() > other);
+        drop(store);
+        std::fs::remove_dir_all(crate::store::state_db_path(&runtime).parent().unwrap()).unwrap();
+        std::fs::remove_dir_all(runtime).unwrap();
+    }
+
     #[test]
     fn an_agent_pane_can_never_manage_peer_access() {
         let me: PaneId = "w1:p1".parse().unwrap();

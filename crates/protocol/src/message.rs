@@ -75,6 +75,8 @@ pub struct PageCursor {
     pub through: u64,
 }
 
+pub const CLOSE_EMPTY: &str = "close_empty_v1";
+
 /// A workspace root (no tab) or one of its tabs. A row is independent of panes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub struct TopologyEntry {
@@ -376,6 +378,11 @@ pub enum RequestBody {
     },
     /// Allocate a brand-new monotonic workspace (`w2`, `w3`, ...) in the daemon topology.
     CreateWorkspace,
+    /// Retire an empty tab or workspace only if its tab IDs match the confirmed list.
+    CloseEmpty {
+        target: TopologyEntry,
+        tabs: Vec<String>,
+    },
     /// Set or clear (`label: None`) the display name of a workspace (`w1`), tab (`w1:t1`) or pane (`w1:p1`).
     SetLabel {
         target: String,
@@ -545,6 +552,9 @@ pub enum ResponseBody {
         entries: Vec<TopologyEntry>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         next: Option<TopologyCursor>,
+    },
+    Closed {
+        target: TopologyEntry,
     },
     WorkspaceCreated {
         #[serde(with = "workspace_id")]

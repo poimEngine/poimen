@@ -6,6 +6,7 @@ use crate::focus::{Action, FocusMode, InputRouter};
 use crate::git_changes::{
     change_file, collect_worktree_changes, commit_worktree, flatten_change_items, load_file_diff,
 };
+use crate::layout::close::ClosePrompt;
 use crate::layout::{
     FleetView, HitAction, LayoutMetrics, MachineOverlayRow, OverlayMode, RoleOverlayRow,
     SessionNames, SessionSummary, SkillOverlayRow, ViewState, render_with_layout,
@@ -57,6 +58,7 @@ struct DaemonConn {
     next_id: u64,
     pending_directory: Option<Directory>,
     coordination: bool,
+    close_empty: bool,
 }
 
 impl DaemonConn {
@@ -92,6 +94,7 @@ impl DaemonConn {
             next_id: 1,
             pending_directory: None,
             coordination: false,
+            close_empty: false,
         };
         match conn.call(RequestBody::Hello { versions: vec![1] })? {
             ResponseBody::HelloOk { version: 1 } => Ok(conn),
@@ -115,6 +118,10 @@ impl DaemonConn {
         let res: Response = if hello {
             let greeting: poimen_protocol::HelloResponse =
                 read_frame(&mut self.stream).map_err(|e| format!("daemon read failed: {e:?}"))?;
+            self.close_empty = greeting
+                .capabilities
+                .iter()
+                .any(|c| c == poimen_protocol::CLOSE_EMPTY);
             self.coordination = greeting
                 .capabilities
                 .iter()
@@ -1223,6 +1230,7 @@ pub fn run_tui(runtime_dir: &Path, poimen_exe: &Path, ascii_only: bool) -> Resul
     let mut dirty_panes: BTreeSet<SessionId> = BTreeSet::new();
     let mut tracker = ActivityTracker::default();
     let mut last_layout = LayoutMetrics::default();
+    let mut closing: Option<ClosePrompt> = None;
     let mut guard = TerminalGuard::enter(initial_cfg.tui.mouse)?;
 
     let mut work: Option<crate::work::Console> = None;
@@ -1577,7 +1585,9 @@ pub fn run_tui(runtime_dir: &Path, poimen_exe: &Path, ascii_only: bool) -> Resul
             }
         }
         guard.set_paste(
-            state.overlay == OverlayMode::Machines || chat.as_ref().is_some_and(|c| c.is_open()),
+            closing.is_some()
+                || state.overlay == OverlayMode::Machines
+                || chat.as_ref().is_some_and(|c| c.is_open()),
         );
         if let Some(job) = &network_job {
             let update = match job.try_recv() {
@@ -1638,7 +1648,12 @@ pub fn run_tui(runtime_dir: &Path, poimen_exe: &Path, ascii_only: bool) -> Resul
                         let ascii = state.effective_ascii();
                         crate::chat::draw(f, chat, ascii, crate::layout::accent(&state));
                     }
-                    None => layout_metrics = render_with_layout(f, &state),
+                    None => {
+                        layout_metrics = render_with_layout(f, &state);
+                        if let Some(prompt) = &closing {
+                            prompt.render(f, &state, &mut layout_metrics);
+                        }
+                    }
                 })
                 .map_err(|e| format!("draw error: {e}"))?;
             needs_draw = false;
@@ -1659,6 +1674,30 @@ pub fn run_tui(runtime_dir: &Path, poimen_exe: &Path, ascii_only: bool) -> Resul
 
         if event::poll(Duration::from_millis(20)).map_err(|e| format!("poll error: {e}"))? {
             let mut event = event::read().map_err(|e| format!("read event: {e}"))?;
+            if closing.is_some() && !matches!(event, Event::Resize(..)) {
+                if let Some(confirm) = close_decision(&event, &last_layout, state.tui.mouse)
+                    && let Some(prompt) = closing.take()
+                {
+                    if confirm {
+                        close_group(
+                            &mut daemon,
+                            &runtime_dir,
+                            &mut state,
+                            &mut tab_layouts,
+                            &mut holders,
+                            &mut last_pane_sizes,
+                            &mut dirty_panes,
+                            prompt,
+                        );
+                        if state.sessions.is_empty() {
+                            router.focus = FocusMode::Nav;
+                            state.sidebar_open = true;
+                        }
+                    }
+                    needs_draw = true;
+                }
+                continue;
+            }
             if let Some(chat) = chat.as_mut().filter(|c| c.is_open()) {
                 needs_draw = true;
                 let after = chat.event(&event);
@@ -2085,6 +2124,17 @@ pub fn run_tui(runtime_dir: &Path, poimen_exe: &Path, ascii_only: bool) -> Resul
                         let in_tree = router.focus == FocusMode::Nav;
                         let action = router.handle_key(key);
                         if in_tree
+                            && action == Action::StopSession
+                            && state.sidebar_open
+                            && state.has_topology()
+                        {
+                            match state.tree_rows().get(state.tree_selected) {
+                                Some(TreeRow::Pane { session, .. }) => {
+                                    Some(Action::StopPane(*session))
+                                }
+                                _ => Some(Action::CloseSelected),
+                            }
+                        } else if in_tree
                             && key.code == KeyCode::Enter
                             && action == Action::FocusPty
                             && state.empty_tree_target()
@@ -2111,7 +2161,10 @@ pub fn run_tui(runtime_dir: &Path, poimen_exe: &Path, ascii_only: bool) -> Resul
                                 }
                                 Some(HitAction::ToggleFocusMode) => {
                                     router.focus = match router.focus {
-                                        FocusMode::Pty => FocusMode::Nav,
+                                        FocusMode::Pty => {
+                                            state.sidebar_open = true;
+                                            FocusMode::Nav
+                                        }
                                         _ => FocusMode::Pty,
                                     };
                                     needs_draw = true;
@@ -2133,7 +2186,12 @@ pub fn run_tui(runtime_dir: &Path, poimen_exe: &Path, ascii_only: bool) -> Resul
                                     if !state.collapsed_workspaces.remove(&ws) {
                                         state.collapsed_workspaces.insert(ws);
                                     }
-                                    state.active_workspace = Some(ws);
+                                    router.focus = FocusMode::Nav;
+                                    if let Some(index) = state.tree_rows().iter().position(
+                                        |row| matches!(row, TreeRow::Workspace{id,..} if *id == ws),
+                                    ) {
+                                        state.tree_selected = index;
+                                    }
                                     needs_draw = true;
                                     None
                                 }
@@ -2159,19 +2217,32 @@ pub fn run_tui(runtime_dir: &Path, poimen_exe: &Path, ascii_only: bool) -> Resul
                                     None
                                 }
                                 Some(HitAction::CloseTab(tab)) => {
-                                    close_tab_sessions(
-                                        &mut daemon,
-                                        &runtime_dir,
-                                        &mut state,
-                                        &mut tab_layouts,
-                                        &mut holders,
-                                        &mut last_pane_sizes,
-                                        &mut dirty_panes,
-                                        tab,
-                                    );
+                                    closing = Some(ClosePrompt::capture(
+                                        &state,
+                                        tab.workspace(),
+                                        Some(tab),
+                                    ));
                                     needs_draw = true;
                                     None
                                 }
+                                Some(HitAction::CloseWorkspace(ws)) => {
+                                    closing = Some(ClosePrompt::capture(&state, ws, None));
+                                    needs_draw = true;
+                                    None
+                                }
+                                Some(HitAction::RenameTab) => {
+                                    needs_draw = true;
+                                    Some(Action::RenameTab)
+                                }
+                                Some(HitAction::RenameSelected) => {
+                                    needs_draw = true;
+                                    Some(Action::RenameSelected)
+                                }
+                                Some(HitAction::CloseSelected) => {
+                                    needs_draw = true;
+                                    Some(Action::CloseSelected)
+                                }
+                                Some(HitAction::ConfirmClose | HitAction::CancelClose) => None,
                                 Some(HitAction::ClosePane(sid)) => {
                                     close_single_session(
                                         &mut daemon,
@@ -2538,6 +2609,9 @@ pub fn run_tui(runtime_dir: &Path, poimen_exe: &Path, ascii_only: bool) -> Resul
                     Action::SubmitCommand(raw) => match parse_command(&raw) {
                         Ok(PaletteCommand::NewWorkspace) => Action::NewWorkspace,
                         Ok(PaletteCommand::NewTab) => Action::NewTab,
+                        Ok(PaletteCommand::RenameTab) => Action::RenameTab,
+                        Ok(PaletteCommand::CloseTab) => Action::CloseTab,
+                        Ok(PaletteCommand::CloseWorkspace) => Action::CloseWorkspace,
                         Ok(PaletteCommand::Rename { level, name }) => {
                             rename_in_tui(&mut daemon, &runtime_dir, &mut state, level, name);
                             Action::None
@@ -3017,6 +3091,41 @@ pub fn run_tui(runtime_dir: &Path, poimen_exe: &Path, ascii_only: bool) -> Resul
                             }
                         }
                     }
+                    Action::RenameTab => {
+                        if let Some(tab) = state.active_tab {
+                            let label = state
+                                .sessions
+                                .iter()
+                                .find(|s| s.tab == Some(tab))
+                                .and_then(|s| s.names.tab.clone());
+                            router.edit_label(tab.to_string(), label);
+                        } else {
+                            state.status_message = Some("no active tab".into());
+                        }
+                    }
+                    Action::CloseWorkspace | Action::CloseTab | Action::CloseSelected => {
+                        let target = match resolved_action {
+                            Action::CloseWorkspace => state.active_workspace.map(|ws| (ws, None)),
+                            Action::CloseTab => {
+                                state.active_tab.map(|tab| (tab.workspace(), Some(tab)))
+                            }
+                            _ if state.sidebar_open => match state
+                                .tree_rows()
+                                .get(state.tree_selected)
+                            {
+                                Some(TreeRow::Workspace { id, .. }) => Some((*id, None)),
+                                Some(TreeRow::Tab { id, .. }) => Some((id.workspace(), Some(*id))),
+                                _ => None,
+                            },
+                            _ => None,
+                        };
+                        if let Some((ws, tab)) = target {
+                            closing = Some(ClosePrompt::capture(&state, ws, tab));
+                        } else {
+                            state.status_message =
+                                Some("select a local workspace or tab to close".into());
+                        }
+                    }
                     Action::RenameSelected => {
                         if let Some((id, label)) = state.selected_label() {
                             router.edit_label(id, label);
@@ -3429,8 +3538,12 @@ pub fn run_tui(runtime_dir: &Path, poimen_exe: &Path, ascii_only: bool) -> Resul
                                 Some("no config root (HOME/XDG_CONFIG_HOME unset)".to_string());
                         }
                     }
-                    Action::StopSession => {
-                        if let Some(id) = state.active_session().map(|s| s.id) {
+                    Action::StopSession | Action::StopPane(_) => {
+                        let session = match resolved_action {
+                            Action::StopPane(id) => Some(id),
+                            _ => state.active_session().map(|s| s.id),
+                        };
+                        if let Some(id) = session {
                             close_single_session(
                                 &mut daemon,
                                 &runtime_dir,
@@ -3500,8 +3613,33 @@ fn stop_confirmed(daemon: &mut DaemonConn, id: SessionId) -> Result<(), String> 
     }
 }
 
+fn close_decision(event: &Event, layout: &LayoutMetrics, mouse_enabled: bool) -> Option<bool> {
+    match event {
+        Event::Key(key) if key.kind == KeyEventKind::Press => match key.code {
+            KeyCode::Char('y' | 'Y')
+                if key
+                    .modifiers
+                    .difference(event::KeyModifiers::SHIFT)
+                    .is_empty() =>
+            {
+                Some(true)
+            }
+            KeyCode::Esc | KeyCode::Enter | KeyCode::Char('n' | 'N') => Some(false),
+            _ => None,
+        },
+        Event::Mouse(m) if mouse_enabled && m.kind == MouseEventKind::Down(MouseButton::Left) => {
+            match layout.hit_test(m.column, m.row) {
+                Some(HitAction::ConfirmClose) => Some(true),
+                Some(HitAction::CancelClose) => Some(false),
+                _ => None,
+            }
+        }
+        _ => None,
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
-fn close_tab_sessions(
+fn close_group(
     daemon: &mut DaemonConn,
     runtime_dir: &Path,
     state: &mut ViewState,
@@ -3509,22 +3647,35 @@ fn close_tab_sessions(
     holders: &mut BTreeMap<SessionId, ActiveHolder>,
     last_pane_sizes: &mut BTreeMap<SessionId, (u16, u16)>,
     dirty_panes: &mut BTreeSet<SessionId>,
-    tab: TabId,
+    prompt: ClosePrompt,
 ) {
-    let target_ids: Vec<SessionId> = state
-        .sessions
-        .iter()
-        .filter(|s| s.tab == Some(tab))
-        .map(|s| s.id)
-        .collect();
-    if target_ids.is_empty() {
+    if !daemon.close_empty {
+        state.status_message = Some("Update the daemon before closing workspaces or tabs".into());
         return;
     }
-    let mut unconfirmed = None;
-    for &id in &target_ids {
+    let target = prompt.target;
+    daemon.pending_directory = None;
+    let Ok(fresh) = load_sessions(daemon, runtime_dir, &state.sessions) else {
+        state.status_message = Some("Could not verify sessions, close cancelled".into());
+        return;
+    };
+    state.sessions = fresh;
+    let Some(directory) = daemon.pending_directory.take() else {
+        state.status_message = Some("Could not verify tabs, close cancelled".into());
+        return;
+    };
+    state.directory = directory;
+    if !state.directory.contains_key(&target)
+        || prompt != ClosePrompt::capture(state, target.workspace, target.tab)
+    {
+        state.status_message = Some("Target changed, review before closing".into());
+        return;
+    }
+    for &id in &prompt.sessions {
         if let Err(message) = stop_confirmed(daemon, id) {
-            unconfirmed = Some(message);
-            continue;
+            reconcile_after_close(daemon, runtime_dir, state, tab_layouts);
+            state.status_message = Some(message);
+            return;
         }
         holders.remove(&id);
         state.screens.remove(&id);
@@ -3535,15 +3686,30 @@ fn close_tab_sessions(
             layout.remove_session(id);
         }
     }
-    if unconfirmed.is_none() {
-        tab_layouts.remove(&tab);
-        if state.active_tab == Some(tab) {
-            state.active_tab = None;
+    let tabs = prompt.tabs.iter().map(ToString::to_string).collect();
+    let message = match daemon.call(RequestBody::CloseEmpty { target, tabs }) {
+        Ok(ResponseBody::Closed { target: closed }) if closed == target => {
+            for tab in &prompt.tabs {
+                tab_layouts.remove(tab);
+                state.collapsed_tabs.remove(tab);
+            }
+            if target.tab.is_none() {
+                state.collapsed_workspaces.remove(&target.workspace);
+            }
+            state.directory.retain(|entry, _| {
+                entry.workspace != target.workspace
+                    || (target.tab.is_some() && entry.tab != target.tab)
+            });
+            match target.tab {
+                Some(tab) => format!("closed tab {tab}"),
+                None => format!("closed workspace {}", target.workspace),
+            }
         }
-    }
-    thread::sleep(Duration::from_millis(60));
+        Ok(ResponseBody::Error { message, .. }) | Err(message) => message,
+        _ => "close unconfirmed".into(),
+    };
     reconcile_after_close(daemon, runtime_dir, state, tab_layouts);
-    state.status_message = Some(unconfirmed.unwrap_or_else(|| format!("closed tab {tab}")));
+    state.status_message = Some(message);
 }
 
 fn reconcile_after_close(
@@ -4352,6 +4518,25 @@ fn open_file_in_editor_tab(
 mod tests {
     use super::*;
 
+    #[test]
+    fn close_requires_an_explicit_confirmation() {
+        let layout = LayoutMetrics::default();
+        for code in [KeyCode::Esc, KeyCode::Enter, KeyCode::Char('n')] {
+            assert_eq!(
+                close_decision(&Event::Key(code.into()), &layout, true),
+                Some(false)
+            );
+        }
+        let mut key = event::KeyEvent::from(KeyCode::Char('y'));
+        assert_eq!(close_decision(&Event::Key(key), &layout, true), Some(true));
+        key.kind = KeyEventKind::Repeat;
+        assert_eq!(close_decision(&Event::Key(key), &layout, true), None);
+        assert_eq!(
+            close_decision(&Event::Paste("y".into()), &layout, true),
+            None
+        );
+    }
+
     /// A daemon that answers one `MeshFleet` request with `body`.
     fn fleet_with(body: ResponseBody) -> FleetView {
         let (client, mut server) = UnixStream::pair().unwrap();
@@ -4372,6 +4557,7 @@ mod tests {
             next_id: 1,
             pending_directory: None,
             coordination: false,
+            close_empty: false,
         };
         let view = load_fleet(&mut daemon);
         handle.join().unwrap();
@@ -4432,6 +4618,7 @@ mod tests {
                 next_id: 1,
                 pending_directory: None,
                 coordination: false,
+                close_empty: false,
             };
             let said = answer_pending(&mut daemon, "ABCD-1234", approve);
             (said, handle.join().unwrap())

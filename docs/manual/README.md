@@ -72,7 +72,7 @@ poimen tui --ascii  # Modo ASCII puro (sin colores ni bordes Unicode)
 Al abrir `poimen tui`:
 1. Arranca el daemon automáticamente si no está corriendo.
 2. Si ya tenías sesiones vivas, se reconecta a ellas conservando sus pantallas VT; si no hay ninguna, abre `s1`.
-3. En la **barra superior** verás: host · sesión activa y PID · estado `[run]` · modo (`PTY`, `NAV` o `PREFIX Ctrl-b`) · número de panes (`panes:N` / `[ZOOM]`) · consumo de memoria real (**`mem: X.X MiB`**).
+3. La **barra superior** muestra el host, el workspace activo, el modo y el acceso de escritura. Cuando hay espacio incluye el consumo de memoria. El encabezado de cada panel conserva su sesión y PID.
 
 ### Modos de foco y escape universal (`Ctrl+\`)
 - **`PTY` (por defecto):** todas las teclas — incluido **`Ctrl+C`** y **`Esc`** — pasan directo al shell/agente del pane enfocado (`vim`, `nvim`, `k9s`, `claude`, `codex`). Poimen nunca secuestra `Ctrl+C` ni `Esc`.
@@ -82,7 +82,7 @@ Al abrir `poimen tui`:
 
 ### Workspaces, múltiples Tabs, barra Neo-tree y panel de Agentes (estilo Herdr + LazyVim)
 Cuando hay sesiones con topología (`w1`/`w2`, `t1`/`t2`), la TUI muestra:
-- **Barra de Tabs superior (por workspace activo):** `[w1]  1:t1:lead* ×  2:t2:worker-1! ×  [+Tab]  [+WS]` — cada tab conserva su propio árbol de splits independiente; haz clic en el nombre para cambiar de tab, en **`×`** (o `x` en `--ascii`) para cerrar ese tab, en `[+Tab]` o en `[+WS]`. También cada pane tiene su botón **`[×]`** en la esquina superior derecha del borde para cerrarlo con un clic.
+- **Barra de pestañas**. Haz clic en una pestaña para activarla. Cada una conserva su propia distribución de paneles. Al navegar con `H` y `L` en `NAV`, la barra se desplaza para mantener visible la pestaña activa. A la derecha encontrarás `[Rename tab]`, `[+Tab]` y `[+WS]`.
 - **Explorador `Workspaces` (estilo Neo-tree):** árbol colapsable `Workspace → Tab → Pane` en la parte superior del sidebar (`▸`/`▾`), filtrable en vivo con `/`.
 - **Panel `Agents` (estilo Herdr):** lista en tiempo real en la parte inferior del sidebar ordenada por prioridad (`! blocked`, `● working`, `○ idle`, `✓ done`) mostrando identidad neutral `@nombre [rol·vendor]` y badge de atención no vista (`!N`) en la barra superior; haz clic en cualquier agente o pulsa `Ctrl-b !` para saltar directo a su workspace/tab/pane.
 - **Candado de observación solo lectura `[RO]` (`06.8` / `06.10`):** los roles de solo lectura (`reviewer`, `auditor`, `researcher`, `architect`) arrancan bloqueados en `[RO]` para observar sin enviar teclas por accidente; alterna en cualquier momento con `Ctrl-b l`, `Space a l`, `:ro`, `:intervene` o clic en `[RO]`/`[RW]` en la barra superior.
@@ -95,6 +95,16 @@ Cuando hay sesiones con topología (`w1`/`w2`, `t1`/`t2`), la TUI muestra:
   - **Network (`N`, `:mesh` o `:network`)** abre las [opciones de red](#red-de-poimen-desde-la-tui). Puedes crear una red, unirte, invitar a otros equipos, revisar solicitudes, consultar permisos y ejecutar el diagnóstico.
   - **Patterns multi-rol (`P` / `Space p` / `:patterns` / `:pattern run <nombre> [tarea]`):** 3 patrones integrados (`feature-flow`, `bugfix-fast`, `audit-hardening`) + patrones propios en TOML/Lua, vista previa en árbol ASCII (`11 §8` / `09 §3`) y lanzamiento `[Run]` de todo el equipo en tabs dedicados.
   - **Ayuda (`?`):** chuleta contextual K9s/Vim con `Ctrl+\`, `[RO]`, prefijo `Ctrl-b`, acordes `<Space>` y paleta `:`.
+
+### Renombrar y cerrar desde la terminal
+
+Para renombrar la **pestaña activa**, pulsa `Ctrl-b` y después `Mayús+T`, o haz clic en `[Rename tab]`. El editor muestra el identificador y el nombre actual. Usa `Ctrl-u` para borrar el texto, `Enter` para guardar o `Esc` para cancelar. También puedes escribir `:tab rename Compilación` en la paleta.
+
+Para cerrar un **workspace**, pulsa `[×]` en su fila del explorador. Para cerrar una **pestaña**, pulsa la `×` de la barra de pestañas. En modo ASCII verás `x`. Desde `NAV` puedes seleccionar la fila con las flechas y pulsar `Supr`, incluso si está vacía.
+
+Revisa el identificador y el número de sesiones antes de confirmar con `y`. `Esc`, `n` y `Enter` cancelan. El recuento incluye las sesiones ocultas por el filtro y las ramas plegadas. Guarda el trabajo antes de confirmar. El cierre detiene los procesos y conserva los archivos y los worktrees. Si una parada falla, el destino sigue en el explorador y las sesiones ya detenidas permanecen cerradas.
+
+Cerrar la última pestaña conserva el workspace vacío. Selecciona su fila y pulsa `a` para crear otra pestaña. El botón `[×]` del borde de un **panel** detiene solo esa sesión de inmediato. Para salir y dejar todo en ejecución usa `Ctrl-b d`.
 
 ### Renombrar una fila del explorador
 
@@ -117,7 +127,7 @@ Cada terminal muestra una marca corta entre corchetes en el borde del pane, en e
   - `h` / `←`: colapsar el workspace o tab seleccionado.
   - `a`: añadir hijo (sobre un workspace crea un **Tab** nuevo; sobre un tab/pane añade un **split**).
   - `W` / `t`: crear un **Workspace** nuevo (`w2`, …) o un **Tab** nuevo en el workspace actual.
-  - `v` / `s`: split vertical / horizontal · `d` / `x`: cerrar sesión · `/` filtrar en vivo.
+  - `v` y `s` dividen el panel. `x` detiene el panel seleccionado o abre la confirmación de cierre de la pestaña o workspace seleccionado. `d` desconecta la TUI y `/` filtra en vivo.
   - `C`: conversar con un agente ACP (`:chat [workspace]`, [guía](hilos.md)).
   - `H` / `L` (o `[` / `]`): tab anterior / siguiente · `1`..`9`: ir directo al tab `1..9` · `!`: saltar al siguiente agente bloqueado.
 - **Acordes `<Space>` estilo LazyVim (en modo `NAV`):**
@@ -126,6 +136,8 @@ Cada terminal muestra una marca corta entre corchetes en el borde del pane, en e
   - `Space r s` / `Space r n` / `Space r l` → prellenar `:spawn `, prellenar `:role new `, abrir modal de **Roles**
   - `Space s n` / `Space s a` / `Space s l` → prellenar `:skill new ` (crea `SKILL.md` y lo abre en `$EDITOR`), prellenar `:skill add `, abrir modal de **Skills**
   - `Space w v` / `Space w s` / `Space w w` / `Space w z` / `Space w n` → split vertical, horizontal, siguiente pane, zoom, nuevo workspace
+  - `Space t r` → renombrar la pestaña activa
+  - `Space t x` o `Space w x` → confirmar el cierre de la pestaña o workspace activo
   - `Space t n` / `Space t l` / `Space t h` → nuevo tab, tab siguiente, tab anterior
   - `Space a n` → saltar al siguiente agente que requiere atención (`blocked`/`done`)
   - `Space c r` → recargar configuración
@@ -152,6 +164,9 @@ Toda la interfaz de `poimen tui` se puede manejar tanto con teclado como con **r
 | `Ctrl-b e` / `Ctrl-b Tab` | Abrir y enfocar el explorador Neo-tree (`NAV`) |
 | `Ctrl-b :` | Abrir la paleta de comandos `:` estilo LazyVim/Vim |
 | `Ctrl-b W` / `Ctrl-b t` | Crear un nuevo **Workspace** / nuevo **Tab** en el workspace actual |
+| `Ctrl-b T` | Renombrar la pestaña activa (`:tab rename`) |
+| `Ctrl-b X` | Revisar el cierre de la pestaña activa (`:tab close`) |
+| `Ctrl-b D` | Revisar el cierre del workspace activo (`:ws close`) |
 | `Ctrl-b [` / `Ctrl-b ]` (`H`/`L`) | Cambiar al tab anterior / siguiente del workspace actual |
 | `Ctrl-b 1..9` | Saltar directamente al tab `1..9` del workspace actual |
 | `Ctrl-b !` | Saltar al siguiente agente `blocked`/`done` que requiere atención |
