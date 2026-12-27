@@ -35,6 +35,7 @@ pub enum Action {
     TreeAdd,
     RenameSelected,
     RenameTab,
+    RenameWorkspace,
     CloseSelected,
     CloseTab,
     CloseWorkspace,
@@ -54,6 +55,7 @@ pub enum Action {
     OpenTasksOverlay,
     OpenMachinesOverlay,
     OpenNetwork,
+    OpenSsh(Option<String>),
     OpenPluginsOverlay,
     OpenPatternsOverlay,
     OpenChat,
@@ -103,9 +105,15 @@ impl InputRouter {
     }
 
     pub(crate) fn edit_label(&mut self, target: String, label: Option<String>) {
+        self.prefix_armed = false;
+        self.leader_seq.clear();
         self.rename_target = Some(target);
         self.command_input = label.unwrap_or_default();
         self.focus = FocusMode::Command;
+    }
+
+    pub(crate) fn rename_target(&self) -> Option<&str> {
+        self.rename_target.as_deref()
     }
 
     pub(crate) fn editing_label(&self) -> bool {
@@ -281,7 +289,17 @@ impl InputRouter {
     }
 
     fn handle_nav_key(&mut self, key: KeyEvent) -> Action {
-        self.prefix_armed = false;
+        // The rename editor returns to NAV. Keep the same prefix shortcuts
+        // there, without ever forwarding a doubled prefix into the shell.
+        let prefix = self.matches_prefix(key);
+        if self.prefix_armed && prefix {
+            self.prefix_armed = false;
+            return Action::PrefixChanged(false);
+        }
+        if self.prefix_armed || prefix {
+            self.leader_seq.clear();
+            return self.handle_pty_key(key);
+        }
 
         // Handle LazyVim `<Space>` leader sequences in NAV mode.
         if !self.leader_seq.is_empty() {

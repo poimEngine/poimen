@@ -1705,6 +1705,85 @@ fn empty_tab_and_modal_mouse_routing_at_80x24() {
 }
 
 #[test]
+fn rename_and_close_from_the_explorer_at_80x24() {
+    let root = temp_dir("workspace-mouse");
+    let runtime = root.join("run");
+    let path = "/usr/bin:/bin";
+    let daemon = start_daemon(&runtime, path);
+    let cli = |args: &[&str]| {
+        let out = run_poimen(&runtime, &root, &root, path, args);
+        assert!(out.status.success(), "{args:?} {out:?}");
+        String::from_utf8(out.stdout).unwrap()
+    };
+    cli(&["workspace", "new"]);
+    cli(&["tab", "new", "--workspace", "w1"]);
+    cli(&["tab", "new", "--workspace", "w1"]);
+    cli(&["start", "--tab", "w1:t1", "--", "/bin/sh"]);
+    write_private(
+        &root.join("poimen/config.toml"),
+        "schema_version = 1\n[tui]\nmouse = true\n",
+    );
+    let (mut tui, rx, mut writer) = ascii_tui(&root, &runtime, path);
+    let mut screen = MiniVtScreen::new(24, 80);
+    let mut send = |keys: &[u8]| {
+        writer.write_all(keys).unwrap();
+        writer.flush().unwrap();
+    };
+    let click = |screen: &MiniVtScreen, line: &str, item: &str, button: u8| {
+        let text = screen.text();
+        let (y, row) = text
+            .lines()
+            .enumerate()
+            .find(|(_, row)| row.contains(line) && row.contains(item))
+            .unwrap_or_else(|| panic!("missing {item} on {line} in {text}"));
+        let x = row.find(item).unwrap() + 2;
+        let y = y + 1;
+        format!("\x1b[<{button};{x};{y}M\x1b[<{button};{x};{y}m")
+    };
+    wait_screen_contains(&rx, &mut screen, "t2 (0)");
+    send(click(&screen, "[Rename tab]", "[Rename tab]", 0).as_bytes());
+    wait_screen_contains(&rx, &mut screen, "[Enter Save]");
+    send(b"Build");
+    send(click(&screen, "[Enter Save]", "[Enter Save]", 0).as_bytes());
+    wait_screen_contains(&rx, &mut screen, "Build t1");
+    // Right-clicking an empty tab must not start a shell or rename the active tab.
+    send(click(&screen, "t2 (0)", "t2", 2).as_bytes());
+    wait_screen_contains(&rx, &mut screen, "Rename tab w1:t2");
+    send(b"Build\r");
+    wait_screen_contains(&rx, &mut screen, "already uses that name");
+    send(b"\x15Later\r");
+    wait_screen_contains(&rx, &mut screen, "Later t2 (0)");
+    let tabs: Value = serde_json::from_str(&cli(&["tab", "list", "--workspace", "w1"])).unwrap();
+    assert_eq!(tabs["tabs"][0]["name"], "Build");
+    assert_eq!(tabs["tabs"][1]["name"], "Later");
+    send(click(&screen, "Later t2", "[x]", 0).as_bytes());
+    wait_screen_contains(&rx, &mut screen, "[y Close]");
+    send(click(&screen, "[y Close]", "[y Close]", 0).as_bytes());
+    wait_screen_contains(&rx, &mut screen, "closed tab w1:t2");
+    send(click(&screen, "w1 (1t/1p)", "w1", 2).as_bytes());
+    wait_screen_contains(&rx, &mut screen, "Rename workspace w1");
+    send(b"Project\r");
+    wait_screen_contains(&rx, &mut screen, "Project w1");
+    let ws: Value = serde_json::from_str(&cli(&["workspace", "list"])).unwrap();
+    assert_eq!(ws["workspaces"][0]["name"], "Project");
+    assert_eq!(ws["workspaces"][0]["tabs"], serde_json::json!(["w1:t1"]));
+    send(click(&screen, "Project w1", "[x]", 0).as_bytes());
+    wait_screen_contains(&rx, &mut screen, "Stop 1 running session");
+    send(b"y");
+    wait_screen_contains(&rx, &mut screen, "closed workspace w1");
+    let ws: Value = serde_json::from_str(&cli(&["workspace", "list"])).unwrap();
+    assert_eq!(ws["workspaces"], serde_json::json!([]));
+    send(b"q");
+    let end = Instant::now() + Duration::from_secs(5);
+    while tui.try_wait().unwrap().is_none() {
+        assert!(Instant::now() < end);
+        thread::sleep(Duration::from_millis(20));
+    }
+    drop(daemon);
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
 fn rename_selection_and_live_process_marks_at_80x24() {
     let root = temp_dir("rename");
     let runtime = root.join("run");

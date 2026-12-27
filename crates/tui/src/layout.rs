@@ -2,6 +2,7 @@
 //! and VT screen rendering driven by `poimen-config`.
 
 pub mod close;
+pub mod dialog;
 use crate::activity::AgentActivity;
 use crate::focus::FocusMode;
 use crate::git_changes::{WorktreeChangesGroup, flatten_change_items};
@@ -234,12 +235,14 @@ const HELP_ROWS: &[&str] = &[
     "  Ctrl-b l / Space a l Toggle Read-Only lock [RO] (:ro / :intervene)",
     "  Prefix Shift-T rename tab | Shift-X close tab | Shift-D close workspace",
     "  Del on workspace or tab: review close | y confirm | Enter or Esc cancel",
-    "  :tab rename [name] | :tab close | :ws close (active workspace)",
+    "  :tab rename [name] | :ws rename [name] | :tab close | :ws close",
+    "  Right-click a workspace or tab name to rename it",
     "NAV Modals & LazyVim <Space> Leader:",
     "  R Roles | S Skills | G Git Diff | T Tasks | M Hosts (WG) | P Patterns | ? Help",
     "  F2 / Space r r Rename selected item | Ctrl-u clear | Enter save | Esc cancel",
     "  Space r s/n/l  Roles | Space s n/a/l Skills | Space g d Diff | Space l Tasks",
     "  Space m / M    Hosts (:hosts) | N Network (:mesh) | Tab switch sections",
+    "  :ssh [user@host:port]  SSH terminal | s on a peer for SSH over Poimen",
     "  Network        Enter choose | arrows move | Esc back | m toggle sidebar",
     "  In Hosts       a then y approve the first machine waiting to join | d deny it",
     "  In Hosts       m  show or hide other machines in the sidebar",
@@ -466,6 +469,9 @@ pub enum HitAction {
     RenameTab,
     RenameSelected,
     CloseSelected,
+    SaveRename,
+    ClearRename,
+    CancelRename,
     ConfirmClose,
     CancelClose,
     FocusAgent(SessionId),
@@ -487,6 +493,7 @@ pub enum HitAction {
     OpenTasksOverlay,
     OpenMachinesOverlay,
     OpenNetwork,
+    OpenSsh,
     OpenPatternsOverlay,
     OpenHelpOverlay,
     CloseOverlay,
@@ -710,7 +717,7 @@ fn render_top_bar(
 
     let brand = " poimen ";
     let info = if state.has_topology() {
-        format!(" {} / {}  ", fit_label(&state.host_label, 12), active_label)
+        format!("{} / {} ", fit_label(&state.host_label, 12), active_label)
     } else {
         format!("| {} | {} | ", state.host_label, active_label)
     };
@@ -785,9 +792,7 @@ fn render_top_bar(
     }
 
     if !state.unseen_attention.is_empty() {
-        let sep = " ";
-        cursor_x = cursor_x.saturating_add(1);
-        let badge = format!(" !{} ", state.unseen_attention.len());
+        let badge = format!(" !{}", state.unseen_attention.len());
         let badge_w = badge.chars().count() as u16;
         if area.height > 0 && cursor_x < area_right {
             regions.push(HitRegion {
@@ -803,7 +808,6 @@ fn render_top_bar(
                 .fg(Color::Black)
                 .add_modifier(Modifier::BOLD)
         };
-        spans.push(Span::raw(sep));
         spans.push(Span::styled(badge, attn_style));
     }
 
@@ -811,7 +815,8 @@ fn render_top_bar(
     if let Some(bytes) = state.active_session().and_then(|s| s.memory_bytes) {
         let size = format_bytes_human(bytes);
         let memory = format!(" | mem: {size}");
-        let room = usize::from(area.width).saturating_sub(line.width() + 24);
+        // Keep the four compact header actions visible before adding memory.
+        let room = usize::from(area.width).saturating_sub(line.width() + 28);
         if !state.has_topology() || memory.len() <= room {
             line.push_span(memory);
         } else if size.len() < room {
@@ -825,6 +830,7 @@ fn render_top_bar(
             ("[?]", HitAction::OpenHelpOverlay),
             ("[Network]", HitAction::OpenNetwork),
             ("[Hosts]", HitAction::OpenMachinesOverlay),
+            ("[SSH]", HitAction::OpenSsh),
             ("[Skills]", HitAction::OpenSkillsOverlay),
             ("[Roles]", HitAction::OpenRolesOverlay),
             ("[Tasks]", HitAction::OpenTasksOverlay),
@@ -832,7 +838,7 @@ fn render_top_bar(
             ("[Patterns]", HitAction::OpenPatternsOverlay),
         ];
         let actions = if area.width < 100 {
-            &actions[..3]
+            &actions[..4]
         } else {
             &actions[..]
         };
@@ -1010,7 +1016,7 @@ fn render_tab_bar(
         cursor_x = cursor_x.saturating_add(w);
 
         regions.push(HitRegion {
-            rect: Rect::new(cursor_x, area.y, 1, 1),
+            rect: Rect::new(cursor_x, area.y, 2, 1),
             action: HitAction::CloseTab(item.id),
         });
         spans.push(Span::styled(close_glyph, close_style));
@@ -1242,7 +1248,7 @@ fn render_workspace_tree_panel(
             };
             let close = match row {
                 TreeRow::Workspace { id, .. } => Some(HitAction::CloseWorkspace(*id)),
-                TreeRow::Tab { id, .. } if is_sel => Some(HitAction::CloseTab(*id)),
+                TreeRow::Tab { id, .. } => Some(HitAction::CloseTab(*id)),
                 _ => None,
             }
             .filter(|_| inner.width >= 10);
@@ -1765,7 +1771,7 @@ fn render_footer(
 
     let km = &state.keymap;
     let pfx = fmt_prefix(&km.prefix);
-    let lead = if state.focus == FocusMode::Nav {
+    let lead = if state.focus == FocusMode::Nav && !state.prefix_armed {
         " NAV: ".to_string()
     } else {
         format!(" {pfx}: ")
@@ -1831,7 +1837,11 @@ fn render_footer(
             (format!("[{} Detach]", km.detach), HitAction::QuitDetach),
         ];
     }
-    if state.has_topology() && state.focus == FocusMode::Nav && state.sidebar_open {
+    if !state.prefix_armed
+        && state.has_topology()
+        && state.focus == FocusMode::Nav
+        && state.sidebar_open
+    {
         buttons.clear();
         let rows = state.tree_rows();
         let row = rows.get(state.tree_selected);
@@ -2137,6 +2147,9 @@ fn render_modal_overlay(
         }
         OverlayMode::Machines if state.network.tab == crate::network::Tab::Hosts => {
             " Remote Machines / WireGuard + Poimen Network ".into()
+        }
+        OverlayMode::Machines if state.network.tab == crate::network::Tab::Ssh => {
+            " SSH terminals ".into()
         }
         OverlayMode::Machines => " Poimen Network ".into(),
         OverlayMode::Plugins => format!(

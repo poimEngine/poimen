@@ -96,13 +96,29 @@ Cuando hay sesiones con topología (`w1`/`w2`, `t1`/`t2`), la TUI muestra:
   - **Patterns multi-rol (`P` / `Space p` / `:patterns` / `:pattern run <nombre> [tarea]`):** 3 patrones integrados (`feature-flow`, `bugfix-fast`, `audit-hardening`) + patrones propios en TOML/Lua, vista previa en árbol ASCII (`11 §8` / `09 §3`) y lanzamiento `[Run]` de todo el equipo en tabs dedicados.
   - **Ayuda (`?`):** chuleta contextual K9s/Vim con `Ctrl+\`, `[RO]`, prefijo `Ctrl-b`, acordes `<Space>` y paleta `:`.
 
+### Abrir una terminal SSH
+
+Pulsa **[SSH]** en la barra superior o elige la pestaña **SSH** dentro de **Hosts** o **Network**. También puedes pulsar `Ctrl-b`, luego `:` y escribir `ssh`.
+
+- **Conexión directa**. Elige **New connection** y escribe un alias de OpenSSH, `ana@servidor:2222` o `ana@[2001:db8::1]:2222`. El usuario y el puerto son opcionales. También puedes abrir la ficha con `:ssh ana@servidor:2222`.
+- **Máquina configurada**. Las filas **Host** usan los datos de `[machines.<nombre>]`. Desde **SSH** abres una shell. Desde **Hosts → Attach** abres la TUI de Poimen instalada en el destino.
+- **Red de Poimen**. Elige una fila **Network** o pulsa `s` sobre una máquina en **Peers**. Comprueba el identificador completo e indica el usuario o deja el campo vacío. El equipo remoto debe tener configurado `[mesh] ssh_port` y conceder acceso con `poimen mesh ssh TU_ID on`. Los nombres `on` y `off` están reservados en este modo.
+
+Revisa el destino y pulsa **Enter connect**. `Ctrl-u` vacía el campo y `Esc` vuelve atrás. OpenSSH toma la terminal en primer plano y usa tu configuración local, incluidas las identidades y los saltos configurados para un alias. Comprueba la huella del servidor cuando te la pida. Introduce las credenciales solo en el cliente SSH. Al terminar la sesión con `exit` vuelves a la TUI.
+
+Consulta [qué operaciones están disponibles en la TUI y cuáles requieren la CLI](tui-y-cli.md).
+
 ### Renombrar y cerrar desde la terminal
 
-Para renombrar la **pestaña activa**, pulsa `Ctrl-b` y después `Mayús+T`, o haz clic en `[Rename tab]`. El editor muestra el identificador y el nombre actual. Usa `Ctrl-u` para borrar el texto, `Enter` para guardar o `Esc` para cancelar. También puedes escribir `:tab rename Compilación` en la paleta.
+Para renombrar la **pestaña activa**, pulsa `Ctrl-b` y después `Mayús+T`, o haz clic en `[Rename tab]`. Para renombrar cualquier pestaña o workspace, haz clic derecho en su nombre. El diálogo muestra el identificador y el nombre actual. Puedes pegar texto y pulsar los botones del diálogo o usar `Ctrl-u` para vaciar el campo, `Enter` para guardar y `Esc` para cancelar. Si el daemon rechaza el nombre, puedes corregirlo en el mismo diálogo.
 
-Para cerrar un **workspace**, pulsa `[×]` en su fila del explorador. Para cerrar una **pestaña**, pulsa la `×` de la barra de pestañas. En modo ASCII verás `x`. Desde `NAV` puedes seleccionar la fila con las flechas y pulsar `Supr`, incluso si está vacía.
+En la paleta, `:ws rename` y `:tab rename` abren el editor del workspace o de la pestaña activa. También puedes indicar el nombre directamente, por ejemplo `:ws rename Proyecto` o `:tab rename Compilación`.
 
-Revisa el identificador y el número de sesiones antes de confirmar con `y`. `Esc`, `n` y `Enter` cancelan. El recuento incluye las sesiones ocultas por el filtro y las ramas plegadas. Guarda el trabajo antes de confirmar. El cierre detiene los procesos y conserva los archivos y los worktrees. Si una parada falla, el destino sigue en el explorador y las sesiones ya detenidas permanecen cerradas.
+Para cerrar un **workspace**, pulsa `[×]` en su fila del explorador. Para cerrar una **pestaña**, pulsa `[×]` en su fila o la `×` de la barra de pestañas. En modo ASCII verás `x`. Desde `NAV` puedes seleccionar la fila con las flechas y pulsar `Supr`, incluso si está vacía.
+
+Si ves `Close unavailable`, el daemon que está en ejecución no admite el cierre. Reinícialo con la versión actualizada de Poimen y vuelve a abrir la TUI.
+
+Revisa el identificador y el número de sesiones antes de confirmar con `y` o con el botón `[y Close]`. `Esc`, `n` y `Enter` cancelan. El recuento incluye las sesiones ocultas por el filtro y las ramas plegadas. Guarda el trabajo antes de confirmar. El cierre detiene los procesos y conserva los archivos y los worktrees. Si una parada falla, el destino sigue en el explorador y las sesiones ya detenidas permanecen cerradas.
 
 Cerrar la última pestaña conserva el workspace vacío. Selecciona su fila y pulsa `a` para crear otra pestaña. El botón `[×]` del borde de un **panel** detiene solo esa sesión de inmediato. Para salir y dejar todo en ejecución usa `Ctrl-b d`.
 

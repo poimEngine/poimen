@@ -7,6 +7,7 @@ use crate::git_changes::{
     change_file, collect_worktree_changes, commit_worktree, flatten_change_items, load_file_diff,
 };
 use crate::layout::close::ClosePrompt;
+use crate::layout::dialog;
 use crate::layout::{
     FleetView, HitAction, LayoutMetrics, MachineOverlayRow, OverlayMode, RoleOverlayRow,
     SessionNames, SessionSummary, SkillOverlayRow, ViewState, render_with_layout,
@@ -416,6 +417,21 @@ impl TerminalGuard {
             mouse_enabled,
             paste: false,
         })
+    }
+
+    /// Give OpenSSH the operator's terminal for host keys, passwords and
+    /// resizing. The mesh proxy also needs the operator's daemon access.
+    fn run_ssh(self, mut command: Command) -> Result<(Self, String), String> {
+        let mouse = self.mouse_enabled;
+        drop(self);
+        let status = command.status();
+        let guard = Self::enter(mouse)?;
+        let message = match status {
+            Ok(s) if s.success() => "SSH session ended.".into(),
+            Ok(s) => format!("SSH ended with {s}. Check terminal output."),
+            Err(e) => format!("Cannot start SSH: {e}"),
+        };
+        Ok((guard, message))
     }
 
     fn set_paste(&mut self, whole: bool) {
@@ -1231,6 +1247,7 @@ pub fn run_tui(runtime_dir: &Path, poimen_exe: &Path, ascii_only: bool) -> Resul
     let mut tracker = ActivityTracker::default();
     let mut last_layout = LayoutMetrics::default();
     let mut closing: Option<ClosePrompt> = None;
+    let mut rename_error: Option<String> = None;
     let mut guard = TerminalGuard::enter(initial_cfg.tui.mouse)?;
 
     let mut work: Option<crate::work::Console> = None;
@@ -1569,12 +1586,12 @@ pub fn run_tui(runtime_dir: &Path, poimen_exe: &Path, ascii_only: bool) -> Resul
             state.network.screen = Screen::Menu;
             state.pending_confirm = None;
             host_probes = None;
-        } else if state.network.tab == Tab::Hosts && state.machine_rows.is_empty() {
-            let cfg = current_cfg
-                .as_ref()
-                .map(|c| c.get().config.clone())
-                .unwrap_or_default();
-            host_probes = refresh_machines_modal(&mut state, &cfg);
+        } else if state.network.tab == Tab::Hosts
+            && host_probes.is_none()
+            && state.machine_rows.len() > 1
+            && let Some(cfg) = &current_cfg
+        {
+            host_probes = Some(probe_hosts(&cfg.get().config));
         }
         if let Some(rx) = &host_probes {
             for (index, presence) in rx.try_iter() {
@@ -1586,6 +1603,7 @@ pub fn run_tui(runtime_dir: &Path, poimen_exe: &Path, ascii_only: bool) -> Resul
         }
         guard.set_paste(
             closing.is_some()
+                || router.editing_label()
                 || state.overlay == OverlayMode::Machines
                 || chat.as_ref().is_some_and(|c| c.is_open()),
         );
@@ -1651,7 +1669,20 @@ pub fn run_tui(runtime_dir: &Path, poimen_exe: &Path, ascii_only: bool) -> Resul
                     None => {
                         layout_metrics = render_with_layout(f, &state);
                         if let Some(prompt) = &closing {
-                            prompt.render(f, &state, &mut layout_metrics);
+                            if daemon.close_empty {
+                                prompt.render(f, &state, &mut layout_metrics);
+                            } else {
+                                dialog::unavailable(f, &state, &mut layout_metrics);
+                            }
+                        } else if let Some(target) = router.rename_target() {
+                            dialog::rename(
+                                f,
+                                &state,
+                                &mut layout_metrics,
+                                target,
+                                &router.command_input,
+                                rename_error.as_deref(),
+                            );
                         }
                     }
                 })
@@ -1678,7 +1709,7 @@ pub fn run_tui(runtime_dir: &Path, poimen_exe: &Path, ascii_only: bool) -> Resul
                 if let Some(confirm) = close_decision(&event, &last_layout, state.tui.mouse)
                     && let Some(prompt) = closing.take()
                 {
-                    if confirm {
+                    if confirm && daemon.close_empty {
                         close_group(
                             &mut daemon,
                             &runtime_dir,
@@ -1762,6 +1793,16 @@ pub fn run_tui(runtime_dir: &Path, poimen_exe: &Path, ascii_only: bool) -> Resul
                     };
                     match effect {
                         Effect::Pass | Effect::Handled => {}
+                        Effect::Ssh => {
+                            if let Screen::Ssh(form) = &state.network.screen {
+                                match form.command(&state.fleet.rows, poimen_exe, &runtime_dir) {
+                                    Err(message) => state.network.note = message.into(),
+                                    Ok(command) => {
+                                        (guard, state.network.note) = guard.run_ssh(command)?;
+                                    }
+                                }
+                            }
+                        }
                         Effect::Answer(code, approve) => {
                             answer_and_refresh(&mut daemon, &mut state, &code, approve)
                         }
@@ -1831,6 +1872,14 @@ pub fn run_tui(runtime_dir: &Path, poimen_exe: &Path, ascii_only: bool) -> Resul
             }
 
             let pending_action: Option<Action> = match event {
+                ref input if router.editing_label() && !matches!(input, Event::Resize(..)) => {
+                    let action = rename_input(&mut router, input, &last_layout, state.tui.mouse);
+                    if action.is_some() {
+                        needs_draw = true;
+                        rename_error = None;
+                    }
+                    action
+                }
                 Event::Key(key) => {
                     if key.kind == KeyEventKind::Release {
                         None
@@ -2121,7 +2170,7 @@ pub fn run_tui(runtime_dir: &Path, poimen_exe: &Path, ascii_only: bool) -> Resul
                         }
                         needs_draw = true;
                         state.agent_offset = None;
-                        let in_tree = router.focus == FocusMode::Nav;
+                        let in_tree = router.focus == FocusMode::Nav && !router.prefix_armed;
                         let action = router.handle_key(key);
                         if in_tree
                             && action == Action::StopSession
@@ -2145,10 +2194,23 @@ pub fn run_tui(runtime_dir: &Path, poimen_exe: &Path, ascii_only: bool) -> Resul
                         }
                     }
                 }
-                Event::Mouse(_) if router.editing_label() => None,
                 Event::Mouse(mouse) if state.tui.mouse => {
                     let col = mouse.column;
                     let row = mouse.row;
+                    if state.overlay == OverlayMode::None
+                        && mouse.kind == MouseEventKind::Down(MouseButton::Right)
+                    {
+                        let target = match last_layout.hit_test(col, row) {
+                            Some(HitAction::SelectTab(tab)) => Some((tab.workspace(), Some(tab))),
+                            Some(HitAction::ToggleWorkspace(ws)) => Some((ws, None)),
+                            _ => None,
+                        };
+                        if let Some((ws, tab)) = target {
+                            edit_group_label(&mut router, &state, ws, tab);
+                            needs_draw = true;
+                            continue;
+                        }
+                    }
                     match mouse.kind {
                         MouseEventKind::Down(MouseButton::Left) => {
                             router.prefix_armed = false;
@@ -2242,7 +2304,13 @@ pub fn run_tui(runtime_dir: &Path, poimen_exe: &Path, ascii_only: bool) -> Resul
                                     needs_draw = true;
                                     Some(Action::CloseSelected)
                                 }
-                                Some(HitAction::ConfirmClose | HitAction::CancelClose) => None,
+                                Some(
+                                    HitAction::ConfirmClose
+                                    | HitAction::CancelClose
+                                    | HitAction::SaveRename
+                                    | HitAction::CancelRename
+                                    | HitAction::ClearRename,
+                                ) => None,
                                 Some(HitAction::ClosePane(sid)) => {
                                     close_single_session(
                                         &mut daemon,
@@ -2370,6 +2438,7 @@ pub fn run_tui(runtime_dir: &Path, poimen_exe: &Path, ascii_only: bool) -> Resul
                                     Some(Action::OpenTasksOverlay)
                                 }
                                 Some(HitAction::OpenNetwork) => Some(Action::OpenNetwork),
+                                Some(HitAction::OpenSsh) => Some(Action::OpenSsh(None)),
                                 Some(
                                     HitAction::NetworkTab(_)
                                     | HitAction::NetworkKey(_)
@@ -2610,6 +2679,7 @@ pub fn run_tui(runtime_dir: &Path, poimen_exe: &Path, ascii_only: bool) -> Resul
                         Ok(PaletteCommand::NewWorkspace) => Action::NewWorkspace,
                         Ok(PaletteCommand::NewTab) => Action::NewTab,
                         Ok(PaletteCommand::RenameTab) => Action::RenameTab,
+                        Ok(PaletteCommand::RenameWorkspace) => Action::RenameWorkspace,
                         Ok(PaletteCommand::CloseTab) => Action::CloseTab,
                         Ok(PaletteCommand::CloseWorkspace) => Action::CloseWorkspace,
                         Ok(PaletteCommand::Rename { level, name }) => {
@@ -2633,6 +2703,7 @@ pub fn run_tui(runtime_dir: &Path, poimen_exe: &Path, ascii_only: bool) -> Resul
                         Ok(PaletteCommand::OpenTasksOverlay) => Action::OpenTasksOverlay,
                         Ok(PaletteCommand::OpenMachinesOverlay) => Action::OpenMachinesOverlay,
                         Ok(PaletteCommand::OpenNetwork) => Action::OpenNetwork,
+                        Ok(PaletteCommand::OpenSsh(dest)) => Action::OpenSsh(dest),
                         Ok(PaletteCommand::OpenPluginsOverlay) => Action::OpenPluginsOverlay,
                         Ok(PaletteCommand::RemoteTerminal {
                             machine,
@@ -3131,14 +3202,16 @@ pub fn run_tui(runtime_dir: &Path, poimen_exe: &Path, ascii_only: bool) -> Resul
                     }
                     Action::RenameTab => {
                         if let Some(tab) = state.active_tab {
-                            let label = state
-                                .sessions
-                                .iter()
-                                .find(|s| s.tab == Some(tab))
-                                .and_then(|s| s.names.tab.clone());
-                            router.edit_label(tab.to_string(), label);
+                            edit_group_label(&mut router, &state, tab.workspace(), Some(tab));
                         } else {
                             state.status_message = Some("no active tab".into());
+                        }
+                    }
+                    Action::RenameWorkspace => {
+                        if let Some(ws) = state.active_workspace {
+                            edit_group_label(&mut router, &state, ws, None);
+                        } else {
+                            state.status_message = Some("no active workspace".into());
                         }
                     }
                     Action::CloseWorkspace | Action::CloseTab | Action::CloseSelected => {
@@ -3173,7 +3246,19 @@ pub fn run_tui(runtime_dir: &Path, poimen_exe: &Path, ascii_only: bool) -> Resul
                         }
                     }
                     Action::ApplyRename { target, name } => {
-                        set_label(&mut daemon, &runtime_dir, &mut state, target, Some(name));
+                        match set_label(
+                            &mut daemon,
+                            &runtime_dir,
+                            &mut state,
+                            &target,
+                            Some(name.clone()),
+                        ) {
+                            Ok(message) => state.status_message = Some(message),
+                            Err(error) => {
+                                router.edit_label(target, Some(name));
+                                rename_error = Some(error);
+                            }
+                        }
                     }
                     Action::TreeAdd => {
                         let rows = state.tree_rows();
@@ -3440,16 +3525,21 @@ pub fn run_tui(runtime_dir: &Path, poimen_exe: &Path, ascii_only: bool) -> Resul
                             OverlayMode::Tasks
                         };
                     }
-                    Action::OpenMachinesOverlay | Action::OpenNetwork => {
-                        let tab = if resolved_action == Action::OpenNetwork {
-                            Tab::Network
-                        } else {
-                            Tab::Hosts
+                    Action::OpenMachinesOverlay | Action::OpenNetwork | Action::OpenSsh(_) => {
+                        let tab = match resolved_action {
+                            Action::OpenSsh(_) => Tab::Ssh,
+                            Action::OpenNetwork => Tab::Network,
+                            _ => Tab::Hosts,
                         };
                         state.network.mesh = active_cfg.mesh.clone();
-                        state.machine_rows.clear();
+                        state.machine_rows = configured_machines(&active_cfg);
+                        host_probes = None;
                         refresh_network(&mut daemon, &mut state);
                         network::select(&mut state, tab);
+                        if let Action::OpenSsh(Some(input)) = resolved_action {
+                            state.network.screen =
+                                Screen::Ssh(network::ssh::Form { peer: None, input });
+                        }
                         state.overlay = OverlayMode::Machines;
                         needs_draw = true;
                     }
@@ -3651,6 +3741,35 @@ fn stop_confirmed(daemon: &mut DaemonConn, id: SessionId) -> Result<(), String> 
     }
 }
 
+fn rename_input(
+    router: &mut InputRouter,
+    event: &Event,
+    layout: &LayoutMetrics,
+    mouse_enabled: bool,
+) -> Option<Action> {
+    let key = match event {
+        Event::Key(key) if key.kind != KeyEventKind::Release => *key,
+        Event::Paste(text) => {
+            router
+                .command_input
+                .extend(text.chars().filter(|c| !c.is_control()));
+            return Some(Action::None);
+        }
+        Event::Mouse(m) if mouse_enabled && m.kind == MouseEventKind::Down(MouseButton::Left) => {
+            match layout.hit_test(m.column, m.row)? {
+                HitAction::SaveRename => KeyCode::Enter.into(),
+                HitAction::CancelRename => KeyCode::Esc.into(),
+                HitAction::ClearRename => {
+                    event::KeyEvent::new(KeyCode::Char('u'), event::KeyModifiers::CONTROL)
+                }
+                _ => return None,
+            }
+        }
+        _ => return None,
+    };
+    Some(router.handle_key(key))
+}
+
 fn close_decision(event: &Event, layout: &LayoutMetrics, mouse_enabled: bool) -> Option<bool> {
     match event {
         Event::Key(key) if key.kind == KeyEventKind::Press => match key.code {
@@ -3809,10 +3928,7 @@ fn forward_mouse_to_pane(
     encode_pty_mouse(kind, modifiers, local_col, local_row, screen.mouse_sgr)
 }
 
-fn refresh_machines_modal(
-    state: &mut ViewState,
-    cfg: &Config,
-) -> Option<Receiver<(usize, MachinePresence)>> {
+fn configured_machines(cfg: &Config) -> Vec<MachineOverlayRow> {
     let mut rows = vec![MachineOverlayRow {
         name: "local".to_string(),
         address: "127.0.0.1".to_string(),
@@ -3840,10 +3956,10 @@ fn refresh_machines_modal(
             is_local: false,
         });
     }
-    state.machine_rows = rows;
-    if cfg.machines.is_empty() {
-        return None;
-    }
+    rows
+}
+
+fn probe_hosts(cfg: &Config) -> Receiver<(usize, MachinePresence)> {
     // A long list of slow VPN hosts must not delay opening Network or navigating the modal.
     let machines = cfg.machines.clone();
     let (tx, rx) = mpsc::channel();
@@ -3857,7 +3973,7 @@ fn refresh_machines_modal(
             }
         }
     });
-    Some(rx)
+    rx
 }
 
 fn machine_ssh_args(m: &MachineOverlayRow) -> Vec<String> {
@@ -3942,6 +4058,24 @@ fn refresh_all_sessions_memory(
     }
 }
 
+fn edit_group_label(
+    router: &mut InputRouter,
+    state: &ViewState,
+    workspace: WorkspaceId,
+    tab: Option<TabId>,
+) {
+    let target = poimen_protocol::TopologyEntry { workspace, tab };
+    let id = tab.map_or_else(|| workspace.to_string(), |t| t.to_string());
+    let name = state.directory.get(&target).cloned().flatten().or_else(|| {
+        state.sessions.iter().find_map(|s| match tab {
+            Some(t) if s.tab == Some(t) => s.names.tab.clone(),
+            None if s.workspace == Some(workspace) => s.names.workspace.clone(),
+            _ => None,
+        })
+    });
+    router.edit_label(id, name);
+}
+
 /// `:rename`: label the focused workspace, tab or terminal through the daemon, then reload the names.
 fn rename_in_tui(
     daemon: &mut DaemonConn,
@@ -3959,35 +4093,35 @@ fn rename_in_tui(
         state.status_message = Some("nothing with an id is focused".to_string());
         return;
     };
-    set_label(daemon, runtime_dir, state, target, name);
+    state.status_message =
+        Some(set_label(daemon, runtime_dir, state, &target, name).unwrap_or_else(|e| e));
 }
 
 fn set_label(
     daemon: &mut DaemonConn,
     runtime_dir: &Path,
     state: &mut ViewState,
-    target: String,
+    target: &str,
     name: Option<String>,
-) {
-    state.status_message = Some(
-        match daemon.call(RequestBody::SetLabel {
-            target: target.clone(),
-            label: name,
-        }) {
-            Ok(ResponseBody::LabelSet { label, .. }) => {
-                if let Ok(fresh) = load_sessions(daemon, runtime_dir, &state.sessions) {
-                    state.sessions = fresh;
-                }
-                match label {
-                    Some(l) => format!("{target} is now {l:?}"),
-                    None => format!("{target} name cleared"),
-                }
+) -> Result<String, String> {
+    match daemon.call(RequestBody::SetLabel {
+        target: target.to_string(),
+        label: name,
+    })? {
+        ResponseBody::LabelSet { label, .. } => {
+            if let Ok(fresh) = load_sessions(daemon, runtime_dir, &state.sessions) {
+                state.sessions = fresh;
+            } else {
+                return Ok(format!("Saved {target}, could not refresh the view"));
             }
-            Ok(ResponseBody::Error { message, .. }) => message,
-            Ok(other) => format!("unexpected rename reply: {other:?}"),
-            Err(e) => e.to_string(),
-        },
-    );
+            Ok(match label {
+                Some(l) => format!("{target} is now {l:?}"),
+                None => format!("{target} name cleared"),
+            })
+        }
+        ResponseBody::Error { message, .. } => Err(message),
+        other => Err(format!("unexpected rename reply: {other:?}")),
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -4555,6 +4689,55 @@ fn open_file_in_editor_tab(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rename_buttons_and_paste_only_edit_the_pinned_target() {
+        let mut router = InputRouter::default();
+        router.edit_label("w1:t2".into(), Some("old".into()));
+        let mut layout = LayoutMetrics::default();
+        for (x, action) in [
+            (0, HitAction::ClearRename),
+            (1, HitAction::SaveRename),
+            (2, HitAction::CancelRename),
+        ] {
+            layout.regions.push(crate::layout::HitRegion {
+                rect: ratatui::layout::Rect::new(x, 0, 1, 1),
+                action,
+            });
+        }
+        let click = |column| {
+            Event::Mouse(event::MouseEvent {
+                kind: MouseEventKind::Down(MouseButton::Left),
+                column,
+                row: 0,
+                modifiers: event::KeyModifiers::NONE,
+            })
+        };
+        assert_eq!(rename_input(&mut router, &click(0), &layout, false), None);
+        assert_eq!(router.command_input, "old");
+        rename_input(&mut router, &click(0), &layout, true);
+        assert!(router.command_input.is_empty());
+        rename_input(
+            &mut router,
+            &Event::Paste("Revisión\r\n".into()),
+            &layout,
+            true,
+        );
+        assert_eq!(rename_input(&mut router, &click(5), &layout, true), None);
+        assert_eq!(
+            rename_input(&mut router, &click(1), &layout, true),
+            Some(Action::ApplyRename {
+                target: "w1:t2".into(),
+                name: "Revisión".into()
+            })
+        );
+        router.edit_label("w2".into(), None);
+        assert_eq!(
+            rename_input(&mut router, &click(2), &layout, true),
+            Some(Action::CancelCommand)
+        );
+        assert!(!router.editing_label());
+    }
 
     #[test]
     fn close_requires_an_explicit_confirmation() {

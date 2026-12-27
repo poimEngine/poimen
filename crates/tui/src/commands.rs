@@ -13,6 +13,7 @@ pub enum PaletteCommand {
     NewWorkspace,
     NewTab,
     RenameTab,
+    RenameWorkspace,
     CloseTab,
     CloseWorkspace,
     NextTab,
@@ -57,6 +58,7 @@ pub enum PaletteCommand {
     OpenTasksOverlay,
     OpenMachinesOverlay,
     OpenNetwork,
+    OpenSsh(Option<String>),
     OpenPluginsOverlay,
     /// `:remote MACHINE SESSION [write]`: a terminal on another machine of the network.
     RemoteTerminal {
@@ -103,8 +105,13 @@ pub fn parse_command(raw: &str) -> Result<PaletteCommand, String> {
         "ws" | "workspace" => match parts.get(1).copied() {
             Some("new" | "n" | "create") | None => Ok(PaletteCommand::NewWorkspace),
             Some("close") if parts.len() == 2 => Ok(PaletteCommand::CloseWorkspace),
+            Some("rename") if parts.len() == 2 => Ok(PaletteCommand::RenameWorkspace),
+            Some("rename") => Ok(PaletteCommand::Rename {
+                level: RenameLevel::Workspace,
+                name: Some(parts[2..].join(" ")),
+            }),
             Some(other) => Err(format!(
-                "unknown workspace command {other:?} (try :ws new|close)"
+                "unknown workspace command {other:?} (try :ws new|rename|close)"
             )),
         },
         "rename" | "rn" => {
@@ -265,6 +272,11 @@ pub fn parse_command(raw: &str) -> Result<PaletteCommand, String> {
         }
         "tasks" | "top" | "lowmem" | "ps" => Ok(PaletteCommand::OpenTasksOverlay),
         "mesh" | "network" if parts.len() == 1 => Ok(PaletteCommand::OpenNetwork),
+        "ssh" => match parts[1..] {
+            [] => Ok(PaletteCommand::OpenSsh(None)),
+            [dest] => Ok(PaletteCommand::OpenSsh(Some(dest.to_string()))),
+            _ => Err("usage: :ssh [user@host:port]".into()),
+        },
         "hosts" | "machines" | "wg" => Ok(PaletteCommand::OpenMachinesOverlay),
         "plugins" | "plugin" => Ok(PaletteCommand::OpenPluginsOverlay),
         "remote" | "rt" => match parts[1..] {

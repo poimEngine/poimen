@@ -647,6 +647,22 @@ fn active_tab_shortcuts_distinguish_shifted_keys_from_pane_actions() {
         Action::SendPty(vec![b'T'])
     );
     router.focus = FocusMode::Nav;
+    let prefix = key(KeyCode::Char('b'), KeyModifiers::CONTROL);
+    for (ch, expected) in [
+        ('T', Action::RenameTab),
+        ('X', Action::CloseTab),
+        ('D', Action::CloseWorkspace),
+    ] {
+        assert_eq!(router.handle_key(prefix), Action::PrefixChanged(true));
+        assert_eq!(router.handle_key(KeyCode::Char(ch).into()), expected);
+        assert_eq!(router.focus, FocusMode::Nav);
+    }
+    router.handle_key(prefix);
+    assert_eq!(router.handle_key(prefix), Action::PrefixChanged(false));
+    assert_eq!(
+        router.handle_key(KeyCode::Char('T').into()),
+        Action::OpenTasksOverlay
+    );
     assert_eq!(
         router.handle_key(KeyCode::Delete.into()),
         Action::CloseSelected
@@ -662,6 +678,14 @@ fn active_tab_shortcuts_distinguish_shifted_keys_from_pane_actions() {
         }
         assert_eq!(action, expected);
     }
+    assert_eq!(
+        parse_command(":ws rename").unwrap(),
+        PaletteCommand::RenameWorkspace
+    );
+    assert_eq!(
+        parse_command(":workspace rename App web").unwrap(),
+        parse_command(":rename ws App web").unwrap()
+    );
     assert_eq!(
         parse_command(":tab rename").unwrap(),
         PaletteCommand::RenameTab
@@ -737,6 +761,81 @@ fn tab_strip_follows_the_active_tab_and_reserves_clickable_controls() {
         screen.contains("rename w1:t24 build  Enter save"),
         "{screen}"
     );
+}
+
+#[test]
+fn sidebar_and_dialog_clicks_are_bound_to_the_visible_controls() {
+    use poimen_tui::layout::dialog;
+    let (mut state, _, _, _, t2, t3) = multi_workspace_state();
+    state.focus = FocusMode::Pty;
+    for ascii in [true, false] {
+        state.ascii_only = ascii;
+        let (metrics, _) = render_metrics(&state, 80, 24);
+        for id in [t2, t3] {
+            let rect = metrics
+                .regions
+                .iter()
+                .find(|r| r.action == HitAction::CloseTab(id) && r.rect.y > 1)
+                .unwrap()
+                .rect;
+            assert_eq!(
+                metrics.hit_test(rect.x - 1, rect.y),
+                Some(HitAction::SelectTab(id))
+            );
+            assert_eq!(
+                metrics.hit_test(rect.x + 1, rect.y),
+                Some(HitAction::CloseTab(id))
+            );
+        }
+        let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
+        terminal
+            .draw(|frame| {
+                let mut metrics = render_with_layout(frame, &state);
+                let panes = metrics.panes.clone();
+                dialog::rename(
+                    frame,
+                    &state,
+                    &mut metrics,
+                    "w1:t2",
+                    "Build",
+                    Some("Name taken"),
+                );
+                assert_eq!(panes, metrics.panes);
+                assert_eq!(metrics.regions.len(), 3);
+                for (region, action) in metrics.regions.iter().zip([
+                    HitAction::SaveRename,
+                    HitAction::CancelRename,
+                    HitAction::ClearRename,
+                ]) {
+                    assert_eq!(metrics.hit_test(region.rect.x, region.rect.y), Some(action));
+                    assert_eq!(
+                        metrics.hit_test(region.rect.right() - 1, region.rect.y),
+                        Some(action)
+                    );
+                }
+            })
+            .unwrap();
+        let screen = |t: &Terminal<TestBackend>| {
+            t.backend()
+                .buffer()
+                .content()
+                .iter()
+                .map(|c| c.symbol())
+                .collect::<String>()
+        };
+        assert!(screen(&terminal).contains("Rename tab w1:t2"));
+        assert!(screen(&terminal).contains("Name taken"));
+        terminal
+            .draw(|frame| {
+                let mut metrics = render_with_layout(frame, &state);
+                dialog::unavailable(frame, &state, &mut metrics);
+                assert_eq!(metrics.regions.len(), 1);
+                assert_eq!(metrics.regions[0].action, HitAction::CancelClose);
+            })
+            .unwrap();
+        assert!(screen(&terminal).contains("Restart it"));
+        assert!(!screen(&terminal).contains("[y Close]"));
+    }
 }
 
 #[test]
