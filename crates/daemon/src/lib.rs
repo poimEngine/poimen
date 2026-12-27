@@ -43,6 +43,11 @@ pub use store::partitions::{
     GroupLease, PartitionError, PartitionMessage, PublishOutcome, TopicRecord,
 };
 pub use store::peers::{Denied, PeerDenied, PeerGrant, valid_peer};
+pub use store::pr_feedback::{
+    DEFAULT_MAX_AUTO_SENDS, DEFAULT_POLL_INTERVAL_SECS, FeedbackKind, FeedbackStatus,
+    MAX_AUTO_SENDS_CAP, MAX_POLL_INTERVAL_SECS, MIN_POLL_INTERVAL_SECS, PrFeedbackItem,
+    PrFeedbackWatch, PrState,
+};
 pub use store::results::{
     AcceptRemoteResult, AckRemoteResult, AckResultReceipt, DEFAULT_OUTBOX_TTL_MS,
     PublishRemoteResult, PublishedResultReceipt, RESULT_KIND, RemoteMailboxMessage,

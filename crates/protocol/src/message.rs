@@ -314,6 +314,34 @@ pub enum RequestBody {
         #[serde(default, skip_serializing_if = "Option::is_none", with = "opt_tab_id")]
         tab: Option<TabId>,
     },
+    /// Watch a linked pull request's CI checks and review comments for a thread (P72 / #345).
+    /// Operator only: draft-only by default.
+    PrFeedbackWatch {
+        thread_uid: String,
+        pr_url: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        poll_interval_secs: Option<u64>,
+    },
+    /// Inspect PR feedback watch status, data age, and prepared drafts for a thread.
+    PrFeedbackStatus {
+        thread_uid: String,
+    },
+    /// Explicitly authorize or disable auto-send on one thread with a strict repetition limit.
+    PrFeedbackSetAutoSend {
+        thread_uid: String,
+        enabled: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        max_auto_sends: Option<u32>,
+    },
+    /// Poll the linked pull request via `gh` (respecting rate limits and stopping when closed).
+    PrFeedbackPoll {
+        thread_uid: String,
+    },
+    /// Explicitly send one prepared untrusted-data draft to the thread queue.
+    PrFeedbackSendDraft {
+        thread_uid: String,
+        dedup_key: String,
+    },
     /// Send a structured message from one agent pane to another pane (or broadcast to workspace when `to` is `None`).
     SendMessage {
         #[serde(with = "workspace_id")]
@@ -609,6 +637,18 @@ pub enum ResponseBody {
         output_tail: String,
         worktree_removed: bool,
     },
+    PrFeedbackStatus {
+        watch: PrFeedbackWatchInfo,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        data_age_ms: Option<u64>,
+        poll_decision: String,
+        items: Vec<PrFeedbackItemInfo>,
+    },
+    PrFeedbackDraftSent {
+        thread_uid: String,
+        dedup_key: String,
+        message_uid: String,
+    },
     Error {
         code: ErrorCode,
         message: String,
@@ -654,6 +694,36 @@ pub struct WorktreeScriptInfo {
     pub approval_stale: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PrFeedbackWatchInfo {
+    pub thread_uid: String,
+    pub pr_url: String,
+    pub pr_state: String,
+    pub auto_send: bool,
+    pub max_auto_sends: u32,
+    pub auto_sends_used: u32,
+    pub poll_interval_secs: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_polled_at_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rate_limit_remaining: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rate_limit_reset_at_ms: Option<u64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PrFeedbackItemInfo {
+    pub dedup_key: String,
+    pub kind: String,
+    pub source_author: String,
+    pub title: String,
+    pub status: String,
+    pub observed_at_ms: u64,
+    pub draft_message: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delivered_message_uid: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

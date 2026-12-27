@@ -11,6 +11,7 @@ mod delegation;
 mod page;
 mod patterns;
 mod plugins;
+mod pr_feedback;
 mod pressure;
 use page::Page;
 use poimen_protocol::PageCursor;
@@ -528,6 +529,11 @@ fn handle_client(shared: Arc<Shared>, mut conn: UnixStream, client_id: ClientId)
             | RequestBody::WorktreeScriptApprove { .. }
             | RequestBody::WorktreeScriptRevoke { .. }
             | RequestBody::WorktreeScriptRun { .. }) => worktrees::handle(&shared, &conn, request),
+            request @ (RequestBody::PrFeedbackWatch { .. }
+            | RequestBody::PrFeedbackStatus { .. }
+            | RequestBody::PrFeedbackSetAutoSend { .. }
+            | RequestBody::PrFeedbackPoll { .. }
+            | RequestBody::PrFeedbackSendDraft { .. }) => pr_feedback::handle(&shared, request),
             request @ (RequestBody::MeshCreate { .. }
             | RequestBody::MeshInvite { .. }
             | RequestBody::MeshJoin { .. }
@@ -2252,6 +2258,11 @@ fn allowed_for_pane(
         | RequestBody::WorktreeScriptApprove { .. }
         | RequestBody::WorktreeScriptRevoke { .. }
         | RequestBody::WorktreeScriptRun { .. }
+        | RequestBody::PrFeedbackWatch { .. }
+        | RequestBody::PrFeedbackStatus { .. }
+        | RequestBody::PrFeedbackSetAutoSend { .. }
+        | RequestBody::PrFeedbackPoll { .. }
+        | RequestBody::PrFeedbackSendDraft { .. }
         | RequestBody::SetLabel { .. }
         | RequestBody::CreateWorkspace => false,
         // Handshake and authenticated coordination have separate checks.
@@ -2375,6 +2386,20 @@ mod tests {
                 kind: "setup".into(),
                 workspace: None,
                 tab: None,
+            },
+            RequestBody::PrFeedbackWatch {
+                thread_uid: "01900000-0000-7000-8000-000000000001".into(),
+                pr_url: "https://github.com/poimEngine/poimen/pull/1".into(),
+                poll_interval_secs: None,
+            },
+            RequestBody::PrFeedbackSetAutoSend {
+                thread_uid: "01900000-0000-7000-8000-000000000001".into(),
+                enabled: true,
+                max_auto_sends: Some(3),
+            },
+            RequestBody::PrFeedbackSendDraft {
+                thread_uid: "01900000-0000-7000-8000-000000000001".into(),
+                dedup_key: "check:abc:ci:failure".into(),
             },
         ] {
             assert!(

@@ -15,6 +15,8 @@ fn usage() -> CliError {
        poimen pr create [--title TEXT] [--description-file FILE|-] [--draft] [--remote NAME] [--base BRANCH] [--accept RECEIPT]
        poimen pr propose --title TEXT [--description-file FILE|-]
        poimen pr link [URL | --remove URL] [--json]
+       poimen pr watch <THREAD_UID> <PR_URL> [--poll-secs N] [--json]
+       poimen pr feedback <THREAD_UID> [--poll] [--send KEY] [--auto-send on|off] [--max-auto N] [--json]
 Every command accepts --workspace W (default: this panel's, or w1)"
             .into(),
     }
@@ -341,7 +343,209 @@ pub(crate) fn run(runtime: &Path, args: &[String]) -> Result<(), CliError> {
                 links.iter().for_each(|link| println!("{}", link.url));
             }
         }
+        "watch" => run_pr_watch(runtime, rest)?,
+        "feedback" => run_pr_feedback(runtime, rest)?,
         _ => return Err(usage()),
     }
     Ok(())
+}
+
+fn print_feedback_status(
+    watch: &poimen_protocol::PrFeedbackWatchInfo,
+    data_age_ms: Option<u64>,
+    poll_decision: &str,
+    items: &[poimen_protocol::PrFeedbackItemInfo],
+    as_json: bool,
+) -> Result<(), CliError> {
+    if as_json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&serde_json::json!({
+                "watch": watch,
+                "data_age_ms": data_age_ms,
+                "poll_decision": poll_decision,
+                "items": items,
+            }))
+            .map_err(|e| failed(e.to_string()))?
+        );
+        return Ok(());
+    }
+    let age = data_age_ms
+        .map(|ms| format!("{}s", ms / 1000))
+        .unwrap_or_else(|| "never".into());
+    println!(
+        "thread={} pr={} state={} age={} poll={} auto_send={} ({}/{})",
+        watch.thread_uid,
+        watch.pr_url,
+        watch.pr_state,
+        age,
+        poll_decision,
+        watch.auto_send,
+        watch.auto_sends_used,
+        watch.max_auto_sends
+    );
+    for item in items {
+        println!(
+            "  [{}] {} ({}) key={} — {}",
+            item.status, item.kind, item.source_author, item.dedup_key, item.title
+        );
+    }
+    Ok(())
+}
+
+fn run_pr_watch(runtime: &Path, args: &[String]) -> Result<(), CliError> {
+    let thread_uid = args.first().ok_or_else(usage)?.clone();
+    let pr_url = args.get(1).ok_or_else(usage)?.clone();
+    let mut poll_secs: Option<u64> = None;
+    let mut as_json = false;
+    let mut i = 2;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--poll-secs" => {
+                i += 1;
+                poll_secs = Some(args.get(i).and_then(|v| v.parse().ok()).ok_or_else(usage)?);
+            }
+            "--json" => as_json = true,
+            _ => return Err(usage()),
+        }
+        i += 1;
+    }
+    let mut client = crate::client::DaemonClient::connect(runtime).map_err(failed)?;
+    match client
+        .call(poimen_protocol::RequestBody::PrFeedbackWatch {
+            thread_uid,
+            pr_url,
+            poll_interval_secs: poll_secs,
+        })
+        .map_err(failed)?
+    {
+        poimen_protocol::ResponseBody::PrFeedbackStatus {
+            watch,
+            data_age_ms,
+            poll_decision,
+            items,
+        } => print_feedback_status(&watch, data_age_ms, &poll_decision, &items, as_json),
+        poimen_protocol::ResponseBody::Error { code, message } => {
+            Err(failed(format!("{code:?}: {message}")))
+        }
+        other => Err(failed(format!("unexpected answer: {other:?}"))),
+    }
+}
+
+fn run_pr_feedback(runtime: &Path, args: &[String]) -> Result<(), CliError> {
+    let thread_uid = args.first().ok_or_else(usage)?.clone();
+    let mut do_poll = false;
+    let mut send_key: Option<String> = None;
+    let mut auto_send: Option<bool> = None;
+    let mut max_auto: Option<u32> = None;
+    let mut as_json = false;
+    let mut i = 1;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--poll" => do_poll = true,
+            "--send" => {
+                i += 1;
+                send_key = Some(args.get(i).ok_or_else(usage)?.clone());
+            }
+            "--auto-send" => {
+                i += 1;
+                auto_send = match args.get(i).map(String::as_str) {
+                    Some("on" | "true") => Some(true),
+                    Some("off" | "false") => Some(false),
+                    _ => return Err(usage()),
+                };
+            }
+            "--max-auto" => {
+                i += 1;
+                max_auto = Some(args.get(i).and_then(|v| v.parse().ok()).ok_or_else(usage)?);
+            }
+            "--json" => as_json = true,
+            _ => return Err(usage()),
+        }
+        i += 1;
+    }
+    let mut client = crate::client::DaemonClient::connect(runtime).map_err(failed)?;
+    if let Some(enabled) = auto_send {
+        match client
+            .call(poimen_protocol::RequestBody::PrFeedbackSetAutoSend {
+                thread_uid: thread_uid.clone(),
+                enabled,
+                max_auto_sends: max_auto,
+            })
+            .map_err(failed)?
+        {
+            poimen_protocol::ResponseBody::PrFeedbackStatus {
+                watch,
+                data_age_ms,
+                poll_decision,
+                items,
+            } => {
+                if !do_poll && send_key.is_none() {
+                    return print_feedback_status(
+                        &watch,
+                        data_age_ms,
+                        &poll_decision,
+                        &items,
+                        as_json,
+                    );
+                }
+            }
+            poimen_protocol::ResponseBody::Error { code, message } => {
+                return Err(failed(format!("{code:?}: {message}")));
+            }
+            other => return Err(failed(format!("unexpected answer: {other:?}"))),
+        }
+    }
+    if let Some(dedup_key) = send_key {
+        match client
+            .call(poimen_protocol::RequestBody::PrFeedbackSendDraft {
+                thread_uid: thread_uid.clone(),
+                dedup_key,
+            })
+            .map_err(failed)?
+        {
+            poimen_protocol::ResponseBody::PrFeedbackDraftSent {
+                thread_uid,
+                dedup_key,
+                message_uid,
+            } => {
+                if as_json {
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&serde_json::json!({
+                            "thread_uid": thread_uid,
+                            "dedup_key": dedup_key,
+                            "message_uid": message_uid,
+                            "status": "sent",
+                        }))
+                        .map_err(|e| failed(e.to_string()))?
+                    );
+                } else {
+                    println!("sent draft {dedup_key} to thread {thread_uid} as {message_uid}");
+                }
+                return Ok(());
+            }
+            poimen_protocol::ResponseBody::Error { code, message } => {
+                return Err(failed(format!("{code:?}: {message}")));
+            }
+            other => return Err(failed(format!("unexpected answer: {other:?}"))),
+        }
+    }
+    let req = if do_poll {
+        poimen_protocol::RequestBody::PrFeedbackPoll { thread_uid }
+    } else {
+        poimen_protocol::RequestBody::PrFeedbackStatus { thread_uid }
+    };
+    match client.call(req).map_err(failed)? {
+        poimen_protocol::ResponseBody::PrFeedbackStatus {
+            watch,
+            data_age_ms,
+            poll_decision,
+            items,
+        } => print_feedback_status(&watch, data_age_ms, &poll_decision, &items, as_json),
+        poimen_protocol::ResponseBody::Error { code, message } => {
+            Err(failed(format!("{code:?}: {message}")))
+        }
+        other => Err(failed(format!("unexpected answer: {other:?}"))),
+    }
 }

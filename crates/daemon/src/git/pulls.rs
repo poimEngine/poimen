@@ -158,6 +158,294 @@ fn suggested(title: &str, description: &str) -> (String, String) {
     )
 }
 
+/// Parsed headers and JSON body from `gh api -i`.
+pub(crate) struct GhHttpReply {
+    pub status: u16,
+    pub etag: Option<String>,
+    pub rate_limit_remaining: Option<u32>,
+    pub rate_limit_reset_at_ms: Option<u64>,
+    pub body: serde_json::Value,
+}
+
+/// Parse status, rate-limit headers (`X-RateLimit-Remaining`, `X-RateLimit-Reset`, `Retry-After`),
+/// `ETag`, and JSON body from `gh api -i` output.
+pub(crate) fn parse_gh_http_reply(out: &[u8], now_ms: u64) -> Option<GhHttpReply> {
+    let end = out.windows(4).position(|w| w == b"\r\n\r\n")?;
+    let head = std::str::from_utf8(&out[..end]).ok()?;
+    let mut lines = head.lines();
+    let first = lines.next()?;
+    let status: u16 = first
+        .strip_prefix("HTTP/")?
+        .split(' ')
+        .nth(1)?
+        .parse()
+        .ok()?;
+    let mut etag = None;
+    let mut rate_limit_remaining = None;
+    let mut rate_limit_reset_at_ms = None;
+    for line in lines {
+        let Some((name, value)) = line.split_once(':') else {
+            continue;
+        };
+        let key = name.trim().to_ascii_lowercase();
+        let val = value.trim();
+        match key.as_str() {
+            "etag" if !val.is_empty() => etag = Some(val.to_owned()),
+            "x-ratelimit-remaining" => {
+                if let Ok(n) = val.parse::<u32>() {
+                    rate_limit_remaining = Some(n);
+                }
+            }
+            "x-ratelimit-reset" => {
+                if let Ok(secs) = val.parse::<u64>() {
+                    rate_limit_reset_at_ms = Some(secs.saturating_mul(1000));
+                }
+            }
+            "retry-after" => {
+                if let Ok(secs) = val.parse::<u64>() {
+                    rate_limit_reset_at_ms = Some(now_ms.saturating_add(secs.saturating_mul(1000)));
+                    rate_limit_remaining = Some(0);
+                }
+            }
+            _ => {}
+        }
+    }
+    let body = serde_json::from_slice(&out[end + 4..]).unwrap_or_default();
+    Some(GhHttpReply {
+        status,
+        etag,
+        rate_limit_remaining,
+        rate_limit_reset_at_ms,
+        body,
+    })
+}
+
+fn gh_api_get(
+    host: &str,
+    endpoint: &str,
+    etag: Option<&str>,
+    now_ms: u64,
+) -> Result<GhHttpReply, String> {
+    let mut cmd = std::process::Command::new("gh");
+    cmd.args(["api", "-i", "--hostname", host, endpoint]);
+    if let Some(tag) = etag {
+        cmd.args(["-H", &format!("If-None-Match: {tag}")]);
+    }
+    let out = cmd
+        .output()
+        .map_err(|e| format!("failed to run gh api: {e}"))?;
+    let parsed = parse_gh_http_reply(&out.stdout, now_ms).ok_or_else(|| {
+        format!(
+            "unexpected gh api response (exit={}): {}",
+            out.status,
+            String::from_utf8_lossy(&out.stderr).trim()
+        )
+    })?;
+    Ok(parsed)
+}
+
+/// Poll PR state, failing CI check-runs, review comments, and PR comments via the user's `gh` CLI
+/// (no token ever passes through the daemon).
+pub(crate) fn fetch_pr_feedback_via_gh(
+    pr_url: &str,
+    etag: Option<&str>,
+    now_ms: u64,
+) -> Result<crate::controllers::pr_feedback::PrPollSnapshot, String> {
+    use crate::controllers::pr_feedback::{
+        ExternalFeedbackEvent, PrPollSnapshot, ci_failure_dedup_key, comment_dedup_key,
+    };
+    use crate::store::pr_feedback::{FeedbackKind, PrState};
+
+    let parsed_link = link(pr_url)
+        .filter(|l| l.kind == RepoLinkKind::PullRequest)
+        .ok_or_else(|| format!("invalid pull request URL: {pr_url:?}"))?;
+
+    let pr_endpoint = format!(
+        "repos/{}/pulls/{}",
+        parsed_link.repository, parsed_link.number
+    );
+    let pr_reply = gh_api_get(&parsed_link.host, &pr_endpoint, etag, now_ms)?;
+    if pr_reply.status == 304 {
+        return Ok(PrPollSnapshot {
+            pr_state: PrState::Open,
+            fetched_at_ms: now_ms,
+            rate_limit_remaining: pr_reply.rate_limit_remaining,
+            rate_limit_reset_at_ms: pr_reply.rate_limit_reset_at_ms,
+            etag: pr_reply.etag.or_else(|| etag.map(str::to_owned)),
+            events: Vec::new(),
+        });
+    }
+    if pr_reply.status == 429
+        || (pr_reply.status == 403 && pr_reply.rate_limit_remaining == Some(0))
+    {
+        return Ok(PrPollSnapshot {
+            pr_state: PrState::Open,
+            fetched_at_ms: now_ms,
+            rate_limit_remaining: Some(0),
+            rate_limit_reset_at_ms: pr_reply
+                .rate_limit_reset_at_ms
+                .or_else(|| Some(now_ms.saturating_add(60_000))),
+            etag: pr_reply.etag,
+            events: Vec::new(),
+        });
+    }
+    if !(200..300).contains(&pr_reply.status) {
+        return Err(format!(
+            "GitHub API returned HTTP {} for {}",
+            pr_reply.status, pr_endpoint
+        ));
+    }
+
+    let merged = pr_reply
+        .body
+        .get("merged")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    let pr_state = if merged {
+        PrState::Merged
+    } else if pr_reply
+        .body
+        .get("state")
+        .and_then(|v| v.as_str())
+        .is_some_and(|s| s.eq_ignore_ascii_case("closed"))
+    {
+        PrState::Closed
+    } else {
+        PrState::Open
+    };
+
+    let mut events = Vec::new();
+    let mut rl_rem = pr_reply.rate_limit_remaining;
+    let mut rl_reset = pr_reply.rate_limit_reset_at_ms;
+
+    if pr_state == PrState::Open {
+        if let Some(head_sha) = pr_reply
+            .body
+            .get("head")
+            .and_then(|h| h.get("sha"))
+            .and_then(|v| v.as_str())
+        {
+            let checks_ep = format!(
+                "repos/{}/commits/{head_sha}/check-runs?per_page=50",
+                parsed_link.repository
+            );
+            if let Ok(chk) = gh_api_get(&parsed_link.host, &checks_ep, None, now_ms) {
+                rl_rem = chk.rate_limit_remaining.or(rl_rem);
+                rl_reset = chk.rate_limit_reset_at_ms.or(rl_reset);
+                if (200..300).contains(&chk.status)
+                    && let Some(runs) = chk.body.get("check_runs").and_then(|v| v.as_array())
+                {
+                    for run in runs {
+                        let conclusion =
+                            run.get("conclusion").and_then(|v| v.as_str()).unwrap_or("");
+                        if matches!(
+                            conclusion,
+                            "failure" | "timed_out" | "action_required" | "startup_failure"
+                        ) {
+                            let name = run
+                                .get("name")
+                                .and_then(|v| v.as_str())
+                                .unwrap_or("unnamed-check");
+                            let summary = run
+                                .get("output")
+                                .and_then(|o| o.get("summary"))
+                                .and_then(|v| v.as_str())
+                                .or_else(|| {
+                                    run.get("output")
+                                        .and_then(|o| o.get("title"))
+                                        .and_then(|v| v.as_str())
+                                })
+                                .unwrap_or("");
+                            let url = run.get("html_url").and_then(|v| v.as_str()).unwrap_or("");
+                            let body = if summary.is_empty() {
+                                format!("Check `{name}` concluded with `{conclusion}`.\n{url}")
+                            } else {
+                                format!(
+                                    "Check `{name}` concluded with `{conclusion}`.\n{summary}\n{url}"
+                                )
+                            };
+                            events.push(ExternalFeedbackEvent {
+                                dedup_key: ci_failure_dedup_key(head_sha, name, conclusion),
+                                kind: FeedbackKind::CiFailure,
+                                source_author: "github-actions".into(),
+                                title: format!("CI failure: {name} ({conclusion})"),
+                                body,
+                                observed_at_ms: now_ms,
+                            });
+                        }
+                    }
+                }
+            }
+        }
+
+        for (ep, kind) in [
+            (
+                format!(
+                    "repos/{}/pulls/{}/comments?per_page=50",
+                    parsed_link.repository, parsed_link.number
+                ),
+                FeedbackKind::ReviewComment,
+            ),
+            (
+                format!(
+                    "repos/{}/issues/{}/comments?per_page=50",
+                    parsed_link.repository, parsed_link.number
+                ),
+                FeedbackKind::IssueComment,
+            ),
+        ] {
+            if rl_rem == Some(0) {
+                break;
+            }
+            if let Ok(rep) = gh_api_get(&parsed_link.host, &ep, None, now_ms) {
+                rl_rem = rep.rate_limit_remaining.or(rl_rem);
+                rl_reset = rep.rate_limit_reset_at_ms.or(rl_reset);
+                if (200..300).contains(&rep.status)
+                    && let Some(items) = rep.body.as_array()
+                {
+                    for item in items {
+                        let Some(id) = item.get("id").and_then(|v| v.as_u64()) else {
+                            continue;
+                        };
+                        let updated_at = item
+                            .get("updated_at")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("");
+                        let author = item
+                            .get("user")
+                            .and_then(|u| u.get("login"))
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("unknown");
+                        let body = item.get("body").and_then(|v| v.as_str()).unwrap_or("");
+                        let path = item.get("path").and_then(|v| v.as_str());
+                        let title = match path {
+                            Some(p) => format!("Review comment on {p} by @{author}"),
+                            None => format!("PR comment by @{author}"),
+                        };
+                        events.push(ExternalFeedbackEvent {
+                            dedup_key: comment_dedup_key(kind, id, updated_at),
+                            kind,
+                            source_author: author.into(),
+                            title,
+                            body: body.into(),
+                            observed_at_ms: now_ms,
+                        });
+                    }
+                }
+            }
+        }
+    }
+
+    Ok(PrPollSnapshot {
+        pr_state,
+        fetched_at_ms: now_ms,
+        rate_limit_remaining: rl_rem,
+        rate_limit_reset_at_ms: rl_reset,
+        etag: pr_reply.etag,
+        events,
+    })
+}
+
 /// The status and the body of what `gh api -i` printed.
 fn answer(out: &[u8]) -> Option<(u16, serde_json::Value)> {
     let end = out.windows(4).position(|w| w == b"\r\n\r\n")?;
@@ -735,5 +1023,26 @@ mod tests {
             "https://me:ghp_x@github.com/o/r",
         );
         assert_eq!(said, "pushing to https://github.com/o/r");
+    }
+
+    #[test]
+    fn gh_http_reply_parses_rate_limit_etag_and_retry_after() {
+        let raw = b"HTTP/2.0 200 OK\r\n\
+            ETag: \"abc123\"\r\n\
+            X-RateLimit-Remaining: 42\r\n\
+            X-RateLimit-Reset: 1700000000\r\n\
+            \r\n\
+            {\"state\":\"open\"}";
+        let rep = parse_gh_http_reply(raw, 1_000).unwrap();
+        assert_eq!(rep.status, 200);
+        assert_eq!(rep.etag.as_deref(), Some("\"abc123\""));
+        assert_eq!(rep.rate_limit_remaining, Some(42));
+        assert_eq!(rep.rate_limit_reset_at_ms, Some(1_700_000_000_000));
+
+        let throttled = b"HTTP/1.1 429 Too Many Requests\r\nRetry-After: 90\r\n\r\n{}";
+        let rep2 = parse_gh_http_reply(throttled, 5_000).unwrap();
+        assert_eq!(rep2.status, 429);
+        assert_eq!(rep2.rate_limit_remaining, Some(0));
+        assert_eq!(rep2.rate_limit_reset_at_ms, Some(95_000));
     }
 }

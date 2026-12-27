@@ -23,7 +23,7 @@ mod jobs;
 mod pulls;
 mod writes;
 pub(crate) use files::{Content, Found, Listing};
-pub(crate) use pulls::{Asked, Branch, Publish, Suggestion, link, text};
+pub(crate) use pulls::{Asked, Branch, Publish, Suggestion, fetch_pr_feedback_via_gh, link, text};
 pub(crate) use writes::{Changed, Commit};
 
 const BINARY_BYTES: usize = 4096;
