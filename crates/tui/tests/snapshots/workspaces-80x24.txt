@@ -2,12 +2,12 @@
  [w1]  1:build:lead* ×  2:t2:worker-1! ×               [Rename tab] [+Tab] [+WS]
 ╭ Workspaces ────────╮╭ s1 @lead [w1:p1] (pid 1001) ────────────────────────[×]╮
 │▾ api w1 !       [×]││lead running...                                         │
-│  ▾ build t1 (1)*   ││                                                        │
+│  ▾ build t1 (1)*[×]││                                                        │
 │   >● lead (s1)     ││                                                        │
-│  ▾ t2 (1)          ││                                                        │
+│  ▾ t2 (1)       [×]││                                                        │
 │    ! worker-1 (s2) ││                                                        │
 │▾ w2 (1t/1p)     [×]││                                                        │
-│  ▾ t3 (1)          ││                                                        │
+│  ▾ t3 (1)       [×]││                                                        │
 │    ○ reviewer (s3) ││                                                        │
 │                    ││                                                        │
 │                    ││                                                        │

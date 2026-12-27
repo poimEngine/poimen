@@ -13,6 +13,7 @@ pub enum PaletteCommand {
     NewWorkspace,
     NewTab,
     RenameTab,
+    RenameWorkspace,
     CloseTab,
     CloseWorkspace,
     NextTab,
@@ -103,8 +104,13 @@ pub fn parse_command(raw: &str) -> Result<PaletteCommand, String> {
         "ws" | "workspace" => match parts.get(1).copied() {
             Some("new" | "n" | "create") | None => Ok(PaletteCommand::NewWorkspace),
             Some("close") if parts.len() == 2 => Ok(PaletteCommand::CloseWorkspace),
+            Some("rename") if parts.len() == 2 => Ok(PaletteCommand::RenameWorkspace),
+            Some("rename") => Ok(PaletteCommand::Rename {
+                level: RenameLevel::Workspace,
+                name: Some(parts[2..].join(" ")),
+            }),
             Some(other) => Err(format!(
-                "unknown workspace command {other:?} (try :ws new|close)"
+                "unknown workspace command {other:?} (try :ws new|rename|close)"
             )),
         },
         "rename" | "rn" => {

@@ -2,6 +2,7 @@
 //! and VT screen rendering driven by `poimen-config`.
 
 pub mod close;
+pub mod dialog;
 use crate::activity::AgentActivity;
 use crate::focus::FocusMode;
 use crate::git_changes::{WorktreeChangesGroup, flatten_change_items};
@@ -234,7 +235,8 @@ const HELP_ROWS: &[&str] = &[
     "  Ctrl-b l / Space a l Toggle Read-Only lock [RO] (:ro / :intervene)",
     "  Prefix Shift-T rename tab | Shift-X close tab | Shift-D close workspace",
     "  Del on workspace or tab: review close | y confirm | Enter or Esc cancel",
-    "  :tab rename [name] | :tab close | :ws close (active workspace)",
+    "  :tab rename [name] | :ws rename [name] | :tab close | :ws close",
+    "  Right-click a workspace or tab name to rename it",
     "NAV Modals & LazyVim <Space> Leader:",
     "  R Roles | S Skills | G Git Diff | T Tasks | M Hosts (WG) | P Patterns | ? Help",
     "  F2 / Space r r Rename selected item | Ctrl-u clear | Enter save | Esc cancel",
@@ -466,6 +468,9 @@ pub enum HitAction {
     RenameTab,
     RenameSelected,
     CloseSelected,
+    SaveRename,
+    ClearRename,
+    CancelRename,
     ConfirmClose,
     CancelClose,
     FocusAgent(SessionId),
@@ -1010,7 +1015,7 @@ fn render_tab_bar(
         cursor_x = cursor_x.saturating_add(w);
 
         regions.push(HitRegion {
-            rect: Rect::new(cursor_x, area.y, 1, 1),
+            rect: Rect::new(cursor_x, area.y, 2, 1),
             action: HitAction::CloseTab(item.id),
         });
         spans.push(Span::styled(close_glyph, close_style));
@@ -1242,7 +1247,7 @@ fn render_workspace_tree_panel(
             };
             let close = match row {
                 TreeRow::Workspace { id, .. } => Some(HitAction::CloseWorkspace(*id)),
-                TreeRow::Tab { id, .. } if is_sel => Some(HitAction::CloseTab(*id)),
+                TreeRow::Tab { id, .. } => Some(HitAction::CloseTab(*id)),
                 _ => None,
             }
             .filter(|_| inner.width >= 10);
@@ -1765,7 +1770,7 @@ fn render_footer(
 
     let km = &state.keymap;
     let pfx = fmt_prefix(&km.prefix);
-    let lead = if state.focus == FocusMode::Nav {
+    let lead = if state.focus == FocusMode::Nav && !state.prefix_armed {
         " NAV: ".to_string()
     } else {
         format!(" {pfx}: ")
@@ -1831,7 +1836,11 @@ fn render_footer(
             (format!("[{} Detach]", km.detach), HitAction::QuitDetach),
         ];
     }
-    if state.has_topology() && state.focus == FocusMode::Nav && state.sidebar_open {
+    if !state.prefix_armed
+        && state.has_topology()
+        && state.focus == FocusMode::Nav
+        && state.sidebar_open
+    {
         buttons.clear();
         let rows = state.tree_rows();
         let row = rows.get(state.tree_selected);

@@ -47,39 +47,10 @@ impl ClosePrompt {
     }
 
     pub fn render(&self, frame: &mut Frame<'_>, state: &ViewState, metrics: &mut LayoutMetrics) {
-        let area = frame.area();
-        frame
-            .buffer_mut()
-            .set_style(area, Style::default().add_modifier(Modifier::DIM));
-        metrics.regions.clear();
-        metrics.sidebar_rect = None;
-        metrics.agents_rect = None;
-        let w = area.width.min(56);
-        let h = area.height.min(7);
-        let rect = Rect::new(
-            area.x + (area.width - w) / 2,
-            area.y + (area.height - h) / 2,
-            w,
-            h,
-        );
         let title = match self.target.tab {
             Some(tab) => format!(" Close tab {tab}? "),
             None => format!(" Close workspace {}? ", self.target.workspace),
         };
-        let warning = if state.effective_ascii() {
-            Style::default().add_modifier(Modifier::BOLD)
-        } else {
-            Style::default()
-                .fg(resolve_palette(&state.theme).accent_prefix)
-                .add_modifier(Modifier::BOLD)
-        };
-        let block = Block::default()
-            .borders(Borders::ALL)
-            .border_set(active_border_set(state))
-            .border_style(warning)
-            .title(title);
-        let inner = block.inner(rect);
-        frame.render_widget(Clear, rect);
         let count = self.sessions.len();
         let tabs = self.tabs.len();
         let impact = match (count, tabs) {
@@ -98,27 +69,16 @@ impl ClosePrompt {
             Line::from(format!(" {impact}")),
             Line::from(" Files and worktrees will be kept."),
         ];
-        frame.render_widget(Paragraph::new(lines).block(block), rect);
-        if inner.height < 4 {
-            return;
-        }
-        let mut x = inner.x + 1;
-        for (text, action, style) in [
-            (
-                "[Esc Cancel]",
-                HitAction::CancelClose,
-                Style::default().add_modifier(Modifier::REVERSED),
-            ),
-            ("[y Close]", HitAction::ConfirmClose, warning),
-        ] {
-            let width = text.len() as u16;
-            if x + width > inner.right() {
-                break;
-            }
-            let rect = Rect::new(x, inner.bottom() - 1, width, 1);
-            frame.render_widget(Paragraph::new(text).style(style), rect);
-            metrics.regions.push(HitRegion { rect, action });
-            x += width + 2;
-        }
+        dialog::render(
+            frame,
+            state,
+            metrics,
+            &title,
+            lines,
+            &[
+                ("[Enter/Esc Cancel]", HitAction::CancelClose),
+                ("[y Close]", HitAction::ConfirmClose),
+            ],
+        );
     }
 }

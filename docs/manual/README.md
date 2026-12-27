@@ -98,11 +98,15 @@ Cuando hay sesiones con topología (`w1`/`w2`, `t1`/`t2`), la TUI muestra:
 
 ### Renombrar y cerrar desde la terminal
 
-Para renombrar la **pestaña activa**, pulsa `Ctrl-b` y después `Mayús+T`, o haz clic en `[Rename tab]`. El editor muestra el identificador y el nombre actual. Usa `Ctrl-u` para borrar el texto, `Enter` para guardar o `Esc` para cancelar. También puedes escribir `:tab rename Compilación` en la paleta.
+Para renombrar la **pestaña activa**, pulsa `Ctrl-b` y después `Mayús+T`, o haz clic en `[Rename tab]`. Para renombrar cualquier pestaña o workspace, haz clic derecho en su nombre. El diálogo muestra el identificador y el nombre actual. Puedes pegar texto y pulsar los botones del diálogo o usar `Ctrl-u` para vaciar el campo, `Enter` para guardar y `Esc` para cancelar. Si el daemon rechaza el nombre, puedes corregirlo en el mismo diálogo.
 
-Para cerrar un **workspace**, pulsa `[×]` en su fila del explorador. Para cerrar una **pestaña**, pulsa la `×` de la barra de pestañas. En modo ASCII verás `x`. Desde `NAV` puedes seleccionar la fila con las flechas y pulsar `Supr`, incluso si está vacía.
+En la paleta, `:ws rename` y `:tab rename` abren el editor del workspace o de la pestaña activa. También puedes indicar el nombre directamente, por ejemplo `:ws rename Proyecto` o `:tab rename Compilación`.
 
-Revisa el identificador y el número de sesiones antes de confirmar con `y`. `Esc`, `n` y `Enter` cancelan. El recuento incluye las sesiones ocultas por el filtro y las ramas plegadas. Guarda el trabajo antes de confirmar. El cierre detiene los procesos y conserva los archivos y los worktrees. Si una parada falla, el destino sigue en el explorador y las sesiones ya detenidas permanecen cerradas.
+Para cerrar un **workspace**, pulsa `[×]` en su fila del explorador. Para cerrar una **pestaña**, pulsa `[×]` en su fila o la `×` de la barra de pestañas. En modo ASCII verás `x`. Desde `NAV` puedes seleccionar la fila con las flechas y pulsar `Supr`, incluso si está vacía.
+
+Si ves `Close unavailable`, el daemon que está en ejecución no admite el cierre. Reinícialo con la versión actualizada de Poimen y vuelve a abrir la TUI.
+
+Revisa el identificador y el número de sesiones antes de confirmar con `y` o con el botón `[y Close]`. `Esc`, `n` y `Enter` cancelan. El recuento incluye las sesiones ocultas por el filtro y las ramas plegadas. Guarda el trabajo antes de confirmar. El cierre detiene los procesos y conserva los archivos y los worktrees. Si una parada falla, el destino sigue en el explorador y las sesiones ya detenidas permanecen cerradas.
 
 Cerrar la última pestaña conserva el workspace vacío. Selecciona su fila y pulsa `a` para crear otra pestaña. El botón `[×]` del borde de un **panel** detiene solo esa sesión de inmediato. Para salir y dejar todo en ejecución usa `Ctrl-b d`.
 
