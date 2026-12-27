@@ -27,8 +27,9 @@ pub use poimen_protocol::{
     StateInfo, TopologyEntry, WaitInfo, WaitStatusInfo,
 };
 pub use policy::{
-    AdmissionDecision, AdmissionRequest, CleanupCapability, CleanupReport, CommunityGovernor,
-    HostMemorySnapshot, ReclaimAction, ResourceGovernor, ResourceRole, SessionResourceSnapshot,
+    AdmissionDecision, AdmissionQueue, AdmissionRequest, CapacityRequest, CleanupCapability,
+    CleanupReport, CommunityGovernor, HostMemorySnapshot, ReclaimAction, ResourceGovernor,
+    ResourceRole, SessionResourceSnapshot,
 };
 pub mod validation;
 pub use validation::{
