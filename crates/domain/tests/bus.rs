@@ -73,3 +73,50 @@ fn payload_scope_and_request_id_invariants_are_enforced() {
     assert!(validate_request_id("").is_err());
     assert!(validate_request_id("has space").is_err());
 }
+
+#[test]
+fn partition_routing_and_fenced_lease_acks_are_deterministic() {
+    use poimen_domain::bus::{
+        PartitionAckRejection, PartitionLeaseState, partition_for_key, route_partition,
+        validate_partition_ack, validate_topic_slug,
+    };
+
+    assert!(validate_topic_slug("build-jobs.v1").is_ok());
+    assert!(validate_topic_slug("").is_err());
+    assert!(validate_topic_slug("bad space").is_err());
+
+    let p = partition_for_key("subtask-alpha", 8).unwrap();
+    assert_eq!(route_partition(Some("subtask-alpha"), 8, 0), Some(p));
+    assert_eq!(route_partition(Some("subtask-alpha"), 8, 99), Some(p));
+    assert_eq!(route_partition(None, 4, 0), Some(0));
+    assert_eq!(route_partition(None, 4, 1), Some(1));
+    assert_eq!(route_partition(None, 4, 5), Some(1));
+    assert_eq!(route_partition(None, 0, 0), None);
+
+    let lease = PartitionLeaseState {
+        consumer: "worker-2".into(),
+        lease_generation: 2,
+        committed_offset: 3,
+    };
+    assert_eq!(
+        validate_partition_ack(&lease, "worker-1", 1, 4, 5),
+        Err(PartitionAckRejection::StaleGeneration {
+            expected: 2,
+            got: 1
+        })
+    );
+    assert_eq!(
+        validate_partition_ack(&lease, "worker-1", 2, 4, 5),
+        Err(PartitionAckRejection::WrongConsumer {
+            expected: "worker-2".into(),
+            got: "worker-1".into()
+        })
+    );
+    assert_eq!(
+        validate_partition_ack(&lease, "worker-2", 2, 6, 5),
+        Err(PartitionAckRejection::OffsetBeyondHead { latest: 5, got: 6 })
+    );
+    // Monotonic & idempotent ack: acking offset 2 keeps committed_offset = 3; acking 5 advances to 5.
+    assert_eq!(validate_partition_ack(&lease, "worker-2", 2, 2, 5), Ok(3));
+    assert_eq!(validate_partition_ack(&lease, "worker-2", 2, 5, 5), Ok(5));
+}

@@ -38,6 +38,7 @@ pub use effects::{Receipt, ResourceCommand};
 mod journal;
 pub(crate) mod ledger;
 mod lifecycle;
+pub(crate) mod partitions;
 pub(crate) mod patterns;
 pub mod peers;
 pub(crate) mod plugins;
@@ -213,6 +214,7 @@ impl Store {
         conn.execute_batch(assignments::SCHEMA).map_err(db_err)?;
         conn.execute_batch(results::SCHEMA).map_err(db_err)?;
         conn.execute_batch(ledger::SCHEMA).map_err(db_err)?;
+        conn.execute_batch(partitions::SCHEMA).map_err(db_err)?;
         conn.execute_batch(pulls::SCHEMA).map_err(db_err)?;
         conn.execute_batch(plugins::SCHEMA).map_err(db_err)?;
         conn.execute_batch(schedules::SCHEMA).map_err(db_err)?;

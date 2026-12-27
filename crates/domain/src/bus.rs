@@ -287,6 +287,111 @@ struct TimingRow {
     value: f64,
 }
 
+/// Maximum number of partitions allowed per shared-work topic (A18 / P24a).
+pub const MAX_TOPIC_PARTITIONS: u32 = 64;
+
+/// Maximum ASCII byte length of a topic, group, owner, or consumer identifier.
+pub const MAX_TOPIC_SLUG_LEN: usize = 64;
+
+/// Validate a topic, group, owner, or consumer identifier (1..=64 ASCII `[A-Za-z0-9._:-]`).
+pub fn validate_topic_slug(name: &str) -> Result<(), ParseBusIdError> {
+    if name.is_empty() || name.len() > MAX_TOPIC_SLUG_LEN {
+        return Err(ParseBusIdError(name.to_owned()));
+    }
+    if !name
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b':'))
+    {
+        return Err(ParseBusIdError(name.to_owned()));
+    }
+    Ok(())
+}
+
+/// Deterministic 64-bit FNV-1a hash used for cross-platform stable partition routing.
+fn fnv1a_64(bytes: &[u8]) -> u64 {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for &b in bytes {
+        hash ^= u64::from(b);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    hash
+}
+
+/// Deterministic partition index `0..partition_count` for a non-empty `subtask_key`.
+/// Messages sharing the same `subtask_key` always land in the same partition in local order (A18).
+pub fn partition_for_key(subtask_key: &str, partition_count: u32) -> Option<u32> {
+    if partition_count == 0 || partition_count > MAX_TOPIC_PARTITIONS || subtask_key.is_empty() {
+        return None;
+    }
+    Some((fnv1a_64(subtask_key.as_bytes()) % u64::from(partition_count)) as u32)
+}
+
+/// Route a work item to a partition: keyed items preserve local ordering by `subtask_key`;
+/// unkeyed items rotate round-robin across `0..partition_count` (A18).
+pub fn route_partition(
+    subtask_key: Option<&str>,
+    partition_count: u32,
+    round_robin_seq: u64,
+) -> Option<u32> {
+    if partition_count == 0 || partition_count > MAX_TOPIC_PARTITIONS {
+        return None;
+    }
+    match subtask_key.filter(|k| !k.is_empty()) {
+        Some(key) => partition_for_key(key, partition_count),
+        None => Some((round_robin_seq % u64::from(partition_count)) as u32),
+    }
+}
+
+/// Active consumer lease and committed offset for one `(topic, group, partition)` tuple.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PartitionLeaseState {
+    pub consumer: String,
+    pub lease_generation: u64,
+    pub committed_offset: u64,
+}
+
+/// Explicit rejection when a consumer tries to acknowledge a partition offset.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PartitionAckRejection {
+    /// Ack carried an older (or mismatched) lease generation after consumer reassignment (A18).
+    StaleGeneration { expected: u64, got: u64 },
+    /// Ack came from a consumer other than the current lease holder.
+    WrongConsumer { expected: String, got: String },
+    /// Ack referenced an offset beyond the latest published message in the partition.
+    OffsetBeyondHead { latest: u64, got: u64 },
+}
+
+/// Validate a fenced offset acknowledgement against the current partition lease (A18 / P24a).
+/// Returns the new monotonic `committed_offset` (`>= lease.committed_offset`, idempotent on
+/// repeated acks for already-committed offsets).
+pub fn validate_partition_ack(
+    lease: &PartitionLeaseState,
+    consumer: &str,
+    lease_generation: u64,
+    offset: u64,
+    latest_offset: u64,
+) -> Result<u64, PartitionAckRejection> {
+    if lease_generation != lease.lease_generation {
+        return Err(PartitionAckRejection::StaleGeneration {
+            expected: lease.lease_generation,
+            got: lease_generation,
+        });
+    }
+    if consumer != lease.consumer {
+        return Err(PartitionAckRejection::WrongConsumer {
+            expected: lease.consumer.clone(),
+            got: consumer.to_owned(),
+        });
+    }
+    if offset > latest_offset {
+        return Err(PartitionAckRejection::OffsetBeyondHead {
+            latest: latest_offset,
+            got: offset,
+        });
+    }
+    Ok(lease.committed_offset.max(offset))
+}
+
 #[cfg(test)]
 mod evidence_tests {
     use super::*;
