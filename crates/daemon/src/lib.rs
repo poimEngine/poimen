@@ -38,6 +38,7 @@ pub use store::assignments::{
     CommitStartReceipt, DEFAULT_CLAIM_TTL_MS, FinishAssignment, PullWait, RemoteAttempt,
     RemoteAttemptPhase, RemoteReservation, StopAckReceipt, parse_assignment,
 };
+pub use store::autonomy::AutonomyDecisionRecord;
 pub use store::partitions::{
     GroupLease, PartitionError, PartitionMessage, PublishOutcome, TopicRecord,
 };

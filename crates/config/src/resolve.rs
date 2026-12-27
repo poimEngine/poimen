@@ -19,7 +19,7 @@ pub struct Resolved {
     pub sources: BTreeMap<&'static str, Source>,
 }
 
-const KEYS: [&str; 19] = [
+const KEYS: [&str; 20] = [
     "validation",
     "session.default_shell_profile",
     "session.max_concurrent",
@@ -39,6 +39,7 @@ const KEYS: [&str; 19] = [
     "threads.quota_mib",
     "threads.permission_ceiling",
     "plugins",
+    "autonomy",
 ];
 
 fn set_keys(p: &Partial) -> Vec<&'static str> {
@@ -62,6 +63,7 @@ fn set_keys(p: &Partial) -> Vec<&'static str> {
         p.threads_quota_mib.is_some(),
         p.threads_ceiling.is_some(),
         !p.plugins.is_empty(),
+        !p.autonomy.is_empty(),
     ];
     KEYS.iter()
         .zip(flags)
@@ -191,6 +193,13 @@ pub fn resolve_with_lua(
             return Err(err(
                 "plugins",
                 "project files cannot configure plugins; they are trusted at user scope only"
+                    .into(),
+            ));
+        }
+        if !p.autonomy.is_empty() {
+            return Err(err(
+                "autonomy",
+                "project files cannot configure autonomy policies; they are trusted at user scope only"
                     .into(),
             ));
         }
