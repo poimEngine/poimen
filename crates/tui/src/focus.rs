@@ -23,6 +23,7 @@ pub enum Action {
     SendPty(Vec<u8>),
     FocusPty,
     FocusNav,
+    OpenActions,
     OpenCommandPalette,
     SubmitCommand(String),
     CancelCommand,
@@ -192,6 +193,7 @@ impl InputRouter {
             }
             // These shifted shortcuts must precede case-insensitive pane bindings.
             match key.code {
+                KeyCode::Char(' ') => return Action::OpenActions,
                 KeyCode::Char('T') => return Action::RenameTab,
                 KeyCode::Char('X') => return Action::CloseTab,
                 KeyCode::Char('D') => return Action::CloseWorkspace,
@@ -339,6 +341,7 @@ impl InputRouter {
             }
             KeyCode::Char('h') | KeyCode::Left => return Action::TreeCollapse,
             KeyCode::Char('a') => return Action::TreeAdd,
+            KeyCode::F(1) => return Action::OpenActions,
             KeyCode::F(2) => return Action::RenameSelected,
             KeyCode::Delete => return Action::CloseSelected,
             KeyCode::Char('t') => return Action::NewTab,

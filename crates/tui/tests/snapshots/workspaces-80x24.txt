@@ -21,4 +21,4 @@
 │● lead       working││                                                        │
 │○ reviewer      idle││                                                        │
 ╰────────────────────╯╰────────────────────────────────────────────────────────╯
- NAV: [F2 Rename] [Del Close] [: Cmd] [? Help] [b Side] [d Detach]
+ NAV: [F1 Actions] [F2 Rename] [Del Close] [: Cmd] [? Help] [b Side] [d Detach]
