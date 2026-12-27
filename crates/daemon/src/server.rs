@@ -8,6 +8,7 @@ use poimen_protocol::coordination::{COORDINATION, EVIDENCE};
 mod control;
 mod conversation;
 mod delegation;
+mod issue_threads;
 mod page;
 mod patterns;
 mod plugins;
@@ -534,6 +535,9 @@ fn handle_client(shared: Arc<Shared>, mut conn: UnixStream, client_id: ClientId)
             | RequestBody::PrFeedbackSetAutoSend { .. }
             | RequestBody::PrFeedbackPoll { .. }
             | RequestBody::PrFeedbackSendDraft { .. }) => pr_feedback::handle(&shared, request),
+            request @ (RequestBody::IssuePreview { .. }
+            | RequestBody::IssueStartThread { .. }
+            | RequestBody::IssueMutate { .. }) => issue_threads::handle(&shared, request),
             request @ (RequestBody::MeshCreate { .. }
             | RequestBody::MeshInvite { .. }
             | RequestBody::MeshJoin { .. }
@@ -2263,6 +2267,9 @@ fn allowed_for_pane(
         | RequestBody::PrFeedbackSetAutoSend { .. }
         | RequestBody::PrFeedbackPoll { .. }
         | RequestBody::PrFeedbackSendDraft { .. }
+        | RequestBody::IssuePreview { .. }
+        | RequestBody::IssueStartThread { .. }
+        | RequestBody::IssueMutate { .. }
         | RequestBody::SetLabel { .. }
         | RequestBody::CreateWorkspace => false,
         // Handshake and authenticated coordination have separate checks.
@@ -2400,6 +2407,28 @@ mod tests {
             RequestBody::PrFeedbackSendDraft {
                 thread_uid: "01900000-0000-7000-8000-000000000001".into(),
                 dedup_key: "check:abc:ci:failure".into(),
+            },
+            RequestBody::IssuePreview {
+                issue_url: "https://github.com/poimEngine/poimen/issues/1".into(),
+                role: "coder".into(),
+                worktree: "/tmp".into(),
+                instructions: None,
+            },
+            RequestBody::IssueStartThread {
+                workspace: "w1".parse().unwrap(),
+                issue_url: "https://github.com/poimEngine/poimen/issues/1".into(),
+                role: "coder".into(),
+                worktree: "/tmp".into(),
+                reviewed_digest: "deadbeef".into(),
+                allow_duplicate: false,
+                instructions: None,
+                vendor: "codex".into(),
+            },
+            RequestBody::IssueMutate {
+                issue_url: "https://github.com/poimEngine/poimen/issues/1".into(),
+                action: "close".into(),
+                value: None,
+                confirm_token: None,
             },
         ] {
             assert!(

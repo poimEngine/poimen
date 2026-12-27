@@ -63,6 +63,11 @@ pub enum PaletteCommand {
     Work(Vec<String>),
     /// `:chat [workspace]`: the conversations with agents.
     Chat(Option<String>),
+    /// `:issue <URL> [role]`: preview an external issue and existing threads/PRs before starting.
+    IssuePreview {
+        issue_url: String,
+        role: String,
+    },
     Catalog(Vec<String>),
     OpenPatternsOverlay,
     RunPattern {
@@ -269,6 +274,17 @@ pub fn parse_command(raw: &str) -> Result<PaletteCommand, String> {
             [workspace] => Ok(PaletteCommand::Chat(Some(workspace.to_string()))),
             _ => Err("usage: :chat [workspace]".to_string()),
         },
+        "issue" => match parts[1..] {
+            [url] => Ok(PaletteCommand::IssuePreview {
+                issue_url: (*url).to_string(),
+                role: "coder".to_string(),
+            }),
+            [url, role] => Ok(PaletteCommand::IssuePreview {
+                issue_url: (*url).to_string(),
+                role: (*role).to_string(),
+            }),
+            _ => Err("usage: :issue <URL> [role]".to_string()),
+        },
         "catalog" => Ok(PaletteCommand::Catalog(
             parts[1..].iter().map(|s| s.to_string()).collect(),
         )),
@@ -303,5 +319,30 @@ pub fn parse_command(raw: &str) -> Result<PaletteCommand, String> {
         other => Err(format!(
             "unknown command :{other} (try :spawn <role>, :role list, :skill list, :ws new, :tabnew, :send-sigquit, :help)"
         )),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{PaletteCommand, parse_command};
+
+    #[test]
+    fn issue_command_parses_url_and_optional_role() {
+        assert_eq!(
+            parse_command(":issue https://github.com/poimEngine/poimen/issues/346"),
+            Ok(PaletteCommand::IssuePreview {
+                issue_url: "https://github.com/poimEngine/poimen/issues/346".to_string(),
+                role: "coder".to_string(),
+            })
+        );
+        assert_eq!(
+            parse_command("issue https://github.com/poimEngine/poimen/issues/346 reviewer"),
+            Ok(PaletteCommand::IssuePreview {
+                issue_url: "https://github.com/poimEngine/poimen/issues/346".to_string(),
+                role: "reviewer".to_string(),
+            })
+        );
+        assert!(parse_command(":issue").is_err());
+        assert!(parse_command(":issue a b c").is_err());
     }
 }

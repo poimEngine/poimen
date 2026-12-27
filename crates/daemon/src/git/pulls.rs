@@ -446,6 +446,153 @@ pub(crate) fn fetch_pr_feedback_via_gh(
     })
 }
 
+/// Fetch one GitHub issue and any cross-referenced pull request URLs via the user's `gh` CLI
+/// (no token ever passes through the daemon).
+pub(crate) fn fetch_issue_via_gh(
+    issue_url: &str,
+) -> Result<
+    (
+        crate::controllers::issue_threads::IssueSnapshot,
+        Vec<String>,
+    ),
+    String,
+> {
+    use crate::controllers::issue_threads::IssueSnapshot;
+
+    let parsed = link(issue_url)
+        .filter(|l| l.kind == RepoLinkKind::Issue)
+        .ok_or_else(|| format!("invalid issue URL: {issue_url:?}"))?;
+
+    let ep = format!("repos/{}/issues/{}", parsed.repository, parsed.number);
+    let reply = gh_api_get(&parsed.host, &ep, None, 0)?;
+    if !(200..300).contains(&reply.status) {
+        return Err(format!(
+            "GitHub API returned HTTP {} for {}",
+            reply.status, ep
+        ));
+    }
+    let title = reply
+        .body
+        .get("title")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_owned();
+    let state = reply
+        .body
+        .get("state")
+        .and_then(|v| v.as_str())
+        .unwrap_or("open")
+        .to_owned();
+    let author = reply
+        .body
+        .get("user")
+        .and_then(|u| u.get("login"))
+        .and_then(|v| v.as_str())
+        .unwrap_or("unknown")
+        .to_owned();
+    let body = reply
+        .body
+        .get("body")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_owned();
+    let labels = reply
+        .body
+        .get("labels")
+        .and_then(|v| v.as_array())
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|item| item.get("name").and_then(|n| n.as_str()).map(str::to_owned))
+                .collect()
+        })
+        .unwrap_or_default();
+
+    // Also inspect timeline cross-references for linked pull requests (best-effort).
+    let mut linked_prs = Vec::new();
+    let tl_ep = format!(
+        "repos/{}/issues/{}/timeline?per_page=50",
+        parsed.repository, parsed.number
+    );
+    if let Ok(tl) = gh_api_get(&parsed.host, &tl_ep, None, 0)
+        && (200..300).contains(&tl.status)
+        && let Some(events) = tl.body.as_array()
+    {
+        for ev in events {
+            let src = ev.get("source").and_then(|s| s.get("issue"));
+            if let Some(html_url) = src
+                .filter(|i| i.get("pull_request").is_some())
+                .and_then(|i| i.get("html_url"))
+                .and_then(|v| v.as_str())
+                && let Some(pr_link) = link(html_url)
+                && pr_link.kind == RepoLinkKind::PullRequest
+            {
+                linked_prs.push(pr_link.url);
+            }
+        }
+    }
+
+    Ok((
+        IssueSnapshot {
+            url: parsed.url,
+            repository: parsed.repository,
+            number: parsed.number,
+            title,
+            state,
+            author,
+            labels,
+            body,
+        },
+        linked_prs,
+    ))
+}
+
+/// Apply an explicitly confirmed issue mutation (`comment`, `assign`, or `close`) via the user's
+/// `gh` CLI. Caller MUST have already verified the separate confirmation token.
+pub(crate) fn apply_issue_mutation_via_gh(
+    issue_url: &str,
+    mutation: &crate::controllers::issue_threads::IssueMutation,
+) -> Result<(), String> {
+    use crate::controllers::issue_threads::IssueMutation;
+
+    let parsed = link(issue_url)
+        .filter(|l| l.kind == RepoLinkKind::Issue)
+        .ok_or_else(|| format!("invalid issue URL: {issue_url:?}"))?;
+    let num = parsed.number.to_string();
+    let repo_ref = format!("{}/{}", parsed.host, parsed.repository);
+
+    let mut cmd = std::process::Command::new("gh");
+    match mutation {
+        IssueMutation::Comment { body } => {
+            cmd.args(["issue", "comment", &num, "-R", &repo_ref, "--body", body]);
+        }
+        IssueMutation::Assign { assignee } => {
+            cmd.args([
+                "issue",
+                "edit",
+                &num,
+                "-R",
+                &repo_ref,
+                "--add-assignee",
+                assignee,
+            ]);
+        }
+        IssueMutation::Close => {
+            cmd.args(["issue", "close", &num, "-R", &repo_ref]);
+        }
+    }
+    let out = cmd
+        .output()
+        .map_err(|e| format!("failed to run gh issue: {e}"))?;
+    if !out.status.success() {
+        return Err(format!(
+            "gh issue {} failed: {}",
+            mutation.action_name(),
+            String::from_utf8_lossy(&out.stderr).trim()
+        ));
+    }
+    Ok(())
+}
+
 /// The status and the body of what `gh api -i` printed.
 fn answer(out: &[u8]) -> Option<(u16, serde_json::Value)> {
     let end = out.windows(4).position(|w| w == b"\r\n\r\n")?;

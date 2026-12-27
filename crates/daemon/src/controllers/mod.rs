@@ -2,6 +2,7 @@
 //! owns scheduling. Domain workers run outside of its borrow and database reads.
 pub mod autonomy;
 pub mod claim;
+pub mod issue_threads;
 pub mod partitions;
 pub mod patterns;
 pub mod pr_feedback;

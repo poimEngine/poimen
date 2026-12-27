@@ -3,6 +3,7 @@
 mod attach;
 mod client;
 mod commands;
+mod issue;
 pub mod json_cli;
 mod mesh_help;
 mod pattern_control;
@@ -120,6 +121,8 @@ COMMANDS:
                                Review, approve and stop local Lua plugins
   worktree <scripts | approve | revoke | run | cleanup>
                                Review, approve, run and safely clean up project worktree scripts
+  issue <preview | start | comment | assign | close>
+                               Inspect an issue, review role/prompt and start a thread with separate mutation confirmation
   holder --session <ID> --dir <DIR> [--cwd <DIR>] [--rows N] [--cols N] -- <CMD> [ARGS...]
                                Internal mode launched by the daemon to own one PTY
   plugin-host                  Internal mode launched by the daemon to run one plugin
@@ -316,6 +319,11 @@ where
             let (runtime, rest) =
                 extract_runtime_dir(runtime_override, rest).map_err(CliError::Message)?;
             worktree::run(&runtime, &rest).map_err(CliError::Message)
+        }
+        "issue" => {
+            let (runtime, rest) =
+                extract_runtime_dir(runtime_override, rest).map_err(CliError::Message)?;
+            issue::run(&runtime, &rest).map_err(CliError::Message)
         }
         "vendor" => roles_cli::run_vendor(&rest),
         "role" => roles_cli::run_role(&rest),
