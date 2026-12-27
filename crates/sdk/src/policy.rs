@@ -223,8 +223,38 @@ pub struct CleanupReport {
     pub note: Option<String>,
 }
 
+/// A live request on one host. The destination assigns the ticket, role and cost.
+#[derive(Debug, Clone)]
+pub struct CapacityRequest {
+    /// Arrival order within the current queue. Valid only for this selection.
+    pub ticket: u64,
+    pub queued_at_ms: u64,
+    pub request: AdmissionRequest,
+    /// Eligibility checked by the host. Selection never grants permission.
+    pub authorized: bool,
+}
+
+/// Optional ordering advice. All times use the same host monotonic clock.
+pub trait AdmissionQueue {
+    /// Return one live ticket or defer everyone. The daemon rechecks the caller,
+    /// memory floors and regular admission before committing a reservation.
+    fn select_waiting(
+        &self,
+        queue: &[CapacityRequest],
+        host: &HostMemorySnapshot,
+        sessions: &[SessionResourceSnapshot],
+        sampled_at_ms: u64,
+        now_ms: u64,
+    ) -> Option<u64>;
+}
+
 /// Public extension trait for resource admission, memory reclamation, and cleanup accounting.
 pub trait ResourceGovernor: Send + Sync {
+    /// Existing governors keep FIFO, including when telemetry is incomplete.
+    fn admission_queue(&self) -> Option<&dyn AdmissionQueue> {
+        None
+    }
+
     /// Opt-in advice about finite validation work. A default implementation
     /// keeps existing external governors source-compatible.
     fn adaptive_validation(&self, _memory: crate::ValidationHeadroom) -> crate::ValidationPlan {

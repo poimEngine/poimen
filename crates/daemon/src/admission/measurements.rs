@@ -1,4 +1,4 @@
-//! Only the FIFO head samples. No registry, store or admission guard crosses
+//! One caller samples at a time. No registry, store or admission guard crosses
 //! holder IPC. A failed refresh never falls back to the previous observation.
 use super::{Candidate, host};
 use crate::holder_client::probe_with_timeout;
@@ -37,6 +37,10 @@ impl Batch {
         self.host
             .snapshot()
             .is_none_or(|host| probe.capacity_error(&host, &self.sessions).is_some())
+    }
+
+    pub(crate) fn snapshot(&self) -> Option<poimen_sdk::HostMemorySnapshot> {
+        self.host.snapshot()
     }
 
     pub(crate) fn degraded(&self) -> bool {

@@ -899,9 +899,39 @@ fn silent_holder_neither_blocks_list_nor_ends_the_live_session() {
 }
 
 #[derive(Default, Clone)]
-struct Reports(Arc<Mutex<Vec<CleanupReport>>>);
+struct Reports(
+    Arc<Mutex<Vec<CleanupReport>>>,
+    Option<std::sync::mpsc::SyncSender<()>>,
+    Arc<Mutex<Vec<&'static str>>>,
+);
+
+impl poimen_sdk::AdmissionQueue for Reports {
+    fn select_waiting(
+        &self,
+        queue: &[poimen_sdk::CapacityRequest],
+        _: &HostMemorySnapshot,
+        _: &[SessionResourceSnapshot],
+        _: u64,
+        _: u64,
+    ) -> Option<u64> {
+        let _ = self.1.as_ref().unwrap().try_send(());
+        // Defer a lone caller despite admit() allowing it. When both are
+        // waiting, give the second caller the only launch.
+        if queue.len() == 2 {
+            self.2.lock().unwrap().push("select second");
+            queue.iter().map(|w| w.ticket).max()
+        } else {
+            None
+        }
+    }
+}
 
 impl ResourceGovernor for Reports {
+    fn admission_queue(&self) -> Option<&dyn poimen_sdk::AdmissionQueue> {
+        self.1.as_ref()?;
+        Some(self)
+    }
+
     fn name(&self) -> &'static str {
         "recording"
     }
@@ -912,6 +942,7 @@ impl ResourceGovernor for Reports {
         _: &HostMemorySnapshot,
         _: &[SessionResourceSnapshot],
     ) -> AdmissionDecision {
+        self.2.lock().unwrap().push("admit");
         AdmissionDecision::Allow
     }
 
@@ -926,6 +957,54 @@ impl ResourceGovernor for Reports {
     fn record_cleanup(&self, report: &CleanupReport) {
         self.0.lock().unwrap().push(report.clone());
     }
+}
+
+#[test]
+fn a_policy_can_admit_the_second_client_while_the_first_times_out() {
+    let root = unique_dir();
+    fs::create_dir(&root).unwrap();
+    let (observed, waiting) = std::sync::mpsc::sync_channel(1);
+    let events = Arc::new(Mutex::new(Vec::new()));
+    let daemon = RunningDaemon::with_policy(
+        root.join("run"),
+        write_fake_holder(&root),
+        Box::new(Reports(Default::default(), Some(observed), events.clone())),
+    );
+    let mut first = daemon.connect();
+    let mut second = daemon.connect();
+    first.hello();
+    second.hello();
+    let create = |id: &str| RequestBody::Create {
+        program: "/bin/sleep".into(),
+        args: vec!["3".into()],
+        cwd: None,
+        workspace: None,
+        tab: None,
+        request_id: Some(id.into()),
+        extra_env: Default::default(),
+    };
+    let pending = thread::spawn(move || first.call(create("first")));
+    waiting.recv_timeout(Duration::from_secs(3)).unwrap();
+    let admitted = second.call(create("second"));
+    let deferred = pending.join().unwrap();
+    let ResponseBody::Created { info } = admitted else {
+        panic!("second caller was not admitted")
+    };
+    second.call(RequestBody::Stop { session: info.id });
+    daemon.stop().unwrap();
+    fs::remove_dir_all(root).unwrap();
+    // The head hands off. Only the second caller may call admit after
+    // sampling again and confirming the selection.
+    let events = events.lock().unwrap();
+    let transfer = events.iter().position(|&e| e == "select second").unwrap();
+    assert_eq!(
+        &events[transfer..transfer + 3],
+        ["select second", "select second", "admit"]
+    );
+    assert!(
+        matches!(deferred, ResponseBody::Error { code: ErrorCode::ResourceCapacity, message }
+        if message.contains("demand_bytes=") && message.contains("age_ms="))
+    );
 }
 
 #[test]
