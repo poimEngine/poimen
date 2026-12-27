@@ -46,6 +46,8 @@ pub struct Config {
     /// Plugins the user file asks to turn on, by id; absent means off. User TOML only.
     /// This is a preference, not an approval: see [`crate::plugins`].
     pub plugins: BTreeMap<String, bool>,
+    /// User-scoped bounded autonomy policies (`[autonomy.<id>]`, P25 / #171). User TOML only.
+    pub autonomy: BTreeMap<String, crate::policy::AutonomyPolicy>,
 }
 
 /// Link to other machines (ADR-0017). Off by default; user scope only.
@@ -411,6 +413,9 @@ pub(crate) mod raw {
         /// Not in `Patch`, so `init.lua` cannot set it.
         #[serde(default)]
         pub plugins: BTreeMap<String, RawPlugin>,
+        /// Not in `Patch`, so `init.lua` and project files cannot set or relax it.
+        #[serde(default)]
+        pub autonomy: BTreeMap<String, crate::policy::RawAutonomyPolicy>,
     }
 
     impl From<Root> for Patch {
@@ -682,6 +687,7 @@ impl Default for Config {
                 permission_ceiling: PermissionCeiling::Full,
             },
             plugins: BTreeMap::new(),
+            autonomy: BTreeMap::new(),
         }
     }
 }
@@ -935,6 +941,7 @@ pub(crate) struct Partial {
     pub threads_quota_mib: Option<u32>,
     pub threads_ceiling: Option<PermissionCeiling>,
     pub plugins: BTreeMap<String, bool>,
+    pub autonomy: BTreeMap<String, crate::policy::AutonomyPolicy>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -1011,8 +1018,15 @@ impl Partial {
             validate_slug(&id).map_err(|m| err(Some("plugins"), m))?;
             plugins.insert(id, p.enabled);
         }
+        let mut autonomy = BTreeMap::new();
+        for (id, raw_policy) in std::mem::take(&mut root.autonomy) {
+            let validated = crate::policy::AutonomyPolicy::from_raw(id.clone(), raw_policy)
+                .map_err(|(k, m)| err(Some(&k), m))?;
+            autonomy.insert(id, validated);
+        }
         let mut partial = Self::from_raw_patch(root.into(), file)?;
         partial.plugins = plugins;
+        partial.autonomy = autonomy;
         Ok(partial)
     }
 
@@ -1526,6 +1540,7 @@ impl Partial {
             threads_quota_mib: root.threads.quota_mib,
             threads_ceiling,
             plugins: BTreeMap::new(),
+            autonomy: BTreeMap::new(),
         })
     }
 
@@ -1891,6 +1906,7 @@ impl Partial {
         // Replace a named profile as a unit so arguments never leak to a new program.
         base.shell_profiles.extend(self.shell_profiles);
         base.plugins.extend(self.plugins);
+        base.autonomy.extend(self.autonomy);
         let skills = SkillsConfig {
             global: self.skills.global.unwrap_or(base.skills.global),
             disabled: self.skills.disabled.unwrap_or(base.skills.disabled),
@@ -1992,6 +2008,7 @@ impl Partial {
                     .unwrap_or(base.threads.permission_ceiling),
             },
             plugins: base.plugins,
+            autonomy: base.autonomy,
         }
     }
 }

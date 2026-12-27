@@ -31,6 +31,7 @@ pub enum RequestOutcome {
 
 pub(crate) mod assignments;
 pub(crate) mod attempts;
+pub(crate) mod autonomy;
 mod effects;
 pub(crate) mod evidence;
 pub(crate) mod results;
@@ -212,6 +213,7 @@ impl Store {
         }
         conn.execute_batch(peers::SCHEMA).map_err(db_err)?;
         conn.execute_batch(assignments::SCHEMA).map_err(db_err)?;
+        conn.execute_batch(autonomy::SCHEMA).map_err(db_err)?;
         conn.execute_batch(results::SCHEMA).map_err(db_err)?;
         conn.execute_batch(ledger::SCHEMA).map_err(db_err)?;
         conn.execute_batch(partitions::SCHEMA).map_err(db_err)?;
