@@ -1822,6 +1822,9 @@ fn a_turn_is_stopped_from_the_terminal_and_the_message_stays() {
     tui.see("[working]");
     tui.press("\ridraft");
     tui.see("draft");
+    // Typing is local. Wait for the open conversation to receive the active
+    // turn before interrupting it, even when the list already said "working".
+    tui.see("Enter queue");
     tui.press("\u{3}");
     tui.see("-- The turn ended (stopped) --");
     tui.escape("i write");
