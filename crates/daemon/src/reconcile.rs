@@ -31,6 +31,26 @@ fn is_owned_regular_or_socket(path: &Path, owner_uid: u32) -> bool {
     }
 }
 
+fn restore_binding(topology: &mut Topology, session: &Session, t: &SessionTopology) {
+    // An exited holder can outlive a deliberately closed directory entry.
+    if session.state().is_final()
+        && !topology
+            .workspaces()
+            .get(&t.workspace)
+            .is_some_and(|tabs| tabs.contains(&t.tab))
+    {
+        return;
+    }
+    topology.register_adopted(
+        PaneLocation {
+            workspace: t.workspace,
+            tab: t.tab,
+            pane: t.pane,
+        },
+        session.id(),
+    );
+}
+
 /// Scan `<runtime_dir>/sessions/` and adopt every verifiable live holder.
 ///
 /// Live but unverifiable attempts keep their directory and reservation. Recovery never causes
@@ -115,14 +135,7 @@ pub(crate) fn reconcile_sessions(
             let _ = session.apply(Event::Started);
             let _ = session.apply(Event::TerminateRequested);
         }
-        topology.register_adopted(
-            PaneLocation {
-                workspace: t.workspace,
-                tab: t.tab,
-                pane: t.pane,
-            },
-            id,
-        );
+        restore_binding(&mut topology, &session, &t);
         sessions.insert(
             id,
             SessionEntry {
@@ -211,14 +224,7 @@ pub(crate) fn reconcile_sessions(
                 let _ = session.apply(Event::ProcessExited(to_domain_exit(exit)));
             }
             let session_topo = if let Some(t) = hmeta.topology {
-                topology.register_adopted(
-                    PaneLocation {
-                        workspace: t.workspace,
-                        tab: t.tab,
-                        pane: t.pane,
-                    },
-                    id,
-                );
+                restore_binding(&mut topology, &session, &t);
                 Some(t)
             } else {
                 legacy_adopted.push(id);
@@ -302,5 +308,38 @@ fn safe_to_remove(path: &Path) -> bool {
             io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused
         ),
         Ok(_) => false,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn exited_holder_does_not_reopen_a_closed_workspace() {
+        let machine = MachineId::local();
+        let mut topology = Topology::new(machine.clone(), Default::default());
+        let id = SessionId::new(1);
+        let loc = topology.allocate_pane(None, None, id).unwrap();
+        let t = SessionTopology {
+            machine,
+            workspace: loc.workspace,
+            tab: loc.tab,
+            pane: loc.pane,
+        };
+        topology.close_pane(loc.pane);
+        assert!(topology.close_empty(loc.workspace, None));
+        let mut session = Session::new(id, Owner(42));
+        session.apply(Event::Started).unwrap();
+        let live = session.clone();
+        session
+            .apply(Event::ProcessExited(
+                poimen_domain::session::ExitStatus::Code(0),
+            ))
+            .unwrap();
+        restore_binding(&mut topology, &session, &t);
+        assert!(topology.workspaces().is_empty());
+        restore_binding(&mut topology, &live, &t);
+        assert_eq!(topology.location_for_session(id), Some(loc));
     }
 }

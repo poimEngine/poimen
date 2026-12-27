@@ -133,6 +133,7 @@ fn sample_state(ascii_only: bool) -> ViewState {
         fleet: Default::default(),
         pending: Vec::new(),
         pending_confirm: None,
+        network: Default::default(),
         plugins: Default::default(),
         remote: Default::default(),
         machine_rows: Vec::new(),

@@ -964,6 +964,22 @@ impl Store {
         Ok(true)
     }
 
+    pub(crate) fn clear_closed_labels(
+        &self,
+        target: poimen_protocol::TopologyEntry,
+    ) -> io::Result<()> {
+        let id = target
+            .tab
+            .map_or_else(|| target.workspace.to_string(), |t| t.to_string());
+        self.conn
+            .execute(
+                "DELETE FROM labels WHERE target=?1 OR target GLOB ?2",
+                [&id, &format!("{id}:*")],
+            )
+            .map_err(db_err)?;
+        Ok(())
+    }
+
     pub fn list_labels(&self) -> io::Result<BTreeMap<String, String>> {
         let mut stmt = self
             .conn

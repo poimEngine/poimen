@@ -80,6 +80,35 @@ mod switching {
     }
 
     #[test]
+    fn single_field_network_edits_preserve_access_and_can_restore_defaults() {
+        use super::{Config, ID};
+        use poimen_config::mesh::{MeshOption::*, edit_mesh_options};
+        let dir = dir("single");
+        let path = dir.join("config.toml");
+        set_mesh_in_toml(&path, false, None).unwrap();
+        std::fs::write(
+            &path,
+            format!("schema_version = 1\n[mesh]\nallowed = [\"{ID}\"]\nssh_port = 2222\n"),
+        )
+        .unwrap();
+        let written =
+            edit_mesh_options(&path, [Port(Some(7845)), Bind(Some("10.8.0.1".into()))]).unwrap();
+        assert!(!written.enabled);
+        assert_eq!(written.port, Some(7845));
+        let before = std::fs::read_to_string(&path).unwrap();
+        assert!(edit_mesh_options(&path, [Relays(vec!["http://invalid".into()])]).is_err());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), before);
+        edit_mesh_options(&path, [Enabled(true)]).unwrap();
+        let written = edit_mesh_options(&path, [Port(None), Bind(None)]).unwrap();
+        assert!(written.enabled && written.port.is_none() && written.bind.is_none());
+        let text = std::fs::read_to_string(&path).unwrap();
+        let parsed = Config::parse(&text, "user.toml").unwrap();
+        assert_eq!(parsed.mesh.allowed, [ID]);
+        assert_eq!(parsed.mesh.ssh_port, Some(2222));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn switching_on_creates_a_private_valid_file_and_keeps_the_other_sections() {
         let d = dir("on");
         let path = d.join("config.toml");

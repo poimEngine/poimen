@@ -72,7 +72,7 @@ poimen tui --ascii  # Modo ASCII puro (sin colores ni bordes Unicode)
 Al abrir `poimen tui`:
 1. Arranca el daemon automáticamente si no está corriendo.
 2. Si ya tenías sesiones vivas, se reconecta a ellas conservando sus pantallas VT; si no hay ninguna, abre `s1`.
-3. En la **barra superior** verás: host · sesión activa y PID · estado `[run]` · modo (`PTY`, `NAV` o `PREFIX Ctrl-b`) · número de panes (`panes:N` / `[ZOOM]`) · consumo de memoria real (**`mem: X.X MiB`**).
+3. La **barra superior** muestra el host, el workspace activo, el modo y el acceso de escritura. Cuando hay espacio incluye el consumo de memoria. El encabezado de cada panel conserva su sesión y PID.
 
 ### Modos de foco y escape universal (`Ctrl+\`)
 - **`PTY` (por defecto):** todas las teclas — incluido **`Ctrl+C`** y **`Esc`** — pasan directo al shell/agente del pane enfocado (`vim`, `nvim`, `k9s`, `claude`, `codex`). Poimen nunca secuestra `Ctrl+C` ni `Esc`.
@@ -82,18 +82,29 @@ Al abrir `poimen tui`:
 
 ### Workspaces, múltiples Tabs, barra Neo-tree y panel de Agentes (estilo Herdr + LazyVim)
 Cuando hay sesiones con topología (`w1`/`w2`, `t1`/`t2`), la TUI muestra:
-- **Barra de Tabs superior (por workspace activo):** `[w1]  1:t1:lead* ×  2:t2:worker-1! ×  [+Tab]  [+WS]` — cada tab conserva su propio árbol de splits independiente; haz clic en el nombre para cambiar de tab, en **`×`** (o `x` en `--ascii`) para cerrar ese tab, en `[+Tab]` o en `[+WS]`. También cada pane tiene su botón **`[×]`** en la esquina superior derecha del borde para cerrarlo con un clic.
+- **Barra de pestañas**. Haz clic en una pestaña para activarla. Cada una conserva su propia distribución de paneles. Al navegar con `H` y `L` en `NAV`, la barra se desplaza para mantener visible la pestaña activa. A la derecha encontrarás `[Rename tab]`, `[+Tab]` y `[+WS]`.
 - **Explorador `Workspaces` (estilo Neo-tree):** árbol colapsable `Workspace → Tab → Pane` en la parte superior del sidebar (`▸`/`▾`), filtrable en vivo con `/`.
 - **Panel `Agents` (estilo Herdr):** lista en tiempo real en la parte inferior del sidebar ordenada por prioridad (`! blocked`, `● working`, `○ idle`, `✓ done`) mostrando identidad neutral `@nombre [rol·vendor]` y badge de atención no vista (`!N`) en la barra superior; haz clic en cualquier agente o pulsa `Ctrl-b !` para saltar directo a su workspace/tab/pane.
 - **Candado de observación solo lectura `[RO]` (`06.8` / `06.10`):** los roles de solo lectura (`reviewer`, `auditor`, `researcher`, `architect`) arrancan bloqueados en `[RO]` para observar sin enviar teclas por accidente; alterna en cualquier momento con `Ctrl-b l`, `Space a l`, `:ro`, `:intervene` o clic en `[RO]`/`[RW]` en la barra superior.
-- **Modales interactivos clickeables (`[Roles]`, `[Skills]`, `[Diff]`, `[Tasks]`, `[Hosts]`, `[Patterns]`, `[?]`):** pulsa `R`, `S`, `G`, `T`, `M`, `P` o `?` en `NAV` (o haz clic en la barra superior) para abrir el modal centrado:
+- **Modales interactivos clickeables (`[Roles]`, `[Skills]`, `[Diff]`, `[Tasks]`, `[Hosts]`, `[Network]`, `[Patterns]`, `[?]`):** pulsa `R`, `S`, `G`, `T`, `M`, `N`, `P` o `?` en `NAV` (o haz clic en la barra superior) para abrir el modal centrado:
   - **Roles (`R`):** lista los 8 roles integrados (`brain`, `coder`, `reviewer`, `auditor`, `tester`, `researcher`, `docs`, `architect`) y tus roles personalizados con `permission_ceiling` y `RO`/`RW`; haz clic o pulsa `Enter` en `[Spawn]` para lanzar ese rol en un tab nuevo, o clic en `[+Role]`.
   - **Skills (`S`):** lista el catálogo de 3 niveles (`built-in`/`user`/`project`); haz clic o pulsa `Space` para activar/desactivar `[global]`, o clic en `[+Skill]`.
   - **Git Changes / Diff (`G` / `Space g d` / `:diff`):** vista estricta de Git agrupada por **repositorio → worktree** (`06.1`) con conflictos (`!`), Staged, Unstaged, Untracked (`U`), `detached HEAD` y detección de binarios; incluye diff ANSI unificado, stage (`s`), unstage (`u`), refresco (`r`) y `:commit <mensaje>`.
   - **Tasks / `lowmem` (`T` / `Space l` / `:tasks`):** tabla estilo `htop`/`k9s` (`06.7`) con sesión, PID, agente/rol, workspace/tab, RAM atribuida total y por sesión, estado, candado `[RO]`/`[RW]`, `[Focus]` y `[Stop]`.
-  - **Remote Machines / WireGuard (`M` / `Space m` / `:hosts`):** lista `local [online]` + peers `[machines.<name>]` configurados en tu red WireGuard privada (rechaza IPs públicas y ámbito de proyecto) con estado `[online]`/`[offline]`/`[unknown]` y conexión directa `[Attach]` en un tab dedicado (`ssh -t ... poimen tui`). Debajo, la sección **NETWORK (poimen mesh)** (solo lectura) muestra los otros equipos de tu red de equipos: huella (12 caracteres del id), estado (`[online]`, `[unknown]` a los 75 s sin señal, `[offline]` a los 300 s), ruta (`direct` o `relay`), latencia, edad de la última señal, sesiones y memoria libre. Es lo mismo que `poimen mesh fleet`, y se refresca sola mientras el modal está abierto. Sin red, o con el enlace apagado, una línea dice qué hacer.
+  - **Hosts (`M`, `Space m` o `:hosts`)** reúne el equipo local y las máquinas WireGuard de `[machines.<name>]`. Pulsa `Enter` sobre una máquina para conectar por SSH en una pestaña dedicada. Debajo se reserva espacio para la primera solicitud de acceso y un resumen de la red de Poimen.
+  - **Network (`N`, `:mesh` o `:network`)** abre las [opciones de red](#red-de-poimen-desde-la-tui). Puedes crear una red, unirte, invitar a otros equipos, revisar solicitudes, consultar permisos y ejecutar el diagnóstico.
   - **Patterns multi-rol (`P` / `Space p` / `:patterns` / `:pattern run <nombre> [tarea]`):** 3 patrones integrados (`feature-flow`, `bugfix-fast`, `audit-hardening`) + patrones propios en TOML/Lua, vista previa en árbol ASCII (`11 §8` / `09 §3`) y lanzamiento `[Run]` de todo el equipo en tabs dedicados.
   - **Ayuda (`?`):** chuleta contextual K9s/Vim con `Ctrl+\`, `[RO]`, prefijo `Ctrl-b`, acordes `<Space>` y paleta `:`.
+
+### Renombrar y cerrar desde la terminal
+
+Para renombrar la **pestaña activa**, pulsa `Ctrl-b` y después `Mayús+T`, o haz clic en `[Rename tab]`. El editor muestra el identificador y el nombre actual. Usa `Ctrl-u` para borrar el texto, `Enter` para guardar o `Esc` para cancelar. También puedes escribir `:tab rename Compilación` en la paleta.
+
+Para cerrar un **workspace**, pulsa `[×]` en su fila del explorador. Para cerrar una **pestaña**, pulsa la `×` de la barra de pestañas. En modo ASCII verás `x`. Desde `NAV` puedes seleccionar la fila con las flechas y pulsar `Supr`, incluso si está vacía.
+
+Revisa el identificador y el número de sesiones antes de confirmar con `y`. `Esc`, `n` y `Enter` cancelan. El recuento incluye las sesiones ocultas por el filtro y las ramas plegadas. Guarda el trabajo antes de confirmar. El cierre detiene los procesos y conserva los archivos y los worktrees. Si una parada falla, el destino sigue en el explorador y las sesiones ya detenidas permanecen cerradas.
+
+Cerrar la última pestaña conserva el workspace vacío. Selecciona su fila y pulsa `a` para crear otra pestaña. El botón `[×]` del borde de un **panel** detiene solo esa sesión de inmediato. Para salir y dejar todo en ejecución usa `Ctrl-b d`.
 
 ### Renombrar una fila del explorador
 
@@ -116,7 +127,7 @@ Cada terminal muestra una marca corta entre corchetes en el borde del pane, en e
   - `h` / `←`: colapsar el workspace o tab seleccionado.
   - `a`: añadir hijo (sobre un workspace crea un **Tab** nuevo; sobre un tab/pane añade un **split**).
   - `W` / `t`: crear un **Workspace** nuevo (`w2`, …) o un **Tab** nuevo en el workspace actual.
-  - `v` / `s`: split vertical / horizontal · `d` / `x`: cerrar sesión · `/` filtrar en vivo.
+  - `v` y `s` dividen el panel. `x` detiene el panel seleccionado o abre la confirmación de cierre de la pestaña o workspace seleccionado. `d` desconecta la TUI y `/` filtra en vivo.
   - `C`: conversar con un agente ACP (`:chat [workspace]`, [guía](hilos.md)).
   - `H` / `L` (o `[` / `]`): tab anterior / siguiente · `1`..`9`: ir directo al tab `1..9` · `!`: saltar al siguiente agente bloqueado.
 - **Acordes `<Space>` estilo LazyVim (en modo `NAV`):**
@@ -125,6 +136,8 @@ Cada terminal muestra una marca corta entre corchetes en el borde del pane, en e
   - `Space r s` / `Space r n` / `Space r l` → prellenar `:spawn `, prellenar `:role new `, abrir modal de **Roles**
   - `Space s n` / `Space s a` / `Space s l` → prellenar `:skill new ` (crea `SKILL.md` y lo abre en `$EDITOR`), prellenar `:skill add `, abrir modal de **Skills**
   - `Space w v` / `Space w s` / `Space w w` / `Space w z` / `Space w n` → split vertical, horizontal, siguiente pane, zoom, nuevo workspace
+  - `Space t r` → renombrar la pestaña activa
+  - `Space t x` o `Space w x` → confirmar el cierre de la pestaña o workspace activo
   - `Space t n` / `Space t l` / `Space t h` → nuevo tab, tab siguiente, tab anterior
   - `Space a n` → saltar al siguiente agente que requiere atención (`blocked`/`done`)
   - `Space c r` → recargar configuración
@@ -151,6 +164,9 @@ Toda la interfaz de `poimen tui` se puede manejar tanto con teclado como con **r
 | `Ctrl-b e` / `Ctrl-b Tab` | Abrir y enfocar el explorador Neo-tree (`NAV`) |
 | `Ctrl-b :` | Abrir la paleta de comandos `:` estilo LazyVim/Vim |
 | `Ctrl-b W` / `Ctrl-b t` | Crear un nuevo **Workspace** / nuevo **Tab** en el workspace actual |
+| `Ctrl-b T` | Renombrar la pestaña activa (`:tab rename`) |
+| `Ctrl-b X` | Revisar el cierre de la pestaña activa (`:tab close`) |
+| `Ctrl-b D` | Revisar el cierre del workspace activo (`:ws close`) |
 | `Ctrl-b [` / `Ctrl-b ]` (`H`/`L`) | Cambiar al tab anterior / siguiente del workspace actual |
 | `Ctrl-b 1..9` | Saltar directamente al tab `1..9` del workspace actual |
 | `Ctrl-b !` | Saltar al siguiente agente `blocked`/`done` que requiere atención |
@@ -278,6 +294,17 @@ enabled = true
 - `poimen plugin-host` es un modo interno, como `holder`. No hace falta ejecutarlo a mano.
 - `poimen config check` valida esta tabla, pero aún no los archivos del plugin.
 - Antes de volver a una versión anterior de Poimen, quita `[plugins]`: las versiones antiguas rechazan tablas que no conocen.
+
+### Red de Poimen desde la TUI
+
+Pulsa `Ctrl-\` para entrar en `NAV` y luego `N`. Usa `Tab` o las flechas horizontales para cambiar de pestaña, `↑` y `↓` o `k` y `j` para elegir una fila, `Enter` para abrirla y `Esc` para volver. También puedes hacer clic en las pestañas y las filas.
+
+1. En ambos equipos abre **Settings → Network link**. Si está apagado, pulsa `Enter` y confirma con `y`. En esta pestaña puedes configurar relays HTTPS, puerto UDP, IP local y direcciones anunciadas. Separa varias direcciones con espacios. Usa `Ctrl-u` para vaciar un campo y `Enter` para guardar. Los cambios se guardan en el `config.toml` del usuario y requieren reiniciar el daemon.
+2. En el primer equipo elige **Network → Create network** y escribe un nombre. Luego selecciona **Pair a machine**. La invitación dura 15 minutos y sirve una vez. Con `c` puedes copiarla si tu terminal admite OSC 52. Compártela por un canal privado.
+3. En el segundo equipo abre **Join network**, pega la invitación y pulsa `Enter`. En el primero vuelve con `Esc`, abre **Requests** y compara el código de la solicitud con el de la otra pantalla. Si coinciden, selecciona esa fila y pulsa `a` y luego `y`. Con `n` cancelas la confirmación y con `d` rechazas la solicitud. Si ya conoces el identificador público del segundo equipo, **My machine ID** e **Invite by ID** permiten usar una invitación dirigida.
+4. En **Peers** revisa el estado, la ruta, la latencia, la antigüedad de la última señal, las sesiones y la memoria libre. `Enter` muestra el identificador completo. Para retirar un equipo desde la autoridad, pulsa `x` y confirma con `y`. Pulsa `m` para mostrar u ocultar los terminales remotos en la barra lateral.
+
+**Run diagnostics** muestra los problemas de conexión y los pasos para resolverlos. **View permissions** consulta los permisos existentes. La pertenencia a la red por sí sola no concede acceso a los terminales.
 
 ### Enlace entre equipos (`[mesh]`, experimental)
 

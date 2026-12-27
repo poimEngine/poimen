@@ -12,6 +12,9 @@ pub enum RenameLevel {
 pub enum PaletteCommand {
     NewWorkspace,
     NewTab,
+    RenameTab,
+    CloseTab,
+    CloseWorkspace,
     NextTab,
     PrevTab,
     SplitVertical,
@@ -53,6 +56,7 @@ pub enum PaletteCommand {
     },
     OpenTasksOverlay,
     OpenMachinesOverlay,
+    OpenNetwork,
     OpenPluginsOverlay,
     /// `:remote MACHINE SESSION [write]`: a terminal on another machine of the network.
     RemoteTerminal {
@@ -98,7 +102,10 @@ pub fn parse_command(raw: &str) -> Result<PaletteCommand, String> {
     match parts[0] {
         "ws" | "workspace" => match parts.get(1).copied() {
             Some("new" | "n" | "create") | None => Ok(PaletteCommand::NewWorkspace),
-            Some(other) => Err(format!("unknown workspace command {other:?} (try :ws new)")),
+            Some("close") if parts.len() == 2 => Ok(PaletteCommand::CloseWorkspace),
+            Some(other) => Err(format!(
+                "unknown workspace command {other:?} (try :ws new|close)"
+            )),
         },
         "rename" | "rn" => {
             let (level, rest) = match parts.get(1).copied() {
@@ -116,10 +123,16 @@ pub fn parse_command(raw: &str) -> Result<PaletteCommand, String> {
         "wsnew" => Ok(PaletteCommand::NewWorkspace),
         "tab" => match parts.get(1).copied() {
             Some("new" | "n" | "create") | None => Ok(PaletteCommand::NewTab),
+            Some("close") if parts.len() == 2 => Ok(PaletteCommand::CloseTab),
+            Some("rename") if parts.len() == 2 => Ok(PaletteCommand::RenameTab),
+            Some("rename") => Ok(PaletteCommand::Rename {
+                level: RenameLevel::Tab,
+                name: Some(parts[2..].join(" ")),
+            }),
             Some("next" | "l") => Ok(PaletteCommand::NextTab),
             Some("prev" | "h") => Ok(PaletteCommand::PrevTab),
             Some(other) => Err(format!(
-                "unknown tab command {other:?} (try :tab new|next|prev)"
+                "unknown tab command {other:?} (try :tab new|next|prev|rename|close)"
             )),
         },
         "tabnew" | "tn" => Ok(PaletteCommand::NewTab),
@@ -251,6 +264,7 @@ pub fn parse_command(raw: &str) -> Result<PaletteCommand, String> {
             })
         }
         "tasks" | "top" | "lowmem" | "ps" => Ok(PaletteCommand::OpenTasksOverlay),
+        "mesh" | "network" if parts.len() == 1 => Ok(PaletteCommand::OpenNetwork),
         "hosts" | "machines" | "wg" => Ok(PaletteCommand::OpenMachinesOverlay),
         "plugins" | "plugin" => Ok(PaletteCommand::OpenPluginsOverlay),
         "remote" | "rt" => match parts[1..] {

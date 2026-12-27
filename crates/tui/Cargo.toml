@@ -8,7 +8,7 @@ publish.workspace = true
 [dependencies]
 poimen-sdk = { path = "../sdk" }
 poimen-local = { path = "../local" }
-crossterm = "0.29.0"
+crossterm = { version = "0.29.0", features = ["osc52"] }
 poimen-config = { path = "../config" }
 poimen-daemon = { path = "../daemon" }
 poimen-domain = { path = "../domain" }

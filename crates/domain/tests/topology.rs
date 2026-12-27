@@ -98,3 +98,24 @@ fn pane_context_emits_exact_poimen_env_vars() {
         )
     );
 }
+
+#[test]
+fn closing_never_orphans_live_panes_or_recycles_ids() {
+    let mut topology = Topology::new(MachineId::local(), Default::default());
+    let (ws, tab) = topology.ensure_default_target();
+    let sibling = topology.allocate_tab(ws).unwrap();
+    let session = SessionId::new(1);
+    let loc = topology
+        .allocate_pane(Some(ws), Some(tab), session)
+        .unwrap();
+    assert!(!topology.close_empty(ws, None));
+    assert!(!topology.close_empty(ws, Some(tab)));
+    assert!(topology.close_empty(ws, Some(sibling)));
+    assert_eq!(topology.location_for_session(session), Some(loc));
+    topology.close_pane(loc.pane);
+    assert!(topology.close_empty(ws, Some(tab)));
+    assert!(topology.workspaces()[&ws].is_empty());
+    assert!(topology.close_empty(ws, None));
+    let (new_ws, new_tab) = topology.ensure_default_target();
+    assert!(new_ws > ws && new_tab.number() > sibling.number());
+}

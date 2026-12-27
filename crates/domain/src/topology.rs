@@ -370,6 +370,29 @@ impl Topology {
         }
     }
 
+    /// Retire empty targets without recycling IDs. Closing a tab preserves its workspace.
+    pub fn close_empty(&mut self, workspace: WorkspaceId, tab: Option<TabId>) -> bool {
+        let Some(tabs) = self.workspaces.get_mut(&workspace) else {
+            return false;
+        };
+        let empty = |id: &TabId| self.tab_panes.get(id).is_some_and(BTreeSet::is_empty);
+        if let Some(id) = tab {
+            if !empty(&id) || !tabs.remove(&id) {
+                return false;
+            }
+            self.tab_panes.remove(&id);
+        } else {
+            if !tabs.iter().all(empty) {
+                return false;
+            }
+            for id in tabs.iter() {
+                self.tab_panes.remove(id);
+            }
+            self.workspaces.remove(&workspace);
+        }
+        true
+    }
+
     /// Undo only the empty targets added during the failed save. Keep the
     /// high watermarks so an ambiguous disk write cannot recycle an ID.
     pub fn discard_unpublished(&mut self, before: TopologyCounters) {

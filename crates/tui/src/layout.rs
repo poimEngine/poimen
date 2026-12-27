@@ -1,6 +1,7 @@
 //! Workspace shell layout, clickable Tab bar, Neo-tree Workspace explorer, Herdr-style Agents panel,
 //! and VT screen rendering driven by `poimen-config`.
 
+pub mod close;
 use crate::activity::AgentActivity;
 use crate::focus::FocusMode;
 use crate::git_changes::{WorktreeChangesGroup, flatten_change_items};
@@ -214,6 +215,7 @@ pub struct ViewState {
     pub pending: Vec<poimen_protocol::PendingJoinInfo>,
     /// The code of the request the user is being asked to approve (`a`, then `y`).
     pub pending_confirm: Option<String>,
+    pub network: crate::network::View,
     /// Local plugins for `OverlayMode::Plugins`.
     pub plugins: crate::plugins::View,
     /// The terminal on another machine being shown, if any.
@@ -230,11 +232,15 @@ const HELP_ROWS: &[&str] = &[
     "  Ctrl-\\               Exit PTY to NAV (keeps Esc & Ctrl-C for vim/k9s)",
     "  :send-sigquit        Send literal Ctrl-\\ (0x1c) to focused PTY",
     "  Ctrl-b l / Space a l Toggle Read-Only lock [RO] (:ro / :intervene)",
+    "  Prefix Shift-T rename tab | Shift-X close tab | Shift-D close workspace",
+    "  Del on workspace or tab: review close | y confirm | Enter or Esc cancel",
+    "  :tab rename [name] | :tab close | :ws close (active workspace)",
     "NAV Modals & LazyVim <Space> Leader:",
     "  R Roles | S Skills | G Git Diff | T Tasks | M Hosts (WG) | P Patterns | ? Help",
     "  F2 / Space r r Rename selected item | Ctrl-u clear | Enter save | Esc cancel",
     "  Space r s/n/l  Roles | Space s n/a/l Skills | Space g d Diff | Space l Tasks",
-    "  Space m        Hosts (:hosts): WireGuard machines + the poimen network",
+    "  Space m / M    Hosts (:hosts) | N Network (:mesh) | Tab switch sections",
+    "  Network        Enter choose | arrows move | Esc back | m toggle sidebar",
     "  In Hosts       a then y approve the first machine waiting to join | d deny it",
     "  In Hosts       m  show or hide other machines in the sidebar",
     "  :remote ID SESSION [write]   Terminal on another machine (ID: start of its id; Ctrl-\\ leaves)",
@@ -279,7 +285,7 @@ impl ViewState {
             OverlayMode::Work => self.work.lines.len(),
             OverlayMode::Remote => 0,
             OverlayMode::Catalog => self.catalog_lines.len(),
-            OverlayMode::Machines => self.machine_rows.len(),
+            OverlayMode::Machines => crate::network::len(self),
             OverlayMode::Plugins => self.plugins.rows.len(),
             OverlayMode::Help => HELP_ROWS.len(),
             OverlayMode::None => 0,
@@ -456,6 +462,12 @@ pub enum HitAction {
     ActivateTreeRow(usize),
     SelectTab(TabId),
     CloseTab(TabId),
+    CloseWorkspace(WorkspaceId),
+    RenameTab,
+    RenameSelected,
+    CloseSelected,
+    ConfirmClose,
+    CancelClose,
     FocusAgent(SessionId),
     ToggleFocusMode,
     ToggleReadOnly,
@@ -474,6 +486,7 @@ pub enum HitAction {
     OpenChangesOverlay,
     OpenTasksOverlay,
     OpenMachinesOverlay,
+    OpenNetwork,
     OpenPatternsOverlay,
     OpenHelpOverlay,
     CloseOverlay,
@@ -483,6 +496,9 @@ pub enum HitAction {
     FocusTaskSession(SessionId),
     StopTaskSession(SessionId),
     AttachMachineIndex(usize),
+    NetworkTab(crate::network::Tab),
+    NetworkRow(usize),
+    NetworkKey(crossterm::event::KeyCode),
     RunPatternIndex(usize),
     PrefillRoleNew,
     PrefillSkillNew,
@@ -557,7 +573,11 @@ pub fn render_with_layout(frame: &mut Frame<'_>, state: &ViewState) -> LayoutMet
     let top_h = if state.tui.show_top_bar { 1 } else { 0 };
     let show_tab_bar = state.tui.show_top_bar && state.has_topology();
     let tab_h = if show_tab_bar { 1 } else { 0 };
-    let foot_h = if state.tui.show_footer { 1 } else { 0 };
+    let foot_h = u16::from(
+        state.tui.show_footer
+            || state.status_message.is_some()
+            || matches!(state.focus, FocusMode::Command | FocusMode::Filter),
+    );
     let vertical = Layout::default()
         .direction(Direction::Vertical)
         .constraints([
@@ -598,7 +618,7 @@ pub fn render_with_layout(frame: &mut Frame<'_>, state: &ViewState) -> LayoutMet
     };
 
     metrics.panes = render_panes(frame, pane_area, state, &palette, &mut metrics.regions);
-    if state.tui.show_footer {
+    if foot_h > 0 {
         render_footer(frame, vertical[3], state, &palette, &mut metrics.regions);
     }
     if state.overlay != OverlayMode::None {
@@ -634,16 +654,19 @@ fn render_top_bar(
     regions: &mut Vec<HitRegion>,
 ) {
     let active_label = match state.active_session() {
-        Some(s) => {
-            let loc = match (s.workspace, s.tab) {
-                (Some(w), Some(t)) => format!("{w}:t{} ", t.number()),
-                _ => String::new(),
-            };
-            match s.child_pid {
-                Some(pid) => format!("{loc}{} (pid {pid}) [{}]", s.id, short_state(&s.state)),
-                None => format!("{loc}{} [{}]", s.id, short_state(&s.state)),
+        Some(s) => match (s.tab, s.child_pid) {
+            (Some(tab), _) => {
+                let name = s
+                    .names
+                    .workspace
+                    .as_deref()
+                    .map(|name| format!("{} ", fit_label(name, 12)))
+                    .unwrap_or_default();
+                format!("{name}{tab} {}", s.id)
             }
-        }
+            (None, Some(pid)) => format!("{} (pid {pid}) [{}]", s.id, short_state(&s.state)),
+            (None, None) => format!("{} [{}]", s.id, short_state(&s.state)),
+        },
         None => "no active session".to_string(),
     };
     let prefix_label = fmt_prefix(&state.keymap.prefix);
@@ -686,12 +709,16 @@ fn render_top_bar(
     };
 
     let brand = " poimen ";
-    let info = format!("| {} | {} | ", state.host_label, active_label);
+    let info = if state.has_topology() {
+        format!(" {} / {}  ", fit_label(&state.host_label, 12), active_label)
+    } else {
+        format!("| {} | {} | ", state.host_label, active_label)
+    };
     let mode_pill = format!(" {mode_label} ");
 
     let mut cursor_x = area.x;
     let brand_w = brand.chars().count() as u16;
-    let info_w = info.chars().count() as u16;
+    let info_w = Span::raw(&info).width() as u16;
     let mode_w = mode_pill.chars().count() as u16;
     cursor_x = cursor_x.saturating_add(brand_w).saturating_add(info_w);
 
@@ -780,11 +807,84 @@ fn render_top_bar(
         spans.push(Span::styled(badge, attn_style));
     }
 
+    let mut line = Line::from(spans);
     if let Some(bytes) = state.active_session().and_then(|s| s.memory_bytes) {
-        spans.push(Span::raw(format!(" | mem: {}", format_bytes_human(bytes))));
+        let size = format_bytes_human(bytes);
+        let memory = format!(" | mem: {size}");
+        let room = usize::from(area.width).saturating_sub(line.width() + 24);
+        if !state.has_topology() || memory.len() <= room {
+            line.push_span(memory);
+        } else if size.len() < room {
+            line.push_span(format!(" {size}"));
+        }
     }
-    let line = Line::from(spans);
+    let used = line.width() as u16;
     frame.render_widget(Paragraph::new(line).style(bar_style), area);
+    if state.has_topology() {
+        let actions = [
+            ("[?]", HitAction::OpenHelpOverlay),
+            ("[Network]", HitAction::OpenNetwork),
+            ("[Hosts]", HitAction::OpenMachinesOverlay),
+            ("[Skills]", HitAction::OpenSkillsOverlay),
+            ("[Roles]", HitAction::OpenRolesOverlay),
+            ("[Tasks]", HitAction::OpenTasksOverlay),
+            ("[Diff]", HitAction::OpenChangesOverlay),
+            ("[Patterns]", HitAction::OpenPatternsOverlay),
+        ];
+        let actions = if area.width < 100 {
+            &actions[..3]
+        } else {
+            &actions[..]
+        };
+        right_actions(frame, area, used, bar_style, actions, regions);
+    }
+}
+
+// Reserve space from the right, highest-priority actions first. Never expose a partial button.
+fn right_actions(
+    frame: &mut Frame<'_>,
+    area: Rect,
+    reserved: u16,
+    style: Style,
+    actions: &[(&str, HitAction)],
+    regions: &mut Vec<HitRegion>,
+) -> u16 {
+    let mut end = area.right();
+    if area.height == 0 {
+        return end;
+    }
+    for &(label, action) in actions {
+        let width = label.len() as u16;
+        if end.saturating_sub(area.x) < reserved.saturating_add(width + 1) {
+            break;
+        }
+        let rect = Rect::new(end - width, area.y, width, 1);
+        frame.render_widget(Paragraph::new(label).style(style), rect);
+        regions.push(HitRegion { rect, action });
+        end -= width + 1;
+    }
+    end
+}
+
+fn fit_label(text: &str, width: u16) -> String {
+    let span = Span::raw(text);
+    if span.width() <= usize::from(width) {
+        return text.to_owned();
+    }
+    let mut result = String::new();
+    let mut left = usize::from(width.saturating_sub(1));
+    for g in span.styled_graphemes(Style::default()) {
+        let w = Span::raw(g.symbol).width();
+        if w > left {
+            break;
+        }
+        result.push_str(g.symbol);
+        left -= w;
+    }
+    if width > 0 {
+        result.push('~');
+    }
+    result
 }
 
 fn render_tab_bar(
@@ -809,34 +909,77 @@ fn render_tab_bar(
         Some(w) => format!(" [{w}] "),
         None => " [ws] ".to_string(),
     };
-    let mut cursor_x = area.x;
-    let area_right = area.x.saturating_add(area.width);
-
+    frame.render_widget(Paragraph::new("").style(bar_style), area);
+    let actions = [
+        ("[+WS]", HitAction::NewWorkspace),
+        ("[+Tab]", HitAction::NewTab),
+        ("[Rename tab]", HitAction::RenameTab),
+    ];
+    let buttons = if state.active_tab.is_some() {
+        &actions[..]
+    } else {
+        &actions[..2]
+    };
+    let button_style = if ascii {
+        bar_style
+    } else {
+        bar_style.fg(palette.accent_pty)
+    };
+    let end = right_actions(
+        frame,
+        area,
+        16,
+        button_style.add_modifier(Modifier::BOLD),
+        buttons,
+        regions,
+    );
+    let mut cursor_x = area.x + ws_tag.len() as u16;
+    let available = end.saturating_sub(cursor_x);
     let mut spans = vec![Span::styled(
-        ws_tag.clone(),
+        ws_tag,
         Style::default().add_modifier(Modifier::BOLD),
     )];
-    cursor_x = cursor_x.saturating_add(ws_tag.chars().count() as u16);
+    let close_glyph = if ascii { "x" } else { "×" };
 
-    let close_glyph = if ascii { "x " } else { "× " };
-    let close_w = close_glyph.chars().count() as u16;
-
-    for (idx, item) in tabs.iter().enumerate() {
-        let attn = if item.has_attention { "!" } else { "" };
-        let star = if item.is_active { "*" } else { "" };
-        let pane_tag = if item.pane_count > 1 {
-            format!("({})", item.pane_count)
-        } else {
-            String::new()
-        };
-        let label = format!(" {}:{}{pane_tag}{attn}{star} ", idx + 1, item.label);
-        let w = label.chars().count() as u16;
-        if area.height > 0 && cursor_x < area_right {
-            regions.push(HitRegion {
-                rect: Rect::new(cursor_x, area.y, w.min(area_right - cursor_x), 1),
-                action: HitAction::SelectTab(item.id),
-            });
+    // Keep absolute tab numbers and scroll the visible range to follow the active tab.
+    let labels: Vec<_> = tabs
+        .iter()
+        .enumerate()
+        .map(|(idx, item)| {
+            let attn = if item.has_attention { "!" } else { "" };
+            let star = if item.is_active { "*" } else { "" };
+            let count = if item.pane_count > 1 {
+                format!("({})", item.pane_count)
+            } else {
+                String::new()
+            };
+            let prefix = format!(" {}:", idx + 1);
+            let suffix = format!("{count}{attn}{star} ");
+            let room = available
+                .saturating_sub((prefix.len() + suffix.len() + 2) as u16)
+                .min(20);
+            let label = format!("{prefix}{}{suffix}", fit_label(&item.label, room));
+            let width = Span::raw(&label).width() as u16;
+            (label, width)
+        })
+        .collect();
+    let mut first = tabs
+        .iter()
+        .position(|tab| tab.is_active)
+        .unwrap_or_default();
+    let mut used = labels.get(first).map_or(0, |(_, w)| w + 2);
+    while first > 0 && used + labels[first - 1].1 + 2 <= available {
+        first -= 1;
+        used += labels[first].1 + 2;
+    }
+    for (item, (label, w)) in tabs.iter().zip(labels).skip(first) {
+        if cursor_x.saturating_add(w + 2) > end || area.height == 0 {
+            break;
         }
+        regions.push(HitRegion {
+            rect: Rect::new(cursor_x, area.y, w, 1),
+            action: HitAction::SelectTab(item.id),
+        });
         let tab_style = if item.is_active {
             if ascii {
                 Style::default().add_modifier(Modifier::BOLD | Modifier::REVERSED)
@@ -866,52 +1009,16 @@ fn render_tab_bar(
         spans.push(Span::styled(label, tab_style));
         cursor_x = cursor_x.saturating_add(w);
 
-        if area.height > 0 && cursor_x < area_right {
-            regions.push(HitRegion {
-                rect: Rect::new(cursor_x, area.y, close_w.min(area_right - cursor_x), 1),
-                action: HitAction::CloseTab(item.id),
-            });
-        }
+        regions.push(HitRegion {
+            rect: Rect::new(cursor_x, area.y, 1, 1),
+            action: HitAction::CloseTab(item.id),
+        });
         spans.push(Span::styled(close_glyph, close_style));
-        cursor_x = cursor_x.saturating_add(close_w);
-
         spans.push(Span::raw(" "));
-        cursor_x = cursor_x.saturating_add(1);
+        cursor_x += 2;
     }
-
-    let action_pills: [(&str, HitAction); 9] = [
-        ("[+Tab]", HitAction::NewTab),
-        ("[+WS]", HitAction::NewWorkspace),
-        ("[Roles]", HitAction::OpenRolesOverlay),
-        ("[Skills]", HitAction::OpenSkillsOverlay),
-        ("[Diff]", HitAction::OpenChangesOverlay),
-        ("[Tasks]", HitAction::OpenTasksOverlay),
-        ("[Hosts]", HitAction::OpenMachinesOverlay),
-        ("[Patterns]", HitAction::OpenPatternsOverlay),
-        ("[?]", HitAction::OpenHelpOverlay),
-    ];
-    let pill_style = if ascii {
-        Style::default().add_modifier(Modifier::BOLD)
-    } else {
-        Style::default()
-            .fg(palette.accent_pty)
-            .add_modifier(Modifier::BOLD)
-    };
-    for (label, action) in action_pills {
-        let w = label.chars().count() as u16;
-        if area.height > 0 && cursor_x < area_right {
-            regions.push(HitRegion {
-                rect: Rect::new(cursor_x, area.y, w.min(area_right - cursor_x), 1),
-                action,
-            });
-        }
-        spans.push(Span::styled(label, pill_style));
-        cursor_x = cursor_x.saturating_add(w);
-        spans.push(Span::raw(" "));
-        cursor_x = cursor_x.saturating_add(1);
-    }
-
-    frame.render_widget(Paragraph::new(Line::from(spans)).style(bar_style), area);
+    let strip = Rect::new(area.x, area.y, end.saturating_sub(area.x), area.height);
+    frame.render_widget(Paragraph::new(Line::from(spans)).style(bar_style), strip);
 }
 
 fn render_workspace_and_agents_sidebar(
@@ -921,9 +1028,13 @@ fn render_workspace_and_agents_sidebar(
     palette: &Palette,
     metrics: &mut LayoutMetrics,
 ) {
+    let agents = (state.sessions.len().min(u16::MAX as usize) as u16)
+        .saturating_add(2)
+        .max(3)
+        .min(area.height.saturating_mul(2) / 5);
     let chunks = Layout::default()
         .direction(Direction::Vertical)
-        .constraints([Constraint::Percentage(60), Constraint::Percentage(40)])
+        .constraints([Constraint::Min(3), Constraint::Length(agents)])
         .split(area);
 
     render_workspace_tree_panel(frame, chunks[0], state, palette, &mut metrics.regions);
@@ -955,21 +1066,11 @@ fn render_workspace_tree_panel(
     } else {
         format!(" Workspaces [/{}] ", state.filter_input)
     };
-    let close_title = if ascii { "[x]" } else { "[×]" };
-    let close_title_style = if ascii {
-        Style::default().add_modifier(Modifier::BOLD)
-    } else {
-        Style::default().fg(Color::Red).add_modifier(Modifier::BOLD)
-    };
-    let mut block = Block::default()
+    let block = Block::default()
         .borders(Borders::ALL)
         .border_set(border_set)
         .border_style(border_style)
         .title(title);
-    if area.width >= 16 && area.height >= 2 {
-        block = block
-            .title_top(Line::from(Span::styled(close_title, close_title_style)).right_aligned());
-    }
     let inner = block.inner(area);
 
     let rows = state.tree_rows();
@@ -1017,7 +1118,17 @@ fn render_workspace_tree_panel(
                         Some(n) => format!("{n} {id}"),
                         None => id.to_string(),
                     };
-                    let text = format!("{arrow} {title} ({tab_count}t/{pane_count}p){attn}");
+                    let counts = format!(" ({tab_count}t/{pane_count}p)");
+                    let title =
+                        fit_label(&title, inner.width.saturating_sub(5 + attn.len() as u16));
+                    let counts = if Span::raw(&title).width() + counts.len() + 5 + attn.len()
+                        <= usize::from(inner.width)
+                    {
+                        &counts
+                    } else {
+                        ""
+                    };
+                    let text = format!("{arrow} {title}{attn}{counts}");
                     let style = if *has_attention && !ascii {
                         Style::default()
                             .fg(palette.accent_prefix)
@@ -1129,48 +1240,42 @@ fn render_workspace_tree_panel(
             } else {
                 base_style
             };
-            if inner.width > 0 {
+            let close = match row {
+                TreeRow::Workspace { id, .. } => Some(HitAction::CloseWorkspace(*id)),
+                TreeRow::Tab { id, .. } if is_sel => Some(HitAction::CloseTab(*id)),
+                _ => None,
+            }
+            .filter(|_| inner.width >= 10);
+            let width = inner
+                .width
+                .saturating_sub(if close.is_some() { 3 } else { 0 });
+            if width > 0 {
                 regions.push(HitRegion {
-                    rect: Rect::new(inner.x, inner.y.saturating_add(y), inner.width, 1),
+                    rect: Rect::new(inner.x, inner.y + y, width, 1),
                     action,
                 });
             }
-            lines.push(Line::from(Span::styled(text, row_style)));
-        }
-
-        // Clickable "[+Tab]" / "[+WS]" quick row beneath the tree when vertical space allows.
-        let btn_y = u16::try_from(rows.len())
-            .unwrap_or(u16::MAX)
-            .saturating_add(1);
-        if btn_y < inner.height && inner.width >= 12 {
-            lines.push(Line::default());
-            let btn_style = if ascii {
-                Style::default().add_modifier(Modifier::BOLD)
-            } else {
-                Style::default()
-                    .fg(palette.accent_pty)
-                    .add_modifier(Modifier::BOLD)
-            };
-            let t_lbl = " [+Tab]";
-            let w_lbl = " [+WS]";
-            lines.push(Line::from(vec![
-                Span::styled(t_lbl, btn_style),
-                Span::styled(w_lbl, btn_style),
-            ]));
-            let tx = inner.x;
-            let tw = (t_lbl.len() as u16).min(inner.width);
-            regions.push(HitRegion {
-                rect: Rect::new(tx, inner.y.saturating_add(btn_y), tw, 1),
-                action: HitAction::NewTab,
-            });
-            let wx = tx.saturating_add(tw);
-            if wx < inner.x.saturating_add(inner.width) {
-                let ww = (w_lbl.len() as u16).min(inner.x.saturating_add(inner.width) - wx);
+            let mut line = Line::styled(fit_label(&text, width), row_style);
+            if is_sel || close.is_some() {
+                line.push_span(Span::styled(
+                    " ".repeat(usize::from(width).saturating_sub(line.width())),
+                    row_style,
+                ));
+            }
+            if let Some(action) = close {
+                let glyph = if ascii { "[x]" } else { "[×]" };
+                let style = if ascii || is_sel {
+                    row_style
+                } else {
+                    Style::default().fg(palette.border_inactive)
+                };
+                line.push_span(Span::styled(glyph, style));
                 regions.push(HitRegion {
-                    rect: Rect::new(wx, inner.y.saturating_add(btn_y), ww, 1),
-                    action: HitAction::NewWorkspace,
+                    rect: Rect::new(inner.x + width, inner.y + y, 3, 1),
+                    action,
                 });
             }
+            lines.push(line);
         }
     }
 
@@ -1203,21 +1308,11 @@ fn render_agents_panel(
     } else {
         Style::default().fg(palette.border_inactive)
     };
-    let close_title = if ascii { "[x]" } else { "[×]" };
-    let close_title_style = if ascii {
-        Style::default().add_modifier(Modifier::BOLD)
-    } else {
-        Style::default().fg(Color::Red).add_modifier(Modifier::BOLD)
-    };
-    let mut block = Block::default()
+    let block = Block::default()
         .borders(Borders::ALL)
         .border_set(border_set)
         .border_style(border_style)
         .title(title);
-    if area.width >= 16 && area.height >= 2 {
-        block = block
-            .title_top(Line::from(Span::styled(close_title, close_title_style)).right_aligned());
-    }
     let inner = block.inner(area);
 
     let focus = entries
@@ -1251,11 +1346,22 @@ fn render_agents_panel(
             };
             let unseen_tag = if entry.unseen { " *" } else { "" };
             let mark = entry.mark.map(|m| format!("[{m}] ")).unwrap_or_default();
-            let text = format!(
-                "{icon} {mark}{}{identity_tag} [{}]{loc}{unseen_tag}",
-                entry.display_name,
-                entry.activity.label()
-            );
+            let name = format!("{icon} {mark}{}", entry.display_name);
+            let activity = entry.activity.label();
+            let text = if inner.width < 26 {
+                let room = inner.width.saturating_sub((activity.len() + 1) as u16);
+                let name = fit_label(&name, room);
+                let pad = usize::from(room).saturating_sub(Span::raw(&name).width());
+                format!("{name}{} {activity}", " ".repeat(pad))
+            } else {
+                let mut text = format!("{name}{identity_tag}");
+                for tag in [unseen_tag.to_string(), format!(" [{activity}]"), loc] {
+                    if Span::raw(&text).width() + tag.len() <= usize::from(inner.width) {
+                        text.push_str(&tag);
+                    }
+                }
+                text
+            };
             let style = if entry.is_focused {
                 if ascii {
                     Style::default().add_modifier(Modifier::REVERSED)
@@ -1274,7 +1380,10 @@ fn render_agents_panel(
                     action: HitAction::FocusAgent(entry.session),
                 });
             }
-            lines.push(Line::from(Span::styled(text, style)));
+            lines.push(Line::from(Span::styled(
+                fit_label(&text, inner.width),
+                style,
+            )));
         }
     }
     frame.render_widget(Paragraph::new(lines).block(block), area);
@@ -1418,12 +1527,30 @@ fn render_panes(
             .borders(Borders::ALL)
             .border_set(border_set)
             .title(" Terminal ");
-        let msg = format!(
-            "No running sessions. Press {} {} or click [+Tab] to start a shell.",
-            fmt_prefix(&state.keymap.prefix),
-            state.keymap.new_session
-        );
-        frame.render_widget(Paragraph::new(msg).block(block), area);
+        let inner = block.inner(area);
+        frame.render_widget(block, area);
+        if inner.height >= 3 && inner.width >= 17 {
+            let y = inner.y + inner.height / 2;
+            let label = "[+ New workspace]";
+            let rect = Rect::new(
+                inner.x + (inner.width - label.len() as u16) / 2,
+                y,
+                label.len() as u16,
+                1,
+            );
+            frame.render_widget(
+                Paragraph::new("No running sessions").centered(),
+                Rect::new(inner.x, y - 1, inner.width, 1),
+            );
+            frame.render_widget(
+                Paragraph::new(label).style(Style::default().add_modifier(Modifier::REVERSED)),
+                rect,
+            );
+            regions.push(HitRegion {
+                rect,
+                action: HitAction::NewWorkspace,
+            });
+        }
         return Vec::new();
     }
 
@@ -1581,15 +1708,17 @@ fn render_footer(
     };
 
     if state.focus == FocusMode::Command {
-        let prompt = format!(
-            " :{}  (ws new | tabnew | agent <name> | vs | sp | nb | zoom | reload | q)",
-            state.command_input
-        );
+        let hint = if state.command_input.starts_with("rename ") {
+            "Enter save | Ctrl-u clear | Esc cancel"
+        } else {
+            "ws new | tab rename | tab close | ws close | help"
+        };
+        let prompt = format!(" :{}  {hint}", state.command_input);
         frame.render_widget(Paragraph::new(prompt).style(style), area);
         if area.width > 2 && area.height > 0 {
             let cx = area
                 .x
-                .saturating_add(2 + state.command_input.chars().count() as u16)
+                .saturating_add(2 + Span::raw(&state.command_input).width() as u16)
                 .min(area.x.saturating_add(area.width.saturating_sub(1)));
             frame.set_cursor_position(Position::new(cx, area.y));
         }
@@ -1613,8 +1742,8 @@ fn render_footer(
         let hint = match state.leader_seq.as_str() {
             " " => " <Space>: e explorer | w window/ws | t tab | a agent | c config",
             " r" => " <Space>r: r rename | l roles | n new-role | s spawn",
-            " w" => " <Space>w: v vsplit | s hsplit | w next-pane | z zoom | n new-ws | q stop",
-            " t" => " <Space>t: n new-tab | l next-tab | h prev-tab",
+            " w" => " <Space>w: v/s split | w pane | z zoom | n new-ws | x close-ws | q stop",
+            " t" => " <Space>t: n new | r rename | x close | l next | h prev",
             " a" => " <Space>a: n next-blocked-agent",
             " c" => " <Space>c: r reload-config",
             _ => " <Space>: Esc cancel",
@@ -1667,17 +1796,63 @@ fn render_footer(
             format!("[{} side]", km.toggle_sidebar),
             HitAction::ToggleSidebar,
         ),
+        (format!("[{} detach]", km.detach), HitAction::QuitDetach),
         (
             format!("[{} reload]", km.reload_config),
             HitAction::ReloadConfig,
         ),
-        (format!("[{} detach]", km.detach), HitAction::QuitDetach),
     ];
     if wide {
         buttons.push(("[: cmd]".to_string(), HitAction::OpenCommandPalette));
         buttons.push(("[R roles]".to_string(), HitAction::OpenRolesOverlay));
         buttons.push(("[S skills]".to_string(), HitAction::OpenSkillsOverlay));
         buttons.push(("[? help]".to_string(), HitAction::OpenHelpOverlay));
+    }
+
+    if state.has_topology() && state.focus == FocusMode::Pty {
+        buttons.insert(
+            0,
+            (
+                format!("[{} Nav]", km.focus_nav),
+                HitAction::ToggleFocusMode,
+            ),
+        );
+    }
+    if state.prefix_armed
+        && let Some(tab) = state.active_tab
+    {
+        buttons = vec![
+            ("[T Rename tab]".into(), HitAction::RenameTab),
+            ("[X Close tab]".into(), HitAction::CloseTab(tab)),
+            (
+                "[D Close workspace]".into(),
+                HitAction::CloseWorkspace(tab.workspace()),
+            ),
+            (format!("[{} Detach]", km.detach), HitAction::QuitDetach),
+        ];
+    }
+    if state.has_topology() && state.focus == FocusMode::Nav && state.sidebar_open {
+        buttons.clear();
+        let rows = state.tree_rows();
+        let row = rows.get(state.tree_selected);
+        if matches!(
+            row,
+            Some(TreeRow::Workspace { .. } | TreeRow::Tab { .. } | TreeRow::Pane { .. })
+        ) {
+            buttons.push(("[F2 Rename]".into(), HitAction::RenameSelected));
+        }
+        if matches!(row, Some(TreeRow::Workspace { .. } | TreeRow::Tab { .. })) {
+            buttons.push(("[Del Close]".into(), HitAction::CloseSelected));
+        }
+        buttons.extend([
+            ("[: Cmd]".into(), HitAction::OpenCommandPalette),
+            ("[? Help]".into(), HitAction::OpenHelpOverlay),
+            (
+                format!("[{} Side]", km.toggle_sidebar),
+                HitAction::ToggleSidebar,
+            ),
+            (format!("[{} Detach]", km.detach), HitAction::QuitDetach),
+        ]);
     }
 
     let btn_style = if ascii {
@@ -1699,6 +1874,9 @@ fn render_footer(
             cursor_x = cursor_x.saturating_add(1);
         }
         let w = label.chars().count() as u16;
+        if state.has_topology() && cursor_x.saturating_add(w) > area_right {
+            break;
+        }
         if area.height > 0 && cursor_x < area_right {
             regions.push(HitRegion {
                 rect: Rect::new(cursor_x, area.y, w.min(area_right - cursor_x), 1),
@@ -1957,10 +2135,10 @@ fn render_modal_overlay(
                 mem_tag
             )
         }
-        OverlayMode::Machines => format!(
-            " Remote Machines / WireGuard ({}) — Enter/click [Attach] | Esc close ",
-            state.machine_rows.len()
-        ),
+        OverlayMode::Machines if state.network.tab == crate::network::Tab::Hosts => {
+            " Remote Machines / WireGuard + Poimen Network ".into()
+        }
+        OverlayMode::Machines => " Poimen Network ".into(),
         OverlayMode::Plugins => format!(
             " Plugins ({}) | e enable | r reload | d disable | Esc close ",
             state.plugins.rows.len()
@@ -2013,6 +2191,10 @@ fn render_modal_overlay(
         return;
     }
 
+    if state.overlay == OverlayMode::Machines {
+        machines::draw(frame, inner, state, palette, ascii, regions);
+        return;
+    }
     if state.overlay == OverlayMode::Remote {
         render_remote_body(frame, inner, state, ascii);
         return;
@@ -2218,10 +2400,7 @@ fn render_modal_overlay(
             render_tasks_modal_body(frame, body_area, state, palette, ascii, regions);
             return;
         }
-        OverlayMode::Machines => {
-            render_machines_modal_body(frame, body_area, state, palette, ascii, regions);
-            return;
-        }
+        OverlayMode::Machines => unreachable!(),
         OverlayMode::Patterns => {
             render_patterns_modal_body(frame, body_area, state, palette, ascii, regions);
             return;
@@ -2534,182 +2713,7 @@ fn render_tasks_modal_body(
     frame.render_widget(Paragraph::new(lines), area);
 }
 
-fn render_machines_modal_body(
-    frame: &mut Frame<'_>,
-    area: Rect,
-    state: &ViewState,
-    palette: &Palette,
-    ascii: bool,
-    regions: &mut Vec<HitRegion>,
-) {
-    let mut lines: Vec<Line<'_>> = vec![Line::from(Span::styled(
-        format!(
-            " {:<12} {:<6} {:<16} {:<6} {:<10} ACTION",
-            "MACHINE", "ROLE", "WG ADDRESS", "IFACE", "PRESENCE"
-        ),
-        Style::default().add_modifier(Modifier::BOLD),
-    ))];
-    for (idx, y, m) in visible_rows(
-        &state.machine_rows,
-        state.overlay_selected,
-        area.height.saturating_sub(1),
-    ) {
-        let y_off = y + 1;
-        let selected = idx == state.overlay_selected;
-        let marker = if selected { ">" } else { " " };
-        let iface = m.wireguard_iface.as_deref().unwrap_or("-");
-        let action_lbl = if m.is_local { "[Local]" } else { "[Attach]" };
-        let row = format!(
-            "{marker}{:<12} {:<6} {:<16} {:<6} {:<10} {action_lbl}",
-            truncate_chars(&m.name, 12),
-            truncate_chars(&m.role, 6),
-            truncate_chars(&m.address, 16),
-            truncate_chars(iface, 6),
-            m.presence.badge(),
-        );
-        let st = if selected {
-            if ascii {
-                Style::default().add_modifier(Modifier::BOLD | Modifier::REVERSED)
-            } else {
-                Style::default()
-                    .bg(palette.selection_bg)
-                    .fg(palette.selection_fg)
-                    .add_modifier(Modifier::BOLD)
-            }
-        } else {
-            Style::default()
-        };
-        regions.push(HitRegion {
-            rect: Rect::new(area.x, area.y + y_off, area.width, 1),
-            action: HitAction::AttachMachineIndex(idx),
-        });
-        lines.push(Line::from(Span::styled(row, st)));
-    }
-    render_fleet(&mut lines, area, state);
-    render_pending(&mut lines, area, state);
-    if (state.machine_rows.len() as u16
-        + 2
-        + fleet_height(&state.fleet)
-        + 2
-        + state.pending.len() as u16)
-        < area.height
-    {
-        lines.push(Line::default());
-        lines.push(Line::from(
-            " Configure WireGuard peers under [machines.<name>] in ~/.config/poimen/config.toml (private VPN IPs only).",
-        ));
-    }
-    frame.render_widget(Paragraph::new(lines), area);
-}
-
-/// Lines the fleet section needs: a blank, a title, and a header plus a row each (or one note).
-fn fleet_height(fleet: &FleetView) -> u16 {
-    let body = match &fleet.note {
-        Some(_) => 1,
-        None => 1 + fleet.rows.len(),
-    };
-    (2 + body) as u16
-}
-
-fn fleet_presence(state: &str) -> &'static str {
-    match state {
-        "online" => MachinePresence::Online,
-        "offline" => MachinePresence::Offline,
-        _ => MachinePresence::Unknown,
-    }
-    .badge()
-}
-
-/// The network machines under the WireGuard table. ASCII only and within 60 columns, so it reads
-/// the same at 80x24, in a plain terminal and over SSH (`09`).
-fn render_fleet(lines: &mut Vec<Line<'static>>, area: Rect, state: &ViewState) {
-    // The network section comes after the machine rows that fit; never push them out of the modal.
-    let used = lines.len() as u16;
-    if used + 3 > area.height {
-        return;
-    }
-    lines.push(Line::default());
-    lines.push(Line::from(Span::styled(
-        " NETWORK (poimen mesh)".to_string(),
-        Style::default().add_modifier(Modifier::BOLD),
-    )));
-    lines.push(Line::from(format!(
-        " m: other machines in the sidebar are {}",
-        if state.remote_tree.hidden {
-            "OFF"
-        } else {
-            "ON"
-        }
-    )));
-    if let Some(note) = &state.fleet.note {
-        lines.push(Line::from(format!(
-            " {}",
-            truncate_chars(note, area.width.saturating_sub(2) as usize)
-        )));
-        return;
-    }
-    lines.push(Line::from(Span::styled(
-        format!(
-            " {:<12} {:<10} {:<7} {:>6} {:>6} {:>4} {:>8}",
-            "MACHINE", "STATE", "VIA", "RTT", "AGE", "SESS", "FREE"
-        ),
-        Style::default().add_modifier(Modifier::BOLD),
-    )));
-    let room = area.height.saturating_sub(lines.len() as u16) as usize;
-    for r in state.fleet.rows.iter().take(room) {
-        let dash = || "-".to_string();
-        let free = r
-            .mem_available_mib
-            .map_or_else(dash, |m| format!("{:.1}G", m as f64 / 1024.0));
-        lines.push(Line::from(format!(
-            " {:<12} {:<10} {:<7} {:>6} {:>6} {:>4} {:>8}",
-            // The fingerprint: the first 12 characters of the id, the same as `poimen mesh fleet`.
-            r.id.chars().take(12).collect::<String>(),
-            fleet_presence(&r.state),
-            r.transport.clone().unwrap_or_else(dash),
-            r.rtt_ms.map_or_else(dash, |v| format!("{v}ms")),
-            r.age_secs.map_or_else(dash, |v| format!("{v}s")),
-            r.sessions.map_or_else(dash, |v| v.to_string()),
-            free,
-        )));
-    }
-}
-
-/// The machines asking to join, with the code to compare with the one on their own screen. Only the
-/// oldest can be answered (`a` approve, `d` deny), so the code on screen is the code acted on.
-fn render_pending(lines: &mut Vec<Line<'static>>, area: Rect, state: &ViewState) {
-    if state.pending.is_empty() || lines.len() as u16 + 3 > area.height {
-        return;
-    }
-    lines.push(Line::default());
-    lines.push(Line::from(Span::styled(
-        " WAITING TO JOIN - compare the code with the other screen".to_string(),
-        Style::default().add_modifier(Modifier::BOLD),
-    )));
-    let room = area.height.saturating_sub(lines.len() as u16) as usize;
-    for (n, p) in state
-        .pending
-        .iter()
-        .take(room.saturating_sub(1))
-        .enumerate()
-    {
-        let id: String = p.member.chars().take(12).collect();
-        let mark = if n == 0 { ">" } else { " " };
-        lines.push(Line::from(format!(
-            "{mark}{}  {id}  {}s ago",
-            p.code, p.age_secs
-        )));
-    }
-    if lines.len() < area.height as usize {
-        let hint = match (&state.pending_confirm, state.pending.first()) {
-            (Some(code), Some(first)) if *code == first.code => {
-                format!(" Approve {code}? y = yes, n = no")
-            }
-            _ => " a approve first | d deny first".to_string(),
-        };
-        lines.push(Line::from(hint));
-    }
-}
+mod machines;
 
 fn render_patterns_modal_body(
     frame: &mut Frame<'_>,
