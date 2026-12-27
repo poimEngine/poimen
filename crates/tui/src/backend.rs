@@ -11,6 +11,7 @@ use crate::layout::{
     SessionNames, SessionSummary, SkillOverlayRow, ViewState, render_with_layout,
 };
 use crate::mouse::encode_pty_mouse;
+use crate::network::{self, Effect, Screen, Tab, Update};
 use crate::split::{PaneLayout, SplitAxis};
 use crate::workspace_tree::{Directory, TreeRow, build_tab_bar};
 use crossterm::event::{
@@ -570,7 +571,7 @@ fn load_fleet(daemon: &mut DaemonConn) -> FleetView {
     match daemon.call(RequestBody::MeshFleet) {
         Ok(ResponseBody::MeshFleet { rows }) if rows.is_empty() => FleetView {
             rows,
-            note: Some("no other machines: poimen mesh create | invite | join".into()),
+            note: Some("No peers. Open Network to create, join or pair (poimen mesh).".into()),
         },
         Ok(ResponseBody::MeshFleet { rows }) => FleetView { rows, note: None },
         Ok(ResponseBody::Error { message, .. }) => FleetView {
@@ -613,10 +614,40 @@ fn answer_pending(daemon: &mut DaemonConn, code: &str, approve: bool) -> String 
 
 /// `answer_pending`, then bring the open Hosts modal up to date.
 fn answer_and_refresh(daemon: &mut DaemonConn, state: &mut ViewState, code: &str, approve: bool) {
-    state.status_message = Some(answer_pending(daemon, code, approve));
-    state.pending = load_pending(daemon);
-    state.fleet = load_fleet(daemon);
+    state.network.note = answer_pending(daemon, code, approve);
     state.pending_confirm = None;
+    refresh_network(daemon, state);
+}
+
+fn refresh_network(daemon: &mut DaemonConn, state: &mut ViewState) -> bool {
+    let fleet = load_fleet(daemon);
+    let pending = load_pending(daemon);
+    let (status, role) = match daemon.call(RequestBody::MeshStatus) {
+        Ok(ResponseBody::MeshNetwork {
+            network_id, role, ..
+        }) => {
+            let status = network_id.map_or_else(
+                || "No network yet. Choose Create or Join.".into(),
+                |id| format!("{id}  |  {role}"),
+            );
+            (status, Some(role))
+        }
+        _ if !state.network.mesh.enabled => ("Link off. Enable it in Settings.".into(), None),
+        _ => ("Link unavailable. Run diagnostics.".into(), None),
+    };
+    state.network.role = role;
+    let changed =
+        fleet != state.fleet || pending != state.pending || status != state.network.status;
+    if let Some(i) = network::request_index(state)
+        && state.pending.get(i).map(|p| (&p.member, &p.code))
+            != pending.get(i).map(|p| (&p.member, &p.code))
+    {
+        state.pending_confirm = None;
+    }
+    state.network.status = status;
+    state.fleet = fleet;
+    state.pending = pending;
+    changed
 }
 
 /// Start opening `session` on the machine whose id starts with `machine` (it must name exactly
@@ -1175,6 +1206,7 @@ pub fn run_tui(runtime_dir: &Path, poimen_exe: &Path, ascii_only: bool) -> Resul
         fleet: Default::default(),
         pending: Vec::new(),
         pending_confirm: None,
+        network: Default::default(),
         plugins: Default::default(),
         remote: Default::default(),
         machine_rows: Vec::new(),
@@ -1201,6 +1233,8 @@ pub fn run_tui(runtime_dir: &Path, poimen_exe: &Path, ascii_only: bool) -> Resul
     notices.poll(&mut |r| daemon.call(r)); // from here on, everything is news
     let mut remote_term: Option<crate::remote::RemoteTerm> = None;
     let mut remote_poller = RemotePoller::new();
+    let mut network_job: Option<Receiver<Update>> = None;
+    let mut host_probes: Option<Receiver<(usize, MachinePresence)>> = None;
     let mut want_remote: Option<(String, String, bool)> = None;
     let mut remote_pending: Option<mpsc::Receiver<Result<crate::remote::RemoteTerm, String>>> =
         None;
@@ -1394,16 +1428,7 @@ pub fn run_tui(runtime_dir: &Path, poimen_exe: &Path, ascii_only: bool) -> Resul
             needs_draw |= remote_poller.tick(&mut daemon, &mut state);
             // Presence and age move on their own: keep the open Hosts modal current.
             if state.overlay == OverlayMode::Machines {
-                let fresh = load_fleet(&mut daemon);
-                if fresh != state.fleet {
-                    state.fleet = fresh;
-                    needs_draw = true;
-                }
-                let pending = load_pending(&mut daemon);
-                if pending != state.pending {
-                    state.pending = pending;
-                    needs_draw = true;
-                }
+                needs_draw |= refresh_network(&mut daemon, &mut state);
             }
             if state.overlay == OverlayMode::Plugins {
                 let before = state.plugins.clone();
@@ -1532,6 +1557,63 @@ pub fn run_tui(runtime_dir: &Path, poimen_exe: &Path, ascii_only: bool) -> Resul
                 }
             }
         }
+        if state.overlay != OverlayMode::Machines {
+            state.network.screen = Screen::Menu;
+            state.pending_confirm = None;
+            host_probes = None;
+        } else if state.network.tab == Tab::Hosts && state.machine_rows.is_empty() {
+            let cfg = current_cfg
+                .as_ref()
+                .map(|c| c.get().config.clone())
+                .unwrap_or_default();
+            host_probes = refresh_machines_modal(&mut state, &cfg);
+        }
+        if let Some(rx) = &host_probes {
+            for (index, presence) in rx.try_iter() {
+                if let Some(row) = state.machine_rows.get_mut(index) {
+                    row.presence = presence;
+                    needs_draw = true;
+                }
+            }
+        }
+        guard.set_paste(
+            state.overlay == OverlayMode::Machines || chat.as_ref().is_some_and(|c| c.is_open()),
+        );
+        if let Some(job) = &network_job {
+            let update = match job.try_recv() {
+                Ok(update) => Some(update),
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    Some(Update::Done("Network worker stopped.".into()))
+                }
+                Err(mpsc::TryRecvError::Empty) => None,
+            };
+            if let Some(update) = update {
+                needs_draw = true;
+                if !matches!(update, Update::Code(_)) {
+                    network_job = None;
+                }
+                if let Screen::Busy(message) = &mut state.network.screen {
+                    match update {
+                        Update::Code(code) => {
+                            *message = format!(
+                                "Compare code {code} on the other machine. Waiting for approval..."
+                            )
+                        }
+                        Update::Report(title, text, copy) => {
+                            state.network.report(title, text, copy)
+                        }
+                        Update::Done(message) => {
+                            state.network.screen = Screen::Menu;
+                            state.network.note = message;
+                            refresh_network(&mut daemon, &mut state);
+                            state.overlay_selected = state.network.initial_row();
+                        }
+                    }
+                } else if let Update::Done(message) = update {
+                    state.status_message = Some(message);
+                }
+            }
+        }
         state.focus = router.focus;
         state.prefix_armed = router.prefix_armed;
         state.leader_seq = router.leader_seq.clone();
@@ -1593,6 +1675,122 @@ pub fn run_tui(runtime_dir: &Path, poimen_exe: &Path, ascii_only: bool) -> Resul
                     event = Event::FocusLost;
                 }
             }
+            if state.overlay == OverlayMode::Machines {
+                let key = match &event {
+                    Event::Key(k) if k.kind != KeyEventKind::Release => Some(*k),
+                    Event::Paste(text) => {
+                        state.network.paste(text);
+                        needs_draw = true;
+                        None
+                    }
+                    Event::Mouse(m)
+                        if state.tui.mouse && m.kind == MouseEventKind::Down(MouseButton::Left) =>
+                    {
+                        match last_layout.hit_test(m.column, m.row) {
+                            Some(HitAction::NetworkTab(tab)) => {
+                                network::select(&mut state, tab);
+                                needs_draw = true;
+                                None
+                            }
+                            Some(HitAction::NetworkRow(row)) => {
+                                state.overlay_selected = row;
+                                state.pending_confirm = None;
+                                Some(KeyCode::Enter.into())
+                            }
+                            Some(HitAction::NetworkKey(code)) => Some(code.into()),
+                            _ => None,
+                        }
+                    }
+                    Event::Mouse(m)
+                        if state.tui.mouse
+                            && matches!(state.network.screen, Screen::Report { .. }) =>
+                    {
+                        match m.kind {
+                            MouseEventKind::ScrollDown => Some(KeyCode::Down.into()),
+                            MouseEventKind::ScrollUp => Some(KeyCode::Up.into()),
+                            _ => None,
+                        }
+                    }
+                    _ => None,
+                };
+                if let Some(key) = key {
+                    needs_draw = true;
+                    let effect = network::key(&mut state, key);
+                    event = if matches!(effect, Effect::Pass) {
+                        Event::Key(key)
+                    } else {
+                        Event::FocusLost
+                    };
+                    match effect {
+                        Effect::Pass | Effect::Handled => {}
+                        Effect::Answer(code, approve) => {
+                            answer_and_refresh(&mut daemon, &mut state, &code, approve)
+                        }
+                        Effect::Sidebar => {
+                            state.remote_tree.hidden = !state.remote_tree.hidden;
+                            remote_poller.last = None;
+                        }
+                        Effect::Copy(text) => {
+                            use crossterm::clipboard::CopyToClipboard;
+                            state.network.note = match execute!(
+                                guard.terminal.backend_mut(),
+                                CopyToClipboard::to_clipboard_from(text)
+                            ) {
+                                Ok(()) => {
+                                    "Copy requested (requires terminal OSC 52 support).".into()
+                                }
+                                Err(e) => e.to_string(),
+                            };
+                        }
+                        Effect::Save(edit) => {
+                            let saved = cfg_root
+                                .as_deref()
+                                .ok_or_else(|| "No user config directory.".to_string())
+                                .and_then(|root| {
+                                    poimen_config::mesh::edit_mesh_options(&user_file(root), [edit])
+                                        .map_err(|e| e.to_string())
+                                });
+                            match saved {
+                                Ok(written) => {
+                                    let mesh = &mut state.network.mesh;
+                                    mesh.enabled = written.enabled;
+                                    mesh.relays = written.relays;
+                                    mesh.bind = written.bind;
+                                    mesh.port = written.port;
+                                    mesh.advertise = written.advertise;
+                                    state.network.screen = Screen::Menu;
+                                    state.network.restart = true;
+                                    state.network.note.clear();
+                                    if let Some(root) = cfg_root.as_deref() {
+                                        reload_config_quiet(
+                                            &mut state,
+                                            &mut current_cfg,
+                                            &mut router,
+                                            &mut guard,
+                                            root,
+                                            project_cfg.as_deref(),
+                                            euid,
+                                        );
+                                    }
+                                }
+                                Err(e) => state.network.note = e,
+                            }
+                        }
+                        Effect::Request(_) | Effect::Read(_) => {
+                            if network_job.is_none() {
+                                state.network.screen = Screen::Busy("Contacting Poimen...".into());
+                                state.network.note.clear();
+                                network_job =
+                                    Some(network::start(effect, &runtime_dir, poimen_exe));
+                            } else {
+                                state.network.note =
+                                    "Another network operation is still running.".into();
+                            }
+                        }
+                    }
+                }
+            }
+
             let pending_action: Option<Action> = match event {
                 Event::Key(key) => {
                     if key.kind == KeyEventKind::Release {
@@ -1701,12 +1899,8 @@ pub fn run_tui(runtime_dir: &Path, poimen_exe: &Path, ascii_only: bool) -> Resul
                                 state.overlay_selected = 0;
                                 None
                             }
-                            KeyCode::Char('M') => {
-                                refresh_machines_modal(&mut state, &active_cfg);
-                                state.overlay = OverlayMode::Machines;
-                                state.overlay_selected = 0;
-                                None
-                            }
+                            KeyCode::Char('M') => Some(Action::OpenMachinesOverlay),
+                            KeyCode::Char('N') => Some(Action::OpenNetwork),
                             KeyCode::Char('P') => {
                                 state.pattern_rows =
                                     active_cfg.patterns.values().cloned().collect();
@@ -1772,46 +1966,10 @@ pub fn run_tui(runtime_dir: &Path, poimen_exe: &Path, ascii_only: bool) -> Resul
                                 }
                                 None
                             }
-                            KeyCode::Char('m') if state.overlay == OverlayMode::Machines => {
-                                state.remote_tree.hidden = !state.remote_tree.hidden;
-                                // Looking again right away when they come back.
-                                remote_poller.last = None;
-                                state.status_message = Some(
-                                    if state.remote_tree.hidden {
-                                        "other machines hidden from the sidebar"
-                                    } else {
-                                        "other machines shown in the sidebar"
-                                    }
-                                    .into(),
-                                );
-                                None
-                            }
-                            KeyCode::Char('a') if state.overlay == OverlayMode::Machines => {
-                                // Ask first: approving lets a machine into the network.
-                                state.pending_confirm =
-                                    state.pending.first().map(|p| p.code.clone());
-                                None
-                            }
-                            KeyCode::Char('y') if state.overlay == OverlayMode::Machines => {
-                                // Only the request on screen, and only if it is still the first.
-                                if let Some(code) = state.pending_confirm.clone()
-                                    && state.pending.first().is_some_and(|p| p.code == code)
-                                {
-                                    answer_and_refresh(&mut daemon, &mut state, &code, true);
-                                }
-                                None
-                            }
-                            KeyCode::Char('n') if state.overlay == OverlayMode::Machines => {
-                                state.pending_confirm = None;
-                                None
-                            }
-                            KeyCode::Char('d') if state.overlay == OverlayMode::Machines => {
-                                if let Some(code) = state.pending.first().map(|p| p.code.clone()) {
-                                    answer_and_refresh(&mut daemon, &mut state, &code, false);
-                                }
-                                None
-                            }
-                            KeyCode::Enter if state.overlay == OverlayMode::Machines => {
+                            KeyCode::Enter
+                                if state.overlay == OverlayMode::Machines
+                                    && state.network.tab == Tab::Hosts =>
+                            {
                                 if let Some(m) =
                                     state.machine_rows.get(state.overlay_selected).cloned()
                                 {
@@ -2140,6 +2298,12 @@ pub fn run_tui(runtime_dir: &Path, poimen_exe: &Path, ascii_only: bool) -> Resul
                                     needs_draw = true;
                                     Some(Action::OpenTasksOverlay)
                                 }
+                                Some(HitAction::OpenNetwork) => Some(Action::OpenNetwork),
+                                Some(
+                                    HitAction::NetworkTab(_)
+                                    | HitAction::NetworkKey(_)
+                                    | HitAction::NetworkRow(_),
+                                ) => None,
                                 Some(HitAction::OpenMachinesOverlay) => {
                                     needs_draw = true;
                                     Some(Action::OpenMachinesOverlay)
@@ -2394,6 +2558,7 @@ pub fn run_tui(runtime_dir: &Path, poimen_exe: &Path, ascii_only: bool) -> Resul
                         Ok(PaletteCommand::OpenChangesOverlay) => Action::OpenChangesOverlay,
                         Ok(PaletteCommand::OpenTasksOverlay) => Action::OpenTasksOverlay,
                         Ok(PaletteCommand::OpenMachinesOverlay) => Action::OpenMachinesOverlay,
+                        Ok(PaletteCommand::OpenNetwork) => Action::OpenNetwork,
                         Ok(PaletteCommand::OpenPluginsOverlay) => Action::OpenPluginsOverlay,
                         Ok(PaletteCommand::RemoteTerminal {
                             machine,
@@ -3128,17 +3293,18 @@ pub fn run_tui(runtime_dir: &Path, poimen_exe: &Path, ascii_only: bool) -> Resul
                             OverlayMode::Tasks
                         };
                     }
-                    Action::OpenMachinesOverlay => {
-                        if state.overlay == OverlayMode::Machines {
-                            state.overlay = OverlayMode::None;
+                    Action::OpenMachinesOverlay | Action::OpenNetwork => {
+                        let tab = if resolved_action == Action::OpenNetwork {
+                            Tab::Network
                         } else {
-                            refresh_machines_modal(&mut state, &active_cfg);
-                            state.fleet = load_fleet(&mut daemon);
-                            state.pending = load_pending(&mut daemon);
-                            state.pending_confirm = None;
-                            state.overlay_selected = 0;
-                            state.overlay = OverlayMode::Machines;
-                        }
+                            Tab::Hosts
+                        };
+                        state.network.mesh = active_cfg.mesh.clone();
+                        state.machine_rows.clear();
+                        refresh_network(&mut daemon, &mut state);
+                        network::select(&mut state, tab);
+                        state.overlay = OverlayMode::Machines;
+                        needs_draw = true;
                     }
                     Action::OpenPluginsOverlay => {
                         state.plugins = Default::default();
@@ -3439,7 +3605,10 @@ fn forward_mouse_to_pane(
     encode_pty_mouse(kind, modifiers, local_col, local_row, screen.mouse_sgr)
 }
 
-fn refresh_machines_modal(state: &mut ViewState, cfg: &Config) {
+fn refresh_machines_modal(
+    state: &mut ViewState,
+    cfg: &Config,
+) -> Option<Receiver<(usize, MachinePresence)>> {
     let mut rows = vec![MachineOverlayRow {
         name: "local".to_string(),
         address: "127.0.0.1".to_string(),
@@ -3463,11 +3632,28 @@ fn refresh_machines_modal(state: &mut ViewState, cfg: &Config) {
                 .remote_poimen_bin
                 .clone()
                 .unwrap_or_else(|| "poimen".to_string()),
-            presence: probe_machine_presence(m, 120),
+            presence: MachinePresence::Unknown,
             is_local: false,
         });
     }
     state.machine_rows = rows;
+    if cfg.machines.is_empty() {
+        return None;
+    }
+    // A long list of slow VPN hosts must not delay opening Network or navigating the modal.
+    let machines = cfg.machines.clone();
+    let (tx, rx) = mpsc::channel();
+    thread::spawn(move || {
+        for (i, machine) in machines.values().enumerate() {
+            if tx
+                .send((i + 1, probe_machine_presence(machine, 120)))
+                .is_err()
+            {
+                break;
+            }
+        }
+    });
+    Some(rx)
 }
 
 fn machine_ssh_args(m: &MachineOverlayRow) -> Vec<String> {
@@ -3788,6 +3974,10 @@ fn move_overlay(runtime_dir: &Path, state: &mut ViewState, down: bool, wrap: boo
         (true, false) => (old + 1).min(len - 1),
         (false, _) => old.saturating_sub(1),
     };
+    if old != state.overlay_selected && state.overlay == OverlayMode::Machines {
+        state.pending_confirm = None;
+        state.network.note.clear();
+    }
     if old != state.overlay_selected && state.overlay == OverlayMode::Changes {
         refresh_selected_diff(runtime_dir, state);
     }

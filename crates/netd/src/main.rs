@@ -4,7 +4,7 @@
 //!   daemon starts; nothing else needs it).
 //! - `id --key FILE`: print this machine's id, creating the key (mode 0600) if it is new.
 //! - `code --key FILE --invitation LINE`: print the pairing code this machine shows for an open
-//!   invitation, to compare with the one the authority shows.
+//!   invitation, to compare with the one the authority shows. Use - to read the line from stdin.
 use poimen_netd::{mesh, net};
 use std::os::fd::AsFd;
 use std::os::unix::net::UnixStream;
@@ -35,6 +35,17 @@ fn main() -> ExitCode {
             (Some(key), Some(line)) => mesh::identity(Path::new(&key))
                 .map_err(|e| e.to_string())
                 .and_then(|me| {
+                    let line = if line == "-" {
+                        use std::io::Read;
+                        let mut input = String::new();
+                        std::io::stdin()
+                            .take(16384)
+                            .read_to_string(&mut input)
+                            .map_err(|e| e.to_string())?;
+                        input
+                    } else {
+                        line
+                    };
                     let inv = net::membership::Invitation::decode(&line)
                         .filter(|i| i.is_open())
                         .ok_or_else(|| "not an open invitation".to_string())?;

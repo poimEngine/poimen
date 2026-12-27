@@ -214,6 +214,7 @@ pub struct ViewState {
     pub pending: Vec<poimen_protocol::PendingJoinInfo>,
     /// The code of the request the user is being asked to approve (`a`, then `y`).
     pub pending_confirm: Option<String>,
+    pub network: crate::network::View,
     /// Local plugins for `OverlayMode::Plugins`.
     pub plugins: crate::plugins::View,
     /// The terminal on another machine being shown, if any.
@@ -234,7 +235,8 @@ const HELP_ROWS: &[&str] = &[
     "  R Roles | S Skills | G Git Diff | T Tasks | M Hosts (WG) | P Patterns | ? Help",
     "  F2 / Space r r Rename selected item | Ctrl-u clear | Enter save | Esc cancel",
     "  Space r s/n/l  Roles | Space s n/a/l Skills | Space g d Diff | Space l Tasks",
-    "  Space m        Hosts (:hosts): WireGuard machines + the poimen network",
+    "  Space m / M    Hosts (:hosts) | N Network (:mesh) | Tab switch sections",
+    "  Network        Enter choose | arrows move | Esc back | m toggle sidebar",
     "  In Hosts       a then y approve the first machine waiting to join | d deny it",
     "  In Hosts       m  show or hide other machines in the sidebar",
     "  :remote ID SESSION [write]   Terminal on another machine (ID: start of its id; Ctrl-\\ leaves)",
@@ -279,7 +281,7 @@ impl ViewState {
             OverlayMode::Work => self.work.lines.len(),
             OverlayMode::Remote => 0,
             OverlayMode::Catalog => self.catalog_lines.len(),
-            OverlayMode::Machines => self.machine_rows.len(),
+            OverlayMode::Machines => crate::network::len(self),
             OverlayMode::Plugins => self.plugins.rows.len(),
             OverlayMode::Help => HELP_ROWS.len(),
             OverlayMode::None => 0,
@@ -474,6 +476,7 @@ pub enum HitAction {
     OpenChangesOverlay,
     OpenTasksOverlay,
     OpenMachinesOverlay,
+    OpenNetwork,
     OpenPatternsOverlay,
     OpenHelpOverlay,
     CloseOverlay,
@@ -483,6 +486,9 @@ pub enum HitAction {
     FocusTaskSession(SessionId),
     StopTaskSession(SessionId),
     AttachMachineIndex(usize),
+    NetworkTab(crate::network::Tab),
+    NetworkRow(usize),
+    NetworkKey(crossterm::event::KeyCode),
     RunPatternIndex(usize),
     PrefillRoleNew,
     PrefillSkillNew,
@@ -879,7 +885,7 @@ fn render_tab_bar(
         cursor_x = cursor_x.saturating_add(1);
     }
 
-    let action_pills: [(&str, HitAction); 9] = [
+    let action_pills: [(&str, HitAction); 10] = [
         ("[+Tab]", HitAction::NewTab),
         ("[+WS]", HitAction::NewWorkspace),
         ("[Roles]", HitAction::OpenRolesOverlay),
@@ -887,6 +893,7 @@ fn render_tab_bar(
         ("[Diff]", HitAction::OpenChangesOverlay),
         ("[Tasks]", HitAction::OpenTasksOverlay),
         ("[Hosts]", HitAction::OpenMachinesOverlay),
+        ("[Network]", HitAction::OpenNetwork),
         ("[Patterns]", HitAction::OpenPatternsOverlay),
         ("[?]", HitAction::OpenHelpOverlay),
     ];
@@ -899,9 +906,12 @@ fn render_tab_bar(
     };
     for (label, action) in action_pills {
         let w = label.chars().count() as u16;
-        if area.height > 0 && cursor_x < area_right {
+        if cursor_x.saturating_add(w) > area_right {
+            continue;
+        }
+        if area.height > 0 {
             regions.push(HitRegion {
-                rect: Rect::new(cursor_x, area.y, w.min(area_right - cursor_x), 1),
+                rect: Rect::new(cursor_x, area.y, w, 1),
                 action,
             });
         }
@@ -1957,10 +1967,10 @@ fn render_modal_overlay(
                 mem_tag
             )
         }
-        OverlayMode::Machines => format!(
-            " Remote Machines / WireGuard ({}) — Enter/click [Attach] | Esc close ",
-            state.machine_rows.len()
-        ),
+        OverlayMode::Machines if state.network.tab == crate::network::Tab::Hosts => {
+            " Remote Machines / WireGuard + Poimen Network ".into()
+        }
+        OverlayMode::Machines => " Poimen Network ".into(),
         OverlayMode::Plugins => format!(
             " Plugins ({}) | e enable | r reload | d disable | Esc close ",
             state.plugins.rows.len()
@@ -2013,6 +2023,10 @@ fn render_modal_overlay(
         return;
     }
 
+    if state.overlay == OverlayMode::Machines {
+        machines::draw(frame, inner, state, palette, ascii, regions);
+        return;
+    }
     if state.overlay == OverlayMode::Remote {
         render_remote_body(frame, inner, state, ascii);
         return;
@@ -2218,10 +2232,7 @@ fn render_modal_overlay(
             render_tasks_modal_body(frame, body_area, state, palette, ascii, regions);
             return;
         }
-        OverlayMode::Machines => {
-            render_machines_modal_body(frame, body_area, state, palette, ascii, regions);
-            return;
-        }
+        OverlayMode::Machines => unreachable!(),
         OverlayMode::Patterns => {
             render_patterns_modal_body(frame, body_area, state, palette, ascii, regions);
             return;
@@ -2534,182 +2545,7 @@ fn render_tasks_modal_body(
     frame.render_widget(Paragraph::new(lines), area);
 }
 
-fn render_machines_modal_body(
-    frame: &mut Frame<'_>,
-    area: Rect,
-    state: &ViewState,
-    palette: &Palette,
-    ascii: bool,
-    regions: &mut Vec<HitRegion>,
-) {
-    let mut lines: Vec<Line<'_>> = vec![Line::from(Span::styled(
-        format!(
-            " {:<12} {:<6} {:<16} {:<6} {:<10} ACTION",
-            "MACHINE", "ROLE", "WG ADDRESS", "IFACE", "PRESENCE"
-        ),
-        Style::default().add_modifier(Modifier::BOLD),
-    ))];
-    for (idx, y, m) in visible_rows(
-        &state.machine_rows,
-        state.overlay_selected,
-        area.height.saturating_sub(1),
-    ) {
-        let y_off = y + 1;
-        let selected = idx == state.overlay_selected;
-        let marker = if selected { ">" } else { " " };
-        let iface = m.wireguard_iface.as_deref().unwrap_or("-");
-        let action_lbl = if m.is_local { "[Local]" } else { "[Attach]" };
-        let row = format!(
-            "{marker}{:<12} {:<6} {:<16} {:<6} {:<10} {action_lbl}",
-            truncate_chars(&m.name, 12),
-            truncate_chars(&m.role, 6),
-            truncate_chars(&m.address, 16),
-            truncate_chars(iface, 6),
-            m.presence.badge(),
-        );
-        let st = if selected {
-            if ascii {
-                Style::default().add_modifier(Modifier::BOLD | Modifier::REVERSED)
-            } else {
-                Style::default()
-                    .bg(palette.selection_bg)
-                    .fg(palette.selection_fg)
-                    .add_modifier(Modifier::BOLD)
-            }
-        } else {
-            Style::default()
-        };
-        regions.push(HitRegion {
-            rect: Rect::new(area.x, area.y + y_off, area.width, 1),
-            action: HitAction::AttachMachineIndex(idx),
-        });
-        lines.push(Line::from(Span::styled(row, st)));
-    }
-    render_fleet(&mut lines, area, state);
-    render_pending(&mut lines, area, state);
-    if (state.machine_rows.len() as u16
-        + 2
-        + fleet_height(&state.fleet)
-        + 2
-        + state.pending.len() as u16)
-        < area.height
-    {
-        lines.push(Line::default());
-        lines.push(Line::from(
-            " Configure WireGuard peers under [machines.<name>] in ~/.config/poimen/config.toml (private VPN IPs only).",
-        ));
-    }
-    frame.render_widget(Paragraph::new(lines), area);
-}
-
-/// Lines the fleet section needs: a blank, a title, and a header plus a row each (or one note).
-fn fleet_height(fleet: &FleetView) -> u16 {
-    let body = match &fleet.note {
-        Some(_) => 1,
-        None => 1 + fleet.rows.len(),
-    };
-    (2 + body) as u16
-}
-
-fn fleet_presence(state: &str) -> &'static str {
-    match state {
-        "online" => MachinePresence::Online,
-        "offline" => MachinePresence::Offline,
-        _ => MachinePresence::Unknown,
-    }
-    .badge()
-}
-
-/// The network machines under the WireGuard table. ASCII only and within 60 columns, so it reads
-/// the same at 80x24, in a plain terminal and over SSH (`09`).
-fn render_fleet(lines: &mut Vec<Line<'static>>, area: Rect, state: &ViewState) {
-    // The network section comes after the machine rows that fit; never push them out of the modal.
-    let used = lines.len() as u16;
-    if used + 3 > area.height {
-        return;
-    }
-    lines.push(Line::default());
-    lines.push(Line::from(Span::styled(
-        " NETWORK (poimen mesh)".to_string(),
-        Style::default().add_modifier(Modifier::BOLD),
-    )));
-    lines.push(Line::from(format!(
-        " m: other machines in the sidebar are {}",
-        if state.remote_tree.hidden {
-            "OFF"
-        } else {
-            "ON"
-        }
-    )));
-    if let Some(note) = &state.fleet.note {
-        lines.push(Line::from(format!(
-            " {}",
-            truncate_chars(note, area.width.saturating_sub(2) as usize)
-        )));
-        return;
-    }
-    lines.push(Line::from(Span::styled(
-        format!(
-            " {:<12} {:<10} {:<7} {:>6} {:>6} {:>4} {:>8}",
-            "MACHINE", "STATE", "VIA", "RTT", "AGE", "SESS", "FREE"
-        ),
-        Style::default().add_modifier(Modifier::BOLD),
-    )));
-    let room = area.height.saturating_sub(lines.len() as u16) as usize;
-    for r in state.fleet.rows.iter().take(room) {
-        let dash = || "-".to_string();
-        let free = r
-            .mem_available_mib
-            .map_or_else(dash, |m| format!("{:.1}G", m as f64 / 1024.0));
-        lines.push(Line::from(format!(
-            " {:<12} {:<10} {:<7} {:>6} {:>6} {:>4} {:>8}",
-            // The fingerprint: the first 12 characters of the id, the same as `poimen mesh fleet`.
-            r.id.chars().take(12).collect::<String>(),
-            fleet_presence(&r.state),
-            r.transport.clone().unwrap_or_else(dash),
-            r.rtt_ms.map_or_else(dash, |v| format!("{v}ms")),
-            r.age_secs.map_or_else(dash, |v| format!("{v}s")),
-            r.sessions.map_or_else(dash, |v| v.to_string()),
-            free,
-        )));
-    }
-}
-
-/// The machines asking to join, with the code to compare with the one on their own screen. Only the
-/// oldest can be answered (`a` approve, `d` deny), so the code on screen is the code acted on.
-fn render_pending(lines: &mut Vec<Line<'static>>, area: Rect, state: &ViewState) {
-    if state.pending.is_empty() || lines.len() as u16 + 3 > area.height {
-        return;
-    }
-    lines.push(Line::default());
-    lines.push(Line::from(Span::styled(
-        " WAITING TO JOIN - compare the code with the other screen".to_string(),
-        Style::default().add_modifier(Modifier::BOLD),
-    )));
-    let room = area.height.saturating_sub(lines.len() as u16) as usize;
-    for (n, p) in state
-        .pending
-        .iter()
-        .take(room.saturating_sub(1))
-        .enumerate()
-    {
-        let id: String = p.member.chars().take(12).collect();
-        let mark = if n == 0 { ">" } else { " " };
-        lines.push(Line::from(format!(
-            "{mark}{}  {id}  {}s ago",
-            p.code, p.age_secs
-        )));
-    }
-    if lines.len() < area.height as usize {
-        let hint = match (&state.pending_confirm, state.pending.first()) {
-            (Some(code), Some(first)) if *code == first.code => {
-                format!(" Approve {code}? y = yes, n = no")
-            }
-            _ => " a approve first | d deny first".to_string(),
-        };
-        lines.push(Line::from(hint));
-    }
-}
+mod machines;
 
 fn render_patterns_modal_body(
     frame: &mut Frame<'_>,

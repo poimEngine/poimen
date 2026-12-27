@@ -146,6 +146,7 @@ fn multi_workspace_state() -> (ViewState, WorkspaceId, WorkspaceId, TabId, TabId
         fleet: Default::default(),
         pending: Vec::new(),
         pending_confirm: None,
+        network: Default::default(),
         plugins: Default::default(),
         remote: Default::default(),
         machine_rows: Vec::new(),

@@ -9,6 +9,7 @@ pub mod git_changes;
 pub mod layout;
 pub mod marks;
 pub mod mouse;
+pub mod network;
 pub mod plugins;
 pub mod remote;
 pub mod remote_tree;

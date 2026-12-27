@@ -10,6 +10,7 @@ use poimen_tui::layout::{
     FleetView, HitAction, LayoutMetrics, MachineOverlayRow, OverlayMode, SessionSummary, ViewState,
     render_with_layout,
 };
+use poimen_tui::network::{self, Effect, Tab};
 use poimen_tui::split::PaneLayout;
 use ratatui::Terminal;
 use ratatui::backend::TestBackend;
@@ -79,8 +80,13 @@ fn parses_and_routes_hosts_and_patterns_commands_and_chords() {
         }
     );
 
+    for cmd in [":mesh", ":network"] {
+        assert_eq!(parse_command(cmd).unwrap(), PaletteCommand::OpenNetwork);
+    }
+    assert!(parse_command(":mesh join secret").is_err());
     let mut r = InputRouter::default();
     r.focus = FocusMode::Nav;
+    assert_eq!(r.handle_key(KeyCode::Char('N').into()), Action::OpenNetwork);
     assert_eq!(
         r.handle_key(KeyEvent::new(KeyCode::Char('M'), KeyModifiers::NONE)),
         Action::OpenMachinesOverlay
@@ -107,13 +113,12 @@ fn parses_and_routes_hosts_and_patterns_commands_and_chords() {
     );
 }
 
-#[test]
-fn renders_wireguard_machines_and_patterns_modals_at_80x24_and_140x40() {
+fn hosts() -> ViewState {
     let w1: WorkspaceId = "w1".parse().unwrap();
     let t1: TabId = "w1:t1".parse().unwrap();
     let s1 = SessionId::new(1);
 
-    let mut state = ViewState {
+    ViewState {
         host_label: "apolo".into(),
         sessions: vec![SessionSummary {
             id: s1,
@@ -164,6 +169,7 @@ fn renders_wireguard_machines_and_patterns_modals_at_80x24_and_140x40() {
         fleet: Default::default(),
         pending: Vec::new(),
         pending_confirm: None,
+        network: Default::default(),
         plugins: Default::default(),
         remote: Default::default(),
         machine_rows: vec![
@@ -194,8 +200,12 @@ fn renders_wireguard_machines_and_patterns_modals_at_80x24_and_140x40() {
         catalog_lines: Vec::new(),
         catalog_pending: None,
         pattern_rows: builtin_patterns().values().cloned().collect(),
-    };
+    }
+}
 
+#[test]
+fn renders_wireguard_machines_and_patterns_modals_at_80x24_and_140x40() {
+    let mut state = hosts();
     for (w, h, ascii) in [(80, 24, true), (140, 40, false)] {
         state.ascii_only = ascii;
         state.overlay = OverlayMode::Machines;
@@ -482,5 +492,202 @@ fn renders_wireguard_machines_and_patterns_modals_at_80x24_and_140x40() {
             .tree_rows()
             .iter()
             .all(|r| !matches!(r, poimen_tui::workspace_tree::TreeRow::Machine { .. }))
+    );
+}
+
+#[test]
+fn network_menu_and_forms_work_without_a_command_line() {
+    use KeyCode::*;
+    use poimen_config::mesh::MeshOption;
+    use poimen_protocol::RequestBody;
+    let mut state = hosts();
+    let press = |s: &mut ViewState, key: KeyCode| network::key(s, key.into());
+    press(&mut state, Tab);
+    assert_eq!(state.network.tab, network::Tab::Network);
+    for (w, h) in [(80, 24), (140, 40)] {
+        let (metrics, screen) = render_metrics(&state, w, h);
+        for text in [
+            "Link settings",
+            "Create network",
+            "Join network",
+            "Pair a machine",
+            "Invite by ID",
+            "My machine ID",
+            "Run diagnostics",
+            "View permissions",
+            "Remote sidebar",
+            "Tab section",
+            "Esc close",
+        ] {
+            assert!(screen.contains(text), "{text} missing\n{screen}");
+        }
+        let join = metrics
+            .regions
+            .iter()
+            .find(|r| r.action == HitAction::NetworkRow(2))
+            .unwrap();
+        assert_eq!(
+            metrics.hit_test(join.rect.x + 3, join.rect.y),
+            Some(HitAction::NetworkRow(2))
+        );
+        assert!(
+            metrics
+                .regions
+                .iter()
+                .any(|r| r.action == HitAction::NetworkTab(network::Tab::Settings))
+        );
+        assert!(
+            !metrics
+                .regions
+                .iter()
+                .any(|r| matches!(r.action, HitAction::AttachMachineIndex(_)))
+        );
+    }
+    press(&mut state, Enter);
+    assert_eq!(state.network.tab, network::Tab::Settings);
+    let (_, screen) = render_metrics(&state, 80, 24);
+    for text in [
+        "Network link",
+        "Relay URLs",
+        "UDP port",
+        "Bind address",
+        "Advertise",
+        "daemon restart",
+    ] {
+        assert!(screen.contains(text), "{screen}");
+    }
+    assert!(matches!(press(&mut state, Enter), Effect::Handled));
+    assert!(matches!(
+        press(&mut state, Char('y')),
+        Effect::Save(MeshOption::Enabled(true))
+    ));
+    press(&mut state, Esc);
+    state.overlay_selected = 2;
+    press(&mut state, Enter);
+    state.network.paste("99999");
+    assert!(matches!(press(&mut state, Enter), Effect::Handled));
+    assert!(render_metrics(&state, 80, 24).1.contains("65535"));
+    network::key(&mut state, KeyEvent::new(Char('u'), KeyModifiers::CONTROL));
+    state.network.paste("7845");
+    assert!(matches!(
+        press(&mut state, Enter),
+        Effect::Save(MeshOption::Port(Some(7845)))
+    ));
+    press(&mut state, Esc);
+    press(&mut state, Char('N'));
+    state.overlay_selected = 1;
+    assert!(matches!(press(&mut state, Enter), Effect::Handled));
+    assert!(render_metrics(&state, 80, 24).1.contains("Enable the link"));
+    state.network.role = Some("none".into());
+    press(&mut state, Char('N'));
+    assert_eq!(state.overlay_selected, 1);
+    press(&mut state, Enter);
+    for c in "MyNetq".chars() {
+        press(&mut state, Char(c));
+    }
+    assert!(
+        matches!(press(&mut state,Enter),Effect::Request(RequestBody::MeshCreate{network_id}) if network_id=="MyNetq")
+    );
+    press(&mut state, Esc);
+    state.overlay_selected = 2;
+    press(&mut state, Enter);
+    let invitation = format!("poimen-invite-1:{}", "ab".repeat(1600));
+    state.network.paste(&format!("{invitation}\n"));
+    let (_, screen) = render_metrics(&state, 80, 24);
+    assert!(
+        screen.contains("invitation hidden") && !screen.contains("ababab"),
+        "{screen}"
+    );
+    assert!(
+        matches!(press(&mut state,Enter),Effect::Request(RequestBody::MeshJoin{invitation: text,wait_ms:120_000}) if text == invitation)
+    );
+    press(&mut state, Esc);
+    state.network.role = Some("authority".into());
+    press(&mut state, Char('N'));
+    assert_eq!(state.overlay_selected, 3);
+    assert!(matches!(
+        press(&mut state, Enter),
+        Effect::Request(RequestBody::MeshPair)
+    ));
+    state.overlay_selected = 4;
+    press(&mut state, Enter);
+    state.network.paste(&"a".repeat(64));
+    assert!(
+        matches!(press(&mut state,Enter),Effect::Request(RequestBody::MeshInvite{member}) if member=="a".repeat(64))
+    );
+}
+
+#[test]
+fn long_lists_keep_join_codes_visible_and_actions_on_the_selected_machine() {
+    use poimen_protocol::{PendingJoinInfo, RequestBody};
+    let mut state = hosts();
+    state.machine_rows.resize(60, state.machine_rows[1].clone());
+    for i in 0..50 {
+        let id = format!("{i:012}{}", "a".repeat(52));
+        state.fleet.rows.push(FleetRowInfo {
+            id: id.clone(),
+            state: "online".into(),
+            transport: Some("direct".into()),
+            rtt_ms: Some(9),
+            age_secs: Some(4),
+            sessions: None,
+            mem_total_mib: None,
+            mem_available_mib: None,
+        });
+        state.pending.push(PendingJoinInfo {
+            member: id,
+            code: format!("ABC-{i:04}"),
+            age_secs: 12,
+        });
+    }
+    state.overlay_selected = 59;
+    let (metrics, screen) = render_metrics(&state, 80, 24);
+    for text in [
+        "Requests 50",
+        "Peers 50",
+        "WAITING TO JOIN",
+        "ABC-0000",
+        "a approve first",
+        "NETWORK (poimen mesh)",
+        "direct",
+        "60/60",
+    ] {
+        assert!(screen.contains(text), "{text} missing:\n{screen}");
+    }
+    assert!(
+        metrics
+            .regions
+            .iter()
+            .any(|r| r.action == HitAction::AttachMachineIndex(59))
+    );
+    state.network.tab = Tab::Peers;
+    state.overlay_selected = 49;
+    let (_, screen) = render_metrics(&state, 80, 24);
+    assert!(
+        screen.contains("000000000049") && screen.contains("50/50"),
+        "{screen}"
+    );
+    let peer = state.fleet.rows[49].id.clone();
+    network::key(&mut state, KeyCode::Char('x').into());
+    state.fleet.rows.swap(48, 49);
+    assert!(
+        matches!(network::key(&mut state,KeyCode::Char('y').into()),Effect::Request(RequestBody::MeshRemove{member}) if member==peer)
+    );
+    network::key(&mut state, KeyCode::Esc.into());
+    network::key(&mut state, KeyCode::Tab.into());
+    assert_eq!(state.network.tab, Tab::Requests);
+    assert_eq!(state.overlay_selected, 0);
+    state.overlay_selected = 49;
+    network::key(&mut state, KeyCode::Enter.into());
+    let (_, screen) = render_metrics(&state, 80, 24);
+    assert!(screen.contains("Approve ABC-0049?"), "{screen}");
+    state.pending.swap(48, 49);
+    assert!(!matches!(
+        network::key(&mut state, KeyCode::Char('y').into()),
+        Effect::Answer(_, _)
+    ));
+    network::key(&mut state, KeyCode::Char('a').into());
+    assert!(
+        matches!(network::key(&mut state,KeyCode::Char('y').into()),Effect::Answer(code,true) if code=="ABC-0048")
     );
 }
