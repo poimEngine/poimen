@@ -609,14 +609,9 @@ fn delegate_remote(
     machine_query: String,
     memory_mib: Option<u64>,
 ) -> Result<Value> {
-    use crate::store::assignments::{
-        AssignmentOffer, AssignmentPhase, ClaimAssignment, CommitStart, DEFAULT_CLAIM_TTL_MS,
-        FinishAssignment,
-    };
+    use crate::store::assignments::{AssignmentOffer, ClaimAssignment, DEFAULT_CLAIM_TTL_MS};
     use poimen_config::validate_slug;
-    use poimen_protocol::delegation::{
-        DEFAULT_REMOTE_MEMORY_MIB, DelegationReply, DelegationRequest,
-    };
+    use poimen_protocol::delegation::{DEFAULT_REMOTE_MEMORY_MIB, DelegationRequest};
 
     if !parent.policy.can_spawn || parent.depth >= MAX_DEPTH || parent.policy.read_only {
         return Err(ErrorCode::PermissionDenied.into());
@@ -678,99 +673,145 @@ fn delegate_remote(
             .map_err(|e| CoordErr::with_msg(ErrorCode::Internal, format!("claim failed: {e:?}")))?
     };
 
-    // 2. Ask destination B over authenticated `poimen/delegation/v1` to validate quota & launch.
-    let rpc = delegation::call_peer(
-        shared,
+    let request = DelegationRequest::Launch {
+        assignment_uid,
+        attempt_uid,
+        fence: claimed.fence,
+        request_id: launch_req_id,
+        workspace: ws.to_string(),
+        name,
+        role: role_name,
+        task,
+        memory_mib: mem_mib,
+        permission_ceiling: parent.policy.permission_ceiling,
+        read_only: parent.policy.read_only,
+    };
+    launch_remote(
+        &shared.store,
+        &authority_a,
         &target_peer,
-        &DelegationRequest::Launch {
-            assignment_uid,
-            attempt_uid,
-            fence: claimed.fence,
-            request_id: launch_req_id,
-            workspace: ws.to_string(),
-            name: name.clone(),
-            role: role_name.clone(),
-            task,
-            memory_mib: mem_mib,
-            permission_ceiling: parent.policy.permission_ceiling.clone(),
-            read_only: parent.policy.read_only,
-        },
-    );
+        claimed.resource_version,
+        &request,
+        delegation::open_peer(shared, &target_peer),
+    )
+}
 
-    let abort_offer = |reason: &str| {
-        let _ = lock(&shared.store).finish_assignment(
-            &parent.policy.name,
-            uuid::Uuid::now_v7(),
-            &authority_a,
-            FinishAssignment {
+// The only message authorizing a spawn is StartPermit. Never hold the store across I/O.
+fn launch_remote(
+    store: &Mutex<Store>,
+    authority: &poimen_domain::topology::MachineId,
+    target: &str,
+    expected_version: u64,
+    request: &poimen_protocol::delegation::DelegationRequest,
+    stream: std::result::Result<impl io::Read + io::Write, String>,
+) -> Result<Value> {
+    use crate::store::assignments::{CancelAssignment, CommitStart};
+    use poimen_protocol::delegation::{DelegationReply, DelegationRequest, LaunchId, StartPermit};
+    let &DelegationRequest::Launch {
+        assignment_uid,
+        attempt_uid,
+        fence,
+        request_id,
+        ref name,
+        ref role,
+        ..
+    } = request
+    else {
+        return Err(ErrorCode::InvalidRequest.into());
+    };
+    let launch = LaunchId {
+        assignment_uid,
+        attempt_uid,
+        fence,
+        request_id,
+    };
+    let prepare = || -> Result<_> {
+        let mut stream = stream.map_err(|m| CoordErr::with_msg(ErrorCode::InvalidState, m))?;
+        write_frame(&mut stream, request).map_err(|_| {
+            CoordErr::with_msg(ErrorCode::InvalidState, "cannot send launch preparation")
+        })?;
+        match read_frame::<_, DelegationReply>(&mut stream) {
+            Ok(DelegationReply::Prepared { launch: ready }) if ready == launch => (),
+            Ok(DelegationReply::Refused { code, message }) => {
+                let mapped = match code.as_str() {
+                    "zero_quota" | "forbidden" => ErrorCode::PermissionDenied,
+                    "quota_sessions" | "quota_memory" | "capacity_wait" => {
+                        ErrorCode::ResourceCapacity
+                    }
+                    "conflict" => ErrorCode::IdempotencyConflict,
+                    "invalid_request" => ErrorCode::InvalidRequest,
+                    _ => ErrorCode::InvalidState,
+                };
+                return Err(CoordErr::with_msg(mapped, format!("{code}: {message}")));
+            }
+            _ => {
+                return Err(CoordErr::with_msg(
+                    ErrorCode::InvalidState,
+                    "unconfirmed launch preparation; check both daemon versions",
+                ));
+            }
+        }
+        lock(store)
+            .commit_assignment_start(
+                target,
+                request_id,
+                authority,
+                CommitStart {
+                    uid: assignment_uid,
+                    requester_peer: target.to_owned(),
+                    expected_version,
+                    attempt_uid,
+                    fence,
+                    now_ms: now_epoch_ms(),
+                },
+            )
+            .map_err(|e| {
+                CoordErr::with_msg(
+                    ErrorCode::InvalidState,
+                    format!("commit_start failed: {e:?}"),
+                )
+            })?;
+        Ok(stream)
+    };
+    let mut stream = prepare().inspect_err(|_| {
+        // CAS against the claim version only. Never cancel a later commit on an I/O error.
+        let _ = lock(store).request_assignment_cancel(
+            "coord-remote-abort",
+            Uuid::now_v7(),
+            authority,
+            CancelAssignment {
                 uid: assignment_uid,
-                expected_version: claimed.resource_version,
-                phase: AssignmentPhase::Closed,
-                reason: reason.to_owned(),
+                expected_version,
+                reason: "prepare_failed".into(),
+                now_ms: now_epoch_ms(),
             },
         );
+    })?;
+    let uncertain = |detail: &str| {
+        CoordErr::with_msg(
+            ErrorCode::AmbiguousRecovery,
+            format!(
+                "{detail}; assignment_uid={assignment_uid} is committed; use remote-status or remote-cancel --assignment-uid {assignment_uid} before delegating again"
+            ),
+        )
     };
-
-    match rpc {
+    write_frame(&mut stream, &StartPermit { committed: launch })
+        .map_err(|_| uncertain("unconfirmed permit delivery"))?;
+    match read_frame::<_, DelegationReply>(&mut stream) {
         Ok(DelegationReply::Launched {
+            assignment_uid: a,
+            attempt_uid: t,
+            fence: f,
             session_id,
             pane_id,
             workspace,
-            ..
-        }) => {
-            lock(&shared.store)
-                .commit_assignment_start(
-                    &target_peer,
-                    launch_req_id,
-                    &authority_a,
-                    CommitStart {
-                        uid: assignment_uid,
-                        requester_peer: target_peer.clone(),
-                        expected_version: claimed.resource_version,
-                        attempt_uid,
-                        fence: claimed.fence,
-                        now_ms: now_epoch_ms(),
-                    },
-                )
-                .map_err(|e| {
-                    CoordErr::with_msg(ErrorCode::Internal, format!("commit_start failed: {e:?}"))
-                })?;
-            Ok(json!({
-                "remote": true,
-                "machine": target_peer,
-                "name": name,
-                "role": role_name,
-                "assignment_uid": assignment_uid.to_string(),
-                "attempt_uid": attempt_uid.to_string(),
-                "fence": claimed.fence,
-                "session": session_id,
-                "pane": pane_id,
-                "workspace": workspace,
-                "phase": "committed",
-            }))
-        }
-        Ok(DelegationReply::Refused { code, message }) => {
-            abort_offer(&format!("refused:{code}"));
-            let mapped = match code.as_str() {
-                "zero_quota" | "forbidden" => ErrorCode::PermissionDenied,
-                "quota_sessions" | "quota_memory" | "capacity_wait" => ErrorCode::ResourceCapacity,
-                "conflict" => ErrorCode::IdempotencyConflict,
-                "invalid_request" => ErrorCode::InvalidRequest,
-                _ => ErrorCode::InvalidState,
-            };
-            Err(CoordErr::with_msg(mapped, format!("{code}: {message}")))
-        }
-        Ok(_) => {
-            abort_offer("unexpected_reply");
-            Err(CoordErr::with_msg(
-                ErrorCode::Internal,
-                "unexpected delegation reply from peer",
-            ))
-        }
-        Err(msg) => {
-            abort_offer("transport_error");
-            Err(CoordErr::with_msg(ErrorCode::InvalidState, msg))
-        }
+        }) if (a, t, f) == (assignment_uid, attempt_uid, fence) => Ok(json!({
+            "remote": true, "machine": target, "name": name, "role": role,
+            "assignment_uid": assignment_uid, "attempt_uid": attempt_uid, "fence": fence,
+            "session": session_id, "pane": pane_id, "workspace": workspace, "phase":"committed",
+        })),
+        Ok(DelegationReply::Refused { code, .. }) => Err(uncertain(&code)),
+        _ => Err(uncertain("unconfirmed remote start")),
     }
 }
 
@@ -835,6 +876,16 @@ fn remote_status(shared: &Shared, pane: PaneId, assignment_uid_str: String) -> R
     )
     .map_err(|m| CoordErr::with_msg(ErrorCode::InvalidState, m))?;
 
+    if let DelegationReply::Status {
+        assignment_uid: a,
+        attempt_uid: t,
+        fence: f,
+        ..
+    } = &reply
+        && (*a, *t, *f) != (assignment_uid, attempt_uid, fence)
+    {
+        return Err(ErrorCode::InvalidEvidence.into());
+    }
     match reply {
         DelegationReply::Status {
             state,
@@ -892,15 +943,9 @@ fn remote_status(shared: &Shared, pane: PaneId, assignment_uid_str: String) -> R
                     },
                 ),
                 Ok(DelegationReply::ResultAcked {
-                    resource_version, ..
-                }) if {
-                    let _ = lock(&shared.store).mark_result_ack_confirmed(
-                        attempt_uid,
-                        fence,
-                        resource_version,
-                    );
-                    true
-                }
+                    result_uid:r, attempt_uid:t, fence:f, sha256, resource_version
+                }) if (r,t,f)==(result_uid,attempt_uid,fence) && sha256==expected_sha
+                    && lock(&shared.store).mark_result_ack_confirmed(attempt_uid,fence,resource_version).is_ok()
             );
             Ok(json!({
                 "assignment_uid": assignment_uid.to_string(),
@@ -1028,27 +1073,39 @@ fn remote_cancel(
     .map_err(|m| CoordErr::with_msg(ErrorCode::InvalidState, m))?;
 
     match reply {
-        DelegationReply::Cancelled { stopped, .. } => {
-            let _ = lock(&shared.store).acknowledge_assignment_stop(
-                &rec.destination,
-                uuid::Uuid::now_v7(),
-                &authority_a,
-                AckAssignmentStop {
-                    uid: assignment_uid,
-                    requester_peer: rec.destination.clone(),
-                    expected_version: cancel_ver,
-                    attempt_uid,
-                    fence,
-                    now_ms: now_epoch_ms(),
-                },
-            );
+        DelegationReply::Cancelled {
+            assignment_uid: a,
+            attempt_uid: t,
+            fence: f,
+            stopped: true,
+        } if (a, t, f) == (assignment_uid, attempt_uid, fence) => {
+            lock(&shared.store)
+                .acknowledge_assignment_stop(
+                    &rec.destination,
+                    uuid::Uuid::now_v7(),
+                    &authority_a,
+                    AckAssignmentStop {
+                        uid: assignment_uid,
+                        requester_peer: rec.destination.clone(),
+                        expected_version: cancel_ver,
+                        attempt_uid,
+                        fence,
+                        now_ms: now_epoch_ms(),
+                    },
+                )
+                .map_err(|_| {
+                    CoordErr::with_msg(
+                        ErrorCode::AmbiguousRecovery,
+                        "cannot record stop acknowledgement; retry remote-cancel",
+                    )
+                })?;
             Ok(json!({
                 "assignment_uid": assignment_uid.to_string(),
                 "attempt_uid": attempt_uid.to_string(),
                 "fence": fence,
                 "machine": rec.destination,
                 "phase": "closed",
-                "stopped": stopped,
+                "stopped": true,
             }))
         }
         DelegationReply::Refused { code, message } => Err(CoordErr::with_msg(
@@ -1061,3 +1118,6 @@ fn remote_cancel(
         )),
     }
 }
+
+#[cfg(test)]
+mod launch_tests;

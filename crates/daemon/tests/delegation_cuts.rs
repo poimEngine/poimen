@@ -579,3 +579,89 @@ fn full_origin_shutdown_preserves_attempt_on_b_and_reconstructs_a_without_duplic
         "closed"
     );
 }
+
+#[test]
+fn transport_error_cannot_free_a_fenced_node_without_reconciliation() {
+    let dir = Dir::new("launch-timeout");
+    let mut store = Store::open(&dir.0).unwrap();
+    let candidate = offer_to_b(&mut store);
+    let uid = candidate.assignment_uid;
+    let authority = MachineId::parse(PEER_A).unwrap();
+    let mut wire = WireOrigin {
+        store_a: &mut store,
+        authority_a: authority.clone(),
+        requester: PEER_B.into(),
+        clock_ms: T0,
+        drop_commit_reply: false,
+    };
+    let attempt = Uuid::now_v7();
+    let claim = wire.claim(Uuid::now_v7(), uid, 1, attempt).unwrap();
+    let reject_close = |store: &mut Store, version| {
+        assert!(
+            store
+                .finish_assignment(
+                    "placement",
+                    Uuid::now_v7(),
+                    &authority,
+                    poimen_daemon::FinishAssignment {
+                        uid,
+                        expected_version: version,
+                        phase: AssignmentPhase::Closed,
+                        reason: "transport_error".into(),
+                    }
+                )
+                .is_err()
+        );
+    };
+    reject_close(wire.store_a, claim.resource_version);
+    let receipt = wire
+        .commit_start(
+            Uuid::now_v7(),
+            uid,
+            claim.resource_version,
+            attempt,
+            claim.fence,
+        )
+        .unwrap();
+    reject_close(wire.store_a, receipt.resource_version);
+    let cancel = store
+        .request_assignment_cancel(
+            "placement",
+            Uuid::now_v7(),
+            &authority,
+            CancelAssignment {
+                uid,
+                expected_version: receipt.resource_version,
+                reason: "stop".into(),
+                now_ms: T0 + 1,
+            },
+        )
+        .unwrap();
+    reject_close(&mut store, cancel.resource_version);
+    drop(store);
+    let mut reopened = Store::open(&dir.0).unwrap();
+    assert_eq!(
+        reopened.resource(uid).unwrap().status.phase,
+        "cancel_pending"
+    );
+    assert!(
+        reopened
+            .offer_assignment(
+                "placement",
+                Uuid::now_v7(),
+                &authority,
+                AssignmentOffer {
+                    uid: Uuid::now_v7(),
+                    workspace: "w1".into(),
+                    name: "T18-measure".into(),
+                    run_uid: candidate.run_uid,
+                    node_uid: candidate.node_uid,
+                    target: PEER_C.into(),
+                    memory_bytes: candidate.memory_bytes,
+                    cpu_millis: 1000,
+                    input_revision: Some("rev-1".into())
+                }
+            )
+            .is_err()
+    );
+}
