@@ -1502,12 +1502,81 @@ fn spawn_role_inner(
     let (effective_cwd, worktree_path, worktree_branch) = if role.worktree && !opts.no_worktree {
         match maybe_create_git_worktree(&base_cwd, &agent_name) {
             Ok(Some((wt_path, branch))) => (wt_path.clone(), Some(wt_path), Some(branch)),
-            Ok(None) => (base_cwd, None, None),
+            Ok(None) => (base_cwd.clone(), None, None),
             Err(e) => return Err(runtime_err("worktree_failed", e)),
         }
     } else {
-        (base_cwd, None, None)
+        (base_cwd.clone(), None, None)
     };
+
+    // P70 (#343): if the project defines `[worktree.setup]`, run it inside a managed session
+    // BEFORE launching the agent. If setup is unapproved, denied by memory admission, timed out,
+    // or fails, do NOT launch the agent and keep the worktree intact for inspection.
+    if let Some(ref wt_path) = worktree_path
+        && env.config.worktree.setup.is_some()
+    {
+        match client
+            .call(RequestBody::WorktreeScriptRun {
+                cwd: base_cwd.display().to_string(),
+                worktree: wt_path.display().to_string(),
+                kind: "setup".into(),
+                workspace: Some(target_ws),
+                tab: None,
+            })
+            .map_err(|e| {
+                runtime_err(
+                    "worktree_setup_failed",
+                    format!(
+                        "worktree setup failed (worktree kept at {} for inspection): {e}",
+                        wt_path.display()
+                    ),
+                )
+            })? {
+            ResponseBody::WorktreeScriptResult {
+                exit_code: Some(0),
+                timed_out: false,
+                ..
+            } => {}
+            ResponseBody::WorktreeScriptResult {
+                session_id,
+                exit_code,
+                timed_out,
+                output_tail,
+                ..
+            } => {
+                let tail = if output_tail.is_empty() {
+                    String::new()
+                } else {
+                    format!("\n{output_tail}")
+                };
+                return Err(runtime_err(
+                    "worktree_setup_failed",
+                    format!(
+                        "worktree setup failed (session={session_id}, exit={exit_code:?}, timed_out={timed_out}); agent not started and worktree kept at {} for inspection{tail}",
+                        wt_path.display()
+                    ),
+                ));
+            }
+            ResponseBody::Error { code, message } => {
+                return Err(runtime_err(
+                    "worktree_setup_failed",
+                    format!(
+                        "worktree setup refused ({code:?}: {message}); agent not started and worktree kept at {} for inspection",
+                        wt_path.display()
+                    ),
+                ));
+            }
+            other => {
+                return Err(runtime_err(
+                    "worktree_setup_failed",
+                    format!(
+                        "unexpected worktree setup reply ({other:?}); agent not started and worktree kept at {} for inspection",
+                        wt_path.display()
+                    ),
+                ));
+            }
+        }
+    }
 
     let prepared = plan
         .prepare(

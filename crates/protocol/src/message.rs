@@ -282,6 +282,38 @@ pub enum RequestBody {
     PluginNotices {
         after: u64,
     },
+    /// List configured worktree lifecycle scripts and their approval status for a repository.
+    /// Operator only: never callable from an agent pane (P70 / #343).
+    WorktreeScriptsList {
+        cwd: String,
+    },
+    /// Approve the exact SHA-256 fingerprint of a worktree script (`setup`, `run`, or `cleanup`).
+    WorktreeScriptApprove {
+        cwd: String,
+        kind: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        fingerprint: Option<String>,
+    },
+    /// Revoke operator approval for a worktree script (`setup`, `run`, or `cleanup`).
+    WorktreeScriptRevoke {
+        cwd: String,
+        kind: String,
+    },
+    /// Run an operator-approved worktree script inside a normal managed session (subject to memory
+    /// admission and full process-scope cleanup on close).
+    WorktreeScriptRun {
+        cwd: String,
+        worktree: String,
+        kind: String,
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            with = "opt_workspace_id"
+        )]
+        workspace: Option<WorkspaceId>,
+        #[serde(default, skip_serializing_if = "Option::is_none", with = "opt_tab_id")]
+        tab: Option<TabId>,
+    },
     /// Send a structured message from one agent pane to another pane (or broadcast to workspace when `to` is `None`).
     SendMessage {
         #[serde(with = "workspace_id")]
@@ -554,6 +586,29 @@ pub enum ResponseBody {
         #[serde(with = "tab_id")]
         tab: TabId,
     },
+    WorktreeScripts {
+        repo_root: String,
+        scripts: Vec<WorktreeScriptInfo>,
+    },
+    WorktreeScriptApproved {
+        repo_root: String,
+        kind: String,
+        fingerprint: String,
+    },
+    WorktreeScriptRevoked {
+        repo_root: String,
+        kind: String,
+    },
+    WorktreeScriptResult {
+        #[serde(with = "session_id")]
+        session_id: SessionId,
+        kind: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        exit_code: Option<i32>,
+        timed_out: bool,
+        output_tail: String,
+        worktree_removed: bool,
+    },
     Error {
         code: ErrorCode,
         message: String,
@@ -584,6 +639,21 @@ pub enum ErrorCode {
     /// Explicit refusal by the daemon governor.
     ResourceDenied,
     Internal,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorktreeScriptInfo {
+    pub kind: String,
+    pub program: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub args: Vec<String>,
+    pub timeout_secs: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fingerprint: Option<String>,
+    pub approved: bool,
+    pub approval_stale: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

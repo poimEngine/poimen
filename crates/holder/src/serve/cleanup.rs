@@ -89,10 +89,10 @@ pub(super) fn terminate(shared: &Shared) -> HolderResponseBody {
     if !stop.started() {
         // The normal reaper may have won the race during the linger period.
         if lock(&shared.state).exit.is_some() {
+            // Background descendants (e.g. `nohup ... &` from a worktree script) may outlive the
+            // direct PTY child inside this session's cgroup or POSIX session/process group.
+            shared.scope.cleanup_after_exit(Duration::from_secs(2));
             if shared.frames.is_some() {
-                // It only waits for its frames to be confirmed, maybe for days.
-                // Its PID may belong to someone else, so signal the cgroup alone.
-                shared.scope.retry_kill_cgroup();
                 return HolderResponseBody::Done;
             }
             return super::error(

@@ -16,6 +16,7 @@ use page::Page;
 use poimen_protocol::PageCursor;
 mod recovery;
 mod withdrawals;
+mod worktrees;
 use crate::access::{from_role_info, to_grant_info, to_holder_role};
 use crate::holder_client::{
     grant_holder_access, query_status, revoke_holder_access, spawn_holder, to_domain_exit,
@@ -523,6 +524,10 @@ fn handle_client(shared: Arc<Shared>, mut conn: UnixStream, client_id: ClientId)
             | RequestBody::PluginDisable { .. }
             | RequestBody::PluginReload { .. }
             | RequestBody::PluginNotices { .. }) => plugins::handle(&shared, request),
+            request @ (RequestBody::WorktreeScriptsList { .. }
+            | RequestBody::WorktreeScriptApprove { .. }
+            | RequestBody::WorktreeScriptRevoke { .. }
+            | RequestBody::WorktreeScriptRun { .. }) => worktrees::handle(&shared, &conn, request),
             request @ (RequestBody::MeshCreate { .. }
             | RequestBody::MeshInvite { .. }
             | RequestBody::MeshJoin { .. }
@@ -2243,6 +2248,10 @@ fn allowed_for_pane(
         | RequestBody::PluginDisable { .. }
         | RequestBody::PluginReload { .. }
         | RequestBody::PluginNotices { .. }
+        | RequestBody::WorktreeScriptsList { .. }
+        | RequestBody::WorktreeScriptApprove { .. }
+        | RequestBody::WorktreeScriptRevoke { .. }
+        | RequestBody::WorktreeScriptRun { .. }
         | RequestBody::SetLabel { .. }
         | RequestBody::CreateWorkspace => false,
         // Handshake and authenticated coordination have separate checks.
@@ -2344,5 +2353,34 @@ mod tests {
         assert!(!pid_reused(me, Some(&birth)));
         assert!(!pid_reused(me, None));
         assert!(pid_reused(me, Some("0:0")));
+    }
+
+    #[test]
+    fn an_agent_pane_can_never_approve_or_run_worktree_scripts() {
+        let me: PaneId = "w1:p1".parse().unwrap();
+        for request in [
+            RequestBody::WorktreeScriptsList { cwd: "/tmp".into() },
+            RequestBody::WorktreeScriptApprove {
+                cwd: "/tmp".into(),
+                kind: "setup".into(),
+                fingerprint: None,
+            },
+            RequestBody::WorktreeScriptRevoke {
+                cwd: "/tmp".into(),
+                kind: "setup".into(),
+            },
+            RequestBody::WorktreeScriptRun {
+                cwd: "/tmp".into(),
+                worktree: "/tmp".into(),
+                kind: "setup".into(),
+                workspace: None,
+                tab: None,
+            },
+        ] {
+            assert!(
+                !allowed_for_pane(me, &request, |_| None, |_| None),
+                "agent pane must never call {request:?}"
+            );
+        }
     }
 }

@@ -48,6 +48,9 @@ pub struct Config {
     pub plugins: BTreeMap<String, bool>,
     /// User-scoped bounded autonomy policies (`[autonomy.<id>]`, P25 / #171). User TOML only.
     pub autonomy: BTreeMap<String, crate::policy::AutonomyPolicy>,
+    /// Worktree lifecycle scripts (`[worktree]`, P70 / #343). Repository scripts require explicit
+    /// operator approval by SHA-256 fingerprint before execution.
+    pub worktree: crate::worktree::WorktreeConfig,
 }
 
 /// Link to other machines (ADR-0017). Off by default; user scope only.
@@ -416,6 +419,9 @@ pub(crate) mod raw {
         /// Not in `Patch`, so `init.lua` and project files cannot set or relax it.
         #[serde(default)]
         pub autonomy: BTreeMap<String, crate::policy::RawAutonomyPolicy>,
+        /// Not in `Patch`, so `init.lua` cannot define worktree scripts.
+        #[serde(default)]
+        pub worktree: crate::worktree::RawWorktreeConfig,
     }
 
     impl From<Root> for Patch {
@@ -688,6 +694,7 @@ impl Default for Config {
             },
             plugins: BTreeMap::new(),
             autonomy: BTreeMap::new(),
+            worktree: crate::worktree::WorktreeConfig::default(),
         }
     }
 }
@@ -942,6 +949,7 @@ pub(crate) struct Partial {
     pub threads_ceiling: Option<PermissionCeiling>,
     pub plugins: BTreeMap<String, bool>,
     pub autonomy: BTreeMap<String, crate::policy::AutonomyPolicy>,
+    pub worktree: crate::worktree::PartialWorktreeConfig,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -1024,9 +1032,13 @@ impl Partial {
                 .map_err(|(k, m)| err(Some(&k), m))?;
             autonomy.insert(id, validated);
         }
+        let worktree =
+            crate::worktree::PartialWorktreeConfig::from_raw(std::mem::take(&mut root.worktree))
+                .map_err(|(k, m)| err(Some(&k), m))?;
         let mut partial = Self::from_raw_patch(root.into(), file)?;
         partial.plugins = plugins;
         partial.autonomy = autonomy;
+        partial.worktree = worktree;
         Ok(partial)
     }
 
@@ -1541,6 +1553,7 @@ impl Partial {
             threads_ceiling,
             plugins: BTreeMap::new(),
             autonomy: BTreeMap::new(),
+            worktree: crate::worktree::PartialWorktreeConfig::default(),
         })
     }
 
@@ -1915,6 +1928,7 @@ impl Partial {
                 .auto_detect_language
                 .unwrap_or(base.skills.auto_detect_language),
         };
+        let worktree = self.worktree.apply(base.worktree);
         Config {
             validation: self.validation.unwrap_or(base.validation),
             session: Session {
@@ -2009,6 +2023,7 @@ impl Partial {
             },
             plugins: base.plugins,
             autonomy: base.autonomy,
+            worktree,
         }
     }
 }

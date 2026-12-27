@@ -13,6 +13,7 @@ mod resolve;
 pub mod roles;
 mod schema;
 pub mod skills;
+pub mod worktree;
 
 pub use catalog::builtin_typed_templates;
 pub use limits::{HistoryRetention, MAX_HISTORY_BYTES, PasteDecision, TerminalLimits, explain_key};
@@ -47,4 +48,8 @@ pub use skills::{
     detect_repo_language_skills, effective_skills_for_role, load_skill_catalog,
     mutate_skills_list_in_toml, parse_skill_md, project_skills_dir, reset_or_delete_skill_dir,
     user_skills_dir, validate_slug, write_session_skills_bundle,
+};
+pub use worktree::{
+    DEFAULT_WORKTREE_TIMEOUT_SECS, MAX_WORKTREE_SCRIPT_ARGS, MAX_WORKTREE_TIMEOUT_SECS,
+    WorktreeConfig, WorktreeScript, WorktreeScriptKind,
 };

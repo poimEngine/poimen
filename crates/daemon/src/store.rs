@@ -46,6 +46,7 @@ pub(crate) mod plugins;
 pub(crate) mod pulls;
 pub(crate) mod schedules;
 pub(crate) mod threads;
+pub(crate) mod worktrees;
 use journal::Journal;
 pub use threads::{ThreadAttempt, ThreadError, ThreadRecord};
 mod resources;
@@ -221,6 +222,7 @@ impl Store {
         conn.execute_batch(plugins::SCHEMA).map_err(db_err)?;
         conn.execute_batch(schedules::SCHEMA).map_err(db_err)?;
         conn.execute_batch(threads::SCHEMA).map_err(db_err)?;
+        conn.execute_batch(worktrees::SCHEMA).map_err(db_err)?;
         conn.install_journal().map_err(db_err)?;
         conn.execute_batch("PRAGMA user_version=1; COMMIT;")
             .map_err(db_err)
