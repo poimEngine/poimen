@@ -1,0 +1,24 @@
+ poimen  apolo / api   NAV  [RW]  !1  | mem: 16.0 MiB      [Hosts] [Network] [?]
+ [w1]  1:build:lead* ×  2:t2:worker-1! ×               [Rename tab] [+Tab] [+WS]
+╭ Workspaces ────────╮╭ s1 @lead [w1:p1] (pid 1001) ────────────────────────[×]╮
+│▾ api w1 !       [×]││lead running...                                         │
+│  ▾ build t1 (1)*   ││                                                        │
+│   >● lead (s1)     ││                                                        │
+│  ▾ t2 (1)          ││                                                        │
+│    ! worker-1 (s2) ││                                                        │
+│▾ w2 (1t/1p)     [×]││                                                        │
+│  ▾ t3 (1)          ││                                                        │
+│    ○ reviewer (s3) ││                                                        │
+│                    ││                                                        │
+│                    ││                                                        │
+│                    ││                                                        │
+│                    ││                                                        │
+│                    ││                                                        │
+│                    ││                                                        │
+╰────────────────────╯│                                                        │
+╭ Agents (2/3) ──────╮│                                                        │
+│! worker-1   blocked││                                                        │
+│● lead       working││                                                        │
+│○ reviewer      idle││                                                        │
+╰────────────────────╯╰────────────────────────────────────────────────────────╯
+ NAV: [F2 Rename] [Del Close] [: Cmd] [? Help] [b Side] [d Detach]
