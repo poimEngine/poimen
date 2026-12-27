@@ -123,8 +123,27 @@ Cada miembro anuncia a los demás sus relays y direcciones al unirse, al arranca
 
 Si cambias `[mesh] relays` en un equipo y reinicias su daemon mientras el relay antiguo donde están los demás sigue vivo, el equipo vuelve a buscarlos en los relays recordados para entregarles su nuevo anuncio `route` (#426). Sigue siendo recomendable **añadir el relay nuevo antes de quitar el viejo** (`relays = ["https://viejo", "https://nuevo"]`) si vas a apagar el relay antiguo de inmediato, porque si ambos equipos pierden el único relay común a la vez no podrán avisarse hasta compartir uno.
 
-Probado en un clúster con dos relays reales con TLS (`relay_ca`), dos equipos que **solo** podían hablarse por el relay (una `NetworkPolicy` lo imponía) y `poimen` de `main`:
+En la primera prueba en un clúster, dos equipos usaron dos relays TLS con `relay_ca`. Una `NetworkPolicy` impedía la conexión directa.
 
 - La red se formó, los equipos se vieron `online` con la vía `relay`, y `mesh ssh` funcionó por el relay: 16 MiB íntegros en cada sentido (unos 0,7 s cada uno, con el arranque de `ssh`) y un corte de 90 ms al quitar el permiso.
 - Con los dos relays anunciados, al parar el relay 1 el otro equipo volvió a recibir señales frescas por el relay 2 unos 44 s después (cerca de los 42 s de la simulación del laboratorio, EXP-0005), y `mesh ssh` funcionó con el relay 1 caído.
-- La persistencia y restauración de rutas actualizadas tras reiniciar ambos extremos se verificó en pruebas automatizadas (local); falta repetir la prueba en clúster del cambio directo de relay con `NetworkPolicy` y probar NAT simétrico real.
+
+### Cambio directo de relay tras reiniciar (#426)
+
+Las pruebas automatizadas locales verificaron que ambos equipos recuperan las rutas actualizadas al reiniciar. El 26 de diciembre de 2026 se probó el cambio directo con `7f01783` ([PR #429](https://github.com/poimEngine/poimen/pull/429)) en tres nodos de un clúster. Una `NetworkPolicy` impedía la conexión directa entre A y B. Ambos empezaron con un único relay TLS, R1.
+
+| Cambio | Resultado observado |
+|---|---|
+| B cambió a solo R2 y reinició su daemon mientras R1 seguía activo. | A guardó la ruta de B por R2 en 8 s. `mesh ssh` funcionó. |
+| Se detuvo R1. A seguía configurado solo con R1. | A recuperó la comunicación por R2 y `mesh ssh` funcionó a los 45 s. |
+| A cambió a solo R2 y reinició su daemon con R1 aún caído. | A volvió a figurar como `online` en 12 s. El primer intento de SSH falló. Funcionó cuando caducó la conexión QUIC anterior. |
+
+### Cómo comprobar el cambio entre dos redes (#240)
+
+Queda pendiente repetir el corte con NAT simétrico real. Que dos equipos usen un relay, incluso en nodos distintos, no identifica el tipo de NAT.
+
+1. Usa dos equipos de prueba en redes distintas y dos relays TLS propios accesibles desde ambas. Comprueba el tipo de NAT en cada salida. Para acreditar un mapeo dependiente del destino, haz consultas STUN desde el mismo socket UDP a dos servidores con IP distintas. Alterna los destinos y comprueba si el mapeo externo se mantiene para cada destino y cambia de uno a otro. Si no puedes confirmarlo, registra el tipo de NAT como desconocido.
+2. Con solo R1 configurado en ambos equipos, forma la red y comprueba la ruta con `poimen mesh fleet`. Verifica que una operación de prueba funciona, por ejemplo `poimen mesh ssh ID_DE_A usuario true` desde B con permiso explícito. Si la ruta pasa a `direct`, registra ese resultado por separado.
+3. Repite los tres cambios de la tabla en orden. Antes de parar R1, comprueba en A que la entrada de B en `peer_hints` de `${XDG_STATE_HOME:-$HOME/.local/state}/poimen/mesh-network.json` incluye R2. Mantén R1 apagado durante el resto de la prueba y comprueba que R2 transporta tráfico.
+4. Desde el mismo equipo, mide por separado el tiempo hasta la primera señal nueva por `relay` y hasta el primer SSH correcto. Consulta `poimen mesh fleet --json` cada segundo. Busca una fila del otro equipo con `transport` igual a `relay` y un valor numérico de `age_secs` inferior a los segundos completos transcurridos desde el corte al iniciar la consulta. Una fila `online` puede conservar una señal anterior. Anota también los fallos y los tiempos de espera.
+5. Registra revisión, plataformas, tipo de NAT, ruta y tiempos sin incluir direcciones, identidades ni archivos de estado. Restablece la configuración de prueba, retira los permisos temporales y apaga los relays de prueba.
