@@ -856,6 +856,10 @@ CARGO_NET_GIT_FETCH_WITH_CLI=true ~/.cargo/bin/cargo +1.96.1 run --release -- al
   --sessions 6 --lines 1500 --probes 15
 ```
 
+Con la versión que integra la cola de LowMem, el equipo elige entre las solicitudes que caben en memoria. Atiende primero a `Lead`, después a `Active`, `Worker` e `Idle`. En caso de empate, pasa la más antigua. Cada minuto de espera mejora una clase hasta `Active`. El cálculo de memoria usa siempre el rol original y mantiene el 15 % reservado para `Lead`.
+
+Si vence el plazo de 750 ms, `resource_capacity` indica la demanda estimada en bytes (`demand_bytes`) y la antigüedad en milisegundos (`age_ms`). Para conservar la antigüedad, repite la solicitud con el mismo `request_id`, argumentos, rol y demanda antes de que pasen dos minutos. El daemon recuerda hasta 4096 reintentos mientras sigue en marcha. Cada intento vuelve a comprobarse. Las solicitudes anónimas empiezan de cero. La edición comunitaria sigue atendiendo por orden de llegada.
+
 ---
 
 ## 9. Solución de problemas frecuentes
@@ -1118,3 +1122,4 @@ La salida estándar contiene un informe JSON. `queue_ms` mide la espera, `worker
 | 2026-12-27 | Issue #169 (P24 · M4, programación de ejecuciones en UTC con deduplicación y ventana de 5 min) | Nuevo módulo `daemon::scheduler` (`CronExpr` de 5 campos en UTC sin dependencias externas, `Scheduler`, `SchedulerWakeup` por reloj y cambios autorizados) y tablas `STRICT` con diario en SQLite (`schedules`, `schedule_occurrences`): clave única `(schedule_uid, generation, scheduled_at_ms)` persistida antes de crear el `Run` (un instante solo produce un `Run`), índice único `idx_schedule_one_active_run` para impedir solapamientos, desactivación que conserva el trabajo en curso, incremento de `generation` solo para ocurrencias futuras y recuperación tras reinicio que omite ocurrencias de más de 5 minutos (`skipped_missed`) recuperando únicamente la última dentro de la ventana. |
 | 2026-12-27 | Delegación remota ante cortes (A32) | El destino espera el permiso de inicio. Si se pierde la respuesta, el origen conserva la asignación y muestra su identificador para consultar el resultado o confirmar la parada. |
 | 2026-12-27 | Issue #170 (P24a · M4, reparto de trabajo por partición, grupos independientes y replay histórico) | Nuevas reglas deterministas en `poimen_domain::bus` (enrutado FNV-1a estable por `subtask_key` y rotación round-robin sin clave, validación de concesiones con `lease_generation` y rechazo de acuses obsoletos) y controlador duradero `daemon::controllers::partitions::PartitionController` respaldado por tablas `STRICT` en diario (`bus_topics`, `bus_partition_messages`, `bus_group_leases`): un único dueño por topic, deduplicación idempotente por `message_uid`, incremento monotónico de `lease_generation` al cambiar de consumidor rechazando el acuse antiguo, avance independiente de cada grupo de consumidores y `replay` histórico de solo lectura que deja intacto el offset activo. |
+| 2026-12-27 | P23 · Cola de memoria con LowMem | Las solicitudes que caben se ordenan por rol y antigüedad. Al vencer el plazo se muestran la demanda y la espera. Se mantiene la reserva de `Lead`. |

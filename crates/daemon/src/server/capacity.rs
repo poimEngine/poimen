@@ -1,9 +1,13 @@
-//! FIFO admission: sample outside the gate, then check and reserve one launch.
+//! Sample outside the gate, then check and reserve one launch.
+mod gate;
 use super::{Registry, SessionEntry, Shared, lock};
 use crate::topology_state::{PersistedTopology, save_persisted_topology};
 use crate::transport::{session_dir, socket_path};
+pub(super) use gate::Gate;
+use gate::Identity;
 use poimen_domain::session::{Event, Owner, Session, SessionId};
 use poimen_domain::topology::{PaneContext, TabId, WorkspaceId};
+use poimen_local::deadline::monotonic_ms;
 use poimen_protocol::{ErrorCode, SessionTopology};
 use poimen_sdk::{AdmissionDecision, AdmissionRequest};
 use std::os::unix::net::UnixStream;
@@ -36,9 +40,19 @@ struct Turn<'a> {
     queued: Option<Uuid>,
 }
 
+fn timeout(gate: &mut Gate, uid: Uuid, mut reason: String) -> (ErrorCode, String) {
+    if let Some(detail) = gate.leave(uid, monotonic_ms().ok()) {
+        reason.push(' ');
+        reason.push_str(&detail);
+    }
+    (ErrorCode::ResourceCapacity, reason)
+}
+
 impl Drop for Turn<'_> {
     fn drop(&mut self) {
         if let Some(uid) = self.queued {
+            let mut gate = lock(&self.shared.admission);
+            gate.leave(uid, None);
             let _ = lock(&self.shared.store).dequeue(uid);
         }
         self.shared.advanced.notify_all();
@@ -128,7 +142,7 @@ pub(super) fn reserve(
         // A restart can leave the original, still-valid FIFO ticket behind.
         // Rejoin it by the writer-assigned UID rather than enqueueing twice.
         slot.queued = lock(&shared.store)
-            .queue_head(id)
+            .queue_ticket(id)
             .map_err(|e| (ErrorCode::Internal, e.to_string()))?
             .is_some();
     }
@@ -137,7 +151,7 @@ pub(super) fn reserve(
     // slow to take the ticket.
     let mut reason = format!("queued: resource_capacity ({})", report.reason);
     // Establish FIFO order before releasing the lock for potentially slow
-    // telemetry. Only the head polls. Other clients can join or cancel.
+    // telemetry. The head polls until a policy selects another live caller.
     if !slot.queued {
         let remaining = deadline
             .saturating_duration_since(Instant::now())
@@ -155,6 +169,8 @@ pub(super) fn reserve(
         }
     }
     turn.queued = Some(uid);
+    let policy = shared.governor.admission_queue();
+    let mut joining = policy.is_some();
     let degraded;
     let mut reg = loop {
         if requester.cancelled(shared) {
@@ -162,25 +178,42 @@ pub(super) fn reserve(
             report.reason = "disconnected";
             return fail(ErrorCode::ResourceCapacity, "queued caller disconnected");
         }
-        slot.first = match lock(&shared.store).queue_head(uid) {
-            Ok(Some(first)) if Instant::now() < deadline => first,
-            Ok(_) => return fail(ErrorCode::ResourceCapacity, reason),
+        let ticket = match lock(&shared.store).queue_ticket(uid) {
+            Ok(Some(ticket)) if Instant::now() < deadline => ticket,
+            Ok(_) => return Err(timeout(&mut permit, uid, reason)),
             Err(e) => return fail(ErrorCode::Internal, e.to_string()),
         };
-        if slot.first {
+        if joining {
+            let identity = match requester {
+                Caller::Pattern(id) => Some(Identity::Pattern(id)),
+                Caller::Client(_) => request_id.map(|rid| Identity::Client(rid.to_owned())),
+                Caller::Turn => None,
+            };
+            let now = monotonic_ms().map_err(|e| (ErrorCode::Internal, e.to_string()))?;
+            permit.join(
+                uid,
+                ticket,
+                identity.map(|id| (id, digest.to_owned())),
+                &reservation,
+                now,
+            );
+            joining = false;
+        }
+        if permit.may_sample(uid, ticket.first) {
             let targets = lock(&shared.registry).admission_targets();
-            let mut cache = std::mem::take(&mut *permit);
+            let mut cache = std::mem::take(&mut permit.cache);
             drop(permit);
             let measurement = cache.measure(&reservation, &targets, deadline);
             permit = lock(&shared.admission);
             // The original durable ticket can expire before a resumed
             // client's local deadline. Do not overwrite another head's cache.
-            match lock(&shared.store).queue_head(uid) {
-                Ok(Some(true)) if Instant::now() < deadline => {}
-                Ok(_) => return fail(ErrorCode::ResourceCapacity, reason),
+            match lock(&shared.store).queue_ticket(uid) {
+                Ok(Some(current))
+                    if current.position == ticket.position && Instant::now() < deadline => {}
+                Ok(_) => return Err(timeout(&mut permit, uid, reason)),
                 Err(e) => return fail(ErrorCode::Internal, e.to_string()),
             }
-            *permit = cache;
+            permit.cache = cache;
             // Keep the registry locked between revalidation and inserting
             // Starting. Even an unconfirmed start consumes its reservation.
             let reg = lock(&shared.registry);
@@ -194,18 +227,38 @@ pub(super) fn reserve(
             match measurement {
                 Ok(mut batch) if batch.oldest.elapsed() < crate::admission::MAX_AGE => {
                     batch.charge(&lock(&shared.plugins.pids));
+                    let selected = if let (Some(policy), Some(host)) = (policy, batch.snapshot()) {
+                        let now =
+                            monotonic_ms().map_err(|e| (ErrorCode::Internal, e.to_string()))?;
+                        let sampled = now.saturating_sub(batch.oldest.elapsed().as_millis() as u64);
+                        let chosen = permit.select(policy, &host, &batch.sessions, sampled, now);
+                        if chosen.is_some() && chosen != Some(uid) {
+                            shared.advanced.notify_all();
+                        }
+                        chosen == Some(uid)
+                    } else {
+                        // Only the FIFO head can use the unmeasured first-terminal fallback.
+                        permit.resume_fifo();
+                        ticket.first
+                    };
                     let (floor, decision) = batch.decide(&reservation, shared.governor.as_ref());
                     report.age = Some(batch.oldest.elapsed());
                     report.reused = batch.reused;
                     report.reason = floor.unwrap_or("policy");
                     match decision {
-                        AdmissionDecision::Allow if floor.is_none() => {
+                        AdmissionDecision::Allow if selected && floor.is_none() => {
                             if batch.oldest.elapsed() >= crate::admission::MAX_AGE {
                                 report.reason = "sample expired";
                                 continue;
                             }
+                            if policy.is_some() && !batch.degraded() {
+                                slot.selected = Some(ticket.position);
+                            }
                             degraded = batch.degraded();
                             break reg;
+                        }
+                        AdmissionDecision::Allow if !selected => {
+                            report.reason = "awaiting selection"
                         }
                         AdmissionDecision::Allow => {}
                         AdmissionDecision::Queue { reason: why } => reason = why,
@@ -313,6 +366,7 @@ pub(super) fn reserve(
         (id, dir, ctx)
     };
 
+    permit.leave(uid, None);
     turn.queued = None;
     report.outcome = "reserved";
     report.reason = if degraded {
