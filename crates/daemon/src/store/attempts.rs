@@ -38,8 +38,16 @@ pub(crate) struct Attempt {
 
 pub(crate) struct Slot {
     pub uid: Uuid,
-    pub first: bool,
     pub queued: bool,
+    /// Only a live policy selection can depart from FIFO.
+    pub selected: Option<u64>,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct Ticket {
+    pub position: u64,
+    pub first: bool,
+    pub deadline_ms: u64,
 }
 
 impl Store {
@@ -58,15 +66,6 @@ impl Store {
     /// window. The caller must present matching arguments and pass policy again.
     pub(crate) fn slot(&self, rid: Option<&str>, digest: &str) -> io::Result<Option<Slot>> {
         self.expire_queue()?;
-        let head: Option<String> = self
-            .conn
-            .query_row(
-                "SELECT attempt_uid FROM capacity_queue ORDER BY position LIMIT 1",
-                [],
-                |row| row.get(0),
-            )
-            .optional()
-            .map_err(db_err)?;
         let prior: Option<(String, String)> = self
             .conn
             .query_row(
@@ -81,14 +80,14 @@ impl Store {
                 return Ok(None);
             }
             return Ok(Some(Slot {
-                first: head.as_ref() == Some(&uid),
+                selected: None,
                 uid: parse_uid(&uid)?,
                 queued: true,
             }));
         }
         Ok(Some(Slot {
             uid: Uuid::now_v7(),
-            first: head.is_none(),
+            selected: None,
             queued: false,
         }))
     }
@@ -115,14 +114,20 @@ impl Store {
             .map(|n| n == 1)
             .map_err(db_err)
     }
-    pub(crate) fn queue_head(&self, uid: Uuid) -> io::Result<Option<bool>> {
+    pub(crate) fn queue_ticket(&self, uid: Uuid) -> io::Result<Option<Ticket>> {
         self.expire_queue()?;
         self.conn
             .query_row(
-                "SELECT position=(SELECT min(position) FROM capacity_queue)
+                "SELECT position, position=(SELECT min(position) FROM capacity_queue), deadline_ms
             FROM capacity_queue WHERE attempt_uid=?1",
                 [uid.to_string()],
-                |r| r.get(0),
+                |r| {
+                    Ok(Ticket {
+                        position: r.get(0)?,
+                        first: r.get(1)?,
+                        deadline_ms: r.get(2)?,
+                    })
+                },
             )
             .optional()
             .map_err(db_err)
@@ -148,7 +153,13 @@ impl Store {
     ) -> io::Result<bool> {
         let tx = self.conn.unchecked_transaction().map_err(db_err)?;
         if slot.queued {
-            if self.queue_head(slot.uid)? != Some(true) {
+            let Some(ticket) = self.queue_ticket(slot.uid)? else {
+                return Ok(false);
+            };
+            if !slot
+                .selected
+                .map_or(ticket.first, |pos| pos == ticket.position)
+            {
                 return Ok(false);
             }
             self.dequeue(slot.uid)?;
@@ -329,7 +340,41 @@ mod tests {
             .unwrap();
         // A wall-clock timestamp is about 1.7e12 ms; this one is boot-relative.
         assert!((before + 500..=queue_now().unwrap() + 500).contains(&deadline));
-        assert_eq!(store.queue_head(uid).unwrap(), Some(true));
+        assert!(store.queue_ticket(uid).unwrap().unwrap().first);
+    }
+
+    #[test]
+    fn non_head_reservation_requires_its_own_live_selection() {
+        let root = std::env::temp_dir().join(format!("poimen-{}", Uuid::now_v7()));
+        std::fs::create_dir(&root).unwrap();
+        let store = Store::open(&root).unwrap();
+        let digest = "a".repeat(64);
+        let first = Uuid::now_v7();
+        let mut slot = store.slot(None, &digest).unwrap().unwrap();
+        let topology = SessionTopology {
+            machine: MachineId::local(),
+            workspace: "w1".parse().unwrap(),
+            tab: "w1:t1".parse().unwrap(),
+            pane: "w1:p1".parse().unwrap(),
+        };
+        let request = crate::admission::estimate(ResourceRole::Lead);
+        let reserve = |slot: &Slot| {
+            store
+                .reserve(slot, SessionId::new(1), None, &digest, &request, &topology)
+                .unwrap()
+        };
+        assert!(store.enqueue(first, None, &digest, 750).unwrap());
+        assert!(store.enqueue(slot.uid, None, &digest, 750).unwrap());
+        slot.queued = true;
+        assert!(!reserve(&slot));
+        slot.selected = Some(store.queue_ticket(first).unwrap().unwrap().position);
+        assert!(!reserve(&slot));
+        slot.selected = Some(store.queue_ticket(slot.uid).unwrap().unwrap().position);
+        assert!(reserve(&slot));
+        assert!(!reserve(&slot));
+        assert!(store.queue_ticket(first).unwrap().unwrap().first);
+        drop(store);
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

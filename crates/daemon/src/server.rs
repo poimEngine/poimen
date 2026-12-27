@@ -110,7 +110,7 @@ struct Shared {
     store: Mutex<Store>,
     children: Mutex<Vec<std::process::Child>>,
     next_client: AtomicU64,
-    admission: Mutex<crate::admission::Cache>,
+    admission: Mutex<capacity::Gate>,
     roles: crate::admission::RoleCache,
     advanced: Condvar,
     withdrawals: Mutex<withdrawals::Pending>,
