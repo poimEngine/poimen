@@ -39,6 +39,7 @@ pub use store::assignments::{
     RemoteAttemptPhase, RemoteReservation, StopAckReceipt, parse_assignment,
 };
 pub use store::autonomy::AutonomyDecisionRecord;
+pub use store::issue_threads::IssueThreadLink;
 pub use store::partitions::{
     GroupLease, PartitionError, PartitionMessage, PublishOutcome, TopicRecord,
 };

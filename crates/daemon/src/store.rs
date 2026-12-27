@@ -34,6 +34,7 @@ pub(crate) mod attempts;
 pub(crate) mod autonomy;
 mod effects;
 pub(crate) mod evidence;
+pub(crate) mod issue_threads;
 pub(crate) mod results;
 pub use effects::{Receipt, ResourceCommand};
 mod journal;
@@ -222,6 +223,7 @@ impl Store {
         conn.execute_batch(pulls::SCHEMA).map_err(db_err)?;
         conn.execute_batch(plugins::SCHEMA).map_err(db_err)?;
         conn.execute_batch(pr_feedback::SCHEMA).map_err(db_err)?;
+        conn.execute_batch(issue_threads::SCHEMA).map_err(db_err)?;
         conn.execute_batch(schedules::SCHEMA).map_err(db_err)?;
         conn.execute_batch(threads::SCHEMA).map_err(db_err)?;
         conn.execute_batch(worktrees::SCHEMA).map_err(db_err)?;

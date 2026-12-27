@@ -2433,6 +2433,44 @@ pub fn run_tui(runtime_dir: &Path, poimen_exe: &Path, ascii_only: bool) -> Resul
                             want_chat = Some(workspace);
                             Action::None
                         }
+                        Ok(PaletteCommand::IssuePreview { issue_url, role }) => {
+                            let cwd = active_workspace_cwd(&state)
+                                .or_else(|| std::env::current_dir().ok())
+                                .map(|p| p.display().to_string())
+                                .unwrap_or_else(|| ".".to_string());
+                            let notice = match daemon.call(RequestBody::IssuePreview {
+                                issue_url,
+                                role,
+                                worktree: cwd,
+                                instructions: None,
+                            }) {
+                                Ok(ResponseBody::IssuePreview {
+                                    issue_number,
+                                    title,
+                                    role,
+                                    existing_threads,
+                                    existing_prs,
+                                    review_digest,
+                                    ..
+                                }) => {
+                                    let short_title: String = title.chars().take(28).collect();
+                                    let short_dig: String =
+                                        review_digest.chars().take(10).collect();
+                                    format!(
+                                        "Issue #{issue_number} [{role}] t={} pr={} id={short_dig}: {short_title}",
+                                        existing_threads.len(),
+                                        existing_prs.len()
+                                    )
+                                }
+                                Ok(ResponseBody::Error { message, .. }) => {
+                                    format!("Issue preview error: {message}")
+                                }
+                                Ok(_) => "Issue preview: unexpected daemon reply".to_string(),
+                                Err(e) => format!("Issue preview failed: {e}"),
+                            };
+                            state.status_message = Some(notice);
+                            Action::None
+                        }
                         Ok(PaletteCommand::Catalog(args)) => {
                             state.catalog_pending = None;
                             state.overlay = OverlayMode::Catalog;

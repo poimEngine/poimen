@@ -342,6 +342,39 @@ pub enum RequestBody {
         thread_uid: String,
         dedup_key: String,
     },
+    /// Fetch an external issue and build a reviewable thread preview without starting an agent
+    /// (P73 / #346). Operator only.
+    IssuePreview {
+        issue_url: String,
+        role: String,
+        worktree: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        instructions: Option<String>,
+    },
+    /// Create a thread from a reviewed issue preview. Requires the exact `reviewed_digest` and
+    /// explicit `allow_duplicate` if a thread or PR already exists for that issue.
+    IssueStartThread {
+        #[serde(with = "workspace_id")]
+        workspace: WorkspaceId,
+        issue_url: String,
+        role: String,
+        worktree: String,
+        reviewed_digest: String,
+        #[serde(default)]
+        allow_duplicate: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        instructions: Option<String>,
+        vendor: String,
+    },
+    /// Comment on, assign, or close an issue. Requires a separate explicit `confirm_token`.
+    IssueMutate {
+        issue_url: String,
+        action: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        value: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        confirm_token: Option<String>,
+    },
     /// Send a structured message from one agent pane to another pane (or broadcast to workspace when `to` is `None`).
     SendMessage {
         #[serde(with = "workspace_id")]
@@ -649,6 +682,38 @@ pub enum ResponseBody {
         dedup_key: String,
         message_uid: String,
     },
+    IssuePreview {
+        issue_url: String,
+        repository: String,
+        issue_number: u64,
+        title: String,
+        state: String,
+        author: String,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        labels: Vec<String>,
+        role: String,
+        worktree: String,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        existing_threads: Vec<IssueThreadLinkInfo>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        existing_prs: Vec<String>,
+        prepared_prompt: String,
+        review_digest: String,
+    },
+    IssueThreadStarted {
+        thread_uid: String,
+        message_uid: String,
+        issue_url: String,
+        role: String,
+        worktree: String,
+    },
+    IssueMutationResult {
+        issue_url: String,
+        action: String,
+        applied: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        confirm_token_required: Option<String>,
+    },
     Error {
         code: ErrorCode,
         message: String,
@@ -711,6 +776,15 @@ pub struct PrFeedbackWatchInfo {
     pub rate_limit_remaining: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rate_limit_reset_at_ms: Option<u64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IssueThreadLinkInfo {
+    pub thread_uid: String,
+    pub issue_url: String,
+    pub role: String,
+    pub worktree_path: String,
+    pub created_at_ms: u64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
