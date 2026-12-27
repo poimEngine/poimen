@@ -10,6 +10,8 @@ pub enum RenameLevel {
 /// Parsed command executed from the `:` LazyVim command bar.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PaletteCommand {
+    /// `:find [pattern]`: open the pane history, searching when a pattern is given.
+    Find(Option<String>),
     NewWorkspace,
     NewTab,
     RenameTab,
@@ -335,6 +337,12 @@ pub fn parse_command(raw: &str) -> Result<PaletteCommand, String> {
                 "unknown pattern command {other:?} (try :pattern list | :pattern run <name> [task])"
             )),
         },
+        "find" | "history" | "hist" => {
+            let rest = trimmed[parts[0].len()..].trim();
+            Ok(PaletteCommand::Find(
+                (!rest.is_empty()).then(|| rest.to_string()),
+            ))
+        }
         "nb" | "next-blocked" | "attention" => Ok(PaletteCommand::JumpNextAttention),
         "zoom" | "z" => Ok(PaletteCommand::ToggleZoom),
         "neotree" | "explorer" | "tree" | "sidebar" => Ok(PaletteCommand::ToggleSidebar),
@@ -351,6 +359,15 @@ pub fn parse_command(raw: &str) -> Result<PaletteCommand, String> {
 #[cfg(test)]
 mod tests {
     use super::{PaletteCommand, parse_command};
+
+    #[test]
+    fn find_keeps_the_pattern_spaces() {
+        assert_eq!(parse_command(":find"), Ok(PaletteCommand::Find(None)));
+        assert_eq!(
+            parse_command(":find error:  disk full"),
+            Ok(PaletteCommand::Find(Some("error:  disk full".into())))
+        );
+    }
 
     #[test]
     fn issue_command_parses_url_and_optional_role() {
