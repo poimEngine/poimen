@@ -120,6 +120,8 @@ pub(super) fn reserve(
 ) -> Result<Launch, (ErrorCode, String)> {
     let mut report = crate::admission::Report::new();
     let deadline = report.start + Duration::from_millis(750);
+    // Declare Turn before permit. On early return the guard must drop
+    // first because Turn::drop acquires the same admission mutex.
     let mut turn = Turn {
         shared,
         queued: None,
@@ -227,44 +229,51 @@ pub(super) fn reserve(
             match measurement {
                 Ok(mut batch) if batch.oldest.elapsed() < crate::admission::MAX_AGE => {
                     batch.charge(&lock(&shared.plugins.pids));
-                    let selected = if let (Some(policy), Some(host)) = (policy, batch.snapshot()) {
+                    let (selected, handoff) = if let (Some(policy), Some(host)) =
+                        (policy, batch.snapshot())
+                    {
                         let now =
                             monotonic_ms().map_err(|e| (ErrorCode::Internal, e.to_string()))?;
                         let sampled = now.saturating_sub(batch.oldest.elapsed().as_millis() as u64);
                         let chosen = permit.select(policy, &host, &batch.sessions, sampled, now);
-                        if chosen.is_some() && chosen != Some(uid) {
-                            shared.advanced.notify_all();
-                        }
-                        chosen == Some(uid)
+                        (chosen == Some(uid), chosen.is_some() && chosen != Some(uid))
                     } else {
                         // Only the FIFO head can use the unmeasured first-terminal fallback.
                         permit.resume_fifo();
-                        ticket.first
+                        (ticket.first, false)
                     };
-                    let (floor, decision) = batch.decide(&reservation, shared.governor.as_ref());
                     report.age = Some(batch.oldest.elapsed());
                     report.reused = batch.reused;
-                    report.reason = floor.unwrap_or("policy");
-                    match decision {
-                        AdmissionDecision::Allow if selected && floor.is_none() => {
-                            if batch.oldest.elapsed() >= crate::admission::MAX_AGE {
-                                report.reason = "sample expired";
-                                continue;
+                    if handoff {
+                        // admit() can record an allowance. Only the chosen
+                        // caller may ask for it after a handoff.
+                        report.reason = "awaiting selection";
+                        shared.advanced.notify_all();
+                    } else {
+                        let (floor, decision) =
+                            batch.decide(&reservation, shared.governor.as_ref());
+                        report.reason = floor.unwrap_or("policy");
+                        match decision {
+                            AdmissionDecision::Allow if selected && floor.is_none() => {
+                                if batch.oldest.elapsed() >= crate::admission::MAX_AGE {
+                                    report.reason = "sample expired";
+                                    continue;
+                                }
+                                if policy.is_some() && !batch.degraded() {
+                                    slot.selected = Some(ticket.position);
+                                }
+                                degraded = batch.degraded();
+                                break reg;
                             }
-                            if policy.is_some() && !batch.degraded() {
-                                slot.selected = Some(ticket.position);
+                            AdmissionDecision::Allow if !selected => {
+                                report.reason = "awaiting selection"
                             }
-                            degraded = batch.degraded();
-                            break reg;
-                        }
-                        AdmissionDecision::Allow if !selected => {
-                            report.reason = "awaiting selection"
-                        }
-                        AdmissionDecision::Allow => {}
-                        AdmissionDecision::Queue { reason: why } => reason = why,
-                        AdmissionDecision::Deny { reason: why } => {
-                            report.outcome = "denied";
-                            return fail(ErrorCode::ResourceDenied, why);
+                            AdmissionDecision::Allow => {}
+                            AdmissionDecision::Queue { reason: why } => reason = why,
+                            AdmissionDecision::Deny { reason: why } => {
+                                report.outcome = "denied";
+                                return fail(ErrorCode::ResourceDenied, why);
+                            }
                         }
                     }
                 }
