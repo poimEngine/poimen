@@ -96,7 +96,7 @@ class Managed(unittest.TestCase):
     def configure(self, provider):
         self.cfg.write_text("schema_version=1\n"+"".join(
             f'[roles.{role}]\nvendor="{provider}"\nworktree=false\nfallback=[]\n'
-            for role in ["brain","coder","tester","reviewer"]))
+            for role in ["brain","coder","tester","reviewer","architect","researcher","auditor","docs"]))
         self.cfg.chmod(0o600)
 
     def cli(self, *args, ok=True):
@@ -212,6 +212,52 @@ Path(os.environ['HOME'],'peer').write_text(json.loads(p.stderr)['error']['code']
         value=self.cli("pattern","output","w1",RID,"review")
         self.assertEqual(json.loads(value["payload"])["inputs"],["code","tests"])
         self.assertEqual(self.rows("SELECT count(*) FROM session_attempts WHERE state='released'"),[(4,)])
+
+    def test_simulator_runs_hierarchy_blackboard_proposal_selection_and_shepherd_recipes(self):
+        self.configure("simulator")
+        templates = [
+            ("@hierarchy", "verify", ["build"]),
+            ("@blackboard", "decision", ["board"]),
+            ("@proposal-selection", "implement", ["select"]),
+            ("@market", "deliver", ["market-maker"]),
+            ("@agentcoder", "final-check", ["fix-round", "test-designer"]),
+            ("@self-debug", "regression-check", ["patch", "reproduce"]),
+        ]
+        for idx, (template, terminal_node, expected_inputs) in enumerate(templates, start=1):
+            rid = f"01990502-0000-7000-8000-0000000001{idx:02}"
+            res = self.cli(
+                "pattern", "start", template,
+                "--workspace", "w1", "--revision", "rev-sim",
+                "--request-id", rid, "--", f"Simulate {template}"
+            )
+            self.assertEqual(res["uid"], rid)
+            self.until(lambda r=rid: self.cli("pattern", "status", "w1", r)["phase"] == "done", seconds=30)
+            out = self.cli("pattern", "output", "w1", rid, terminal_node)
+            payload = json.loads(out["payload"])
+            self.assertEqual(payload["inputs"], expected_inputs, (template, payload))
+
+    def test_bounded_timeout_and_extra_permissions_are_enforced(self):
+        extra = FLOW.parent / "extra-permissions.json"
+        self.cli("pattern", "plan", str(extra), "--revision", "abc", "--", "Bad", ok=False)
+        self.cli(
+            "pattern", "start", str(extra),
+            "--workspace", "w1", "--revision", "abc",
+            "--request-id", "01990502-0000-7000-8000-000000000201", "--", "Bad",
+            ok=False,
+        )
+        self.assertFalse(self.rows("SELECT 1 FROM session_attempts"))
+
+        # Bounded failure by timeout + max_attempts=1: process sleeps without submitting.
+        bounded = FLOW.parent / "bounded-timeout.toml"
+        rid = "01990502-0000-7000-8000-000000000202"
+        self.cli(
+            "pattern", "start", str(bounded),
+            "--workspace", "w1", "--revision", "abc",
+            "--request-id", rid, "--", "Must timeout cleanly",
+        )
+        self.until(lambda: self.cli("pattern", "status", "w1", rid)["phase"] == "error", seconds=20)
+        self.assertEqual(self.rows("SELECT count(*) FROM session_attempts"), [(1,)])
+        self.assertEqual(self.rows("SELECT state FROM session_attempts"), [("released",)])
 
     def test_catalog_replacement_preserves_active_attempt(self):
         def apply(*args):

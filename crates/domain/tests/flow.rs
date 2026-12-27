@@ -85,12 +85,18 @@ fn disconnected_islands_and_excessive_node_counts_are_rejected() {
         inputs: vec![],
         output: "text".into(),
         position: None,
+        max_attempts: None,
+        timeout_secs: None,
+        max_permission_ceiling: None,
     });
     assert!(a.validate().unwrap_err().contains("disconnected"));
 
     let mut huge = Flow {
         version: 1,
         coordinator: "n0".into(),
+        description: None,
+        max_attempts: None,
+        timeout_secs: None,
         nodes: (0..=MAX_NODES)
             .map(|i| Node {
                 id: format!("n{i}"),
@@ -98,6 +104,9 @@ fn disconnected_islands_and_excessive_node_counts_are_rejected() {
                 inputs: vec![],
                 output: "text".into(),
                 position: None,
+                max_attempts: None,
+                timeout_secs: None,
+                max_permission_ceiling: None,
             })
             .collect(),
         edges: vec![],
@@ -105,4 +114,53 @@ fn disconnected_islands_and_excessive_node_counts_are_rejected() {
     assert!(huge.validate().unwrap_err().contains("maximum"));
     huge.nodes.truncate(1);
     assert!(huge.validate().is_ok());
+}
+
+#[test]
+fn bounded_attempts_timeouts_and_permission_ceilings_are_validated() {
+    use poimen_domain::flow::{
+        DEFAULT_MAX_ATTEMPTS, DEFAULT_NODE_TIMEOUT_SECS, MAX_NODE_ATTEMPTS, MAX_NODE_TIMEOUT_SECS,
+    };
+    let mut f = review();
+    assert_eq!(f.effective_max_attempts(&f.nodes[0]), DEFAULT_MAX_ATTEMPTS);
+    assert_eq!(
+        f.effective_timeout_secs(&f.nodes[0]),
+        DEFAULT_NODE_TIMEOUT_SECS
+    );
+
+    f.max_attempts = Some(2);
+    f.timeout_secs = Some(120);
+    f.nodes[1].max_attempts = Some(4);
+    f.nodes[1].timeout_secs = Some(300);
+    f.nodes[1].max_permission_ceiling = Some("edit".into());
+    f.validate().unwrap();
+    assert_eq!(f.effective_max_attempts(&f.nodes[0]), 2);
+    assert_eq!(f.effective_max_attempts(&f.nodes[1]), 4);
+    assert_eq!(f.effective_timeout_secs(&f.nodes[0]), 120);
+    assert_eq!(f.effective_timeout_secs(&f.nodes[1]), 300);
+
+    // Invalid bounds must be rejected.
+    let mut bad = f.clone();
+    bad.max_attempts = Some(0);
+    assert!(bad.validate().unwrap_err().contains("max_attempts"));
+
+    let mut bad = f.clone();
+    bad.nodes[0].max_attempts = Some(MAX_NODE_ATTEMPTS + 1);
+    assert!(bad.validate().unwrap_err().contains("max_attempts"));
+
+    let mut bad = f.clone();
+    bad.timeout_secs = Some(0);
+    assert!(bad.validate().unwrap_err().contains("timeout_secs"));
+
+    let mut bad = f.clone();
+    bad.nodes[0].timeout_secs = Some(MAX_NODE_TIMEOUT_SECS + 1);
+    assert!(bad.validate().unwrap_err().contains("timeout_secs"));
+
+    let mut bad = f.clone();
+    bad.nodes[0].max_permission_ceiling = Some("sudo".into());
+    assert!(
+        bad.validate()
+            .unwrap_err()
+            .contains("max_permission_ceiling")
+    );
 }

@@ -76,11 +76,11 @@ fn vendor_role_and_skill_cli_end_to_end() {
         .collect();
     assert!(eff.contains(&"lang-rust"), "expected lang-rust in {eff:?}");
 
-    // 3. skill list -> 17 built-ins (including global `poimen-comms`)
+    // 3. skill list -> 19 built-ins (including global `poimen-comms`, `poimen-control`, `poimen-events`)
     let out = run_poimen(&xdg, &repo, &["skill", "list"]);
     assert_eq!(out.status.code(), Some(0));
     let s = parse_stdout_json(&out);
-    assert_eq!(s["skills"].as_array().unwrap().len(), 17);
+    assert_eq!(s["skills"].as_array().unwrap().len(), 19);
 
     // 4. create a custom skill and attach it to a newly created custom role
     let out = run_poimen(
@@ -299,7 +299,8 @@ fn skills_and_typed_patterns_share_explicit_review_without_a_daemon() {
         preview["lines"].to_string()
     };
     let list = ok(&["catalog", "list"]);
-    assert_eq!(list["lines"].as_array().unwrap().len(), 13);
+    // 3 ordered built-ins + 10 Poimen A20 templates + 8 Shepherd topologies/recipes = 21.
+    assert_eq!(list["lines"].as_array().unwrap().len(), 21);
     for line in list["lines"].as_array().unwrap() {
         if let Some(name) = line.as_str().unwrap().strip_prefix('@') {
             let name = name.split_whitespace().next().unwrap();

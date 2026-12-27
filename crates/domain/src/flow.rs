@@ -7,6 +7,12 @@ pub const VERSION: u32 = 1;
 pub const MAX_DOCUMENT_BYTES: usize = 1024 * 1024;
 pub const MAX_NODES: usize = 128;
 pub const MAX_EDGES: usize = 512;
+pub const MAX_DESCRIPTION_BYTES: usize = 512;
+pub const DEFAULT_MAX_ATTEMPTS: u32 = 3;
+pub const MAX_NODE_ATTEMPTS: u32 = 10;
+pub const MIN_NODE_TIMEOUT_SECS: u64 = 1;
+pub const DEFAULT_NODE_TIMEOUT_SECS: u64 = 900;
+pub const MAX_NODE_TIMEOUT_SECS: u64 = 7200;
 
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
@@ -14,6 +20,12 @@ pub const MAX_EDGES: usize = 512;
 pub struct Flow {
     pub version: u32,
     pub coordinator: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_attempts: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timeout_secs: Option<u64>,
     pub nodes: Vec<Node>,
     pub edges: Vec<Edge>,
 }
@@ -29,6 +41,12 @@ pub struct Node {
     pub output: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub position: Option<Position>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_attempts: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timeout_secs: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_permission_ceiling: Option<String>,
 }
 
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
@@ -68,7 +86,41 @@ fn format_id(s: &str) -> bool {
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'_' | b'.' | b'/' | b'+'))
 }
 
+fn valid_ceiling(s: &str) -> bool {
+    matches!(s, "deny" | "ask" | "edit" | "full")
+}
+
+fn validate_attempts(attempts: u32, label: &str) -> Result<(), String> {
+    if !(1..=MAX_NODE_ATTEMPTS).contains(&attempts) {
+        return Err(format!(
+            "{label} max_attempts ({attempts}) must be within 1..={MAX_NODE_ATTEMPTS}"
+        ));
+    }
+    Ok(())
+}
+
+fn validate_timeout(timeout_secs: u64, label: &str) -> Result<(), String> {
+    if !(MIN_NODE_TIMEOUT_SECS..=MAX_NODE_TIMEOUT_SECS).contains(&timeout_secs) {
+        return Err(format!(
+            "{label} timeout_secs ({timeout_secs}) must be within {MIN_NODE_TIMEOUT_SECS}..={MAX_NODE_TIMEOUT_SECS}"
+        ));
+    }
+    Ok(())
+}
+
 impl Flow {
+    pub fn effective_max_attempts(&self, node: &Node) -> u32 {
+        node.max_attempts
+            .or(self.max_attempts)
+            .unwrap_or(DEFAULT_MAX_ATTEMPTS)
+    }
+
+    pub fn effective_timeout_secs(&self, node: &Node) -> u64 {
+        node.timeout_secs
+            .or(self.timeout_secs)
+            .unwrap_or(DEFAULT_NODE_TIMEOUT_SECS)
+    }
+
     pub fn from_json(bytes: &[u8]) -> Result<Self, String> {
         if bytes.len() > MAX_DOCUMENT_BYTES {
             return Err("flow exceeds 1 MiB".into());
@@ -93,6 +145,21 @@ impl Flow {
         if self.version != VERSION {
             return Err(format!("unsupported flow version {}", self.version));
         }
+        if let Some(desc) = &self.description
+            && (desc.trim().is_empty()
+                || desc.len() > MAX_DESCRIPTION_BYTES
+                || desc.chars().any(|c| c.is_control() && c != '\n'))
+        {
+            return Err(format!(
+                "invalid flow description (must be 1..={MAX_DESCRIPTION_BYTES} non-control bytes)"
+            ));
+        }
+        if let Some(attempts) = self.max_attempts {
+            validate_attempts(attempts, "flow")?;
+        }
+        if let Some(timeout) = self.timeout_secs {
+            validate_timeout(timeout, "flow")?;
+        }
         if self.nodes.len() > MAX_NODES {
             return Err(format!("flow exceeds maximum of {MAX_NODES} nodes"));
         }
@@ -106,6 +173,19 @@ impl Flow {
             let id = n.id.as_str();
             if !name(id) || !name(&n.role) || !format_id(&n.output) {
                 return Err(format!("invalid id, role or output on node {id:?}"));
+            }
+            if let Some(attempts) = n.max_attempts {
+                validate_attempts(attempts, id)?;
+            }
+            if let Some(timeout) = n.timeout_secs {
+                validate_timeout(timeout, id)?;
+            }
+            if let Some(ceiling) = n.max_permission_ceiling.as_deref()
+                && !valid_ceiling(ceiling)
+            {
+                return Err(format!(
+                    "invalid max_permission_ceiling {ceiling:?} on node {id:?}"
+                ));
             }
             if nodes.insert(id, n).is_some() {
                 return Err(format!("duplicate node {id}"));

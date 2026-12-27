@@ -49,17 +49,39 @@
         "coordinator": {
           "type": "string"
         },
+        "description": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "edges": {
           "items": {
             "$ref": "#/$defs/Edge"
           },
           "type": "array"
         },
+        "max_attempts": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
         "nodes": {
           "items": {
             "$ref": "#/$defs/Node2"
           },
           "type": "array"
+        },
+        "timeout_secs": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
         },
         "version": {
           "format": "uint32",
@@ -157,6 +179,20 @@
           },
           "type": "array"
         },
+        "max_attempts": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "max_permission_ceiling": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "output": {
           "type": "string"
         },
@@ -172,6 +208,14 @@
         },
         "role": {
           "type": "string"
+        },
+        "timeout_secs": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
         }
       },
       "required": [

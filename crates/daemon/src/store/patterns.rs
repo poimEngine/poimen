@@ -122,6 +122,19 @@ impl Store {
         Ok(items)
     }
 
+    pub(crate) fn node_attempt_count(&self, run_uid: Uuid, node_uid: Uuid) -> Result<u32> {
+        let count: i64 = self.conn.query_row(
+            "SELECT COUNT(*) FROM resources
+             WHERE json_extract(spec,'$.poimen_lifecycle')='v1'
+             AND json_extract(spec,'$.run_uid')=?1
+             AND kind='Attempt'
+             AND json_extract(spec,'$.body.node_uid')=?2",
+            params![run_uid.to_string(), node_uid.to_string()],
+            |r| r.get(0),
+        )?;
+        Ok(u32::try_from(count).unwrap_or(u32::MAX))
+    }
+
     pub(crate) fn pattern_session(&self, attempt: Uuid) -> Result<Option<Session>> {
         Ok(self
             .conn

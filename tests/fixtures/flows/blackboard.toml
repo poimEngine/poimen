@@ -1,0 +1,64 @@
+version = 1
+coordinator = "plan"
+description = "Shared blackboard: specialists contribute facts and constraints for synthesis and decision."
+max_attempts = 3
+timeout_secs = 900
+
+[[nodes]]
+id = "plan"
+role = "brain"
+output = "json"
+max_permission_ceiling = "full"
+
+[[nodes]]
+id = "facts"
+role = "researcher"
+inputs = [{name = "plan", format = "json"}]
+output = "json"
+max_permission_ceiling = "deny"
+
+[[nodes]]
+id = "constraints"
+role = "auditor"
+inputs = [{name = "plan", format = "json"}]
+output = "json"
+max_permission_ceiling = "deny"
+
+[[nodes]]
+id = "board"
+role = "docs"
+inputs = [{name = "facts", format = "json"}, {name = "constraints", format = "json"}]
+output = "json"
+max_permission_ceiling = "edit"
+
+[[nodes]]
+id = "decision"
+role = "architect"
+inputs = [{name = "board", format = "json"}]
+output = "json"
+max_permission_ceiling = "deny"
+
+[[edges]]
+from = "plan"
+to = "facts"
+input = "plan"
+
+[[edges]]
+from = "plan"
+to = "constraints"
+input = "plan"
+
+[[edges]]
+from = "facts"
+to = "board"
+input = "facts"
+
+[[edges]]
+from = "constraints"
+to = "board"
+input = "constraints"
+
+[[edges]]
+from = "board"
+to = "decision"
+input = "board"

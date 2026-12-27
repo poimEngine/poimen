@@ -268,7 +268,13 @@ pub fn builtin_roles() -> BTreeMap<String, RoleSpec> {
             permission_ceiling: PermissionCeiling::Full,
             read_only_default: false,
             required_capabilities: Vec::new(),
-            skills: s(&["plan-tasks", "poimen-orchestrate", "poimen-bus"]),
+            skills: s(&[
+                "plan-tasks",
+                "poimen-orchestrate",
+                "poimen-bus",
+                "poimen-control",
+                "poimen-events",
+            ]),
             prompt: Some(
                 "Plan work, split independent subtasks with clear acceptance criteria, coordinate workers over the Poimen bus, and aggregate verified outcomes."
                     .into(),
@@ -287,7 +293,12 @@ pub fn builtin_roles() -> BTreeMap<String, RoleSpec> {
             permission_ceiling: PermissionCeiling::Edit,
             read_only_default: false,
             required_capabilities: Vec::new(),
-            skills: s(&["implement-task", "write-tests", "conventional-commits"]),
+            skills: s(&[
+                "implement-task",
+                "write-tests",
+                "conventional-commits",
+                "poimen-events",
+            ]),
             prompt: Some(
                 "Implement focused, well-tested changes inside your isolated worktree and verify all relevant checks before reporting completion."
                     .into(),
@@ -306,7 +317,7 @@ pub fn builtin_roles() -> BTreeMap<String, RoleSpec> {
             permission_ceiling: PermissionCeiling::Ask,
             read_only_default: true,
             required_capabilities: Vec::new(),
-            skills: s(&["code-review", "security-review"]),
+            skills: s(&["code-review", "security-review", "poimen-events"]),
             prompt: Some(
                 "Perform an independent correctness, regression, and security review. Report concrete defects with file/line evidence before approving."
                     .into(),
@@ -344,7 +355,7 @@ pub fn builtin_roles() -> BTreeMap<String, RoleSpec> {
             permission_ceiling: PermissionCeiling::Edit,
             read_only_default: false,
             required_capabilities: Vec::new(),
-            skills: s(&["write-tests", "debug"]),
+            skills: s(&["write-tests", "debug", "poimen-events"]),
             prompt: Some(
                 "Design edge-case and regression tests, reproduce failures deterministically, isolate root causes, and verify fixes with real test runs."
                     .into(),
@@ -363,7 +374,7 @@ pub fn builtin_roles() -> BTreeMap<String, RoleSpec> {
             permission_ceiling: PermissionCeiling::Ask,
             read_only_default: true,
             required_capabilities: Vec::new(),
-            skills: s(&["docs-lookup", "plan-tasks"]),
+            skills: s(&["docs-lookup", "plan-tasks", "poimen-events"]),
             prompt: Some(
                 "Survey codebases, protocols, and documentation in read-only mode and return concise, evidence-backed findings with exact file references."
                     .into(),
@@ -382,7 +393,7 @@ pub fn builtin_roles() -> BTreeMap<String, RoleSpec> {
             permission_ceiling: PermissionCeiling::Edit,
             read_only_default: false,
             required_capabilities: Vec::new(),
-            skills: s(&["docs-lookup", "manual-sync"]),
+            skills: s(&["docs-lookup", "manual-sync", "poimen-events"]),
             prompt: Some(
                 "Keep user manuals, architecture notes, and examples accurate and verified against the current code and CLI flags."
                     .into(),
@@ -401,7 +412,7 @@ pub fn builtin_roles() -> BTreeMap<String, RoleSpec> {
             permission_ceiling: PermissionCeiling::Ask,
             read_only_default: true,
             required_capabilities: Vec::new(),
-            skills: s(&["plan-tasks", "security-review", "docs-lookup"]),
+            skills: s(&["plan-tasks", "security-review", "docs-lookup", "poimen-events"]),
             prompt: Some(
                 "Evaluate architectural boundaries, protocol stability, dependency edges, and trade-offs; produce concise ADRs and design specs."
                     .into(),

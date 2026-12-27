@@ -14,6 +14,7 @@ pub mod roles;
 mod schema;
 pub mod skills;
 
+pub use catalog::builtin_typed_templates;
 pub use limits::{HistoryRetention, MAX_HISTORY_BYTES, PasteDecision, TerminalLimits, explain_key};
 pub use load::{
     Current, config_root, enter_safe_mode, load, safe_mode, user_file, user_lua_file,
