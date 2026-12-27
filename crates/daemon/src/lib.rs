@@ -38,6 +38,7 @@ pub use store::assignments::{
     CommitStartReceipt, DEFAULT_CLAIM_TTL_MS, FinishAssignment, PullWait, RemoteAttempt,
     RemoteAttemptPhase, RemoteReservation, StopAckReceipt, parse_assignment,
 };
+pub use store::attachments::{AttachmentLimits, AttachmentUpload};
 pub use store::autonomy::AutonomyDecisionRecord;
 pub use store::issue_threads::IssueThreadLink;
 pub use store::partitions::{

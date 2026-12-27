@@ -30,6 +30,7 @@ pub enum RequestOutcome {
 }
 
 pub(crate) mod assignments;
+pub(crate) mod attachments;
 pub(crate) mod attempts;
 pub(crate) mod autonomy;
 mod effects;
@@ -226,6 +227,8 @@ impl Store {
         conn.execute_batch(issue_threads::SCHEMA).map_err(db_err)?;
         conn.execute_batch(schedules::SCHEMA).map_err(db_err)?;
         conn.execute_batch(threads::SCHEMA).map_err(db_err)?;
+        conn.execute_batch(attachments::SCHEMA).map_err(db_err)?;
+        attachments::expire(conn)?;
         conn.execute_batch(worktrees::SCHEMA).map_err(db_err)?;
         conn.install_journal().map_err(db_err)?;
         conn.execute_batch("PRAGMA user_version=1; COMMIT;")
