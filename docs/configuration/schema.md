@@ -36,6 +36,8 @@ A TOML document with `schema_version = 1`. The `config` crate parses it and retu
 | `machines.<name>` | table (user scope only) | remote Poimen peer over private WireGuard VPN (`address`: private VPN IP only — public IPs rejected, `port`, `role`: `"hub"`/`"spoke"`, `user`, `wireguard_iface`, `remote_poimen_bin`). Forbidden in `.poimen/config.toml`. | `{}` |
 | `patterns.<name>` | table | reusable multi-role pattern (`description`, `steps`: array of `{ role, task_hint }`) | built-ins: `feature-flow`, `bugfix-fast`, `audit-hardening` |
 | `plugins.<id>.enabled` | bool, user TOML only | ask to turn a plugin on; not an approval (see [plugins](plugins.md)). Forbidden in `init.lua` and `.poimen/config.toml` | `false` |
+| `worktree.timeout_secs` | integer | default timeout in seconds for worktree scripts (`1..=3600`). Project files may tighten, never raise above user limit | `300` |
+| `worktree.<setup\|run\|cleanup>` | table (`program`, `args`, optional `timeout_secs`) | lifecycle scripts for Git worktrees (`P70`). Project scripts never run until the operator approves their SHA-256 fingerprint (`poimen worktree approve`); changing config or referenced repo files invalidates approval. Scripts run in managed sessions with memory admission and process cleanup. `cleanup` refuses worktrees with unsaved changes or unpublished commits. | none |
 
 Profile names use 1 to 64 letters, digits, `-` or `_`. Generate a starter file with `poimen config init` and inspect effective values with `poimen config show`.
 

@@ -1,5 +1,6 @@
 //! Shared role preflight and private launch files for CLI and TUI.
 //! Metadata is descriptive. Only the authenticated daemon can grant permissions.
+pub mod worktree_scripts;
 use poimen_config::{
     Config, RoleSpec, SkillTier, load_skill_catalog, project_skills_dir, skills::explain_skills,
     user_skills_dir, write_session_skills_bundle,
@@ -14,6 +15,11 @@ use std::io::{self, Read, Write};
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::process::Command;
+pub use worktree_scripts::{
+    ApprovedWorktreeScript, WorktreeCleanupBlocked, WorktreeCleanupGuard, WorktreeScriptAuthError,
+    check_worktree_cleanup_safety, git_repo_root, safe_remove_worktree,
+    verify_worktree_script_approval,
+};
 
 const MAX_MANIFEST: usize = 1024 * 1024;
 pub const GUIDE: &str = "INSTRUCTIONS.md";

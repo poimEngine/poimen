@@ -841,6 +841,27 @@ poimen spawn tester --vendor claude --no-worktree --shell-fallback
 
 Si el lanzamiento falla antes de empezar, Poimen retira el worktree y la rama que acababa de crear. Si ya contienen cambios, Git se niega a borrarlos: se conservan y el error lo indica (`kept worktree` / `kept branch`). La pestaña vacía hay que cerrarla a mano.
 
+### Scripts de ciclo de vida de worktrees (`[worktree]`, P70)
+
+Un proyecto puede declarar scripts de preparación, ejecución y limpieza en `.poimen/config.toml` (`[worktree.setup]`, `[worktree.run]`, `[worktree.cleanup]`, con `program`, `args` y `timeout_secs` acotado a `1..=3600` sin poder subir un límite del usuario):
+
+```bash
+# Inspeccionar scripts declarados y sus huellas SHA-256 (incluye archivos del repositorio)
+poimen worktree scripts [--cwd DIR] [--json]
+
+# Autorizar o revocar explícitamente un script en esta máquina (solo operador, nunca desde un pane)
+poimen worktree approve setup [--fingerprint SHA256]
+poimen worktree revoke setup
+
+# Ejecutar un script autorizado en una sesión gestionada (admisión de memoria + limpieza de procesos)
+poimen worktree run setup /ruta/al/worktree
+
+# Limpiar un worktree (rechaza worktrees con cambios sin guardar o commits sin publicar)
+poimen worktree cleanup /ruta/al/worktree
+```
+
+Ningún script del repositorio se ejecuta sin autorización previa del operador; cualquier edición en `.poimen/config.toml` o en el archivo de script referenciado cambia su huella SHA-256 e invalida la autorización. Durante `poimen spawn`, si `[worktree.setup]` falla o no está autorizado, el agente no arranca y el worktree permanece disponible para inspección.
+
 ---
 
 ## 8. Gestión de memoria (`lowmem`), cgroup v2 y benchmarks (`poimen-bench`)
@@ -1132,3 +1153,4 @@ La salida estándar contiene un informe JSON. `queue_ms` mide la espera, `worker
 | 2026-12-27 | P23 · Cola de memoria con LowMem | Las solicitudes que caben se ordenan por rol y antigüedad. Al vencer el plazo se muestran la demanda y la espera. Se mantiene la reserva de `Lead`. |
 | 2026-12-27 | Issue #173 (P28 · M5, ampliación de patrones, fallo acotado, permisos extra y catálogo estilo Shepherd) | `poimen_domain::flow::Flow`/`Node` incorporan campos retrocompatibles `description`, `max_attempts` (`1..=10`, por defecto `3`), `timeout_secs` (`1..=7200`, por defecto `900`) y `max_permission_ceiling`; `poimen_config::patterns` añade `validate_against_ceiling` y `validate_generated_proposal` para rechazar planes generados que pidan permisos extra o amplíen el techo de una plantilla; el daemon detiene intentos que exceden `timeout_secs` y falla de forma acotada al agotar `max_attempts` (`Decision::Exhausted` -> `Phase::Error`). El catálogo amplía las 13 plantillas A20/P28 con las 8 topologías y recetas de Shepherd (`@orchestrator-worker`, `@hierarchical`, `@market`, `@reflection-loop`, `@tdd`, `@agentcoder`, `@planner-workers-reviewer`, `@self-debug`, total 21 patrones) y añade las skills `poimen-control`, `poimen-events` y la checklist ampliada de `code-review` (total 19 skills), verificadas con el simulador offline y pruebas por mutación. |
 | 2026-12-27 | Issue #172 (P27 · cierre de M5 en `poimen`, ruta secundaria, autoridad única y bloqueo de concesiones ante conflicto de membresía) | Ante un conflicto de membresía (`Reject::Conflict { epoch }`, dos listas firmadas por la autoridad para la misma época), `poimen-net` conserva la lista válida, persiste `conflict_epoch` en `mesh-network.json`, bloquea nuevas invitaciones/emparejamientos y avisa al daemon (`FromNetd::MembershipConflict`), que bloquea toda nueva concesión remota (`mesh grant`, `mesh quota`, `mesh ssh on`, `mesh terminal`) mientras mantiene habilitadas todas las revocaciones incluso tras reiniciar. El backoff inicial tras fallo de envío/relay baja de 30 s a 5 s (creciendo exponencialmente hasta 10 min) para recuperar la conmutación al relay secundario con margen holgado por debajo de 60 s; verificado con 3 daemons reales sobre QUIC, `IrohTransport` y 6/6 pruebas por mutación. |
+| 2026-12-27 | Issue #343 (P70 · scripts de ciclo de vida de worktrees `[worktree]` y limpieza segura) | Añade `[worktree]` (`setup`, `run`, `cleanup` y `timeout_secs` en `1..=3600`) en configuración de proyecto y usuario, almacenamiento de aprobaciones por huella SHA-256 en `state.db` (`worktree_script_approvals`) y comandos `poimen worktree scripts|approve|revoke|run|cleanup` (solo operador, bloqueados desde panes de agente). Los scripts se ejecutan en sesiones normales con admisión de memoria, salida visible y limpieza de procesos hijos al cerrar; modificar la configuración o el archivo del script invalida la autorización; si `setup` falla durante `poimen spawn`, el agente no arranca y el worktree queda intacto para revisión; `cleanup` rechaza borrar worktrees con cambios sin guardar o commits sin publicar. |

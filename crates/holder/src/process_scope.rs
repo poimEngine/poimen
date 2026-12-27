@@ -116,6 +116,34 @@ impl ProcessScope {
         }
     }
 
+    /// Clean up any background descendants that outlived `root_pid` after it already exited.
+    ///
+    /// Uses `cgroup.kill` when delegated cgroups are active and also terminates live members still
+    /// bound to this session's POSIX session/process group (`sid`/`pgid == root_pid`), excluding
+    /// `root_pid` itself so a recycled PID can never be targeted.
+    pub fn cleanup_after_exit(&self, timeout: Duration) {
+        let deadline = Instant::now() + timeout;
+        loop {
+            if let Some(ref dir) = self.cgroup_dir {
+                let _ = write_cgroup_kill(dir);
+            }
+            let remaining: Vec<u32> = self
+                .attributable_pids()
+                .into_iter()
+                .filter(|&pid| pid != self.root_pid)
+                .collect();
+            if remaining.is_empty() {
+                self.remove_empty_cgroup();
+                return;
+            }
+            kill_pids(&remaining);
+            if Instant::now() >= deadline {
+                return;
+            }
+            thread::sleep(Duration::from_millis(15));
+        }
+    }
+
     /// Return all live, non-zombie PIDs currently attributable to this session (excluding the holder itself).
     pub fn attributable_pids(&self) -> Vec<u32> {
         let self_pid = std::process::id();

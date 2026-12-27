@@ -14,6 +14,7 @@ mod thread;
 mod tunnel;
 mod validation;
 mod work;
+mod worktree;
 
 use crate::attach::run_attach;
 use crate::client::{DaemonClient, fmt_daemon_error};
@@ -117,6 +118,8 @@ COMMANDS:
                                Manage and validate user configuration (~/.config/poimen/config.toml)
   plugin <list [--json] | check ID | enable ID [--yes FINGERPRINT] | disable ID | reload ID>
                                Review, approve and stop local Lua plugins
+  worktree <scripts | approve | revoke | run | cleanup>
+                               Review, approve, run and safely clean up project worktree scripts
   holder --session <ID> --dir <DIR> [--cwd <DIR>] [--rows N] [--cols N] -- <CMD> [ARGS...]
                                Internal mode launched by the daemon to own one PTY
   plugin-host                  Internal mode launched by the daemon to run one plugin
@@ -308,6 +311,11 @@ where
             let (runtime, rest) =
                 extract_runtime_dir(runtime_override, rest).map_err(CliError::Message)?;
             plugin::run(&runtime, &rest).map_err(CliError::Message)
+        }
+        "worktree" => {
+            let (runtime, rest) =
+                extract_runtime_dir(runtime_override, rest).map_err(CliError::Message)?;
+            worktree::run(&runtime, &rest).map_err(CliError::Message)
         }
         "vendor" => roles_cli::run_vendor(&rest),
         "role" => roles_cli::run_role(&rest),

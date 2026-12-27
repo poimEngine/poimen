@@ -19,7 +19,7 @@ pub struct Resolved {
     pub sources: BTreeMap<&'static str, Source>,
 }
 
-const KEYS: [&str; 20] = [
+const KEYS: [&str; 21] = [
     "validation",
     "session.default_shell_profile",
     "session.max_concurrent",
@@ -40,6 +40,7 @@ const KEYS: [&str; 20] = [
     "threads.permission_ceiling",
     "plugins",
     "autonomy",
+    "worktree",
 ];
 
 fn set_keys(p: &Partial) -> Vec<&'static str> {
@@ -64,6 +65,7 @@ fn set_keys(p: &Partial) -> Vec<&'static str> {
         p.threads_ceiling.is_some(),
         !p.plugins.is_empty(),
         !p.autonomy.is_empty(),
+        p.worktree.is_set(),
     ];
     KEYS.iter()
         .zip(flags)
@@ -268,6 +270,38 @@ pub fn resolve_with_lua(
                 "terminal.confirm_multiline_paste",
                 "project files cannot disable multiline paste confirmation".into(),
             ));
+        }
+        // Project files may declare worktree scripts (subject to explicit operator approval before
+        // execution) and may lower timeout_secs, never raise it above the effective user limit.
+        if let Some(wanted) = p.worktree.timeout_secs
+            && wanted > config.worktree.timeout_secs
+        {
+            return Err(err(
+                "worktree.timeout_secs",
+                format!(
+                    "{wanted} exceeds the limit {} set by {}",
+                    config.worktree.timeout_secs,
+                    describe(&sources["worktree"])
+                ),
+            ));
+        }
+        for (kind, script) in [
+            ("setup", p.worktree.setup.as_ref()),
+            ("run", p.worktree.run.as_ref()),
+            ("cleanup", p.worktree.cleanup.as_ref()),
+        ] {
+            if let Some(secs) = script.and_then(|s| s.timeout_secs)
+                && secs > config.worktree.timeout_secs
+            {
+                return Err(err(
+                    &format!("worktree.{kind}.timeout_secs"),
+                    format!(
+                        "{secs} exceeds the limit {} set by {}",
+                        config.worktree.timeout_secs,
+                        describe(&sources["worktree"])
+                    ),
+                ));
+            }
         }
         for name in p.patterns.keys() {
             if config.patterns.contains_key(name) {
