@@ -425,3 +425,53 @@ fn a_machine_sent_out_hears_why_and_is_not_heard_again() {
         }
     }
 }
+
+/// Cutting a dead primary route and supplying a secondary route via control-plane `hint`
+/// recovers bidirectional QUIC delivery well below the 60 s P27 budget.
+#[test]
+fn switching_to_a_secondary_route_recovers_communication_under_sixty_seconds() {
+    let (ka, kb) = (SecretKey::generate(), SecretKey::generate());
+    let (ida, idb) = (ka.public(), kb.public());
+    let dead_port = {
+        let sock = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        sock.local_addr().unwrap()
+    };
+    let a = node(ka, &[idb], &[], Limits::default());
+    // B starts knowing only a dead primary endpoint for A.
+    let b = node(kb, &[ida], &[(ida, vec![dead_port])], Limits::default());
+
+    let started = std::time::Instant::now();
+    // Publish A's live secondary route (as the control plane does on relay/route failover).
+    let live_hints: Vec<String> = a.addrs.iter().map(|addr| addr.to_string()).collect();
+    b.net.hint(&ida.to_string(), live_hints).unwrap();
+    assert!(b.net.settle(WAIT));
+
+    b.net
+        .send_timeout(frame(ida, b"via-secondary"), WAIT)
+        .unwrap();
+    let got = a
+        .inbox
+        .recv_timeout(WAIT)
+        .unwrap()
+        .expect("frame over secondary route");
+    assert_eq!(got.payload, b"via-secondary");
+    assert_eq!(got.peer, idb.to_string());
+
+    a.net
+        .send_timeout(frame(idb, b"secondary-ack"), WAIT)
+        .unwrap();
+    let ack = b
+        .inbox
+        .recv_timeout(WAIT)
+        .unwrap()
+        .expect("reply over secondary route");
+    assert_eq!(ack.payload, b"secondary-ack");
+    assert!(
+        started.elapsed() < Duration::from_secs(60),
+        "failover took too long: {:?}",
+        started.elapsed()
+    );
+
+    a.net.shutdown();
+    b.net.shutdown();
+}

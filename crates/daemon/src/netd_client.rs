@@ -113,6 +113,7 @@ struct Inner {
     link: Mutex<Option<Arc<Link>>>,
     stop: AtomicBool,
     next: AtomicU64,
+    membership_conflict: AtomicU64,
 }
 
 pub struct Netd {
@@ -138,6 +139,7 @@ impl Netd {
             link: Mutex::new(None),
             stop: AtomicBool::new(false),
             next: AtomicU64::new(1),
+            membership_conflict: AtomicU64::new(0),
         });
         let (answer, load) = (Arc::new(answer), Arc::new(load));
         let supervisor = thread::Builder::new().name("poimen-netd".into()).spawn({
@@ -166,6 +168,13 @@ impl Netd {
             .unwrap_or_else(|e| e.into_inner())
             .as_ref()
             .map(|(id, _)| id.clone())
+    }
+
+    /// Non-zero epoch where conflicting signed membership lists were observed (A25/P27).
+    /// While `Some(epoch)`, new remote grants are blocked.
+    pub fn membership_conflict(&self) -> Option<u64> {
+        let epoch = self.inner.membership_conflict.load(Ordering::SeqCst);
+        (epoch > 0).then_some(epoch)
     }
 
     /// Forward an operator request and wait up to `timeout` for the answer.
@@ -428,6 +437,12 @@ fn run_generation(
             }
             Ok(FromNetd::Serve { id, peer, request }) => {
                 let _ = serve_tx.send((id, peer, request));
+            }
+            Ok(FromNetd::MembershipConflict { epoch }) => {
+                eprintln!(
+                    "poimen membership conflict detected at epoch {epoch}; blocking new remote grants"
+                );
+                inner.membership_conflict.store(epoch, Ordering::SeqCst);
             }
             Err(_) => break,
         }

@@ -683,3 +683,308 @@ fn fixed_bind_port_and_explicit_advertise_connect_directly_without_relay_across_
     b.stop();
     let _ = std::fs::remove_dir_all(&root);
 }
+
+#[test]
+fn secondary_failover_single_authority_and_conflict_blocks_new_grants() {
+    use poimen_netd::net::membership::Authority;
+    use poimen_protocol::ErrorCode;
+
+    let root = std::env::temp_dir().join(format!("poimen-p27-failover-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    let mut a = Node::new(root.join("a"));
+    let mut b = Node::new(root.join("b"));
+    let mut c = Node::new(root.join("c"));
+
+    // 1. Authority A creates the network and admits B (secondary relay/forwarder) and C.
+    assert!(matches!(
+        a.call(RequestBody::MeshCreate {
+            network_id: "p27-lab".into()
+        }),
+        ResponseBody::MeshNetwork { epoch: 1, .. }
+    ));
+    let inv_b = invite(&a, &b);
+    assert!(matches!(
+        join(&b, &inv_b),
+        ResponseBody::MeshNetwork { epoch: 2, .. }
+    ));
+    let inv_c = invite(&a, &c);
+    assert!(matches!(
+        join(&c, &inv_c),
+        ResponseBody::MeshNetwork { epoch: 3, .. }
+    ));
+    b.until("B learns epoch 3", |s| s.1 == 3 && s.2.len() == 3);
+    c.until("C learns epoch 3", |s| s.1 == 3 && s.2.len() == 3);
+
+    // 2. Secondary B can never sign a new list (invite / pair / remove all refused).
+    assert!(matches!(
+        b.call(RequestBody::MeshInvite {
+            member: c.id.clone()
+        }),
+        ResponseBody::Error { .. }
+    ));
+    assert!(matches!(
+        b.call(RequestBody::MeshPair),
+        ResponseBody::Error { .. }
+    ));
+    assert!(matches!(
+        b.call(RequestBody::MeshRemove {
+            member: c.id.clone()
+        }),
+        ResponseBody::Error { .. }
+    ));
+
+    // 3. Secondary route propagation while primary authority A is down:
+    // C goes offline; A advances membership to epoch 4 by admitting D and propagates to B;
+    // then A shuts down; C comes back (knowing B's saved route) and receives epoch 4 from
+    // secondary B well under 60 s.
+    let c_port_str = format!(":{}", c.port);
+    let b_port_str = format!(":{}", b.port);
+    // In loopback without relays, give B C's direct address via a Route frame or peer_hints
+    // once both have joined; check if B/C already have each other's routes, otherwise seed
+    // B's saved peer_hints with C's loopback port (equivalent to having learned C's relay/route).
+    b.stop();
+    {
+        let path = b.dir.join("mesh-network.json");
+        let mut doc: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        doc["peer_hints"][&c.id] = serde_json::json!([format!("127.0.0.1{c_port_str}")]);
+        std::fs::write(&path, doc.to_string()).unwrap();
+    }
+    b.start();
+    c.stop();
+    {
+        let path = c.dir.join("mesh-network.json");
+        let mut doc: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        doc["peer_hints"][&b.id] = serde_json::json!([format!("127.0.0.1{b_port_str}")]);
+        std::fs::write(&path, doc.to_string()).unwrap();
+    }
+    let mut d = Node::new(root.join("d"));
+    let inv_d = invite(&a, &d);
+    assert!(matches!(
+        join(&d, &inv_d),
+        ResponseBody::MeshNetwork { epoch: 4, .. }
+    ));
+    b.until("B learns epoch 4 before A stops", |s| {
+        s.1 == 4 && s.2.len() == 4
+    });
+
+    let failover_start = Instant::now();
+    a.stop();
+    d.stop();
+    c.start();
+    c.until(
+        "C catches up to epoch 4 via secondary B while A is down",
+        |s| s.1 == 4 && s.2.len() == 4,
+    );
+    assert!(
+        failover_start.elapsed() < Duration::from_secs(60),
+        "secondary failover exceeded 60 s: {:?}",
+        failover_start.elapsed()
+    );
+
+    // 4. Membership conflict at epoch 4 blocks all NEW remote grants on B's daemon,
+    // while still allowing revocations, and survives a daemon restart.
+    let a_key = load_or_create_key(&a.dir.join("mesh.key")).unwrap();
+    let saved_a: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(a.dir.join("mesh-network.json")).unwrap())
+            .unwrap();
+    let mut split_state: poimen_netd::net::membership::AuthorityState =
+        serde_json::from_value(saved_a["state"].clone()).unwrap();
+    // Construct a conflicting epoch-4 list signed by A's key with a different member set.
+    let extra_id = load_or_create_key(&root.join("extra.key"))
+        .unwrap()
+        .public()
+        .to_string();
+    split_state.current.epoch = 3;
+    split_state.current.members.retain(|m| m != &d.id);
+    let split_auth = Authority::restore(a_key, split_state).unwrap();
+    let split_inv = split_auth.invite(&extra_id, 1_900_000_000).unwrap();
+    let conflict_signed = split_auth
+        .join(&split_inv.token, &extra_id, 1_900_000_000)
+        .unwrap();
+
+    // First confirm B allows granting before any conflict exists.
+    assert!(matches!(
+        b.call(RequestBody::PeerGrant {
+            peer: c.id.clone(),
+            workspace: "w1".into(),
+            kinds: vec!["Task".into()],
+        }),
+        ResponseBody::PeerAccess { .. }
+    ));
+
+    // Deliver the conflicting authority-signed epoch-4 list over real QUIC from member C's key.
+    c.stop();
+    let c_key = load_or_create_key(&c.dir.join("mesh.key")).unwrap();
+    let b_id: poimen_netd::net::iroh_transport::EndpointId = b.id.parse().unwrap();
+    let b_addr: std::net::SocketAddr = format!("127.0.0.1:{}", b.port).parse().unwrap();
+    let payload = serde_json::to_vec(&poimen_protocol::peer::PeerMessage::Membership {
+        payload: conflict_signed.payload,
+        signature: conflict_signed.signature,
+    })
+    .unwrap();
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    rt.block_on(async {
+        use poimen_netd::net::{
+            Frame, Transport,
+            iroh_transport::{IrohConfig, IrohTransport},
+        };
+        use std::collections::{BTreeSet, HashMap};
+        let sender = IrohTransport::bind(IrohConfig {
+            secret: c_key,
+            relays: vec![],
+            relay_roots: vec![],
+            allowed: BTreeSet::from([b_id]),
+            addresses: HashMap::from([(b_id, vec![b_addr])]),
+            port: None,
+            bind: None,
+            limits: Default::default(),
+            terminals: None,
+            ssh: None,
+            delegation: None,
+        })
+        .await
+        .unwrap();
+        // Send Hello agreement first, then the conflicting Membership list.
+        let hello = serde_json::to_vec(&poimen_protocol::peer::PeerMessage::Hello {
+            offer: poimen_protocol::peer::Offer::local(),
+        })
+        .unwrap();
+        sender
+            .send(Frame {
+                peer: b.id.clone(),
+                payload: hello,
+            })
+            .await
+            .unwrap();
+        sender
+            .send(Frame {
+                peer: b.id.clone(),
+                payload,
+            })
+            .await
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        sender.shutdown().await;
+    });
+
+    // Wait until B persists conflict_epoch=4 and daemon rejects new grants.
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let reply = b.call(RequestBody::PeerGrant {
+            peer: a.id.clone(),
+            workspace: "w1".into(),
+            kinds: vec!["Task".into()],
+        });
+        if matches!(
+            reply,
+            ResponseBody::Error {
+                code: ErrorCode::InvalidState,
+                ref message,
+            } if message.contains("membership conflict")
+        ) {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "B did not block new grant after conflict: {reply:?}"
+        );
+        std::thread::sleep(Duration::from_millis(100));
+    }
+
+    // All other new grant types must also be blocked on B.
+    assert!(matches!(
+        b.call(RequestBody::PeerQuota {
+            peer: a.id.clone(),
+            memory_mib: 256,
+            max_sessions: 1,
+        }),
+        ResponseBody::Error {
+            code: ErrorCode::InvalidState,
+            ref message,
+        } if message.contains("membership conflict")
+    ));
+    assert!(matches!(
+        b.call(RequestBody::PeerSsh {
+            peer: a.id.clone(),
+            allow: true,
+        }),
+        ResponseBody::Error {
+            code: ErrorCode::InvalidState,
+            ref message,
+        } if message.contains("membership conflict")
+    ));
+    assert!(matches!(
+        b.call(RequestBody::PeerTerminals {
+            peer: a.id.clone(),
+            workspace: "w1".into(),
+            access: Some(poimen_protocol::terminal::Access::Observe),
+        }),
+        ResponseBody::Error {
+            code: ErrorCode::InvalidState,
+            ref message,
+        } if message.contains("membership conflict")
+    ));
+
+    // Revocations MUST remain allowed during a membership conflict!
+    assert!(matches!(
+        b.call(RequestBody::PeerRevoke {
+            peer: c.id.clone(),
+            workspace: Some("w1".into()),
+        }),
+        ResponseBody::PeerAccess { .. }
+    ));
+    assert!(matches!(
+        b.call(RequestBody::PeerQuota {
+            peer: c.id.clone(),
+            memory_mib: 0,
+            max_sessions: 0,
+        }),
+        ResponseBody::PeerAccess { .. }
+    ));
+    assert!(matches!(
+        b.call(RequestBody::PeerSsh {
+            peer: c.id.clone(),
+            allow: false,
+        }),
+        ResponseBody::PeerAccess { .. }
+    ));
+    assert!(matches!(
+        b.call(RequestBody::PeerTerminals {
+            peer: c.id.clone(),
+            workspace: "w1".into(),
+            access: None,
+        }),
+        ResponseBody::PeerAccess { .. }
+    ));
+
+    // Conflict lock must survive a full restart of B's daemon and poimen-net helper.
+    b.stop();
+    b.start();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let reply = b.call(RequestBody::PeerGrant {
+            peer: a.id.clone(),
+            workspace: "w1".into(),
+            kinds: vec!["Task".into()],
+        });
+        if matches!(
+            reply,
+            ResponseBody::Error {
+                code: ErrorCode::InvalidState,
+                ref message,
+            } if message.contains("membership conflict")
+        ) {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "restarted B did not keep membership conflict lock: {reply:?}"
+        );
+        std::thread::sleep(Duration::from_millis(100));
+    }
+
+    b.stop();
+    let _ = std::fs::remove_dir_all(&root);
+}

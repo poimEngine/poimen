@@ -8,7 +8,7 @@
 //! lists are checked again when it is loaded.
 use crate::net::iroh_transport::SecretKey;
 use crate::net::membership::{
-    Authority, AuthorityState, Invitation, JoinError, Registry, Signed, pairing_code,
+    Authority, AuthorityState, Invitation, JoinError, Registry, Reject, Signed, pairing_code,
 };
 use crate::net::{Frame, Net};
 use poimen_protocol::peer::{PeerMessage, Rejection};
@@ -76,6 +76,9 @@ enum Saved {
         /// another relay list still reaches them and announces the new route (#426).
         #[serde(default)]
         peer_hints: BTreeMap<String, Vec<String>>,
+        /// Non-zero epoch where conflicting signed membership lists were observed (A25/P27).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        conflict_epoch: Option<u64>,
     },
     Member {
         registry: Registry,
@@ -86,6 +89,9 @@ enum Saved {
         /// another relay list still reaches them and announces the new route (#426).
         #[serde(default)]
         peer_hints: BTreeMap<String, Vec<String>>,
+        /// Non-zero epoch where conflicting signed membership lists were observed (A25/P27).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        conflict_epoch: Option<u64>,
     },
     /// This machine was removed: it keeps the list that says so and talks to nobody.
     Removed { registry: Registry },
@@ -107,7 +113,10 @@ pub struct Status {
     pub epoch: u64,
     pub authority: Option<String>,
     pub members: Vec<String>,
+    pub conflict_epoch: Option<u64>,
 }
+
+pub type ConflictHook = Box<dyn Fn(u64) + Send + Sync>;
 
 pub struct Network {
     me: String,
@@ -120,6 +129,9 @@ pub struct Network {
     peer_hints: Mutex<BTreeMap<String, Vec<String>>>,
     /// Under the role lock, retry unsaved routes on the next valid announcement.
     routes_dirty: AtomicBool,
+    /// Persisted epoch where conflicting authority-signed membership lists were seen (A25/P27).
+    conflict_epoch: Mutex<Option<u64>>,
+    on_conflict: OnceLock<ConflictHook>,
     pending: Mutex<Vec<PendingJoin>>,
     refusal: Mutex<Option<String>>,
     /// The authority has our request and a person there must decide: asking again adds nothing.
@@ -132,9 +144,19 @@ pub struct Network {
     backoff: Mutex<std::collections::HashMap<String, (std::time::Instant, u32)>>,
 }
 
-/// How long to leave a machine alone after a failed announcement: 30 s, doubling, up to 10 minutes.
+/// How long to leave a machine alone after a failed send: starts at 5 s so failover to a backup
+/// relay recovers well within 60 s (P27), then grows exponentially up to 10 minutes.
 fn backoff_for(failures: u32) -> Duration {
-    Duration::from_secs((30u64 << failures.min(5)).min(600))
+    let secs = match failures {
+        0 => 5,
+        1 => 15,
+        2 => 30,
+        3 => 60,
+        4 => 120,
+        5 => 300,
+        _ => 600,
+    };
+    Duration::from_secs(secs)
 }
 
 fn now() -> u64 {
@@ -235,12 +257,14 @@ impl Network {
     ) -> io::Result<Arc<Self>> {
         let me = key.public().to_string();
         let mut peer_hints = BTreeMap::new();
+        let mut conflict_epoch = None;
         let role = match saved {
             None => Role::None,
             Some(text) => match serde_json::from_str::<Saved>(text).map_err(other)? {
                 Saved::Authority {
                     state,
                     peer_hints: saved_hints,
+                    conflict_epoch: saved_conflict,
                 } => {
                     let authority =
                         Authority::restore(SecretKey::from_bytes(&key.to_bytes()), state)
@@ -248,12 +272,14 @@ impl Network {
                     let role = Role::Authority(authority);
                     let peers = role_peers(&role, &me);
                     peer_hints = sanitize_peer_hints(saved_hints, &peers);
+                    conflict_epoch = saved_conflict;
                     role
                 }
                 Saved::Member {
                     registry,
                     hints: legacy_hints,
                     peer_hints: saved_hints,
+                    conflict_epoch: saved_conflict,
                 } => {
                     let registry = registry.restore().map_err(|e| other(format!("{e:?}")))?;
                     let authority = registry.authority().to_owned();
@@ -267,6 +293,7 @@ impl Network {
                             peer_hints.insert(authority, clean);
                         }
                     }
+                    conflict_epoch = saved_conflict;
                     role
                 }
                 Saved::Removed { registry } => {
@@ -284,6 +311,8 @@ impl Network {
             link: OnceLock::new(),
             peer_hints: Mutex::new(peer_hints),
             routes_dirty: AtomicBool::new(false),
+            conflict_epoch: Mutex::new(conflict_epoch),
+            on_conflict: OnceLock::new(),
             pending: Mutex::new(Vec::new()),
             refusal: Mutex::new(None),
             held: Default::default(),
@@ -298,21 +327,61 @@ impl Network {
         self.role.lock().unwrap_or_else(|e| e.into_inner())
     }
 
+    pub fn set_on_conflict(&self, hook: ConflictHook) {
+        let _ = self.on_conflict.set(hook);
+    }
+
+    pub fn conflict_epoch(&self) -> Option<u64> {
+        *self
+            .conflict_epoch
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn record_conflict(&self, role: &Role, epoch: u64) {
+        {
+            let mut slot = self
+                .conflict_epoch
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if *slot == Some(epoch) {
+                return;
+            }
+            *slot = Some(epoch);
+        }
+        let _ = self.save(role);
+        if let Some(hook) = self.on_conflict.get() {
+            hook(epoch);
+        }
+    }
+
+    fn ensure_no_conflict(&self) -> io::Result<()> {
+        if let Some(epoch) = self.conflict_epoch() {
+            return Err(other(format!(
+                "membership conflict at epoch {epoch}: new grants and invitations are blocked"
+            )));
+        }
+        Ok(())
+    }
+
     fn save(&self, role: &Role) -> io::Result<()> {
         let peer_hints = self
             .peer_hints
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .clone();
+        let conflict_epoch = self.conflict_epoch();
         let saved = match role {
             Role::Authority(a) => Saved::Authority {
                 state: a.state(),
                 peer_hints,
+                conflict_epoch,
             },
             Role::Member(r) => Saved::Member {
                 registry: r.clone(),
                 hints: peer_hints.get(r.authority()).cloned().unwrap_or_default(),
                 peer_hints,
+                conflict_epoch,
             },
             Role::Removed(r) => Saved::Removed {
                 registry: r.clone(),
@@ -370,6 +439,7 @@ impl Network {
     }
 
     pub fn status(&self) -> Status {
+        let conflict_epoch = self.conflict_epoch();
         match &*self.lock() {
             Role::None => Status {
                 role: "none",
@@ -377,6 +447,7 @@ impl Network {
                 epoch: 0,
                 authority: None,
                 members: vec![],
+                conflict_epoch,
             },
             Role::Joining(i) => Status {
                 role: "joining",
@@ -384,6 +455,7 @@ impl Network {
                 epoch: 0,
                 authority: Some(i.authority.clone()),
                 members: vec![],
+                conflict_epoch,
             },
             Role::Authority(a) => {
                 let s = a.state().current;
@@ -393,6 +465,7 @@ impl Network {
                     epoch: s.epoch,
                     authority: Some(s.authority),
                     members: s.members,
+                    conflict_epoch,
                 }
             }
             Role::Removed(r) => {
@@ -404,6 +477,7 @@ impl Network {
                     epoch: r.epoch(),
                     authority: payload["authority"].as_str().map(str::to_owned),
                     members: r.members().to_vec(),
+                    conflict_epoch,
                 }
             }
             Role::Member(r) => {
@@ -416,6 +490,7 @@ impl Network {
                     epoch: r.epoch(),
                     authority: payload["authority"].as_str().map(str::to_owned),
                     members: list,
+                    conflict_epoch,
                 }
             }
         }
@@ -443,6 +518,7 @@ impl Network {
 
     /// An invitation for `member`, to hand over by another channel. Admits the key to connect.
     pub fn invite(&self, member: &str) -> io::Result<String> {
+        self.ensure_no_conflict()?;
         let mut invitation = {
             let role = self.lock();
             let Role::Authority(authority) = &*role else {
@@ -981,6 +1057,7 @@ impl Network {
     /// An open invitation: for whoever holds it, once a person approves. Opens the door to
     /// machines that are not listed, only so they can ask. Authority only.
     pub fn pair(&self) -> io::Result<String> {
+        self.ensure_no_conflict()?;
         let _door = self.door.lock().unwrap_or_else(|e| e.into_inner());
         let mut invitation = {
             let role = self.lock();
@@ -1028,6 +1105,7 @@ impl Network {
 
     /// Add the machine whose request a person has checked. Spends the invitation.
     pub fn approve(&self, who: &str) -> io::Result<Status> {
+        self.ensure_no_conflict()?;
         let _door = self.door.lock().unwrap_or_else(|e| e.into_inner());
         let request = self.pick(who)?;
         let signed = {
@@ -1194,6 +1272,14 @@ impl Network {
                 before = registry.members().to_vec();
                 match registry.accept(&signed) {
                     Ok(o) => Some((o, registry.members().to_vec(), registry.latest().clone())),
+                    Err(Reject::Conflict { epoch }) => {
+                        let ours = registry.latest().clone();
+                        self.record_conflict(&role, epoch);
+                        drop(role);
+                        return frame(peer, &membership_message(&ours))
+                            .into_iter()
+                            .collect();
+                    }
                     Err(_) => {
                         // We hold something the sender does not, or it sent junk: tell it ours if newer.
                         let ours = registry.latest().clone();
@@ -1205,9 +1291,17 @@ impl Network {
                 }
             }
             // The authority is the source of truth: it never takes a list from a peer. A peer that
-            // holds an older one gets the current list back.
+            // holds an older one gets the current list back. If a conflicting authority-signed list
+            // appears for the same epoch, record the conflict so new grants are blocked.
             Role::Authority(authority) => {
                 let ours = authority.current();
+                let network_id = authority.state().current.network_id;
+                if ours.payload != signed.payload
+                    && let Ok(mut probe) = Registry::join(&ours, &self.me, &network_id)
+                    && let Err(Reject::Conflict { epoch }) = probe.accept(&signed)
+                {
+                    self.record_conflict(&role, epoch);
+                }
                 drop(role);
                 return if ours.payload == signed.payload {
                     vec![]
@@ -2385,6 +2479,355 @@ mod tests {
                     "10.0.0.1:7000".to_string(),
                 ]
             )]
+        );
+    }
+
+    #[test]
+    fn secondary_never_signs_new_list_or_accepts_older_epoch() {
+        let bob_key = SecretKey::generate();
+        let bob_id = id(&bob_key);
+        let carol_key = SecretKey::generate();
+        let carol_id = id(&carol_key);
+        let (authority, auth_key, text_bob, _) = authority_inviting(&bob_key);
+        let auth_id = id(&auth_key);
+
+        // Epoch 1 snapshot (authority only) before Bob joins.
+        let epoch1_signed = match &*authority.lock() {
+            Role::Authority(a) => a.current(),
+            _ => unreachable!(),
+        };
+
+        // Bob joins at epoch 2.
+        let inv_bob = Invitation::decode(&text_bob).unwrap();
+        let joined_bob = authority.handle(
+            &bob_id,
+            PeerMessage::Join {
+                token: inv_bob.token.clone(),
+                member: bob_id.clone(),
+            },
+        );
+        let PeerMessage::Joined {
+            payload: p2,
+            signature: s2,
+        } = serde_json::from_slice(&joined_bob[0].payload).unwrap()
+        else {
+            panic!("expected Joined for Bob");
+        };
+        let bob = Network::open(
+            SecretKey::from_bytes(&bob_key.to_bytes()),
+            None,
+            vec!["https://relay-2.example.com".into()],
+            Box::new(|_| Ok(())),
+        )
+        .unwrap();
+        *bob.lock() = Role::Joining(inv_bob);
+        bob.handle(
+            &auth_id,
+            PeerMessage::Joined {
+                payload: p2.clone(),
+                signature: s2.clone(),
+            },
+        );
+        assert_eq!(bob.status().epoch, 2);
+
+        // Secondary Bob can NEVER issue invitations, pair, approve, or remove members.
+        assert!(bob.invite(&carol_id).is_err());
+        assert!(bob.pair().is_err());
+        assert!(bob.remove(&auth_id).is_err());
+
+        // Carol joins at epoch 3.
+        let text_carol = authority.invite(&carol_id).unwrap();
+        let inv_carol = Invitation::decode(&text_carol).unwrap();
+        let joined_carol = authority.handle(
+            &carol_id,
+            PeerMessage::Join {
+                token: inv_carol.token.clone(),
+                member: carol_id.clone(),
+            },
+        );
+        let PeerMessage::Joined {
+            payload: p3,
+            signature: s3,
+        } = serde_json::from_slice(&joined_carol[0].payload).unwrap()
+        else {
+            panic!("expected Joined for Carol");
+        };
+        // Bob accepts epoch 3.
+        bob.handle(
+            &auth_id,
+            PeerMessage::Membership {
+                payload: p3.clone(),
+                signature: s3.clone(),
+            },
+        );
+        assert_eq!(bob.status().epoch, 3);
+        assert_eq!(bob.conflict_epoch(), None);
+
+        // Secondary Bob rejects an older epoch (rollback to epoch 1) and replies with epoch 3.
+        let reply = bob.handle(
+            &carol_id,
+            PeerMessage::Membership {
+                payload: epoch1_signed.payload.clone(),
+                signature: epoch1_signed.signature.clone(),
+            },
+        );
+        assert_eq!(bob.status().epoch, 3);
+        assert_eq!(bob.conflict_epoch(), None);
+        assert_eq!(reply.len(), 1);
+        let PeerMessage::Membership {
+            payload: forwarded, ..
+        } = serde_json::from_slice(&reply[0].payload).unwrap()
+        else {
+            panic!("expected Bob to reply with latest authority-signed list");
+        };
+        assert_eq!(forwarded, p3);
+
+        // A forged list signed by secondary Bob's own key is rejected by Carol (single authority).
+        let (forged_auth, forged_signed) =
+            Authority::create(SecretKey::from_bytes(&bob_key.to_bytes()), "lab").unwrap();
+        let _ = forged_auth;
+        let carol = Network::open(
+            SecretKey::from_bytes(&carol_key.to_bytes()),
+            None,
+            vec![],
+            Box::new(|_| Ok(())),
+        )
+        .unwrap();
+        *carol.lock() = Role::Joining(inv_carol);
+        carol.handle(
+            &auth_id,
+            PeerMessage::Joined {
+                payload: p3.clone(),
+                signature: s3,
+            },
+        );
+        carol.handle(
+            &bob_id,
+            PeerMessage::Membership {
+                payload: forged_signed.payload,
+                signature: forged_signed.signature,
+            },
+        );
+        assert_eq!(carol.status().authority.as_deref(), Some(auth_id.as_str()));
+        assert_eq!(carol.status().epoch, 3);
+        assert_eq!(carol.conflict_epoch(), None);
+    }
+
+    #[test]
+    fn membership_conflict_is_persisted_blocks_authority_actions_and_triggers_hook() {
+        let bob_key = SecretKey::generate();
+        let bob_id = id(&bob_key);
+        let carol_id = id(&SecretKey::generate());
+        let dave_id = id(&SecretKey::generate());
+
+        // Clone the authority key before creating a split-brain epoch 3.
+        let (auth_a, auth_key, text_bob, _) = authority_inviting(&bob_key);
+        let auth_id = id(&auth_key);
+        let auth_state_at_e1 = match &*auth_a.lock() {
+            Role::Authority(a) => a.state(),
+            _ => unreachable!(),
+        };
+
+        // Branch 1: Bob joins (epoch 2), then Carol joins (epoch 3 with {A, B, C}).
+        let inv_bob = Invitation::decode(&text_bob).unwrap();
+        let joined_bob = auth_a.handle(
+            &bob_id,
+            PeerMessage::Join {
+                token: inv_bob.token.clone(),
+                member: bob_id.clone(),
+            },
+        );
+        let PeerMessage::Joined {
+            payload: p2,
+            signature: s2,
+        } = serde_json::from_slice(&joined_bob[0].payload).unwrap()
+        else {
+            panic!("expected Joined");
+        };
+        let saved_bob = Arc::new(Mutex::new(Vec::<String>::new()));
+        let saved_bob_clone = saved_bob.clone();
+        let bob = Network::open(
+            SecretKey::from_bytes(&bob_key.to_bytes()),
+            None,
+            vec![],
+            Box::new(move |s| {
+                saved_bob_clone.lock().unwrap().push(s.to_owned());
+                Ok(())
+            }),
+        )
+        .unwrap();
+        let conflicts = Arc::new(Mutex::new(Vec::<u64>::new()));
+        let conflicts_clone = conflicts.clone();
+        bob.set_on_conflict(Box::new(move |epoch| {
+            conflicts_clone.lock().unwrap().push(epoch);
+        }));
+        *bob.lock() = Role::Joining(inv_bob);
+        bob.handle(
+            &auth_id,
+            PeerMessage::Joined {
+                payload: p2,
+                signature: s2,
+            },
+        );
+        let inv_carol = Invitation::decode(&auth_a.invite(&carol_id).unwrap()).unwrap();
+        let joined_carol = auth_a.handle(
+            &carol_id,
+            PeerMessage::Join {
+                token: inv_carol.token,
+                member: carol_id.clone(),
+            },
+        );
+        let PeerMessage::Joined {
+            payload: p3_a,
+            signature: s3_a,
+        } = serde_json::from_slice(&joined_carol[0].payload).unwrap()
+        else {
+            panic!("expected Joined");
+        };
+        bob.handle(
+            &auth_id,
+            PeerMessage::Membership {
+                payload: p3_a.clone(),
+                signature: s3_a,
+            },
+        );
+        assert_eq!(bob.status().epoch, 3);
+        assert_eq!(bob.conflict_epoch(), None);
+
+        // Branch 2: same authority key restores epoch 1, admits Bob (epoch 2), then admits Dave
+        // (conflicting epoch 3 with {A, B, D} instead of {A, B, C}).
+        let split_auth = Authority::restore(
+            SecretKey::from_bytes(&auth_key.to_bytes()),
+            auth_state_at_e1,
+        )
+        .unwrap();
+        let inv_bob2 = split_auth.invite(&bob_id, now()).unwrap();
+        let _ = split_auth.join(&inv_bob2.token, &bob_id, now()).unwrap();
+        let inv_dave = split_auth.invite(&dave_id, now()).unwrap();
+        let conflict_e3 = split_auth.join(&inv_dave.token, &dave_id, now()).unwrap();
+
+        // Bob observes the conflicting epoch 3 list.
+        bob.handle(
+            &auth_id,
+            PeerMessage::Membership {
+                payload: conflict_e3.payload.clone(),
+                signature: conflict_e3.signature.clone(),
+            },
+        );
+        assert_eq!(bob.conflict_epoch(), Some(3));
+        assert_eq!(bob.status().conflict_epoch, Some(3));
+        assert_eq!(conflicts.lock().unwrap().as_slice(), &[3]);
+        // Valid list was NOT overwritten.
+        assert!(bob.status().members.contains(&carol_id));
+        assert!(!bob.status().members.contains(&dave_id));
+
+        // Persisted conflict survives restart.
+        let persisted = saved_bob.lock().unwrap().last().cloned().unwrap();
+        let restored = Network::open(
+            SecretKey::from_bytes(&bob_key.to_bytes()),
+            Some(&persisted),
+            vec![],
+            Box::new(|_| Ok(())),
+        )
+        .unwrap();
+        assert_eq!(restored.conflict_epoch(), Some(3));
+
+        // Authority itself also blocks new invites/pairings if it sees a conflicting epoch.
+        auth_a.handle(
+            &bob_id,
+            PeerMessage::Membership {
+                payload: conflict_e3.payload,
+                signature: conflict_e3.signature,
+            },
+        );
+        assert_eq!(auth_a.conflict_epoch(), Some(3));
+        assert!(
+            auth_a
+                .invite(&id(&SecretKey::generate()))
+                .unwrap_err()
+                .to_string()
+                .contains("membership conflict")
+        );
+        assert!(
+            auth_a
+                .pair()
+                .unwrap_err()
+                .to_string()
+                .contains("membership conflict")
+        );
+    }
+
+    #[test]
+    fn failover_backoff_starts_at_five_seconds_and_announces_secondary_relay_route() {
+        assert_eq!(backoff_for(0), Duration::from_secs(5));
+        assert_eq!(backoff_for(1), Duration::from_secs(15));
+        assert_eq!(backoff_for(2), Duration::from_secs(30));
+        assert_eq!(backoff_for(6), Duration::from_secs(600));
+        assert_eq!(backoff_for(99), Duration::from_secs(600));
+
+        // Peer starts with two relays [primary, secondary] and switches to announcing [secondary].
+        let bob_key = SecretKey::generate();
+        let bob_id = id(&bob_key);
+        let (authority, auth_key, text, _) = authority_inviting(&bob_key);
+        let auth_id = id(&auth_key);
+        let inv = Invitation::decode(&text).unwrap();
+        let joined = authority.handle(
+            &bob_id,
+            PeerMessage::Join {
+                token: inv.token.clone(),
+                member: bob_id.clone(),
+            },
+        );
+        let PeerMessage::Joined { payload, signature } =
+            serde_json::from_slice(&joined[0].payload).unwrap()
+        else {
+            panic!("expected Joined");
+        };
+        let bob = Network::open(
+            SecretKey::from_bytes(&bob_key.to_bytes()),
+            None,
+            vec!["https://relay-secondary.example.com".into()],
+            Box::new(|_| Ok(())),
+        )
+        .unwrap();
+        *bob.lock() = Role::Joining(inv);
+        let reply = bob.handle(&auth_id, PeerMessage::Joined { payload, signature });
+        let PeerMessage::Route { relays, .. } = serde_json::from_slice(&reply[0].payload).unwrap()
+        else {
+            panic!("expected Route message advertising secondary relay");
+        };
+        assert_eq!(relays, vec!["https://relay-secondary.example.com"]);
+
+        // Put Bob in backoff on authority, then deliver Bob's new secondary relay route:
+        // backoff must clear immediately so failover does not wait.
+        authority.backoff.lock().unwrap().insert(
+            bob_id.clone(),
+            (std::time::Instant::now() + Duration::from_secs(30), 2),
+        );
+        let spy = Spy::default();
+        let hints = spy.hints.clone();
+        let (link, _inbox) = Net::start(spy, crate::net::Limits::default()).unwrap();
+        authority.attach(Arc::new(link), vec![]);
+        authority.handle(
+            &bob_id,
+            PeerMessage::Route {
+                relays: vec!["https://relay-secondary.example.com".into()],
+                addresses: vec![],
+            },
+        );
+        authority
+            .link
+            .get()
+            .unwrap()
+            .0
+            .settle(Duration::from_secs(5));
+        assert!(!authority.backoff.lock().unwrap().contains_key(&bob_id));
+        assert_eq!(
+            hints.lock().unwrap().last().cloned(),
+            Some((
+                bob_id,
+                vec!["https://relay-secondary.example.com".to_string()]
+            ))
         );
     }
 }
