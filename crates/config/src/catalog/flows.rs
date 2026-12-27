@@ -106,6 +106,9 @@ impl Catalog<'_> {
     pub(super) fn describe(&self, graph: &Flow) -> Result<Vec<String>, String> {
         graph.validate()?;
         let mut lines = vec![format!("Coordinator  {}", graph.coordinator)];
+        if let Some(desc) = &graph.description {
+            lines.push(format!("Description  {desc}"));
+        }
         let sources: BTreeMap<_, _> = graph
             .edges
             .iter()
@@ -113,6 +116,18 @@ impl Catalog<'_> {
             .collect();
         for node in &graph.nodes {
             let role = self.role(&node.role)?;
+            if let Some(declared) = node.max_permission_ceiling.as_deref()
+                && let Some(ceiling) = crate::PermissionCeiling::parse_str(declared)
+                && role.ceiling() > ceiling
+            {
+                return Err(format!(
+                    "node '{}' assigns role '{}' ({}) exceeding max_permission_ceiling '{}'",
+                    node.id,
+                    role.name,
+                    role.ceiling().as_str(),
+                    ceiling.as_str()
+                ));
+            }
             if !(Requirement {
                 format: &node.output,
                 input_revision: "preview",
@@ -122,11 +137,13 @@ impl Catalog<'_> {
                 return Err(format!("unsupported evidence format {}", node.output));
             }
             lines.push(format!(
-                "{}  {} ({}) -> {}",
+                "{}  {} ({}) -> {} [attempts<={} timeout<={}s]",
                 node.id,
                 role.name,
                 role.permission_ceiling.as_str(),
-                node.output
+                node.output,
+                graph.effective_max_attempts(node),
+                graph.effective_timeout_secs(node),
             ));
             for input in &node.inputs {
                 lines.push(format!(

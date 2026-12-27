@@ -86,7 +86,10 @@ fn builtins_ship_expected_vendors_roles_and_skills() {
     assert!(roles["researcher"].read_only_default);
 
     let skills = builtin_skills();
-    assert_eq!(skills.len(), 17);
+    assert_eq!(skills.len(), 19);
+    assert!(skills.contains_key("poimen-control"));
+    assert!(skills.contains_key("poimen-events"));
+    assert!(skills["code-review"].body.contains("## Checklist"));
     assert!(
         skills["poimen-comms"].is_global,
         "poimen-comms must be global by default so every spawned agent receives the communication protocol"

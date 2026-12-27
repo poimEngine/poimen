@@ -89,8 +89,21 @@ impl CompiledPattern {
         let mut ids = BTreeMap::new();
         let mut nodes = Vec::new();
         for n in &frozen.flow.nodes {
-            if !config.roles.contains_key(&n.role) {
-                return Err(format!("unknown role {} on node {}", n.role, n.id));
+            let role = config
+                .roles
+                .get(&n.role)
+                .ok_or_else(|| format!("unknown role {} on node {}", n.role, n.id))?;
+            if let Some(declared) = n.max_permission_ceiling.as_deref()
+                && let Some(ceiling) = poimen_config::PermissionCeiling::parse_str(declared)
+                && role.ceiling() > ceiling
+            {
+                return Err(format!(
+                    "node {} assigns role {} ({}) exceeding max_permission_ceiling {}",
+                    n.id,
+                    role.name,
+                    role.ceiling().as_str(),
+                    ceiling.as_str()
+                ));
             }
             let output = Requirement {
                 format: &n.output,
@@ -169,6 +182,11 @@ pub enum Decision {
         phase: Phase,
         reason: String,
     },
+    Exhausted {
+        node: String,
+        attempts: u32,
+        max_attempts: u32,
+    },
     ReadyToFinish,
 }
 
@@ -199,7 +217,9 @@ pub fn claim_ready(
             Body::Node(n) => {
                 nodes.insert(n.name.as_str(), (uid, row.phase));
             }
-            Body::Attempt { .. } if row.phase == Phase::Working => active.push(uid),
+            Body::Attempt { .. } if row.phase == Phase::Working => {
+                active.push(uid);
+            }
             Body::Result(e) if row.phase == Phase::Retained => {
                 results.insert(e.node_uid, e);
             }
@@ -210,6 +230,15 @@ pub fn claim_ready(
         let &(node_uid, phase) = nodes.get(node.id.as_str()).ok_or_else(invalid)?;
         if phase != Phase::Ready {
             continue;
+        }
+        let used = store.node_attempt_count(run_uid, node_uid)?;
+        let max_attempts = frozen.flow.effective_max_attempts(node);
+        if used >= max_attempts {
+            return Ok(Decision::Exhausted {
+                node: node.id.clone(),
+                attempts: used,
+                max_attempts,
+            });
         }
         let mut inputs = BTreeMap::new();
         for edge in frozen.flow.edges.iter().filter(|e| e.to == node.id) {

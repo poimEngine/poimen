@@ -1,0 +1,64 @@
+version = 1
+coordinator = "plan"
+description = "Multi-tier hierarchy: plan delegates architecture and research, then build and verify."
+max_attempts = 3
+timeout_secs = 900
+
+[[nodes]]
+id = "plan"
+role = "brain"
+output = "json"
+max_permission_ceiling = "full"
+
+[[nodes]]
+id = "design"
+role = "architect"
+inputs = [{name = "plan", format = "json"}]
+output = "json"
+max_permission_ceiling = "deny"
+
+[[nodes]]
+id = "research"
+role = "researcher"
+inputs = [{name = "plan", format = "json"}]
+output = "json"
+max_permission_ceiling = "deny"
+
+[[nodes]]
+id = "build"
+role = "coder"
+inputs = [{name = "design", format = "json"}, {name = "research", format = "json"}]
+output = "json"
+max_permission_ceiling = "edit"
+
+[[nodes]]
+id = "verify"
+role = "tester"
+inputs = [{name = "build", format = "json"}]
+output = "json"
+max_permission_ceiling = "edit"
+
+[[edges]]
+from = "plan"
+to = "design"
+input = "plan"
+
+[[edges]]
+from = "plan"
+to = "research"
+input = "plan"
+
+[[edges]]
+from = "design"
+to = "build"
+input = "design"
+
+[[edges]]
+from = "research"
+to = "build"
+input = "research"
+
+[[edges]]
+from = "build"
+to = "verify"
+input = "build"

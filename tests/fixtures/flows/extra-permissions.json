@@ -1,0 +1,34 @@
+{
+  "version": 1,
+  "coordinator": "plan",
+  "description": "Negative fixture: generated plan attempts to assign a full-permission role to a read-only review node.",
+  "max_attempts": 2,
+  "timeout_secs": 120,
+  "nodes": [
+    {
+      "id": "plan",
+      "role": "brain",
+      "output": "json",
+      "max_permission_ceiling": "full"
+    },
+    {
+      "id": "review",
+      "role": "brain",
+      "inputs": [
+        {
+          "name": "plan",
+          "format": "json"
+        }
+      ],
+      "output": "json",
+      "max_permission_ceiling": "deny"
+    }
+  ],
+  "edges": [
+    {
+      "from": "plan",
+      "to": "review",
+      "input": "plan"
+    }
+  ]
+}

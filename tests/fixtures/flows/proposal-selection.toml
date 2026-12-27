@@ -1,0 +1,64 @@
+version = 1
+coordinator = "plan"
+description = "Rival proposals evaluated independently before implementation."
+max_attempts = 3
+timeout_secs = 900
+
+[[nodes]]
+id = "plan"
+role = "brain"
+output = "json"
+max_permission_ceiling = "full"
+
+[[nodes]]
+id = "proposal-a"
+role = "architect"
+inputs = [{name = "plan", format = "json"}]
+output = "json"
+max_permission_ceiling = "deny"
+
+[[nodes]]
+id = "proposal-b"
+role = "researcher"
+inputs = [{name = "plan", format = "json"}]
+output = "json"
+max_permission_ceiling = "deny"
+
+[[nodes]]
+id = "select"
+role = "reviewer"
+inputs = [{name = "proposal-a", format = "json"}, {name = "proposal-b", format = "json"}]
+output = "json"
+max_permission_ceiling = "deny"
+
+[[nodes]]
+id = "implement"
+role = "coder"
+inputs = [{name = "select", format = "json"}]
+output = "json"
+max_permission_ceiling = "edit"
+
+[[edges]]
+from = "plan"
+to = "proposal-a"
+input = "plan"
+
+[[edges]]
+from = "plan"
+to = "proposal-b"
+input = "plan"
+
+[[edges]]
+from = "proposal-a"
+to = "select"
+input = "proposal-a"
+
+[[edges]]
+from = "proposal-b"
+to = "select"
+input = "proposal-b"
+
+[[edges]]
+from = "select"
+to = "implement"
+input = "select"

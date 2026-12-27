@@ -103,7 +103,14 @@ pub fn builtin_skills() -> BTreeMap<String, SkillDoc> {
         (
             "code-review",
             "Use when reviewing a diff or PR for correctness, regressions, edge cases, and missing tests.",
-            "# Code Review\n\n- Prioritize correctness, regressions, data integrity, and missing tests.\n- Cite exact file and line evidence for every finding.\n- Distinguish blocking defects from optional suggestions; conclude with APPROVE or REQUEST_CHANGES.",
+            "# Code Review\n\n\
+## Checklist\n\
+- **Correctness:** Verify both normal paths and edge cases (empty, zero, boundaries, limits), explicit error handling, concurrency/locks, resource cleanup, and backward compatibility.\n\
+- **Readability:** Clear names, single-purpose functions, no dead code or leftover debug prints, comments explaining *why*.\n\
+- **Tests:** Every new behavior and bug fix has a deterministic test that fails when the logic is broken.\n\
+- **Performance:** Watch for accidental O(n^2), N+1 queries, or unbounded memory growth.\n\
+- **Scope:** Keep diffs tightly focused; avoid unrelated refactors or unjustified dependencies.\n\n\
+Cite exact file and line evidence for every finding, distinguish blocking defects from optional suggestions, and conclude with `APPROVE` or `REQUEST_CHANGES`.",
         ),
         (
             "security-review",
@@ -209,8 +216,54 @@ You are running inside a managed **Poimen** pane. Every `poimen` CLI command aut
         ),
         (
             "poimen-orchestrate",
-            "Use when spawning, inspecting, or coordinating local or remote panes and agents via the Poimen JSON CLI.",
-            "# Poimen Orchestration\n\n- Inspect topology and peers via `poimen agent whoami`, `poimen agent list`, `poimen workspace list`, `poimen tab list`, and `poimen pane list`.\n- Check local slots with `poimen agent coord capacity` and connected mesh machines with `poimen agent coord fleet`.\n- Delegate locally with `poimen agent coord delegate --role tester --name checks --task \"Test the patch\"` or remotely with `--machine <PEER_ID_OR_PREFIX> [--memory-mib <MIB>]` only if authorized; track remote work with `poimen agent coord remote-status --assignment-uid <UUID>` and stop it with `poimen agent coord remote-cancel --assignment-uid <UUID>`.\n- Respect `zero_quota` / `quota_memory` / `quota_sessions` refusals (only the target machine's operator can run `poimen mesh quota`).\n- Check exit codes strictly: `0` ok JSON stdout, `1` runtime error JSON stderr, `2` usage error.",
+            "Use when spawning, inspecting, or coordinating local or remote panes, patterns, and agents via the Poimen JSON CLI.",
+            "# Poimen Orchestration\n\n\
+- Inspect topology and peers via `poimen agent whoami`, `poimen agent list`, `poimen workspace list`, `poimen tab list`, and `poimen pane list`.\n\
+- Discover built-in patterns (including Shepherd topologies: `orchestrator-worker`, `hierarchical`, `blackboard`, `market`, `agentcoder`, `reflection-loop`, `tdd`, `planner-workers-reviewer`, `self-debug`, `mutation-testing`) with `poimen catalog list pattern` and preview without side effects via `poimen pattern plan @<name> --revision <rev> -- <goal>`.\n\
+- Check local slots with `poimen agent coord capacity` and connected mesh machines with `poimen agent coord fleet`.\n\
+- Delegate locally with `poimen agent coord delegate --role tester --name checks --task \"Test the patch\"` or remotely with `--machine <PEER_ID_OR_PREFIX> [--memory-mib <MIB>]` only if authorized; track remote work with `poimen agent coord remote-status --assignment-uid <UUID>` and stop it with `poimen agent coord remote-cancel --assignment-uid <UUID>`.\n\
+- Use `poimen-control` for terminal/pane inspection and `poimen-events` for partitioned topic streams, consumer groups, and replay.\n\
+- Respect `zero_quota` / `quota_memory` / `quota_sessions` refusals (only the target machine's operator can run `poimen mesh quota`).\n\
+- Check exit codes strictly: `0` ok JSON stdout, `1` runtime error JSON stderr, `2` usage error.",
+        ),
+        (
+            "poimen-control",
+            "Use when running inside a Poimen pane and inspecting or controlling workspaces, tabs, panes, commands, or peer agents via the poimen CLI (Requires POIMEN_ENV=1).",
+            "# Poimen Terminal & Pane Control\n\n\
+Verify you are running inside a managed Poimen pane before issuing control commands (`test \"${POIMEN_ENV:-}\" = 1`). Never attempt to control another session outside Poimen.\n\n\
+## Discover Live State\n\
+- Check caller context: `POIMEN_WORKSPACE_ID`, `POIMEN_TAB_ID`, `POIMEN_PANE_ID`, `POIMEN_SOCKET`.\n\
+- Inspect live topology: `poimen workspace list`, `poimen tab list`, `poimen pane list`, `poimen agent list`, `poimen agent whoami`.\n\
+- Always parse IDs (`w1`, `w1:t1`, `w1:p1`, agent names) from JSON responses instead of guessing.\n\n\
+## Inspect & Coordinate Peer Panes Safely\n\
+- Read peer output without interrupting them: `poimen agent read <agent|pane> --mode visible --lines 80` or `--mode recent`.\n\
+- Wait for settled milestones: `poimen agent wait <agent|pane> --until \"<TEXT>\" --timeout-ms 30000`.\n\
+- Prompt an idle peer safely (aborts with `agent_blocked` if an approval/question prompt is open): `poimen agent prompt <agent|pane> \"<instruction>\" [--wait --until \"<marker>\"]`.\n\
+- If a wait returns `blocked` or times out, inspect `poimen agent read` before sending anything; do not blindly resubmit.\n\n\
+## Safety Rules\n\
+- Prefer `--current` or explicit pane/agent IDs; never rely on another client's focused pane.\n\
+- Never close workspaces, tabs, panes, or sessions you did not create unless the operator explicitly asked.\n\
+- Never stop the running daemon (`poimen daemon`) or kill other agents' terminals from inside an active session.\n\
+- Answering a trust, login, or permission dialog in another agent's pane belongs strictly to the human operator: report what the pane shows instead of pressing keys.\n\
+- Check exit codes: `0` ok JSON on stdout, `1` runtime error JSON on stderr, `2` CLI usage error.",
+        ),
+        (
+            "poimen-events",
+            "Use when collaborating via partitioned topics, partition keys, consumer groups, fenced lease acks, and read-only historical replay in Poimen multi-agent patterns.",
+            "# Event-Driven Collaboration in Poimen\n\n\
+Poimen supports decoupled, event-driven multi-agent collaboration over durable partitioned topics (P24a) alongside typed managed patterns.\n\n\
+## Topics, Keys, Consumer Groups, and Leases\n\
+1. **Topics:** Publish domain events to named topics (`orders`, `results`, `blackboard`, `ask`, `bid`, `transaction`) rather than hard-coding peer panes.\n\
+2. **Partition Keys (`subtask_key`):** Provide a stable key (e.g. `task_id`, `module`) when per-entity ordering matters. Identical keys route deterministically via FNV-1a to the same partition; unkeyed events rotate round-robin across partitions.\n\
+3. **Consumer Groups & Fenced Leases:** Worker pools join a consumer group. Each partition lease carries a monotonically increasing `lease_generation`; if a consumer exits or is replaced, the new owner gets a higher generation and stale acks from the previous consumer are rejected.\n\
+4. **Idempotent Delivery & Acks:** Deduplicate published events by `message_uid` and confirm offsets only after processing finishes (at-least-once delivery).\n\
+5. **Read-Only Replay:** Replay historical messages from an earlier offset to audit or debug without mutating any group's active committed offset.\n\n\
+## Multi-Agent Event Topologies (Shepherd & Poimen)\n\
+- **Orchestrator-Worker (`@orchestrator-worker` / `@coordinator-workers`):** Central orchestrator fans out tasks to parallel workers and aggregates results.\n\
+- **Hierarchical (`@hierarchical` / `@hierarchy`):** Director delegates to managers, managers dispatch specialists, and outcomes roll back up.\n\
+- **Blackboard (`@blackboard`):** Multiple specialists post hypotheses, constraints, and synthesis on a shared board.\n\
+- **Market / Proposal Selection (`@market` / `@proposal-selection`):** Requesters publish asks, rival solvers submit bids, and a selector chooses the winner to execute.\n\
+- **Specialized Recipes:** `@agentcoder`, `@reflection-loop`, `@tdd`, `@planner-workers-reviewer`, `@self-debug`, `@mutation-testing`, `@module-coverage`, `@memory-debugging`.",
         ),
     ];
 

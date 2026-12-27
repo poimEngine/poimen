@@ -1,0 +1,14 @@
+version = 1
+coordinator = "plan"
+description = "Bounded failure fixture: one attempt capped at two seconds."
+max_attempts = 1
+timeout_secs = 2
+edges = []
+
+[[nodes]]
+id = "plan"
+role = "brain"
+output = "json"
+max_attempts = 1
+timeout_secs = 2
+max_permission_ceiling = "full"

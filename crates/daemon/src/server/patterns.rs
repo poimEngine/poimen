@@ -62,10 +62,17 @@ pub(super) fn catalog(
     .config;
     let mut vendors = BTreeMap::new();
     for node in &flow.nodes {
+        let role = config.roles.get(&node.role).ok_or("unknown_role")?;
+        if let Some(declared) = node.max_permission_ceiling.as_deref() {
+            let ceiling = poimen_config::PermissionCeiling::parse_str(declared)
+                .ok_or("permission_exceeded")?;
+            if role.ceiling() > ceiling {
+                return Err("permission_exceeded");
+            }
+        }
         if vendors.contains_key(&node.role) {
             continue;
         }
-        let role = config.roles.get(&node.role).ok_or("unknown_role")?;
         let resolved = match resolve_vendor_for_role_with_capabilities(
             role,
             &config.roles,
@@ -193,6 +200,44 @@ fn advance(shared: &Shared, owner: &MachineId, job: &Managed, action: Action) ->
     Ok(true)
 }
 
+fn attempt_timed_out(attempt_uid: Uuid, timeout_secs: u64) -> bool {
+    let Some((started_secs, _)) = attempt_uid.get_timestamp().map(|ts| ts.to_unix()) else {
+        return false;
+    };
+    let Ok(now_secs) = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+    else {
+        return false;
+    };
+    now_secs.saturating_sub(started_secs) >= timeout_secs
+}
+
+fn node_attempts_exhausted(shared: &Shared, run: &Execution, flow: &Flow) -> bool {
+    let active_attempts = run.records.values().any(|record| {
+        matches!(record.body, Body::Attempt { .. })
+            && matches!(record.phase, Phase::Working | Phase::CancelPending)
+    });
+    if active_attempts {
+        return false;
+    }
+    let store = lock(&shared.store);
+    run.records.iter().any(|(&uid, record)| {
+        if record.phase != Phase::Ready {
+            return false;
+        }
+        let Body::Node(spec) = &record.body else {
+            return false;
+        };
+        let Some(item) = flow.nodes.iter().find(|n| n.id == spec.name) else {
+            return false;
+        };
+        store
+            .node_attempt_count(run.run_uid, uid)
+            .is_ok_and(|used| used >= flow.effective_max_attempts(item))
+    })
+}
+
 fn step(shared: &Shared, owner: &MachineId, job: &Managed) -> Outcome {
     let (run, frozen) =
         lock(&shared.store).pattern_state(owner, job.workspace, job.uid, job.version)?;
@@ -207,9 +252,25 @@ fn step(shared: &Shared, owner: &MachineId, job: &Managed) -> Outcome {
         let Body::Attempt { node_uid } = record.body else {
             continue;
         };
+        if record.phase != Phase::Working && record.phase != Phase::CancelPending {
+            continue;
+        }
         let session = lock(&shared.store).pattern_session(id)?;
         if let Some(session) = session.as_ref().filter(|s| !s.released) {
-            if cancelling && session.confirmed {
+            let timed_out = run.records.get(&node_uid).is_some_and(|node_rec| {
+                let Body::Node(spec) = &node_rec.body else {
+                    return false;
+                };
+                frozen
+                    .flow
+                    .nodes
+                    .iter()
+                    .find(|n| n.id == spec.name)
+                    .is_some_and(|item| {
+                        attempt_timed_out(id, frozen.flow.effective_timeout_secs(item))
+                    })
+            });
+            if (cancelling || timed_out) && session.confirmed {
                 let _ = handle_stop(shared, session.id);
             }
             continue;
@@ -248,6 +309,9 @@ fn step(shared: &Shared, owner: &MachineId, job: &Managed) -> Outcome {
         // resume can authorize a replacement with a new identity.
         return apply(Action::AttemptFailed { attempt_uid: id });
     }
+    if !cancelling && node_attempts_exhausted(shared, &run, &frozen.flow) {
+        return apply(Action::Fail);
+    }
     if cancelling || (status.phase == Phase::Waiting && status.reason != "capacity") {
         return Ok(false);
     }
@@ -283,6 +347,7 @@ fn step(shared: &Shared, owner: &MachineId, job: &Managed) -> Outcome {
     )?;
     match decision {
         Decision::ReadyToFinish => apply(Action::Finish),
+        Decision::Exhausted { .. } => apply(Action::Fail),
         Decision::Start { .. } => Ok(true),
         _ => Ok(false),
     }

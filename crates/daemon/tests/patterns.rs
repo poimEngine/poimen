@@ -291,4 +291,185 @@ fn invalid_local_evidence_is_rejected_before_registration() {
     assert!(
         CompiledPattern::compile(example(), &Config::default(), "bad revision", "test").is_err()
     );
+    let extra = Flow::from_json(include_bytes!(
+        "../../../tests/fixtures/flows/extra-permissions.json"
+    ))
+    .unwrap();
+    let err = CompiledPattern::compile(extra, &Config::default(), "base", "test").unwrap_err();
+    assert!(err.contains("max_permission_ceiling"), "{err}");
+}
+
+#[test]
+fn all_built_in_typed_templates_compile_and_reach_verified_completion() {
+    let cfg = Config::default();
+    let templates = poimen_config::builtin_typed_templates();
+    assert!(
+        templates.len() >= 18,
+        "expected 10 A20 + 8 Shepherd typed templates, got {}",
+        templates.len()
+    );
+    let dir = std::env::temp_dir().join(format!("pt-all-{}", Uuid::now_v7()));
+    fs::create_dir(&dir).unwrap();
+    let mut store = Store::open(&dir).unwrap();
+    let machine = MachineId::local();
+    let workspace = WorkspaceId::new(1);
+
+    for (name, flow) in templates {
+        let compiled = CompiledPattern::compile(flow.clone(), &cfg, "rev-1", name)
+            .unwrap_or_else(|e| panic!("template {name} failed to compile: {e}"));
+        let plan = compiled.plan().clone();
+        let run = plan.run_uid;
+        store
+            .commit_resource(
+                "operator",
+                Uuid::now_v7(),
+                &machine,
+                ResourceCommand::RegisterPattern {
+                    workspace: workspace.to_string(),
+                    compiled: Box::new(compiled),
+                },
+                None,
+            )
+            .unwrap();
+        let advance = |store: &mut Store, action: Action| {
+            let v = store.resource(run).unwrap().resource_version;
+            store
+                .commit_resource(
+                    "controller",
+                    Uuid::now_v7(),
+                    &machine,
+                    ResourceCommand::Execution {
+                        workspace: workspace.to_string(),
+                        command: Command::Advance {
+                            run_uid: run,
+                            expected_version: v,
+                            action,
+                        },
+                    },
+                    None,
+                )
+                .unwrap()
+        };
+        advance(&mut store, Action::Begin);
+        let mut completed_nodes = 0usize;
+        loop {
+            let v = store.resource(run).unwrap().resource_version;
+            match claim_ready(&mut store, &machine, workspace, run, v).unwrap() {
+                Decision::Start {
+                    node_uid,
+                    attempt_uid,
+                    ..
+                } => {
+                    let node = plan.nodes.iter().find(|n| n.uid == node_uid).unwrap();
+                    advance(
+                        &mut store,
+                        Action::Accept(Evidence {
+                            uid: Uuid::now_v7(),
+                            task_uid: plan.task_uid,
+                            node_uid,
+                            attempt_uid,
+                            input_revision: plan.input_revision.clone(),
+                            format: node.format.clone(),
+                            artifact_ref: format!("local/{name}/{}", node.name),
+                        }),
+                    );
+                    completed_nodes += 1;
+                }
+                Decision::ReadyToFinish => {
+                    advance(&mut store, Action::Finish);
+                    break;
+                }
+                other => panic!("unexpected decision for template {name}: {other:?}"),
+            }
+        }
+        assert_eq!(completed_nodes, flow.nodes.len(), "template {name}");
+        assert_eq!(store.resource(run).unwrap().status.phase, "done");
+    }
+
+    drop(store);
+    fs::remove_dir_all(state_db_path(&dir).parent().unwrap()).unwrap();
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn attempt_budget_bounds_retries_and_returns_exhausted() {
+    let mut flow = example();
+    flow.max_attempts = Some(2);
+    let compiled = compile(flow);
+    let plan = compiled.plan().clone();
+    let run = plan.run_uid;
+    let dir = std::env::temp_dir().join(format!("pt-bound-{}", Uuid::now_v7()));
+    fs::create_dir(&dir).unwrap();
+    let mut store = Store::open(&dir).unwrap();
+    let machine = MachineId::local();
+    let workspace = WorkspaceId::new(1);
+    store
+        .commit_resource(
+            "operator",
+            Uuid::now_v7(),
+            &machine,
+            ResourceCommand::RegisterPattern {
+                workspace: workspace.to_string(),
+                compiled: Box::new(compiled),
+            },
+            None,
+        )
+        .unwrap();
+    let advance = |store: &mut Store, action: Action| {
+        let v = store.resource(run).unwrap().resource_version;
+        store
+            .commit_resource(
+                "controller",
+                Uuid::now_v7(),
+                &machine,
+                ResourceCommand::Execution {
+                    workspace: workspace.to_string(),
+                    command: Command::Advance {
+                        run_uid: run,
+                        expected_version: v,
+                        action,
+                    },
+                },
+                None,
+            )
+            .unwrap()
+    };
+    advance(&mut store, Action::Begin);
+
+    // Attempt 1 fails.
+    let v = store.resource(run).unwrap().resource_version;
+    let Decision::Start {
+        attempt_uid: a1, ..
+    } = claim_ready(&mut store, &machine, workspace, run, v).unwrap()
+    else {
+        panic!("expected first attempt");
+    };
+    advance(&mut store, Action::AttemptFailed { attempt_uid: a1 });
+
+    // Attempt 2 fails.
+    let v = store.resource(run).unwrap().resource_version;
+    let Decision::Start {
+        attempt_uid: a2, ..
+    } = claim_ready(&mut store, &machine, workspace, run, v).unwrap()
+    else {
+        panic!("expected second attempt");
+    };
+    advance(&mut store, Action::AttemptFailed { attempt_uid: a2 });
+
+    // Third attempt must be blocked: claim_ready reports Exhausted.
+    let v = store.resource(run).unwrap().resource_version;
+    assert!(matches!(
+        claim_ready(&mut store, &machine, workspace, run, v).unwrap(),
+        Decision::Exhausted {
+            ref node,
+            attempts: 2,
+            max_attempts: 2,
+        } if node == "plan"
+    ));
+    advance(&mut store, Action::Fail);
+    assert_eq!(store.resource(run).unwrap().status.phase, "error");
+
+    drop(store);
+    fs::remove_dir_all(state_db_path(&dir).parent().unwrap()).unwrap();
+    fs::remove_dir_all(dir).unwrap();
 }
