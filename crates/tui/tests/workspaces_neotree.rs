@@ -810,3 +810,34 @@ fn workspace_explorer_at_80x24() {
         include_str!("snapshots/workspaces-80x24.txt")
     );
 }
+
+#[test]
+fn compact_pty_header_identifies_the_focused_tab_and_session() {
+    let (mut state, _, w2, _, _, t3) = multi_workspace_state();
+    state.focus = FocusMode::Pty;
+    state.active_workspace = Some(w2);
+    state.active_tab = Some(t3);
+    state.panes = PaneLayout::single(SessionId::new(3));
+    for ascii in [true, false] {
+        state.ascii_only = ascii;
+        let (_, screen) = render_metrics(&state, 80, 24);
+        let header = screen.lines().next().unwrap();
+        assert!(header.contains("w2:t3 s3"), "{header}");
+        assert!(header.contains("[Network]"), "{header}");
+    }
+}
+
+#[test]
+fn compact_pty_footer_keeps_detach_visible_and_clickable() {
+    let (mut state, ..) = multi_workspace_state();
+    state.focus = FocusMode::Pty;
+    state.ascii_only = true;
+    let (metrics, screen) = render_metrics(&state, 80, 24);
+    let footer = screen.lines().last().unwrap();
+    assert!(footer.contains("Ctrl-b:"), "{footer}");
+    assert!(footer.contains("[tab Nav]"), "{footer}");
+    let Some(x) = footer.find("[d detach]") else {
+        panic!("missing detach action in {footer}");
+    };
+    assert_eq!(metrics.hit_test(x as u16, 23), Some(HitAction::QuitDetach));
+}

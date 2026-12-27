@@ -1,4 +1,4 @@
- poimen  apolo / w1   NAV  [RW] | mem: 12.0 MiB            [Hosts] [Network] [?]
+ poimen  apolo / w1:t1 s1   NAV  [RW] | mem: 12.0 MiB      [Hosts] [Network] [?]
  [w1]  1:t1:coder-1* x                                 [Rename tab] [+Tab] [+WS]
 + + Skills (24) — Space/click toggle global | Esc close ------------------[x]+]+
 |v|[Roles] [Skills] [Diff] [Tasks] [Hosts] [Patterns] [?] [+Role] [+Skill]   | |

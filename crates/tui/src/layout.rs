@@ -654,17 +654,18 @@ fn render_top_bar(
     regions: &mut Vec<HitRegion>,
 ) {
     let active_label = match state.active_session() {
-        Some(s) if s.tab.is_some() => {
-            let workspace = s
-                .names
-                .workspace
-                .clone()
-                .unwrap_or_else(|| s.workspace.map(|w| w.to_string()).unwrap_or_default());
-            fit_label(&workspace, 18)
-        }
-        Some(s) => match s.child_pid {
-            Some(pid) => format!("{} (pid {pid}) [{}]", s.id, short_state(&s.state)),
-            None => format!("{} [{}]", s.id, short_state(&s.state)),
+        Some(s) => match (s.tab, s.child_pid) {
+            (Some(tab), _) => {
+                let name = s
+                    .names
+                    .workspace
+                    .as_deref()
+                    .map(|name| format!("{} ", fit_label(name, 12)))
+                    .unwrap_or_default();
+                format!("{name}{tab} {}", s.id)
+            }
+            (None, Some(pid)) => format!("{} (pid {pid}) [{}]", s.id, short_state(&s.state)),
+            (None, None) => format!("{} [{}]", s.id, short_state(&s.state)),
         },
         None => "no active session".to_string(),
     };
@@ -808,9 +809,13 @@ fn render_top_bar(
 
     let mut line = Line::from(spans);
     if let Some(bytes) = state.active_session().and_then(|s| s.memory_bytes) {
-        let memory = format!(" | mem: {}", format_bytes_human(bytes));
-        if !state.has_topology() || line.width() + memory.len() + 24 <= usize::from(area.width) {
+        let size = format_bytes_human(bytes);
+        let memory = format!(" | mem: {size}");
+        let room = usize::from(area.width).saturating_sub(line.width() + 24);
+        if !state.has_topology() || memory.len() <= room {
             line.push_span(memory);
+        } else if size.len() < room {
+            line.push_span(format!(" {size}"));
         }
     }
     let used = line.width() as u16;
@@ -1791,11 +1796,11 @@ fn render_footer(
             format!("[{} side]", km.toggle_sidebar),
             HitAction::ToggleSidebar,
         ),
+        (format!("[{} detach]", km.detach), HitAction::QuitDetach),
         (
             format!("[{} reload]", km.reload_config),
             HitAction::ReloadConfig,
         ),
-        (format!("[{} detach]", km.detach), HitAction::QuitDetach),
     ];
     if wide {
         buttons.push(("[: cmd]".to_string(), HitAction::OpenCommandPalette));
