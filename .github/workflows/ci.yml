@@ -109,6 +109,10 @@ jobs:
     name: macOS arm64
     runs-on: macos-15
     timeout-minutes: 30
+    # Preserve staging merge jobs while Apple runners are occupied.
+    concurrency:
+      group: macos-${{ github.event.pull_request.number || github.ref }}
+      queue: max
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
