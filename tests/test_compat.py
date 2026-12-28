@@ -73,7 +73,7 @@ class Compatibility(unittest.TestCase):
         job = text.split("\n  compatibility:\n")[1].split("\n  checks:")[0]
         self.assertIn("permissions:\n      contents: read", job)
         self.assertIn("persist-credentials: false", job)
-        self.assertIn("ref: ${{ github.event.pull_request.head.sha }}", job)
+        self.assertIn("ref: ${{ github.event.pull_request.head.sha || github.sha }}", job)
         self.assertIn('scripts/check/compat --base "$BASE_SHA" --head "$HEAD_SHA"', job)
         for token in ("secrets.", "write", "if:", "GITHUB_TOKEN"):
             self.assertNotIn(token, job)

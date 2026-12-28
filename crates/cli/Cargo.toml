@@ -20,7 +20,7 @@ serde_json = "1.0.157"
 regex-automata = "0.4.19"
 
 [dev-dependencies]
-rusqlite = { version = "0.32", features = ["bundled", "backup"] }
+rusqlite = { version = "0.41", features = ["bundled", "backup", "fallible_uint"] }
 toml = "1.2.3"
 
 [[bin]]

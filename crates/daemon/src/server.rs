@@ -124,6 +124,8 @@ struct Shared {
     threads_quota: u64,
     /// The agents that serve a conversation now, by its UID.
     conversations: Mutex<conversation::Live>,
+    /// Checkpoints being read; cleaning skips them (P64).
+    checkpoints_in_use: Mutex<std::collections::BTreeSet<String>>,
     /// The network helper, when the link is on: peer-access changes and `mesh` requests reach it.
     netd: std::sync::OnceLock<Arc<crate::netd_client::Netd>>,
 }
@@ -225,6 +227,7 @@ fn serve_inner(
         key: Arc::clone(&owned.key),
         threads_quota: control::threads_quota(cfg.owner_uid),
         conversations: Mutex::default(),
+        checkpoints_in_use: Mutex::default(),
         cfg,
         identity_ready: Condvar::new(),
         result_ready: Condvar::new(),
@@ -250,6 +253,7 @@ fn serve_inner(
     patterns::start(Arc::downgrade(&shared), wake)?;
     plugins::start(Arc::downgrade(&shared))?;
     conversation::recover(&shared)?;
+    conversation::start_continuations(Arc::downgrade(&shared))?;
     // The network helper, stopped when this function returns however it returns.
     let _net = net.and_then(|mut settings| start_net(&shared, &mut settings));
     let mut next_reap = std::time::Instant::now();
