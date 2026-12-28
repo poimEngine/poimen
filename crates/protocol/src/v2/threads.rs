@@ -50,6 +50,18 @@ pub struct ThreadInfo {
     /// The mode that the user chose. `thread_access` tells the one that applies.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mode: Option<PermissionMode>,
+    /// The thread it was forked from (P66).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub forked_from: Option<ThreadFork>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct ThreadFork {
+    pub thread: Uuid,
+    /// The last turn it copies. Absent: all of them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub turn: Option<Uuid>,
 }
 
 /// How much an agent can do without asking, from less to more. The agent

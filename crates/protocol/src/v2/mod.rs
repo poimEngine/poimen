@@ -77,6 +77,7 @@ pub const CAPABILITIES: &[&str] = &[
     "thread_access",
     "thread_set_mode",
     "thread_usage",
+    "thread_fork",
     "artifact_manifest",
     "artifact_chunk",
 ];
@@ -390,6 +391,20 @@ pub enum Operation {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         mode: Option<PermissionMode>,
     },
+    /// A new thread `request_id` that goes on from `thread` up to `turn` (all of
+    /// it without one). The agent copies its session when it can and the fork
+    /// starts at the end; otherwise it reads a summary. `thread` does not
+    /// change. `worktree` gives it a new Git worktree from `HEAD`.
+    ThreadFork {
+        thread: Uuid,
+        request_id: Uuid,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        turn: Option<Uuid>,
+        #[serde(default)]
+        title: String,
+        #[serde(default)]
+        worktree: bool,
+    },
     /// What the agent of the thread may do, and why.
     ThreadAccess {
         thread: Uuid,
@@ -576,6 +591,7 @@ impl Operation {
             Self::ThreadRequests { .. } => "thread_requests",
             Self::ThreadAnswer { .. } => "thread_answer",
             Self::ThreadUsage { .. } => "thread_usage",
+            Self::ThreadFork { .. } => "thread_fork",
             Self::ThreadAccess { .. } => "thread_access",
             Self::ThreadSetMode { .. } => "thread_set_mode",
         }

@@ -991,3 +991,59 @@ fn usage_is_kept_per_turn_and_never_counted_twice() {
     assert!(store.thread_usage(thread).is_err());
     assert!(!dir.holds("MODEL-P68"), "the usage rows go with the thread");
 }
+
+#[test]
+fn a_fork_keeps_its_origin_and_the_next_process_knows_how_to_begin() {
+    let dir = Fixture::new();
+    let mut store = dir.open();
+    let (thread, attempt) = working(&mut store, 11);
+    let events = vec![
+        AgentEvent::ProviderSession("provider-9".into()),
+        open("m1", ItemKind::AgentMessage),
+        text("m1", "answer one"),
+    ];
+    store
+        .apply_agent_frame(&me(), attempt, 1, events, None)
+        .unwrap();
+    finish(&mut store, attempt, 2, Ending::Done);
+    let turn = store.thread_events(thread, 0).unwrap()[0].turn;
+
+    // Its own next process resumes, with a summary in case it cannot.
+    let next = store.continuation(thread).unwrap();
+    assert_eq!(next.resume.as_deref(), Some("provider-9"));
+    let summary = next.summary.unwrap();
+    assert!(summary.contains("User: hello") && summary.contains("Agent: answer one"));
+
+    let cwd = Path::new("/tmp");
+    let fork = Uuid::now_v7();
+    let record = store
+        .fork_thread(&me(), thread, fork, Some(turn), "f", cwd)
+        .unwrap();
+    assert_eq!(record.origin.as_ref().unwrap().thread, thread);
+    assert_eq!(record.vendor.as_deref(), Some("fake"));
+    // The same request again is the same fork; another source is a conflict.
+    assert_eq!(
+        store
+            .fork_thread(&me(), thread, fork, Some(turn), "f", cwd)
+            .unwrap()
+            .origin,
+        record.origin
+    );
+    let (other, _) = working(&mut store, 12);
+    assert!(matches!(
+        store.fork_thread(&me(), other, fork, None, "f", cwd),
+        Err(ThreadError::Conflict)
+    ));
+    // Only a turn of the source that is over.
+    assert!(matches!(
+        store.fork_thread(&me(), other, Uuid::now_v7(), Some(turn), "f", cwd),
+        Err(ThreadError::Invalid)
+    ));
+    // The fork begins as a copy of the provider session of its source.
+    let next = store.continuation(fork).unwrap();
+    assert_eq!(
+        (next.resume, next.fork.as_deref()),
+        (None, Some("provider-9"))
+    );
+    assert!(next.summary.unwrap().contains("answer one"));
+}

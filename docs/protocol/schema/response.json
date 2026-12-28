@@ -815,6 +815,11 @@
           "const": "reasoning_summary",
           "description": "The summary the provider publishes, never the private reasoning.",
           "type": "string"
+        },
+        {
+          "const": "notice",
+          "description": "Written by Poimen, not by the agent: for example that it could not go on\nwith its earlier session and got a summary instead.",
+          "type": "string"
         }
       ]
     },
@@ -2308,6 +2313,26 @@
       ],
       "type": "object"
     },
+    "ThreadFork": {
+      "properties": {
+        "thread": {
+          "format": "uuid",
+          "type": "string"
+        },
+        "turn": {
+          "description": "The last turn it copies. Absent: all of them.",
+          "format": "uuid",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "thread"
+      ],
+      "type": "object"
+    },
     "ThreadInfo": {
       "properties": {
         "agent": {
@@ -2327,6 +2352,17 @@
         },
         "cwd": {
           "$ref": "#/$defs/GitPath"
+        },
+        "forked_from": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ThreadFork"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "The thread it was forked from (P66)."
         },
         "last": {
           "description": "The number of its last event.",

@@ -30,6 +30,9 @@ pub enum ItemKind {
     Plan,
     Request,
     Error,
+    /// Written by Poimen, not by the agent: for example that it could not go on
+    /// with its earlier session and got a summary instead.
+    Notice,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
