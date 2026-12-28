@@ -169,7 +169,7 @@ Si la carpeta del hilo está en un repositorio Git, Poimen guarda su estado al e
 `poimen thread usage THREAD` devuelve en JSON lo que el proveedor informó de cada turno: tokens de entrada, salida, caché y razonamiento, el contexto usado sobre el total y el coste acumulado de la sesión, con el modelo y la cuenta cuando el agente los nombra.
 
 - Un dato que falta en el JSON es **desconocido**, no cero. Codex, por ejemplo, no informa del modelo ni del coste.
-- `totals` agrupa los turnos por vendor, cuenta y modelo, sin mezclarlos. Un total de tokens desaparece si algún turno del grupo no lo informó. El contexto no se suma nunca. El coste suma el último valor de cada sesión del proveedor, y desaparece si hay más de una moneda.
+- `totals` agrupa los turnos por vendor, cuenta y modelo, sin mezclarlos. Un total de tokens desaparece si algún turno del grupo no lo informó. El contexto no se suma nunca. El coste suma el último importe acumulado de cada sesión del proveedor. Al reanudar la misma sesión en otro proceso, solo cuenta el último importe. Si el proveedor no identifica la sesión, se conserva un importe por proceso. El total se omite si hay más de una moneda.
 - Poimen no estima nada ni lee archivos o historiales del proveedor: solo guarda lo que el agente manda en la conversación. Repetir o recuperar un evento no suma dos veces.
 - Se muestran los últimos 100 turnos; `omitted` cuenta los anteriores, que sí entran en los totales. Los datos se borran con el hilo.
 

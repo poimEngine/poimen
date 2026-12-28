@@ -1083,3 +1083,58 @@ fn a_failed_checkpoint_is_kept_and_told_in_the_turn_without_ending_it() {
     // The turn goes on.
     assert_eq!(store.active_turn(thread).unwrap(), Some(turn));
 }
+
+/// Each process reports the running cost of its provider session.
+fn cost_after_reopening(first: Option<&str>, second: Option<&str>) -> String {
+    use poimen_domain::thread::Usage;
+    let dir = Fixture::new();
+    let mut store = dir.open();
+    let (thread, one) = working(&mut store, 1);
+    let report = |store: &mut Store, attempt, session: Option<&str>, amount: &str| {
+        let mut events = vec![];
+        if let Some(id) = session {
+            events.push(AgentEvent::ProviderSession(id.into()));
+        }
+        events.push(AgentEvent::Usage(Usage {
+            account: Some("team".into()),
+            model: Some("example".into()),
+            total_tokens: Some(12),
+            session_cost: Some(amount.into()),
+            currency: Some("USD".into()),
+            ..Usage::default()
+        }));
+        store
+            .apply_agent_frame(&me(), attempt, 1, events, None)
+            .unwrap();
+        finish(store, attempt, 2, Ending::Done);
+    };
+    report(&mut store, one, first, "0.1");
+    store.interrupt_thread(&me(), thread, vec![]).unwrap();
+    assert_eq!(store.continuation(thread).unwrap().resume.as_deref(), first);
+    let two = store
+        .open_thread_attempt(thread, SessionId::new(2), None)
+        .unwrap();
+    assert!(send(&mut store, thread, Uuid::now_v7(), "next").unwrap().1);
+    report(&mut store, two, second, "0.3");
+
+    drop(store);
+    let usage = dir.open().thread_usage(thread).unwrap();
+    assert_eq!(usage.turns.len(), 2);
+    assert_eq!(usage.totals.len(), 1);
+    let total = &usage.totals[0].usage;
+    assert_eq!(total.total_tokens, Some(24));
+    assert_eq!(total.currency.as_deref(), Some("USD"));
+    total.session_cost.clone().unwrap()
+}
+
+#[test]
+fn a_resumed_provider_session_counts_only_its_latest_cost() {
+    assert_eq!(cost_after_reopening(Some("same"), Some("same")), "0.3");
+}
+
+#[test]
+fn distinct_or_unnamed_provider_sessions_keep_separate_costs() {
+    assert_eq!(cost_after_reopening(Some("one"), Some("two")), "0.4");
+    assert_eq!(cost_after_reopening(None, None), "0.4");
+    assert_eq!(cost_after_reopening(Some("one"), None), "0.4");
+}
