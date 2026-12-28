@@ -9,8 +9,8 @@ use crate::git_changes::{
 use crate::layout::close::ClosePrompt;
 use crate::layout::dialog;
 use crate::layout::{
-    FleetView, HitAction, LayoutMetrics, MachineOverlayRow, OverlayMode, RoleOverlayRow,
-    SessionNames, SessionSummary, SkillOverlayRow, ViewState, render_with_layout,
+    FleetView, HistoryView, HitAction, LayoutMetrics, MachineOverlayRow, OverlayMode,
+    RoleOverlayRow, SessionNames, SessionSummary, SkillOverlayRow, ViewState, render_with_layout,
 };
 use crate::mouse::encode_pty_mouse;
 use crate::network::{self, Effect, Screen, Tab, Update};
@@ -307,6 +307,50 @@ impl ActiveHolder {
         }
     }
 
+    /// The screen `scroll` lines up, with the clamped scroll and the history size.
+    fn fetch_history(&mut self, scroll: u32) -> Result<(ScreenSnapshot, u32, u32), String> {
+        let id = self.next_req_id;
+        self.next_req_id += 1;
+        match holder_call(&mut self.ctrl, id, HolderRequestBody::ScreenAt { scroll })? {
+            HolderResponseBody::History {
+                screen,
+                scroll,
+                history_lines,
+            } => Ok((screen, scroll, history_lines)),
+            HolderResponseBody::Error {
+                code: poimen_protocol::ErrorCode::InvalidRequest,
+                ..
+            } => Err(NO_HISTORY.to_string()),
+            HolderResponseBody::Error { message, .. } => Err(message),
+            other => Err(format!("unexpected history reply: {other:?}")),
+        }
+    }
+
+    fn find_history(&mut self, pattern: &str) -> Result<(Vec<i32>, u32), String> {
+        let id = self.next_req_id;
+        self.next_req_id += 1;
+        let body = HolderRequestBody::FindHistory {
+            pattern: pattern.to_string(),
+            max: HISTORY_MATCHES,
+        };
+        match holder_call(&mut self.ctrl, id, body)? {
+            HolderResponseBody::HistoryMatches {
+                lines,
+                history_lines,
+            } => Ok((lines, history_lines)),
+            HolderResponseBody::Error {
+                code: poimen_protocol::ErrorCode::InvalidRequest,
+                message,
+            } if message.starts_with("invalid pattern") => Err(message),
+            HolderResponseBody::Error {
+                code: poimen_protocol::ErrorCode::InvalidRequest,
+                ..
+            } => Err(NO_HISTORY.to_string()),
+            HolderResponseBody::Error { message, .. } => Err(message),
+            other => Err(format!("unexpected search reply: {other:?}")),
+        }
+    }
+
     fn write_input(&mut self, data: Vec<u8>) -> Result<(), String> {
         let id = self.next_req_id;
         self.next_req_id += 1;
@@ -364,6 +408,62 @@ fn holder_hello(stream: &mut UnixStream, session: SessionId) -> Result<(), Strin
         HolderResponseBody::HelloOk { version: 1, .. } => Ok(()),
         other => Err(format!("holder hello failed: {other:?}")),
     }
+}
+
+/// Sessions started before #461 run a holder that cannot read its history.
+const NO_HISTORY: &str = "this pane cannot show its history; restart the session to enable it";
+const HISTORY_MATCHES: u16 = 1000;
+
+/// Fetch what the pane shows: its history view when one is open, otherwise the live screen.
+/// An open history view moves up with new output, so the lines on screen stay put.
+fn refresh_screen(
+    h: &mut ActiveHolder,
+    sid: SessionId,
+    state: &mut ViewState,
+) -> Result<(), String> {
+    let Some(view) = state.history.as_mut().filter(|v| v.sid == sid) else {
+        state.screens.insert(sid, h.fetch_screen()?);
+        return Ok(());
+    };
+    let (mut screen, mut scroll, mut lines) = h.fetch_history(view.scroll)?;
+    // Hold the view still, even at the bottom: `G` is how to follow live output again.
+    if view.history_lines > 0 && lines > view.history_lines {
+        (screen, scroll, lines) = h.fetch_history(view.scroll + (lines - view.history_lines))?;
+    }
+    view.scroll = scroll;
+    view.history_lines = lines;
+    // Show the current match in reverse video.
+    let top = lines.saturating_sub(scroll);
+    if let Some(&line) = view.current.and_then(|i| view.matches.get(i))
+        && let Some(row) = line
+            .checked_sub(top)
+            .and_then(|r| screen.lines.get_mut(r as usize))
+    {
+        for run in &mut row.runs {
+            run.flags |= poimen_protocol::holder::SCREEN_FLAG_INVERSE;
+        }
+    }
+    state.screens.insert(sid, screen);
+    Ok(())
+}
+
+/// Open the history view on the focused pane unless it already is open there.
+fn open_history(
+    state: &mut ViewState,
+    holders: &BTreeMap<SessionId, ActiveHolder>,
+) -> Result<SessionId, String> {
+    let sid = state.panes.focused().ok_or("no focused pane")?;
+    if state.history.as_ref().is_some_and(|v| v.sid == sid) {
+        return Ok(sid);
+    }
+    if !holders.contains_key(&sid) {
+        return Err("the focused pane is not connected".to_string());
+    }
+    if state.screens.get(&sid).is_some_and(|s| s.alt_screen) {
+        return Err("a full-screen program (vim, less, htop) keeps no history here".to_string());
+    }
+    state.history = Some(HistoryView::new(sid));
+    Ok(sid)
 }
 
 fn holder_call(
@@ -1236,6 +1336,7 @@ pub fn run_tui(runtime_dir: &Path, poimen_exe: &Path, ascii_only: bool) -> Resul
         work: Default::default(),
         catalog_lines: Vec::new(),
         catalog_pending: None,
+        history: None,
         pattern_rows: Vec::new(),
     };
     refresh_roles_and_skills_rows(&mut state, &initial_cfg, cfg_root.as_deref());
@@ -1304,8 +1405,8 @@ pub fn run_tui(runtime_dir: &Path, poimen_exe: &Path, ascii_only: bool) -> Resul
                         {
                             let _ = h.resize_if_needed(rows, cols);
                         }
-                        if let Ok(screen) = h.fetch_screen() {
-                            state.screens.insert(id, screen);
+                        if let Err(e) = refresh_screen(&mut h, id, &mut state) {
+                            state.status_message = Some(e);
                         }
                         if let Some(s) = state.sessions.iter_mut().find(|s| s.id == id) {
                             s.memory_bytes = h.last_memory_bytes;
@@ -1322,6 +1423,19 @@ pub fn run_tui(runtime_dir: &Path, poimen_exe: &Path, ascii_only: bool) -> Resul
         }
 
         let focused = state.panes.focused();
+        if state
+            .history
+            .as_ref()
+            .is_some_and(|v| Some(v.sid) != focused)
+        {
+            if let Some(view) = state.history.take() {
+                dirty_panes.insert(view.sid);
+            }
+            if router.focus == FocusMode::History {
+                router.focus = FocusMode::Pty;
+            }
+            needs_draw = true;
+        }
         if last_history_focus != focused {
             last_history_focus = focused;
             if let Some(id) = focused
@@ -1410,13 +1524,14 @@ pub fn run_tui(runtime_dir: &Path, poimen_exe: &Path, ascii_only: bool) -> Resul
             let to_refresh: Vec<SessionId> = dirty_panes.iter().copied().collect();
             dirty_panes.clear();
             for sid in to_refresh {
-                if let Some(h) = holders.get_mut(&sid) {
-                    match h.fetch_screen() {
-                        Ok(screen) => {
-                            state.screens.insert(sid, screen);
-                        }
-                        Err(e) => state.status_message = Some(e),
+                if let Some(h) = holders.get_mut(&sid)
+                    && let Err(e) = refresh_screen(h, sid, &mut state)
+                {
+                    if state.history.as_ref().is_some_and(|v| v.sid == sid) {
+                        state.history = None;
+                        router.focus = FocusMode::Pty;
                     }
+                    state.status_message = Some(e);
                 }
             }
             needs_draw = true;
@@ -2661,6 +2776,23 @@ pub fn run_tui(runtime_dir: &Path, poimen_exe: &Path, ascii_only: bool) -> Resul
                                 })
                             }
                         }
+                        // The wheel over a shell pane reads its history (#461). Programs
+                        // that ask for the mouse, or own the full screen, still get it.
+                        MouseEventKind::ScrollUp | MouseEventKind::ScrollDown
+                            if state.panes.focused().is_some_and(|sid| {
+                                wheel_reads_history(&state, &last_layout, sid, col, row)
+                            }) =>
+                        {
+                            let up = mouse.kind == MouseEventKind::ScrollUp;
+                            if up || state.history.is_some() {
+                                if state.history.is_none() {
+                                    router.enter_history();
+                                }
+                                Some(Action::HistoryScroll(if up { 3 } else { -3 }))
+                            } else {
+                                None
+                            }
+                        }
                         other => state
                             .panes
                             .focused()
@@ -2717,6 +2849,10 @@ pub fn run_tui(runtime_dir: &Path, poimen_exe: &Path, ascii_only: bool) -> Resul
                         Ok(PaletteCommand::StopSession) => Action::StopSession,
                         Ok(PaletteCommand::Detach) => Action::QuitDetach,
                         Ok(PaletteCommand::Help) => Action::OpenHelpOverlay,
+                        Ok(PaletteCommand::Find(pattern)) => {
+                            router.enter_history();
+                            pattern.map_or(Action::EnterHistory, Action::HistorySearch)
+                        }
                         Ok(PaletteCommand::Resize(step)) => step
                             .map_or(Action::EqualizePanes, |(axis, grow)| {
                                 Action::ResizePane(axis, grow)
@@ -3583,6 +3719,84 @@ pub fn run_tui(runtime_dir: &Path, poimen_exe: &Path, ascii_only: bool) -> Resul
                             state.overlay = OverlayMode::Patterns;
                         }
                     }
+                    Action::EnterHistory
+                    | Action::HistoryScroll(_)
+                    | Action::HistoryEdge(_)
+                    | Action::HistorySearch(_)
+                    | Action::HistoryJump(_) => {
+                        state.status_message = None;
+                        match open_history(&mut state, &holders) {
+                            Err(e) => {
+                                router.focus = FocusMode::Pty;
+                                state.status_message = Some(e);
+                            }
+                            Ok(sid) => {
+                                router.focus = FocusMode::History;
+                                let view = state.history.as_mut().expect("opened above");
+                                view.query = None;
+                                match &resolved_action {
+                                    Action::HistoryScroll(n) => {
+                                        // The holder clamps it to the history it has.
+                                        view.scroll = view.scroll.saturating_add_signed(*n);
+                                    }
+                                    Action::HistoryEdge(top) => {
+                                        view.scroll = if *top { u32::MAX } else { 0 };
+                                    }
+                                    Action::HistoryJump(older) if !view.matches.is_empty() => {
+                                        let last = view.matches.len() - 1;
+                                        let i = match (view.current, older) {
+                                            (Some(i), true) => i.saturating_sub(1),
+                                            (Some(i), false) => (i + 1).min(last),
+                                            (None, _) => last,
+                                        };
+                                        view.scroll_to(i);
+                                    }
+                                    Action::HistorySearch(pattern) => {
+                                        view.pattern = pattern.clone();
+                                        let found = holders
+                                            .get_mut(&sid)
+                                            .ok_or_else(|| "pane disconnected".to_string())
+                                            .and_then(|h| h.find_history(pattern));
+                                        match found {
+                                            Ok((lines, history_lines)) => {
+                                                view.history_lines = history_lines;
+                                                view.matches = lines
+                                                    .into_iter()
+                                                    .filter_map(|l| {
+                                                        u32::try_from(l + history_lines as i32).ok()
+                                                    })
+                                                    .collect();
+                                                view.current = None;
+                                                // The newest match first, like a search upwards.
+                                                if !view.matches.is_empty() {
+                                                    view.scroll_to(view.matches.len() - 1);
+                                                }
+                                            }
+                                            Err(e) => {
+                                                view.matches.clear();
+                                                view.current = None;
+                                                state.status_message = Some(e);
+                                            }
+                                        }
+                                    }
+                                    _ => {}
+                                }
+                                dirty_panes.insert(sid);
+                            }
+                        }
+                    }
+                    Action::HistoryQuery(query) => {
+                        state.status_message = None;
+                        if let Some(view) = state.history.as_mut() {
+                            view.query = query;
+                        }
+                    }
+                    Action::ExitHistory => {
+                        state.status_message = None;
+                        if let Some(view) = state.history.take() {
+                            dirty_panes.insert(view.sid);
+                        }
+                    }
                     Action::ResizePane(axis, grow) => {
                         if !state.panes.resize_focused(axis, grow) {
                             state.status_message = Some(
@@ -3932,6 +4146,22 @@ fn reconcile_after_close(
         }
         sync_selected_to_focused(state);
     }
+}
+
+fn wheel_reads_history(
+    state: &ViewState,
+    layout: &LayoutMetrics,
+    sid: SessionId,
+    col: u16,
+    row: u16,
+) -> bool {
+    let inside = layout
+        .pane_inner_rect(sid)
+        .is_some_and(|r| r.contains(ratatui::layout::Position::new(col, row)));
+    let screen = state.screens.get(&sid);
+    inside
+        && (state.history.as_ref().is_some_and(|v| v.sid == sid)
+            || screen.is_some_and(|s| !s.mouse_reporting && !s.alt_screen))
 }
 
 fn forward_mouse_to_pane(

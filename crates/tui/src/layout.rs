@@ -226,10 +226,66 @@ pub struct ViewState {
     pub work: crate::work::Display,
     pub catalog_lines: Vec<String>,
     pub catalog_pending: Option<(Vec<String>, String)>,
+    /// The focused pane's history view (`Ctrl-b /`, #461), while it is open.
+    pub history: Option<HistoryView>,
+}
+
+/// Scrolled view of one pane's history, with the last search.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HistoryView {
+    pub sid: SessionId,
+    /// Lines up from the live screen; 0 is the live bottom.
+    pub scroll: u32,
+    pub history_lines: u32,
+    /// The search being typed after `/`.
+    pub query: Option<String>,
+    pub pattern: String,
+    /// Matches counted from the oldest retained line, so they survive new output.
+    // ponytail: shifts by a few lines once the history is full and trims; recount on `n` if that matters.
+    pub matches: Vec<u32>,
+    pub current: Option<usize>,
+}
+
+impl HistoryView {
+    pub fn new(sid: SessionId) -> Self {
+        Self {
+            sid,
+            scroll: 0,
+            history_lines: 0,
+            query: None,
+            pattern: String::new(),
+            matches: Vec::new(),
+            current: None,
+        }
+    }
+
+    /// Scroll that puts the match at the top of the pane.
+    pub fn scroll_to(&mut self, index: usize) {
+        if let Some(&line) = self.matches.get(index) {
+            self.current = Some(index);
+            self.scroll = self.history_lines.saturating_sub(line);
+        }
+    }
+
+    /// One-line summary for the footer.
+    pub fn summary(&self) -> String {
+        let place = if self.scroll == 0 {
+            "bottom".to_string()
+        } else {
+            format!("-{}/{}", self.scroll, self.history_lines)
+        };
+        let found = match (self.pattern.is_empty(), self.current) {
+            (true, _) => String::new(),
+            (false, Some(i)) => format!(" | /{} {}/{}", self.pattern, i + 1, self.matches.len()),
+            (false, None) => format!(" | /{} no matches", self.pattern),
+        };
+        format!(" HIST {place}{found} | PgUp/PgDn j/k g/G | / search n/N | Esc exit")
+    }
 }
 
 const HELP_ROWS: &[&str] = &[
     "PTY Escape Hatch (10 §3.5) & Read-Only Lock (06.8/06.10):",
+    "  Ctrl-b / or PgUp     Pane history: PgUp/PgDn j/k g/G, / search, n older N newer, Esc",
     "  Ctrl-b < > + - =     Narrower, wider, taller, shorter, equal panes (or drag a border)",
     "  Ctrl-\\               Exit PTY to NAV (keeps Esc & Ctrl-C for vim/k9s)",
     "  :send-sigquit        Send literal Ctrl-\\ (0x1c) to focused PTY",
@@ -690,6 +746,7 @@ fn render_top_bar(
         (FocusMode::Nav, _) => "NAV".to_string(),
         (FocusMode::Command, _) => "CMD".to_string(),
         (FocusMode::Filter, _) => "FILTER".to_string(),
+        (FocusMode::History, _) => "HIST".to_string(),
     };
     let ascii = state.effective_ascii();
     let bar_style = if ascii {
@@ -701,7 +758,10 @@ fn render_top_bar(
         Style::default().add_modifier(Modifier::BOLD | Modifier::REVERSED)
     } else if state.prefix_armed
         || !state.leader_seq.is_empty()
-        || matches!(state.focus, FocusMode::Command | FocusMode::Filter)
+        || matches!(
+            state.focus,
+            FocusMode::Command | FocusMode::Filter | FocusMode::History
+        )
     {
         Style::default()
             .bg(palette.accent_prefix)
@@ -1597,7 +1657,7 @@ fn render_terminal_pane(
 ) -> Rect {
     let ascii = state.effective_ascii();
     let border_set = active_border_set(state);
-    let focused = is_focused_pane && state.focus == FocusMode::Pty;
+    let focused = is_focused_pane && matches!(state.focus, FocusMode::Pty | FocusMode::History);
     let border_style = if ascii {
         Style::default()
     } else if focused && state.prefix_armed {
@@ -1744,6 +1804,29 @@ fn render_footer(
                 .saturating_add(2 + state.filter_input.chars().count() as u16)
                 .min(area.x.saturating_add(area.width.saturating_sub(1)));
             frame.set_cursor_position(Position::new(cx, area.y));
+        }
+        return;
+    }
+
+    if state.focus == FocusMode::History
+        && let Some(view) = &state.history
+    {
+        if let Some(query) = &view.query {
+            let prompt = format!(" /{query}  (Enter search | Esc cancel; capitals match case)");
+            frame.render_widget(Paragraph::new(prompt).style(style), area);
+            if area.width > 2 && area.height > 0 {
+                let cx = area
+                    .x
+                    .saturating_add(2 + Span::raw(query.as_str()).width() as u16)
+                    .min(area.x.saturating_add(area.width.saturating_sub(1)));
+                frame.set_cursor_position(Position::new(cx, area.y));
+            }
+        } else {
+            let text = state
+                .status_message
+                .clone()
+                .unwrap_or_else(|| view.summary());
+            frame.render_widget(Paragraph::new(text).style(style), area);
         }
         return;
     }
@@ -2879,5 +2962,30 @@ mod remote_intervention_tests {
         assert!(cancel.contains("WRITE"), "{cancel:?}");
         assert!(cancel.contains("CANCEL_PENDING"), "{cancel:?}");
         assert!(cancel.contains("Ctrl-\\ leaves"), "{cancel:?}");
+    }
+}
+
+#[cfg(test)]
+mod history_view_tests {
+    use super::*;
+
+    #[test]
+    fn matches_scroll_to_the_top_of_the_pane_and_summarise() {
+        let mut view = HistoryView::new(SessionId::new(1));
+        view.history_lines = 100;
+        assert!(view.summary().starts_with(" HIST bottom |"));
+        view.pattern = "err".into();
+        view.matches = vec![10, 100, 105];
+        view.scroll_to(0);
+        assert_eq!((view.scroll, view.current), (90, Some(0)));
+        assert!(view.summary().contains("-90/100 | /err 1/3"));
+        // A match on the live screen, below the history, needs no scroll.
+        view.scroll_to(2);
+        assert_eq!(view.scroll, 0);
+        view.scroll_to(9);
+        assert_eq!(view.current, Some(2));
+        view.matches.clear();
+        view.current = None;
+        assert!(view.summary().contains("/err no matches"));
     }
 }

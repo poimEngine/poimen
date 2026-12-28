@@ -125,6 +125,16 @@ pub enum HolderRequestBody {
     Snapshot,
     /// Current rendered VT screen snapshot (cells/runs, colors, cursor, alt-screen, seq).
     Screen,
+    /// The screen `scroll` lines up into the history. Answered with `history`.
+    ScreenAt {
+        scroll: u32,
+    },
+    /// History and screen lines matching a regex (no capitals: case ignored), oldest
+    /// first, at most `max`. Answered with `history_matches`.
+    FindHistory {
+        pattern: String,
+        max: u16,
+    },
     /// Replay output from byte offset `from` (when still held), then push new output on this connection.
     Subscribe {
         from: Option<u64>,
@@ -188,6 +198,17 @@ pub enum HolderResponseBody {
     /// Current rendered VT screen owned by the holder.
     Screen {
         screen: ScreenSnapshot,
+    },
+    /// The screen at `scroll` (already clamped) of `history_lines` lines of history.
+    History {
+        screen: ScreenSnapshot,
+        scroll: u32,
+        history_lines: u32,
+    },
+    /// Matching lines: 0 is the top screen row, negative lines are history.
+    HistoryMatches {
+        lines: Vec<i32>,
+        history_lines: u32,
     },
     Output {
         offset: u64,

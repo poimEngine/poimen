@@ -177,3 +177,40 @@ fn saved_history_survives_a_width_change() {
         "history saved at 24 columns was lost after resizing to 40: {restored:?}"
     );
 }
+
+fn numbered(lines: usize) -> Screen {
+    let mut screen = Screen::new(3, 20, 100);
+    for i in 0..lines {
+        screen.feed(format!("line {i}\r\n").as_bytes());
+    }
+    screen
+}
+
+#[test]
+fn snapshot_at_scrolls_into_history_and_clamps() {
+    // Ten lines plus the trailing newline: rows 0..2 show "line 8", "line 9", "".
+    let screen = numbered(10);
+    assert_eq!(screen.scrollback_lines(), 8);
+    assert_eq!(
+        screen.snapshot_at(0).plain_lines(),
+        screen.snapshot().plain_lines()
+    );
+    let up = screen.snapshot_at(2);
+    assert_eq!(up.plain_lines(), ["line 6", "line 7", "line 8"]);
+    assert!(!up.cursor_visible);
+    assert_eq!(
+        screen.snapshot_at(999).plain_lines(),
+        ["line 0", "line 1", "line 2"]
+    );
+}
+
+#[test]
+fn find_returns_history_lines_oldest_first() {
+    let screen = numbered(10);
+    // "line 1" is history line -7; the visible "line 8" is row 0.
+    assert_eq!(screen.find("line [18]", 10).unwrap(), [-7, 0]);
+    assert_eq!(screen.find("LINE", 10).unwrap(), Vec::<i32>::new());
+    assert_eq!(screen.find("line", 3).unwrap().len(), 3);
+    assert_eq!(screen.find("nothing", 10).unwrap(), Vec::<i32>::new());
+    assert!(screen.find("(", 10).is_err());
+}

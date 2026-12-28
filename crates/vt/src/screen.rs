@@ -6,8 +6,9 @@ pub use history::PreparedHistory;
 use alacritty_terminal::Term;
 use alacritty_terminal::event::VoidListener;
 use alacritty_terminal::grid::Dimensions;
-use alacritty_terminal::index::{Column, Line};
+use alacritty_terminal::index::{Column, Line, Point};
 use alacritty_terminal::term::cell::Flags;
+use alacritty_terminal::term::search::RegexSearch;
 use alacritty_terminal::term::{Config as TermConfig, TermMode};
 use alacritty_terminal::vte::ansi::{Color as VteColor, NamedColor, Processor, StdSyncHandler};
 
@@ -213,12 +214,19 @@ impl Screen {
 
     /// Extract the current visible screen as styled runs plus cursor and mode metadata.
     pub fn snapshot(&self) -> Snapshot {
+        self.snapshot_at(0)
+    }
+
+    /// Like [`Screen::snapshot`], but `scroll` lines up into the history (clamped to it).
+    /// The cursor is hidden whenever the view is scrolled.
+    pub fn snapshot_at(&self, scroll: usize) -> Snapshot {
         let grid = self.term.grid();
         let mode = *self.term.mode();
+        let scroll = scroll.min(grid.history_size());
         let mut lines = Vec::with_capacity(self.rows as usize);
 
         for row_idx in 0..self.rows {
-            let line = Line(row_idx as i32);
+            let line = Line(row_idx as i32 - scroll as i32);
             let mut runs: Vec<Run> = Vec::new();
             for col_idx in 0..self.cols {
                 let cell = &grid[line][Column(col_idx as usize)];
@@ -262,13 +270,37 @@ impl Screen {
             cols: self.cols,
             cursor_row,
             cursor_col,
-            cursor_visible: mode.contains(TermMode::SHOW_CURSOR),
+            cursor_visible: scroll == 0 && mode.contains(TermMode::SHOW_CURSOR),
             alt_screen: mode.contains(TermMode::ALT_SCREEN),
             mouse_reporting: mode.intersects(TermMode::MOUSE_MODE),
             mouse_sgr: mode.contains(TermMode::SGR_MOUSE),
             scrollback_lines: grid.history_size(),
             lines,
         }
+    }
+}
+
+impl Screen {
+    /// Lines (0 = top visible row, negative = history) holding a match for `pattern`,
+    /// oldest first, at most `max` of them. A pattern without capitals ignores case.
+    pub fn find(&self, pattern: &str, max: usize) -> Result<Vec<i32>, String> {
+        let mut regex = RegexSearch::new(pattern).map_err(|e| e.to_string())?;
+        let grid = self.term.grid();
+        let last = Point::new(Line(self.rows as i32 - 1), Column(self.cols as usize - 1));
+        let mut start = Point::new(Line(-(grid.history_size() as i32)), Column(0));
+        let mut out = Vec::new();
+        while out.len() < max && start.line <= last.line {
+            let Some(m) = self.term.regex_search_right(&mut regex, start, last) else {
+                break;
+            };
+            // regex_search_right wraps to the top when nothing is left below.
+            if m.start().line < start.line {
+                break;
+            }
+            out.push(m.start().line.0);
+            start = Point::new(m.end().line + 1, Column(0));
+        }
+        Ok(out)
     }
 }
 
