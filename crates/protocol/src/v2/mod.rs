@@ -80,6 +80,7 @@ pub const CAPABILITIES: &[&str] = &[
     "thread_answer",
     "thread_access",
     "thread_set_mode",
+    "thread_handoff",
     "thread_usage",
     "thread_fork",
     "thread_checkpoints",
@@ -578,6 +579,13 @@ pub enum Operation {
         #[serde(default)]
         wait_ms: u32,
     },
+    /// Review the context for a new ACP profile or send only the edited text.
+    ThreadHandoff {
+        thread: Uuid,
+        vendor: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        submit: Option<threads::HandoffSubmit>,
+    },
     /// Tokens, context window and cost of each turn, as the provider reported
     /// them, and their totals by vendor, account and model.
     ThreadUsage {
@@ -652,6 +660,7 @@ impl Operation {
             Self::ThreadSteer { .. } => "thread_steer",
             Self::ThreadRequests { .. } => "thread_requests",
             Self::ThreadAnswer { .. } => "thread_answer",
+            Self::ThreadHandoff { .. } => "thread_handoff",
             Self::ThreadUsage { .. } => "thread_usage",
             Self::ThreadFork { .. } => "thread_fork",
             Self::ThreadCheckpoints { .. } => "thread_checkpoints",
@@ -787,6 +796,9 @@ pub enum Reply {
     },
     ThreadQueue {
         queue: ThreadQueue,
+    },
+    ThreadHandoff {
+        handoff: threads::HandoffPlan,
     },
     ThreadUsage {
         usage: ThreadUsage,
