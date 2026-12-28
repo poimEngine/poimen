@@ -1,7 +1,7 @@
 name: CI
 
 # Pull requests and staging merges use read-only credentials.
-# They restore the Rust caches that ci-cache.yml saves from main, and never save their own.
+# They restore the Rust caches that ci-cache.yml saves from staging, and never save their own.
 on:
   push:
     branches: [staging]
