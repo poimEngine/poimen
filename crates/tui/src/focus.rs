@@ -40,7 +40,10 @@ pub enum Action {
     CloseSelected,
     CloseTab,
     CloseWorkspace,
-    ApplyRename { target: String, name: String },
+    ApplyRename {
+        target: String,
+        name: String,
+    },
     ToggleSidebar,
     NewSession,
     NewWorkspace,
@@ -65,6 +68,9 @@ pub enum Action {
     StopPane(poimen_domain::session::SessionId),
     SplitVertical,
     SplitHorizontal,
+    /// Grow (`true`) or shrink the focused pane along the split axis (#462).
+    ResizePane(crate::split::SplitAxis, bool),
+    EqualizePanes,
     NextPane,
     ToggleZoom,
     ReloadConfig,
@@ -257,6 +263,13 @@ impl InputRouter {
                 KeyCode::Char(']' | 'L') => Action::NextTab,
                 KeyCode::Char('[' | 'H') => Action::PrevTab,
                 KeyCode::Char('!') => Action::JumpNextAttention,
+                KeyCode::Char('>') => Action::ResizePane(crate::split::SplitAxis::Vertical, true),
+                KeyCode::Char('<') => Action::ResizePane(crate::split::SplitAxis::Vertical, false),
+                KeyCode::Char('+') => Action::ResizePane(crate::split::SplitAxis::Horizontal, true),
+                KeyCode::Char('-') => {
+                    Action::ResizePane(crate::split::SplitAxis::Horizontal, false)
+                }
+                KeyCode::Char('=') => Action::EqualizePanes,
                 KeyCode::Char('l') => Action::ToggleReadOnly,
                 KeyCode::Char(d @ '1'..='9') => Action::SelectTabIndex((d as u8 - b'1') as usize),
                 KeyCode::Char('q') => Action::QuitDetach,
@@ -742,5 +755,24 @@ mod tests {
             }
         );
         assert_eq!(router.focus, FocusMode::Nav);
+    }
+
+    #[test]
+    fn prefix_resize_keys_map_to_pane_actions() {
+        use crate::split::SplitAxis::{Horizontal, Vertical};
+        let mut router = InputRouter::default();
+        let ctrl_b = KeyEvent::new(KeyCode::Char('b'), KeyModifiers::CONTROL);
+        for (c, want) in [
+            ('>', Action::ResizePane(Vertical, true)),
+            ('<', Action::ResizePane(Vertical, false)),
+            ('+', Action::ResizePane(Horizontal, true)),
+            ('-', Action::ResizePane(Horizontal, false)),
+            ('=', Action::EqualizePanes),
+        ] {
+            router.handle_key(ctrl_b);
+            let got = router.handle_key(KeyEvent::new(KeyCode::Char(c), KeyModifiers::SHIFT));
+            assert_eq!(got, want, "{c}");
+            assert_eq!(router.focus, FocusMode::Pty);
+        }
     }
 }

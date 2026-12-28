@@ -1269,6 +1269,7 @@ pub fn run_tui(runtime_dir: &Path, poimen_exe: &Path, ascii_only: bool) -> Resul
     let mut last_refresh = Instant::now() - Duration::from_secs(1);
     let mut last_meta_refresh = Instant::now();
     let mut last_history_focus = None;
+    let mut pane_drag: Option<Vec<bool>> = None;
 
     loop {
         // Reconcile connected holders with the set of sessions visible in the active tab's pane layout.
@@ -2225,6 +2226,25 @@ pub fn run_tui(runtime_dir: &Path, poimen_exe: &Path, ascii_only: bool) -> Resul
                             continue;
                         }
                     }
+                    // Dragging a separator between panes resizes them (#462). The press
+                    // still does what a click there does.
+                    if state.overlay == OverlayMode::None {
+                        match mouse.kind {
+                            MouseEventKind::Down(MouseButton::Left) => {
+                                pane_drag = state.panes.border_at(last_layout.pane_area, col, row);
+                            }
+                            MouseEventKind::Drag(MouseButton::Left) if pane_drag.is_some() => {
+                                let path = pane_drag.as_deref().unwrap_or_default();
+                                state
+                                    .panes
+                                    .drag_border(path, last_layout.pane_area, col, row);
+                                needs_draw = true;
+                                continue;
+                            }
+                            MouseEventKind::Up(MouseButton::Left) => pane_drag = None,
+                            _ => {}
+                        }
+                    }
                     match mouse.kind {
                         MouseEventKind::Down(MouseButton::Left) => {
                             router.prefix_armed = false;
@@ -2715,6 +2735,10 @@ pub fn run_tui(runtime_dir: &Path, poimen_exe: &Path, ascii_only: bool) -> Resul
                         Ok(PaletteCommand::StopSession) => Action::StopSession,
                         Ok(PaletteCommand::Detach) => Action::QuitDetach,
                         Ok(PaletteCommand::Help) => Action::OpenHelpOverlay,
+                        Ok(PaletteCommand::Resize(step)) => step
+                            .map_or(Action::EqualizePanes, |(axis, grow)| {
+                                Action::ResizePane(axis, grow)
+                            }),
                         Ok(PaletteCommand::OpenRolesOverlay) => Action::OpenRolesOverlay,
                         Ok(PaletteCommand::OpenSkillsOverlay) => Action::OpenSkillsOverlay,
                         Ok(PaletteCommand::OpenChangesOverlay) => Action::OpenChangesOverlay,
@@ -3582,6 +3606,14 @@ pub fn run_tui(runtime_dir: &Path, poimen_exe: &Path, ascii_only: bool) -> Resul
                             state.overlay = OverlayMode::Patterns;
                         }
                     }
+                    Action::ResizePane(axis, grow) => {
+                        if !state.panes.resize_focused(axis, grow) {
+                            state.status_message = Some(
+                                "no split on that side of this pane (Ctrl-b v / s splits)".into(),
+                            );
+                        }
+                    }
+                    Action::EqualizePanes => state.panes.equalize(),
                     Action::OpenHelpOverlay => {
                         state.overlay_selected = 0;
                         state.overlay = if state.overlay == OverlayMode::Help {

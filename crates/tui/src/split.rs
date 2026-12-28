@@ -17,9 +17,33 @@ pub enum SplitNode {
     Leaf(SessionId),
     Split {
         axis: SplitAxis,
+        /// Share of the area given to `first`, in percent (`MIN_RATIO..=MAX_RATIO`).
+        ratio: u16,
         first: Box<SplitNode>,
         second: Box<SplitNode>,
     },
+}
+
+/// Smallest share a pane keeps, so it stays readable at 80x24.
+// ponytail: a percentage, not cells; switch to a cell minimum if very large terminals need it.
+pub const MIN_RATIO: u16 = 20;
+pub const MAX_RATIO: u16 = 80;
+/// How far one keyboard step moves a separator.
+pub const RATIO_STEP: u16 = 5;
+
+fn chunks(axis: SplitAxis, ratio: u16, area: Rect) -> [Rect; 2] {
+    let dir = match axis {
+        SplitAxis::Vertical => Direction::Horizontal,
+        SplitAxis::Horizontal => Direction::Vertical,
+    };
+    let parts = Layout::default()
+        .direction(dir)
+        .constraints([
+            Constraint::Percentage(ratio),
+            Constraint::Percentage(100 - ratio),
+        ])
+        .split(area);
+    [parts[0], parts[1]]
 }
 
 impl SplitNode {
@@ -48,6 +72,7 @@ impl SplitNode {
                 let old = *id;
                 *self = SplitNode::Split {
                     axis,
+                    ratio: 50,
                     first: Box::new(SplitNode::Leaf(old)),
                     second: Box::new(SplitNode::Leaf(new_session)),
                 };
@@ -80,6 +105,7 @@ impl SplitNode {
             SplitNode::Leaf(id) => (Some(SplitNode::Leaf(id)), false),
             SplitNode::Split {
                 axis,
+                ratio,
                 first,
                 second,
             } => {
@@ -89,6 +115,7 @@ impl SplitNode {
                         Some(f) => (
                             Some(SplitNode::Split {
                                 axis,
+                                ratio,
                                 first: Box::new(f),
                                 second,
                             }),
@@ -104,6 +131,7 @@ impl SplitNode {
                         Some(s) => (
                             Some(SplitNode::Split {
                                 axis,
+                                ratio,
                                 first: Box::new(first_node),
                                 second: Box::new(s),
                             }),
@@ -115,6 +143,7 @@ impl SplitNode {
                 (
                     Some(SplitNode::Split {
                         axis,
+                        ratio,
                         first: Box::new(first_res.expect("first untouched")),
                         second: Box::new(second_res.expect("second untouched")),
                     }),
@@ -129,19 +158,119 @@ impl SplitNode {
             SplitNode::Leaf(id) => out.push((*id, area)),
             SplitNode::Split {
                 axis,
+                ratio,
                 first,
                 second,
             } => {
-                let dir = match axis {
-                    SplitAxis::Vertical => Direction::Horizontal,
-                    SplitAxis::Horizontal => Direction::Vertical,
+                let [a, b] = chunks(*axis, *ratio, area);
+                first.layout_rects(a, out);
+                second.layout_rects(b, out);
+            }
+        }
+    }
+
+    /// Move the separator of the nearest split along `axis` above `target`, so that
+    /// `target` grows or shrinks. `None`: target not here. `Some(false)`: no such split yet.
+    fn resize(&mut self, target: SessionId, axis: SplitAxis, grow: bool) -> Option<bool> {
+        match self {
+            SplitNode::Leaf(id) => (*id == target).then_some(false),
+            SplitNode::Split {
+                axis: own,
+                ratio,
+                first,
+                second,
+            } => {
+                let (done, in_first) = match first.resize(target, axis, grow) {
+                    Some(done) => (done, true),
+                    None => (second.resize(target, axis, grow)?, false),
                 };
-                let chunks = Layout::default()
-                    .direction(dir)
-                    .constraints([Constraint::Percentage(50), Constraint::Percentage(50)])
-                    .split(area);
-                first.layout_rects(chunks[0], out);
-                second.layout_rects(chunks[1], out);
+                if done || *own != axis {
+                    return Some(done);
+                }
+                *ratio = if grow == in_first {
+                    ratio.saturating_add(RATIO_STEP)
+                } else {
+                    ratio.saturating_sub(RATIO_STEP)
+                }
+                .clamp(MIN_RATIO, MAX_RATIO);
+                Some(true)
+            }
+        }
+    }
+
+    fn equalize(&mut self) {
+        if let SplitNode::Split {
+            ratio,
+            first,
+            second,
+            ..
+        } = self
+        {
+            *ratio = 50;
+            first.equalize();
+            second.equalize();
+        }
+    }
+
+    /// Path (`false` = first, `true` = second) to the split whose separator is at `col,row`.
+    fn border_at(&self, area: Rect, col: u16, row: u16, path: &mut Vec<bool>) -> bool {
+        let SplitNode::Split {
+            axis,
+            ratio,
+            first,
+            second,
+        } = self
+        else {
+            return false;
+        };
+        let [a, b] = chunks(*axis, *ratio, area);
+        let inside = |r: Rect| r.contains(ratatui::layout::Position::new(col, row));
+        if !inside(area) {
+            return false;
+        }
+        // Each pane draws its own frame: the separator is the two touching border lines.
+        let on_border = match axis {
+            SplitAxis::Vertical => col + 1 == a.right() || col == b.x,
+            SplitAxis::Horizontal => row + 1 == a.bottom() || row == b.y,
+        };
+        if on_border {
+            return true;
+        }
+        let (child, rect, side) = if inside(a) {
+            (first, a, false)
+        } else {
+            (second, b, true)
+        };
+        path.push(side);
+        if child.border_at(rect, col, row, path) {
+            return true;
+        }
+        path.pop();
+        false
+    }
+
+    /// Put the separator of the split at `path` under `col,row`.
+    fn drag_border(&mut self, path: &[bool], area: Rect, col: u16, row: u16) {
+        let SplitNode::Split {
+            axis,
+            ratio,
+            first,
+            second,
+        } = self
+        else {
+            return;
+        };
+        let [a, b] = chunks(*axis, *ratio, area);
+        match path.split_first() {
+            Some((false, rest)) => first.drag_border(rest, a, col, row),
+            Some((true, rest)) => second.drag_border(rest, b, col, row),
+            None => {
+                let (pos, start, len) = match axis {
+                    SplitAxis::Vertical => (col, area.x, area.width),
+                    SplitAxis::Horizontal => (row, area.y, area.height),
+                };
+                let share = u32::from(pos.saturating_sub(start) + 1) * 100 / u32::from(len.max(1));
+                *ratio = (share as u16).clamp(MIN_RATIO, MAX_RATIO);
             }
         }
     }
@@ -274,6 +403,38 @@ impl PaneLayout {
             self.focused = leaves.first().copied();
         }
         self.focused
+    }
+
+    /// Grow or shrink the focused pane along `axis`. False when no split on that axis holds it.
+    pub fn resize_focused(&mut self, axis: SplitAxis, grow: bool) -> bool {
+        match (self.focused, self.root.as_mut()) {
+            (Some(target), Some(root)) => root.resize(target, axis, grow) == Some(true),
+            _ => false,
+        }
+    }
+
+    /// Give every split half and half again.
+    pub fn equalize(&mut self) {
+        if let Some(root) = self.root.as_mut() {
+            root.equalize();
+        }
+    }
+
+    /// The separator under `col,row` inside `area`, as a path for [`PaneLayout::drag_border`].
+    pub fn border_at(&self, area: Rect, col: u16, row: u16) -> Option<Vec<bool>> {
+        let mut path = Vec::new();
+        (!self.is_zoomed()
+            && self
+                .root
+                .as_ref()
+                .is_some_and(|r| r.border_at(area, col, row, &mut path)))
+        .then_some(path)
+    }
+
+    pub fn drag_border(&mut self, path: &[bool], area: Rect, col: u16, row: u16) {
+        if let Some(root) = self.root.as_mut() {
+            root.drag_border(path, area, col, row);
+        }
     }
 
     /// Compute the exact screen `Rect` for each currently visible pane inside `area`.
