@@ -129,7 +129,7 @@ fn map_read(err: watch::Error) -> &'static str {
 fn now() -> Outcome<u64> {
     monotonic_ms().map_err(|_| "internal")
 }
-fn check(deadline: u64) -> Outcome<()> {
+pub(super) fn check(deadline: u64) -> Outcome<()> {
     let left = deadline.saturating_sub(now()?);
     if left == 0 {
         return Err("deadline_expired");
@@ -1169,6 +1169,11 @@ impl Session<'_> {
                 self.thread_set_mode(deadline, thread, mode)
             }
             Operation::ThreadGet { thread } => self.thread_get(thread),
+            Operation::ThreadHandoff {
+                thread,
+                vendor,
+                submit,
+            } => self.thread_handoff(deadline, thread, &vendor, submit),
             Operation::ThreadUsage { thread } => self.thread_usage(thread),
             Operation::ThreadCheckpoints { thread } => self.thread_checkpoints(thread),
             Operation::ThreadRestore {

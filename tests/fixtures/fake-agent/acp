@@ -109,6 +109,10 @@ def approve():
 def turn():
     """Return the stop reason, or None after answering with an error."""
     global mode
+    if scenario in ("profile_a", "profile_b"):
+        account = {"active": True, "label": "account-" + scenario}
+        send(method="auth/status_update", params={"accounts": [account]})
+        update("usage_update", used=4, size=100, _meta={"_claude/model": "model-" + scenario})
     if scenario == "exit_in_turn":
         say("half an ans")
         sys.exit(0)

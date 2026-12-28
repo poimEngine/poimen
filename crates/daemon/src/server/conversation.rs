@@ -315,6 +315,9 @@ pub(super) fn check_text(text: &str) -> Result<(), &'static str> {
     }
 }
 
+mod handoff;
+pub(super) use handoff::handoff;
+
 /// Accept a message once. How its turn goes is in the events of the thread.
 pub(super) fn send(
     shared: &Arc<Shared>,
@@ -323,6 +326,7 @@ pub(super) fn send(
     text: &str,
     vendor: Option<&str>,
     files: Option<(&poimen_domain::access::ActorId, &[Uuid])>,
+    scheduled: Option<&poimen_protocol::v2::threads::ThreadLimit>,
 ) -> Result<SentMessage, &'static str> {
     check_text(text)?;
     let owner = owner(shared);
@@ -335,14 +339,19 @@ pub(super) fn send(
         }
         store.thread(thread).map_err(|e| e.code())?
     };
+    let live = lock(&shared.conversations);
+    // A handoff can finish after we read the first record or after the
+    // scheduler read a due continuation. Never route either to another profile.
+    let previous = record.vendor;
+    let record = lock(&shared.store).thread(thread).map_err(|e| e.code())?;
+    if record.vendor != previous || scheduled.is_some_and(|s| record.limit.as_ref() != Some(s)) {
+        return Err("conflict");
+    }
     let chosen = record.vendor.as_deref();
     let name = vendor.or(chosen).ok_or("vendor_required")?;
     if chosen.is_some_and(|old| old != name) {
         return Err("conflict");
     }
-    let live = lock(&shared.conversations);
-    // Read with that lock: a change of mode that was answered applies here.
-    let record = lock(&shared.store).thread(thread).map_err(|e| e.code())?;
     let agent = agent(shared, &record, name)?;
     let free = free(shared, &live, thread)?;
     if free {
@@ -358,6 +367,7 @@ pub(super) fn send(
             free,
             shared.threads_quota,
             files,
+            None,
         )
         .map_err(|e| e.code())?;
     if started {
@@ -1026,7 +1036,7 @@ pub(super) fn start_continuations(weak: Weak<Shared>) -> io::Result<()> {
                         limit.turn,
                         limit.resets_at_ms.unwrap_or(limit.seen_at_ms),
                     );
-                    match send(&shared, thread, id, &message, None, None) {
+                    match send(&shared, thread, id, &message, None, None, Some(&limit)) {
                         Ok(_) => {
                             let _ = lock(&shared.store).continued_after_limit(thread, limit.turn);
                         }

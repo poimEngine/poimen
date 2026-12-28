@@ -20,6 +20,7 @@ const USAGE: &str = "usage: poimen thread create W [--cwd DIR] [--title TEXT] [-
   mode THREAD [deny|ask|edit|full] [--vendor V]
   fork THREAD [--turn UID] [--title TEXT] [--worktree] [--request-id UUIDv7]
   continue THREAD [-- TEXT]   go on once when its usage limit ends
+  handoff THREAD --vendor PROFILE [--confirm TOKEN [--request-id UUIDv7] [-- TEXT...]]
   send THREAD [--vendor V] [--request-id UUIDv7] [--attach FILE]... [-- TEXT...]
   steer THREAD [--turn UID] [--request-id UUIDv7] [-- TEXT...] | stop THREAD [--turn UID]
   read THREAD [--after N] [--wait-ms N] | follow THREAD [--after N]
@@ -226,6 +227,7 @@ fn operation(runtime: &Path, command: &str, args: &[String]) -> Result<Operation
         "show" | "close" | "rename" | "usage" | "checkpoints" | "diff" => (&[], &[]),
         "restore" => (&["--path", "--confirm"], &[]),
         "delete" => (&[], &["--yes"]),
+        "handoff" => (&["--vendor", "--confirm", "--request-id"], &[]),
         "send" => (&["--vendor", "--request-id", "--attach"], &[]),
         "mode" => (&["--vendor"], &[]),
         "fork" => (&["--turn", "--title", "--request-id"], &["--worktree"]),
@@ -238,12 +240,28 @@ fn operation(runtime: &Path, command: &str, args: &[String]) -> Result<Operation
         _ => return Err(usage()),
     };
     let args = Args::new(args, known, switches)?;
-    if args.text.is_some() && !matches!(command, "send" | "steer" | "continue") {
+    if args.text.is_some() && !matches!(command, "send" | "steer" | "continue" | "handoff") {
         return Err(usage());
     }
     let after = || Ok::<_, CliError>(args.parse("--after")?.unwrap_or(0));
     let wait_ms = || Ok::<_, CliError>(args.parse("--wait-ms")?.unwrap_or(0));
     Ok(match (command, &args.rest[..]) {
+        ("handoff", [thread]) => {
+            let submit = match args.get("--confirm") {
+                Some(token) => Some(HandoffSubmit {
+                    request_id: args.request()?,
+                    confirm: token.to_owned(),
+                    text: args.text()?,
+                }),
+                None if args.text.is_none() && args.get("--request-id").is_none() => None,
+                None => return Err(usage()),
+            };
+            Operation::ThreadHandoff {
+                thread: number(thread)?,
+                vendor: args.get("--vendor").ok_or_else(usage)?.to_owned(),
+                submit,
+            }
+        }
         ("create", [workspace]) => {
             let cwd = args.get("--cwd").unwrap_or(".");
             let cwd = Path::new(cwd).canonicalize().map_err(failed)?;
