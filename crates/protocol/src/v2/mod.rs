@@ -16,8 +16,9 @@ pub use poimen_domain::{
 use pulls::{PullDraft, PullPublication, RepoLink};
 use serde::{Deserialize, Serialize};
 use threads::{
-    PermissionMode, RequestAnswer, RequestDecision, SentMessage, ThreadAccess, ThreadEvents,
-    ThreadInfo, ThreadPage, ThreadQueue, ThreadRequest, ThreadRequests, ThreadUsage,
+    PermissionMode, RequestAnswer, RequestDecision, SentMessage, ThreadAccess, ThreadCheckpoints,
+    ThreadEvents, ThreadInfo, ThreadPage, ThreadQueue, ThreadRequest, ThreadRequests, ThreadUsage,
+    TurnDiff,
 };
 pub use uuid::Uuid;
 
@@ -78,6 +79,8 @@ pub const CAPABILITIES: &[&str] = &[
     "thread_set_mode",
     "thread_usage",
     "thread_fork",
+    "thread_checkpoints",
+    "thread_diff",
     "thread_continue",
     "artifact_manifest",
     "artifact_chunk",
@@ -406,6 +409,17 @@ pub enum Operation {
         #[serde(default)]
         worktree: bool,
     },
+    /// The checkpoints of the turns of a thread (P64): saved, failed, skipped
+    /// or none (not in Git).
+    ThreadCheckpoints {
+        thread: Uuid,
+    },
+    /// What changed in the folder of the thread during `turn`, between its two
+    /// checkpoints. It does not say who changed it.
+    ThreadDiff {
+        thread: Uuid,
+        turn: Uuid,
+    },
     /// Allow the thread to go on once, with `text`, when its usage limit ends
     /// (P69). Only a limit whose end the provider said, and that has not come.
     /// Sending, interrupting or closing the thread cancels it.
@@ -601,6 +615,8 @@ impl Operation {
             Self::ThreadAnswer { .. } => "thread_answer",
             Self::ThreadUsage { .. } => "thread_usage",
             Self::ThreadFork { .. } => "thread_fork",
+            Self::ThreadCheckpoints { .. } => "thread_checkpoints",
+            Self::ThreadDiff { .. } => "thread_diff",
             Self::ThreadContinue { .. } => "thread_continue",
             Self::ThreadAccess { .. } => "thread_access",
             Self::ThreadSetMode { .. } => "thread_set_mode",
@@ -730,6 +746,12 @@ pub enum Reply {
     },
     ThreadUsage {
         usage: ThreadUsage,
+    },
+    ThreadCheckpoints {
+        checkpoints: ThreadCheckpoints,
+    },
+    ThreadDiff {
+        diff: TurnDiff,
     },
     ThreadRequests {
         page: ThreadRequests,

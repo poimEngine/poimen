@@ -735,6 +735,55 @@ fn examples() -> Vec<(Operation, Reply)> {
             },
         ),
         (
+            Operation::ThreadCheckpoints { thread: uid(20) },
+            Reply::ThreadCheckpoints {
+                checkpoints: threads::ThreadCheckpoints {
+                    thread: uid(20),
+                    checkpoints: vec![
+                        threads::TurnCheckpoint {
+                            turn: uid(21),
+                            edge: "start".into(),
+                            state: "saved".into(),
+                            refname: Some(format!(
+                                "refs/poimen/checkpoints/{}/{}-start",
+                                uid(20),
+                                uid(21)
+                            )),
+                            commit: Some("4b825dc642cb6eb9a060e54bf8d69288fbee4904".into()),
+                            detail: None,
+                            at_ms: 1_766_880_000_000,
+                        },
+                        threads::TurnCheckpoint {
+                            turn: uid(21),
+                            edge: "end".into(),
+                            state: "failed".into(),
+                            refname: None,
+                            commit: None,
+                            detail: Some("Git failed (exit Some(128))".into()),
+                            at_ms: 1_766_880_060_000,
+                        },
+                    ],
+                    omitted: 0,
+                },
+            },
+        ),
+        (
+            Operation::ThreadDiff {
+                thread: uid(20),
+                turn: uid(21),
+            },
+            Reply::ThreadDiff {
+                diff: threads::TurnDiff {
+                    thread: uid(20),
+                    turn: uid(21),
+                    stat: " src/parser.rs | 2 +-\n 1 file changed, 1 insertion(+), 1 deletion(-)"
+                        .into(),
+                    patch: "diff --git a/src/parser.rs b/src/parser.rs\n-old\n+new\n".into(),
+                    cut: false,
+                },
+            },
+        ),
+        (
             Operation::ThreadContinue {
                 thread: uid(20),
                 text: Some("The limit has ended. Go on.".into()),
