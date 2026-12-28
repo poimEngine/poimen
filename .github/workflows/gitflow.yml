@@ -51,8 +51,14 @@ jobs:
         run: |
           set -euo pipefail
           test -n "$EXPECTED_BOT" || { echo 'Configure the distribution status publisher first.'; exit 1; }
+          if [[ "$GITHUB_REPOSITORY" == poimEngine/poimen-dist ]]; then
+            candidate=$HEAD_SHA
+          else
+            candidate=$(jq -r '.pull_request.body // ""' "$GITHUB_EVENT_PATH" | tr -d '\r' | sed -nE 's/^Product candidate: ([0-9a-f]{40})$/\1/p')
+            [[ "$candidate" =~ ^[a-f0-9]{40}$ ]] || { echo 'Specify one Product candidate: <full distribution SHA> line in the promotion PR.'; exit 1; }
+          fi
           gh api "repos/$GITHUB_REPOSITORY/commits/$HEAD_SHA/status" |
-            jq -e --arg bot "$EXPECTED_BOT" 'any(.statuses[];
+            jq -e --arg bot "$EXPECTED_BOT" --arg tuple "Installed product $candidate" 'any(.statuses[];
               .context == "Poimen / installed beta" and .state == "success" and
-              .creator.type == "Bot" and .creator.login == $bot and
+              .creator.type == "Bot" and .creator.login == $bot and .description == $tuple and
               (.target_url | test("^https://github.com/poimEngine/poimen-dist/actions/runs/[0-9]+$")))'

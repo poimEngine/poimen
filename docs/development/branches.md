@@ -5,3 +5,5 @@ Open feature and fix pull requests against `staging`. An organization developer 
 The beta branch policy check verifies the source repository, branch and history. Native branch rules enforce approvals, invalidate stale reviews and protect history. A workflow by itself cannot prevent direct pushes. After the first staging run, a maintainer should verify the required checks on both branches and inspect the effective rules before promotion. For a recovery, revert the offending commit through the same review path and rerun checks. Keep published tags immutable.
 
 The product candidate is built in poimen-dist from exact core, Lowmem and app revisions. A component version or successful standalone build does not certify the combined product.
+
+For a product component promotion, add a line reading `Product candidate: <full distribution SHA>` to the PR body. The latest trusted installed status on the component SHA must identify that same distribution revision. A successful run against another tuple cannot satisfy the promotion. Distribution promotions use their own head SHA.
