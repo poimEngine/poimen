@@ -1,7 +1,7 @@
 name: CI
 
 # Pull requests only. pull_request (not pull_request_target) so untrusted forks never get secrets.
-# They restore the Rust caches that ci-cache.yml saves from main, and never save their own.
+# They restore the Rust caches that ci-cache.yml saves from staging, and never save their own.
 on:
   pull_request:
     branches: [main, staging]
