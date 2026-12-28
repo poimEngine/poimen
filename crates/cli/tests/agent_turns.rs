@@ -2211,7 +2211,18 @@ fn a_thread_goes_on_with_its_session_and_a_fork_copies_it_or_reads_a_summary() {
     until("no second turn", || d.endings(thread).len() == 2);
     let said = d.text(thread, ItemKind::AgentMessage);
     assert!(said.contains("[resumed] Hello again"), "{said}");
-    assert_eq!(d.text(thread, ItemKind::Notice), "");
+    // A Git probe can fail independently of provider session resumption,
+    // for example when an ancestor of the temporary folder has an empty .git.
+    for change in d.changes(thread) {
+        if let ThreadChange::ItemOpened {
+            item,
+            kind: ItemKind::Notice,
+            ..
+        } = change
+        {
+            assert_eq!(item, "checkpoint", "unexpected notice after resume");
+        }
+    }
 
     // A fork at the end copies the session; the source does not change.
     let before = d.changes(thread);
