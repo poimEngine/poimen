@@ -10,6 +10,7 @@ pub enum RenameLevel {
 /// Parsed command executed from the `:` LazyVim command bar.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PaletteCommand {
+    OpenActions,
     /// `:find [pattern]`: open the pane history, searching when a pattern is given.
     Find(Option<String>),
     /// `:resize < | > | + | - | =`: narrower, wider, taller, shorter or equal panes.
@@ -20,6 +21,7 @@ pub enum PaletteCommand {
     RenameWorkspace,
     CloseTab,
     CloseWorkspace,
+    NextPane,
     NextTab,
     PrevTab,
     SplitVertical,
@@ -106,6 +108,7 @@ pub fn parse_command(raw: &str) -> Result<PaletteCommand, String> {
     }
     let parts: Vec<&str> = trimmed.split_whitespace().collect();
     match parts[0] {
+        "actions" if parts.len() == 1 => Ok(PaletteCommand::OpenActions),
         "ws" | "workspace" => match parts.get(1).copied() {
             Some("new" | "n" | "create") | None => Ok(PaletteCommand::NewWorkspace),
             Some("close") if parts.len() == 2 => Ok(PaletteCommand::CloseWorkspace),
@@ -131,6 +134,7 @@ pub fn parse_command(raw: &str) -> Result<PaletteCommand, String> {
                 name: Some(name).filter(|n| !n.is_empty()),
             })
         }
+        "pane" if parts.get(1) == Some(&"next") && parts.len() == 2 => Ok(PaletteCommand::NextPane),
         "wsnew" => Ok(PaletteCommand::NewWorkspace),
         "tab" => match parts.get(1).copied() {
             Some("new" | "n" | "create") | None => Ok(PaletteCommand::NewTab),

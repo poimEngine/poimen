@@ -1347,6 +1347,7 @@ pub fn run_tui(runtime_dir: &Path, poimen_exe: &Path, ascii_only: bool) -> Resul
     let mut dirty_panes: BTreeSet<SessionId> = BTreeSet::new();
     let mut tracker = ActivityTracker::default();
     let mut last_layout = LayoutMetrics::default();
+    let mut actions: Option<crate::layout::actions::Menu> = None;
     let mut closing: Option<ClosePrompt> = None;
     let mut rename_error: Option<String> = None;
     let mut guard = TerminalGuard::enter(initial_cfg.tui.mouse)?;
@@ -1718,7 +1719,8 @@ pub fn run_tui(runtime_dir: &Path, poimen_exe: &Path, ascii_only: bool) -> Resul
             }
         }
         guard.set_paste(
-            closing.is_some()
+            actions.is_some()
+                || closing.is_some()
                 || router.editing_label()
                 || state.overlay == OverlayMode::Machines
                 || chat.as_ref().is_some_and(|c| c.is_open()),
@@ -1784,7 +1786,9 @@ pub fn run_tui(runtime_dir: &Path, poimen_exe: &Path, ascii_only: bool) -> Resul
                     }
                     None => {
                         layout_metrics = render_with_layout(f, &state);
-                        if let Some(prompt) = &closing {
+                        if let Some(menu) = &actions {
+                            menu.render(f, &state, &mut layout_metrics);
+                        } else if let Some(prompt) = &closing {
                             if daemon.close_empty {
                                 prompt.render(f, &state, &mut layout_metrics);
                             } else {
@@ -1988,6 +1992,16 @@ pub fn run_tui(runtime_dir: &Path, poimen_exe: &Path, ascii_only: bool) -> Resul
             }
 
             let pending_action: Option<Action> = match event {
+                ref input if actions.is_some() && !matches!(input, Event::Resize(..)) => {
+                    let result = actions
+                        .as_mut()
+                        .and_then(|menu| menu.input(input, &last_layout, state.tui.mouse));
+                    if result.is_some() {
+                        actions = None;
+                    }
+                    needs_draw = true;
+                    result
+                }
                 ref input if router.editing_label() && !matches!(input, Event::Resize(..)) => {
                     let action = rename_input(&mut router, input, &last_layout, state.tui.mouse);
                     if action.is_some() {
@@ -2549,6 +2563,8 @@ pub fn run_tui(runtime_dir: &Path, poimen_exe: &Path, ascii_only: bool) -> Resul
                                     needs_draw = true;
                                     Some(Action::JumpNextAttention)
                                 }
+                                Some(HitAction::OpenActions) => Some(Action::OpenActions),
+                                Some(HitAction::ActionRow(_) | HitAction::ClearActions) => None,
                                 Some(HitAction::OpenCommandPalette) => {
                                     state.overlay = OverlayMode::None;
                                     router.command_input.clear();
@@ -2828,6 +2844,7 @@ pub fn run_tui(runtime_dir: &Path, poimen_exe: &Path, ascii_only: bool) -> Resul
 
                 let resolved_action = match action {
                     Action::SubmitCommand(raw) => match parse_command(&raw) {
+                        Ok(PaletteCommand::OpenActions) => Action::OpenActions,
                         Ok(PaletteCommand::NewWorkspace) => Action::NewWorkspace,
                         Ok(PaletteCommand::NewTab) => Action::NewTab,
                         Ok(PaletteCommand::RenameTab) => Action::RenameTab,
@@ -2838,6 +2855,7 @@ pub fn run_tui(runtime_dir: &Path, poimen_exe: &Path, ascii_only: bool) -> Resul
                             rename_in_tui(&mut daemon, &runtime_dir, &mut state, level, name);
                             Action::None
                         }
+                        Ok(PaletteCommand::NextPane) => Action::NextPane,
                         Ok(PaletteCommand::NextTab) => Action::NextTab,
                         Ok(PaletteCommand::PrevTab) => Action::PrevTab,
                         Ok(PaletteCommand::SplitVertical) => Action::SplitVertical,
@@ -3245,6 +3263,11 @@ pub fn run_tui(runtime_dir: &Path, poimen_exe: &Path, ascii_only: bool) -> Resul
                     | Action::CancelCommand
                     | Action::OpenFilter
                     | Action::SubmitCommand(_) => {}
+                    Action::OpenActions => {
+                        actions = Some(Default::default());
+                        state.status_message = None;
+                        needs_draw = true;
+                    }
                     Action::FilterUpdated(_) => {
                         state.tree_selected = 0;
                     }

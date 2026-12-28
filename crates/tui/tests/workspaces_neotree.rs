@@ -941,3 +941,167 @@ fn compact_pty_footer_keeps_detach_visible_and_clickable() {
     };
     assert_eq!(metrics.hit_test(x as u16, 23), Some(HitAction::QuitDetach));
 }
+
+#[test]
+fn actions_shortcuts_leave_pty_input_alone_and_keep_detach_visible() {
+    assert_eq!(parse_command(":actions"), Ok(PaletteCommand::OpenActions));
+    let mut router = InputRouter::default();
+    assert_eq!(
+        router.handle_key(KeyCode::F(1).into()),
+        Action::SendPty(b"\x1bOP".to_vec())
+    );
+    assert_eq!(
+        router.handle_key(KeyCode::Char(' ').into()),
+        Action::SendPty(b" ".to_vec())
+    );
+    router.handle_key(key(KeyCode::Char('b'), KeyModifiers::CONTROL));
+    assert_eq!(
+        router.handle_key(KeyCode::Char(' ').into()),
+        Action::OpenActions
+    );
+    assert!(!router.prefix_armed);
+    router.focus = FocusMode::Nav;
+    assert_eq!(router.handle_key(KeyCode::F(1).into()), Action::OpenActions);
+    let (mut state, ..) = multi_workspace_state();
+    for focus in [FocusMode::Pty, FocusMode::Nav] {
+        state.focus = focus;
+        for armed in [true, false] {
+            state.prefix_armed = armed;
+            for (width, prefix) in [
+                (80, "ctrl-b"),
+                (80, "ctrl-space"),
+                (96, "ctrl-b"),
+                (140, "ctrl-b"),
+            ] {
+                state.keymap.prefix = prefix.into();
+                let (metrics, screen) = render_metrics(&state, width, 24);
+                for action in [HitAction::OpenActions, HitAction::QuitDetach] {
+                    let r = metrics
+                        .regions
+                        .iter()
+                        .find(|r| r.action == action && r.rect.y == 23)
+                        .unwrap_or_else(|| panic!("{action:?} missing in {screen}"));
+                    assert_eq!(metrics.hit_test(r.rect.right() - 1, 23), Some(action));
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn actions_scroll_search_and_click_in_the_visible_window() {
+    use crossterm::event::{Event, MouseButton, MouseEvent, MouseEventKind};
+    use poimen_tui::layout::actions::Menu;
+    let (mut state, ..) = multi_workspace_state();
+    let click = |x, y| {
+        Event::Mouse(MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: x,
+            row: y,
+            modifiers: KeyModifiers::NONE,
+        })
+    };
+    for (width, height) in [(80, 24), (140, 40), (44, 14)] {
+        state.ascii_only = width != 140;
+        let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
+        let mut draw = |menu: &Menu| {
+            let mut metrics = LayoutMetrics::default();
+            terminal
+                .draw(|frame| {
+                    metrics = render_with_layout(frame, &state);
+                    let panes = metrics.panes.clone();
+                    menu.render(frame, &state, &mut metrics);
+                    assert_eq!(metrics.panes, panes);
+                    assert!(metrics.regions.iter().all(|r| matches!(
+                        r.action,
+                        HitAction::ActionRow(_) | HitAction::ClearActions | HitAction::CloseOverlay
+                    )));
+                })
+                .unwrap();
+            let screen = terminal
+                .backend()
+                .buffer()
+                .content()
+                .chunks(width as usize)
+                .map(|row| {
+                    row.iter()
+                        .map(|c| c.symbol())
+                        .collect::<String>()
+                        .trim_end()
+                        .to_owned()
+                })
+                .collect::<Vec<_>>()
+                .join("\n");
+            (metrics, screen)
+        };
+        let mut menu = Menu::default();
+        let (metrics, screen) = draw(&menu);
+        assert!(
+            screen.contains("Search actions") && screen.contains("New workspace"),
+            "{screen}"
+        );
+        if width == 80 {
+            assert_eq!(
+                format!("{screen}\n"),
+                include_str!("snapshots/actions-80x24.txt")
+            );
+        }
+        assert!(menu.input(&click(0, 0), &metrics, true).is_none());
+        menu.input(&Event::Key(KeyCode::End.into()), &metrics, true);
+        let (metrics, screen) = draw(&menu);
+        assert!(screen.contains("Detach from Poimen"), "{screen}");
+        let last = metrics
+            .regions
+            .iter()
+            .rev()
+            .find(|r| matches!(r.action, HitAction::ActionRow(_)) && r.rect.width > 12)
+            .unwrap()
+            .rect;
+        assert_eq!(menu.input(&click(last.x, last.y), &metrics, false), None);
+        assert_eq!(
+            menu.input(&click(last.x, last.y), &metrics, true),
+            Some(Action::SubmitCommand("detach".into()))
+        );
+        menu.input(&Event::Paste("cerrar".into()), &metrics, true);
+        let (metrics, screen) = draw(&menu);
+        assert!(
+            screen.contains("Close tab...") && screen.contains("Close workspace..."),
+            "{screen}"
+        );
+        let rect = |action| {
+            metrics
+                .regions
+                .iter()
+                .find(|r| r.action == action)
+                .unwrap()
+                .rect
+        };
+        assert!(screen.contains("[w1]"), "{screen}");
+        let mut wheel = click(1, 1);
+        if let Event::Mouse(ref mut m) = wheel {
+            m.kind = MouseEventKind::ScrollDown;
+        }
+        menu.input(&wheel, &metrics, true);
+        let (_, selected) = draw(&menu);
+        assert!(selected.contains("[w1:t1]"), "{selected}");
+        let tab = rect(HitAction::ActionRow(1));
+        assert_eq!(
+            menu.input(&click(tab.right() - 1, tab.y), &metrics, true),
+            Some(Action::SubmitCommand("tab close".into()))
+        );
+        let clear = rect(HitAction::ClearActions);
+        menu.input(&click(clear.x, clear.y), &metrics, true);
+        let (metrics, screen) = draw(&menu);
+        assert!(screen.contains("Search actions"), "{screen}");
+        let back = metrics
+            .regions
+            .iter()
+            .find(|r| r.action == HitAction::CloseOverlay)
+            .unwrap()
+            .rect;
+        assert_eq!(
+            menu.input(&click(back.x, back.y), &metrics, true),
+            Some(Action::None)
+        );
+    }
+}

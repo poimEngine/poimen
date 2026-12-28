@@ -1,6 +1,7 @@
 //! Workspace shell layout, clickable Tab bar, Neo-tree Workspace explorer, Herdr-style Agents panel,
 //! and VT screen rendering driven by `poimen-config`.
 
+pub mod actions;
 pub mod close;
 pub mod dialog;
 use crate::activity::AgentActivity;
@@ -284,6 +285,7 @@ impl HistoryView {
 }
 
 const HELP_ROWS: &[&str] = &[
+    "  Actions    Prefix Space or F1 in NAV | :actions | Search in English or Spanish",
     "PTY Escape Hatch (10 §3.5) & Read-Only Lock (06.8/06.10):",
     "  Ctrl-b / or PgUp     Pane history: PgUp/PgDn j/k g/G, / search, n older N newer, Esc",
     "  Ctrl-b < > + - =     Narrower, wider, taller, shorter, equal panes (or drag a border)",
@@ -543,6 +545,9 @@ pub enum HitAction {
     NextPane,
     ToggleZoom,
     JumpNextAttention,
+    OpenActions,
+    ActionRow(usize),
+    ClearActions,
     OpenCommandPalette,
     OpenRolesOverlay,
     OpenSkillsOverlay,
@@ -1781,7 +1786,7 @@ fn render_footer(
         let hint = if state.command_input.starts_with("rename ") {
             "Enter save | Ctrl-u clear | Esc cancel"
         } else {
-            "ws new | tab rename | tab close | ws close | help"
+            "actions | ws new | tab rename | tab close | ws close | help"
         };
         let prompt = format!(" :{}  {hint}", state.command_input);
         frame.render_widget(Paragraph::new(prompt).style(style), area);
@@ -1853,6 +1858,19 @@ fn render_footer(
             });
         }
         frame.render_widget(Paragraph::new(format!(" {msg}")).style(style), area);
+        if state.has_topology() {
+            right_actions(
+                frame,
+                area,
+                (Span::raw(msg).width().min(usize::from(area.width)) as u16).saturating_add(1),
+                style.add_modifier(Modifier::BOLD),
+                &[
+                    ("[Actions]", HitAction::OpenActions),
+                    ("[Dismiss]", HitAction::DismissStatus),
+                ],
+                regions,
+            );
+        }
         return;
     }
 
@@ -1864,82 +1882,38 @@ fn render_footer(
         format!(" {pfx}: ")
     };
 
-    let wide = area.width >= 96;
-    let mut buttons: Vec<(String, HitAction)> = vec![
-        (format!("[{} new]", km.new_session), HitAction::NewSession),
-        (
-            if wide {
-                format!("[{} vsplit]", km.split_vertical)
-            } else {
-                format!("[{}|]", km.split_vertical)
-            },
-            HitAction::SplitVertical,
-        ),
-        (
-            if wide {
-                format!("[{} hsplit]", km.split_horizontal)
-            } else {
-                format!("[{}-]", km.split_horizontal)
-            },
-            HitAction::SplitHorizontal,
-        ),
-        (format!("[{} pane]", km.next_pane), HitAction::NextPane),
-        (format!("[{} zoom]", km.zoom_pane), HitAction::ToggleZoom),
-        (
-            format!("[{} side]", km.toggle_sidebar),
-            HitAction::ToggleSidebar,
-        ),
-        (format!("[{} detach]", km.detach), HitAction::QuitDetach),
-        (
-            format!("[{} reload]", km.reload_config),
-            HitAction::ReloadConfig,
-        ),
-    ];
-    if wide {
-        buttons.push(("[: cmd]".to_string(), HitAction::OpenCommandPalette));
-        buttons.push(("[R roles]".to_string(), HitAction::OpenRolesOverlay));
-        buttons.push(("[S skills]".to_string(), HitAction::OpenSkillsOverlay));
-        buttons.push(("[? help]".to_string(), HitAction::OpenHelpOverlay));
-    }
-
-    if state.has_topology() && state.focus == FocusMode::Pty {
-        buttons.insert(
-            0,
-            (
-                format!("[{} Nav]", km.focus_nav),
-                HitAction::ToggleFocusMode,
-            ),
-        );
+    let modern = state.has_topology() || state.sessions.is_empty();
+    let nav = state.focus == FocusMode::Nav && !state.prefix_armed;
+    let mut buttons: Vec<(String, HitAction)> = Vec::new();
+    if modern {
+        let shortcut = if nav { "F1" } else { "Space" };
+        buttons.push((format!("[{shortcut} Actions]"), HitAction::OpenActions));
     }
     if state.prefix_armed
         && let Some(tab) = state.active_tab
     {
-        buttons = vec![
-            ("[T Rename tab]".into(), HitAction::RenameTab),
+        buttons.extend([
+            ("[T Rename]".into(), HitAction::RenameTab),
             ("[X Close tab]".into(), HitAction::CloseTab(tab)),
             (
                 "[D Close workspace]".into(),
                 HitAction::CloseWorkspace(tab.workspace()),
             ),
             (format!("[{} Detach]", km.detach), HitAction::QuitDetach),
-        ];
-    }
-    if !state.prefix_armed
-        && state.has_topology()
-        && state.focus == FocusMode::Nav
-        && state.sidebar_open
-    {
-        buttons.clear();
-        let rows = state.tree_rows();
-        let row = rows.get(state.tree_selected);
-        if matches!(
-            row,
-            Some(TreeRow::Workspace { .. } | TreeRow::Tab { .. } | TreeRow::Pane { .. })
-        ) {
-            buttons.push(("[F2 Rename]".into(), HitAction::RenameSelected));
-        }
-        if matches!(row, Some(TreeRow::Workspace { .. } | TreeRow::Tab { .. })) {
-            buttons.push(("[Del Close]".into(), HitAction::CloseSelected));
+        ]);
+    } else if modern && nav {
+        if state.sidebar_open {
+            let rows = state.tree_rows();
+            let row = rows.get(state.tree_selected);
+            if matches!(
+                row,
+                Some(TreeRow::Workspace { .. } | TreeRow::Tab { .. } | TreeRow::Pane { .. })
+            ) {
+                buttons.push(("[F2 Rename]".into(), HitAction::RenameSelected));
+            }
+            if matches!(row, Some(TreeRow::Workspace { .. } | TreeRow::Tab { .. })) {
+                buttons.push(("[Del Close]".into(), HitAction::CloseSelected));
+            }
         }
         buttons.extend([
             ("[: Cmd]".into(), HitAction::OpenCommandPalette),
@@ -1950,6 +1924,78 @@ fn render_footer(
             ),
             (format!("[{} Detach]", km.detach), HitAction::QuitDetach),
         ]);
+    } else {
+        let wide = area.width >= 96;
+        if modern {
+            buttons.push((
+                format!("[{} Nav]", km.focus_nav),
+                HitAction::ToggleFocusMode,
+            ));
+        }
+        let (vertical, horizontal) = if modern {
+            (" | split", " - split")
+        } else if wide {
+            (" vsplit", " hsplit")
+        } else {
+            ("|", "-")
+        };
+        buttons.extend([
+            (format!("[{} new]", km.new_session), HitAction::NewSession),
+            (
+                format!("[{}{vertical}]", km.split_vertical),
+                HitAction::SplitVertical,
+            ),
+            (
+                format!("[{}{horizontal}]", km.split_horizontal),
+                HitAction::SplitHorizontal,
+            ),
+        ]);
+        if modern {
+            buttons.push((format!("[{} detach]", km.detach), HitAction::QuitDetach));
+        }
+        buttons.extend([
+            (format!("[{} pane]", km.next_pane), HitAction::NextPane),
+            (format!("[{} zoom]", km.zoom_pane), HitAction::ToggleZoom),
+            (
+                format!("[{} side]", km.toggle_sidebar),
+                HitAction::ToggleSidebar,
+            ),
+        ]);
+        if !modern {
+            buttons.push((format!("[{} detach]", km.detach), HitAction::QuitDetach));
+        }
+        buttons.push((
+            format!("[{} reload]", km.reload_config),
+            HitAction::ReloadConfig,
+        ));
+        if wide {
+            buttons.extend([
+                ("[: cmd]".into(), HitAction::OpenCommandPalette),
+                ("[R roles]".into(), HitAction::OpenRolesOverlay),
+                ("[S skills]".into(), HitAction::OpenSkillsOverlay),
+                ("[? help]".into(), HitAction::OpenHelpOverlay),
+            ]);
+        }
+    }
+
+    // Make room for Detach even with longer custom keys such as Ctrl-space.
+    if modern
+        && let Some(end) = buttons
+            .iter()
+            .position(|(_, a)| *a == HitAction::QuitDetach)
+    {
+        let needed = lead.len() + end + buttons[..=end].iter().map(|(s, _)| s.len()).sum::<usize>();
+        if needed > usize::from(area.width) {
+            for (label, action) in &mut buttons[..end] {
+                match action {
+                    HitAction::SplitVertical => *label = format!("[{}|]", km.split_vertical),
+                    HitAction::SplitHorizontal => *label = format!("[{}-]", km.split_horizontal),
+                    HitAction::CloseWorkspace(_) => *label = "[D Close WS]".into(),
+                    HitAction::ToggleSidebar => *label = format!("[{}]", km.toggle_sidebar),
+                    _ => {}
+                }
+            }
+        }
     }
 
     let btn_style = if ascii {
@@ -1971,7 +2017,7 @@ fn render_footer(
             cursor_x = cursor_x.saturating_add(1);
         }
         let w = label.chars().count() as u16;
-        if state.has_topology() && cursor_x.saturating_add(w) > area_right {
+        if modern && cursor_x.saturating_add(w) > area_right {
             break;
         }
         if area.height > 0 && cursor_x < area_right {

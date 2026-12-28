@@ -314,6 +314,36 @@ fn a_message_is_written_in_lines_and_never_lost() {
 }
 
 #[test]
+fn a_draft_can_appear_before_the_turn_is_ready_to_stop() {
+    let (mut chat, orders) = chat();
+    let (thread, turn) = (Uuid::now_v7(), Uuid::now_v7());
+    chat.apply(Update::Threads(vec![info(thread)]));
+    press(&mut chat, "\ridraft");
+    // The list already said "working", but the conversation has no turn ID yet.
+    for metadata_only in [false, true] {
+        if metadata_only {
+            news(&mut chat, turn, vec![], vec![]);
+        }
+        control(&mut chat, 'c');
+        let shown = screen(&mut chat);
+        assert!(
+            shown.contains("draft") && shown.contains("Loading conversation"),
+            "{shown}"
+        );
+        assert!(!shown.contains("Enter queue") && !shown.contains("not working"));
+        assert!(orders.try_recv().is_err());
+    }
+
+    news(&mut chat, turn, vec![ThreadChange::TurnStarted], vec![]);
+    assert!(screen(&mut chat).contains("Enter queue"));
+    // Never replay an early Ctrl-C against a turn the user had not seen.
+    assert!(orders.try_recv().is_err());
+    control(&mut chat, 'c');
+    assert_eq!(orders.try_recv().unwrap(), Order::Stop { thread, turn });
+    assert_eq!(chat.drafts[&thread].text, "draft");
+}
+
+#[test]
 fn a_new_conversation_asks_who_answers() {
     let (mut chat, orders) = chat();
     chat.vendors.clear();

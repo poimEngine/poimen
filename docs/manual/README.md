@@ -74,6 +74,16 @@ Al abrir `poimen tui`:
 2. Si ya tenías sesiones vivas, se reconecta a ellas conservando sus pantallas VT; si no hay ninguna, abre `s1`.
 3. La **barra superior** muestra el host, el workspace activo, el modo y el acceso de escritura. Cuando hay espacio incluye el consumo de memoria. El encabezado de cada panel conserva su sesión y PID.
 
+### Encontrar una acción sin recordar el atajo
+
+Haz clic en **Actions** en la barra inferior. Desde una terminal pulsa `Ctrl-b`, suelta las teclas y pulsa `Espacio`. Si personalizaste el prefijo, úsalo en lugar de `Ctrl-b`. En `NAV` pulsa `F1`. También puedes escribir `:actions` en la paleta.
+
+Escribe lo que quieres hacer. El buscador acepta palabras en español e inglés, en cualquier orden y sin distinguir tildes. Prueba `renombrar pestaña`, `dividir panel`, `ssh` o `memoria`. Las etiquetas siguen en inglés. A la derecha aparece el comando equivalente cuando hay espacio.
+
+- Usa las flechas, `Tab`, `Mayús+Tab` o la rueda para recorrer los resultados. La línea inferior explica la acción seleccionada.
+- Pulsa `Enter` o haz clic en una fila para abrirla. Al renombrar o cerrar, comprueba el identificador de la pestaña o del workspace activo. El cierre requiere otra confirmación.
+- Pulsa `Ctrl-u` o **Clear** para borrar la búsqueda. `Esc` cierra el menú. El texto que escribes o pegas en el buscador solo filtra la lista.
+
 ### Modos de foco y escape universal (`Ctrl+\`)
 - **`PTY` (por defecto):** todas las teclas — incluido **`Ctrl+C`** y **`Esc`** — pasan directo al shell/agente del pane enfocado (`vim`, `nvim`, `k9s`, `claude`, `codex`). Poimen nunca secuestra `Ctrl+C` ni `Esc`.
 - **Escape Hatch universal del PTY (`Ctrl+\`, contrato `10 §3.5`):** pulsar **`Ctrl+\`** desde `PTY` sale de golpe al modo navegación (`NAV`). Si necesitas enviar `Ctrl+\` (`SIGQUIT`, `0x1c`) explícitamente al proceso dentro del pane, ejecuta **`:send-sigquit`** desde la paleta de comandos.
@@ -195,13 +205,14 @@ Toda la interfaz de `poimen tui` se puede manejar tanto con teclado como con **r
 - **Sidebar (`Sessions`):** haz clic en cualquier sesión para seleccionarla y enfocarla en modo `PTY`, clic en `[+ New session]` para abrir una nueva, o usa la rueda del ratón sobre el sidebar para recorrer sesiones.
 - **Panes divididos (splits):** haz clic en cualquier pane visible para enfocarlo de inmediato. Si un programa dentro del pane enfocado (como `vim`, `nvim` o `htop`) activa reporte de ratón, Poimen le reenvía clics y rueda en coordenadas locales del pane (sin ensuciar shells normales).
 - **Barra superior:** haz clic en la pastilla `PTY`/`NAV` para alternar el modo de foco, o en `panes:N` / `[ZOOM]` para alternar zoom.
-- **Barra inferior de acciones:** haz clic directamente en los botones con tu atajo configurado (`[n new]`, `[v vsplit]`/`[v|]`, `[s hsplit]`/`[s-]`, `[o pane]`, `[z zoom]`, `[b side]`, `[r reload]`, `[d detach]`).
+- La **barra inferior** muestra los controles del modo actual. En una terminal de 80 columnas, `[v | split]` abre un panel al lado y `[s - split]` lo abre debajo. **Actions** permite enfocar el panel siguiente (`:pane next`), ampliar un panel y mostrar u ocultar el explorador.
 *(Para selección/copiado nativo del emulador de terminal mientras el ratón está activo, mantén `Shift` + arrastrar; también puedes desactivar el ratón en cualquier momento con `mouse = false` en `[tui]` y `Ctrl-b r`.)*
 
 ### Atajos por defecto (prefijo `Ctrl-b`, personalizable)
 
 | Atajo | Acción |
 |---|---|
+| `Ctrl-b Espacio` / `F1` en `NAV` | Buscar acciones con `:actions` |
 | `Ctrl-b e` / `Ctrl-b Tab` | Abrir y enfocar el explorador Neo-tree (`NAV`) |
 | `Ctrl-b :` | Abrir la paleta de comandos `:` estilo LazyVim/Vim |
 | `Ctrl-b W` / `Ctrl-b t` | Crear un nuevo **Workspace** / nuevo **Tab** en el workspace actual |
