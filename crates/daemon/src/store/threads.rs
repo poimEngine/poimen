@@ -97,6 +97,12 @@ pub(crate) const SCHEMA: &str = "
         refname TEXT, commit_id TEXT, detail TEXT, at_ms INTEGER NOT NULL,
         PRIMARY KEY(thread_uid,turn_uid,edge)
     ) STRICT;
+    CREATE TABLE IF NOT EXISTS thread_handoffs (
+        thread_uid TEXT NOT NULL REFERENCES threads(uid) ON DELETE CASCADE,
+        turn_uid TEXT NOT NULL UNIQUE, vendor TEXT NOT NULL, confirmation TEXT NOT NULL,
+        first_seq INTEGER NOT NULL, previous_attempt TEXT,
+        PRIMARY KEY(thread_uid,first_seq)
+    ) STRICT;
     CREATE TABLE IF NOT EXISTS thread_limits (
         thread_uid TEXT PRIMARY KEY REFERENCES threads(uid) ON DELETE CASCADE,
         turn_uid TEXT NOT NULL, resets_at_ms INTEGER, seen_at_ms INTEGER NOT NULL,
@@ -204,7 +210,7 @@ pub struct ThreadRecord {
     /// The last event.
     pub seq: u64,
     pub bytes: u64,
-    /// Fixed by the first message.
+    /// Selected by the first message or the latest confirmed handoff.
     pub vendor: Option<String>,
     pub queued: u32,
     pub paused: bool,
@@ -601,7 +607,8 @@ fn record_usage(tx: &Transaction<'_>, thread: Uuid, turn: Uuid, usage: &Usage) -
          VALUES(?1,?2,
              (SELECT uid FROM thread_attempts WHERE thread_uid=?1 AND ended=0),
              (SELECT vendor FROM thread_queues WHERE thread_uid=?1),?3)
-         ON CONFLICT(thread_uid,turn_uid) DO UPDATE SET usage=excluded.usage",
+         ON CONFLICT(thread_uid,turn_uid) DO UPDATE SET usage=excluded.usage,
+         attempt_uid=coalesce(thread_usage.attempt_uid,excluded.attempt_uid)",
         params![
             thread.to_string(),
             turn.to_string(),
@@ -929,6 +936,8 @@ fn start(tx: &Transaction<'_>, owner: &MachineId, thread: Uuid, turn: Uuid) -> R
     let new = resource(turn, "Turn", owner, workspace, Some(thread), WORKING)?;
     resources::insert(tx, &new)?;
     append(tx, thread, turn, &ThreadChange::TurnStarted)?;
+    // Retain the executing profile even when ACP reports no usage or identity.
+    record_usage(tx, thread, turn, &Usage::default())?;
     let item = "user";
     open_item(tx, thread, turn, item.into(), ItemKind::UserMessage, None)?;
     write_text(tx, thread, turn, item, &text)?;
@@ -1151,7 +1160,7 @@ impl Store {
         free: bool,
         quota: u64,
     ) -> Result<(SentMessage, bool)> {
-        self.send_with_files(owner, thread, uid, text, vendor, free, quota, None)
+        self.send_with_files(owner, thread, uid, text, vendor, free, quota, None, None)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1165,6 +1174,7 @@ impl Store {
         free: bool,
         quota: u64,
         files: Option<(&poimen_domain::access::ActorId, &[Uuid])>,
+        handoff: Option<&str>,
     ) -> Result<(SentMessage, bool)> {
         let ids = files.map_or(&[][..], |(_, ids)| ids);
         if let Some(old) = self.sent_with_files(thread, uid, text, ids)? {
@@ -1178,6 +1188,34 @@ impl Store {
         // Its turn can start much later, and must not fail then.
         unused(&tx, owner, &row, uid)?;
         let key = thread.to_string();
+        if let Some(token) = handoff {
+            let target = vendor.ok_or(ThreadError::VendorRequired)?;
+            if !free || active_turn(&tx, thread)?.is_some() || queued(&tx, thread)? != 0 {
+                return Err(ThreadError::Conflict);
+            }
+            // Changing the vendor, fencing off old sessions and starting the
+            // reviewed prompt either all happen or all roll back together.
+            let changed = tx.execute(
+                "UPDATE thread_queues SET vendor=?2,paused=0
+                 WHERE thread_uid=?1 AND vendor<>?2",
+                params![key, target],
+            )?;
+            if changed != 1 {
+                return Err(ThreadError::Conflict);
+            }
+            tx.execute(
+                "INSERT INTO thread_handoffs
+                 SELECT uid,?2,?3,?4,seq+1,
+                   (SELECT uid FROM thread_attempts WHERE thread_uid=?1 ORDER BY rowid DESC LIMIT 1)
+                 FROM threads WHERE uid=?1",
+                params![key, uid.to_string(), target, token],
+            )?;
+            tx.execute(
+                "UPDATE thread_limits SET state='cancelled'
+                 WHERE thread_uid=?1 AND state IN ('waiting','scheduled')",
+                [&key],
+            )?;
+        }
         let queue: Option<(String, bool)> = tx
             .query_row(
                 "SELECT vendor,paused FROM thread_queues WHERE thread_uid=?1",
@@ -2008,13 +2046,50 @@ impl Store {
         .transpose()
     }
 
+    pub(crate) fn sent_handoff(
+        &self,
+        thread: Uuid,
+        request: Uuid,
+        vendor: &str,
+        token: &str,
+        text: &str,
+    ) -> Result<Option<SentMessage>> {
+        let Some(old) = self.sent_message(thread, request, text)? else {
+            return Ok(None);
+        };
+        let same: bool = self.conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM thread_handoffs
+             WHERE thread_uid=?1 AND turn_uid=?2 AND vendor=?3 AND confirmation=?4)",
+            params![thread.to_string(), request.to_string(), vendor, token],
+            |r| r.get(0),
+        )?;
+        if !same {
+            return Err(ThreadError::Conflict);
+        }
+        Ok(Some(old))
+    }
+
+    pub(crate) fn handoff_context(&self, thread: Uuid) -> Result<String> {
+        let until = self.ended_turns(thread)?.last().copied();
+        let summary = if until.is_some() {
+            self.summary(thread, until)?
+        } else {
+            self.continuation(thread)?.summary
+        };
+        Ok(summary.unwrap_or_default())
+    }
+
     /// The provider session of the last agent process that named one.
     fn last_provider_session(&self, thread: Uuid) -> Result<Option<String>> {
         Ok(self
             .conn
             .query_row(
                 "SELECT provider_session FROM thread_attempts
-                 WHERE thread_uid=?1 AND provider_session IS NOT NULL ORDER BY rowid DESC LIMIT 1",
+                 WHERE thread_uid=?1 AND provider_session IS NOT NULL
+                 AND rowid > coalesce((SELECT rowid FROM thread_attempts WHERE uid=(
+                   SELECT previous_attempt FROM thread_handoffs WHERE thread_uid=?1
+                   ORDER BY first_seq DESC LIMIT 1)),0)
+                 ORDER BY rowid DESC LIMIT 1",
                 [thread.to_string()],
                 |r| r.get(0),
             )
@@ -2043,6 +2118,15 @@ impl Store {
                 ..Continuation::default()
             });
         }
+        // The first turn after a handoff starts from its edited text alone,
+        // even on a fork with an inherited native session.
+        if self.conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM thread_handoffs WHERE thread_uid=?1)",
+            [thread.to_string()],
+            |r| r.get::<_, bool>(0),
+        )? {
+            return Ok(Continuation::default());
+        }
         let Some(origin) = self.thread_origin(thread)? else {
             return Ok(Continuation::default());
         };
@@ -2061,18 +2145,14 @@ impl Store {
     fn summary(&self, thread: Uuid, until: Option<Uuid>) -> Result<Option<String>> {
         let Some(until) = until else { return Ok(None) };
         let mut query = self.conn.prepare_cached(
-            "SELECT turn_uid,change FROM thread_events WHERE thread_uid=?1 ORDER BY seq",
+            "SELECT turn_uid,change FROM thread_events WHERE thread_uid=?1
+             AND seq>=coalesce((SELECT max(first_seq) FROM thread_handoffs WHERE thread_uid=?1),0)
+             AND seq<=(SELECT max(seq) FROM thread_events WHERE thread_uid=?1 AND turn_uid=?2)
+             ORDER BY seq",
         )?;
-        let mut rows = query.query([thread.to_string()])?;
+        let mut rows = query.query([thread.to_string(), until.to_string()])?;
         let (mut said, mut kinds) = (String::new(), std::collections::BTreeMap::new());
-        let mut reached = false;
         while let Some(row) = rows.next()? {
-            let turn: String = row.get(0)?;
-            let here = turn == until.to_string();
-            if reached && !here {
-                break;
-            }
-            reached |= here;
             match serde_json::from_str(&row.get::<_, String>(1)?)? {
                 ThreadChange::ItemOpened { item, kind, .. } => {
                     let who = match kind {

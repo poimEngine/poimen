@@ -268,6 +268,18 @@ impl Session<'_> {
         Ok(Reply::ThreadUsage { usage })
     }
 
+    pub(super) fn thread_handoff(
+        &self,
+        deadline: u64,
+        thread: Uuid,
+        vendor: &str,
+        submit: Option<threads::HandoffSubmit>,
+    ) -> Outcome<Reply> {
+        self.thread_operator()?;
+        check(deadline)?;
+        conversation::handoff(self.shared, thread, vendor, submit, deadline)
+    }
+
     pub(super) fn thread_access(&self, thread: Uuid, vendor: Option<&str>) -> Outcome<Reply> {
         let record = self.threads()?.thread(thread).map_err(|e| e.code())?;
         let name = record.vendor.as_deref().or(vendor);
@@ -324,6 +336,8 @@ impl Session<'_> {
         thread: Uuid,
         mode: PermissionMode,
     ) -> Outcome<Reply> {
+        // Keep the profile we validate until its new mode has been recorded.
+        let live = lock(&self.shared.conversations);
         let record = self.threads()?.thread(thread).map_err(|e| e.code())?;
         let limits = limits(
             self.shared.cfg.owner_uid,
@@ -342,6 +356,7 @@ impl Session<'_> {
             .set_thread_mode(&self.machine, thread, mode)
             .map_err(|e| e.code())?;
         self.shared.control.signal();
+        drop(live);
         self.thread_access(thread, None)
     }
 
@@ -505,6 +520,7 @@ impl Session<'_> {
             text,
             vendor,
             attachments.map(|ids| (&actor, ids)),
+            None,
         )?;
         Ok(Reply::ThreadMessage { message })
     }

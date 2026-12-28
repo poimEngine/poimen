@@ -130,6 +130,28 @@
       ],
       "type": "string"
     },
+    "HandoffSubmit": {
+      "additionalProperties": false,
+      "properties": {
+        "confirm": {
+          "type": "string"
+        },
+        "request_id": {
+          "format": "uuid",
+          "type": "string"
+        },
+        "text": {
+          "description": "The complete prompt. The daemon never appends the suggested history.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "request_id",
+        "confirm",
+        "text"
+      ],
+      "type": "object"
+    },
     "Input": {
       "additionalProperties": false,
       "properties": {
@@ -2148,6 +2170,39 @@
           },
           "required": [
             "method"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "description": "Review the context for a new ACP profile or send only the edited text.",
+          "properties": {
+            "method": {
+              "const": "thread_handoff",
+              "type": "string"
+            },
+            "submit": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/HandoffSubmit"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "thread": {
+              "format": "uuid",
+              "type": "string"
+            },
+            "vendor": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "method",
+            "thread",
+            "vendor"
           ],
           "type": "object"
         },

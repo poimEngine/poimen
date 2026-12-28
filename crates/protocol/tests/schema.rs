@@ -909,6 +909,24 @@ fn examples() -> Vec<(Operation, Reply)> {
                 message: message("queued", 1, 1),
             },
         ),
+        (
+            Operation::ThreadHandoff {
+                thread: uid(20),
+                vendor: "review".into(),
+                submit: None,
+            },
+            Reply::ThreadHandoff {
+                handoff: threads::HandoffPlan {
+                    thread: uid(20),
+                    from: "claude-acp".into(),
+                    vendor: "review".into(),
+                    mode: "plan".into(),
+                    context: "Review the parser.".into(),
+                    warning: "New session. Send only the edited text.".into(),
+                    confirm: "a".repeat(64),
+                },
+            },
+        ),
     ]
 }
 

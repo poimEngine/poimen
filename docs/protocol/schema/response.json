@@ -797,6 +797,42 @@
       ],
       "type": "object"
     },
+    "HandoffPlan": {
+      "properties": {
+        "confirm": {
+          "type": "string"
+        },
+        "context": {
+          "type": "string"
+        },
+        "from": {
+          "type": "string"
+        },
+        "mode": {
+          "type": "string"
+        },
+        "thread": {
+          "format": "uuid",
+          "type": "string"
+        },
+        "vendor": {
+          "type": "string"
+        },
+        "warning": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "thread",
+        "from",
+        "vendor",
+        "mode",
+        "context",
+        "warning",
+        "confirm"
+      ],
+      "type": "object"
+    },
     "ItemKind": {
       "oneOf": [
         {
@@ -1750,6 +1786,22 @@
           "required": [
             "type",
             "queue"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "handoff": {
+              "$ref": "#/$defs/HandoffPlan"
+            },
+            "type": {
+              "const": "thread_handoff",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "handoff"
           ],
           "type": "object"
         },

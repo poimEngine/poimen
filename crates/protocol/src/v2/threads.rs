@@ -11,6 +11,28 @@ use uuid::Uuid;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(deny_unknown_fields)]
+pub struct HandoffSubmit {
+    pub request_id: Uuid,
+    pub confirm: String,
+    /// The complete prompt. The daemon never appends the suggested history.
+    pub text: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct HandoffPlan {
+    pub thread: Uuid,
+    pub from: String,
+    pub vendor: String,
+    pub mode: String,
+    pub context: String,
+    pub warning: String,
+    pub confirm: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct ThreadInfo {
     pub thread: Uuid,
     pub workspace: String,

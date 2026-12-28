@@ -2356,6 +2356,50 @@
       }
     }
   },
+  "thread_handoff": {
+    "invalid_request": {
+      "deadline_ms": 800000,
+      "id": 65,
+      "operation": {
+        "method": "thread_handoff",
+        "principal": "untrusted",
+        "thread": "01990402-0000-7000-8000-000000000014",
+        "vendor": "review"
+      }
+    },
+    "rejection": {
+      "id": 65,
+      "result": {
+        "code": "invalid_request",
+        "message": "invalid_request",
+        "type": "error"
+      }
+    },
+    "request": {
+      "deadline_ms": 800000,
+      "id": 65,
+      "operation": {
+        "method": "thread_handoff",
+        "thread": "01990402-0000-7000-8000-000000000014",
+        "vendor": "review"
+      }
+    },
+    "response": {
+      "id": 65,
+      "result": {
+        "handoff": {
+          "confirm": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "context": "Review the parser.",
+          "from": "claude-acp",
+          "mode": "plan",
+          "thread": "01990402-0000-7000-8000-000000000014",
+          "vendor": "review",
+          "warning": "New session. Send only the edited text."
+        },
+        "type": "thread_handoff"
+      }
+    }
+  },
   "thread_interrupt": {
     "invalid_request": {
       "deadline_ms": 800000,
