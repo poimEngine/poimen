@@ -42,12 +42,22 @@ impl Link {
         let (to, path) = (tx.clone(), socket.clone());
         thread::spawn(move || {
             for order in pending {
-                let result = match send(&path, &order) {
-                    Ok(Reply::ThreadAccess { access }) => to
-                        .send((0, Update::Access(access)))
-                        .map_err(|e| e.to_string()),
-                    result => result.map(|_| ()),
+                let (read, result) = match send(&path, &order) {
+                    Ok(Reply::ThreadAccess { access }) => (Some(Update::Access(access)), Ok(())),
+                    Ok(Reply::ThreadCheckpoints { checkpoints }) => {
+                        (Some(Update::Checkpoints(Box::new(checkpoints))), Ok(()))
+                    }
+                    Ok(Reply::ThreadDiff { diff }) => (Some(Update::Diff(Box::new(diff))), Ok(())),
+                    Ok(Reply::ThreadRestore { restore }) => {
+                        (Some(Update::Restore(Box::new(restore))), Ok(()))
+                    }
+                    result => (None, result.map(|_| ())),
                 };
+                if let Some(read) = read
+                    && to.send((0, read)).is_err()
+                {
+                    return;
+                }
                 if to.send((0, Update::Answer(order, result))).is_err() {
                     return;
                 }
@@ -234,6 +244,12 @@ fn events(
                 _ => return Err(ControlError::InvalidReply),
             };
         }
+        // ponytail: read with every page; only after a turn ends if it ever costs something.
+        let usage = match client.call_until(Operation::ThreadUsage { thread }, soon()) {
+            Ok(Reply::ThreadUsage { usage }) => Some(Box::new(usage)),
+            // An older daemon does not know it: the chat goes on without it.
+            _ => None,
+        };
         let cut = place.is_none() && after > 0;
         after = page.events.last().map_or(after, |e| e.seq);
         *place = Some(after);
@@ -248,6 +264,7 @@ fn events(
             info: Box::new(info),
             requests,
             queue,
+            usage,
         };
         if !tell(news) {
             return Ok(());

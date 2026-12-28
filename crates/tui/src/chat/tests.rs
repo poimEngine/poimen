@@ -1,5 +1,8 @@
 use super::*;
 use poimen_domain::thread::Choice as Offered;
+use poimen_protocol::v2::threads::{
+    RestoreEdge, RestorePlan, ThreadCheckpoints, TurnCheckpoint, TurnDiff,
+};
 use ratatui::{Terminal, backend::TestBackend};
 use std::sync::mpsc::{Receiver, channel};
 
@@ -53,6 +56,7 @@ fn info(thread: Uuid) -> ThreadInfo {
         role: None,
         mode: None,
         forked_from: None,
+        limit: None,
     }
 }
 fn press(chat: &mut Chat, keys: &str) {
@@ -73,10 +77,17 @@ fn control(chat: &mut Chat, c: char) -> After {
     chat.key(KeyEvent::new(KeyCode::Char(c), KeyModifiers::CONTROL))
 }
 fn screen(chat: &mut Chat) -> String {
-    let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
+    screen_at(chat, 80, 24)
+}
+fn screen_at(chat: &mut Chat, width: u16, height: u16) -> String {
+    let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
     let draw = |f: &mut ratatui::Frame<'_>| draw(f, chat, true, ratatui::style::Color::Blue);
     terminal.draw(draw).unwrap();
-    let cells = terminal.backend().buffer().content().chunks(80);
+    let cells = terminal
+        .backend()
+        .buffer()
+        .content()
+        .chunks(usize::from(width));
     let rows = cells.map(|row| row.iter().map(|c| c.symbol()).collect::<String>());
     rows.collect::<Vec<_>>().join("\n")
 }
@@ -114,6 +125,7 @@ fn news(chat: &mut Chat, turn: Uuid, changes: Vec<ThreadChange>, requests: Vec<T
         info: Box::new(info(thread)),
         requests,
         queue: None,
+        usage: None,
     });
 }
 fn permission(thread: Uuid, detail: &str) -> ThreadRequest {
@@ -349,7 +361,7 @@ fn a_new_conversation_asks_who_answers() {
     let (mut chat, orders) = chat();
     chat.vendors.clear();
     press(&mut chat, "n");
-    assert!(chat.note.contains("acp_mode"));
+    assert!(chat.note.contains("ACP adapter"));
     chat.vendors = vec!["one".into(), "two".into()];
     press(&mut chat, "nn");
     let new = orders.try_recv().unwrap();
@@ -367,6 +379,7 @@ fn a_new_conversation_asks_who_answers() {
         info: Box::new(empty),
         requests: vec![],
         queue: None,
+        usage: None,
     });
     press(&mut chat, "\r");
     let Order::Send { vendor, thread, .. } = orders.try_recv().unwrap() else {
@@ -459,6 +472,7 @@ fn what_waits_is_changed_and_only_the_message_that_was_asked_is_removed() {
                 messages,
                 next: None,
             }),
+            usage: None,
         });
     };
     wait(&mut chat, vec![], false);
@@ -662,4 +676,381 @@ fn the_mode_is_chosen_from_what_the_agent_has_and_says_what_it_covers() {
     assert!(screen(&mut chat).contains("no mode that is allowed here"));
     press(&mut chat, "\r\u{1b}");
     assert!(taken.try_recv().is_err());
+}
+
+#[test]
+fn usage_shows_each_provider_apart_and_says_what_is_unknown() {
+    use poimen_domain::thread::Usage;
+    use poimen_protocol::v2::threads::{ThreadUsage, TurnUsage, UsageTotal};
+    let (mut chat, _orders) = chat();
+    let thread = Uuid::now_v7();
+    chat.enter(thread, Mode::Read);
+    press(&mut chat, "U");
+    assert!(screen(&mut chat).contains("does not report usage yet"));
+    let claude = Usage {
+        account: Some("Anthropic API key".into()),
+        model: Some("claude-opus-5-6".into()),
+        input_tokens: Some(20),
+        total_tokens: Some(30),
+        session_cost: Some("0.00042".into()),
+        currency: Some("USD".into()),
+        ..Usage::default()
+    };
+    let turn = |vendor: &str, usage: Usage| TurnUsage {
+        turn: Uuid::now_v7(),
+        vendor: Some(vendor.into()),
+        usage,
+    };
+    let window = Usage {
+        context_used: Some(15),
+        context_size: Some(1_000_000),
+        ..claude.clone()
+    };
+    let usage = ThreadUsage {
+        thread,
+        turns: vec![turn("claude", window), turn("codex", Usage::default())],
+        omitted: 0,
+        totals: vec![
+            UsageTotal {
+                vendor: Some("claude".into()),
+                turns: 1,
+                usage: claude,
+            },
+            UsageTotal {
+                vendor: Some("codex".into()),
+                turns: 1,
+                usage: Usage::default(),
+            },
+        ],
+    };
+    chat.apply(Update::Events {
+        cut: false,
+        events: vec![],
+        info: Box::new(info(thread)),
+        requests: vec![],
+        queue: None,
+        usage: Some(Box::new(usage)),
+    });
+    let shown = screen(&mut chat);
+    assert!(
+        shown.contains("claude | account Anthropic API key | model claude-opus-5-6 | 1 turn"),
+        "{shown}"
+    );
+    assert!(shown.contains("in 20  out unknown  total 30"), "{shown}");
+    assert!(shown.contains("spend   0.00042 USD"), "{shown}");
+    assert!(shown.contains("context 15 of 1000000 tokens"), "{shown}");
+    assert!(
+        shown.contains("codex | account unknown | model unknown"),
+        "{shown}"
+    );
+    // Never a combined percentage.
+    assert!(!shown.contains('%'));
+    press(&mut chat, "\u{1b}");
+    assert!(!screen(&mut chat).contains("Usage, as the provider"));
+}
+
+#[test]
+fn usage_scrolls_without_moving_the_conversation() {
+    use poimen_domain::thread::Usage;
+    use poimen_protocol::v2::threads::{ThreadUsage, UsageTotal};
+    let (mut chat, _) = chat();
+    let thread = Uuid::now_v7();
+    chat.enter(thread, Mode::Read);
+    let totals = (1..=5)
+        .map(|i| UsageTotal {
+            vendor: Some("codex".into()),
+            turns: 1,
+            usage: Usage {
+                account: Some(format!("user-{i}")),
+                ..Default::default()
+            },
+        })
+        .collect();
+    chat.apply(Update::Events {
+        cut: false,
+        events: vec![],
+        info: Box::new(info(thread)),
+        requests: vec![],
+        queue: None,
+        usage: Some(Box::new(ThreadUsage {
+            thread,
+            turns: vec![],
+            omitted: 0,
+            totals,
+        })),
+    });
+    press(&mut chat, "g");
+    let spot = chat.talk.as_ref().unwrap().spot;
+    press(&mut chat, "U");
+    let first = screen(&mut chat);
+    assert!(first.contains("1-20/32") && first.contains("user-1"));
+    assert!(!first.contains("user-5"));
+    press(&mut chat, "j");
+    assert!(screen(&mut chat).contains("2-21/32"));
+    chat.key(KeyCode::Up.into());
+    assert!(screen(&mut chat).contains("1-20/32"));
+
+    let wheel = |kind| {
+        Event::Mouse(crossterm::event::MouseEvent {
+            kind,
+            column: 8,
+            row: 5,
+            modifiers: KeyModifiers::NONE,
+        })
+    };
+    chat.event(&wheel(MouseEventKind::ScrollDown));
+    assert!(screen(&mut chat).contains("4-23/32"));
+    chat.event(&wheel(MouseEventKind::ScrollUp));
+    assert!(screen(&mut chat).contains("1-20/32"));
+
+    chat.key(KeyCode::PageDown.into());
+    let last = screen(&mut chat);
+    assert!(last.contains("13-32/32") && last.contains("user-5"));
+    assert!(last.contains("Quota windows") && last.contains("Read "));
+    chat.key(KeyCode::PageUp.into());
+    assert!(screen(&mut chat).contains("1-20/32"));
+    press(&mut chat, "G");
+    assert!(screen(&mut chat).contains("user-5"));
+    // Resizing clamps the offset and long lines wrap instead of disappearing.
+    let tall = screen_at(&mut chat, 80, 40);
+    assert!(tall.contains("user-1") && tall.contains("user-5"));
+    chat.key(KeyCode::End.into());
+    assert!(screen_at(&mut chat, 40, 16).contains("user-5"));
+    chat.key(KeyCode::Home.into());
+    assert!(screen_at(&mut chat, 40, 16).contains("user-1"));
+
+    press(&mut chat, "Gq");
+    assert_eq!(chat.talk.as_ref().unwrap().spot, spot);
+    assert_eq!(chat.talk.as_ref().unwrap().mode, Mode::Read);
+    press(&mut chat, "U");
+    assert!(screen(&mut chat).contains("1-20/32"));
+    press(&mut chat, "U");
+    assert_eq!(chat.talk.as_ref().unwrap().mode, Mode::Read);
+}
+
+fn point(turn: Uuid, edge: &str, state: &str) -> TurnCheckpoint {
+    TurnCheckpoint {
+        turn,
+        edge: edge.into(),
+        state: state.into(),
+        refname: None,
+        commit: None,
+        detail: (state == "failed").then(|| "index.lock exists".into()),
+        at_ms: 0,
+    }
+}
+/// Two turns, and the cursor on the first one.
+fn two_turns(chat: &mut Chat) -> (Uuid, Uuid, Uuid) {
+    let thread = Uuid::now_v7();
+    chat.enter(thread, Mode::Read);
+    let (first, second) = (Uuid::now_v7(), Uuid::now_v7());
+    news(
+        chat,
+        first,
+        said("a", ItemKind::AgentMessage, "one"),
+        vec![],
+    );
+    news(
+        chat,
+        second,
+        said("b", ItemKind::AgentMessage, "two"),
+        vec![],
+    );
+    press(chat, "g");
+    (thread, first, second)
+}
+fn plan(thread: Uuid, source: Uuid, edge: RestoreEdge) -> RestorePlan {
+    RestorePlan {
+        thread,
+        source,
+        edge,
+        write: vec!["src/main.rs".into()],
+        remove: vec!["notes.txt".into()],
+        staged: vec!["src/main.rs".into()],
+        skipped: vec!["big.bin".into()],
+        warning: "Files only. The conversation stays at its current turn.".into(),
+        confirm: "abc123".into(),
+        backup: None,
+    }
+}
+
+#[test]
+fn the_focused_turn_shows_its_diff_and_a_missing_checkpoint_blocks_restore() {
+    let (mut chat, orders) = chat();
+    let (thread, first, second) = two_turns(&mut chat);
+    press(&mut chat, "d");
+    assert_eq!(orders.try_recv(), Ok(Order::Checkpoints { thread }));
+    let turn = first;
+    assert_eq!(orders.try_recv(), Ok(Order::Diff { thread, turn }));
+    assert!(screen(&mut chat).contains("Loading"));
+    chat.apply(Update::Checkpoints(Box::new(ThreadCheckpoints {
+        thread,
+        backups: vec![],
+        checkpoints: vec![
+            point(first, "start", "failed"),
+            point(first, "end", "saved"),
+            point(second, "start", "saved"),
+        ],
+        omitted: 0,
+    })));
+    chat.apply(Update::Diff(Box::new(TurnDiff {
+        thread,
+        turn: first,
+        stat: " src/main.rs | 1 +".into(),
+        patch: "--- a/src/main.rs\n+++ b/src/main.rs\n+fn main() {}\u{1b}[2J".into(),
+        cut: true,
+    })));
+    let shown = screen(&mut chat);
+    assert!(
+        shown.contains("before: failed (index.lock exists)"),
+        "{shown}"
+    );
+    assert!(shown.contains("after: saved"), "{shown}");
+    assert!(shown.contains("+fn main() {}"), "{shown}");
+    assert!(shown.contains("[patch cut]"), "{shown}");
+    assert!(!shown.contains('\u{1b}'));
+    // Nothing to go back to before this turn.
+    press(&mut chat, "r");
+    assert!(orders.try_recv().is_err());
+    assert!(screen(&mut chat).contains("No checkpoint before this turn"));
+    press(&mut chat, "R");
+    let edge = RestoreEdge::End;
+    let preview = Order::Restore {
+        thread,
+        source: first,
+        edge,
+        confirm: None,
+    };
+    assert_eq!(orders.try_recv(), Ok(preview));
+    // A diff that comes late for another turn does not replace this one.
+    chat.apply(Update::Diff(Box::new(TurnDiff {
+        thread,
+        turn: second,
+        stat: String::new(),
+        patch: "+other".into(),
+        cut: false,
+    })));
+    assert!(!screen(&mut chat).contains("+other"));
+    press(&mut chat, "q");
+    assert_eq!(chat.talk.as_ref().unwrap().mode, Mode::Read);
+}
+
+#[test]
+fn a_restore_shows_what_changes_and_runs_only_after_yes() {
+    let (mut chat, orders) = chat();
+    let (thread, first, _) = two_turns(&mut chat);
+    press(&mut chat, "d");
+    while orders.try_recv().is_ok() {}
+    chat.apply(Update::Checkpoints(Box::new(ThreadCheckpoints {
+        thread,
+        backups: vec![],
+        checkpoints: vec![point(first, "start", "saved")],
+        omitted: 0,
+    })));
+    press(&mut chat, "r");
+    let edge = RestoreEdge::Start;
+    let ask = |confirm: Option<&str>| Order::Restore {
+        thread,
+        source: first,
+        edge,
+        confirm: confirm.map(Into::into),
+    };
+    assert_eq!(orders.try_recv(), Ok(ask(None)));
+    chat.apply(Update::Restore(Box::new(plan(thread, first, edge))));
+    let shown = screen(&mut chat);
+    for words in [
+        "Write  src/main.rs",
+        "Remove notes.txt",
+        "Staged src/main.rs",
+        "Kept   big.bin",
+        "current files are saved first",
+        "conversation stays",
+        "y restore",
+    ] {
+        assert!(shown.contains(words), "{words}\n{shown}");
+    }
+    // Any other key says no and nothing is sent.
+    press(&mut chat, "n");
+    assert!(orders.try_recv().is_err());
+    assert!(matches!(
+        chat.talk.as_ref().unwrap().mode,
+        Mode::Turn { .. }
+    ));
+    press(&mut chat, "r");
+    assert_eq!(orders.try_recv(), Ok(ask(None)));
+    chat.apply(Update::Restore(Box::new(plan(thread, first, edge))));
+    press(&mut chat, "y");
+    assert_eq!(orders.try_recv(), Ok(ask(Some("abc123"))));
+    // A second y does not send it again.
+    press(&mut chat, "y");
+    assert!(orders.try_recv().is_err());
+    // The files changed meanwhile: the daemon refuses and nothing was touched.
+    chat.answered(ask(Some("abc123")), Err("conflict".into()));
+    assert!(screen(&mut chat).contains("Not restored: conflict"));
+    // Done: it reads the checkpoints again and says how to undo it.
+    let backup = Uuid::now_v7();
+    let done = RestorePlan {
+        backup: Some(backup),
+        ..plan(thread, first, edge)
+    };
+    // The user went back to the conversation before it was done.
+    press(&mut chat, "q");
+    chat.apply(Update::Restore(Box::new(done)));
+    assert_eq!(orders.try_recv(), Ok(Order::Checkpoints { thread }));
+    assert!(screen(&mut chat).contains("Restored. u undoes it"));
+    assert_eq!(chat.talk.as_ref().unwrap().mode, Mode::Read);
+    press(&mut chat, "d");
+    while orders.try_recv().is_ok() {}
+    chat.apply(Update::Checkpoints(Box::new(ThreadCheckpoints {
+        thread,
+        backups: vec![backup, Uuid::now_v7()],
+        checkpoints: vec![point(first, "start", "saved")],
+        omitted: 0,
+    })));
+    press(&mut chat, "u");
+    let undo = Order::Restore {
+        thread,
+        source: backup,
+        edge: RestoreEdge::Undo,
+        confirm: None,
+    };
+    assert_eq!(orders.try_recv(), Ok(undo));
+}
+
+#[test]
+fn fork_from_a_turn_opens_a_new_thread_and_leaves_this_one() {
+    let (mut chat, orders) = chat();
+    let (thread, first, _) = two_turns(&mut chat);
+    press(&mut chat, "f");
+    let Ok(Order::Fork {
+        thread: from,
+        id,
+        turn,
+    }) = orders.try_recv()
+    else {
+        panic!("no fork");
+    };
+    assert_eq!((from, turn), (thread, first));
+    assert!(orders.try_recv().is_err());
+    // Still here until the daemon makes it.
+    assert_eq!(chat.talk.as_ref().unwrap().thread, thread);
+    let order = Order::Fork { thread, id, turn };
+    chat.answered(order.clone(), Err("turn_active".into()));
+    assert!(screen(&mut chat).contains("Not forked: turn_active"));
+    chat.answered(order, Ok(()));
+    let talk = chat.talk.as_ref().unwrap();
+    assert_eq!((talk.thread, &talk.mode), (id, &Mode::Read));
+    // From the diff of a turn too.
+    let (mut chat, orders) = self::chat();
+    let (thread, first, _) = two_turns(&mut chat);
+    press(&mut chat, "d");
+    while orders.try_recv().is_ok() {}
+    press(&mut chat, "f");
+    let Ok(Order::Fork {
+        thread: from, turn, ..
+    }) = orders.try_recv()
+    else {
+        panic!("no fork");
+    };
+    assert_eq!((from, turn), (thread, first));
 }
