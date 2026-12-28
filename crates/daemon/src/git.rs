@@ -18,6 +18,7 @@ use std::sync::{Condvar, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 use uuid::Uuid;
 
+pub(crate) mod checkpoints;
 mod files;
 mod jobs;
 mod pulls;

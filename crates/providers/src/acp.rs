@@ -242,6 +242,9 @@ pub struct Acp {
     /// The account the agent says it works with, as it names it.
     #[serde(default)]
     account: Option<String>,
+    /// When a usage limit that the provider reported in this turn ends (P69).
+    #[serde(default)]
+    limit_resets_ms: Option<i64>,
     /// The session to go on with, if any (P66).
     #[serde(default)]
     origin: Origin,
@@ -267,6 +270,38 @@ pub enum Origin {
     Resume(String),
     /// A provider session to copy into a new one.
     Fork(String),
+}
+
+const LIMITED: &str = "The account of the agent reached its usage limit.";
+
+/// Milliseconds since 1970 of `YYYY-MM-DDTHH:MM:SS[.fff]Z`. Anything else: `None`.
+pub fn iso_ms(text: &str) -> Option<i64> {
+    let b = text.as_bytes();
+    let shape = [(4, b'-'), (7, b'-'), (10, b'T'), (13, b':'), (16, b':')];
+    if b.len() < 20 || !text.ends_with('Z') || shape.iter().any(|&(i, c)| b[i] != c) {
+        return None;
+    }
+    let n = |r: std::ops::Range<usize>| text.get(r)?.parse::<i64>().ok();
+    let (y, m, d) = (n(0..4)?, n(5..7)?, n(8..10)?);
+    let (h, min, s) = (n(11..13)?, n(14..16)?, n(17..19)?);
+    let millis = match &text[19..text.len() - 1] {
+        "" => 0,
+        f if f.len() > 1 && f.len() <= 10 && f.starts_with('.') => {
+            let digits = &f[1..f.len().min(4)];
+            digits.parse::<i64>().ok()? * 10i64.pow(3 - digits.len() as u32)
+        }
+        _ => return None,
+    };
+    if !(1..=12).contains(&m) || !(1..=31).contains(&d) || h > 23 || min > 59 || s > 60 {
+        return None;
+    }
+    // Days from 1970-01-01 of a civil date (Howard Hinnant's algorithm).
+    let y = if m <= 2 { y - 1 } else { y };
+    let era = y.div_euclid(400);
+    let yoe = y - era * 400;
+    let doy = (153 * ((m + 9) % 12) + 2) / 5 + d - 1;
+    let days = era * 146_097 + yoe * 365 + yoe / 4 - yoe / 100 + doy - 719_468;
+    Some(((days * 24 + h) * 60 + min) * 60_000 + s * 1000 + millis)
 }
 
 /// Told when an agent could not go on with its earlier session.
@@ -441,6 +476,7 @@ impl Acp {
             steers: BTreeMap::new(),
             asked: BTreeMap::new(),
             account: None,
+            limit_resets_ms: None,
             origin,
             continued: false,
             summarised: false,
@@ -640,6 +676,16 @@ impl Acp {
             (Some("$/cancel_request"), None) => {
                 self.withdrawn(&message["params"]["requestId"], &mut step)
             }
+            // Codex: a meter at its limit, and when it ends.
+            (Some("quota/status_update"), None) => {
+                let pools = message["params"]["pools"].as_array().into_iter().flatten();
+                let meters = pools.flat_map(|p| p["meters"].as_array().into_iter().flatten());
+                let exceeded = meters.filter(|m| m["status"] == "exceeded");
+                let resets = exceeded.filter_map(|m| m["resetsAt"].as_str().and_then(iso_ms));
+                if let Some(at) = resets.max() {
+                    self.limit_resets_ms = Some(at);
+                }
+            }
             (Some("auth/status_update"), None) => {
                 let accounts = message["params"]["accounts"].as_array();
                 let active = accounts.into_iter().flatten().find(|a| a["active"] == true);
@@ -689,8 +735,19 @@ impl Acp {
                 self.phase = Phase::Ready;
                 self.asked.clear();
                 self.steers.values_mut().for_each(|item| *item = None);
+                // A limit is confirmed by the kind of the error (Claude) or by a
+                // meter at its limit in this turn (Codex), never by its words.
+                let resets = self.limit_resets_ms.take();
+                let kind = &message["error"]["data"]["errorKind"];
+                let limited = *kind == "rate_limit" || resets.is_some();
+                if limited {
+                    step.events.push(AgentEvent::Limit {
+                        resets_at_ms: resets,
+                    });
+                }
                 step.events.extend(match code {
                     AUTH_REQUIRED => failure(SIGN_IN),
+                    _ if limited => failure(LIMITED),
                     _ => failure(&format!("The agent answered with error {code}.")),
                 });
             }
@@ -1045,6 +1102,13 @@ impl Acp {
                 return Ok(());
             }
             "usage_update" => {
+                // Claude with an account that has limits: its state and when it ends.
+                let limit = &update["_meta"]["_claude/rateLimit"];
+                if limit["status"] == "rejected"
+                    && let Some(at) = limit["resetsAt"].as_i64()
+                {
+                    self.limit_resets_ms = Some(at.saturating_mul(1000));
+                }
                 // Only a turn has somewhere to keep it.
                 if self.in_turn() {
                     events.push(AgentEvent::Usage(context_usage(update, &self.account)));
@@ -1753,5 +1817,26 @@ mod tests {
         };
         (0..4).for_each(|id| assert!(acp.receive(&call(id)).is_ok()));
         assert_eq!(acp.receive(&call(4)), Err(Fault::TooLarge));
+    }
+}
+
+#[cfg(test)]
+mod iso_tests {
+    use super::iso_ms;
+
+    #[test]
+    fn only_a_complete_utc_time_is_read() {
+        assert_eq!(iso_ms("1970-01-01T00:00:00Z"), Some(0));
+        assert_eq!(iso_ms("2026-12-28T10:12:47.000Z"), Some(1_798_452_767_000));
+        assert_eq!(iso_ms("2000-02-29T12:00:00.5Z"), Some(951_825_600_500));
+        for bad in [
+            "2026-12-28T10:12:47+01:00",
+            "2026-13-01T00:00:00Z",
+            "tomorrow",
+            "2026-12-28 10:12:47Z",
+            "",
+        ] {
+            assert_eq!(iso_ms(bad), None, "{bad}");
+        }
     }
 }

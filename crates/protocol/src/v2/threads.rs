@@ -53,6 +53,9 @@ pub struct ThreadInfo {
     /// The thread it was forked from (P66).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub forked_from: Option<ThreadFork>,
+    /// Its last usage limit, while it waits or is scheduled (P69).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub limit: Option<ThreadLimit>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -234,6 +237,68 @@ pub struct ThreadRequests {
     /// There are more: pass it as `after`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub next: Option<u64>,
+}
+
+/// The checkpoint of the start or the end of a turn (P64, ADR-0022).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct TurnCheckpoint {
+    pub turn: Uuid,
+    /// `start` or `end`.
+    pub edge: String,
+    /// `saved`, `failed`, `skipped` (the repository is over its limit) or
+    /// `none` (the folder is not in Git).
+    pub state: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub refname: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub commit: Option<String>,
+    /// Why it failed or was skipped, or the files it left out.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
+    pub at_ms: i64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct ThreadCheckpoints {
+    pub thread: Uuid,
+    /// The last ones, oldest first.
+    pub checkpoints: Vec<TurnCheckpoint>,
+    /// Older ones left out of this reply.
+    #[serde(default)]
+    pub omitted: u64,
+}
+
+/// What changed in the folder during a turn: between its two checkpoints.
+/// Who changed it is not known; other programs may have written too.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct TurnDiff {
+    pub thread: Uuid,
+    pub turn: Uuid,
+    pub stat: String,
+    pub patch: String,
+    /// The patch was longer and was cut.
+    #[serde(default)]
+    pub cut: bool,
+}
+
+/// The last usage limit of a thread (P69).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct ThreadLimit {
+    /// The turn that the provider refused.
+    pub turn: Uuid,
+    /// When the limit ends, if the provider said so as a time.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resets_at_ms: Option<i64>,
+    pub seen_at_ms: i64,
+    /// `waiting` (for the operator), `scheduled`, `done` or `cancelled`.
+    pub state: String,
+    /// What is sent when it goes on.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub message: Option<String>,
 }
 
 /// What one turn cost, as its provider reported it (P68).

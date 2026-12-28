@@ -1511,6 +1511,74 @@
         },
         {
           "additionalProperties": false,
+          "description": "The checkpoints of the turns of a thread (P64): saved, failed, skipped\nor none (not in Git).",
+          "properties": {
+            "method": {
+              "const": "thread_checkpoints",
+              "type": "string"
+            },
+            "thread": {
+              "format": "uuid",
+              "type": "string"
+            }
+          },
+          "required": [
+            "method",
+            "thread"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "description": "What changed in the folder of the thread during `turn`, between its two\ncheckpoints. It does not say who changed it.",
+          "properties": {
+            "method": {
+              "const": "thread_diff",
+              "type": "string"
+            },
+            "thread": {
+              "format": "uuid",
+              "type": "string"
+            },
+            "turn": {
+              "format": "uuid",
+              "type": "string"
+            }
+          },
+          "required": [
+            "method",
+            "thread",
+            "turn"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "description": "Allow the thread to go on once, with `text`, when its usage limit ends\n(P69). Only a limit whose end the provider said, and that has not come.\nSending, interrupting or closing the thread cancels it.",
+          "properties": {
+            "method": {
+              "const": "thread_continue",
+              "type": "string"
+            },
+            "text": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "thread": {
+              "format": "uuid",
+              "type": "string"
+            }
+          },
+          "required": [
+            "method",
+            "thread"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
           "description": "What the agent of the thread may do, and why.",
           "properties": {
             "method": {
