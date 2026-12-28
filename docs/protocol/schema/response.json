@@ -1771,6 +1771,38 @@
         },
         {
           "properties": {
+            "checkpoints": {
+              "$ref": "#/$defs/ThreadCheckpoints"
+            },
+            "type": {
+              "const": "thread_checkpoints",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "checkpoints"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "diff": {
+              "$ref": "#/$defs/TurnDiff"
+            },
+            "type": {
+              "const": "thread_diff",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "diff"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
             "page": {
               "$ref": "#/$defs/ThreadRequests"
             },
@@ -2287,6 +2319,33 @@
         }
       ]
     },
+    "ThreadCheckpoints": {
+      "properties": {
+        "checkpoints": {
+          "description": "The last ones, oldest first.",
+          "items": {
+            "$ref": "#/$defs/TurnCheckpoint"
+          },
+          "type": "array"
+        },
+        "omitted": {
+          "default": 0,
+          "description": "Older ones left out of this reply.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "thread": {
+          "format": "uuid",
+          "type": "string"
+        }
+      },
+      "required": [
+        "thread",
+        "checkpoints"
+      ],
+      "type": "object"
+    },
     "ThreadEvent": {
       "properties": {
         "change": {
@@ -2731,6 +2790,84 @@
         "thread",
         "turns",
         "totals"
+      ],
+      "type": "object"
+    },
+    "TurnCheckpoint": {
+      "description": "The checkpoint of the start or the end of a turn (P64, ADR-0022).",
+      "properties": {
+        "at_ms": {
+          "format": "int64",
+          "type": "integer"
+        },
+        "commit": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "detail": {
+          "description": "Why it failed or was skipped, or the files it left out.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "edge": {
+          "description": "`start` or `end`.",
+          "type": "string"
+        },
+        "refname": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "state": {
+          "description": "`saved`, `failed`, `skipped` (the repository is over its limit) or\n`none` (the folder is not in Git).",
+          "type": "string"
+        },
+        "turn": {
+          "format": "uuid",
+          "type": "string"
+        }
+      },
+      "required": [
+        "turn",
+        "edge",
+        "state",
+        "at_ms"
+      ],
+      "type": "object"
+    },
+    "TurnDiff": {
+      "description": "What changed in the folder during a turn: between its two checkpoints.\nWho changed it is not known; other programs may have written too.",
+      "properties": {
+        "cut": {
+          "default": false,
+          "description": "The patch was longer and was cut.",
+          "type": "boolean"
+        },
+        "patch": {
+          "type": "string"
+        },
+        "stat": {
+          "type": "string"
+        },
+        "thread": {
+          "format": "uuid",
+          "type": "string"
+        },
+        "turn": {
+          "format": "uuid",
+          "type": "string"
+        }
+      },
+      "required": [
+        "thread",
+        "turn",
+        "stat",
+        "patch"
       ],
       "type": "object"
     },

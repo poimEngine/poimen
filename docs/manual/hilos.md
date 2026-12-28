@@ -170,6 +170,18 @@ Cuando la cuenta del agente llega a su límite, el turno falla con «The account
 - Enviar otro mensaje, interrumpir o cerrar el hilo anula la continuación, y borrarlo también.
 - Un reinicio del daemon, un cambio de reloj o un segundo aviso del mismo límite no producen dos continuaciones.
 
+## Checkpoints de cada turno
+
+Si la carpeta del hilo está en un repositorio Git, Poimen guarda su estado al empezar y al terminar cada turno ([ADR-0022](https://github.com/poimEngine/poimen-context/blob/main/11-decisiones/ADR-0022.md)).
+
+- Son commits sin rama bajo `refs/poimen/checkpoints/<hilo>/<turno>-start|end`. Tu rama, tu índice, `HEAD`, tus archivos y tus hooks no cambian.
+- Entran los archivos con seguimiento, preparados o no, y los nuevos que no estén ignorados. No entran los ignorados ni los de más de 50 MiB; estos últimos quedan anotados. En una carpeta sin Git no hay checkpoint.
+- `poimen thread checkpoints HILO` los lista. `poimen thread diff HILO TURNO` enseña qué cambió durante el turno. No dice quién lo cambió, porque otros programas pueden haber escrito a la vez.
+- Si la captura del principio falla o se omite porque el repositorio ya ocupa más de 8 GiB, el turno sigue y lo avisa con una nota de Poimen.
+- Se guardan los últimos 100 turnos de cada hilo y nada de más de 30 días. Borrar el hilo borra sus referencias, y el siguiente `git gc` libera el espacio.
+- `git push`, `--all` y `--tags` no las suben. `git push --mirror` sí, y `git log --all` las muestra.
+- Medido en local: un repositorio de 20.000 archivos tarda entre 70 y 110 ms por captura, y un turno que cambia 100 archivos añade unos 0,8 MiB.
+
 ## Reanudar y bifurcar
 
 - **Reanudar:** si el agente de un hilo se cerró, el siguiente mensaje abre otro proceso que continúa la sesión del proveedor, siempre que el agente declare `resume` y lo confirme. Claude (`claude-agent-acp`) y Codex (`codex-acp`) lo declaran. Un hilo que tiene un agente abierto no se puede continuar en otro proceso.

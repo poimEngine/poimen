@@ -4,6 +4,7 @@ use super::control::{level, limits};
 use super::{Shared, capacity, handle_stop, lock, start_reserved};
 use crate::ThreadError;
 use crate::agent_channel::{AgentChannel, Received};
+use crate::git::checkpoints::{self, Capture};
 use crate::store::ThreadRecord;
 use crate::transport::session_dir;
 use poimen_config::{VendorSpec, is_command_on_path};
@@ -11,6 +12,7 @@ use poimen_domain::session::SessionId;
 use poimen_domain::thread::{AgentEvent, STEER_ITEM};
 use poimen_domain::topology::MachineId;
 use poimen_protocol::holder::FrameKind;
+use poimen_protocol::v2::threads::TurnCheckpoint;
 use poimen_protocol::v2::threads::{MAX_MESSAGE, RequestAnswer, SentMessage, ThreadRequest};
 use poimen_protocol::{ErrorCode, ResponseBody};
 use poimen_providers::acp::{Acp, Fault, Origin, failure};
@@ -22,6 +24,90 @@ use std::sync::{Arc, Mutex, MutexGuard, Weak};
 use std::thread;
 use std::time::{Duration, Instant};
 use uuid::Uuid;
+
+/// Checkpoints kept per thread, and for how long (ADR-0022 §4).
+// ponytail: fixed limits; move them to `[threads]` if someone needs others.
+const KEEP_TURNS: usize = 100;
+const KEEP_MS: i64 = 30 * 24 * 3600 * 1000;
+/// No checkpoint once the objects of the repository take more than this.
+const MAX_OBJECTS: u64 = 8 << 30;
+
+/// Capture the folder of `thread` at one edge of `turn`. A failure is recorded
+/// and, at the start, told in the turn; it never changes how the turn goes.
+pub(super) fn checkpoint(shared: &Shared, thread: Uuid, turn: Uuid, edge: &'static str) {
+    let Ok(record) = lock(&shared.store).thread(thread) else {
+        return;
+    };
+    let refname = format!("{}/{thread}/{turn}-{edge}", checkpoints::ROOT);
+    let message = format!("poimen checkpoint\n\nthread {thread}\nturn {turn}\nedge {edge}");
+    let (state, commit, detail) =
+        match checkpoints::capture(&record.cwd, &refname, &message, MAX_OBJECTS) {
+            Ok(Capture::Saved { commit, skipped }) => {
+                let left = (!skipped.is_empty())
+                    .then(|| format!("left out, over 50 MiB: {}", skipped.join(", ")));
+                ("saved", Some(commit), left)
+            }
+            Ok(Capture::NotGit) => ("none", None, None),
+            Ok(Capture::Full { used }) => (
+                "skipped",
+                None,
+                Some(format!("the repository already takes {} MiB", used >> 20)),
+            ),
+            Err(e) => ("failed", None, Some(e)),
+        };
+    let point = TurnCheckpoint {
+        turn,
+        edge: edge.into(),
+        state: state.into(),
+        refname: commit.as_ref().map(|_| refname),
+        commit,
+        detail: detail.clone(),
+        at_ms: now_ms() as i64,
+    };
+    let mut store = lock(&shared.store);
+    let _ = store.record_checkpoint(thread, turn, &point);
+    if edge == "start" && matches!(state, "failed" | "skipped") {
+        let why = detail.unwrap_or_default();
+        let text = format!("No checkpoint at the start of this turn: {why}. The turn goes on.");
+        let _ = store.notice(&owner(shared), thread, "checkpoint", &text);
+    }
+    drop(store);
+    if edge == "end" {
+        prune(shared, thread, &record.cwd);
+    }
+    shared.control.signal();
+}
+
+/// Keep the checkpoints of the last turns, never one that is being read.
+fn prune(shared: &Shared, thread: Uuid, cwd: &std::path::Path) {
+    let Ok(all) = lock(&shared.store).thread_checkpoints(thread) else {
+        return;
+    };
+    let mut turns: Vec<Uuid> = vec![];
+    for point in &all {
+        if !turns.contains(&point.turn) {
+            turns.push(point.turn);
+        }
+    }
+    let old = turns.len().saturating_sub(KEEP_TURNS);
+    let oldest = now_ms() as i64 - KEEP_MS;
+    let in_use = lock(&shared.checkpoints_in_use).clone();
+    let gone: Vec<String> = all
+        .iter()
+        .filter(|p| turns[..old].contains(&p.turn) || p.at_ms < oldest)
+        .filter_map(|p| p.refname.clone())
+        .filter(|r| !in_use.contains(r))
+        .collect();
+    if !gone.is_empty() && checkpoints::delete(cwd, &gone).is_ok() {
+        let _ = lock(&shared.store).forget_checkpoints(thread, &gone);
+    }
+}
+
+fn now_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_millis() as u64)
+}
 
 /// From the start of the process until it accepts a message.
 const START_LIMIT: Duration = Duration::from_secs(60);
@@ -304,30 +390,53 @@ fn run(
     message: String,
     agent: Result<Agent, &'static str>,
 ) {
-    if let Some(talk) = live.get(&thread) {
-        let mut talk = lock(talk);
-        talk.message = Some(message);
-        if let Err(why) = talk.prepare(shared, thread) {
-            let owner = owner(shared);
-            if lock(&shared.store)
-                .reject_prompt(&owner, thread, why)
-                .is_err()
+    if let Some(talk) = live.get(&thread).cloned() {
+        let turn = lock(&shared.store).active_turn(thread).ok().flatten();
+        drop(live);
+        let shared = shared.clone();
+        let give = move || {
+            let Some(turn) = turn else { return };
+            checkpoint(&shared, thread, turn, "start");
+            let live = lock(&shared.conversations);
+            // Capture ran without the locks. A stop or restart may have replaced
+            // this session or ended the turn while Git was running.
+            if !live.get(&thread).is_some_and(|t| Arc::ptr_eq(t, &talk)) {
+                return;
+            }
+            let mut talk = lock(&talk);
+            if talk.closing || lock(&shared.store).active_turn(thread).ok().flatten() != Some(turn)
             {
+                return;
+            }
+            talk.message = Some(message);
+            if let Err(why) = talk.prepare(&shared, thread) {
+                let owner = owner(&shared);
+                let failed = lock(&shared.store)
+                    .reject_prompt(&owner, thread, why)
+                    .is_err();
                 let session = talk.session;
-                talk.closing = true;
+                talk.closing = failed;
                 drop(talk);
                 drop(live);
-                close(
-                    shared,
-                    thread,
-                    session,
-                    failure("The conversation could not be saved."),
-                );
+                if failed {
+                    close(
+                        &shared,
+                        thread,
+                        session,
+                        failure("The conversation could not be saved."),
+                    );
+                } else {
+                    checkpoint(&shared, thread, turn, "end");
+                    shared.control.signal();
+                }
+                return;
             }
-            return;
+            // Without a process its reader ends the turn.
+            let _ = talk.flush();
+        };
+        if let Err(e) = thread::Builder::new().spawn(give) {
+            eprintln!("poimen: cannot give a message to its agent: {e}");
         }
-        // Without a process its reader ends the turn.
-        let _ = talk.flush();
         return;
     }
     let cwd = lock(&shared.store).thread(thread).map(|t| t.cwd);
@@ -557,6 +666,10 @@ const NOT_STARTED: &str = "The agent could not be started.";
 
 fn converse(weak: &Weak<Shared>, thread: Uuid, cwd: &str, agent: &Agent, talk: &Mutex<Talk>) {
     let Some(shared) = weak.upgrade() else { return };
+    let turn = lock(&shared.store).active_turn(thread);
+    if let Ok(Some(turn)) = turn {
+        checkpoint(&shared, thread, turn, "start");
+    }
     let (session, started) = start(&shared, thread, cwd, agent, talk);
     let dir = session.map(|id| session_dir(&shared.cfg.runtime_dir, id));
     drop(shared);
@@ -696,6 +809,10 @@ fn listen(
             .events
             .iter()
             .any(|e| matches!(e, AgentEvent::EndTurn(_)));
+        let ending = match over {
+            true => lock(&shared.store).active_turn(thread).ok().flatten(),
+            false => None,
+        };
         let state = talk.connection(&talk.acp, &step.send);
         let saved = lock(&shared.store).apply_agent_frame(
             &owner,
@@ -718,6 +835,10 @@ fn listen(
         }
         drop(talk);
         if over {
+            // Before the next turn can start, so that it has its own changes.
+            if let Some(turn) = ending {
+                checkpoint(&shared, thread, turn, "end");
+            }
             next(&shared, thread);
         }
         seq += 1;
@@ -739,10 +860,14 @@ fn close(shared: &Arc<Shared>, thread: Uuid, session: Option<SessionId>, mut why
     }
     let owner = owner(shared);
     let mut live = lock(&shared.conversations);
+    let ending = lock(&shared.store).active_turn(thread).ok().flatten();
     // If this fails, the next daemon repeats it.
     let _ = lock(&shared.store).interrupt_thread(&owner, thread, why);
     live.remove(&thread);
     drop(live);
+    if let Some(turn) = ending {
+        checkpoint(shared, thread, turn, "end");
+    }
     shared.control.signal();
     // What came while the agent was closing.
     next(shared, thread);

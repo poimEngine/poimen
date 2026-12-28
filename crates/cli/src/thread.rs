@@ -14,7 +14,8 @@ use std::path::Path;
 use std::time::{Duration, Instant};
 
 const USAGE: &str = "usage: poimen thread create W [--cwd DIR] [--title TEXT] [--role ROLE] [--mode MODE] [--request-id UUIDv7]
-  list [W] [--before THREAD] | show/close/usage THREAD | rename THREAD TITLE | delete THREAD --yes
+  list [W] [--before THREAD] | show/close/usage/checkpoints THREAD | rename THREAD TITLE | delete THREAD --yes
+  diff THREAD TURN
   mode THREAD [deny|ask|edit|full] [--vendor V]
   fork THREAD [--turn UID] [--title TEXT] [--worktree] [--request-id UUIDv7]
   continue THREAD [-- TEXT]   go on once when its usage limit ends
@@ -221,7 +222,7 @@ fn operation(runtime: &Path, command: &str, args: &[String]) -> Result<Operation
             &[],
         ),
         "list" => (&["--before"], &[]),
-        "show" | "close" | "rename" | "usage" => (&[], &[]),
+        "show" | "close" | "rename" | "usage" | "checkpoints" | "diff" => (&[], &[]),
         "delete" => (&[], &["--yes"]),
         "send" => (&["--vendor", "--request-id", "--attach"], &[]),
         "mode" => (&["--vendor"], &[]),
@@ -268,6 +269,10 @@ fn operation(runtime: &Path, command: &str, args: &[String]) -> Result<Operation
             title: args.get("--title").unwrap_or_default().into(),
             worktree: args.get("--worktree").is_some(),
         },
+        ("diff", [thread, turn]) => Operation::ThreadDiff {
+            thread: number(thread)?,
+            turn: number(turn)?,
+        },
         ("rename", [thread, title]) => Operation::ThreadRename {
             thread: number(thread)?,
             title: title.to_string(),
@@ -293,6 +298,7 @@ fn operation(runtime: &Path, command: &str, args: &[String]) -> Result<Operation
             match command {
                 "show" => Operation::ThreadGet { thread },
                 "usage" => Operation::ThreadUsage { thread },
+                "checkpoints" => Operation::ThreadCheckpoints { thread },
                 "mode" => Operation::ThreadAccess {
                     thread,
                     vendor: args.get("--vendor").map(str::to_owned),

@@ -14,7 +14,7 @@ use poimen_domain::{
 };
 use poimen_protocol::v2::threads::{
     PermissionMode, QueuedMessage, RequestAnswer, RequestDecision, SentMessage, ThreadLimit,
-    ThreadQueue, ThreadRequest, ThreadRequests, ThreadUsage, TurnUsage, UsageTotal,
+    ThreadQueue, ThreadRequest, ThreadRequests, ThreadUsage, TurnCheckpoint, TurnUsage, UsageTotal,
 };
 use poimen_protocol::{MAX_FRAME_LEN, v2::ENVELOPE_BUDGET};
 use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
@@ -90,6 +90,13 @@ pub(crate) const SCHEMA: &str = "
     CREATE UNIQUE INDEX IF NOT EXISTS thread_request_item
         ON thread_requests(thread_uid,turn_uid,item);
     CREATE UNIQUE INDEX IF NOT EXISTS thread_message_place ON thread_messages(thread_uid,place);
+    CREATE TABLE IF NOT EXISTS thread_checkpoints (
+        thread_uid TEXT NOT NULL REFERENCES threads(uid) ON DELETE CASCADE,
+        turn_uid TEXT NOT NULL, edge TEXT NOT NULL CHECK(edge IN ('start','end')),
+        state TEXT NOT NULL CHECK(state IN ('saved','failed','skipped','none')),
+        refname TEXT, commit_id TEXT, detail TEXT, at_ms INTEGER NOT NULL,
+        PRIMARY KEY(thread_uid,turn_uid,edge)
+    ) STRICT;
     CREATE TABLE IF NOT EXISTS thread_limits (
         thread_uid TEXT PRIMARY KEY REFERENCES threads(uid) ON DELETE CASCADE,
         turn_uid TEXT NOT NULL, resets_at_ms INTEGER, seen_at_ms INTEGER NOT NULL,
@@ -2091,6 +2098,84 @@ impl Store {
              Here is what was said, the most recent part if it was long:\n{}\n[End of the earlier conversation]",
             said[start..].trim()
         )))
+    }
+
+    /// What happened to the checkpoint of one edge of a turn (P64).
+    pub fn record_checkpoint(
+        &mut self,
+        thread: Uuid,
+        turn: Uuid,
+        point: &TurnCheckpoint,
+    ) -> Result<()> {
+        self.conn.execute(
+            "INSERT INTO thread_checkpoints VALUES(?1,?2,?3,?4,?5,?6,?7,?8)
+             ON CONFLICT(thread_uid,turn_uid,edge) DO UPDATE SET state=excluded.state,
+             refname=excluded.refname, commit_id=excluded.commit_id, detail=excluded.detail,
+             at_ms=excluded.at_ms",
+            params![
+                thread.to_string(),
+                turn.to_string(),
+                point.edge,
+                point.state,
+                point.refname,
+                point.commit,
+                point.detail,
+                point.at_ms
+            ],
+        )?;
+        Ok(())
+    }
+
+    /// Oldest turn first.
+    pub fn thread_checkpoints(&self, thread: Uuid) -> Result<Vec<TurnCheckpoint>> {
+        self.thread(thread)?;
+        let mut query = self.conn.prepare_cached(
+            "SELECT turn_uid,edge,state,refname,commit_id,detail,at_ms FROM thread_checkpoints
+             WHERE thread_uid=?1 ORDER BY at_ms, rowid",
+        )?;
+        let rows = query.query_map([thread.to_string()], |r| {
+            Ok(TurnCheckpoint {
+                turn: r.get::<_, String>(0)?.parse().unwrap_or_default(),
+                edge: r.get(1)?,
+                state: r.get(2)?,
+                refname: r.get(3)?,
+                commit: r.get(4)?,
+                detail: r.get(5)?,
+                at_ms: r.get(6)?,
+            })
+        })?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// Forget checkpoints whose references were deleted.
+    pub fn forget_checkpoints(&mut self, thread: Uuid, refs: &[String]) -> Result<()> {
+        for name in refs {
+            self.conn.execute(
+                "DELETE FROM thread_checkpoints WHERE thread_uid=?1 AND refname=?2",
+                params![thread.to_string(), name],
+            )?;
+        }
+        Ok(())
+    }
+
+    /// A note from Poimen in the turn that is going on (an item of kind `notice`).
+    pub fn notice(
+        &mut self,
+        owner: &MachineId,
+        thread: Uuid,
+        item: &str,
+        text: &str,
+    ) -> Result<()> {
+        let tx = self.thread_tx()?;
+        let Some(turn) = active_turn(&tx, thread)? else {
+            return Ok(());
+        };
+        open_item(&tx, thread, turn, item.into(), ItemKind::Notice, None)?;
+        write_text(&tx, thread, turn, item, text)?;
+        close_item(&tx, thread, turn, item.into(), Ending::Done)?;
+        touch(&tx, owner, thread)?;
+        tx.commit()?;
+        Ok(())
     }
 
     /// The last usage limit of a thread (P69).
