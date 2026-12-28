@@ -220,6 +220,13 @@ impl Session<'_> {
         Ok(Reply::ThreadCheckpoints {
             checkpoints: threads::ThreadCheckpoints {
                 thread,
+                backups: self
+                    .threads()?
+                    .backups(thread)
+                    .map_err(|e| e.code())?
+                    .into_iter()
+                    .take(100)
+                    .collect(),
                 checkpoints: all,
                 omitted: omitted as u64,
             },
@@ -261,6 +268,110 @@ impl Session<'_> {
                 cut,
             },
         })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn thread_restore(
+        &self,
+        conn: &UnixStream,
+        deadline: u64,
+        thread: Uuid,
+        source: Uuid,
+        edge: threads::RestoreEdge,
+        path: Option<&str>,
+        confirm: Option<&str>,
+    ) -> Outcome<Reply> {
+        use crate::git::checkpoints::{
+            self,
+            restore::{Source, backup_ref},
+        };
+        use threads::{RestoreEdge, RestorePlan};
+        let cwd = self.threads()?.thread(thread).map_err(|e| e.code())?.cwd;
+        let (root, _) = checkpoints::repository(&cwd)
+            .map_err(|_| "git_failed")?
+            .ok_or("checkpoint_missing")?;
+        // Reserve while holding the same gate as send/next. Git runs without
+        // the conversation or database mutex, including in an unrelated repo.
+        let target = {
+            let _live = lock(&self.shared.conversations);
+            let store = self.threads()?;
+            if store.thread(thread).map_err(|e| e.code())?.cwd != cwd {
+                return Err("conflict");
+            }
+            for (id, _) in store.unfinished_threads().map_err(|e| e.code())? {
+                if store.active_turn(id).map_err(|e| e.code())?.is_some() {
+                    let other = store.thread(id).map_err(|e| e.code())?.cwd;
+                    if id == thread || other.canonicalize().is_ok_and(|p| p.starts_with(&root)) {
+                        return Err("turn_active");
+                    }
+                }
+            }
+            let target = if edge == RestoreEdge::Undo {
+                let (commit, paths) = store.backup(thread, source).map_err(|e| e.code())?;
+                Source {
+                    name: backup_ref(thread, source),
+                    commit,
+                    undo: Some(paths),
+                }
+            } else {
+                let side = if edge == RestoreEdge::Start {
+                    "start"
+                } else {
+                    "end"
+                };
+                let point = store
+                    .thread_checkpoints(thread)
+                    .map_err(|e| e.code())?
+                    .into_iter()
+                    .find(|p| p.turn == source && p.edge == side && p.state == "saved")
+                    .ok_or("checkpoint_missing")?;
+                Source {
+                    name: format!("{}/{thread}/{source}-{side}", checkpoints::ROOT),
+                    commit: point.commit.ok_or("checkpoint_missing")?,
+                    undo: None,
+                }
+            };
+            check(deadline)?;
+            if !lock(&self.shared.restoring).insert(root.clone()) {
+                return Err("busy");
+            }
+            target
+        };
+        let plan = RestorePlan {
+            thread,
+            source,
+            edge,
+            write: vec![],
+            remove: vec![],
+            staged: vec![],
+            skipped: vec![],
+            warning: concat!(
+                "Files only. The conversation stays at its current turn. ",
+                "Use thread fork to branch from an earlier turn."
+            )
+            .into(),
+            confirm: String::new(),
+            backup: None,
+        };
+        let result = self.git_call(conn, deadline).and_then(|call| {
+            call.restore(
+                &self.shared.git,
+                &root,
+                target,
+                path,
+                confirm,
+                plan,
+                conversation::MAX_OBJECTS,
+                |id, commit, scope| {
+                    check(deadline)?;
+                    self.threads()?
+                        .save_backup(thread, id, commit, scope)
+                        .map_err(|e| e.code())
+                },
+            )
+        });
+        lock(&self.shared.restoring).remove(&root);
+        Ok(Reply::ThreadRestore { restore: result? })
     }
 
     pub(super) fn thread_usage(&self, thread: Uuid) -> Outcome<Reply> {
@@ -434,12 +545,25 @@ impl Session<'_> {
         check(deadline)?;
         // Its checkpoints go with it (ADR-0022 §4).
         let cwd = store.thread(thread).map(|t| t.cwd).ok();
-        let refs: Vec<String> = store
+        if cwd
+            .as_ref()
+            .is_some_and(|p| conversation::restoring(self.shared, p))
+        {
+            return Err("busy");
+        }
+        let mut refs: Vec<String> = store
             .thread_checkpoints(thread)
             .unwrap_or_default()
             .into_iter()
             .filter_map(|p| p.refname)
             .collect();
+        refs.extend(
+            store
+                .backups(thread)
+                .map_err(|e| e.code())?
+                .into_iter()
+                .map(|id| crate::git::checkpoints::restore::backup_ref(thread, id)),
+        );
         let deleted = store.delete_thread(&self.machine, thread);
         drop(store);
         if deleted.is_ok()
