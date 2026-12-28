@@ -121,11 +121,32 @@ poimen thread send "$T" --vendor mi-agente -- "Revisa el módulo de pagos"
 poimen thread follow "$T"
 ```
 
-- El proveedor se elige con el primer mensaje y ya no cambia.
+- El primer mensaje elige el proveedor. Para cambiarlo, usa `thread handoff`.
 - Sin `--`, el texto se lee de la entrada estándar, útil para varias líneas: `poimen thread send "$T" < mensaje.md`.
 - `follow` escribe un evento por línea y termina cuando el agente no tiene nada más que hacer. Mientras espera un permiso, sigue abierto. Continúa solo si el daemon se reinicia. `--after N` empieza después del evento `N`.
 - `read` devuelve una página y termina. Con `--wait-ms` (máximo 15000) espera al siguiente evento.
 - `--request-id` con un UUIDv7 permite repetir `create`, `send`, `steer` o `answer` sin hacerlo dos veces.
+
+## Cambiar de proveedor en el mismo hilo
+
+Usa `thread handoff` para revisar qué recibirá el nuevo agente. Para cambiar de cuenta o modelo con el mismo adaptador, configura dos perfiles ACP con nombres distintos en `[vendors]`. Cada perfil debe iniciar el adaptador con la cuenta o el modelo elegido mediante las opciones que admita. Autentica las cuentas con el proveedor y mantén las credenciales fuera del mensaje.
+
+Espera a que termine el turno y revisa la cola. Si hay mensajes pendientes, deja que terminen o retíralos antes de cambiar. Cierra el agente anterior con `thread close` si sigue abierto. Cerrar el agente cancela cualquier continuación programada.
+
+```sh
+poimen thread close HILO
+poimen thread handoff HILO --vendor codex-acp
+```
+
+Revisa `handoff.vendor`, el modo de permisos `handoff.mode` y el texto sugerido en `handoff.context`. El resumen puede estar recortado. Prepara el mensaje completo en un archivo privado, quita lo que no quieras compartir y añade la nueva instrucción. Sustituye `TOKEN` por el valor de `handoff.confirm`.
+
+```sh
+poimen thread handoff HILO --vendor codex-acp --confirm TOKEN < mensaje-revisado.md
+```
+
+El nuevo agente inicia una sesión en la misma carpeta. Poimen envía únicamente el texto que confirmas. El acceso a los archivos depende de los permisos del agente. La sesión anterior y los adjuntos quedan fuera del traspaso. Si cambia el hilo o la configuración del perfil y recibes `conflict`, revisa otra vista previa. Para reintentar un envío tras perder la respuesta, usa el mismo `--request-id` UUIDv7 desde el primer intento, con idéntico texto y token.
+
+Los siguientes mensajes usan ese perfil. El agente debe confirmar el modo de permisos y vuelve a negociar sus capacidades. Ningún límite de uso provoca un cambio de proveedor. `poimen thread usage HILO` conserva el proveedor de cada turno nuevo y muestra el modelo y la cuenta cuando el agente los comunica.
 
 ## Adjuntar archivos e imágenes
 

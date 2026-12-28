@@ -878,7 +878,7 @@ Consulta [Trabajo entre CLI y TUI](trabajo.md) para iniciar un objetivo, respond
 
 ### Conversar con un agente (`:chat` y `poimen thread`)
 
-Consulta [Conversar con un agente](hilos.md) para crear un hilo, enviar mensajes, responder permisos y gestionar la cola desde la TUI o con comandos JSON.
+Consulta [Conversar con un agente](hilos.md) para crear un hilo, enviar mensajes, responder permisos y gestionar la cola desde la TUI o con comandos JSON. Para [cambiar de proveedor](hilos.md#cambiar-de-proveedor-en-el-mismo-hilo), revisa y confirma el mensaje con `poimen thread handoff`.
 
 ### Biblioteca de agentes
 
@@ -1253,6 +1253,7 @@ La salida estándar contiene un informe JSON. `queue_ms` mide la espera, `worker
 | 2026-12-28 | Issue #339 (P66 · reanudar y bifurcar hilos) | El siguiente mensaje de un hilo cuyo agente se cerró continúa la sesión del proveedor si el agente lo declara y confirma. `poimen thread fork THREAD [--turn UID] [--title] [--worktree]` crea una bifurcación que guarda su origen; copia la sesión si empieza al final y, si no, el agente recibe un resumen y el hilo avisa de que el contexto no es idéntico. Nueva operación `thread_fork`, campo `forked_from` y tipo de elemento `notice`. |
 | 2026-12-28 | Issue #464 (uso por proveedor en la TUI, primera parte) | En `:chat`, `U` muestra el consumo del hilo por proveedor, cuenta y modelo, con `unknown` para lo que no se informa y la antigüedad del dato. El aviso de límite y la opción de continuar llegan con P69 y P67. |
 | 2026-12-28 | Issue #342 (P69 · continuar tras un límite de uso) | Un límite de uso confirmado (Codex con `resetsAt`, Claude por el tipo de error) queda en `limit` del hilo. `poimen thread continue HILO [-- TEXTO]` programa una sola continuación a la hora de restablecimiento, solo si el proveedor la dio; enviar, interrumpir o cerrar la anula. Nueva operación `thread_continue`. |
+| 2026-12-28 | Issue #340 (P67 · cambio de proveedor) | `poimen thread handoff` permite revisar y editar el contexto que recibe otro perfil ACP en el mismo hilo. |
 | 2026-12-28 | Issue #335 (P61 · adjuntos) | `poimen thread send --attach` admite archivos e imágenes, reanuda cargas interrumpidas y avisa si el agente no puede recibirlos. |
 | 2026-12-28 | Issue #337 (P64 · checkpoint por turno) | En una carpeta con Git, cada turno guarda su estado al empezar y al terminar en `refs/poimen/checkpoints/` sin tocar rama, índice ni hooks. `poimen thread checkpoints HILO` y `poimen thread diff HILO TURNO`; una captura fallida se avisa en el turno y no lo cambia. Retención de 100 turnos y 30 días; borrar el hilo borra sus referencias. |
 | 2026-12-28 | `:chat` sin configuración | Proveedores ACP de serie `claude-acp` y `codex-acp`: aparecen en `:chat` en cuanto `claude-agent-acp` o `codex-acp` están en el `PATH`. Sin ninguno, `:chat` muestra cómo instalarlos en lugar de pedir `acp_mode` en `config.toml`. |

@@ -18,6 +18,9 @@ use std::{fs, thread};
 mod support;
 use support::{MiniVtScreen, wait_screen_contains};
 
+#[path = "agent_turns/handoff.rs"]
+mod handoff;
+
 const BIN: &str = env!("CARGO_BIN_EXE_poimen");
 const AGENT: &str = concat!(
     env!("CARGO_MANIFEST_DIR"),
