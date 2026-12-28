@@ -86,12 +86,13 @@ En `poimen tui`, pulsa `Ctrl+\` y luego `C`, o escribe `:chat w1`. La lista mues
 | Dónde | Teclas |
 | --- | --- |
 | Lista | `j`/`k` mover, `Enter` abrir, `n` nueva, `Esc` cerrar |
-| Leer | `i` escribir, `a` ver lo que pide el agente, `Q` ver la cola, `M` ver y cambiar el modo, `j`/`k`, `PgUp`/`PgDn`, `g`/`G` mover, `Enter` desplegar una herramienta o su resultado, `Esc` volver a la lista |
+| Leer | `i` escribir, `a` ver lo que pide el agente, `Q` ver la cola, `M` ver y cambiar el modo, `U` ver el consumo, `j`/`k`, `PgUp`/`PgDn`, `g`/`G` mover, `Enter` desplegar una herramienta o su resultado, `Esc` volver a la lista |
 | Escribir | `Enter` enviar, `Alt+Enter` o `Ctrl+J` nueva línea, `Ctrl+U` borrar, `Ctrl+T` corregir el turno en curso, `Esc` leer |
 | Permiso | `1`-`9` o `Tab` elegir, `x` rechazar, `Enter` confirmar, `j`/`k` leer, `Esc` decidir luego |
 | Pregunta | `Tab` o flechas mover, `Espacio` marcar, `Enter` seguir o enviar, `PgUp`/`PgDn` leer, `Esc` dejarla a medias |
 | Cola | `e` cambiar un mensaje, `d` y `y` quitarlo, `r` reanudar, `Esc` volver |
 | Modo | `j`/`k` mover, `Enter` usarlo desde el siguiente turno, `Esc` volver |
+| Consumo | `j`/`k`, flechas o rueda para desplazarse, `PgUp`/`PgDn` para cambiar de página, `g`/`G` o `Inicio`/`Fin` para ir al principio o al final, `Esc`, `q` o `U` para volver |
 | Siempre | `Ctrl+C` detener el turno, `Ctrl+\` salir a la navegación |
 
 - Un permiso muestra el comando o los cambios completos. Ninguna opción viene elegida, y las teclas que escribes en un mensaje nunca responden.
@@ -102,6 +103,7 @@ En `poimen tui`, pulsa `Ctrl+\` y luego `C`, o escribe `:chat w1`. La lista mues
 - Lo que envías durante un turno espera en la cola. Tras detener un turno, la cola queda en pausa hasta que la reanudes.
 - La cabecera muestra el modo. Si el turno en curso usa otro, dice los dos: `ask next, now plan`.
 - `Ctrl+T` solo aparece si el agente admite correcciones.
+- `U` muestra el consumo por proveedor, cuenta y modelo, con las mismas reglas que `poimen thread usage`: tokens, gasto con su moneda y contexto del último turno, sin porcentajes combinados. Lo que el proveedor no informa aparece como `unknown`, y la vista dice hace cuántos segundos se leyó. Cuando el informe ocupa varias pantallas, la cabecera indica las líneas visibles y el total. Al volver al chat conservas la posición de lectura. Las ventanas de cuota y sus reinicios todavía no se leen.
 
 ## Enviar y seguir desde comandos
 
@@ -157,7 +159,7 @@ Un mensaje enviado durante un turno queda en cola. `stop` y `steer` actúan sobr
 `poimen thread usage THREAD` devuelve en JSON lo que el proveedor informó de cada turno: tokens de entrada, salida, caché y razonamiento, el contexto usado sobre el total y el coste acumulado de la sesión, con el modelo y la cuenta cuando el agente los nombra.
 
 - Un dato que falta en el JSON es **desconocido**, no cero. Codex, por ejemplo, no informa del modelo ni del coste.
-- `totals` agrupa los turnos por vendor, cuenta y modelo, sin mezclarlos. Un total de tokens desaparece si algún turno del grupo no lo informó. El contexto no se suma nunca. El coste suma el último valor de cada sesión del proveedor, y desaparece si hay más de una moneda.
+- `totals` agrupa los turnos por vendor, cuenta y modelo, sin mezclarlos. Un total de tokens desaparece si algún turno del grupo no lo informó. El contexto no se suma nunca. El coste suma el último importe acumulado de cada sesión del proveedor. Al reanudar la misma sesión en otro proceso, solo cuenta el último importe. Si el proveedor no identifica la sesión, se conserva un importe por proceso. El total se omite si hay más de una moneda.
 - Poimen no estima nada ni lee archivos o historiales del proveedor: solo guarda lo que el agente manda en la conversación. Repetir o recuperar un evento no suma dos veces.
 - Se muestran los últimos 100 turnos; `omitted` cuenta los anteriores, que sí entran en los totales. Los datos se borran con el hilo.
 
