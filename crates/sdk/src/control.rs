@@ -335,6 +335,22 @@ fn matches_request(op: &Operation, reply: &Reply) -> bool {
                     .all(|(e, seq)| e.seq == seq)
         }
         (Operation::ThreadDelete { thread }, Reply::ThreadDeleted { thread: id }) => thread == id,
+        (
+            Operation::ThreadHandoff {
+                thread,
+                vendor,
+                submit: None,
+            },
+            Reply::ThreadHandoff { handoff },
+        ) => *thread == handoff.thread && *vendor == handoff.vendor,
+        (
+            Operation::ThreadHandoff {
+                thread,
+                submit: Some(submit),
+                ..
+            },
+            Reply::ThreadMessage { message },
+        ) => *thread == message.thread && submit.request_id == message.message,
         (Operation::ThreadUsage { thread }, Reply::ThreadUsage { usage }) => {
             *thread == usage.thread
         }
