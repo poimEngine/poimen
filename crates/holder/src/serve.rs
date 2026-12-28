@@ -568,6 +568,8 @@ fn handle(shared: Arc<Shared>, conn: UnixStream) {
             | HolderRequestBody::GrantAccess { .. }
             | HolderRequestBody::Resize { .. }
             | HolderRequestBody::Screen
+            | HolderRequestBody::ScreenAt { .. }
+            | HolderRequestBody::FindHistory { .. }
             | HolderRequestBody::Subscribe { .. }
             | HolderRequestBody::ReclaimHistory { .. }
             | HolderRequestBody::RestoreHistory
@@ -676,7 +678,20 @@ fn handle(shared: Arc<Shared>, conn: UnixStream) {
             HolderRequestBody::WaitRevision { after, timeout_ms } => {
                 wait_revision(&shared, &r, after, timeout_ms)
             }
-            HolderRequestBody::Screen => build_screen_response(&shared, id),
+            HolderRequestBody::Screen => build_screen_response(&shared, id, None),
+            HolderRequestBody::ScreenAt { scroll } => {
+                build_screen_response(&shared, id, Some(scroll))
+            }
+            HolderRequestBody::FindHistory { pattern, max } => {
+                let st = lock(&shared.state);
+                match st.screen.find(&pattern, max as usize) {
+                    Ok(lines) => HolderResponseBody::HistoryMatches {
+                        lines,
+                        history_lines: st.screen.scrollback_lines() as u32,
+                    },
+                    Err(e) => error(ErrorCode::InvalidRequest, format!("invalid pattern: {e}")),
+                }
+            }
             HolderRequestBody::Subscribe { from } => {
                 // Join the previous stream before a new snapshot can be written.
                 drop(subscription.take());
@@ -757,14 +772,25 @@ fn map_vt_color(c: VtColor) -> ScreenColor {
     }
 }
 
-fn build_screen_response(shared: &Shared, id: u64) -> HolderResponseBody {
-    let (snap, output_offset) = {
+/// `scroll: None` answers `screen`; `Some(n)` answers `history` from `n` lines up.
+fn build_screen_response(shared: &Shared, id: u64, scroll: Option<u32>) -> HolderResponseBody {
+    let (snap, output_offset, history_lines) = {
         let st = lock(&shared.state);
         let (rows, cols) = st.screen.size();
         if fit_geometry(rows, cols) != (rows, cols) {
             return error(ErrorCode::InvalidState, "invalid screen geometry");
         }
-        (st.screen.snapshot(), st.next_offset())
+        let history_lines = st.screen.scrollback_lines();
+        let snap = st.screen.snapshot_at(scroll.unwrap_or(0) as usize);
+        (snap, st.next_offset(), history_lines)
+    };
+    let wrap = |screen: ScreenSnapshot| match scroll {
+        None => HolderResponseBody::Screen { screen },
+        Some(n) => HolderResponseBody::History {
+            screen,
+            scroll: n.min(history_lines as u32),
+            history_lines: history_lines as u32,
+        },
     };
     let lines: Vec<ScreenRow> = snap
         .lines
@@ -795,9 +821,7 @@ fn build_screen_response(shared: &Shared, id: u64) -> HolderResponseBody {
         mouse_sgr: snap.mouse_sgr,
         lines,
     };
-    let body = HolderResponseBody::Screen {
-        screen: screen.clone(),
-    };
+    let body = wrap(screen.clone());
     let fits = serde_json::to_vec(&HolderResponse { id, body })
         .map(|v| v.len() <= MAX_FRAME_LEN)
         .unwrap_or(false);
@@ -823,7 +847,7 @@ fn build_screen_response(shared: &Shared, id: u64) -> HolderResponseBody {
             })
             .collect();
     }
-    HolderResponseBody::Screen { screen }
+    wrap(screen)
 }
 
 fn status(shared: &Shared) -> HolderResponseBody {

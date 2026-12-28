@@ -1,0 +1,24 @@
+ poimen apolo / w1:t1 s1  NAV  [RW] !1 16.0 MiB      [SSH] [Hosts] [Network] [?]
+ [w1]  1:t1:lead* x  2:t2:worker-1! x                  [Rename tab] [+Tab] [+WS]
++ Actions --------------------------------------------------------------- 1/25 +
+| / Search actions...   Try ssh, split or cerrar                               |
+|                                                                              |
+| > Workspace   New workspace                                          :ws new |
+|               Rename workspace                                    :ws rename |
+|               Close workspace...                                   :ws close |
+|   Tabs        New tab                                               :tab new |
+|               Rename tab                                         :tab rename |
+|               Close tab...                                        :tab close |
+|   Panes       Split side by side                                     :vsplit |
+|               Split top and bottom                                    :split |
+|               Focus next pane                                     :pane next |
+|               Toggle zoom                                              :zoom |
+|   Connect     Open SSH terminal                                         :ssh |
+|               Manage network                                        :network |
+|               Remote machines                                         :hosts |
+|   Agents      Chat with an agent                                       :chat |
+|                                                                              |
+| Start a shell in a separate workspace.                                       |
+| Up/Down select   Ctrl-u clear                       [Enter Open]  [Esc Back] |
++------------------------------------------------------------------------------+
+ NAV: [F1 Actions] [F2 Rename] [Del Close] [: Cmd] [? Help] [b Side] [d Detach]

@@ -1741,6 +1741,12 @@ fn rename_and_close_from_the_explorer_at_80x24() {
         format!("\x1b[<{button};{x};{y}M\x1b[<{button};{x};{y}m")
     };
     wait_screen_contains(&rx, &mut screen, "t2 (0)");
+    // Choosing Close in Actions opens the review dialog. Enter there cancels.
+    send(b"\x02 ");
+    wait_screen_contains(&rx, &mut screen, "Search actions");
+    send(b"cerrar pestana\r");
+    wait_screen_contains(&rx, &mut screen, "Close tab w1:t1?");
+    send(b"\r");
     send(click(&screen, "[Rename tab]", "[Rename tab]", 0).as_bytes());
     wait_screen_contains(&rx, &mut screen, "[Enter Save]");
     send(b"Build");

@@ -260,6 +260,9 @@ fn hint(chat: &Chat) -> String {
     let working = info.is_some_and(|i| i.phase != "idle");
     let corrects = info.is_some_and(|i| i.steering);
     let text = match talk.mode {
+        Mode::Read | Mode::Write if talk.loading_turn() => {
+            "Loading conversation... | Wait for the turn to appear before pressing Ctrl-C"
+        }
         Mode::Read => "i write | j/k move | Enter unfold | Ctrl-C stop | ? help | Esc back",
         Mode::Write if talk.editing.is_some() => {
             "Changing a waiting message: Enter save | Alt-Enter new line | Esc leave it"

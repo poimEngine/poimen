@@ -905,6 +905,11 @@ impl Chat {
 
     fn stop(&mut self) {
         let Some(talk) = &self.talk else { return };
+        // The loading hint disappears when the turn arrives. Never defer an
+        // interrupt to a turn that wasn't visible when Ctrl-C was pressed.
+        if talk.loading_turn() {
+            return;
+        }
         let working = talk.info.as_ref().is_some_and(|i| i.phase != "idle");
         match talk.turn.filter(|_| working) {
             Some(turn) => {
@@ -1007,6 +1012,12 @@ impl Chat {
 }
 
 impl Talk {
+    fn loading_turn(&self) -> bool {
+        self.info
+            .as_ref()
+            .is_none_or(|info| info.phase != "idle" && self.turn.is_none())
+    }
+
     fn read(&mut self, cut: bool, events: Vec<ThreadEvent>) {
         self.cut |= cut;
         for ThreadEvent { turn, change, .. } in events {
