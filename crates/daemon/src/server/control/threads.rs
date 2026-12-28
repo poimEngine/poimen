@@ -12,6 +12,18 @@ use poimen_protocol::v2::threads::{
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::path::Path;
 
+fn attachment_error(error: std::io::Error) -> &'static str {
+    match error.to_string().as_str() {
+        "attachment quota exceeded" => "quota_exceeded",
+        "attachment conflict" => "conflict",
+        "attachment checksum mismatch" => "checksum_mismatch",
+        "invalid attachment" | "invalid attachment block" | "attachment unavailable" => {
+            "invalid_request"
+        }
+        _ => "internal",
+    }
+}
+
 const PAGE: usize = 50;
 
 fn user_config(uid: u32) -> Option<poimen_config::Config> {
@@ -74,6 +86,9 @@ pub(in crate::server) fn level(mode: PermissionMode) -> PermissionCeiling {
 }
 
 /// Without the lock of the store.
+/// Sent after a usage limit unless the operator writes another message.
+const AFTER_LIMIT: &str = "The usage limit has ended. Go on with the task where you stopped.";
+
 fn info(shared: &Shared, record: ThreadRecord) -> ThreadInfo {
     let live = conversation::steering(shared, record.resource.uid);
     ThreadInfo {
@@ -98,6 +113,7 @@ fn info(shared: &Shared, record: ThreadRecord) -> ThreadInfo {
             thread: o.thread,
             turn: o.turn,
         }),
+        limit: record.limit,
     }
 }
 
@@ -190,6 +206,60 @@ impl Session<'_> {
         let thread = self.threads()?.thread(thread).map_err(|e| e.code())?;
         Ok(Reply::Thread {
             thread: info(self.shared, thread),
+        })
+    }
+
+    pub(super) fn thread_checkpoints(&self, thread: Uuid) -> Outcome<Reply> {
+        let mut all = self
+            .threads()?
+            .thread_checkpoints(thread)
+            .map_err(|e| e.code())?;
+        // ponytail: the last 100 fit one frame; page with `after` if someone needs older ones.
+        let omitted = all.len().saturating_sub(100);
+        all.drain(..omitted);
+        Ok(Reply::ThreadCheckpoints {
+            checkpoints: threads::ThreadCheckpoints {
+                thread,
+                checkpoints: all,
+                omitted: omitted as u64,
+            },
+        })
+    }
+
+    /// Only for the user: it reads the files of the folder.
+    pub(super) fn thread_diff(&self, deadline: u64, thread: Uuid, turn: Uuid) -> Outcome<Reply> {
+        self.thread_operator()?;
+        let record = self.threads()?.thread(thread).map_err(|e| e.code())?;
+        let all = self
+            .threads()?
+            .thread_checkpoints(thread)
+            .map_err(|e| e.code())?;
+        let saved = |edge: &str| {
+            all.iter()
+                .find(|p| p.turn == turn && p.edge == edge && p.state == "saved")
+                .and_then(|p| p.refname.clone())
+        };
+        let (Some(from), Some(to)) = (saved("start"), saved("end")) else {
+            return Err("checkpoint_missing");
+        };
+        check(deadline)?;
+        let names = [from.clone(), to.clone()];
+        lock(&self.shared.checkpoints_in_use).extend(names.iter().cloned());
+        let result = crate::git::checkpoints::diff(&record.cwd, &from, &to);
+        let mut in_use = lock(&self.shared.checkpoints_in_use);
+        names.iter().for_each(|n| {
+            in_use.remove(n);
+        });
+        drop(in_use);
+        let (stat, patch, cut) = result.map_err(|_| "git_failed")?;
+        Ok(Reply::ThreadDiff {
+            diff: threads::TurnDiff {
+                thread,
+                turn,
+                stat,
+                patch,
+                cut,
+            },
         })
     }
 
@@ -362,11 +432,54 @@ impl Session<'_> {
     pub(super) fn thread_delete(&self, deadline: u64, thread: Uuid) -> Outcome<Reply> {
         let mut store = self.threads()?;
         check(deadline)?;
+        // Its checkpoints go with it (ADR-0022 §4).
+        let cwd = store.thread(thread).map(|t| t.cwd).ok();
+        let refs: Vec<String> = store
+            .thread_checkpoints(thread)
+            .unwrap_or_default()
+            .into_iter()
+            .filter_map(|p| p.refname)
+            .collect();
         let deleted = store.delete_thread(&self.machine, thread);
         drop(store);
+        if deleted.is_ok()
+            && let Some(cwd) = cwd
+        {
+            let _ = crate::git::checkpoints::delete(&cwd, &refs);
+        }
         self.shared.control.signal();
         deleted.map_err(|e| e.code())?;
         Ok(Reply::ThreadDeleted { thread })
+    }
+
+    fn attachment_actor(&self) -> Outcome<poimen_domain::access::ActorId> {
+        self.thread_operator()?;
+        poimen_domain::access::ActorId::parse(&self.principal).map_err(|_| "forbidden")
+    }
+
+    pub(super) fn attachment_begin(&self, upload: crate::AttachmentUpload) -> Outcome<Reply> {
+        let actor = self.attachment_actor()?;
+        let limits = crate::AttachmentLimits {
+            file: threads::MAX_ATTACHMENT_BYTES as u64,
+            message: 704 * 1024,
+            user: 64 * 1024 * 1024,
+        };
+        let confirmed = lock(&self.shared.store)
+            .begin_attachment(&actor, &upload, &limits)
+            .map_err(attachment_error)?;
+        Ok(Reply::AttachmentOffset {
+            uid: upload.uid,
+            confirmed,
+        })
+    }
+
+    pub(super) fn attachment_append(&self, uid: Uuid, offset: u64, data: &str) -> Outcome<Reply> {
+        let actor = self.attachment_actor()?;
+        let block = v2::artifacts::ArtifactChunk::decode(data).ok_or("invalid_request")?;
+        let confirmed = lock(&self.shared.store)
+            .append_attachment(&actor, uid, offset, &block)
+            .map_err(attachment_error)?;
+        Ok(Reply::AttachmentOffset { uid, confirmed })
     }
 
     pub(super) fn thread_send(
@@ -376,11 +489,41 @@ impl Session<'_> {
         request: Uuid,
         vendor: Option<&str>,
         text: &str,
+        attachments: Option<&[Uuid]>,
     ) -> Outcome<Reply> {
-        self.thread_operator()?;
+        let actor = self.attachment_actor()?;
+        if attachments.is_some_and(|ids| ids.is_empty() || ids.len() > threads::MAX_ATTACHMENTS) {
+            return Err("invalid_request");
+        }
         check(deadline)?;
-        let message = conversation::send(self.shared, thread, request, text, vendor)?;
+        // What the user sends replaces what was to go on by itself (P69).
+        let _ = self.threads()?.cancel_continuation(thread);
+        let message = conversation::send(
+            self.shared,
+            thread,
+            request,
+            text,
+            vendor,
+            attachments.map(|ids| (&actor, ids)),
+        )?;
         Ok(Reply::ThreadMessage { message })
+    }
+
+    /// Allow one continuation after the usage limit of the thread ends (P69).
+    pub(super) fn thread_continue(&self, thread: Uuid, text: Option<&str>) -> Outcome<Reply> {
+        self.thread_operator()?;
+        let text = text.unwrap_or(AFTER_LIMIT);
+        conversation::check_text(text)?;
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_millis() as i64);
+        let scheduled = self.threads()?.schedule_after_limit(thread, text, now);
+        scheduled.map_err(|e| match e {
+            ThreadError::Invalid => "reset_unknown",
+            e => e.code(),
+        })?;
+        self.shared.control.signal();
+        self.thread_get(thread)
     }
 
     pub(super) fn thread_interrupt(
@@ -391,6 +534,7 @@ impl Session<'_> {
     ) -> Outcome<Reply> {
         self.thread_operator()?;
         check(deadline)?;
+        let _ = self.threads()?.cancel_continuation(thread);
         let message = conversation::interrupt(self.shared, thread, turn)?;
         Ok(Reply::ThreadMessage { message })
     }
@@ -463,6 +607,7 @@ impl Session<'_> {
     pub(super) fn thread_close(&self, deadline: u64, thread: Uuid) -> Outcome<Reply> {
         self.thread_operator()?;
         check(deadline)?;
+        let _ = self.threads()?.cancel_continuation(thread);
         conversation::stop_agent(self.shared, thread)?;
         self.thread_get(thread)
     }

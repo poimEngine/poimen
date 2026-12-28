@@ -4,7 +4,15 @@ Puedes conversar con agentes que hablan ACP (Agent Client Protocol) desde la TUI
 
 ## Preparar un proveedor
 
-El proveedor debe tener `acp_mode` en tu configuración de usuario. Usa un nombre propio para conservar el `claude` o `codex` de terminal:
+Poimen trae dos proveedores ACP de serie, `claude-acp` y `codex-acp`. Aparecen en `:chat` en cuanto su adaptador está en el `PATH`, sin tocar la configuración:
+
+```sh
+npm install -g --prefix ~/.local @agentclientprotocol/codex-acp @agentclientprotocol/claude-agent-acp
+```
+
+Si no hay ninguno, `:chat` muestra estos pasos en lugar de la lista. El `claude` y el `codex` de terminal siguen igual. Los dos empiezan en el modo `ask` y puedes cambiarlo por conversación.
+
+Para otro agente ACP, o para cambiar las opciones de uno de serie, declara un proveedor con `acp_mode` en tu configuración de usuario:
 
 ```toml
 # ~/.config/poimen/config.toml
@@ -24,8 +32,6 @@ Antes del primer turno, Poimen comprueba que el agente puede trabajar:
 | Una cuenta | `The agent has no account to work with. …` | Inicia sesión con el comando del propio agente o dale una clave de API, y envía el mensaje otra vez. |
 
 Poimen se lo pregunta al agente. No lee ni copia tus credenciales.
-
-Los dos adaptadores se instalan con `npm install -g @agentclientprotocol/claude-agent-acp @agentclientprotocol/codex-acp`.
 
 - **Codex** usa la sesión que ya tiene su comando (`codex login`).
 - **Claude** necesita una clave de API en este modo. Defínela como `ANTHROPIC_API_KEY` en el entorno desde el que arranca el daemon, no en la configuración de Poimen. Para usar tu suscripción, lanza Claude en una terminal (`poimen spawn`). Falta probarlo con una clave real: la prueba usó un modelo simulado.
@@ -86,12 +92,13 @@ En `poimen tui`, pulsa `Ctrl+\` y luego `C`, o escribe `:chat w1`. La lista mues
 | Dónde | Teclas |
 | --- | --- |
 | Lista | `j`/`k` mover, `Enter` abrir, `n` nueva, `Esc` cerrar |
-| Leer | `i` escribir, `a` ver lo que pide el agente, `Q` ver la cola, `M` ver y cambiar el modo, `j`/`k`, `PgUp`/`PgDn`, `g`/`G` mover, `Enter` desplegar una herramienta o su resultado, `Esc` volver a la lista |
+| Leer | `i` escribir, `a` ver lo que pide el agente, `Q` ver la cola, `M` ver y cambiar el modo, `U` ver el consumo, `j`/`k`, `PgUp`/`PgDn`, `g`/`G` mover, `Enter` desplegar una herramienta o su resultado, `Esc` volver a la lista |
 | Escribir | `Enter` enviar, `Alt+Enter` o `Ctrl+J` nueva línea, `Ctrl+U` borrar, `Ctrl+T` corregir el turno en curso, `Esc` leer |
 | Permiso | `1`-`9` o `Tab` elegir, `x` rechazar, `Enter` confirmar, `j`/`k` leer, `Esc` decidir luego |
 | Pregunta | `Tab` o flechas mover, `Espacio` marcar, `Enter` seguir o enviar, `PgUp`/`PgDn` leer, `Esc` dejarla a medias |
 | Cola | `e` cambiar un mensaje, `d` y `y` quitarlo, `r` reanudar, `Esc` volver |
 | Modo | `j`/`k` mover, `Enter` usarlo desde el siguiente turno, `Esc` volver |
+| Consumo | `j`/`k`, flechas o rueda para desplazarse, `PgUp`/`PgDn` para cambiar de página, `g`/`G` o `Inicio`/`Fin` para ir al principio o al final, `Esc`, `q` o `U` para volver |
 | Siempre | `Ctrl+C` detener el turno, `Ctrl+\` salir a la navegación |
 
 - Un permiso muestra el comando o los cambios completos. Ninguna opción viene elegida, y las teclas que escribes en un mensaje nunca responden.
@@ -102,6 +109,7 @@ En `poimen tui`, pulsa `Ctrl+\` y luego `C`, o escribe `:chat w1`. La lista mues
 - Lo que envías durante un turno espera en la cola. Tras detener un turno, la cola queda en pausa hasta que la reanudes.
 - La cabecera muestra el modo. Si el turno en curso usa otro, dice los dos: `ask next, now plan`.
 - `Ctrl+T` solo aparece si el agente admite correcciones.
+- `U` muestra el consumo por proveedor, cuenta y modelo, con las mismas reglas que `poimen thread usage`: tokens, gasto con su moneda y contexto del último turno, sin porcentajes combinados. Lo que el proveedor no informa aparece como `unknown`, y la vista dice hace cuántos segundos se leyó. Cuando el informe ocupa varias pantallas, la cabecera indica las líneas visibles y el total. Al volver al chat conservas la posición de lectura. Las ventanas de cuota y sus reinicios todavía no se leen.
 
 ## Enviar y seguir desde comandos
 
@@ -118,6 +126,20 @@ poimen thread follow "$T"
 - `follow` escribe un evento por línea y termina cuando el agente no tiene nada más que hacer. Mientras espera un permiso, sigue abierto. Continúa solo si el daemon se reinicia. `--after N` empieza después del evento `N`.
 - `read` devuelve una página y termina. Con `--wait-ms` (máximo 15000) espera al siguiente evento.
 - `--request-id` con un UUIDv7 permite repetir `create`, `send`, `steer` o `answer` sin hacerlo dos veces.
+
+## Adjuntar archivos e imágenes
+
+Añade `--attach` una vez por archivo. El orden de los argumentos es el que recibe el agente.
+
+```sh
+poimen thread send "$T" --attach informe.txt --attach captura.png -- "Contrasta los dos archivos"
+poimen thread follow "$T"
+```
+
+- Acepta texto UTF-8 e imágenes PNG, JPEG, GIF o WebP según su contenido. El agente debe admitir el tipo de adjunto. Si lo rechaza o el mensaje codificado no cabe, el hilo muestra el error y el agente no recibe ninguna parte del mensaje.
+- Puedes adjuntar hasta 16 archivos de 512 KiB como máximo cada uno, con un total de 704 KiB por mensaje y 64 MiB por usuario. El mensaje ya codificado debe ocupar menos de 1 MiB.
+- Para reanudar una carga interrumpida, usa `--request-id` con el mismo UUIDv7 desde el primer intento. Repite el comando con los mismos archivos en el mismo orden y el mismo texto. Poimen recupera el último bloque confirmado de 32 KiB y comprueba el SHA-256 al completar el archivo.
+- El daemon guarda los adjuntos fuera del proyecto. Las cargas sin usar caducan tras 24 horas de inactividad. Borrar un hilo conserva los archivos que aún necesita una bifurcación y elimina los que ya no tienen referencias.
 
 ## Responder a permisos y preguntas
 
@@ -144,6 +166,28 @@ Lee `ask.detail` antes de aceptar: contiene el comando o los cambios. El valor d
 
 Un mensaje enviado durante un turno queda en cola. `stop` y `steer` actúan sobre el último turno; `--turn UID` nombra uno concreto.
 
+## Límites de uso
+
+Cuando la cuenta del agente llega a su límite, el turno falla con «The account of the agent reached its usage limit.» y `poimen thread show` muestra `limit` con su estado.
+
+- **Codex** dice cuándo termina el límite (`quota/status_update` con `resetsAt`). Con `poimen thread continue HILO [-- TEXTO]` autorizas que el hilo siga una sola vez a esa hora con ese mensaje. Sin texto se envía «The usage limit has ended. Go on with the task where you stopped.».
+- **Claude**, con una clave de API, solo dice que hubo un límite, no cuándo termina. Entonces `continue` responde `reset_unknown` y tienes que enviar tú el mensaje cuando quieras. Si el agente informa de la hora (`_claude/rateLimit` con `status: rejected`), se usa. Eso pasa con cuentas de suscripción y no está verificado.
+- Nada sigue solo sin tu autorización. Al continuar no se responden permisos ni preguntas y no cambia ni la cuenta ni el proveedor.
+- Enviar otro mensaje, interrumpir o cerrar el hilo anula la continuación, y borrarlo también.
+- Un reinicio del daemon, un cambio de reloj o un segundo aviso del mismo límite no producen dos continuaciones.
+
+## Checkpoints de cada turno
+
+Si la carpeta del hilo está en un repositorio Git, Poimen guarda su estado al empezar y al terminar cada turno ([ADR-0022](https://github.com/poimEngine/poimen-context/blob/main/11-decisiones/ADR-0022.md)).
+
+- Son commits sin rama bajo `refs/poimen/checkpoints/<hilo>/<turno>-start|end`. Tu rama, tu índice, `HEAD`, tus archivos y tus hooks no cambian.
+- Entran los archivos con seguimiento, preparados o no, y los nuevos que no estén ignorados. No entran los ignorados ni los de más de 50 MiB; estos últimos quedan anotados. En una carpeta sin Git no hay checkpoint.
+- `poimen thread checkpoints HILO` los lista. `poimen thread diff HILO TURNO` enseña qué cambió durante el turno. No dice quién lo cambió, porque otros programas pueden haber escrito a la vez.
+- Si la captura del principio falla o se omite porque el repositorio ya ocupa más de 8 GiB, el turno sigue y lo avisa con una nota de Poimen.
+- Se guardan los últimos 100 turnos de cada hilo y nada de más de 30 días. Borrar el hilo borra sus referencias, y el siguiente `git gc` libera el espacio.
+- `git push`, `--all` y `--tags` no las suben. `git push --mirror` sí, y `git log --all` las muestra.
+- Medido en local: un repositorio de 20.000 archivos tarda entre 70 y 110 ms por captura, y un turno que cambia 100 archivos añade unos 0,8 MiB.
+
 ## Reanudar y bifurcar
 
 - **Reanudar:** si el agente de un hilo se cerró, el siguiente mensaje abre otro proceso que continúa la sesión del proveedor, siempre que el agente declare `resume` y lo confirme. Claude (`claude-agent-acp`) y Codex (`codex-acp`) lo declaran. Un hilo que tiene un agente abierto no se puede continuar en otro proceso.
@@ -157,7 +201,7 @@ Un mensaje enviado durante un turno queda en cola. `stop` y `steer` actúan sobr
 `poimen thread usage THREAD` devuelve en JSON lo que el proveedor informó de cada turno: tokens de entrada, salida, caché y razonamiento, el contexto usado sobre el total y el coste acumulado de la sesión, con el modelo y la cuenta cuando el agente los nombra.
 
 - Un dato que falta en el JSON es **desconocido**, no cero. Codex, por ejemplo, no informa del modelo ni del coste.
-- `totals` agrupa los turnos por vendor, cuenta y modelo, sin mezclarlos. Un total de tokens desaparece si algún turno del grupo no lo informó. El contexto no se suma nunca. El coste suma el último valor de cada sesión del proveedor, y desaparece si hay más de una moneda.
+- `totals` agrupa los turnos por vendor, cuenta y modelo, sin mezclarlos. Un total de tokens desaparece si algún turno del grupo no lo informó. El contexto no se suma nunca. El coste suma el último importe acumulado de cada sesión del proveedor. Al reanudar la misma sesión en otro proceso, solo cuenta el último importe. Si el proveedor no identifica la sesión, se conserva un importe por proceso. El total se omite si hay más de una moneda.
 - Poimen no estima nada ni lee archivos o historiales del proveedor: solo guarda lo que el agente manda en la conversación. Repetir o recuperar un evento no suma dos veces.
 - Se muestran los últimos 100 turnos; `omitted` cuenta los anteriores, que sí entran en los totales. Los datos se borran con el hilo.
 

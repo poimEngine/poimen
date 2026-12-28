@@ -1,0 +1,37 @@
+name: Classify pull requests
+on:
+  pull_request_target:
+    types: [opened, reopened, edited, labeled, unlabeled]
+permissions:
+  pull-requests: write
+concurrency:
+  group: labels-${{ github.event.pull_request.number }}
+  cancel-in-progress: false
+jobs:
+  labels:
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    steps:
+      - name: Reconcile type and target labels
+        env:
+          GH_TOKEN: ${{ github.token }}
+          NUMBER: ${{ github.event.pull_request.number }}
+        shell: python
+        run: |
+          import json, os, subprocess, urllib.parse
+          path = "repos/" + os.environ["GITHUB_REPOSITORY"]
+          number = os.environ["NUMBER"]
+          def api(*args):
+              return subprocess.check_output(["gh", "api", *args], text=True)
+          pr = json.loads(api(f"{path}/pulls/{number}"))
+          prefixes = {"✨ Feature: ":"type: feature","🐛 Fix: ":"type: fix","🧪 Test: ":"type: test","⚙️ CI: ":"type: ci","📚 Docs: ":"type: docs","🔧 Maintenance: ":"type: maintenance","🚀 Release: ":"type: release","🚑 Hotfix: ":"type: hotfix"}
+          wanted = {label for prefix, label in prefixes.items() if pr["title"].startswith(prefix)}
+          targets = {"target: staging", "target: main"}
+          wanted |= targets & {"target: " + pr["base"]["ref"]}
+          managed = set(prefixes.values()) | targets
+          current = {item["name"] for item in pr["labels"]}
+          endpoint = f"{path}/issues/{number}/labels"
+          for name in sorted(wanted - current):
+              api(endpoint, "--method", "POST", "-f", "labels[]=" + name)
+          for name in sorted((managed & current) - wanted):
+              api(endpoint + "/" + urllib.parse.quote(name, safe=""), "--method", "DELETE")
