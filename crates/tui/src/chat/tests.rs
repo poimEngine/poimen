@@ -53,6 +53,7 @@ fn info(thread: Uuid) -> ThreadInfo {
         role: None,
         mode: None,
         forked_from: None,
+        limit: None,
     }
 }
 fn press(chat: &mut Chat, keys: &str) {

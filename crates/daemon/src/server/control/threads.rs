@@ -74,6 +74,9 @@ pub(in crate::server) fn level(mode: PermissionMode) -> PermissionCeiling {
 }
 
 /// Without the lock of the store.
+/// Sent after a usage limit unless the operator writes another message.
+const AFTER_LIMIT: &str = "The usage limit has ended. Go on with the task where you stopped.";
+
 fn info(shared: &Shared, record: ThreadRecord) -> ThreadInfo {
     let live = conversation::steering(shared, record.resource.uid);
     ThreadInfo {
@@ -98,6 +101,7 @@ fn info(shared: &Shared, record: ThreadRecord) -> ThreadInfo {
             thread: o.thread,
             turn: o.turn,
         }),
+        limit: record.limit,
     }
 }
 
@@ -446,8 +450,27 @@ impl Session<'_> {
     ) -> Outcome<Reply> {
         self.thread_operator()?;
         check(deadline)?;
+        // What the user sends replaces what was to go on by itself (P69).
+        let _ = self.threads()?.cancel_continuation(thread);
         let message = conversation::send(self.shared, thread, request, text, vendor)?;
         Ok(Reply::ThreadMessage { message })
+    }
+
+    /// Allow one continuation after the usage limit of the thread ends (P69).
+    pub(super) fn thread_continue(&self, thread: Uuid, text: Option<&str>) -> Outcome<Reply> {
+        self.thread_operator()?;
+        let text = text.unwrap_or(AFTER_LIMIT);
+        conversation::check_text(text)?;
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_millis() as i64);
+        let scheduled = self.threads()?.schedule_after_limit(thread, text, now);
+        scheduled.map_err(|e| match e {
+            ThreadError::Invalid => "reset_unknown",
+            e => e.code(),
+        })?;
+        self.shared.control.signal();
+        self.thread_get(thread)
     }
 
     pub(super) fn thread_interrupt(
@@ -458,6 +481,7 @@ impl Session<'_> {
     ) -> Outcome<Reply> {
         self.thread_operator()?;
         check(deadline)?;
+        let _ = self.threads()?.cancel_continuation(thread);
         let message = conversation::interrupt(self.shared, thread, turn)?;
         Ok(Reply::ThreadMessage { message })
     }
@@ -530,6 +554,7 @@ impl Session<'_> {
     pub(super) fn thread_close(&self, deadline: u64, thread: Uuid) -> Outcome<Reply> {
         self.thread_operator()?;
         check(deadline)?;
+        let _ = self.threads()?.cancel_continuation(thread);
         conversation::stop_agent(self.shared, thread)?;
         self.thread_get(thread)
     }

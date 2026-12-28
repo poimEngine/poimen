@@ -54,6 +54,7 @@ fn config() -> String {
     let mut out = "schema_version = 1\n".to_string();
     for name in [
         "complete",
+        "limited",
         "resumable",
         "writes",
         "limit",
@@ -2332,4 +2333,85 @@ fn each_turn_has_a_checkpoint_at_its_start_and_its_end_and_a_diff() {
     d.call(Operation::ThreadDelete { thread });
     let refs = git(&["for-each-ref", "refs/poimen/checkpoints"]);
     assert!(refs.is_empty(), "{refs}");
+}
+
+#[test]
+fn after_a_usage_limit_the_thread_goes_on_once_and_only_if_allowed() {
+    let mut d = Daemon::start("limited");
+    let thread = d.thread();
+    assert_eq!(d.send(thread, "limited", "first"), "working");
+    until("the limited turn did not end", || {
+        d.endings(thread).len() == 1
+    });
+    assert_eq!(d.endings(thread), [Ending::Failed]);
+    let limit = d.info(thread).limit.expect("the limit is shown");
+    assert_eq!(limit.state, "waiting");
+    let resets = limit.resets_at_ms.expect("the agent said when");
+    // Nothing goes on without the operator.
+    thread::sleep(Duration::from_millis(500));
+    assert_eq!(d.endings(thread).len(), 1);
+
+    let out = d.run(&[
+        "thread",
+        "continue",
+        &thread.to_string(),
+        "--",
+        "go on please",
+    ]);
+    assert!(out.status.success(), "{out:?}");
+    assert_eq!(d.info(thread).limit.unwrap().state, "scheduled");
+    // Asking twice is the same; a restart in between does not send it twice.
+    assert!(
+        d.run(&[
+            "thread",
+            "continue",
+            &thread.to_string(),
+            "--",
+            "go on please"
+        ])
+        .status
+        .success()
+    );
+    d.crash(Duration::from_millis(200));
+    until("not continued", || d.endings(thread).len() == 2);
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as i64;
+    assert!(now >= resets, "it went on before the limit ended");
+    assert_eq!(d.endings(thread), [Ending::Failed, Ending::Done]);
+    thread::sleep(Duration::from_secs(2));
+    assert_eq!(d.endings(thread).len(), 2, "it went on twice");
+    assert!(
+        d.text(thread, ItemKind::AgentMessage)
+            .contains("Hello go on please")
+    );
+    assert!(d.info(thread).limit.is_none());
+}
+
+#[test]
+fn a_message_of_the_user_cancels_the_continuation_and_a_limit_without_time_is_never_scheduled() {
+    let d = Daemon::start("limited_cancel");
+    d.configure(&format!(
+        "[vendors.limited2]\ncommand = {AGENT:?}\nargs = [\"limited\"]\nacp_mode = \"ask\"\n"
+    ));
+    let thread = d.thread();
+    assert_eq!(d.send(thread, "limited2", "first"), "working");
+    until("the limited turn did not end", || {
+        d.endings(thread).len() == 1
+    });
+    assert!(
+        d.run(&["thread", "continue", &thread.to_string()])
+            .status
+            .success()
+    );
+    assert_eq!(d.send(thread, "limited2", "mine"), "working");
+    until("the user's turn did not end", || {
+        d.endings(thread).len() == 2
+    });
+    thread::sleep(Duration::from_secs(5));
+    assert_eq!(d.endings(thread).len(), 2, "the cancelled continuation ran");
+    // Without a limit there is nothing to continue.
+    let out = d.run(&["thread", "continue", &thread.to_string()]);
+    assert!(!out.status.success());
 }

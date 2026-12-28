@@ -1554,6 +1554,31 @@
         },
         {
           "additionalProperties": false,
+          "description": "Allow the thread to go on once, with `text`, when its usage limit ends\n(P69). Only a limit whose end the provider said, and that has not come.\nSending, interrupting or closing the thread cancels it.",
+          "properties": {
+            "method": {
+              "const": "thread_continue",
+              "type": "string"
+            },
+            "text": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "thread": {
+              "format": "uuid",
+              "type": "string"
+            }
+          },
+          "required": [
+            "method",
+            "thread"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
           "description": "What the agent of the thread may do, and why.",
           "properties": {
             "method": {

@@ -784,6 +784,24 @@ fn examples() -> Vec<(Operation, Reply)> {
             },
         ),
         (
+            Operation::ThreadContinue {
+                thread: uid(20),
+                text: Some("The limit has ended. Go on.".into()),
+            },
+            Reply::Thread {
+                thread: threads::ThreadInfo {
+                    limit: Some(threads::ThreadLimit {
+                        turn: uid(21),
+                        resets_at_ms: Some(1_798_452_767_000),
+                        seen_at_ms: 1_798_449_167_000,
+                        state: "scheduled".into(),
+                        message: Some("The limit has ended. Go on.".into()),
+                    }),
+                    ..thread("Fix the parser", 4)
+                },
+            },
+        ),
+        (
             Operation::ThreadUsage { thread: uid(20) },
             Reply::ThreadUsage {
                 usage: threads::ThreadUsage {
@@ -876,6 +894,7 @@ fn thread(title: &str, last: u64) -> threads::ThreadInfo {
         role: Some("reviewer".into()),
         mode: Some(threads::PermissionMode::Ask),
         forked_from: None,
+        limit: None,
     }
 }
 

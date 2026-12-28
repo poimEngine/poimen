@@ -2429,6 +2429,17 @@
           "minimum": 0,
           "type": "integer"
         },
+        "limit": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ThreadLimit"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Its last usage limit, while it waits or is scheduled (P69)."
+        },
         "mode": {
           "anyOf": [
             {
@@ -2508,6 +2519,45 @@
         "reason",
         "last",
         "bytes"
+      ],
+      "type": "object"
+    },
+    "ThreadLimit": {
+      "description": "The last usage limit of a thread (P69).",
+      "properties": {
+        "message": {
+          "description": "What is sent when it goes on.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "resets_at_ms": {
+          "description": "When the limit ends, if the provider said so as a time.",
+          "format": "int64",
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "seen_at_ms": {
+          "format": "int64",
+          "type": "integer"
+        },
+        "state": {
+          "description": "`waiting` (for the operator), `scheduled`, `done` or `cancelled`.",
+          "type": "string"
+        },
+        "turn": {
+          "description": "The turn that the provider refused.",
+          "format": "uuid",
+          "type": "string"
+        }
+      },
+      "required": [
+        "turn",
+        "seen_at_ms",
+        "state"
       ],
       "type": "object"
     },

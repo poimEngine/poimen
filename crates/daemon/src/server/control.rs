@@ -1172,6 +1172,9 @@ impl Session<'_> {
             Operation::ThreadUsage { thread } => self.thread_usage(thread),
             Operation::ThreadCheckpoints { thread } => self.thread_checkpoints(thread),
             Operation::ThreadDiff { thread, turn } => self.thread_diff(deadline, thread, turn),
+            Operation::ThreadContinue { thread, text } => {
+                self.thread_continue(thread, text.as_deref())
+            }
             Operation::ThreadFork {
                 thread,
                 request_id,

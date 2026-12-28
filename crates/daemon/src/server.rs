@@ -253,6 +253,7 @@ fn serve_inner(
     patterns::start(Arc::downgrade(&shared), wake)?;
     plugins::start(Arc::downgrade(&shared))?;
     conversation::recover(&shared)?;
+    conversation::start_continuations(Arc::downgrade(&shared))?;
     // The network helper, stopped when this function returns however it returns.
     let _net = net.and_then(|mut settings| start_net(&shared, &mut settings));
     let mut next_reap = std::time::Instant::now();

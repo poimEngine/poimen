@@ -911,3 +911,87 @@ pub(super) fn recover(shared: &Arc<Shared>) -> io::Result<()> {
     }
     Ok(())
 }
+
+/// Milliseconds since 1970 by the wall clock.
+fn wall_ms() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_millis() as i64)
+}
+
+/// The ID of the one message that goes on after the limit of `turn`: the same
+/// after a restart, so the store never takes it twice. It is also the UID of its
+/// turn, so it is a UUIDv7 of the time the limit ends.
+fn continuation_id(thread: Uuid, turn: Uuid, at_ms: i64) -> Uuid {
+    let digest = Sha256::digest(
+        [
+            thread.as_bytes(),
+            turn.as_bytes(),
+            b"after-limit".as_slice(),
+        ]
+        .concat(),
+    );
+    let mut random = [0u8; 10];
+    random.copy_from_slice(&digest[..10]);
+    uuid::Builder::from_unix_timestamp_millis(at_ms.max(0) as u64, &random).into_uuid()
+}
+
+/// Send what the operator scheduled after a usage limit (P69). It compares the
+/// wall clock every second, so a change of the clock moves it but never sends
+/// it twice.
+pub(super) fn start_continuations(weak: Weak<Shared>) -> io::Result<()> {
+    thread::Builder::new()
+        .name("poimen-limits".into())
+        .spawn(move || {
+            loop {
+                let Some(shared) = weak.upgrade() else { return };
+                let now = wall_ms();
+                let due = lock(&shared.store)
+                    .due_continuations(now)
+                    .unwrap_or_default();
+                for (thread, limit) in due {
+                    let message = limit.message.clone().unwrap_or_default();
+                    let id = continuation_id(
+                        thread,
+                        limit.turn,
+                        limit.resets_at_ms.unwrap_or(limit.seen_at_ms),
+                    );
+                    match send(&shared, thread, id, &message, None) {
+                        Ok(_) => {
+                            let _ = lock(&shared.store).continued_after_limit(thread, limit.turn);
+                        }
+                        // It cannot go any more: nothing is sent later by surprise.
+                        Err("not_found" | "vendor_required" | "invalid_request") => {
+                            let _ = lock(&shared.store).cancel_continuation(thread);
+                        }
+                        // Busy or full: try again on the next round.
+                        Err(_) => {}
+                    }
+                    shared.control.signal();
+                }
+                let next = lock(&shared.store).next_continuation_ms().ok().flatten();
+                drop(shared);
+                // ponytail: one small query a second; wake on `thread_continue` if that ever costs.
+                let wait = next.map_or(1_000, |at| (at - wall_ms()).clamp(200, 1_000));
+                thread::sleep(Duration::from_millis(wait as u64));
+            }
+        })
+        .map(|_| ())
+}
+
+#[cfg(test)]
+mod continuation_tests {
+    use super::*;
+
+    #[test]
+    fn the_continuation_of_one_limit_always_has_the_same_id() {
+        let (thread, turn) = (Uuid::now_v7(), Uuid::now_v7());
+        let id = continuation_id(thread, turn, 1_798_452_767_000);
+        assert_eq!(id, continuation_id(thread, turn, 1_798_452_767_000));
+        assert_ne!(
+            id,
+            continuation_id(thread, Uuid::now_v7(), 1_798_452_767_000)
+        );
+        assert_eq!(id.get_version(), Some(uuid::Version::SortRand));
+    }
+}
