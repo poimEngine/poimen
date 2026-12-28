@@ -272,6 +272,18 @@ def recovery(lab):
     return "same process, the command ran once"
 
 
+def limit(lab):
+    """What the agent says when the account reaches its usage limit (P69): at the first
+    call of a turn, and in the middle of one."""
+    out = []
+    for order in ("limit", "limit later"):
+        t = lab.thread("full")
+        lab.send(t, order)
+        ending = lab.ended(t)
+        out.append(f"{order}: {ending}")
+    return ", ".join(out)
+
+
 def modes(lab):
     out = []
     for mode in lab.modes:
@@ -405,7 +417,8 @@ def main():
     os.umask(0o077)
     bad = 0
     for kind in args.kinds:
-        checks = [tool_and_permission, interruption, correction, recovery, modes, change_of_mode, plan, memory, terminal]
+        checks = [tool_and_permission, interruption, correction, recovery, modes, change_of_mode, plan, memory, terminal,
+                  limit]
         for check in checks:
             if args.only and check.__name__ not in args.only.split(","):
                 continue

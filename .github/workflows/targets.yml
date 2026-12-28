@@ -1,0 +1,37 @@
+name: Linux targets
+on:
+  push:
+    branches: [staging]
+  pull_request:
+    branches: [staging, main]
+permissions:
+  contents: read
+jobs:
+  build:
+    name: Linux build (${{ matrix.target }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      matrix:
+        target: [x86_64-unknown-linux-gnu, x86_64-unknown-linux-musl]
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - run: rustup target add "${{ matrix.target }}"
+      - if: matrix.target == 'x86_64-unknown-linux-musl'
+        run: sudo apt-get update -qq && sudo apt-get install -y musl-tools
+      - run: cargo build --locked -p poimen-cli --target "${{ matrix.target }}"
+      - run: target/${{ matrix.target }}/debug/poimen --version
+  transport:
+    name: Network feature tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - run: python3 -B -m unittest discover -s tests -p test_beta_candidate.py
+      - run: cargo test --locked -p poimen-net --no-default-features
+      - run: cargo test --locked -p poimen-net --features iroh

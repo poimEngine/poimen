@@ -12,7 +12,7 @@ use poimen_domain::thread::{ChoiceKind, Ending, ItemKind, ThreadChange, ThreadEv
 use poimen_protocol::v2::git::GitPath;
 use poimen_protocol::v2::threads::{
     Ask, PermissionMode, QueuedMessage, RequestAnswer, ThreadAccess, ThreadInfo, ThreadQueue,
-    ThreadRequest,
+    ThreadRequest, ThreadUsage,
 };
 use poimen_sdk::control::{Operation, Uuid};
 use std::collections::BTreeMap;
@@ -151,6 +151,8 @@ enum Update {
         info: Box<ThreadInfo>,
         requests: Vec<ThreadRequest>,
         queue: Option<ThreadQueue>,
+        /// What the provider reported, absent if the daemon cannot tell.
+        usage: Option<Box<ThreadUsage>>,
     },
     Access(Box<ThreadAccess>),
     /// Whether the daemon took an order, or the code of its refusal.
@@ -210,6 +212,10 @@ enum Mode {
     },
     /// What the agent may do, and the one of the available modes to choose.
     Access(usize),
+    /// What the provider reported about tokens, context and spend (#464).
+    Usage {
+        top: usize,
+    },
 }
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Choice {
@@ -241,6 +247,8 @@ struct Talk {
     access_of: String,
     /// The width of the rows of the items.
     columns: usize,
+    /// The last usage the daemon gave, and when.
+    usage: Option<(ThreadUsage, std::time::Instant)>,
 }
 
 pub(crate) struct Chat {
@@ -291,7 +299,7 @@ impl Chat {
     pub(crate) fn open(&mut self, workspace: String, cwd: PathBuf, config: &poimen_config::Config) {
         let vendors = config.vendors.iter();
         self.vendors = vendors
-            .filter(|(_, v)| v.acp_mode.is_some() && !v.disabled)
+            .filter(|(_, v)| v.acp_mode.is_some() && v.available())
             .map(|(name, _)| name.clone())
             .collect();
         self.workspace = workspace;
@@ -338,6 +346,7 @@ impl Chat {
             access: None,
             access_of: String::new(),
             columns: 0,
+            usage: None,
         });
         self.link.watch(Watch::Thread(thread));
     }
@@ -382,8 +391,12 @@ impl Chat {
                 info,
                 requests,
                 queue,
+                usage,
             } => {
                 if let Some(talk) = &mut self.talk {
+                    if usage.is_some() {
+                        talk.usage = usage.map(|u| (*u, std::time::Instant::now()));
+                    }
                     talk.read(cut, events);
                     if let Mode::Answer { request, .. } = talk.mode
                         && !requests.iter().any(|r| r.request == request)
@@ -554,6 +567,12 @@ impl Chat {
     fn scroll(&mut self, down: bool) {
         let by = if down { 3 } else { -3 };
         match &mut self.talk {
+            Some(Talk {
+                mode: Mode::Usage { top },
+                ..
+            }) => {
+                *top = top.saturating_add_signed(by);
+            }
             Some(talk) => talk.step(by, self.size),
             None => self.select(by.signum()),
         }
@@ -582,6 +601,19 @@ impl Chat {
             Mode::Answer { .. } => self.answer_key(key.code),
             Mode::Queue { .. } => self.queue_key(key.code),
             Mode::Access(_) => self.access_key(key.code),
+            Mode::Usage { ref mut top } => {
+                let page = view::usage_page(self.size.1);
+                match key.code {
+                    KeyCode::Esc | KeyCode::Char('q' | 'U') => talk.mode = Mode::Read,
+                    KeyCode::Char('j') | KeyCode::Down => *top = top.saturating_add(1),
+                    KeyCode::Char('k') | KeyCode::Up => *top = top.saturating_sub(1),
+                    KeyCode::PageDown | KeyCode::Char(' ') => *top = top.saturating_add(page),
+                    KeyCode::PageUp => *top = top.saturating_sub(page),
+                    KeyCode::Home | KeyCode::Char('g') => *top = 0,
+                    KeyCode::End | KeyCode::Char('G') => *top = usize::MAX,
+                    _ => {}
+                }
+            }
             Mode::Read if !control => self.read_key(key.code),
             Mode::Read => {}
         }
@@ -616,7 +648,7 @@ impl Chat {
 
     fn create(&mut self) {
         if self.vendors.is_empty() {
-            self.note = "No agent can talk here: set acp_mode in a vendor of config.toml".into();
+            self.note = "No agent can chat yet: install an ACP adapter".into();
             return;
         }
         let id = Uuid::now_v7();
@@ -633,7 +665,7 @@ impl Chat {
     fn choose_vendor(&mut self) {
         if let Some(talk) = &mut self.talk {
             match &self.vendors[..] {
-                [] => self.note = "No agent: set acp_mode in a vendor of config.toml".into(),
+                [] => self.note = "No agent can chat yet: install an ACP adapter".into(),
                 [one] => talk.vendor = Some(one.clone()),
                 _ => talk.mode = Mode::Vendor(0),
             }
@@ -674,6 +706,7 @@ impl Chat {
                 }
             }
             KeyCode::Char('Q') => self.note = "Nothing waits in the queue".into(),
+            KeyCode::Char('U') => talk.mode = Mode::Usage { top: 0 },
             KeyCode::Char('M') => {
                 let access = talk.access.as_ref();
                 let now = access.and_then(|a| a.available.iter().position(|m| Some(*m) == a.mode));
