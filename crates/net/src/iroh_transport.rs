@@ -402,27 +402,33 @@ fn other(e: impl std::fmt::Display) -> io::Error {
     io::Error::other(e.to_string())
 }
 
+/// Share only TLS roots and relay selection across separately keyed endpoints.
+pub fn endpoint_builder(relays: Vec<RelayUrl>, roots: &[Vec<u8>]) -> iroh::endpoint::Builder {
+    let mode = if relays.is_empty() {
+        RelayMode::Disabled
+    } else {
+        RelayMode::custom(relays)
+    };
+    let mut builder = Endpoint::builder(presets::Minimal);
+    if !roots.is_empty() {
+        builder = builder.ca_tls_config(
+            iroh::tls::CaTlsConfig::embedded().with_extra_roots(
+                roots
+                    .iter()
+                    .map(|der| rustls_pki_types::CertificateDer::from(der.clone())),
+            ),
+        );
+    }
+    builder.relay_mode(mode)
+}
+
 impl IrohTransport {
     /// Bind the endpoint. Must run inside the bridge runtime ([`crate::Net::start_with`]).
     pub async fn bind(cfg: IrohConfig) -> io::Result<Self> {
         let allowed: Allowed = Arc::new(RwLock::new(cfg.allowed));
         let strangers = Arc::new(std::sync::atomic::AtomicU64::new(0));
         let guests = Arc::new(Guests::default());
-        let mode = if cfg.relays.is_empty() {
-            RelayMode::Disabled
-        } else {
-            RelayMode::custom(cfg.relays.clone())
-        };
-        let mut builder = Endpoint::builder(presets::Minimal);
-        if !cfg.relay_roots.is_empty() {
-            builder = builder.ca_tls_config(
-                iroh::tls::CaTlsConfig::embedded().with_extra_roots(
-                    cfg.relay_roots
-                        .iter()
-                        .map(|der| rustls_pki_types::CertificateDer::from(der.clone())),
-                ),
-            );
-        }
+        let mut builder = endpoint_builder(cfg.relays.clone(), &cfg.relay_roots);
         if cfg.bind.is_some() || cfg.port.is_some() {
             let ip = cfg.bind.unwrap_or_else(|| [0, 0, 0, 0].into());
             let port = cfg.port.unwrap_or(0);
@@ -446,7 +452,6 @@ impl IrohTransport {
                 }
                 alpns
             })
-            .relay_mode(mode)
             .hooks(Gate(allowed.clone(), strangers.clone(), guests.clone()))
             .bind()
             .await
