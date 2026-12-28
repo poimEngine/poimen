@@ -16,8 +16,9 @@ pub use poimen_domain::{
 use pulls::{PullDraft, PullPublication, RepoLink};
 use serde::{Deserialize, Serialize};
 use threads::{
-    PermissionMode, RequestAnswer, RequestDecision, SentMessage, ThreadAccess, ThreadEvents,
-    ThreadInfo, ThreadPage, ThreadQueue, ThreadRequest, ThreadRequests, ThreadUsage,
+    PermissionMode, RequestAnswer, RequestDecision, SentMessage, ThreadAccess, ThreadCheckpoints,
+    ThreadEvents, ThreadInfo, ThreadPage, ThreadQueue, ThreadRequest, ThreadRequests, ThreadUsage,
+    TurnDiff,
 };
 pub use uuid::Uuid;
 
@@ -64,6 +65,9 @@ pub const CAPABILITIES: &[&str] = &[
     "thread_rename",
     "thread_delete",
     "thread_send",
+    "attachment_begin",
+    "attachment_append",
+    "thread_send_attached",
     "thread_queue",
     "thread_message_edit",
     "thread_message_remove",
@@ -76,8 +80,13 @@ pub const CAPABILITIES: &[&str] = &[
     "thread_answer",
     "thread_access",
     "thread_set_mode",
+    "thread_handoff",
     "thread_usage",
     "thread_fork",
+    "thread_checkpoints",
+    "thread_diff",
+    "thread_restore",
+    "thread_continue",
     "artifact_manifest",
     "artifact_chunk",
 ];
@@ -405,6 +414,35 @@ pub enum Operation {
         #[serde(default)]
         worktree: bool,
     },
+    /// The checkpoints of the turns of a thread (P64): saved, failed, skipped
+    /// or none (not in Git).
+    ThreadCheckpoints {
+        thread: Uuid,
+    },
+    /// Preview file changes or confirm the exact preview returned for this source.
+    ThreadRestore {
+        thread: Uuid,
+        source: Uuid,
+        edge: threads::RestoreEdge,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        path: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        confirm: Option<String>,
+    },
+    /// What changed in the folder of the thread during `turn`, between its two
+    /// checkpoints. It does not say who changed it.
+    ThreadDiff {
+        thread: Uuid,
+        turn: Uuid,
+    },
+    /// Allow the thread to go on once, with `text`, when its usage limit ends
+    /// (P69). Only a limit whose end the provider said, and that has not come.
+    /// Sending, interrupting or closing the thread cancels it.
+    ThreadContinue {
+        thread: Uuid,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        text: Option<String>,
+    },
     /// What the agent of the thread may do, and why.
     ThreadAccess {
         thread: Uuid,
@@ -441,6 +479,28 @@ pub enum Operation {
     /// Remove the conversation and its text for good. After `busy`, repeat it.
     ThreadDelete {
         thread: Uuid,
+    },
+    /// Reserve a file for a specific message, or resume a matching upload.
+    AttachmentBegin {
+        uid: Uuid,
+        message_uid: Uuid,
+        size: u64,
+        sha256: [u8; 32],
+    },
+    /// A base64 block, at most ARTIFACT_CHUNK_BYTES before encoding.
+    AttachmentAppend {
+        uid: Uuid,
+        offset: u64,
+        data: String,
+    },
+    /// Require support for attachments. Never fall back to a text-only send.
+    ThreadSendAttached {
+        thread: Uuid,
+        request_id: Uuid,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        vendor: Option<String>,
+        text: String,
+        attachments: Vec<Uuid>,
     },
     /// Send a message to the agent, or leave it in the queue while there is a
     /// turn in progress. `request_id` is also the UID of its turn, so repeating
@@ -519,6 +579,13 @@ pub enum Operation {
         #[serde(default)]
         wait_ms: u32,
     },
+    /// Review the context for a new ACP profile or send only the edited text.
+    ThreadHandoff {
+        thread: Uuid,
+        vendor: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        submit: Option<threads::HandoffSubmit>,
+    },
     /// Tokens, context window and cost of each turn, as the provider reported
     /// them, and their totals by vendor, account and model.
     ThreadUsage {
@@ -580,6 +647,9 @@ impl Operation {
             Self::ThreadRename { .. } => "thread_rename",
             Self::ThreadDelete { .. } => "thread_delete",
             Self::ThreadSend { .. } => "thread_send",
+            Self::AttachmentBegin { .. } => "attachment_begin",
+            Self::AttachmentAppend { .. } => "attachment_append",
+            Self::ThreadSendAttached { .. } => "thread_send_attached",
             Self::ThreadQueue { .. } => "thread_queue",
             Self::ThreadMessageEdit { .. } => "thread_message_edit",
             Self::ThreadMessageRemove { .. } => "thread_message_remove",
@@ -590,8 +660,13 @@ impl Operation {
             Self::ThreadSteer { .. } => "thread_steer",
             Self::ThreadRequests { .. } => "thread_requests",
             Self::ThreadAnswer { .. } => "thread_answer",
+            Self::ThreadHandoff { .. } => "thread_handoff",
             Self::ThreadUsage { .. } => "thread_usage",
             Self::ThreadFork { .. } => "thread_fork",
+            Self::ThreadCheckpoints { .. } => "thread_checkpoints",
+            Self::ThreadDiff { .. } => "thread_diff",
+            Self::ThreadRestore { .. } => "thread_restore",
+            Self::ThreadContinue { .. } => "thread_continue",
             Self::ThreadAccess { .. } => "thread_access",
             Self::ThreadSetMode { .. } => "thread_set_mode",
         }
@@ -712,14 +787,30 @@ pub enum Reply {
     ThreadDeleted {
         thread: Uuid,
     },
+    AttachmentOffset {
+        uid: Uuid,
+        confirmed: u64,
+    },
     ThreadMessage {
         message: SentMessage,
     },
     ThreadQueue {
         queue: ThreadQueue,
     },
+    ThreadHandoff {
+        handoff: threads::HandoffPlan,
+    },
     ThreadUsage {
         usage: ThreadUsage,
+    },
+    ThreadCheckpoints {
+        checkpoints: ThreadCheckpoints,
+    },
+    ThreadRestore {
+        restore: threads::RestorePlan,
+    },
+    ThreadDiff {
+        diff: TurnDiff,
     },
     ThreadRequests {
         page: ThreadRequests,

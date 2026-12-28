@@ -21,6 +21,7 @@ const HELP: &[&str] = &[
     "  Enter         unfold or fold a tool, its result or a thought",
     "  Q             the messages that wait: change, remove, go on",
     "  M             what the agent can do without asking",
+    "  U             tokens, context and spend, as the provider reports them",
     "  Esc           back to the conversations; the agent goes on",
     "Writing",
     "  Enter         send            Alt-Enter or Ctrl-J   new line",
@@ -178,6 +179,37 @@ pub(crate) fn draw(frame: &mut Frame<'_>, chat: &mut Chat, ascii: bool, accent: 
         Mode::Answer { .. } => card(frame, talk, body, strong),
         Mode::Queue { at, .. } => queue(frame, talk, at, body, strong),
         Mode::Access(at) => access(frame, talk, at, body, strong),
+        Mode::Usage { ref mut top } => {
+            let title = "Usage, as the provider reported it";
+            let mut out = vec![Line::from(title).style(strong)];
+            match &talk.usage {
+                Some((usage, when)) => {
+                    let mut lines = Vec::new();
+                    for text in usage_lines(usage) {
+                        let text = line(&text);
+                        for range in rows(&text, columns) {
+                            lines.push(Line::from(text[range].to_owned()));
+                        }
+                    }
+                    let page = usage_page(chat.size.1);
+                    let count = lines.len();
+                    // A shorter report or a taller terminal can move the last page up.
+                    *top = (*top).min(count.saturating_sub(page));
+                    if count > page {
+                        let range = format!("{}-{}/{count}", *top + 1, *top + page);
+                        out[0] = Line::from(format!("Usage  {range}  |  as reported by provider"))
+                            .style(strong);
+                    }
+                    let age = when.elapsed().as_secs();
+                    out.push(Line::from(format!(
+                        "Read {age} s ago. Unknown means it was not reported."
+                    )));
+                    out.extend(lines.into_iter().skip(*top).take(page));
+                }
+                None => out.push(Line::from("This daemon does not report usage yet.")),
+            }
+            frame.render_widget(Paragraph::new(out), body);
+        }
         Mode::Read | Mode::Write => {
             let draft = match &talk.editing {
                 Some((_, draft)) => draft.clone(),
@@ -244,7 +276,9 @@ fn hint(chat: &Chat) -> String {
         Mode::Read | Mode::Write if talk.loading_turn() => {
             "Loading conversation... | Wait for the turn to appear before pressing Ctrl-C"
         }
-        Mode::Read => "i write | j/k move | Enter unfold | Ctrl-C stop | ? help | Esc back",
+        Mode::Read => {
+            "i write | j/k move | Enter unfold | U usage | Ctrl-C stop | ? help | Esc back"
+        }
         Mode::Write if talk.editing.is_some() => {
             "Changing a waiting message: Enter save | Alt-Enter new line | Esc leave it"
         }
@@ -261,6 +295,7 @@ fn hint(chat: &Chat) -> String {
             "Tab/arrows move | Space mark | Enter next | PgUp/PgDn read | Esc not now"
         }
         Mode::Access(_) => "j/k move | Enter use it from the next turn on | Esc back",
+        Mode::Usage { .. } => "Esc back | j/k or arrows scroll | PgUp/PgDn page | g/G first/last",
         Mode::Vendor(_) => "j/k move | Enter choose | Esc later",
         Mode::Answer { choice: None, .. } => {
             "1-9 or Tab choose | x reject | j/k read | Esc not now"
@@ -270,10 +305,26 @@ fn hint(chat: &Chat) -> String {
     format!(" {text}")
 }
 
+/// What to do when no agent on this machine speaks ACP.
+const SETUP: &[&str] = &[
+    "No agent can chat yet. Install an ACP adapter:",
+    "",
+    "  npm install -g --prefix ~/.local @agentclientprotocol/codex-acp",
+    "  npm install -g --prefix ~/.local @agentclientprotocol/claude-agent-acp",
+    "",
+    "Codex uses the account of `codex login`.",
+    "Claude needs ANTHROPIC_API_KEY where the daemon starts.",
+    "Then open :chat again.",
+];
+
 fn list(chat: &Chat, body: Rect) -> Vec<Line<'static>> {
     let Some(all) = &chat.threads else {
         return vec![Line::from("Loading")];
     };
+    if chat.vendors.is_empty() {
+        let width = body.width as usize;
+        return SETUP.iter().map(|l| Line::from(fit(l, width))).collect();
+    }
     if all.is_empty() {
         return vec![
             Line::from("No conversations in this workspace."),
@@ -632,4 +683,76 @@ fn card(frame: &mut Frame<'_>, talk: &mut Talk, body: Rect, strong: Style) {
     out.push(Line::from(edge).style(strong));
     out.extend(below.into_iter().skip(skip).take(options));
     frame.render_widget(Paragraph::new(out), body);
+}
+
+/// Keep the title and the age of the report visible while scrolling.
+pub(super) fn usage_page(height: usize) -> usize {
+    height.saturating_sub(2).max(1)
+}
+
+/// Usage by provider, account and model (contract 13): nothing added across
+/// them, the context window never added up, and spend apart from tokens.
+pub(super) fn usage_lines(usage: &ThreadUsage) -> Vec<String> {
+    fn n(v: Option<u64>) -> String {
+        v.map_or("unknown".into(), |v| v.to_string())
+    }
+    let name = |v: &Option<String>| v.clone().unwrap_or_else(|| "unknown".into());
+    let mut out = vec![];
+    if usage.totals.is_empty() {
+        out.push(String::new());
+        out.push("No turn has reported anything yet.".into());
+    }
+    for total in &usage.totals {
+        let u = &total.usage;
+        out.push(String::new());
+        out.push(format!(
+            "{} | account {} | model {} | {} {}",
+            name(&total.vendor),
+            name(&u.account),
+            name(&u.model),
+            total.turns,
+            if total.turns == 1 { "turn" } else { "turns" }
+        ));
+        out.push(format!(
+            "  tokens  in {}  out {}  total {}",
+            n(u.input_tokens),
+            n(u.output_tokens),
+            n(u.total_tokens)
+        ));
+        out.push(format!(
+            "          cache read {}  cache write {}  thought {}",
+            n(u.cached_read_tokens),
+            n(u.cached_write_tokens),
+            n(u.thought_tokens)
+        ));
+        let spend = match (&u.session_cost, &u.currency) {
+            (Some(cost), Some(currency)) => format!("{cost} {currency}, the sessions so far"),
+            _ => "unknown".into(),
+        };
+        out.push(format!("  spend   {spend}"));
+        // The window of the last turn of this group; windows are never added.
+        let last = usage.turns.iter().rev().find(|t| {
+            t.vendor == total.vendor
+                && t.usage.account == u.account
+                && t.usage.model == u.model
+                && t.usage.context_used.is_some()
+        });
+        let context = last.map_or("unknown".into(), |t| {
+            format!(
+                "{} of {} tokens, after its last report",
+                n(t.usage.context_used),
+                n(t.usage.context_size)
+            )
+        });
+        out.push(format!("  context {context}"));
+    }
+    if usage.omitted > 0 {
+        out.push(format!(
+            "{} older turns count in the totals.",
+            usage.omitted
+        ));
+    }
+    out.push(String::new());
+    out.push("Quota windows and resets: Poimen does not read them yet.".into());
+    out
 }
