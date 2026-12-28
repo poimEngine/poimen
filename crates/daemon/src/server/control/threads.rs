@@ -197,6 +197,60 @@ impl Session<'_> {
         })
     }
 
+    pub(super) fn thread_checkpoints(&self, thread: Uuid) -> Outcome<Reply> {
+        let mut all = self
+            .threads()?
+            .thread_checkpoints(thread)
+            .map_err(|e| e.code())?;
+        // ponytail: the last 100 fit one frame; page with `after` if someone needs older ones.
+        let omitted = all.len().saturating_sub(100);
+        all.drain(..omitted);
+        Ok(Reply::ThreadCheckpoints {
+            checkpoints: threads::ThreadCheckpoints {
+                thread,
+                checkpoints: all,
+                omitted: omitted as u64,
+            },
+        })
+    }
+
+    /// Only for the user: it reads the files of the folder.
+    pub(super) fn thread_diff(&self, deadline: u64, thread: Uuid, turn: Uuid) -> Outcome<Reply> {
+        self.thread_operator()?;
+        let record = self.threads()?.thread(thread).map_err(|e| e.code())?;
+        let all = self
+            .threads()?
+            .thread_checkpoints(thread)
+            .map_err(|e| e.code())?;
+        let saved = |edge: &str| {
+            all.iter()
+                .find(|p| p.turn == turn && p.edge == edge && p.state == "saved")
+                .and_then(|p| p.refname.clone())
+        };
+        let (Some(from), Some(to)) = (saved("start"), saved("end")) else {
+            return Err("checkpoint_missing");
+        };
+        check(deadline)?;
+        let names = [from.clone(), to.clone()];
+        lock(&self.shared.checkpoints_in_use).extend(names.iter().cloned());
+        let result = crate::git::checkpoints::diff(&record.cwd, &from, &to);
+        let mut in_use = lock(&self.shared.checkpoints_in_use);
+        names.iter().for_each(|n| {
+            in_use.remove(n);
+        });
+        drop(in_use);
+        let (stat, patch, cut) = result.map_err(|_| "git_failed")?;
+        Ok(Reply::ThreadDiff {
+            diff: threads::TurnDiff {
+                thread,
+                turn,
+                stat,
+                patch,
+                cut,
+            },
+        })
+    }
+
     pub(super) fn thread_usage(&self, thread: Uuid) -> Outcome<Reply> {
         let usage = self.threads()?.thread_usage(thread).map_err(|e| e.code())?;
         Ok(Reply::ThreadUsage { usage })
@@ -366,8 +420,21 @@ impl Session<'_> {
     pub(super) fn thread_delete(&self, deadline: u64, thread: Uuid) -> Outcome<Reply> {
         let mut store = self.threads()?;
         check(deadline)?;
+        // Its checkpoints go with it (ADR-0022 §4).
+        let cwd = store.thread(thread).map(|t| t.cwd).ok();
+        let refs: Vec<String> = store
+            .thread_checkpoints(thread)
+            .unwrap_or_default()
+            .into_iter()
+            .filter_map(|p| p.refname)
+            .collect();
         let deleted = store.delete_thread(&self.machine, thread);
         drop(store);
+        if deleted.is_ok()
+            && let Some(cwd) = cwd
+        {
+            let _ = crate::git::checkpoints::delete(&cwd, &refs);
+        }
         self.shared.control.signal();
         deleted.map_err(|e| e.code())?;
         Ok(Reply::ThreadDeleted { thread })
