@@ -6,6 +6,9 @@ license.workspace = true
 publish.workspace = true
 
 [dependencies]
+base64 = "0.23.1"
+imagesize = { version = "0.14.0", default-features = false, features = ["gif", "jpeg", "png", "webp"] }
 poimen-domain = { path = "../domain" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+uuid = { version = "1", default-features = false }
