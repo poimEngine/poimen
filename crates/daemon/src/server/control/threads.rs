@@ -12,6 +12,18 @@ use poimen_protocol::v2::threads::{
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::path::Path;
 
+fn attachment_error(error: std::io::Error) -> &'static str {
+    match error.to_string().as_str() {
+        "attachment quota exceeded" => "quota_exceeded",
+        "attachment conflict" => "conflict",
+        "attachment checksum mismatch" => "checksum_mismatch",
+        "invalid attachment" | "invalid attachment block" | "attachment unavailable" => {
+            "invalid_request"
+        }
+        _ => "internal",
+    }
+}
+
 const PAGE: usize = 50;
 
 fn user_config(uid: u32) -> Option<poimen_config::Config> {
@@ -373,6 +385,36 @@ impl Session<'_> {
         Ok(Reply::ThreadDeleted { thread })
     }
 
+    fn attachment_actor(&self) -> Outcome<poimen_domain::access::ActorId> {
+        self.thread_operator()?;
+        poimen_domain::access::ActorId::parse(&self.principal).map_err(|_| "forbidden")
+    }
+
+    pub(super) fn attachment_begin(&self, upload: crate::AttachmentUpload) -> Outcome<Reply> {
+        let actor = self.attachment_actor()?;
+        let limits = crate::AttachmentLimits {
+            file: threads::MAX_ATTACHMENT_BYTES as u64,
+            message: 704 * 1024,
+            user: 64 * 1024 * 1024,
+        };
+        let confirmed = lock(&self.shared.store)
+            .begin_attachment(&actor, &upload, &limits)
+            .map_err(attachment_error)?;
+        Ok(Reply::AttachmentOffset {
+            uid: upload.uid,
+            confirmed,
+        })
+    }
+
+    pub(super) fn attachment_append(&self, uid: Uuid, offset: u64, data: &str) -> Outcome<Reply> {
+        let actor = self.attachment_actor()?;
+        let block = v2::artifacts::ArtifactChunk::decode(data).ok_or("invalid_request")?;
+        let confirmed = lock(&self.shared.store)
+            .append_attachment(&actor, uid, offset, &block)
+            .map_err(attachment_error)?;
+        Ok(Reply::AttachmentOffset { uid, confirmed })
+    }
+
     pub(super) fn thread_send(
         &self,
         deadline: u64,
@@ -380,12 +422,23 @@ impl Session<'_> {
         request: Uuid,
         vendor: Option<&str>,
         text: &str,
+        attachments: Option<&[Uuid]>,
     ) -> Outcome<Reply> {
-        self.thread_operator()?;
+        let actor = self.attachment_actor()?;
+        if attachments.is_some_and(|ids| ids.is_empty() || ids.len() > threads::MAX_ATTACHMENTS) {
+            return Err("invalid_request");
+        }
         check(deadline)?;
         // What the user sends replaces what was to go on by itself (P69).
         let _ = self.threads()?.cancel_continuation(thread);
-        let message = conversation::send(self.shared, thread, request, text, vendor)?;
+        let message = conversation::send(
+            self.shared,
+            thread,
+            request,
+            text,
+            vendor,
+            attachments.map(|ids| (&actor, ids)),
+        )?;
         Ok(Reply::ThreadMessage { message })
     }
 

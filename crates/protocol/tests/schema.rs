@@ -822,6 +822,44 @@ fn examples() -> Vec<(Operation, Reply)> {
                 thread: thread("Parser", 4),
             },
         ),
+        (
+            Operation::AttachmentBegin {
+                uid: uid(40),
+                message_uid: uid(22),
+                size: 3,
+                sha256: [
+                    186, 120, 22, 191, 143, 1, 207, 234, 65, 65, 64, 222, 93, 174, 34, 35, 176, 3,
+                    97, 163, 150, 23, 122, 156, 180, 16, 255, 97, 242, 0, 21, 173,
+                ],
+            },
+            Reply::AttachmentOffset {
+                uid: uid(40),
+                confirmed: 0,
+            },
+        ),
+        (
+            Operation::AttachmentAppend {
+                uid: uid(40),
+                offset: 0,
+                data: "YWJj".into(),
+            },
+            Reply::AttachmentOffset {
+                uid: uid(40),
+                confirmed: 3,
+            },
+        ),
+        (
+            Operation::ThreadSendAttached {
+                thread: uid(20),
+                request_id: uid(22),
+                vendor: Some("claude-acp".into()),
+                text: "Read this".into(),
+                attachments: vec![uid(40)],
+            },
+            Reply::ThreadMessage {
+                message: message("queued", 1, 1),
+            },
+        ),
     ]
 }
 

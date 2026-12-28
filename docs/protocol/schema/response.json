@@ -1700,6 +1700,29 @@
         },
         {
           "properties": {
+            "confirmed": {
+              "format": "uint64",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "type": {
+              "const": "attachment_offset",
+              "type": "string"
+            },
+            "uid": {
+              "format": "uuid",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "uid",
+            "confirmed"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
             "message": {
               "$ref": "#/$defs/SentMessage"
             },

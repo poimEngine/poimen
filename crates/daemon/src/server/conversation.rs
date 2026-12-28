@@ -87,15 +87,29 @@ impl Talk {
 
     /// Everything in `lines` is already saved. The message is saved with its
     /// turn: a new daemon gives it the same number, and it does not arrive twice.
-    fn flush(&mut self) -> io::Result<()> {
+    fn prepare(&mut self, shared: &Shared, thread: Uuid) -> Result<(), Vec<AgentEvent>> {
         if self.acp.ready()
             && let Some(mut message) = self.message.take()
         {
-            if let Some(summary) = self.summary.take().filter(|_| !self.acp.continued()) {
+            if let Some(summary) = self.summary.as_ref().filter(|_| !self.acp.continued()) {
                 message = format!("{summary}\n\n{message}");
             }
-            self.lines.extend(self.acp.prompt(&message));
+            let line = lock(&shared.store)
+                .turn_prompt(thread, &message, &mut self.acp)
+                .map_err(|error| {
+                    let why = error
+                        .get_ref()
+                        .and_then(|e| e.downcast_ref::<poimen_providers::acp::PromptError>())
+                        .map_or_else(|| "attachment unavailable".to_owned(), ToString::to_string);
+                    failure(&format!("Message not sent: {why}."))
+                })?;
+            self.summary = None;
+            self.lines.push(line);
         }
+        Ok(())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
         if let Some(out) = &mut self.out {
             for line in self.lines.drain(..) {
                 self.input_seq += 1;
@@ -202,12 +216,14 @@ pub(super) fn send(
     request: Uuid,
     text: &str,
     vendor: Option<&str>,
+    files: Option<(&poimen_domain::access::ActorId, &[Uuid])>,
 ) -> Result<SentMessage, &'static str> {
     check_text(text)?;
     let owner = owner(shared);
     let record = {
         let store = lock(&shared.store);
-        let old = store.sent_message(thread, request, text);
+        let old =
+            store.sent_with_files(thread, request, text, files.map_or(&[][..], |(_, ids)| ids));
         if let Some(old) = old.map_err(|e| e.code())? {
             return Ok(old);
         }
@@ -227,7 +243,7 @@ pub(super) fn send(
         fit(shared, &live, thread, &agent)?;
     }
     let (sent, started) = lock(&shared.store)
-        .send_to_thread(
+        .send_with_files(
             &owner,
             thread,
             request,
@@ -235,6 +251,7 @@ pub(super) fn send(
             vendor,
             free,
             shared.threads_quota,
+            files,
         )
         .map_err(|e| e.code())?;
     if started {
@@ -290,6 +307,25 @@ fn run(
     if let Some(talk) = live.get(&thread) {
         let mut talk = lock(talk);
         talk.message = Some(message);
+        if let Err(why) = talk.prepare(shared, thread) {
+            let owner = owner(shared);
+            if lock(&shared.store)
+                .reject_prompt(&owner, thread, why)
+                .is_err()
+            {
+                let session = talk.session;
+                talk.closing = true;
+                drop(talk);
+                drop(live);
+                close(
+                    shared,
+                    thread,
+                    session,
+                    failure("The conversation could not be saved."),
+                );
+            }
+            return;
+        }
         // Without a process its reader ends the turn.
         let _ = talk.flush();
         return;
@@ -621,6 +657,9 @@ fn listen(
     let mut started = {
         let mut talk = lock(talk);
         talk.out = Some(out);
+        if let Err(why) = talk.prepare(weak.upgrade()?.as_ref(), thread) {
+            return Some(why);
+        }
         if talk.flush().is_err() {
             return ended();
         }
@@ -671,6 +710,9 @@ fn listen(
         shared.control.signal();
         talk.lines.extend(step.send);
         started |= talk.acp.ready();
+        if let Err(why) = talk.prepare(&shared, thread) {
+            return Some(why);
+        }
         if input.confirm(seq).is_err() || talk.flush().is_err() {
             return ended();
         }
@@ -839,7 +881,7 @@ pub(super) fn start_continuations(weak: Weak<Shared>) -> io::Result<()> {
                         limit.turn,
                         limit.resets_at_ms.unwrap_or(limit.seen_at_ms),
                     );
-                    match send(&shared, thread, id, &message, None) {
+                    match send(&shared, thread, id, &message, None, None) {
                         Ok(_) => {
                             let _ = lock(&shared.store).continued_after_limit(thread, limit.turn);
                         }
