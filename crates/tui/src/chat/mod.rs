@@ -299,7 +299,7 @@ impl Chat {
     pub(crate) fn open(&mut self, workspace: String, cwd: PathBuf, config: &poimen_config::Config) {
         let vendors = config.vendors.iter();
         self.vendors = vendors
-            .filter(|(_, v)| v.acp_mode.is_some() && !v.disabled)
+            .filter(|(_, v)| v.acp_mode.is_some() && v.available())
             .map(|(name, _)| name.clone())
             .collect();
         self.workspace = workspace;
@@ -648,7 +648,7 @@ impl Chat {
 
     fn create(&mut self) {
         if self.vendors.is_empty() {
-            self.note = "No agent can talk here: set acp_mode in a vendor of config.toml".into();
+            self.note = "No agent can chat yet: install an ACP adapter".into();
             return;
         }
         let id = Uuid::now_v7();
@@ -665,7 +665,7 @@ impl Chat {
     fn choose_vendor(&mut self) {
         if let Some(talk) = &mut self.talk {
             match &self.vendors[..] {
-                [] => self.note = "No agent: set acp_mode in a vendor of config.toml".into(),
+                [] => self.note = "No agent can chat yet: install an ACP adapter".into(),
                 [one] => talk.vendor = Some(one.clone()),
                 _ => talk.mode = Mode::Vendor(0),
             }
