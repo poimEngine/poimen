@@ -179,19 +179,32 @@ pub(crate) fn draw(frame: &mut Frame<'_>, chat: &mut Chat, ascii: bool, accent: 
         Mode::Answer { .. } => card(frame, talk, body, strong),
         Mode::Queue { at, .. } => queue(frame, talk, at, body, strong),
         Mode::Access(at) => access(frame, talk, at, body, strong),
-        Mode::Usage => {
-            let mut out = vec![Line::from("Usage, as the provider reported it").style(strong)];
+        Mode::Usage { ref mut top } => {
+            let title = "Usage, as the provider reported it";
+            let mut out = vec![Line::from(title).style(strong)];
             match &talk.usage {
                 Some((usage, when)) => {
+                    let mut lines = Vec::new();
+                    for text in usage_lines(usage) {
+                        let text = line(&text);
+                        for range in rows(&text, columns) {
+                            lines.push(Line::from(text[range].to_owned()));
+                        }
+                    }
+                    let page = usage_page(chat.size.1);
+                    let count = lines.len();
+                    // A shorter report or a taller terminal can move the last page up.
+                    *top = (*top).min(count.saturating_sub(page));
+                    if count > page {
+                        let range = format!("{}-{}/{count}", *top + 1, *top + page);
+                        out[0] = Line::from(format!("Usage  {range}  |  as reported by provider"))
+                            .style(strong);
+                    }
                     let age = when.elapsed().as_secs();
                     out.push(Line::from(format!(
                         "Read {age} s ago. Unknown means it was not reported."
                     )));
-                    out.extend(
-                        usage_lines(usage)
-                            .into_iter()
-                            .map(|l| Line::from(fit(&l, body.width as usize))),
-                    );
+                    out.extend(lines.into_iter().skip(*top).take(page));
                 }
                 None => out.push(Line::from("This daemon does not report usage yet.")),
             }
@@ -263,7 +276,9 @@ fn hint(chat: &Chat) -> String {
         Mode::Read | Mode::Write if talk.loading_turn() => {
             "Loading conversation... | Wait for the turn to appear before pressing Ctrl-C"
         }
-        Mode::Read => "i write | j/k move | Enter unfold | Ctrl-C stop | ? help | Esc back",
+        Mode::Read => {
+            "i write | j/k move | Enter unfold | U usage | Ctrl-C stop | ? help | Esc back"
+        }
         Mode::Write if talk.editing.is_some() => {
             "Changing a waiting message: Enter save | Alt-Enter new line | Esc leave it"
         }
@@ -280,7 +295,7 @@ fn hint(chat: &Chat) -> String {
             "Tab/arrows move | Space mark | Enter next | PgUp/PgDn read | Esc not now"
         }
         Mode::Access(_) => "j/k move | Enter use it from the next turn on | Esc back",
-        Mode::Usage => "Esc back",
+        Mode::Usage { .. } => "Esc back | j/k or arrows scroll | PgUp/PgDn page | g/G first/last",
         Mode::Vendor(_) => "j/k move | Enter choose | Esc later",
         Mode::Answer { choice: None, .. } => {
             "1-9 or Tab choose | x reject | j/k read | Esc not now"
@@ -654,6 +669,11 @@ fn card(frame: &mut Frame<'_>, talk: &mut Talk, body: Rect, strong: Style) {
     frame.render_widget(Paragraph::new(out), body);
 }
 
+/// Keep the title and the age of the report visible while scrolling.
+pub(super) fn usage_page(height: usize) -> usize {
+    height.saturating_sub(2).max(1)
+}
+
 /// Usage by provider, account and model (contract 13): nothing added across
 /// them, the context window never added up, and spend apart from tokens.
 pub(super) fn usage_lines(usage: &ThreadUsage) -> Vec<String> {
@@ -670,11 +690,12 @@ pub(super) fn usage_lines(usage: &ThreadUsage) -> Vec<String> {
         let u = &total.usage;
         out.push(String::new());
         out.push(format!(
-            "{} | account {} | model {} | {} turns",
+            "{} | account {} | model {} | {} {}",
             name(&total.vendor),
             name(&u.account),
             name(&u.model),
-            total.turns
+            total.turns,
+            if total.turns == 1 { "turn" } else { "turns" }
         ));
         out.push(format!(
             "  tokens  in {}  out {}  total {}",
