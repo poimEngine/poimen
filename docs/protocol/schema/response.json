@@ -1839,6 +1839,22 @@
         },
         {
           "properties": {
+            "restore": {
+              "$ref": "#/$defs/RestorePlan"
+            },
+            "type": {
+              "const": "thread_restore",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "restore"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
             "diff": {
               "$ref": "#/$defs/TurnDiff"
             },
@@ -2082,6 +2098,80 @@
         "generation",
         "resource_version",
         "finalizers"
+      ],
+      "type": "object"
+    },
+    "RestoreEdge": {
+      "description": "Start or end of a completed turn, or the backup of a previous restore.",
+      "enum": [
+        "start",
+        "end",
+        "undo"
+      ],
+      "type": "string"
+    },
+    "RestorePlan": {
+      "properties": {
+        "backup": {
+          "format": "uuid",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "confirm": {
+          "description": "Repeat the same operation with this token to confirm the exact preview.",
+          "type": "string"
+        },
+        "edge": {
+          "$ref": "#/$defs/RestoreEdge"
+        },
+        "remove": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "skipped": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "source": {
+          "format": "uuid",
+          "type": "string"
+        },
+        "staged": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "thread": {
+          "format": "uuid",
+          "type": "string"
+        },
+        "warning": {
+          "type": "string"
+        },
+        "write": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "thread",
+        "source",
+        "edge",
+        "write",
+        "remove",
+        "staged",
+        "skipped",
+        "warning",
+        "confirm"
       ],
       "type": "object"
     },
@@ -2373,6 +2463,14 @@
     },
     "ThreadCheckpoints": {
       "properties": {
+        "backups": {
+          "description": "Recovery points, newest first, including interrupted restores.",
+          "items": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "type": "array"
+        },
         "checkpoints": {
           "description": "The last ones, oldest first.",
           "items": {

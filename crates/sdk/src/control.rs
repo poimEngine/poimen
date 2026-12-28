@@ -357,6 +357,24 @@ fn matches_request(op: &Operation, reply: &Reply) -> bool {
         (Operation::ThreadCheckpoints { thread }, Reply::ThreadCheckpoints { checkpoints }) => {
             *thread == checkpoints.thread
         }
+        (
+            Operation::ThreadRestore {
+                thread,
+                source,
+                edge,
+                confirm,
+                ..
+            },
+            Reply::ThreadRestore { restore },
+        ) => {
+            *thread == restore.thread
+                && *source == restore.source
+                && *edge == restore.edge
+                && confirm
+                    .as_ref()
+                    .is_none_or(|token| *token == restore.confirm)
+                && confirm.is_some() == restore.backup.is_some()
+        }
         (Operation::ThreadDiff { thread, turn }, Reply::ThreadDiff { diff }) => {
             *thread == diff.thread && *turn == diff.turn
         }

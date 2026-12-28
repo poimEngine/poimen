@@ -54,6 +54,15 @@ fn examples() -> Vec<(Operation, Reply)> {
     };
     vec![
         (
+            Operation::ThreadRestore { thread: uid(20), source: uid(21), edge: threads::RestoreEdge::Start, path: None, confirm: None },
+            Reply::ThreadRestore { restore: threads::RestorePlan {
+                thread: uid(20), source: uid(21), edge: threads::RestoreEdge::Start,
+                write: vec!["src/parser.rs".into()], remove: vec![], staged: vec![], skipped: vec![],
+                warning: "Files only. The conversation stays at its current turn. Use thread fork to branch from an earlier turn.".into(),
+                confirm: "a".repeat(64), backup: None,
+            }},
+        ),
+        (
             Operation::ListResources {
                 selector: selector.clone(),
                 continuation: None,
@@ -739,6 +748,7 @@ fn examples() -> Vec<(Operation, Reply)> {
             Reply::ThreadCheckpoints {
                 checkpoints: threads::ThreadCheckpoints {
                     thread: uid(20),
+                    backups: vec![],
                     checkpoints: vec![
                         threads::TurnCheckpoint {
                             turn: uid(21),
@@ -1163,7 +1173,7 @@ fn public_schemas_and_examples_follow_rust_types() {
     let mut cases = serde_json::Map::new();
     for (i, (operation, result)) in examples().into_iter().enumerate() {
         let method = operation.capability();
-        let id = i as u64 + 2;
+        let id = i as u64 + 1;
         let request = json!(Request {
             id,
             deadline_ms: 800_000,

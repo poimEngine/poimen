@@ -15,6 +15,8 @@ use std::process::{Child, Command, Output, Stdio};
 use std::time::{Duration, Instant};
 use std::{fs, thread};
 
+#[path = "agent_turns/restore.rs"]
+mod restore;
 mod support;
 use support::{MiniVtScreen, wait_screen_contains};
 
@@ -152,7 +154,11 @@ impl Daemon {
             .stdin(Stdio::null())
     }
     fn spawn(root: &Path) -> Child {
+        Self::spawn_with_path(root, "/usr/bin:/bin")
+    }
+    fn spawn_with_path(root: &Path, path: &str) -> Child {
         let child = Self::isolate(root, &mut Command::new(BIN))
+            .env("PATH", path)
             .arg("--runtime-dir")
             .arg(root.join("run"))
             .arg("daemon")

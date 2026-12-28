@@ -285,11 +285,41 @@ pub struct TurnCheckpoint {
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct ThreadCheckpoints {
     pub thread: Uuid,
+    /// Recovery points, newest first, including interrupted restores.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub backups: Vec<Uuid>,
     /// The last ones, oldest first.
     pub checkpoints: Vec<TurnCheckpoint>,
     /// Older ones left out of this reply.
     #[serde(default)]
     pub omitted: u64,
+}
+
+/// Start or end of a completed turn, or the backup of a previous restore.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum RestoreEdge {
+    Start,
+    End,
+    Undo,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct RestorePlan {
+    pub thread: Uuid,
+    pub source: Uuid,
+    pub edge: RestoreEdge,
+    pub write: Vec<String>,
+    pub remove: Vec<String>,
+    pub staged: Vec<String>,
+    pub skipped: Vec<String>,
+    pub warning: String,
+    /// Repeat the same operation with this token to confirm the exact preview.
+    pub confirm: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub backup: Option<Uuid>,
 }
 
 /// What changed in the folder during a turn: between its two checkpoints.

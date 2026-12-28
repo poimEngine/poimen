@@ -3000,6 +3000,56 @@
       }
     }
   },
+  "thread_restore": {
+    "invalid_request": {
+      "deadline_ms": 800000,
+      "id": 1,
+      "operation": {
+        "edge": "start",
+        "method": "thread_restore",
+        "principal": "untrusted",
+        "source": "01990402-0000-7000-8000-000000000015",
+        "thread": "01990402-0000-7000-8000-000000000014"
+      }
+    },
+    "rejection": {
+      "id": 1,
+      "result": {
+        "code": "invalid_request",
+        "message": "invalid_request",
+        "type": "error"
+      }
+    },
+    "request": {
+      "deadline_ms": 800000,
+      "id": 1,
+      "operation": {
+        "edge": "start",
+        "method": "thread_restore",
+        "source": "01990402-0000-7000-8000-000000000015",
+        "thread": "01990402-0000-7000-8000-000000000014"
+      }
+    },
+    "response": {
+      "id": 1,
+      "result": {
+        "restore": {
+          "confirm": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "edge": "start",
+          "remove": [],
+          "skipped": [],
+          "source": "01990402-0000-7000-8000-000000000015",
+          "staged": [],
+          "thread": "01990402-0000-7000-8000-000000000014",
+          "warning": "Files only. The conversation stays at its current turn. Use thread fork to branch from an earlier turn.",
+          "write": [
+            "src/parser.rs"
+          ]
+        },
+        "type": "thread_restore"
+      }
+    }
+  },
   "thread_send": {
     "invalid_request": {
       "deadline_ms": 800000,
