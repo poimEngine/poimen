@@ -1199,7 +1199,35 @@ impl Session<'_> {
                 request_id,
                 vendor,
                 text,
-            } => self.thread_send(deadline, thread, request_id, vendor.as_deref(), &text),
+            } => self.thread_send(deadline, thread, request_id, vendor.as_deref(), &text, None),
+            Operation::ThreadSendAttached {
+                thread,
+                request_id,
+                vendor,
+                text,
+                attachments,
+            } => self.thread_send(
+                deadline,
+                thread,
+                request_id,
+                vendor.as_deref(),
+                &text,
+                Some(&attachments),
+            ),
+            Operation::AttachmentBegin {
+                uid,
+                message_uid,
+                size,
+                sha256,
+            } => self.attachment_begin(crate::AttachmentUpload {
+                uid,
+                message_uid,
+                size,
+                sha256,
+            }),
+            Operation::AttachmentAppend { uid, offset, data } => {
+                self.attachment_append(uid, offset, &data)
+            }
             Operation::ThreadQueue {
                 thread,
                 after,
@@ -1354,6 +1382,7 @@ pub(super) fn serve(shared: &Arc<Shared>, conn: &mut UnixStream, lineage: &[u32]
         .filter(|m| {
             pane.is_none()
                 || !m.starts_with("thread_")
+                    && !m.starts_with("attachment_")
                     && !matches!(
                         *m,
                         "apply"
