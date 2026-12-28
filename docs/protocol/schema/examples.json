@@ -2813,7 +2813,7 @@
   "thread_restore": {
     "invalid_request": {
       "deadline_ms": 800000,
-      "id": 62,
+      "id": 1,
       "operation": {
         "edge": "start",
         "method": "thread_restore",
@@ -2823,7 +2823,7 @@
       }
     },
     "rejection": {
-      "id": 62,
+      "id": 1,
       "result": {
         "code": "invalid_request",
         "message": "invalid_request",
@@ -2832,7 +2832,7 @@
     },
     "request": {
       "deadline_ms": 800000,
-      "id": 62,
+      "id": 1,
       "operation": {
         "edge": "start",
         "method": "thread_restore",
@@ -2841,7 +2841,7 @@
       }
     },
     "response": {
-      "id": 62,
+      "id": 1,
       "result": {
         "restore": {
           "confirm": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
