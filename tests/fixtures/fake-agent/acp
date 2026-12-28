@@ -131,6 +131,10 @@ def turn():
         update("current_mode_update", currentModeId="auto")
     elif scenario == "too_large":
         say("x" * (9 * 1024 * 1024))
+    elif scenario == "writes":
+        # Changes the folder during its turn, like an agent that edits files.
+        with open("agent.txt", "a") as file:
+            file.write(prompt["params"]["prompt"][0]["text"] + "\n")
     elif scenario == "files":
         for method in ("fs/read_text_file", "terminal/create"):
             assert ask(method, path="/etc/passwd")["error"]["code"] == -32601

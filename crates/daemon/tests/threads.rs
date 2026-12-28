@@ -1047,3 +1047,39 @@ fn a_fork_keeps_its_origin_and_the_next_process_knows_how_to_begin() {
     );
     assert!(next.summary.unwrap().contains("answer one"));
 }
+
+#[test]
+fn a_failed_checkpoint_is_kept_and_told_in_the_turn_without_ending_it() {
+    use poimen_protocol::v2::threads::TurnCheckpoint;
+    let dir = Fixture::new();
+    let mut store = dir.open();
+    let (thread, _attempt) = working(&mut store, 13);
+    let turn = store.active_turn(thread).unwrap().unwrap();
+    let point = TurnCheckpoint {
+        turn,
+        edge: "start".into(),
+        state: "failed".into(),
+        refname: None,
+        commit: None,
+        detail: Some("Git failed".into()),
+        at_ms: 1,
+    };
+    store.record_checkpoint(thread, turn, &point).unwrap();
+    // Recording it again replaces it.
+    store.record_checkpoint(thread, turn, &point).unwrap();
+    assert_eq!(store.thread_checkpoints(thread).unwrap(), [point]);
+    store
+        .notice(&me(), thread, "checkpoint", "No checkpoint at the start")
+        .unwrap();
+    let events = all(&store, thread, 0);
+    assert!(events.iter().any(|e| matches!(
+        &e.change,
+        ThreadChange::ItemOpened {
+            kind: ItemKind::Notice,
+            ..
+        }
+    )));
+    assert_eq!(said(&events, "checkpoint"), "No checkpoint at the start");
+    // The turn goes on.
+    assert_eq!(store.active_turn(thread).unwrap(), Some(turn));
+}

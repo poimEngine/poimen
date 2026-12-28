@@ -1511,6 +1511,49 @@
         },
         {
           "additionalProperties": false,
+          "description": "The checkpoints of the turns of a thread (P64): saved, failed, skipped\nor none (not in Git).",
+          "properties": {
+            "method": {
+              "const": "thread_checkpoints",
+              "type": "string"
+            },
+            "thread": {
+              "format": "uuid",
+              "type": "string"
+            }
+          },
+          "required": [
+            "method",
+            "thread"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "description": "What changed in the folder of the thread during `turn`, between its two\ncheckpoints. It does not say who changed it.",
+          "properties": {
+            "method": {
+              "const": "thread_diff",
+              "type": "string"
+            },
+            "thread": {
+              "format": "uuid",
+              "type": "string"
+            },
+            "turn": {
+              "format": "uuid",
+              "type": "string"
+            }
+          },
+          "required": [
+            "method",
+            "thread",
+            "turn"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
           "description": "What the agent of the thread may do, and why.",
           "properties": {
             "method": {

@@ -1713,7 +1713,7 @@
   "thread_answer": {
     "invalid_request": {
       "deadline_ms": 800000,
-      "id": 57,
+      "id": 59,
       "operation": {
         "answer": {
           "id": "allow",
@@ -1727,7 +1727,7 @@
       }
     },
     "rejection": {
-      "id": 57,
+      "id": 59,
       "result": {
         "code": "invalid_request",
         "message": "invalid_request",
@@ -1736,7 +1736,7 @@
     },
     "request": {
       "deadline_ms": 800000,
-      "id": 57,
+      "id": 59,
       "operation": {
         "answer": {
           "id": "allow",
@@ -1749,7 +1749,7 @@
       }
     },
     "response": {
-      "id": 57,
+      "id": 59,
       "result": {
         "request": {
           "ask": {
@@ -1789,18 +1789,18 @@
       }
     }
   },
-  "thread_close": {
+  "thread_checkpoints": {
     "invalid_request": {
       "deadline_ms": 800000,
-      "id": 58,
+      "id": 55,
       "operation": {
-        "method": "thread_close",
+        "method": "thread_checkpoints",
         "principal": "untrusted",
         "thread": "01990402-0000-7000-8000-000000000014"
       }
     },
     "rejection": {
-      "id": 58,
+      "id": 55,
       "result": {
         "code": "invalid_request",
         "message": "invalid_request",
@@ -1809,14 +1809,68 @@
     },
     "request": {
       "deadline_ms": 800000,
-      "id": 58,
+      "id": 55,
+      "operation": {
+        "method": "thread_checkpoints",
+        "thread": "01990402-0000-7000-8000-000000000014"
+      }
+    },
+    "response": {
+      "id": 55,
+      "result": {
+        "checkpoints": {
+          "checkpoints": [
+            {
+              "at_ms": 1766880000000,
+              "commit": "4b825dc642cb6eb9a060e54bf8d69288fbee4904",
+              "edge": "start",
+              "refname": "refs/poimen/checkpoints/01990402-0000-7000-8000-000000000014/01990402-0000-7000-8000-000000000015-start",
+              "state": "saved",
+              "turn": "01990402-0000-7000-8000-000000000015"
+            },
+            {
+              "at_ms": 1766880060000,
+              "detail": "Git failed (exit Some(128))",
+              "edge": "end",
+              "state": "failed",
+              "turn": "01990402-0000-7000-8000-000000000015"
+            }
+          ],
+          "omitted": 0,
+          "thread": "01990402-0000-7000-8000-000000000014"
+        },
+        "type": "thread_checkpoints"
+      }
+    }
+  },
+  "thread_close": {
+    "invalid_request": {
+      "deadline_ms": 800000,
+      "id": 60,
+      "operation": {
+        "method": "thread_close",
+        "principal": "untrusted",
+        "thread": "01990402-0000-7000-8000-000000000014"
+      }
+    },
+    "rejection": {
+      "id": 60,
+      "result": {
+        "code": "invalid_request",
+        "message": "invalid_request",
+        "type": "error"
+      }
+    },
+    "request": {
+      "deadline_ms": 800000,
+      "id": 60,
       "operation": {
         "method": "thread_close",
         "thread": "01990402-0000-7000-8000-000000000014"
       }
     },
     "response": {
-      "id": 58,
+      "id": 60,
       "result": {
         "thread": {
           "agent": true,
@@ -1934,6 +1988,48 @@
       "result": {
         "thread": "01990402-0000-7000-8000-000000000014",
         "type": "thread_deleted"
+      }
+    }
+  },
+  "thread_diff": {
+    "invalid_request": {
+      "deadline_ms": 800000,
+      "id": 56,
+      "operation": {
+        "method": "thread_diff",
+        "principal": "untrusted",
+        "thread": "01990402-0000-7000-8000-000000000014",
+        "turn": "01990402-0000-7000-8000-000000000015"
+      }
+    },
+    "rejection": {
+      "id": 56,
+      "result": {
+        "code": "invalid_request",
+        "message": "invalid_request",
+        "type": "error"
+      }
+    },
+    "request": {
+      "deadline_ms": 800000,
+      "id": 56,
+      "operation": {
+        "method": "thread_diff",
+        "thread": "01990402-0000-7000-8000-000000000014",
+        "turn": "01990402-0000-7000-8000-000000000015"
+      }
+    },
+    "response": {
+      "id": 56,
+      "result": {
+        "diff": {
+          "cut": false,
+          "patch": "diff --git a/src/parser.rs b/src/parser.rs\n-old\n+new\n",
+          "stat": " src/parser.rs | 2 +-\n 1 file changed, 1 insertion(+), 1 deletion(-)",
+          "thread": "01990402-0000-7000-8000-000000000014",
+          "turn": "01990402-0000-7000-8000-000000000015"
+        },
+        "type": "thread_diff"
       }
     }
   },
@@ -2557,7 +2653,7 @@
   "thread_requests": {
     "invalid_request": {
       "deadline_ms": 800000,
-      "id": 56,
+      "id": 58,
       "operation": {
         "after": 0,
         "method": "thread_requests",
@@ -2567,7 +2663,7 @@
       }
     },
     "rejection": {
-      "id": 56,
+      "id": 58,
       "result": {
         "code": "invalid_request",
         "message": "invalid_request",
@@ -2576,7 +2672,7 @@
     },
     "request": {
       "deadline_ms": 800000,
-      "id": 56,
+      "id": 58,
       "operation": {
         "after": 0,
         "method": "thread_requests",
@@ -2585,7 +2681,7 @@
       }
     },
     "response": {
-      "id": 56,
+      "id": 58,
       "result": {
         "page": {
           "requests": [
@@ -2799,7 +2895,7 @@
   "thread_usage": {
     "invalid_request": {
       "deadline_ms": 800000,
-      "id": 55,
+      "id": 57,
       "operation": {
         "method": "thread_usage",
         "principal": "untrusted",
@@ -2807,7 +2903,7 @@
       }
     },
     "rejection": {
-      "id": 55,
+      "id": 57,
       "result": {
         "code": "invalid_request",
         "message": "invalid_request",
@@ -2816,14 +2912,14 @@
     },
     "request": {
       "deadline_ms": 800000,
-      "id": 55,
+      "id": 57,
       "operation": {
         "method": "thread_usage",
         "thread": "01990402-0000-7000-8000-000000000014"
       }
     },
     "response": {
-      "id": 55,
+      "id": 57,
       "result": {
         "type": "thread_usage",
         "usage": {
