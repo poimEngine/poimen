@@ -22,6 +22,7 @@ const HELP: &[&str] = &[
     "  Q             the messages that wait: change, remove, go on",
     "  M             what the agent can do without asking",
     "  U             tokens, context and spend, as the provider reports them",
+    "  L             a usage limit: go on by itself, or with another provider",
     "  d             what the turn of the cursor changed: r R restore, u undo",
     "  f             fork: a new conversation from the turn of the cursor",
     "  Esc           back to the conversations; the agent goes on",
@@ -247,10 +248,66 @@ pub(crate) fn draw(frame: &mut Frame<'_>, chat: &mut Chat, ascii: bool, accent: 
             out.extend(lines.into_iter().skip(*top).take(page));
             frame.render_widget(Paragraph::new(out), body);
         }
+        Mode::Limit => {
+            let mut out = vec![Line::from("Usage limit").style(strong), Line::default()];
+            let text = talk.limit().map(limit_lines).unwrap_or_default();
+            let now = talk.info.as_ref().and_then(|i| i.vendor.as_ref());
+            let more = match chat.vendors.iter().any(|v| Some(v) != now) {
+                false => "No other agent can chat here to go on instead.",
+                true => "p go on with another provider: you review what it gets first",
+            };
+            for text in text.iter().map(String::as_str).chain(["", more]) {
+                for range in rows(text, columns.max(1)) {
+                    out.push(Line::from(text[range].to_owned()));
+                }
+            }
+            frame.render_widget(Paragraph::new(out), body);
+        }
+        Mode::Switch(at) => {
+            let now = talk.info.as_ref().and_then(|i| i.vendor.as_ref());
+            let others = chat.vendors.iter().filter(|v| Some(*v) != now);
+            let mut lines = vec![Line::from("Who goes on? It gets only what you review.")];
+            lines.push(Line::default());
+            lines.extend(others.enumerate().map(|(n, name)| {
+                let name = fit(&line(name), columns - 2);
+                pick(
+                    format!("{} {name}", if n == at { ">" } else { " " }),
+                    n == at,
+                )
+            }));
+            frame.render_widget(Paragraph::new(lines), body);
+        }
+        Mode::Handoff { top } => {
+            let Some(handoff) = &talk.handoff else { return };
+            let plan = &handoff.plan;
+            let title = format!(
+                "Switch from {} to {}, mode {}",
+                line(&plan.from),
+                line(&plan.vendor),
+                line(&plan.mode)
+            );
+            let mut lines = vec![];
+            let warning = line(&plan.warning);
+            for text in [warning.as_str(), "", "It gets exactly this:"] {
+                for range in rows(text, columns.max(1)) {
+                    lines.push(Line::from(text[range].to_owned()));
+                }
+            }
+            let context = clean(&handoff.draft.text);
+            for range in rows(&context, columns.saturating_sub(2).max(1)) {
+                lines.push(Line::from(format!("  {}", &context[range])));
+            }
+            let page = usage_page(chat.size.1);
+            let top = top.min(lines.len().saturating_sub(page));
+            talk.mode = Mode::Handoff { top };
+            let mut out = vec![Line::from(fit(&title, columns)).style(strong)];
+            out.extend(lines.into_iter().skip(top).take(page));
+            frame.render_widget(Paragraph::new(out), body);
+        }
         Mode::Read | Mode::Write => {
-            let draft = match &talk.editing {
-                Some((_, draft)) => draft.clone(),
-                None => chat.drafts.entry(talk.thread).or_default().clone(),
+            let draft = match (&talk.editing, &talk.handoff) {
+                (Some((_, draft)), _) | (None, Some(Handoff { draft, .. })) => draft.clone(),
+                (None, None) => chat.drafts.entry(talk.thread).or_default().clone(),
             };
             conversation(frame, talk, &draft, body, ascii, strong);
         }
@@ -281,6 +338,9 @@ fn header(chat: &Chat) -> String {
     let allowed = talk.access.as_ref().map(allowed).unwrap_or_default();
     if !allowed.is_empty() {
         out += &format!(" | {allowed}");
+    }
+    if talk.limit().is_some() {
+        out += " | usage limit";
     }
     if info.queued > 0 {
         let paused = if info.paused { ", paused" } else { "" };
@@ -313,7 +373,13 @@ fn hint(chat: &Chat) -> String {
         Mode::Read | Mode::Write if talk.loading_turn() => {
             "Loading conversation... | Wait for the turn to appear before pressing Ctrl-C"
         }
+        Mode::Read if talk.limit().is_some() => {
+            "Stopped by a usage limit: L limit | i write | d diff | ? help | Esc back"
+        }
         Mode::Read => "i write | j/k move | d diff | U usage | Ctrl-C stop | ? help | Esc back",
+        Mode::Write if talk.handoff.is_some() => {
+            "Changing what the other provider gets: Esc review it | Enter new line"
+        }
         Mode::Write if talk.editing.is_some() => {
             "Changing a waiting message: Enter save | Alt-Enter new line | Esc leave it"
         }
@@ -333,6 +399,9 @@ fn hint(chat: &Chat) -> String {
         Mode::Usage { .. } => "Esc back | j/k or arrows scroll | PgUp/PgDn page | g/G first/last",
         Mode::Turn { .. } => "r before it | R after it | u undo | f fork | j/k scroll | Esc back",
         Mode::Restore { .. } => "y restore | n no | j/k read the list",
+        Mode::Limit => "c go on by itself | p another provider | Esc back",
+        Mode::Switch(_) => "j/k move | Enter see what it gets | Esc back",
+        Mode::Handoff { .. } => "y send | e edit | j/k read | Esc keep this provider",
         Mode::Vendor(_) => "j/k move | Enter choose | Esc later",
         Mode::Answer { choice: None, .. } => {
             "1-9 or Tab choose | x reject | j/k read | Esc not now"
@@ -374,7 +443,10 @@ fn list(chat: &Chat, body: Rect) -> Vec<Line<'static>> {
     let shown = all.iter().enumerate().skip(first).take(height);
     let lines = shown.map(|(at, info)| {
         let selected = Some(at) == now;
+        let limit = info.limit.as_ref();
+        let limited = limit.is_some_and(|l| matches!(&*l.state, "waiting" | "scheduled"));
         let state = match info.requests {
+            0 if limited => "[limit]".into(),
             0 => format!("[{}]", state(info)),
             _ => "[asks you]".into(),
         };
@@ -819,6 +891,40 @@ fn restore_lines(plan: &RestorePlan, columns: usize) -> Vec<Line<'static>> {
     let warning = line(&plan.warning);
     for range in rows(&warning, columns.max(1)) {
         out.push(Line::from(warning[range].to_owned()));
+    }
+    out
+}
+
+/// The limit, when it ends and what can be done.
+fn limit_lines(limit: &ThreadLimit) -> Vec<String> {
+    let mut out = vec!["The agent stopped at its usage limit.".to_string()];
+    let left = limit.resets_at_ms.map(|at| {
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH);
+        let now = now.map_or(0, |d| d.as_millis() as i64);
+        let minutes = (at - now).max(0) / 60_000;
+        match (minutes / 60, minutes % 60) {
+            (0, 0) => "less than a minute".to_string(),
+            (0, m) => format!("{m} min"),
+            (h, m) => format!("{h} h {m} min"),
+        }
+    });
+    match (&*limit.state, left) {
+        ("scheduled", Some(left)) => {
+            out.push(format!("It goes on by itself in {left}, once."));
+            out.push("Sending a message, Ctrl-C or closing it cancels that.".into());
+        }
+        ("scheduled", None) => out.push("It goes on by itself when the limit ends, once.".into()),
+        (_, Some(left)) => {
+            out.push(format!("The limit ends in {left}, as the provider said."));
+            out.push("c go on by itself then, once. Nothing goes on without it.".into());
+        }
+        (_, None) => {
+            out.push("The provider did not say when it ends.".into());
+            out.push("Write when you want it to go on.".into());
+        }
+    }
+    if let Some(message) = &limit.message {
+        out.push(format!("It sends: {}", line(message)));
     }
     out
 }

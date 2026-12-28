@@ -48,6 +48,9 @@ impl Link {
                         (Some(Update::Checkpoints(Box::new(checkpoints))), Ok(()))
                     }
                     Ok(Reply::ThreadDiff { diff }) => (Some(Update::Diff(Box::new(diff))), Ok(())),
+                    Ok(Reply::ThreadHandoff { handoff }) => {
+                        (Some(Update::Handoff(Box::new(handoff))), Ok(()))
+                    }
                     Ok(Reply::ThreadRestore { restore }) => {
                         (Some(Update::Restore(Box::new(restore))), Ok(()))
                     }

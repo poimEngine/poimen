@@ -11,9 +11,9 @@ use link::{Link, Watch};
 use poimen_domain::thread::{ChoiceKind, Ending, ItemKind, ThreadChange, ThreadEvent};
 use poimen_protocol::v2::git::GitPath;
 use poimen_protocol::v2::threads::{
-    Ask, PermissionMode, QueuedMessage, RequestAnswer, RestoreEdge, RestorePlan, ThreadAccess,
-    ThreadCheckpoints, ThreadInfo, ThreadQueue, ThreadRequest, ThreadUsage, TurnCheckpoint,
-    TurnDiff,
+    Ask, HandoffPlan, HandoffSubmit, PermissionMode, QueuedMessage, RequestAnswer, RestoreEdge,
+    RestorePlan, ThreadAccess, ThreadCheckpoints, ThreadInfo, ThreadLimit, ThreadQueue,
+    ThreadRequest, ThreadUsage, TurnCheckpoint, TurnDiff,
 };
 use poimen_sdk::control::{Operation, Uuid};
 use std::collections::BTreeMap;
@@ -100,6 +100,17 @@ enum Order {
         id: Uuid,
         turn: Uuid,
     },
+    /// Go on once by itself when its usage limit ends (P69).
+    Continue {
+        thread: Uuid,
+        text: Option<String>,
+    },
+    /// Without `submit` it only shows what the other provider would get (P67).
+    Handoff {
+        thread: Uuid,
+        vendor: String,
+        submit: Option<HandoffSubmit>,
+    },
 }
 impl Order {
     fn operation(self) -> Operation {
@@ -182,6 +193,16 @@ impl Order {
                 title: String::new(),
                 worktree: false,
             },
+            Self::Continue { thread, text } => Operation::ThreadContinue { thread, text },
+            Self::Handoff {
+                thread,
+                vendor,
+                submit,
+            } => Operation::ThreadHandoff {
+                thread,
+                vendor,
+                submit,
+            },
         }
     }
 }
@@ -203,6 +224,7 @@ enum Update {
     Diff(Box<TurnDiff>),
     /// What a restore would change, or what it changed if it has a backup.
     Restore(Box<RestorePlan>),
+    Handoff(Box<HandoffPlan>),
     /// Whether the daemon took an order, or the code of its refusal.
     Answer(Order, Result<(), String>),
     Offline(String),
@@ -275,6 +297,22 @@ enum Mode {
         plan: Box<RestorePlan>,
         top: usize,
     },
+    /// The usage limit that stopped it, and how it can go on (#464).
+    Limit,
+    /// Which other provider goes on.
+    Switch(usize),
+    /// What the other provider gets, until the user sends it or not.
+    Handoff {
+        top: usize,
+    },
+}
+
+/// What goes to another provider. The same request is sent again until the
+/// daemon takes it, so it cannot arrive twice.
+struct Handoff {
+    plan: HandoffPlan,
+    id: Uuid,
+    draft: Draft,
 }
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Choice {
@@ -311,6 +349,7 @@ struct Talk {
     checkpoints: Option<ThreadCheckpoints>,
     /// What the turn on the screen changed, or why it cannot be read.
     diff: Option<Result<TurnDiff, String>>,
+    handoff: Option<Handoff>,
 }
 
 pub(crate) struct Chat {
@@ -411,6 +450,7 @@ impl Chat {
             usage: None,
             checkpoints: None,
             diff: None,
+            handoff: None,
         });
         self.link.watch(Watch::Thread(thread));
     }
@@ -469,6 +509,10 @@ impl Chat {
                         self.note = "That request does not wait any more".into();
                     }
                     talk.info = Some(*info);
+                    if talk.mode == Mode::Limit && talk.limit().is_none() {
+                        talk.mode = Mode::Read;
+                        self.note = "The usage limit does not stop it any more".into();
+                    }
                     talk.requests = requests;
                     talk.queue = queue;
                     let asks = |id: &Uuid| talk.requests.iter().any(|r| r.request == *id);
@@ -530,6 +574,21 @@ impl Chat {
                 };
                 let thread = plan.thread;
                 self.order(Order::Checkpoints { thread });
+            }
+            Update::Handoff(plan) => {
+                if let Some(talk) = self.talk.as_mut().filter(|t| t.thread == plan.thread)
+                    && matches!(talk.mode, Mode::Limit | Mode::Switch(_))
+                {
+                    let mut draft = Draft::default();
+                    draft.insert(&plan.context);
+                    let id = Uuid::now_v7();
+                    talk.handoff = Some(Handoff {
+                        plan: *plan,
+                        id,
+                        draft,
+                    });
+                    talk.mode = Mode::Handoff { top: 0 };
+                }
             }
             Update::Answer(order, result) => self.answered(order, result),
         }
@@ -654,6 +713,31 @@ impl Chat {
                 }
             }
             (Order::Fork { .. }, Err(why)) => self.note = format!("Not forked: {why}"),
+            (Order::Continue { .. }, Ok(())) => {
+                self.note = "It goes on by itself once, when the limit ends".into();
+            }
+            (Order::Continue { .. }, Err(why)) => self.note = format!("Not scheduled: {why}"),
+            (Order::Handoff { submit: None, .. }, Ok(())) => {}
+            (Order::Handoff { submit: None, .. }, Err(why)) => {
+                self.note = format!("Cannot switch: {why}");
+            }
+            (
+                Order::Handoff {
+                    thread,
+                    vendor,
+                    submit: Some(_),
+                },
+                result,
+            ) => match result {
+                Err(why) => self.note = format!("Not switched: {why}"),
+                Ok(()) => {
+                    if let Some(talk) = self.talk.as_mut().filter(|t| t.thread == thread) {
+                        talk.handoff = None;
+                        talk.mode = Mode::Read;
+                    }
+                    self.note = format!("{} answers from now on", text::line(&vendor));
+                }
+            },
             (Order::Access { .. }, Ok(())) => {}
             (Order::Access { thread, .. }, Err(why)) => {
                 if let Some(talk) = self.talk.as_mut().filter(|t| t.thread == thread) {
@@ -685,10 +769,14 @@ impl Chat {
     /// Text from the clipboard. It never acts as keys.
     fn paste(&mut self, text: &str) {
         match &mut self.talk {
-            Some(talk) if talk.mode == Mode::Write => match &mut talk.editing {
-                Some((_, draft)) => draft.insert(text),
-                None => self.drafts.entry(talk.thread).or_default().insert(text),
-            },
+            Some(talk) if talk.mode == Mode::Write => {
+                match (&mut talk.editing, &mut talk.handoff) {
+                    (Some((_, draft)), _) | (None, Some(Handoff { draft, .. })) => {
+                        draft.insert(text)
+                    }
+                    (None, None) => self.drafts.entry(talk.thread).or_default().insert(text),
+                }
+            }
             Some(Talk {
                 mode: Mode::Answer { .. },
                 form: Some((_, form)),
@@ -702,7 +790,11 @@ impl Chat {
         let by = if down { 3 } else { -3 };
         match &mut self.talk {
             Some(Talk {
-                mode: Mode::Usage { top } | Mode::Turn { top, .. } | Mode::Restore { top, .. },
+                mode:
+                    Mode::Usage { top }
+                    | Mode::Turn { top, .. }
+                    | Mode::Restore { top, .. }
+                    | Mode::Handoff { top },
                 ..
             }) => {
                 *top = top.saturating_add_signed(by);
@@ -750,6 +842,9 @@ impl Chat {
             }
             Mode::Turn { .. } => self.turn_key(key.code),
             Mode::Restore { .. } => self.restore_key(key.code),
+            Mode::Limit => self.limit_key(key.code),
+            Mode::Switch(_) => self.switch_key(key.code),
+            Mode::Handoff { .. } => self.handoff_key(key.code),
             Mode::Read if !control => self.read_key(key.code),
             Mode::Read => {}
         }
@@ -854,6 +949,10 @@ impl Chat {
                 None => self.note = "No turn yet".into(),
             },
             KeyCode::Char('f') => self.fork(),
+            KeyCode::Char('L') => match talk.limit() {
+                Some(_) => talk.mode = Mode::Limit,
+                None => self.note = "No usage limit stopped this conversation".into(),
+            },
             KeyCode::Char('M') => {
                 let access = talk.access.as_ref();
                 let now = access.and_then(|a| a.available.iter().position(|m| Some(*m) == a.mode));
@@ -904,15 +1003,19 @@ impl Chat {
 
     fn write_key(&mut self, code: KeyCode, modifiers: KeyModifiers) {
         let Some(talk) = &mut self.talk else { return };
-        let editing = talk.editing.is_some();
-        let draft = match &mut talk.editing {
-            Some((_, draft)) => draft,
-            None => self.drafts.entry(talk.thread).or_default(),
+        let handing = talk.handoff.is_some();
+        let editing = talk.editing.is_some() || handing;
+        let draft = match (&mut talk.editing, &mut talk.handoff) {
+            (Some((_, draft)), _) | (None, Some(Handoff { draft, .. })) => draft,
+            (None, None) => self.drafts.entry(talk.thread).or_default(),
         };
         let most = self.size.0;
         let control = modifiers.contains(KeyModifiers::CONTROL);
         let alt = modifiers.contains(KeyModifiers::ALT);
         match code {
+            // Back to what the other provider gets, to read it again.
+            KeyCode::Esc if handing => talk.mode = Mode::Handoff { top: 0 },
+            KeyCode::Enter if handing => draft.insert("\n"),
             KeyCode::Esc => {
                 talk.editing = None;
                 talk.mode = Mode::Read;
@@ -1023,6 +1126,110 @@ impl Chat {
                     turn: *turn,
                     top: 0,
                 };
+            }
+            KeyCode::Char('j') | KeyCode::Down => *top = top.saturating_add(1),
+            KeyCode::Char('k') | KeyCode::Up => *top = top.saturating_sub(1),
+            KeyCode::PageDown | KeyCode::Char(' ') => *top = top.saturating_add(page),
+            KeyCode::PageUp => *top = top.saturating_sub(page),
+            _ => {}
+        }
+    }
+
+    fn limit_key(&mut self, code: KeyCode) {
+        let others = self.others();
+        let Some(talk) = &mut self.talk else { return };
+        let Some(limit) = talk.limit() else {
+            talk.mode = Mode::Read;
+            return;
+        };
+        let (scheduled, ends) = (limit.state == "scheduled", limit.resets_at_ms.is_some());
+        let thread = talk.thread;
+        match code {
+            KeyCode::Esc | KeyCode::Char('q' | 'L') => talk.mode = Mode::Read,
+            KeyCode::Char('c') if scheduled => self.note = "It already goes on by itself".into(),
+            KeyCode::Char('c') if !ends => {
+                self.note = "The provider did not say when it ends: write when you want".into();
+            }
+            KeyCode::Char('c') => self.order(Order::Continue { thread, text: None }),
+            KeyCode::Char('p') => match &others[..] {
+                [] => self.note = "No other agent can chat here".into(),
+                [one] => {
+                    let vendor = one.clone();
+                    self.order(Order::Handoff {
+                        thread,
+                        vendor,
+                        submit: None,
+                    });
+                }
+                _ => talk.mode = Mode::Switch(0),
+            },
+            _ => {}
+        }
+    }
+
+    /// The agents that are not the one of this conversation.
+    fn others(&self) -> Vec<String> {
+        let now = self.talk.as_ref().and_then(|t| t.info.as_ref());
+        let now = now.and_then(|i| i.vendor.as_ref());
+        let all = self.vendors.iter().filter(|v| Some(*v) != now);
+        all.cloned().collect()
+    }
+
+    fn switch_key(&mut self, code: KeyCode) {
+        let others = self.others();
+        let Some(talk) = &mut self.talk else { return };
+        let Mode::Switch(at) = &mut talk.mode else {
+            return;
+        };
+        match code {
+            KeyCode::Char('j') | KeyCode::Down => {
+                *at = (*at + 1).min(others.len().saturating_sub(1))
+            }
+            KeyCode::Char('k') | KeyCode::Up => *at = at.saturating_sub(1),
+            KeyCode::Enter => {
+                if let Some(vendor) = others.get(*at).cloned() {
+                    let thread = talk.thread;
+                    self.order(Order::Handoff {
+                        thread,
+                        vendor,
+                        submit: None,
+                    });
+                }
+            }
+            KeyCode::Esc | KeyCode::Char('q') => talk.mode = Mode::Limit,
+            _ => {}
+        }
+    }
+
+    /// Only `y` sends, and only the text on the screen.
+    fn handoff_key(&mut self, code: KeyCode) {
+        let page = view::usage_page(self.size.1);
+        let Some(talk) = &mut self.talk else { return };
+        let (Mode::Handoff { top }, Some(handoff)) = (&mut talk.mode, &talk.handoff) else {
+            talk.mode = Mode::Read;
+            return;
+        };
+        match code {
+            KeyCode::Char('y') if handoff.draft.text.trim().is_empty() => {
+                self.note = "Write what it gets first: e".into();
+            }
+            KeyCode::Char('y') => {
+                let order = Order::Handoff {
+                    thread: talk.thread,
+                    vendor: handoff.plan.vendor.clone(),
+                    submit: Some(HandoffSubmit {
+                        request_id: handoff.id,
+                        confirm: handoff.plan.confirm.clone(),
+                        text: handoff.draft.text.clone(),
+                    }),
+                };
+                self.note = "Sending".into();
+                self.order(order);
+            }
+            KeyCode::Char('e') => talk.mode = Mode::Write,
+            KeyCode::Char('n' | 'q') | KeyCode::Esc => {
+                talk.handoff = None;
+                talk.mode = Mode::Read;
             }
             KeyCode::Char('j') | KeyCode::Down => *top = top.saturating_add(1),
             KeyCode::Char('k') | KeyCode::Up => *top = top.saturating_sub(1),
@@ -1292,6 +1499,12 @@ impl Talk {
             .spot
             .map_or(self.items.len().checked_sub(1), |(item, _)| Some(item));
         at.and_then(|at| self.items.get(at)).map(|item| item.turn)
+    }
+
+    /// The usage limit that keeps it stopped, if any.
+    fn limit(&self) -> Option<&ThreadLimit> {
+        let limit = self.info.as_ref()?.limit.as_ref()?;
+        matches!(&*limit.state, "waiting" | "scheduled").then_some(limit)
     }
 
     fn point(&self, turn: Uuid, edge: &str) -> Option<&TurnCheckpoint> {

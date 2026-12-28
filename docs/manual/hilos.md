@@ -92,7 +92,7 @@ En `poimen tui`, pulsa `Ctrl+\` y luego `C`, o escribe `:chat w1`. La lista mues
 | Dónde | Teclas |
 | --- | --- |
 | Lista | `j`/`k` mover, `Enter` abrir, `n` nueva, `Esc` cerrar |
-| Leer | `i` escribir, `a` ver lo que pide el agente, `Q` ver la cola, `M` ver y cambiar el modo, `U` ver el consumo, `d` ver los cambios del turno del cursor, `f` bifurcar desde ese turno, `j`/`k`, `PgUp`/`PgDn`, `g`/`G` mover, `Enter` desplegar una herramienta o su resultado, `Esc` volver a la lista |
+| Leer | `i` escribir, `a` ver lo que pide el agente, `Q` ver la cola, `M` ver y cambiar el modo, `U` ver el consumo, `d` ver los cambios del turno del cursor, `f` bifurcar desde ese turno, `L` ver el límite de uso que lo detuvo, `j`/`k`, `PgUp`/`PgDn`, `g`/`G` mover, `Enter` desplegar una herramienta o su resultado, `Esc` volver a la lista |
 | Escribir | `Enter` enviar, `Alt+Enter` o `Ctrl+J` nueva línea, `Ctrl+U` borrar, `Ctrl+T` corregir el turno en curso, `Esc` leer |
 | Permiso | `1`-`9` o `Tab` elegir, `x` rechazar, `Enter` confirmar, `j`/`k` leer, `Esc` decidir luego |
 | Pregunta | `Tab` o flechas mover, `Espacio` marcar, `Enter` seguir o enviar, `PgUp`/`PgDn` leer, `Esc` dejarla a medias |
@@ -101,6 +101,8 @@ En `poimen tui`, pulsa `Ctrl+\` y luego `C`, o escribe `:chat w1`. La lista mues
 | Consumo | `j`/`k`, flechas o rueda para desplazarse, `PgUp`/`PgDn` para cambiar de página, `g`/`G` o `Inicio`/`Fin` para ir al principio o al final, `Esc`, `q` o `U` para volver |
 | Cambios del turno | `r` restaurar a antes del turno, `R` a después, `u` deshacer la última restauración, `f` bifurcar, `j`/`k`, `PgUp`/`PgDn`, `g`/`G` leer, `Esc`, `q` o `d` volver |
 | Restaurar | `y` restaurar, `n`, `q` o `Esc` no, `j`/`k` leer la lista |
+| Límite de uso | `c` seguir solo cuando termine, `p` seguir con otro proveedor, `Esc`, `q` o `L` volver |
+| Otro proveedor | `y` enviar, `e` editar lo que recibe, `j`/`k` leer, `Esc` quedarse con el actual |
 | Siempre | `Ctrl+C` detener el turno, `Ctrl+\` salir a la navegación |
 
 - Un permiso muestra el comando o los cambios completos. Ninguna opción viene elegida, y las teclas que escribes en un mensaje nunca responden.
@@ -115,6 +117,8 @@ En `poimen tui`, pulsa `Ctrl+\` y luego `C`, o escribe `:chat w1`. La lista mues
 - `d` abre el turno donde está el cursor (o el último) con su diff y el estado de sus dos checkpoints. Si falta el checkpoint de un lado, o falló al guardarse, la vista lo dice con su causa y no deja restaurar ese lado.
 - Restaurar enseña primero los archivos que se escribirán, los que se eliminarán, los que tienen cambios preparados y los que se conservan, junto con el aviso de que la conversación no retrocede. Solo `y` restaura. Antes de escribir, Poimen guarda tus archivos actuales, así que `u` lo deshace. Si los archivos cambian entre la vista previa y la confirmación, o hay un turno activo, el daemon lo rechaza y no toca nada.
 - `f` crea una conversación nueva desde ese turno y la abre. La original no cambia.
+- Un hilo detenido por un límite de uso aparece como `[limit]` en la lista, y la cabecera dice `usage limit`. `L` explica cuándo termina el límite, si el proveedor lo dijo. `c` autoriza que siga solo una vez a esa hora, igual que `poimen thread continue`. Sin hora del proveedor no se puede programar, y la vista lo dice. Nada sigue sin esa autorización.
+- `p` prepara el paso a otro proveedor ACP, como `poimen thread handoff`. Muestra el aviso y el texto exacto que recibirá. `e` lo edita en el compositor, `Esc` vuelve a revisarlo y solo `y` lo envía. Si cambió el perfil desde la vista previa, el daemon lo rechaza.
 
 ## Enviar y seguir desde comandos
 
