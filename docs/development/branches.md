@@ -9,7 +9,7 @@ git push -u origin HEAD
 gh pr create --base staging --title '✨ Feature: Search saved sessions'
 ```
 
-Use a short English title that names the outcome. Choose one type and its icon. The label workflow maintains one type and one target label while preserving team labels.
+Use a short English title that names the outcome. Choose one type and its icon. On public repositories the trusted classifier reads open PR metadata after branch validation, on daily reconciliation or on manual dispatch. The label workflow maintains one type and one target label while preserving team labels.
 
 | Title prefix | Label | When to use it |
 | --- | --- | --- |
