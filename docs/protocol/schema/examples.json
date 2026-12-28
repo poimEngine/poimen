@@ -392,6 +392,48 @@
       }
     }
   },
+  "client_manage": {
+    "invalid_request": {
+      "deadline_ms": 800000,
+      "id": 66,
+      "operation": {
+        "command": {
+          "action": "list"
+        },
+        "method": "client_manage",
+        "principal": "untrusted",
+        "workspace": "w1"
+      }
+    },
+    "rejection": {
+      "id": 66,
+      "result": {
+        "code": "invalid_request",
+        "message": "invalid_request",
+        "type": "error"
+      }
+    },
+    "request": {
+      "deadline_ms": 800000,
+      "id": 66,
+      "operation": {
+        "command": {
+          "action": "list"
+        },
+        "method": "client_manage",
+        "workspace": "w1"
+      }
+    },
+    "response": {
+      "id": 66,
+      "result": {
+        "entries": [],
+        "host": null,
+        "type": "clients",
+        "workspace": "w1"
+      }
+    }
+  },
   "files_find": {
     "invalid_request": {
       "deadline_ms": 800000,

@@ -188,6 +188,27 @@ impl ControlClient {
 
 fn matches_request(op: &Operation, reply: &Reply) -> bool {
     match (op, reply) {
+        (
+            Operation::ClientManage { workspace, command },
+            Reply::Clients {
+                workspace: returned,
+                entries,
+                ..
+            },
+        ) => {
+            use poimen_protocol::clients::Manage;
+            workspace == returned
+                && entries.iter().all(|e| &e.workspace == workspace)
+                && match command {
+                    Manage::List => true,
+                    Manage::Invite {
+                        endpoint, rights, ..
+                    } => {
+                        matches!(entries.as_slice(), [g] if &g.endpoint == endpoint && &g.rights == rights)
+                    }
+                    Manage::Revoke { id } => matches!(entries.as_slice(), [g] if &g.id == id),
+                }
+        }
         (Operation::ListResources { selector, .. }, Reply::Resources { page }) => {
             page.items.iter().all(|r| selector.matches(r))
         }

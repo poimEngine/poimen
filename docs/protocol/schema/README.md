@@ -16,6 +16,7 @@ Each request has a numeric correlation `id`, an absolute `deadline_ms` and an `o
 
 | Method | Input and behavior | Success |
 | --- | --- | --- |
+| `client_manage` | Local operator and workspace. Use `list`, `invite` with the authenticated endpoint to expect, explicit rights and SHA-256 verifier, or `revoke` with a grant ID. | `clients` returns the workspace, listener fingerprint when available and matching entries. |
 | `list_resources` | Selector with `workspace` and optional `kind`, `phase`, `target`. Keep the connection and selector for continuations. | `resources` with a page and either `next.continue` or `next.watch` |
 | `get_resource` | Workspace and resource UID. A different scope cannot return that document. | `resource` with the current owner projection |
 | `watch` | Same selector, opaque cursor, distinct `watch_id` and `wait_ms` from 0 to 15,000. | `watched` with at most one frame, or `frame: null` at the end of a quiet slice |
@@ -70,6 +71,17 @@ Each request has a numeric correlation `id`, an absolute `deadline_ms` and an `o
 | `thread_access` | Operator. Thread UID and, before the first message, optional `vendor`. | `thread_access` with the mode that applies, who limits it and the ones that can be chosen |
 | `thread_set_mode` | Operator. Thread UID and `mode`: `deny`, `ask`, `edit` or `full`. | `thread_access` |
 | `thread_close` | Operator. Thread UID. Answers once the stop begins. | `thread`. The process is gone when `agent` is false |
+
+## External clients
+
+The local operator negotiates `client_manage` over v2. An older daemon lacks this capability. There is no v1 fallback. Only a user-configured `mesh.client_bind` starts the separate listener. Remove that setting and restart to disable it. The additional SQLite tables can remain in place on rollback.
+
+Each external connection uses a separate iroh identity and one bidirectional stream. Send one UTF-8 JSON request of at most 4096 bytes and finish the sending half. The authenticated endpoint comes from QUIC. The application cannot supply a different identity.
+
+- `poimen/client-pair/v1` accepts only `pair` with a single-use code of 64 lowercase hex characters. The verifier hashes the ASCII string without the trailing newline. The host checks both endpoint fingerprints and consumes the invitation atomically.
+- `poimen/client/v1` accepts only `watch` with a workspace. Each authorization checks the explicit `observe` right. This initial stream reports grant status only. It accepts no commands.
+
+The `method` field selects the request. Each reply starts with a four-byte big-endian length and carries JSON with `status` equal to `denied`, `limited` or `granted`. A successful reply includes `grant`. A watch repeats the check every three seconds without extending the five-minute lease. A changed grant ends the stream. Revocation interrupts connections directly and discards pending authorization replies.
 
 ## Conversations
 

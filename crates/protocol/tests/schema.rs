@@ -937,6 +937,10 @@ fn examples() -> Vec<(Operation, Reply)> {
                 },
             },
         ),
+        (
+            Operation::ClientManage { workspace: "w1".into(), command: poimen_protocol::clients::Manage::List },
+            Reply::Clients { workspace: "w1".into(), host: None, entries: vec![] },
+        ),
     ]
 }
 

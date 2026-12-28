@@ -797,6 +797,53 @@
       ],
       "type": "object"
     },
+    "Grant": {
+      "properties": {
+        "endpoint": {
+          "type": "string"
+        },
+        "expires_ms": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "host": {
+          "type": "string"
+        },
+        "id": {
+          "format": "uuid",
+          "type": "string"
+        },
+        "rights": {
+          "items": {
+            "$ref": "#/$defs/Right"
+          },
+          "type": "array"
+        },
+        "state": {
+          "$ref": "#/$defs/State"
+        },
+        "version": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "workspace": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "host",
+        "id",
+        "endpoint",
+        "workspace",
+        "rights",
+        "state",
+        "version",
+        "expires_ms"
+      ],
+      "type": "object"
+    },
     "HandoffPlan": {
       "properties": {
         "confirm": {
@@ -1184,6 +1231,35 @@
     },
     "Reply": {
       "oneOf": [
+        {
+          "properties": {
+            "entries": {
+              "items": {
+                "$ref": "#/$defs/Grant"
+              },
+              "type": "array"
+            },
+            "host": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "type": {
+              "const": "clients",
+              "type": "string"
+            },
+            "workspace": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "workspace",
+            "entries"
+          ],
+          "type": "object"
+        },
         {
           "properties": {
             "page": {
@@ -2175,6 +2251,19 @@
       ],
       "type": "object"
     },
+    "Right": {
+      "enum": [
+        "observe",
+        "converse",
+        "approve",
+        "terminal_read",
+        "terminal_write",
+        "git",
+        "files",
+        "admin"
+      ],
+      "type": "string"
+    },
     "SentMessage": {
       "description": "Where a message is now.",
       "properties": {
@@ -2212,6 +2301,15 @@
         "ahead"
       ],
       "type": "object"
+    },
+    "State": {
+      "enum": [
+        "pending",
+        "active",
+        "expired",
+        "revoked"
+      ],
+      "type": "string"
     },
     "Status": {
       "properties": {

@@ -168,6 +168,69 @@
       ],
       "type": "object"
     },
+    "Manage": {
+      "oneOf": [
+        {
+          "additionalProperties": false,
+          "properties": {
+            "action": {
+              "const": "invite",
+              "type": "string"
+            },
+            "endpoint": {
+              "type": "string"
+            },
+            "rights": {
+              "items": {
+                "$ref": "#/$defs/Right"
+              },
+              "type": "array"
+            },
+            "verifier": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "action",
+            "endpoint",
+            "rights",
+            "verifier"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "action": {
+              "const": "list",
+              "type": "string"
+            }
+          },
+          "required": [
+            "action"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "action": {
+              "const": "revoke",
+              "type": "string"
+            },
+            "id": {
+              "format": "uuid",
+              "type": "string"
+            }
+          },
+          "required": [
+            "action",
+            "id"
+          ],
+          "type": "object"
+        }
+      ]
+    },
     "Node": {
       "additionalProperties": false,
       "properties": {
@@ -249,6 +312,28 @@
     },
     "Operation": {
       "oneOf": [
+        {
+          "additionalProperties": false,
+          "description": "Only the local operator can issue, inspect or withdraw client grants.",
+          "properties": {
+            "command": {
+              "$ref": "#/$defs/Manage"
+            },
+            "method": {
+              "const": "client_manage",
+              "type": "string"
+            },
+            "workspace": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "method",
+            "workspace",
+            "command"
+          ],
+          "type": "object"
+        },
         {
           "additionalProperties": false,
           "properties": {
@@ -2441,6 +2526,19 @@
         "start",
         "end",
         "undo"
+      ],
+      "type": "string"
+    },
+    "Right": {
+      "enum": [
+        "observe",
+        "converse",
+        "approve",
+        "terminal_read",
+        "terminal_write",
+        "git",
+        "files",
+        "admin"
       ],
       "type": "string"
     },

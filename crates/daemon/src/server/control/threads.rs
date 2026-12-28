@@ -26,7 +26,7 @@ fn attachment_error(error: std::io::Error) -> &'static str {
 
 const PAGE: usize = 50;
 
-fn user_config(uid: u32) -> Option<poimen_config::Config> {
+pub(in crate::server) fn user_config(uid: u32) -> Option<poimen_config::Config> {
     load_config(uid, None)
 }
 
