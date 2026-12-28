@@ -22,6 +22,8 @@ const HELP: &[&str] = &[
     "  Q             the messages that wait: change, remove, go on",
     "  M             what the agent can do without asking",
     "  U             tokens, context and spend, as the provider reports them",
+    "  d             what the turn of the cursor changed: r R restore, u undo",
+    "  f             fork: a new conversation from the turn of the cursor",
     "  Esc           back to the conversations; the agent goes on",
     "Writing",
     "  Enter         send            Alt-Enter or Ctrl-J   new line",
@@ -210,6 +212,41 @@ pub(crate) fn draw(frame: &mut Frame<'_>, chat: &mut Chat, ascii: bool, accent: 
             }
             frame.render_widget(Paragraph::new(out), body);
         }
+        Mode::Turn { turn, top } => {
+            let lines = turn_lines(talk, turn, columns, ascii);
+            let page = usage_page(chat.size.1);
+            // A shorter diff or a taller terminal can move the last page up.
+            let top = top.min(lines.len().saturating_sub(page));
+            talk.mode = Mode::Turn { turn, top };
+            let mut out = vec![Line::from(fit(&turn_title(talk, turn), columns)).style(strong)];
+            out.push(Line::from(edges(talk, turn)));
+            out.extend(lines.into_iter().skip(top).take(page));
+            frame.render_widget(Paragraph::new(out), body);
+        }
+        Mode::Restore {
+            ref plan,
+            ref mut top,
+            ..
+        } => {
+            let lines = restore_lines(plan, columns);
+            let page = usage_page(chat.size.1);
+            *top = (*top).min(lines.len().saturating_sub(page));
+            let title = match plan.edge {
+                RestoreEdge::Start => {
+                    format!("Restore the files to before turn {}", short(plan.source))
+                }
+                RestoreEdge::End => {
+                    format!("Restore the files to after turn {}", short(plan.source))
+                }
+                RestoreEdge::Undo => "Undo the last restore".into(),
+            };
+            let mut out = vec![Line::from(fit(&title, columns)).style(strong)];
+            out.push(Line::from(
+                "Your current files are saved first, so u undoes it.",
+            ));
+            out.extend(lines.into_iter().skip(*top).take(page));
+            frame.render_widget(Paragraph::new(out), body);
+        }
         Mode::Read | Mode::Write => {
             let draft = match &talk.editing {
                 Some((_, draft)) => draft.clone(),
@@ -276,9 +313,7 @@ fn hint(chat: &Chat) -> String {
         Mode::Read | Mode::Write if talk.loading_turn() => {
             "Loading conversation... | Wait for the turn to appear before pressing Ctrl-C"
         }
-        Mode::Read => {
-            "i write | j/k move | Enter unfold | U usage | Ctrl-C stop | ? help | Esc back"
-        }
+        Mode::Read => "i write | j/k move | d diff | U usage | Ctrl-C stop | ? help | Esc back",
         Mode::Write if talk.editing.is_some() => {
             "Changing a waiting message: Enter save | Alt-Enter new line | Esc leave it"
         }
@@ -296,6 +331,8 @@ fn hint(chat: &Chat) -> String {
         }
         Mode::Access(_) => "j/k move | Enter use it from the next turn on | Esc back",
         Mode::Usage { .. } => "Esc back | j/k or arrows scroll | PgUp/PgDn page | g/G first/last",
+        Mode::Turn { .. } => "r before it | R after it | u undo | f fork | j/k scroll | Esc back",
+        Mode::Restore { .. } => "y restore | n no | j/k read the list",
         Mode::Vendor(_) => "j/k move | Enter choose | Esc later",
         Mode::Answer { choice: None, .. } => {
             "1-9 or Tab choose | x reject | j/k read | Esc not now"
@@ -683,6 +720,107 @@ fn card(frame: &mut Frame<'_>, talk: &mut Talk, body: Rect, strong: Style) {
     out.push(Line::from(edge).style(strong));
     out.extend(below.into_iter().skip(skip).take(options));
     frame.render_widget(Paragraph::new(out), body);
+}
+
+fn turn_title(talk: &Talk, turn: Uuid) -> String {
+    let n = talk.items.iter().map(|i| i.turn);
+    let mut seen = Vec::new();
+    for t in n {
+        if seen.last() != Some(&t) {
+            seen.push(t);
+        }
+    }
+    match seen.iter().position(|t| *t == turn) {
+        Some(at) => format!("Turn {} ({}) and what it changed", at + 1, short(turn)),
+        None => format!("Turn {} and what it changed", short(turn)),
+    }
+}
+
+/// Whether each side of the turn can be restored.
+fn edges(talk: &Talk, turn: Uuid) -> String {
+    let side = |edge| match (&talk.checkpoints, talk.point(turn, edge)) {
+        (None, _) => "loading".into(),
+        (Some(_), None) => "none".into(),
+        (Some(_), Some(p)) => match &p.detail {
+            Some(detail) => format!("{} ({})", line(&p.state), line(detail)),
+            None => line(&p.state),
+        },
+    };
+    format!(
+        "Checkpoints  before: {}  after: {}",
+        side("start"),
+        side("end")
+    )
+}
+
+/// The diff in its own colours. Nothing in it is obeyed.
+fn turn_lines(talk: &Talk, turn: Uuid, columns: usize, ascii: bool) -> Vec<Line<'static>> {
+    let diff = match &talk.diff {
+        None => return vec![Line::from("Loading the changes of this turn...")],
+        Some(Err(why)) => return vec![Line::from(format!("No diff: {}", line(why)))],
+        Some(Ok(diff)) if diff.turn == turn => diff,
+        Some(Ok(_)) => return vec![Line::from("Loading the changes of this turn...")],
+    };
+    let mut out = vec![];
+    if diff.cut {
+        out.push(Line::from(
+            "[patch cut] The whole one: poimen thread diff THREAD TURN",
+        ));
+    }
+    if diff.stat.trim().is_empty() && diff.patch.trim().is_empty() {
+        out.push(Line::from("The files did not change during this turn."));
+        return out;
+    }
+    for text in diff.stat.lines().chain([""]).chain(diff.patch.lines()) {
+        let text = line(text);
+        let colour = match text.as_bytes().first() {
+            _ if ascii => None,
+            _ if text.starts_with("+++") || text.starts_with("---") => None,
+            Some(b'+') => Some(Color::Green),
+            Some(b'-') => Some(Color::Red),
+            Some(b'@') => Some(Color::Cyan),
+            _ => None,
+        };
+        let style = colour.map_or_else(Style::default, |c| Style::default().fg(c));
+        for range in rows(&text, columns.max(1)) {
+            out.push(Line::from(text[range].to_owned()).style(style));
+        }
+    }
+    out
+}
+
+fn restore_lines(plan: &RestorePlan, columns: usize) -> Vec<Line<'static>> {
+    let mut out = vec![Line::default()];
+    let groups = [
+        ("Write  ", &plan.write),
+        ("Remove ", &plan.remove),
+        ("Staged ", &plan.staged),
+        ("Kept   ", &plan.skipped),
+    ];
+    if plan.write.is_empty() && plan.remove.is_empty() {
+        out.push(Line::from("No file would change."));
+    }
+    for (label, paths) in groups {
+        for path in paths {
+            out.push(Line::from(fit(&format!("{label}{}", line(path)), columns)));
+        }
+    }
+    if !plan.staged.is_empty() {
+        out.push(Line::from(
+            "Staged: what Git had staged for these files is replaced too.",
+        ));
+    }
+    if !plan.skipped.is_empty() {
+        out.push(Line::from(
+            "Kept: too big, ignored, not a plain file, or changed since.",
+        ));
+    }
+    out.push(Line::default());
+    let warning = line(&plan.warning);
+    for range in rows(&warning, columns.max(1)) {
+        out.push(Line::from(warning[range].to_owned()));
+    }
+    out
 }
 
 /// Keep the title and the age of the report visible while scrolling.

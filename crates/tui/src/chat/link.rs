@@ -42,12 +42,22 @@ impl Link {
         let (to, path) = (tx.clone(), socket.clone());
         thread::spawn(move || {
             for order in pending {
-                let result = match send(&path, &order) {
-                    Ok(Reply::ThreadAccess { access }) => to
-                        .send((0, Update::Access(access)))
-                        .map_err(|e| e.to_string()),
-                    result => result.map(|_| ()),
+                let (read, result) = match send(&path, &order) {
+                    Ok(Reply::ThreadAccess { access }) => (Some(Update::Access(access)), Ok(())),
+                    Ok(Reply::ThreadCheckpoints { checkpoints }) => {
+                        (Some(Update::Checkpoints(Box::new(checkpoints))), Ok(()))
+                    }
+                    Ok(Reply::ThreadDiff { diff }) => (Some(Update::Diff(Box::new(diff))), Ok(())),
+                    Ok(Reply::ThreadRestore { restore }) => {
+                        (Some(Update::Restore(Box::new(restore))), Ok(()))
+                    }
+                    result => (None, result.map(|_| ())),
                 };
+                if let Some(read) = read
+                    && to.send((0, read)).is_err()
+                {
+                    return;
+                }
                 if to.send((0, Update::Answer(order, result))).is_err() {
                     return;
                 }

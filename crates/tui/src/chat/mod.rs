@@ -11,8 +11,9 @@ use link::{Link, Watch};
 use poimen_domain::thread::{ChoiceKind, Ending, ItemKind, ThreadChange, ThreadEvent};
 use poimen_protocol::v2::git::GitPath;
 use poimen_protocol::v2::threads::{
-    Ask, PermissionMode, QueuedMessage, RequestAnswer, ThreadAccess, ThreadInfo, ThreadQueue,
-    ThreadRequest, ThreadUsage,
+    Ask, PermissionMode, QueuedMessage, RequestAnswer, RestoreEdge, RestorePlan, ThreadAccess,
+    ThreadCheckpoints, ThreadInfo, ThreadQueue, ThreadRequest, ThreadUsage, TurnCheckpoint,
+    TurnDiff,
 };
 use poimen_sdk::control::{Operation, Uuid};
 use std::collections::BTreeMap;
@@ -77,6 +78,28 @@ enum Order {
         thread: Uuid,
         mode: PermissionMode,
     },
+    /// Only reads the checkpoints of its turns (P64).
+    Checkpoints {
+        thread: Uuid,
+    },
+    /// Only reads what a turn changed.
+    Diff {
+        thread: Uuid,
+        turn: Uuid,
+    },
+    /// Without `confirm` it only shows what would change (P65).
+    Restore {
+        thread: Uuid,
+        source: Uuid,
+        edge: RestoreEdge,
+        confirm: Option<String>,
+    },
+    /// A new conversation `id` that goes on from `turn` (P66).
+    Fork {
+        thread: Uuid,
+        id: Uuid,
+        turn: Uuid,
+    },
 }
 impl Order {
     fn operation(self) -> Operation {
@@ -138,6 +161,27 @@ impl Order {
             Self::Resume { thread, version } => Operation::ThreadQueueResume { thread, version },
             Self::Access { thread, vendor } => Operation::ThreadAccess { thread, vendor },
             Self::Allow { thread, mode } => Operation::ThreadSetMode { thread, mode },
+            Self::Checkpoints { thread } => Operation::ThreadCheckpoints { thread },
+            Self::Diff { thread, turn } => Operation::ThreadDiff { thread, turn },
+            Self::Restore {
+                thread,
+                source,
+                edge,
+                confirm,
+            } => Operation::ThreadRestore {
+                thread,
+                source,
+                edge,
+                path: None,
+                confirm,
+            },
+            Self::Fork { thread, id, turn } => Operation::ThreadFork {
+                thread,
+                request_id: id,
+                turn: Some(turn),
+                title: String::new(),
+                worktree: false,
+            },
         }
     }
 }
@@ -155,6 +199,10 @@ enum Update {
         usage: Option<Box<ThreadUsage>>,
     },
     Access(Box<ThreadAccess>),
+    Checkpoints(Box<ThreadCheckpoints>),
+    Diff(Box<TurnDiff>),
+    /// What a restore would change, or what it changed if it has a backup.
+    Restore(Box<RestorePlan>),
     /// Whether the daemon took an order, or the code of its refusal.
     Answer(Order, Result<(), String>),
     Offline(String),
@@ -216,6 +264,17 @@ enum Mode {
     Usage {
         top: usize,
     },
+    /// What a turn changed, and what can be done from it (#463).
+    Turn {
+        turn: Uuid,
+        top: usize,
+    },
+    /// What a restore would change, until the user says yes or no.
+    Restore {
+        turn: Uuid,
+        plan: Box<RestorePlan>,
+        top: usize,
+    },
 }
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Choice {
@@ -249,6 +308,9 @@ struct Talk {
     columns: usize,
     /// The last usage the daemon gave, and when.
     usage: Option<(ThreadUsage, std::time::Instant)>,
+    checkpoints: Option<ThreadCheckpoints>,
+    /// What the turn on the screen changed, or why it cannot be read.
+    diff: Option<Result<TurnDiff, String>>,
 }
 
 pub(crate) struct Chat {
@@ -347,6 +409,8 @@ impl Chat {
             access_of: String::new(),
             columns: 0,
             usage: None,
+            checkpoints: None,
+            diff: None,
         });
         self.link.watch(Watch::Thread(thread));
     }
@@ -431,6 +495,41 @@ impl Chat {
                     }
                     talk.access = Some(*access);
                 }
+            }
+            Update::Checkpoints(points) => {
+                if let Some(talk) = self.talk.as_mut().filter(|t| t.thread == points.thread) {
+                    talk.checkpoints = Some(*points);
+                }
+            }
+            Update::Diff(diff) => {
+                if let Some(talk) = self.talk.as_mut().filter(|t| t.thread == diff.thread)
+                    && matches!(talk.mode, Mode::Turn { turn, .. } if turn == diff.turn)
+                {
+                    talk.diff = Some(Ok(*diff));
+                }
+            }
+            Update::Restore(plan) => {
+                let Some(talk) = self.talk.as_mut().filter(|t| t.thread == plan.thread) else {
+                    return;
+                };
+                let turn = match talk.mode {
+                    Mode::Turn { turn, .. } | Mode::Restore { turn, .. } => Some(turn),
+                    _ => None,
+                };
+                if plan.backup.is_none() {
+                    // A preview for a view that the user already left is not shown.
+                    if let Some(turn) = turn {
+                        talk.mode = Mode::Restore { turn, plan, top: 0 };
+                    }
+                    return;
+                }
+                // The files changed: say so wherever the user is now.
+                self.note = match plan.edge {
+                    RestoreEdge::Undo => "Undone. u undoes this too".into(),
+                    _ => "Restored. u undoes it".into(),
+                };
+                let thread = plan.thread;
+                self.order(Order::Checkpoints { thread });
             }
             Update::Answer(order, result) => self.answered(order, result),
         }
@@ -520,6 +619,41 @@ impl Chat {
                 self.note = format!("From the next turn on: {}", view::level(mode).0);
             }
             (Order::Allow { .. }, Err(why)) => self.note = format!("Not changed: {why}"),
+            (Order::Checkpoints { .. } | Order::Diff { .. } | Order::Restore { .. }, Ok(())) => {}
+            (Order::Checkpoints { thread }, Err(why)) => {
+                if let Some(talk) = self.talk.as_mut().filter(|t| t.thread == thread) {
+                    talk.checkpoints = Some(ThreadCheckpoints {
+                        thread,
+                        backups: vec![],
+                        checkpoints: vec![],
+                        omitted: 0,
+                    });
+                }
+                self.note = format!("The checkpoints cannot be read: {why}");
+            }
+            (Order::Diff { thread, turn }, Err(why)) => {
+                if let Some(talk) = self.talk.as_mut().filter(|t| t.thread == thread)
+                    && matches!(talk.mode, Mode::Turn { turn: now, .. } if now == turn)
+                {
+                    talk.diff = Some(Err(why));
+                }
+            }
+            (Order::Restore { thread, .. }, Err(why)) => {
+                if let Some(talk) = self.talk.as_mut().filter(|t| t.thread == thread)
+                    && let Mode::Restore { turn, .. } = talk.mode
+                {
+                    talk.mode = Mode::Turn { turn, top: 0 };
+                }
+                self.note = format!("Not restored: {why}");
+            }
+            (Order::Fork { thread, id, .. }, Ok(())) => {
+                if self.talk.as_ref().is_some_and(|t| t.thread == thread) {
+                    self.enter(id, Mode::Read);
+                    self.note =
+                        "A new conversation from that turn. The other one did not change".into();
+                }
+            }
+            (Order::Fork { .. }, Err(why)) => self.note = format!("Not forked: {why}"),
             (Order::Access { .. }, Ok(())) => {}
             (Order::Access { thread, .. }, Err(why)) => {
                 if let Some(talk) = self.talk.as_mut().filter(|t| t.thread == thread) {
@@ -568,7 +702,7 @@ impl Chat {
         let by = if down { 3 } else { -3 };
         match &mut self.talk {
             Some(Talk {
-                mode: Mode::Usage { top },
+                mode: Mode::Usage { top } | Mode::Turn { top, .. } | Mode::Restore { top, .. },
                 ..
             }) => {
                 *top = top.saturating_add_signed(by);
@@ -614,6 +748,8 @@ impl Chat {
                     _ => {}
                 }
             }
+            Mode::Turn { .. } => self.turn_key(key.code),
+            Mode::Restore { .. } => self.restore_key(key.code),
             Mode::Read if !control => self.read_key(key.code),
             Mode::Read => {}
         }
@@ -707,6 +843,17 @@ impl Chat {
             }
             KeyCode::Char('Q') => self.note = "Nothing waits in the queue".into(),
             KeyCode::Char('U') => talk.mode = Mode::Usage { top: 0 },
+            KeyCode::Char('d') => match talk.focused() {
+                Some(turn) => {
+                    talk.mode = Mode::Turn { turn, top: 0 };
+                    talk.diff = None;
+                    let thread = talk.thread;
+                    self.order(Order::Checkpoints { thread });
+                    self.order(Order::Diff { thread, turn });
+                }
+                None => self.note = "No turn yet".into(),
+            },
+            KeyCode::Char('f') => self.fork(),
             KeyCode::Char('M') => {
                 let access = talk.access.as_ref();
                 let now = access.and_then(|a| a.available.iter().position(|m| Some(*m) == a.mode));
@@ -789,6 +936,116 @@ impl Chat {
             KeyCode::End => draft.go(most, 0, Some(usize::MAX)),
             _ => {}
         }
+    }
+
+    /// The changes of a turn. Its checkpoints say what can be restored.
+    fn turn_key(&mut self, code: KeyCode) {
+        let page = view::usage_page(self.size.1);
+        let Some(talk) = &mut self.talk else { return };
+        let Mode::Turn { turn, top } = &mut talk.mode else {
+            return;
+        };
+        let turn = *turn;
+        let (edge, at, side) = match code {
+            KeyCode::Esc | KeyCode::Char('q' | 'd') => {
+                talk.mode = Mode::Read;
+                return;
+            }
+            KeyCode::Char('j') | KeyCode::Down => return *top = top.saturating_add(1),
+            KeyCode::Char('k') | KeyCode::Up => return *top = top.saturating_sub(1),
+            KeyCode::PageDown | KeyCode::Char(' ') => return *top = top.saturating_add(page),
+            KeyCode::PageUp => return *top = top.saturating_sub(page),
+            KeyCode::Home | KeyCode::Char('g') => return *top = 0,
+            KeyCode::End | KeyCode::Char('G') => return *top = usize::MAX,
+            KeyCode::Char('f') => return self.fork(),
+            KeyCode::Char('r') => (RestoreEdge::Start, "start", "before"),
+            KeyCode::Char('R') => (RestoreEdge::End, "end", "after"),
+            KeyCode::Char('u') => (RestoreEdge::Undo, "", ""),
+            _ => return,
+        };
+        let thread = talk.thread;
+        let Some(points) = &talk.checkpoints else {
+            self.note = "Still loading".into();
+            return;
+        };
+        let source = if edge == RestoreEdge::Undo {
+            match points.backups.first() {
+                Some(backup) => *backup,
+                None => {
+                    self.note = "No restore to undo in this conversation".into();
+                    return;
+                }
+            }
+        } else {
+            match talk.point(turn, at) {
+                Some(p) if p.state == "saved" => turn,
+                found => {
+                    let state = found.map_or("none", |p| &p.state);
+                    self.note =
+                        format!("No checkpoint {side} this turn ({state}): nothing to restore");
+                    return;
+                }
+            }
+        };
+        self.order(Order::Restore {
+            thread,
+            source,
+            edge,
+            confirm: None,
+        });
+    }
+
+    /// Only `y` restores the exact preview on the screen.
+    fn restore_key(&mut self, code: KeyCode) {
+        let page = view::usage_page(self.size.1);
+        let Some(talk) = &mut self.talk else { return };
+        let Mode::Restore { turn, plan, top } = &mut talk.mode else {
+            return;
+        };
+        match code {
+            KeyCode::Char('y') => {
+                let order = Order::Restore {
+                    thread: plan.thread,
+                    source: plan.source,
+                    edge: plan.edge,
+                    confirm: Some(plan.confirm.clone()),
+                };
+                // Out of the preview, so a second y cannot send it again.
+                talk.mode = Mode::Turn {
+                    turn: *turn,
+                    top: 0,
+                };
+                self.note = "Restoring".into();
+                self.order(order);
+            }
+            KeyCode::Char('n' | 'q') | KeyCode::Esc => {
+                talk.mode = Mode::Turn {
+                    turn: *turn,
+                    top: 0,
+                };
+            }
+            KeyCode::Char('j') | KeyCode::Down => *top = top.saturating_add(1),
+            KeyCode::Char('k') | KeyCode::Up => *top = top.saturating_sub(1),
+            KeyCode::PageDown | KeyCode::Char(' ') => *top = top.saturating_add(page),
+            KeyCode::PageUp => *top = top.saturating_sub(page),
+            _ => {}
+        }
+    }
+
+    /// A new conversation from the focused turn. This one does not change.
+    fn fork(&mut self) {
+        let Some(talk) = &self.talk else { return };
+        let turn = match talk.mode {
+            Mode::Turn { turn, .. } => Some(turn),
+            _ => talk.focused(),
+        };
+        let Some(turn) = turn else {
+            self.note = "No turn yet".into();
+            return;
+        };
+        let (thread, id) = (talk.thread, Uuid::now_v7());
+        self.note = "Forking".into();
+        self.order(Order::Fork { thread, id, turn });
     }
 
     /// Replace the waiting message with what the user wrote.
@@ -1029,6 +1286,19 @@ impl Chat {
 }
 
 impl Talk {
+    /// The turn of the cursor, or the last one.
+    fn focused(&self) -> Option<Uuid> {
+        let at = self
+            .spot
+            .map_or(self.items.len().checked_sub(1), |(item, _)| Some(item));
+        at.and_then(|at| self.items.get(at)).map(|item| item.turn)
+    }
+
+    fn point(&self, turn: Uuid, edge: &str) -> Option<&TurnCheckpoint> {
+        let all = self.checkpoints.as_ref()?.checkpoints.iter();
+        all.rev().find(|p| p.turn == turn && p.edge == edge)
+    }
+
     fn loading_turn(&self) -> bool {
         self.info
             .as_ref()
