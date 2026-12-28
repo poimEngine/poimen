@@ -9,11 +9,23 @@ fn offer(versions: &[u32], caps: &[&str], max_frame: u32) -> Offer {
     }
 }
 
-/// Everything the local control protocol knows, plus names that do not exist.
-fn greedy() -> Offer {
-    let mut caps: Vec<&str> = v2::CAPABILITIES.to_vec();
-    caps.extend(["holder_write", "terminate"]);
-    offer(&[1], &caps, MAX_PEER_FRAME)
+/// Cover the growing local catalog without exceeding the 64-name wire limit.
+/// Include the read-only set in each offer so every negotiation can succeed.
+fn greedy_offers() -> Vec<Offer> {
+    let mut extra = vec!["holder_write", "terminate"];
+    for name in v2::CAPABILITIES {
+        if !PEER_CAPABILITIES.contains(name) {
+            extra.push(name);
+        }
+    }
+    extra
+        .chunks(64 - PEER_CAPABILITIES.len())
+        .map(|chunk| {
+            let mut caps = PEER_CAPABILITIES.to_vec();
+            caps.extend_from_slice(chunk);
+            offer(&[1], &caps, MAX_PEER_FRAME)
+        })
+        .collect()
 }
 
 #[test]
@@ -27,24 +39,17 @@ fn two_default_builds_agree_on_read_only_observation() {
 
 #[test]
 fn asking_for_more_enables_nothing_and_is_reported() {
-    let a = negotiate(&Offer::local(), &greedy()).unwrap();
-    let mut got = a.capabilities.clone();
-    got.sort();
     let mut want: Vec<String> = PEER_CAPABILITIES.iter().map(|c| c.to_string()).collect();
     want.sort();
-    assert_eq!(got, want);
-    for c in [
-        "apply",
-        "cancel",
-        "pattern_start",
-        "pattern_submit",
-        "work_ask",
-        "work_answer",
-        "holder_write",
-        "terminate",
-    ] {
-        assert!(a.ignored.iter().any(|i| i == c), "{c} not reported");
-        assert!(!a.capabilities.iter().any(|i| i == c), "{c} was enabled");
+    for remote in greedy_offers() {
+        let mut a = negotiate(&Offer::local(), &remote).unwrap();
+        a.capabilities.sort();
+        assert_eq!(a.capabilities, want);
+        for c in remote.capabilities {
+            if !want.contains(&c) {
+                assert!(a.ignored.contains(&c), "{c} not reported");
+            }
+        }
     }
 }
 
@@ -53,7 +58,8 @@ fn a_local_offer_with_extra_operations_still_cannot_enable_them() {
     // Even if a bug put `apply` in the local offer, the allow list decides.
     let mut local = Offer::local();
     local.capabilities.push("apply".into());
-    let a = negotiate(&local, &greedy()).unwrap();
+    let remote = offer(&[1], &["watch", "apply"], MAX_PEER_FRAME);
+    let a = negotiate(&local, &remote).unwrap();
     assert!(!a.capabilities.iter().any(|c| c == "apply"));
     let only = offer(&[1], &["apply"], MAX_PEER_FRAME);
     assert_eq!(
