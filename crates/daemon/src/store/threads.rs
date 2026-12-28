@@ -572,7 +572,7 @@ fn record_usage(tx: &Transaction<'_>, thread: Uuid, turn: Uuid, usage: &Usage) -
 // ponytail: a fixed window that fits one frame; page with `after` if threads grow longer.
 const USAGE_TURNS: usize = 100;
 
-/// The attempt, the vendor and the usage of one turn.
+/// The cost grouping key, the vendor and the usage of one turn.
 type UsageRow = (Option<String>, Option<String>, Usage);
 
 /// Add up the turns of one vendor, account and model (see `UsageTotal`).
@@ -1979,9 +1979,16 @@ impl Store {
     /// Usage of every turn of a thread (P68).
     pub fn thread_usage(&self, thread: Uuid) -> Result<ThreadUsage> {
         self.thread(thread)?;
+        // A resumed provider session can span several attempts. Use its ID when
+        // known, keeping unnamed attempts in a separate namespace. Resolve this
+        // at read time so the same rule applies to previously stored turns.
         let mut query = self.conn.prepare_cached(
-            "SELECT turn_uid,attempt_uid,vendor,usage FROM thread_usage
-             WHERE thread_uid=?1 ORDER BY rowid",
+            "SELECT u.turn_uid,
+                    COALESCE('session:' || a.provider_session, 'attempt:' || u.attempt_uid),
+                    u.vendor, u.usage
+             FROM thread_usage u LEFT JOIN thread_attempts a
+               ON a.uid=u.attempt_uid AND a.thread_uid=u.thread_uid
+             WHERE u.thread_uid=?1 ORDER BY u.rowid",
         )?;
         let mut rows = Vec::new();
         let mut turns = Vec::new();
@@ -1993,7 +2000,7 @@ impl Store {
                 r.get::<_, String>(3)?,
             ))
         })? {
-            let (turn, attempt, vendor, usage): (String, Option<String>, Option<String>, String) =
+            let (turn, cost_key, vendor, usage): (String, Option<String>, Option<String>, String) =
                 row?;
             let usage: Usage = serde_json::from_str(&usage)?;
             turns.push(TurnUsage {
@@ -2001,7 +2008,7 @@ impl Store {
                 vendor: vendor.clone(),
                 usage: usage.clone(),
             });
-            rows.push((attempt, vendor, usage));
+            rows.push((cost_key, vendor, usage));
         }
         let omitted = turns.len().saturating_sub(USAGE_TURNS);
         turns.drain(..omitted);

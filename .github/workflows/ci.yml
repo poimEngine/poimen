@@ -4,7 +4,7 @@ name: CI
 # They restore the Rust caches that ci-cache.yml saves from main, and never save their own.
 on:
   pull_request:
-    branches: [main, staging]
+    branches: [main, staging, rivaldito/staging]
 
 permissions:
   contents: read
