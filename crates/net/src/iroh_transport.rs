@@ -912,22 +912,47 @@ pub fn load_relay_roots(path: &Path) -> io::Result<Vec<Vec<u8>>> {
 }
 
 /// Read the secret key at `path`, or create it with mode 0600.
+///
+/// Several processes may ask at once (the daemon's helper and `poimen mesh id`). A new key is
+/// written to a private temporary file and published with a hard link, which never replaces an
+/// existing key and never shows a half-written one; whoever loses the race reads the winner's key.
 pub fn load_or_create_key(path: &Path) -> io::Result<SecretKey> {
-    if let Ok(raw) = std::fs::read(path) {
+    let read = || -> io::Result<SecretKey> {
+        let raw = std::fs::read(path)?;
         let bytes: [u8; 32] = raw
             .as_slice()
             .try_into()
             .map_err(|_| other("key file must hold 32 bytes"))?;
-        return Ok(SecretKey::from_bytes(&bytes));
+        Ok(SecretKey::from_bytes(&bytes))
+    };
+    match read() {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+        found => return found,
     }
     let key = SecretKey::generate();
-    let mut f = std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o600)
-        .open(path)?;
-    io::Write::write_all(&mut f, &key.to_bytes())?;
-    Ok(key)
+    let mut name = path.as_os_str().to_owned();
+    name.push(format!(
+        ".tmp-{}-{:x}",
+        std::process::id(),
+        u64::from_le_bytes(key.to_bytes()[..8].try_into().unwrap())
+    ));
+    let tmp = std::path::PathBuf::from(name);
+    let published = (|| {
+        let mut f = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&tmp)?;
+        io::Write::write_all(&mut f, &key.to_bytes())?;
+        f.sync_all()?;
+        std::fs::hard_link(&tmp, path)
+    })();
+    let _ = std::fs::remove_file(&tmp);
+    match published {
+        Ok(()) => Ok(key),
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => read(),
+        Err(e) => Err(e),
+    }
 }
 
 /// The address this machine would use to reach the internet, found by "connecting" a UDP socket
