@@ -1171,6 +1171,21 @@ impl Session<'_> {
             Operation::ThreadGet { thread } => self.thread_get(thread),
             Operation::ThreadUsage { thread } => self.thread_usage(thread),
             Operation::ThreadCheckpoints { thread } => self.thread_checkpoints(thread),
+            Operation::ThreadRestore {
+                thread,
+                source,
+                edge,
+                path,
+                confirm,
+            } => self.thread_restore(
+                conn,
+                deadline,
+                thread,
+                source,
+                edge,
+                path.as_deref(),
+                confirm.as_deref(),
+            ),
             Operation::ThreadDiff { thread, turn } => self.thread_diff(deadline, thread, turn),
             Operation::ThreadContinue { thread, text } => {
                 self.thread_continue(thread, text.as_deref())

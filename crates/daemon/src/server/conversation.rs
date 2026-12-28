@@ -30,7 +30,7 @@ use uuid::Uuid;
 const KEEP_TURNS: usize = 100;
 const KEEP_MS: i64 = 30 * 24 * 3600 * 1000;
 /// No checkpoint once the objects of the repository take more than this.
-const MAX_OBJECTS: u64 = 8 << 30;
+pub(super) const MAX_OBJECTS: u64 = 8 << 30;
 
 /// Capture the folder of `thread` at one edge of `turn`. A failure is recorded
 /// and, at the start, told in the turn; it never changes how the turn goes.
@@ -80,6 +80,9 @@ pub(super) fn checkpoint(shared: &Shared, thread: Uuid, turn: Uuid, edge: &'stat
 
 /// Keep the checkpoints of the last turns, never one that is being read.
 fn prune(shared: &Shared, thread: Uuid, cwd: &std::path::Path) {
+    if restoring(shared, cwd) {
+        return;
+    }
     let Ok(all) = lock(&shared.store).thread_checkpoints(thread) else {
         return;
     };
@@ -263,9 +266,26 @@ fn fit(shared: &Shared, live: &Live, thread: Uuid, agent: &Agent) -> Result<(), 
     Ok(())
 }
 
+pub(super) fn restoring(shared: &Shared, cwd: &std::path::Path) -> bool {
+    let roots = lock(&shared.restoring);
+    !roots.is_empty()
+        && cwd
+            .canonicalize()
+            .map_or(true, |p| roots.iter().any(|root| p.starts_with(root)))
+}
+
 /// Whether a turn could start now. The agent that is being stopped has to be
 /// gone first, also the one of a previous daemon.
 fn free(shared: &Shared, live: &Live, thread: Uuid) -> Result<bool, &'static str> {
+    if !lock(&shared.restoring).is_empty() {
+        let cwd = lock(&shared.store)
+            .thread(thread)
+            .map_err(|e| e.code())?
+            .cwd;
+        if restoring(shared, &cwd) {
+            return Err("busy");
+        }
+    }
     if let Some(talk) = live.get(&thread) {
         return Ok(!lock(talk).closing);
     }

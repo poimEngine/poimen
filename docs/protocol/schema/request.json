@@ -1530,6 +1530,46 @@
         },
         {
           "additionalProperties": false,
+          "description": "Preview file changes or confirm the exact preview returned for this source.",
+          "properties": {
+            "confirm": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "edge": {
+              "$ref": "#/$defs/RestoreEdge"
+            },
+            "method": {
+              "const": "thread_restore",
+              "type": "string"
+            },
+            "path": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "source": {
+              "format": "uuid",
+              "type": "string"
+            },
+            "thread": {
+              "format": "uuid",
+              "type": "string"
+            }
+          },
+          "required": [
+            "method",
+            "thread",
+            "source",
+            "edge"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
           "description": "What changed in the folder of the thread during `turn`, between its two\ncheckpoints. It does not say who changed it.",
           "properties": {
             "method": {
@@ -2226,6 +2266,15 @@
           "type": "object"
         }
       ]
+    },
+    "RestoreEdge": {
+      "description": "Start or end of a completed turn, or the backup of a previous restore.",
+      "enum": [
+        "start",
+        "end",
+        "undo"
+      ],
+      "type": "string"
     },
     "Selector": {
       "additionalProperties": false,

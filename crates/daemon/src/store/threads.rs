@@ -90,6 +90,10 @@ pub(crate) const SCHEMA: &str = "
     CREATE UNIQUE INDEX IF NOT EXISTS thread_request_item
         ON thread_requests(thread_uid,turn_uid,item);
     CREATE UNIQUE INDEX IF NOT EXISTS thread_message_place ON thread_messages(thread_uid,place);
+    CREATE TABLE IF NOT EXISTS thread_backups (
+        id TEXT PRIMARY KEY, thread_uid TEXT NOT NULL REFERENCES threads(uid) ON DELETE CASCADE,
+        commit_id TEXT NOT NULL, paths TEXT NOT NULL
+    ) STRICT;
     CREATE TABLE IF NOT EXISTS thread_checkpoints (
         thread_uid TEXT NOT NULL REFERENCES threads(uid) ON DELETE CASCADE,
         turn_uid TEXT NOT NULL, edge TEXT NOT NULL CHECK(edge IN ('start','end')),
@@ -2009,6 +2013,52 @@ impl Store {
              Here is what was said, the most recent part if it was long:\n{}\n[End of the earlier conversation]",
             said[start..].trim()
         )))
+    }
+
+    /// Publish the recovery handle before touching any worktree file.
+    pub(crate) fn save_backup(
+        &mut self,
+        thread: Uuid,
+        id: Uuid,
+        commit: &str,
+        paths: &std::collections::BTreeMap<String, String>,
+    ) -> Result<()> {
+        self.conn.execute(
+            "INSERT INTO thread_backups VALUES(?1,?2,?3,?4)",
+            params![
+                id.to_string(),
+                thread.to_string(),
+                commit,
+                serde_json::to_string(paths)?
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub(crate) fn backups(&self, thread: Uuid) -> Result<Vec<Uuid>> {
+        let mut query = self.conn.prepare_cached(
+            "SELECT id FROM thread_backups WHERE thread_uid=?1 ORDER BY rowid DESC",
+        )?;
+        let ids = query.query_map([thread.to_string()], |r| r.get::<_, String>(0))?;
+        ids.map(|id| id?.parse().map_err(|_| ThreadError::Invalid))
+            .collect()
+    }
+
+    pub(crate) fn backup(
+        &self,
+        thread: Uuid,
+        id: Uuid,
+    ) -> Result<(String, std::collections::BTreeMap<String, String>)> {
+        let row: (String, String) = self
+            .conn
+            .query_row(
+                "SELECT commit_id,paths FROM thread_backups WHERE thread_uid=?1 AND id=?2",
+                params![thread.to_string(), id.to_string()],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?
+            .ok_or(ThreadError::Missing)?;
+        Ok((row.0, serde_json::from_str(&row.1)?))
     }
 
     /// What happened to the checkpoint of one edge of a turn (P64).

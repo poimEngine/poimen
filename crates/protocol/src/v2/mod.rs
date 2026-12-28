@@ -81,6 +81,7 @@ pub const CAPABILITIES: &[&str] = &[
     "thread_fork",
     "thread_checkpoints",
     "thread_diff",
+    "thread_restore",
     "thread_continue",
     "artifact_manifest",
     "artifact_chunk",
@@ -414,6 +415,16 @@ pub enum Operation {
     ThreadCheckpoints {
         thread: Uuid,
     },
+    /// Preview file changes or confirm the exact preview returned for this source.
+    ThreadRestore {
+        thread: Uuid,
+        source: Uuid,
+        edge: threads::RestoreEdge,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        path: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        confirm: Option<String>,
+    },
     /// What changed in the folder of the thread during `turn`, between its two
     /// checkpoints. It does not say who changed it.
     ThreadDiff {
@@ -617,6 +628,7 @@ impl Operation {
             Self::ThreadFork { .. } => "thread_fork",
             Self::ThreadCheckpoints { .. } => "thread_checkpoints",
             Self::ThreadDiff { .. } => "thread_diff",
+            Self::ThreadRestore { .. } => "thread_restore",
             Self::ThreadContinue { .. } => "thread_continue",
             Self::ThreadAccess { .. } => "thread_access",
             Self::ThreadSetMode { .. } => "thread_set_mode",
@@ -749,6 +761,9 @@ pub enum Reply {
     },
     ThreadCheckpoints {
         checkpoints: ThreadCheckpoints,
+    },
+    ThreadRestore {
+        restore: threads::RestorePlan,
     },
     ThreadDiff {
         diff: TurnDiff,

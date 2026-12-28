@@ -1,6 +1,7 @@
 //! Checkpoints of a turn (P64, ADR-0022): commits without a branch under
 //! `refs/poimen/checkpoints/`, made from a copy of the index. The branch, the
 //! index, `HEAD`, the files and the hooks of the user do not change.
+pub(crate) mod restore;
 use super::git;
 use poimen_local::command::run_piped;
 use std::fs;
@@ -58,7 +59,7 @@ fn text(bytes: Vec<u8>) -> String {
 }
 
 /// The top of the worktree and its Git directory, or `None` outside Git.
-fn repository(cwd: &Path) -> Result<Option<(PathBuf, PathBuf)>, String> {
+pub(crate) fn repository(cwd: &Path) -> Result<Option<(PathBuf, PathBuf)>, String> {
     let mut probe = git(cwd);
     probe.args([
         "rev-parse",
@@ -107,24 +108,24 @@ pub(crate) fn capture(
     if used > max_objects {
         return Ok(Capture::Full { used });
     }
+    let (tree, skipped) = snapshot(&top, &dir)?;
+    let commit = save_tree(&top, &tree, refname, message)?;
+    Ok(Capture::Saved { commit, skipped })
+}
+
+fn snapshot(top: &Path, dir: &Path) -> Result<(String, Vec<String>), String> {
     static NEXT: AtomicU64 = AtomicU64::new(0);
     let n = NEXT.fetch_add(1, Ordering::Relaxed);
     let index = dir.join(format!(
         "poimen-checkpoint-{}-{n}.index",
         std::process::id()
     ));
-    let result = capture_with(&top, &dir, &index, refname, message);
+    let result = snapshot_with(top, dir, &index);
     let _ = fs::remove_file(&index);
     result
 }
 
-fn capture_with(
-    top: &Path,
-    dir: &Path,
-    index: &Path,
-    refname: &str,
-    message: &str,
-) -> Result<Capture, String> {
+fn snapshot_with(top: &Path, dir: &Path, index: &Path) -> Result<(String, Vec<String>), String> {
     // The copy starts as the index of the user, so what is staged stays staged.
     match fs::copy(dir.join("index"), index) {
         Ok(_) => {}
@@ -161,12 +162,16 @@ fn capture_with(
         run(&mut rm)?;
     }
     let tree = text(run(&mut with(&["write-tree"]))?);
+    Ok((tree, skipped))
+}
+
+fn save_tree(top: &Path, tree: &str, refname: &str, message: &str) -> Result<String, String> {
     let head = run(git(top).args(["rev-parse", "--verify", "-q", "HEAD^{commit}"]))
         .ok()
         .map(text);
     let mut commit = git(top);
     commit
-        .args(["commit-tree", "--no-gpg-sign", &tree, "-m", message])
+        .args(["commit-tree", "--no-gpg-sign", tree, "-m", message])
         .env("GIT_AUTHOR_NAME", "Poimen")
         .env("GIT_AUTHOR_EMAIL", "checkpoints@poimen.invalid")
         .env("GIT_COMMITTER_NAME", "Poimen")
@@ -176,7 +181,7 @@ fn capture_with(
     }
     let commit = text(run(&mut commit)?);
     run(git(top).args(["update-ref", refname, &commit]))?;
-    Ok(Capture::Saved { commit, skipped })
+    Ok(commit)
 }
 
 /// What changed between two checkpoints: the summary and the start of the patch.
