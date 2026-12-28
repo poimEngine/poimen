@@ -90,6 +90,10 @@ pub(crate) const SCHEMA: &str = "
     CREATE UNIQUE INDEX IF NOT EXISTS thread_request_item
         ON thread_requests(thread_uid,turn_uid,item);
     CREATE UNIQUE INDEX IF NOT EXISTS thread_message_place ON thread_messages(thread_uid,place);
+    CREATE TABLE IF NOT EXISTS thread_forks (
+        thread_uid TEXT PRIMARY KEY REFERENCES threads(uid) ON DELETE CASCADE,
+        source_thread TEXT NOT NULL, source_turn TEXT, provider_session TEXT
+    ) STRICT;
     CREATE TABLE IF NOT EXISTS thread_usage (
         thread_uid TEXT NOT NULL REFERENCES threads(uid) ON DELETE CASCADE,
         turn_uid TEXT NOT NULL, attempt_uid TEXT, vendor TEXT, usage TEXT NOT NULL,
@@ -197,7 +201,32 @@ pub struct ThreadRecord {
     pub requests: u32,
     pub role: Option<String>,
     pub mode: Option<PermissionMode>,
+    pub origin: Option<ThreadOrigin>,
 }
+
+/// Where a forked thread comes from (P66).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ThreadOrigin {
+    pub thread: Uuid,
+    /// The last turn it copies. `None`: all of them.
+    pub turn: Option<Uuid>,
+    /// The provider session to fork natively, when the fork starts at its end.
+    pub provider_session: Option<String>,
+}
+
+/// How the next agent process of a thread should begin.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Continuation {
+    /// Go on with this provider session of the thread itself.
+    pub resume: Option<String>,
+    /// Or copy this one, for the first process of a fork.
+    pub fork: Option<String>,
+    /// What the agent reads instead when it cannot do either.
+    pub summary: Option<String>,
+}
+
+/// The most a summary takes; it keeps the end of the conversation.
+const MAX_SUMMARY: usize = 16 * 1024;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ThreadAttempt {
@@ -950,11 +979,18 @@ impl Store {
                         mode: r
                             .get::<_, Option<String>>(11)?
                             .map(|m| PermissionMode::parse(&m).unwrap_or(PermissionMode::Deny)),
+                        origin: None,
                     })
                 },
             )
             .optional()?
             .ok_or(ThreadError::Missing)
+            .and_then(|record| {
+                Ok(ThreadRecord {
+                    origin: self.thread_origin(uid)?,
+                    ..record
+                })
+            })
     }
 
     /// Newest first, from the one before `before`.
@@ -1760,6 +1796,184 @@ impl Store {
             events.push(event);
         }
         Ok(events)
+    }
+
+    /// A new thread `uid` that starts from `source` up to `turn` (all of it
+    /// without one). `source` is not changed. Repeating the call returns it.
+    pub fn fork_thread(
+        &mut self,
+        owner: &MachineId,
+        source: Uuid,
+        uid: Uuid,
+        turn: Option<Uuid>,
+        title: &str,
+        cwd: &Path,
+    ) -> Result<ThreadRecord> {
+        let from = self.thread(source)?;
+        if let Some(origin) = self.thread_origin(uid)? {
+            return match origin.thread == source && origin.turn == turn {
+                true => self.thread(uid),
+                false => Err(ThreadError::Conflict),
+            };
+        }
+        let turns = self.ended_turns(source)?;
+        // Only a turn of this thread that is over.
+        if turn.is_some_and(|t| !turns.contains(&t)) {
+            return Err(ThreadError::Invalid);
+        }
+        // A native copy has all of the session: only when the fork starts at its end.
+        let native = (turn.is_none() || turn == turns.last().copied())
+            && self.active_turn(source)?.is_none();
+        let session = match native {
+            true => self.last_provider_session(source)?,
+            false => None,
+        };
+        let workspace = from
+            .resource
+            .workspace
+            .parse()
+            .map_err(|_| ThreadError::Invalid)?;
+        let record = self.create_thread(
+            owner,
+            workspace,
+            uid,
+            title,
+            cwd,
+            from.role.as_deref(),
+            from.mode,
+        )?;
+        let tx = self.thread_tx()?;
+        tx.execute(
+            "INSERT INTO thread_forks VALUES(?1,?2,?3,?4)",
+            params![
+                uid.to_string(),
+                source.to_string(),
+                turn.map(|t| t.to_string()),
+                session
+            ],
+        )?;
+        if let Some(vendor) = &from.vendor {
+            tx.execute(
+                "INSERT INTO thread_queues VALUES(?1,?2,0,0)",
+                params![uid.to_string(), vendor],
+            )?;
+        }
+        tx.commit()?;
+        drop(record);
+        self.thread(uid)
+    }
+
+    pub fn thread_origin(&self, thread: Uuid) -> Result<Option<ThreadOrigin>> {
+        let row: Option<(String, Option<String>, Option<String>)> = self
+            .conn
+            .query_row(
+                "SELECT source_thread,source_turn,provider_session FROM thread_forks
+                 WHERE thread_uid=?1",
+                [thread.to_string()],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .optional()?;
+        let uid = |t: String| t.parse().map_err(|_| ThreadError::Invalid);
+        row.map(|(source, turn, provider_session)| {
+            Ok(ThreadOrigin {
+                thread: uid(source)?,
+                turn: turn.map(uid).transpose()?,
+                provider_session,
+            })
+        })
+        .transpose()
+    }
+
+    /// The provider session of the last agent process that named one.
+    fn last_provider_session(&self, thread: Uuid) -> Result<Option<String>> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT provider_session FROM thread_attempts
+                 WHERE thread_uid=?1 AND provider_session IS NOT NULL ORDER BY rowid DESC LIMIT 1",
+                [thread.to_string()],
+                |r| r.get(0),
+            )
+            .optional()?)
+    }
+
+    /// Turns that ended, oldest first.
+    fn ended_turns(&self, thread: Uuid) -> Result<Vec<Uuid>> {
+        let mut query = self.conn.prepare_cached(
+            "SELECT turn_uid FROM thread_events WHERE thread_uid=?1
+             AND json_extract(change,'$.op')='turn_ended' ORDER BY seq",
+        )?;
+        let rows = query.query_map([thread.to_string()], |r| r.get::<_, String>(0))?;
+        rows.map(|t| t?.parse().map_err(|_| ThreadError::Invalid))
+            .collect()
+    }
+
+    /// How the next agent process of `thread` begins: with its own provider
+    /// session, with the copy of a fork, and the summary it reads otherwise.
+    pub fn continuation(&self, thread: Uuid) -> Result<Continuation> {
+        if let Some(session) = self.last_provider_session(thread)? {
+            let until = self.ended_turns(thread)?.last().copied();
+            return Ok(Continuation {
+                resume: Some(session),
+                summary: self.summary(thread, until)?,
+                ..Continuation::default()
+            });
+        }
+        let Some(origin) = self.thread_origin(thread)? else {
+            return Ok(Continuation::default());
+        };
+        let until = match origin.turn {
+            Some(turn) => Some(turn),
+            None => self.ended_turns(origin.thread)?.last().copied(),
+        };
+        Ok(Continuation {
+            fork: origin.provider_session,
+            summary: self.summary(origin.thread, until)?,
+            ..Continuation::default()
+        })
+    }
+
+    /// What the user and the agent said, up to the end of `until`.
+    fn summary(&self, thread: Uuid, until: Option<Uuid>) -> Result<Option<String>> {
+        let Some(until) = until else { return Ok(None) };
+        let mut query = self.conn.prepare_cached(
+            "SELECT turn_uid,change FROM thread_events WHERE thread_uid=?1 ORDER BY seq",
+        )?;
+        let mut rows = query.query([thread.to_string()])?;
+        let (mut said, mut kinds) = (String::new(), std::collections::BTreeMap::new());
+        let mut reached = false;
+        while let Some(row) = rows.next()? {
+            let turn: String = row.get(0)?;
+            let here = turn == until.to_string();
+            if reached && !here {
+                break;
+            }
+            reached |= here;
+            match serde_json::from_str(&row.get::<_, String>(1)?)? {
+                ThreadChange::ItemOpened { item, kind, .. } => {
+                    let who = match kind {
+                        ItemKind::UserMessage => "User",
+                        ItemKind::AgentMessage => "Agent",
+                        _ => continue,
+                    };
+                    said.push_str(&format!("\n{who}: "));
+                    kinds.insert(item, ());
+                }
+                ThreadChange::ItemText { item, text } if kinds.contains_key(&item) => {
+                    said.push_str(&text)
+                }
+                _ => {}
+            }
+        }
+        if said.is_empty() {
+            return Ok(None);
+        }
+        let start = said.ceil_char_boundary(said.len().saturating_sub(MAX_SUMMARY));
+        Ok(Some(format!(
+            "[Poimen] This conversation goes on from an earlier one that you cannot see. \
+             Here is what was said, the most recent part if it was long:\n{}\n[End of the earlier conversation]",
+            said[start..].trim()
+        )))
     }
 
     /// Usage of every turn of a thread (P68).

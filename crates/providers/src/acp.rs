@@ -116,6 +116,26 @@ pub fn failure(text: &str) -> Vec<AgentEvent> {
     ]
 }
 
+/// A note from Poimen in the turn that is starting.
+pub fn notice(text: &str) -> Vec<AgentEvent> {
+    let item = || "notice".to_string();
+    vec![
+        AgentEvent::Open {
+            item: item(),
+            kind: ItemKind::Notice,
+            of: None,
+        },
+        AgentEvent::Text {
+            item: item(),
+            text: text.into(),
+        },
+        AgentEvent::Close {
+            item: item(),
+            ending: Ending::Done,
+        },
+    ]
+}
+
 /// What one line of the agent means.
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct Step {
@@ -128,9 +148,13 @@ pub struct Step {
 enum Phase {
     Initialize,
     NewSession,
+    /// Waiting for `session/resume` or `session/fork`.
+    Continue,
     SetMode,
     Ready,
-    Prompt { cancelled: bool },
+    Prompt {
+        cancelled: bool,
+    },
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -213,7 +237,36 @@ pub struct Acp {
     /// The account the agent says it works with, as it names it.
     #[serde(default)]
     account: Option<String>,
+    /// The session to go on with, if any (P66).
+    #[serde(default)]
+    origin: Origin,
+    /// The agent declared the capability and confirmed it: it has the context
+    /// of `origin`.
+    #[serde(default)]
+    continued: bool,
+    /// The agent will read a summary unless it has that context.
+    #[serde(default)]
+    summarised: bool,
+    /// The user was told that the agent starts without that context.
+    #[serde(default)]
+    told: bool,
 }
+
+/// Where a process of the agent starts its conversation.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Origin {
+    #[default]
+    New,
+    /// The provider session of an earlier process of this thread.
+    Resume(String),
+    /// A provider session to copy into a new one.
+    Fork(String),
+}
+
+/// Told when an agent could not go on with its earlier session.
+pub const NOT_CONTINUED: &str = "The agent could not go on with its earlier session. \
+    It gets a summary of the conversation instead, so its context is not the same.";
 
 fn request(id: u64, method: &str, params: Value) -> String {
     json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params}).to_string()
@@ -361,6 +414,12 @@ impl Acp {
     /// The first line to send. `mode` is one of the modes of the agent, and no
     /// prompt is possible until the agent confirms it.
     pub fn start(cwd: &str, mode: &str) -> (Self, String) {
+        Self::start_from(cwd, mode, Origin::New)
+    }
+
+    /// Like `start`, but go on with `origin` when the agent declares and
+    /// confirms that it can. Otherwise it starts a new session.
+    pub fn start_from(cwd: &str, mode: &str, origin: Origin) -> (Self, String) {
         let mut acp = Self {
             cwd: cwd.into(),
             mode: mode.into(),
@@ -376,6 +435,10 @@ impl Acp {
             steers: BTreeMap::new(),
             asked: BTreeMap::new(),
             account: None,
+            origin,
+            continued: false,
+            summarised: false,
+            told: false,
         };
         // Neither files nor terminals are offered: the agent uses its own tools.
         // Forms are. Pages to open are not, because nobody can say that they did.
@@ -393,6 +456,17 @@ impl Acp {
     /// The modes to which the agent can change when the user accepts that.
     pub fn allow(&mut self, modes: Vec<String>) {
         self.allowed = modes;
+    }
+
+    /// The caller gives the agent a summary when it does not go on with its
+    /// session. Once it is ready, the turn says so.
+    pub fn summarise(&mut self) {
+        self.summarised = true;
+    }
+
+    /// Whether the agent has the context of the session it was asked to go on with.
+    pub fn continued(&self) -> bool {
+        self.continued
     }
 
     /// The mode that the agent confirmed.
@@ -608,6 +682,10 @@ impl Acp {
         }
         match (self.phase, error) {
             (Phase::SetMode, Some(_)) => return Err(Fault::Mode),
+            // The session is gone or cannot be copied: start a new one.
+            (Phase::Continue, Some(code)) if code != AUTH_REQUIRED => {
+                return self.new_session(step);
+            }
             (Phase::Prompt { .. }, Some(code)) => {
                 self.phase = Phase::Ready;
                 self.asked.clear();
@@ -627,31 +705,36 @@ impl Acp {
                     return Err(Fault::Old(tried));
                 }
                 self.steering = result["_meta"]["steering"]["supported"] == true;
-                self.phase = Phase::NewSession;
-                let params = json!({"cwd": self.cwd, "mcpServers": []});
-                step.send.push(self.ask("session/new", params));
+                let can = &result["agentCapabilities"]["sessionCapabilities"];
+                let (method, session) = match &self.origin {
+                    Origin::Resume(id) if can["resume"].is_object() => ("session/resume", id),
+                    Origin::Fork(id) if can["fork"].is_object() => ("session/fork", id),
+                    _ => return self.new_session(step),
+                };
+                self.phase = Phase::Continue;
+                let params = json!({"sessionId": session, "cwd": self.cwd, "mcpServers": []});
+                step.send.push(self.ask(method, params));
+            }
+            (Phase::Continue, None) => {
+                // A resumed session keeps its ID; a fork gets a new one.
+                let session = match (&self.origin, result["sessionId"].as_str()) {
+                    (Origin::Fork(_), Some(id)) => id.to_string(),
+                    (Origin::Resume(id), _) => id.clone(),
+                    _ => return Err(Fault::Message),
+                };
+                self.continued = true;
+                self.opened(&session, result, step)?;
             }
             (Phase::NewSession, None) => {
-                let session = text(result, "sessionId")?;
-                if session.is_empty() || session.len() > MAX_ITEM_NAME {
-                    return Err(Fault::Message);
-                }
-                self.session = session.into();
-                let modes = result["modes"]["availableModes"].as_array();
-                self.modes = modes
-                    .into_iter()
-                    .flatten()
-                    .filter_map(|m| m["id"].as_str().map(str::to_owned))
-                    .collect();
-                if !self.modes.contains(&self.mode) {
-                    return Err(Fault::Mode);
-                }
-                step.events
-                    .push(AgentEvent::ProviderSession(session.into()));
-                step.send.push(self.ask_mode());
+                let session = text(result, "sessionId")?.to_string();
+                self.opened(&session, result, step)?;
             }
             (Phase::SetMode, None) if message.get("result").is_some() => {
                 self.phase = Phase::Ready;
+                if self.summarised && !self.continued && !self.told {
+                    self.told = true;
+                    step.events.extend(notice(NOT_CONTINUED));
+                }
                 if let Some(next) = self.next_mode.take() {
                     step.send.extend(self.set_mode(&next)?);
                 }
@@ -676,6 +759,34 @@ impl Acp {
             }
             _ => return Err(Fault::Message),
         }
+        Ok(())
+    }
+
+    fn new_session(&mut self, step: &mut Step) -> Result<(), Fault> {
+        self.phase = Phase::NewSession;
+        let params = json!({"cwd": self.cwd, "mcpServers": []});
+        step.send.push(self.ask("session/new", params));
+        Ok(())
+    }
+
+    /// The answer that names the session and its modes.
+    fn opened(&mut self, session: &str, result: &Value, step: &mut Step) -> Result<(), Fault> {
+        if session.is_empty() || session.len() > MAX_ITEM_NAME {
+            return Err(Fault::Message);
+        }
+        self.session = session.into();
+        let modes = result["modes"]["availableModes"].as_array();
+        self.modes = modes
+            .into_iter()
+            .flatten()
+            .filter_map(|m| m["id"].as_str().map(str::to_owned))
+            .collect();
+        if !self.modes.contains(&self.mode) {
+            return Err(Fault::Mode);
+        }
+        step.events
+            .push(AgentEvent::ProviderSession(session.into()));
+        step.send.push(self.ask_mode());
         Ok(())
     }
 

@@ -716,6 +716,25 @@ fn examples() -> Vec<(Operation, Reply)> {
             },
         ),
         (
+            Operation::ThreadFork {
+                thread: uid(20),
+                request_id: uid(22),
+                turn: Some(uid(21)),
+                title: "Try another parser".into(),
+                worktree: false,
+            },
+            Reply::Thread {
+                thread: threads::ThreadInfo {
+                    thread: uid(22),
+                    forked_from: Some(threads::ThreadFork {
+                        thread: uid(20),
+                        turn: Some(uid(21)),
+                    }),
+                    ..thread("Try another parser", 0)
+                },
+            },
+        ),
+        (
             Operation::ThreadUsage { thread: uid(20) },
             Reply::ThreadUsage {
                 usage: threads::ThreadUsage {
@@ -807,6 +826,7 @@ fn thread(title: &str, last: u64) -> threads::ThreadInfo {
         requests: 0,
         role: Some("reviewer".into()),
         mode: Some(threads::PermissionMode::Ask),
+        forked_from: None,
     }
 }
 

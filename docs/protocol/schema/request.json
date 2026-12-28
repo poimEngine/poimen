@@ -1472,6 +1472,45 @@
         },
         {
           "additionalProperties": false,
+          "description": "A new thread `request_id` that goes on from `thread` up to `turn` (all of\nit without one). The agent copies its session when it can and the fork\nstarts at the end; otherwise it reads a summary. `thread` does not\nchange. `worktree` gives it a new Git worktree from `HEAD`.",
+          "properties": {
+            "method": {
+              "const": "thread_fork",
+              "type": "string"
+            },
+            "request_id": {
+              "format": "uuid",
+              "type": "string"
+            },
+            "thread": {
+              "format": "uuid",
+              "type": "string"
+            },
+            "title": {
+              "default": "",
+              "type": "string"
+            },
+            "turn": {
+              "format": "uuid",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "worktree": {
+              "default": false,
+              "type": "boolean"
+            }
+          },
+          "required": [
+            "method",
+            "thread",
+            "request_id"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
           "description": "What the agent of the thread may do, and why.",
           "properties": {
             "method": {

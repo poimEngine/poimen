@@ -16,6 +16,7 @@ use std::time::{Duration, Instant};
 const USAGE: &str = "usage: poimen thread create W [--cwd DIR] [--title TEXT] [--role ROLE] [--mode MODE] [--request-id UUIDv7]
   list [W] [--before THREAD] | show/close/usage THREAD | rename THREAD TITLE | delete THREAD --yes
   mode THREAD [deny|ask|edit|full] [--vendor V]
+  fork THREAD [--turn UID] [--title TEXT] [--worktree] [--request-id UUIDv7]
   send THREAD [--vendor V] [--request-id UUIDv7] [-- TEXT...]
   steer THREAD [--turn UID] [--request-id UUIDv7] [-- TEXT...] | stop THREAD [--turn UID]
   read THREAD [--after N] [--wait-ms N] | follow THREAD [--after N]
@@ -188,6 +189,7 @@ fn operation(runtime: &Path, command: &str, args: &[String]) -> Result<Operation
         "delete" => (&[], &["--yes"]),
         "send" => (&["--vendor", "--request-id"], &[]),
         "mode" => (&["--vendor"], &[]),
+        "fork" => (&["--turn", "--title", "--request-id"], &["--worktree"]),
         "steer" => (&["--turn", "--request-id"], &[]),
         "stop" => (&["--turn"], &[]),
         "read" => (&["--after", "--wait-ms"], &[]),
@@ -217,6 +219,13 @@ fn operation(runtime: &Path, command: &str, args: &[String]) -> Result<Operation
         ("list", workspace @ ([] | [_])) => Operation::ThreadList {
             workspace: workspace.first().map(|w| w.to_string()),
             before: args.parse("--before")?,
+        },
+        ("fork", [thread]) => Operation::ThreadFork {
+            thread: number(thread)?,
+            request_id: args.request()?,
+            turn: args.parse("--turn")?,
+            title: args.get("--title").unwrap_or_default().into(),
+            worktree: args.get("--worktree").is_some(),
         },
         ("rename", [thread, title]) => Operation::ThreadRename {
             thread: number(thread)?,
