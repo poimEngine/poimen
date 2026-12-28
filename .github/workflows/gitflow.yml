@@ -1,0 +1,58 @@
+name: Beta Gitflow
+on:
+  pull_request:
+    branches: [staging, main]
+    types: [opened, synchronize, reopened, edited, ready_for_review]
+permissions:
+  contents: read
+  statuses: read
+jobs:
+  promotion:
+    name: Beta branch policy
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Verify the proposed branch
+        env:
+          BASE: ${{ github.base_ref }}
+          SOURCE: ${{ github.head_ref }}
+          SOURCE_REPO: ${{ github.event.pull_request.head.repo.full_name }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ "$BASE" == staging ]]; then exit 0; fi
+          [[ "$BASE" == main && "$SOURCE_REPO" == "$GITHUB_REPOSITORY" ]]
+          case "$SOURCE" in
+            release/*)
+              git merge-base --is-ancestor "$HEAD_SHA" refs/remotes/origin/staging ||
+                { echo 'Merge the complete release candidate into staging first.'; exit 1; }
+              ;;
+            hotfix/*)
+              git merge-base --is-ancestor "$BASE_SHA" "$HEAD_SHA"
+              prior=$(git describe --tags --match 'v*-beta.*' --abbrev=0 "$BASE_SHA") ||
+                { echo 'A hotfix requires a released beta in main history.'; exit 1; }
+              git merge-base --is-ancestor "$prior" "$HEAD_SHA"
+              ;;
+            *) echo 'Open a reviewed release/* or hotfix/* PR from this repository.'; exit 1 ;;
+          esac
+
+      - name: Require installed evidence for this exact component revision
+        if: github.base_ref == 'main'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          EXPECTED_BOT: ${{ vars.BETA_STATUS_BOT }}
+        run: |
+          set -euo pipefail
+          test -n "$EXPECTED_BOT" || { echo 'Configure the distribution status publisher first.'; exit 1; }
+          gh api "repos/$GITHUB_REPOSITORY/commits/$HEAD_SHA/status" |
+            jq -e --arg bot "$EXPECTED_BOT" 'any(.statuses[];
+              .context == "Poimen / installed beta" and .state == "success" and
+              .creator.type == "Bot" and .creator.login == $bot and
+              (.target_url | test("^https://github.com/poimEngine/poimen-dist/actions/runs/[0-9]+$")))'
