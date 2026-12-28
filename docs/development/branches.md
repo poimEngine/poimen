@@ -1,9 +1,41 @@
-# Beta development branches
+# Branches and pull requests
 
-Open feature and fix pull requests against `staging`. An organization developer reviews the final changes. For a release, create a `release/*` branch at the exact reviewed staging commit and open a pull request to `main`. Make candidate fixes through staging first. Use a merge commit on promotion so that the tested commit remains reachable. Create a `hotfix/*` branch from the affected beta, bring in the current main tip, test the correction, then open a reviewed promotion and bring the fix back to staging.
+`main` is the production baseline. Start each topic from the current `origin/main`, even when GitHub opens the repository on `staging`. Target `staging` when opening the PR.
 
-The beta branch policy check verifies the source repository, branch and history. Native branch rules enforce approvals, invalidate stale reviews and protect history. A workflow by itself cannot prevent direct pushes. After the first staging run, a maintainer should verify the required checks on both branches and inspect the effective rules before promotion. For a recovery, revert the offending commit through the same review path and rerun checks. Keep published tags immutable.
+```sh
+git fetch origin
+git switch -c feature/session-search origin/main
+git push -u origin HEAD
+gh pr create --base staging --title '✨ Feature: Search saved sessions'
+```
 
-The product candidate is built in poimen-dist from exact core, Lowmem and app revisions. A component version or successful standalone build does not certify the combined product.
+Use a short English title that names the outcome. Choose one type and its icon. The label workflow maintains one type and one target label while preserving team labels.
 
-For a product component promotion, add a line reading `Product candidate: <full distribution SHA>` to the PR body. The latest trusted installed status on the component SHA must identify that same distribution revision. A successful run against another tuple cannot satisfy the promotion. Distribution promotions use their own head SHA.
+| Title prefix | Label | When to use it |
+| --- | --- | --- |
+| ✨ Feature: | `type: feature` | User-facing capability |
+| 🐛 Fix: | `type: fix` | Correct existing behavior |
+| 🧪 Test: | `type: test` | Tests or benchmark coverage |
+| ⚙️ CI: | `type: ci` | Build, verification or delivery |
+| 📚 Docs: | `type: docs` | Documentation or design decisions |
+| 🔧 Maintenance: | `type: maintenance` | Dependency updates or internal upkeep |
+| 🚀 Release: | `type: release` | Promote a tested staging revision |
+| 🚑 Hotfix: | `type: hotfix` | Urgent correction to a shipped beta |
+
+A topic can merge the latest `origin/staging` as a second parent to resolve an integration conflict. The branch check follows its first parents to the first production or staging integration commit. Git records ancestry, so two branches created at the same commit are indistinguishable. Use a merge commit for integration to preserve the commits tested. A developer reviews production promotions independently of the author and the most recent pusher.
+
+## Qualify a release
+
+1. Review the tests on the actual staging merge SHA. Each push runs the repository suite. A red staging run blocks promotion. Private dependency tests need the read-only policy credential and an environment restricted to protected staging. Publishing remains a separate action.
+2. Create `release/<version>` at the tested staging SHA. For an urgent correction use `hotfix/<name>` based on the released beta and include the current main tip. Merge the correction into staging, then create the hotfix promotion branch at the resulting green staging commit so the evidence identifies the exact revision.
+3. Open the PR against `main` with a matching title. List each feature and fix in English under the two headings below. Put `- None` in an empty section. Include maintenance or delivery improvements in the appropriate section. Link the relevant PRs and staging run so a reviewer can compare the summary with the actual delta against main.
+4. For core, Lowmem and desktop, add `Product candidate: <full distribution SHA>` on its own line. Distribution uses its promotion head. Qualify the exact component tuple with the installed product before approval.
+5. Merge the reviewed promotion, then synchronize the production history back into staging through a PR. Keep beta tags immutable. Roll back with a reviewed revert through the same flow.
+
+```markdown
+## Features
+- Search saved sessions by project (#123).
+
+## Fixes
+- Preserve terminal scroll position after reconnecting (#124).
+```
