@@ -53,6 +53,7 @@ fn info(thread: Uuid) -> ThreadInfo {
         role: None,
         mode: None,
         forked_from: None,
+        limit: None,
     }
 }
 fn press(chat: &mut Chat, keys: &str) {
@@ -73,10 +74,17 @@ fn control(chat: &mut Chat, c: char) -> After {
     chat.key(KeyEvent::new(KeyCode::Char(c), KeyModifiers::CONTROL))
 }
 fn screen(chat: &mut Chat) -> String {
-    let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
+    screen_at(chat, 80, 24)
+}
+fn screen_at(chat: &mut Chat, width: u16, height: u16) -> String {
+    let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
     let draw = |f: &mut ratatui::Frame<'_>| draw(f, chat, true, ratatui::style::Color::Blue);
     terminal.draw(draw).unwrap();
-    let cells = terminal.backend().buffer().content().chunks(80);
+    let cells = terminal
+        .backend()
+        .buffer()
+        .content()
+        .chunks(usize::from(width));
     let rows = cells.map(|row| row.iter().map(|c| c.symbol()).collect::<String>());
     rows.collect::<Vec<_>>().join("\n")
 }
@@ -114,6 +122,7 @@ fn news(chat: &mut Chat, turn: Uuid, changes: Vec<ThreadChange>, requests: Vec<T
         info: Box::new(info(thread)),
         requests,
         queue: None,
+        usage: None,
     });
 }
 fn permission(thread: Uuid, detail: &str) -> ThreadRequest {
@@ -367,6 +376,7 @@ fn a_new_conversation_asks_who_answers() {
         info: Box::new(empty),
         requests: vec![],
         queue: None,
+        usage: None,
     });
     press(&mut chat, "\r");
     let Order::Send { vendor, thread, .. } = orders.try_recv().unwrap() else {
@@ -459,6 +469,7 @@ fn what_waits_is_changed_and_only_the_message_that_was_asked_is_removed() {
                 messages,
                 next: None,
             }),
+            usage: None,
         });
     };
     wait(&mut chat, vec![], false);
@@ -662,4 +673,154 @@ fn the_mode_is_chosen_from_what_the_agent_has_and_says_what_it_covers() {
     assert!(screen(&mut chat).contains("no mode that is allowed here"));
     press(&mut chat, "\r\u{1b}");
     assert!(taken.try_recv().is_err());
+}
+
+#[test]
+fn usage_shows_each_provider_apart_and_says_what_is_unknown() {
+    use poimen_domain::thread::Usage;
+    use poimen_protocol::v2::threads::{ThreadUsage, TurnUsage, UsageTotal};
+    let (mut chat, _orders) = chat();
+    let thread = Uuid::now_v7();
+    chat.enter(thread, Mode::Read);
+    press(&mut chat, "U");
+    assert!(screen(&mut chat).contains("does not report usage yet"));
+    let claude = Usage {
+        account: Some("Anthropic API key".into()),
+        model: Some("claude-opus-5-6".into()),
+        input_tokens: Some(20),
+        total_tokens: Some(30),
+        session_cost: Some("0.00042".into()),
+        currency: Some("USD".into()),
+        ..Usage::default()
+    };
+    let turn = |vendor: &str, usage: Usage| TurnUsage {
+        turn: Uuid::now_v7(),
+        vendor: Some(vendor.into()),
+        usage,
+    };
+    let window = Usage {
+        context_used: Some(15),
+        context_size: Some(1_000_000),
+        ..claude.clone()
+    };
+    let usage = ThreadUsage {
+        thread,
+        turns: vec![turn("claude", window), turn("codex", Usage::default())],
+        omitted: 0,
+        totals: vec![
+            UsageTotal {
+                vendor: Some("claude".into()),
+                turns: 1,
+                usage: claude,
+            },
+            UsageTotal {
+                vendor: Some("codex".into()),
+                turns: 1,
+                usage: Usage::default(),
+            },
+        ],
+    };
+    chat.apply(Update::Events {
+        cut: false,
+        events: vec![],
+        info: Box::new(info(thread)),
+        requests: vec![],
+        queue: None,
+        usage: Some(Box::new(usage)),
+    });
+    let shown = screen(&mut chat);
+    assert!(
+        shown.contains("claude | account Anthropic API key | model claude-opus-5-6 | 1 turn"),
+        "{shown}"
+    );
+    assert!(shown.contains("in 20  out unknown  total 30"), "{shown}");
+    assert!(shown.contains("spend   0.00042 USD"), "{shown}");
+    assert!(shown.contains("context 15 of 1000000 tokens"), "{shown}");
+    assert!(
+        shown.contains("codex | account unknown | model unknown"),
+        "{shown}"
+    );
+    // Never a combined percentage.
+    assert!(!shown.contains('%'));
+    press(&mut chat, "\u{1b}");
+    assert!(!screen(&mut chat).contains("Usage, as the provider"));
+}
+
+#[test]
+fn usage_scrolls_without_moving_the_conversation() {
+    use poimen_domain::thread::Usage;
+    use poimen_protocol::v2::threads::{ThreadUsage, UsageTotal};
+    let (mut chat, _) = chat();
+    let thread = Uuid::now_v7();
+    chat.enter(thread, Mode::Read);
+    let totals = (1..=5)
+        .map(|i| UsageTotal {
+            vendor: Some("codex".into()),
+            turns: 1,
+            usage: Usage {
+                account: Some(format!("user-{i}")),
+                ..Default::default()
+            },
+        })
+        .collect();
+    chat.apply(Update::Events {
+        cut: false,
+        events: vec![],
+        info: Box::new(info(thread)),
+        requests: vec![],
+        queue: None,
+        usage: Some(Box::new(ThreadUsage {
+            thread,
+            turns: vec![],
+            omitted: 0,
+            totals,
+        })),
+    });
+    press(&mut chat, "g");
+    let spot = chat.talk.as_ref().unwrap().spot;
+    press(&mut chat, "U");
+    let first = screen(&mut chat);
+    assert!(first.contains("1-20/32") && first.contains("user-1"));
+    assert!(!first.contains("user-5"));
+    press(&mut chat, "j");
+    assert!(screen(&mut chat).contains("2-21/32"));
+    chat.key(KeyCode::Up.into());
+    assert!(screen(&mut chat).contains("1-20/32"));
+
+    let wheel = |kind| {
+        Event::Mouse(crossterm::event::MouseEvent {
+            kind,
+            column: 8,
+            row: 5,
+            modifiers: KeyModifiers::NONE,
+        })
+    };
+    chat.event(&wheel(MouseEventKind::ScrollDown));
+    assert!(screen(&mut chat).contains("4-23/32"));
+    chat.event(&wheel(MouseEventKind::ScrollUp));
+    assert!(screen(&mut chat).contains("1-20/32"));
+
+    chat.key(KeyCode::PageDown.into());
+    let last = screen(&mut chat);
+    assert!(last.contains("13-32/32") && last.contains("user-5"));
+    assert!(last.contains("Quota windows") && last.contains("Read "));
+    chat.key(KeyCode::PageUp.into());
+    assert!(screen(&mut chat).contains("1-20/32"));
+    press(&mut chat, "G");
+    assert!(screen(&mut chat).contains("user-5"));
+    // Resizing clamps the offset and long lines wrap instead of disappearing.
+    let tall = screen_at(&mut chat, 80, 40);
+    assert!(tall.contains("user-1") && tall.contains("user-5"));
+    chat.key(KeyCode::End.into());
+    assert!(screen_at(&mut chat, 40, 16).contains("user-5"));
+    chat.key(KeyCode::Home.into());
+    assert!(screen_at(&mut chat, 40, 16).contains("user-1"));
+
+    press(&mut chat, "Gq");
+    assert_eq!(chat.talk.as_ref().unwrap().spot, spot);
+    assert_eq!(chat.talk.as_ref().unwrap().mode, Mode::Read);
+    press(&mut chat, "U");
+    assert!(screen(&mut chat).contains("1-20/32"));
+    press(&mut chat, "U");
+    assert_eq!(chat.talk.as_ref().unwrap().mode, Mode::Read);
 }

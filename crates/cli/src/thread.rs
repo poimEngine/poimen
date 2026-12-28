@@ -17,6 +17,7 @@ const USAGE: &str = "usage: poimen thread create W [--cwd DIR] [--title TEXT] [-
   list [W] [--before THREAD] | show/close/usage THREAD | rename THREAD TITLE | delete THREAD --yes
   mode THREAD [deny|ask|edit|full] [--vendor V]
   fork THREAD [--turn UID] [--title TEXT] [--worktree] [--request-id UUIDv7]
+  continue THREAD [-- TEXT]   go on once when its usage limit ends
   send THREAD [--vendor V] [--request-id UUIDv7] [-- TEXT...]
   steer THREAD [--turn UID] [--request-id UUIDv7] [-- TEXT...] | stop THREAD [--turn UID]
   read THREAD [--after N] [--wait-ms N] | follow THREAD [--after N]
@@ -190,6 +191,7 @@ fn operation(runtime: &Path, command: &str, args: &[String]) -> Result<Operation
         "send" => (&["--vendor", "--request-id"], &[]),
         "mode" => (&["--vendor"], &[]),
         "fork" => (&["--turn", "--title", "--request-id"], &["--worktree"]),
+        "continue" => (&[], &[]),
         "steer" => (&["--turn", "--request-id"], &[]),
         "stop" => (&["--turn"], &[]),
         "read" => (&["--after", "--wait-ms"], &[]),
@@ -198,7 +200,7 @@ fn operation(runtime: &Path, command: &str, args: &[String]) -> Result<Operation
         _ => return Err(usage()),
     };
     let args = Args::new(args, known, switches)?;
-    if args.text.is_some() && !matches!(command, "send" | "steer") {
+    if args.text.is_some() && !matches!(command, "send" | "steer" | "continue") {
         return Err(usage());
     }
     let after = || Ok::<_, CliError>(args.parse("--after")?.unwrap_or(0));
@@ -219,6 +221,10 @@ fn operation(runtime: &Path, command: &str, args: &[String]) -> Result<Operation
         ("list", workspace @ ([] | [_])) => Operation::ThreadList {
             workspace: workspace.first().map(|w| w.to_string()),
             before: args.parse("--before")?,
+        },
+        ("continue", [thread]) => Operation::ThreadContinue {
+            thread: number(thread)?,
+            text: args.text.clone(),
         },
         ("fork", [thread]) => Operation::ThreadFork {
             thread: number(thread)?,

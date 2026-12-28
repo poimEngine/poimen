@@ -234,6 +234,12 @@ fn events(
                 _ => return Err(ControlError::InvalidReply),
             };
         }
+        // ponytail: read with every page; only after a turn ends if it ever costs something.
+        let usage = match client.call_until(Operation::ThreadUsage { thread }, soon()) {
+            Ok(Reply::ThreadUsage { usage }) => Some(Box::new(usage)),
+            // An older daemon does not know it: the chat goes on without it.
+            _ => None,
+        };
         let cut = place.is_none() && after > 0;
         after = page.events.last().map_or(after, |e| e.seq);
         *place = Some(after);
@@ -248,6 +254,7 @@ fn events(
             info: Box::new(info),
             requests,
             queue,
+            usage,
         };
         if !tell(news) {
             return Ok(());

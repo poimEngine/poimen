@@ -1,10 +1,13 @@
 """A model on this machine for both APIs. It does what the last message of the user says:
 `run WORDS` asks for that command, `write NAME` for a new file, `plan` writes a plan and
-shows it, and anything else gets a text. After its tools it says that it is done."""
+shows it, and anything else gets a text. After its tools it says that it is done.
+`limit` answers as an account over its usage limit, reset in an hour; `limit later` does
+that only after a first tool, in the middle of the turn."""
 import itertools
 import json
 import re
 import threading
+import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 
@@ -33,8 +36,10 @@ class Model(BaseHTTPRequestHandler):
     def log_message(self, *_):
         pass
 
-    def reply(self, body, kind="application/json", status=200):
+    def reply(self, body, kind="application/json", status=200, headers=()):
         self.send_response(status)
+        for name, value in headers:
+            self.send_header(name, value)
         self.send_header("content-type", kind)
         self.send_header("content-length", str(len(body)))
         self.end_headers()
@@ -57,6 +62,11 @@ class Model(BaseHTTPRequestHandler):
             return self.reply(b"{}")
         what, used = order(body["messages"] if claude else body["input"])
         self.server.seen.append({"path": path, "order": what, "used": used, "tools": names, "body": json.dumps(body)})
+        # Before anything else: the account cannot use the model at all.
+        if names and (what == "limit" or (what == "limit later" and used)):
+            return self.limited(claude)
+        if what == "limit later":
+            what, used = "run echo before the limit", 0
         # Without tools it only writes a title or a summary.
         if not names:
             what = ""
@@ -68,7 +78,31 @@ class Model(BaseHTTPRequestHandler):
         make = claude_events if claude else codex_events
         events = make(body.get("model"), what, names)
         out = "".join(f"event: {e['type']}\ndata: {json.dumps(e)}\n\n" for e in events)
-        self.reply(out.encode(), "text/event-stream")
+        # Before its limit, an account near it hears so with every answer.
+        warn = []
+        if claude and self.server.seen[-1]["order"] == "limit later":
+            warn = [("anthropic-ratelimit-unified-status", "allowed_warning"),
+                    ("anthropic-ratelimit-unified-reset", str(int(time.time()) + 3600)),
+                    ("anthropic-ratelimit-unified-representative-claim", "five_hour")]
+        self.reply(out.encode(), "text/event-stream", headers=warn)
+
+
+    def limited(self, claude):
+        """What each API answers to an account over its usage limit."""
+        reset = int(time.time()) + 3600
+        if claude:
+            body = {"type": "error", "error": {"type": "rate_limit_error", "message": "Usage limit reached."}}
+            headers = [
+                ("anthropic-ratelimit-unified-status", "rejected"),
+                ("anthropic-ratelimit-unified-reset", str(reset)),
+                ("anthropic-ratelimit-unified-representative-claim", "five_hour"),
+                ("x-should-retry", "false"),
+            ]
+        else:
+            body = {"error": {"type": "usage_limit_reached", "message": "You've hit your usage limit.",
+                              "plan_type": "plus", "resets_at": reset, "resets_in_seconds": 3600}}
+            headers = [("x-codex-primary-used-percent", "100"), ("x-codex-primary-reset-at", str(reset))]
+        self.reply(json.dumps(body).encode(), status=429, headers=headers)
 
 
 def claude_events(model, what, _):
