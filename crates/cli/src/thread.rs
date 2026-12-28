@@ -18,7 +18,7 @@ const USAGE: &str = "usage: poimen thread create W [--cwd DIR] [--title TEXT] [-
   mode THREAD [deny|ask|edit|full] [--vendor V]
   fork THREAD [--turn UID] [--title TEXT] [--worktree] [--request-id UUIDv7]
   continue THREAD [-- TEXT]   go on once when its usage limit ends
-  send THREAD [--vendor V] [--request-id UUIDv7] [-- TEXT...]
+  send THREAD [--vendor V] [--request-id UUIDv7] [--attach FILE]... [-- TEXT...]
   steer THREAD [--turn UID] [--request-id UUIDv7] [-- TEXT...] | stop THREAD [--turn UID]
   read THREAD [--after N] [--wait-ms N] | follow THREAD [--after N]
   queue list THREAD [--after N] | queue remove THREAD MESSAGE
@@ -45,7 +45,7 @@ fn number<T: std::str::FromStr>(text: &str) -> Result<T, CliError> {
     text.parse().map_err(|_| usage())
 }
 
-/// The options of one command, each at most once, and what is not an option.
+/// Options and positional arguments. Only --attach can be repeated.
 struct Args<'a> {
     options: Vec<(&'a str, &'a str)>,
     rest: Vec<&'a str>,
@@ -68,7 +68,7 @@ impl<'a> Args<'a> {
                     continue;
                 }
             };
-            if options.iter().any(|(name, _)| *name == arg) {
+            if arg != "--attach" && options.iter().any(|(name, _)| *name == arg) {
                 return Err(usage());
             }
             options.push((arg, value));
@@ -179,6 +179,41 @@ pub(crate) fn run(runtime: &Path, args: &[String]) -> Result<(), CliError> {
     print(to_value(call(runtime, operation)?).map_err(failed)?)
 }
 
+fn upload(runtime: &Path, message: Uuid, paths: Vec<&str>) -> Result<Vec<Uuid>, CliError> {
+    if paths.len() > MAX_ATTACHMENTS {
+        return Err(usage());
+    }
+    let deadline = Instant::now() + RECONNECT;
+    let mut client = ControlClient::connect_until(&poimen_daemon::socket_path(runtime), deadline)
+        .map_err(control_error)?;
+    if !client.supports("thread_send_attached") {
+        return Err(control_error(ControlError::MissingCapability(
+            "thread_send_attached",
+        )));
+    }
+    let mut ids = Vec::new();
+    for (index, path) in paths.into_iter().enumerate() {
+        if !Path::new(path).is_file() {
+            return Err(failed("attachment must be a regular file"));
+        }
+        let mut bytes = Vec::new();
+        std::fs::File::open(path)
+            .map_err(failed)?
+            .take(MAX_ATTACHMENT_BYTES as u64 + 1)
+            .read_to_end(&mut bytes)
+            .map_err(failed)?;
+        if bytes.is_empty() || bytes.len() > MAX_ATTACHMENT_BYTES {
+            return Err(failed("attachment must be between 1 byte and 512 KiB"));
+        }
+        ids.push(
+            client
+                .upload_attachment_until(message, index as u32, &bytes, deadline)
+                .map_err(control_error)?,
+        );
+    }
+    Ok(ids)
+}
+
 fn operation(runtime: &Path, command: &str, args: &[String]) -> Result<Operation, CliError> {
     let (known, switches): (&[&str], &[&str]) = match command {
         "create" => (
@@ -188,7 +223,7 @@ fn operation(runtime: &Path, command: &str, args: &[String]) -> Result<Operation
         "list" => (&["--before"], &[]),
         "show" | "close" | "rename" | "usage" => (&[], &[]),
         "delete" => (&[], &["--yes"]),
-        "send" => (&["--vendor", "--request-id"], &[]),
+        "send" => (&["--vendor", "--request-id", "--attach"], &[]),
         "mode" => (&["--vendor"], &[]),
         "fork" => (&["--turn", "--title", "--request-id"], &["--worktree"]),
         "continue" => (&[], &[]),
@@ -269,6 +304,23 @@ fn operation(runtime: &Path, command: &str, args: &[String]) -> Result<Operation
                     after: after()?,
                     wait_ms: wait_ms()?,
                 },
+                "send" if args.get("--attach").is_some() => {
+                    let request_id = args.request()?;
+                    let text = args.text()?;
+                    let paths = args
+                        .options
+                        .iter()
+                        .filter(|(k, _)| *k == "--attach")
+                        .map(|(_, v)| *v);
+                    let attachments = upload(runtime, request_id, paths.collect())?;
+                    Operation::ThreadSendAttached {
+                        thread,
+                        request_id,
+                        vendor: args.get("--vendor").map(str::to_owned),
+                        text,
+                        attachments,
+                    }
+                }
                 "send" => Operation::ThreadSend {
                     thread,
                     request_id: args.request()?,

@@ -239,6 +239,17 @@ def turn():
         say(f"{text} in {mode}. ")
         wait_for(text)
         return "end_turn"
+    elif scenario == "attachments":
+        blocks = prompt["params"]["prompt"]
+        if blocks[0]["text"] == "hold":
+            say("holding")
+            wait_for("release")
+        else:
+            assert [b["type"] for b in blocks] == ["text", "resource", "image"]
+            assert blocks[1]["resource"]["text"] == "x" * 32769
+            assert blocks[2]["mimeType"] == "image/gif"
+            say("received both")
+        return "end_turn"
     elif scenario == "steps":
         # Goes on when the test creates a file with the name of the message,
         # without the summary that a new process can get in front of it.
@@ -298,6 +309,8 @@ while True:
         name = "@agentclientprotocol/codex-acp" if scenario == "old" else "fake"
         info = {"name": name, "version": "2.17.0"}
         capabilities = {}
+        if scenario == "attachments":
+            capabilities = {"promptCapabilities": {"image": True, "embeddedContext": True}}
         if scenario == "resumable":
             capabilities = {"sessionCapabilities": {"resume": {}, "fork": {}}}
         result = {"protocolVersion": version, "agentInfo": info, "agentCapabilities": capabilities, **meta}
