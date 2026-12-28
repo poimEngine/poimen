@@ -13,8 +13,8 @@ use poimen_domain::{
     topology::{MachineId, WorkspaceId},
 };
 use poimen_protocol::v2::threads::{
-    PermissionMode, QueuedMessage, RequestAnswer, RequestDecision, SentMessage, ThreadQueue,
-    ThreadRequest, ThreadRequests, ThreadUsage, TurnUsage, UsageTotal,
+    PermissionMode, QueuedMessage, RequestAnswer, RequestDecision, SentMessage, ThreadLimit,
+    ThreadQueue, ThreadRequest, ThreadRequests, ThreadUsage, TurnUsage, UsageTotal,
 };
 use poimen_protocol::{MAX_FRAME_LEN, v2::ENVELOPE_BUDGET};
 use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
@@ -90,6 +90,12 @@ pub(crate) const SCHEMA: &str = "
     CREATE UNIQUE INDEX IF NOT EXISTS thread_request_item
         ON thread_requests(thread_uid,turn_uid,item);
     CREATE UNIQUE INDEX IF NOT EXISTS thread_message_place ON thread_messages(thread_uid,place);
+    CREATE TABLE IF NOT EXISTS thread_limits (
+        thread_uid TEXT PRIMARY KEY REFERENCES threads(uid) ON DELETE CASCADE,
+        turn_uid TEXT NOT NULL, resets_at_ms INTEGER, seen_at_ms INTEGER NOT NULL,
+        message TEXT,
+        state TEXT NOT NULL CHECK(state IN ('waiting','scheduled','done','cancelled'))
+    ) STRICT;
     CREATE TABLE IF NOT EXISTS thread_forks (
         thread_uid TEXT PRIMARY KEY REFERENCES threads(uid) ON DELETE CASCADE,
         source_thread TEXT NOT NULL, source_turn TEXT, provider_session TEXT
@@ -202,6 +208,8 @@ pub struct ThreadRecord {
     pub role: Option<String>,
     pub mode: Option<PermissionMode>,
     pub origin: Option<ThreadOrigin>,
+    /// Its last usage limit, while it waits or is scheduled (P69).
+    pub limit: Option<ThreadLimit>,
 }
 
 /// Where a forked thread comes from (P66).
@@ -528,6 +536,23 @@ fn apply(
                 touch(tx, owner, thread)?;
             }
             AgentEvent::Usage(usage) => record_usage(tx, thread, turn()?, &usage)?,
+            AgentEvent::Limit { resets_at_ms } => {
+                // The same turn told again keeps what was decided for it.
+                tx.execute(
+                    "INSERT INTO thread_limits VALUES(?1,?2,?3,?4,NULL,'waiting')
+                     ON CONFLICT(thread_uid) DO UPDATE SET
+                         resets_at_ms=excluded.resets_at_ms, seen_at_ms=excluded.seen_at_ms,
+                         state=CASE WHEN turn_uid=excluded.turn_uid THEN state ELSE 'waiting' END,
+                         message=CASE WHEN turn_uid=excluded.turn_uid THEN message ELSE NULL END,
+                         turn_uid=excluded.turn_uid",
+                    params![
+                        thread.to_string(),
+                        turn()?.to_string(),
+                        resets_at_ms,
+                        now_ms() as i64
+                    ],
+                )?;
+            }
             AgentEvent::EndTurn(ending) => end_turn(tx, owner, thread, turn()?, ending)?,
         }
     }
@@ -980,14 +1005,17 @@ impl Store {
                             .get::<_, Option<String>>(11)?
                             .map(|m| PermissionMode::parse(&m).unwrap_or(PermissionMode::Deny)),
                         origin: None,
+                        limit: None,
                     })
                 },
             )
             .optional()?
             .ok_or(ThreadError::Missing)
             .and_then(|record| {
+                let limit = self.thread_limit(uid)?;
                 Ok(ThreadRecord {
                     origin: self.thread_origin(uid)?,
+                    limit: limit.filter(|l| matches!(&*l.state, "waiting" | "scheduled")),
                     ..record
                 })
             })
@@ -1974,6 +2002,95 @@ impl Store {
              Here is what was said, the most recent part if it was long:\n{}\n[End of the earlier conversation]",
             said[start..].trim()
         )))
+    }
+
+    /// The last usage limit of a thread (P69).
+    pub fn thread_limit(&self, thread: Uuid) -> Result<Option<ThreadLimit>> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT turn_uid,resets_at_ms,seen_at_ms,state,message FROM thread_limits
+                 WHERE thread_uid=?1",
+                [thread.to_string()],
+                |r| {
+                    Ok(ThreadLimit {
+                        turn: r.get::<_, String>(0)?.parse().unwrap_or_default(),
+                        resets_at_ms: r.get(1)?,
+                        seen_at_ms: r.get(2)?,
+                        state: r.get(3)?,
+                        message: r.get(4)?,
+                    })
+                },
+            )
+            .optional()?)
+    }
+
+    /// The operator allows one continuation with `message` once the limit ends.
+    /// Only a limit with a time that has not come yet, and that waits.
+    pub fn schedule_after_limit(
+        &mut self,
+        thread: Uuid,
+        message: &str,
+        now_ms: i64,
+    ) -> Result<ThreadLimit> {
+        let limit = self.thread_limit(thread)?.ok_or(ThreadError::Missing)?;
+        match (&*limit.state, limit.resets_at_ms) {
+            ("scheduled", _) if limit.message.as_deref() == Some(message) => return Ok(limit),
+            ("waiting", Some(at)) if at > now_ms => {}
+            ("waiting", _) => return Err(ThreadError::Invalid),
+            _ => return Err(ThreadError::Conflict),
+        }
+        self.conn.execute(
+            "UPDATE thread_limits SET state='scheduled', message=?2 WHERE thread_uid=?1 AND state='waiting'",
+            params![thread.to_string(), message],
+        )?;
+        self.thread_limit(thread)?.ok_or(ThreadError::Missing)
+    }
+
+    /// Scheduled continuations whose limit has ended.
+    pub fn due_continuations(&self, now_ms: i64) -> Result<Vec<(Uuid, ThreadLimit)>> {
+        let mut query = self.conn.prepare_cached(
+            "SELECT thread_uid FROM thread_limits WHERE state='scheduled' AND resets_at_ms<=?1",
+        )?;
+        let threads: Vec<String> = query
+            .query_map([now_ms], |r| r.get(0))?
+            .collect::<rusqlite::Result<_>>()?;
+        let mut out = vec![];
+        for thread in threads {
+            let uid: Uuid = thread.parse().map_err(|_| ThreadError::Invalid)?;
+            if let Some(limit) = self.thread_limit(uid)? {
+                out.push((uid, limit));
+            }
+        }
+        Ok(out)
+    }
+
+    /// The earliest time a scheduled continuation is due.
+    pub fn next_continuation_ms(&self) -> Result<Option<i64>> {
+        Ok(self.conn.query_row(
+            "SELECT min(resets_at_ms) FROM thread_limits WHERE state='scheduled'",
+            [],
+            |r| r.get(0),
+        )?)
+    }
+
+    /// Mark it sent. `false` if it was not scheduled any more.
+    pub fn continued_after_limit(&mut self, thread: Uuid, turn: Uuid) -> Result<bool> {
+        Ok(self.conn.execute(
+            "UPDATE thread_limits SET state='done'
+             WHERE thread_uid=?1 AND turn_uid=?2 AND state='scheduled'",
+            params![thread.to_string(), turn.to_string()],
+        )? == 1)
+    }
+
+    /// The user did something else with the thread: nothing goes on by itself.
+    pub fn cancel_continuation(&mut self, thread: Uuid) -> Result<()> {
+        self.conn.execute(
+            "UPDATE thread_limits SET state='cancelled'
+             WHERE thread_uid=?1 AND state IN ('waiting','scheduled')",
+            [thread.to_string()],
+        )?;
+        Ok(())
     }
 
     /// Usage of every turn of a thread (P68).
