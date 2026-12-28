@@ -1713,7 +1713,7 @@
   "thread_answer": {
     "invalid_request": {
       "deadline_ms": 800000,
-      "id": 57,
+      "id": 58,
       "operation": {
         "answer": {
           "id": "allow",
@@ -1727,7 +1727,7 @@
       }
     },
     "rejection": {
-      "id": 57,
+      "id": 58,
       "result": {
         "code": "invalid_request",
         "message": "invalid_request",
@@ -1736,7 +1736,7 @@
     },
     "request": {
       "deadline_ms": 800000,
-      "id": 57,
+      "id": 58,
       "operation": {
         "answer": {
           "id": "allow",
@@ -1749,7 +1749,7 @@
       }
     },
     "response": {
-      "id": 57,
+      "id": 58,
       "result": {
         "request": {
           "ask": {
@@ -1792,7 +1792,7 @@
   "thread_close": {
     "invalid_request": {
       "deadline_ms": 800000,
-      "id": 58,
+      "id": 59,
       "operation": {
         "method": "thread_close",
         "principal": "untrusted",
@@ -1800,7 +1800,7 @@
       }
     },
     "rejection": {
-      "id": 58,
+      "id": 59,
       "result": {
         "code": "invalid_request",
         "message": "invalid_request",
@@ -1809,14 +1809,14 @@
     },
     "request": {
       "deadline_ms": 800000,
-      "id": 58,
+      "id": 59,
       "operation": {
         "method": "thread_close",
         "thread": "01990402-0000-7000-8000-000000000014"
       }
     },
     "response": {
-      "id": 58,
+      "id": 59,
       "result": {
         "thread": {
           "agent": true,
@@ -1834,6 +1834,67 @@
           "steering": true,
           "thread": "01990402-0000-7000-8000-000000000014",
           "title": "Parser",
+          "vendor": "claude-acp",
+          "workspace": "w1"
+        },
+        "type": "thread"
+      }
+    }
+  },
+  "thread_continue": {
+    "invalid_request": {
+      "deadline_ms": 800000,
+      "id": 55,
+      "operation": {
+        "method": "thread_continue",
+        "principal": "untrusted",
+        "text": "The limit has ended. Go on.",
+        "thread": "01990402-0000-7000-8000-000000000014"
+      }
+    },
+    "rejection": {
+      "id": 55,
+      "result": {
+        "code": "invalid_request",
+        "message": "invalid_request",
+        "type": "error"
+      }
+    },
+    "request": {
+      "deadline_ms": 800000,
+      "id": 55,
+      "operation": {
+        "method": "thread_continue",
+        "text": "The limit has ended. Go on.",
+        "thread": "01990402-0000-7000-8000-000000000014"
+      }
+    },
+    "response": {
+      "id": 55,
+      "result": {
+        "thread": {
+          "agent": true,
+          "bytes": 700,
+          "created_at_ms": 1800000000000,
+          "cwd": "L3dvcmsvcHJvamVjdA==",
+          "last": 4,
+          "limit": {
+            "message": "The limit has ended. Go on.",
+            "resets_at_ms": 1798452767000,
+            "seen_at_ms": 1798449167000,
+            "state": "scheduled",
+            "turn": "01990402-0000-7000-8000-000000000015"
+          },
+          "mode": "ask",
+          "paused": false,
+          "phase": "idle",
+          "queued": 0,
+          "reason": "created",
+          "requests": 0,
+          "role": "reviewer",
+          "steering": true,
+          "thread": "01990402-0000-7000-8000-000000000014",
+          "title": "Fix the parser",
           "vendor": "claude-acp",
           "workspace": "w1"
         },
@@ -2557,7 +2618,7 @@
   "thread_requests": {
     "invalid_request": {
       "deadline_ms": 800000,
-      "id": 56,
+      "id": 57,
       "operation": {
         "after": 0,
         "method": "thread_requests",
@@ -2567,7 +2628,7 @@
       }
     },
     "rejection": {
-      "id": 56,
+      "id": 57,
       "result": {
         "code": "invalid_request",
         "message": "invalid_request",
@@ -2576,7 +2637,7 @@
     },
     "request": {
       "deadline_ms": 800000,
-      "id": 56,
+      "id": 57,
       "operation": {
         "after": 0,
         "method": "thread_requests",
@@ -2585,7 +2646,7 @@
       }
     },
     "response": {
-      "id": 56,
+      "id": 57,
       "result": {
         "page": {
           "requests": [
@@ -2799,7 +2860,7 @@
   "thread_usage": {
     "invalid_request": {
       "deadline_ms": 800000,
-      "id": 55,
+      "id": 56,
       "operation": {
         "method": "thread_usage",
         "principal": "untrusted",
@@ -2807,7 +2868,7 @@
       }
     },
     "rejection": {
-      "id": 55,
+      "id": 56,
       "result": {
         "code": "invalid_request",
         "message": "invalid_request",
@@ -2816,14 +2877,14 @@
     },
     "request": {
       "deadline_ms": 800000,
-      "id": 55,
+      "id": 56,
       "operation": {
         "method": "thread_usage",
         "thread": "01990402-0000-7000-8000-000000000014"
       }
     },
     "response": {
-      "id": 55,
+      "id": 56,
       "result": {
         "type": "thread_usage",
         "usage": {

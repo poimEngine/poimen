@@ -1170,6 +1170,9 @@ impl Session<'_> {
             }
             Operation::ThreadGet { thread } => self.thread_get(thread),
             Operation::ThreadUsage { thread } => self.thread_usage(thread),
+            Operation::ThreadContinue { thread, text } => {
+                self.thread_continue(thread, text.as_deref())
+            }
             Operation::ThreadFork {
                 thread,
                 request_id,

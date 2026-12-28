@@ -86,12 +86,13 @@ En `poimen tui`, pulsa `Ctrl+\` y luego `C`, o escribe `:chat w1`. La lista mues
 | Dónde | Teclas |
 | --- | --- |
 | Lista | `j`/`k` mover, `Enter` abrir, `n` nueva, `Esc` cerrar |
-| Leer | `i` escribir, `a` ver lo que pide el agente, `Q` ver la cola, `M` ver y cambiar el modo, `j`/`k`, `PgUp`/`PgDn`, `g`/`G` mover, `Enter` desplegar una herramienta o su resultado, `Esc` volver a la lista |
+| Leer | `i` escribir, `a` ver lo que pide el agente, `Q` ver la cola, `M` ver y cambiar el modo, `U` ver el consumo, `j`/`k`, `PgUp`/`PgDn`, `g`/`G` mover, `Enter` desplegar una herramienta o su resultado, `Esc` volver a la lista |
 | Escribir | `Enter` enviar, `Alt+Enter` o `Ctrl+J` nueva línea, `Ctrl+U` borrar, `Ctrl+T` corregir el turno en curso, `Esc` leer |
 | Permiso | `1`-`9` o `Tab` elegir, `x` rechazar, `Enter` confirmar, `j`/`k` leer, `Esc` decidir luego |
 | Pregunta | `Tab` o flechas mover, `Espacio` marcar, `Enter` seguir o enviar, `PgUp`/`PgDn` leer, `Esc` dejarla a medias |
 | Cola | `e` cambiar un mensaje, `d` y `y` quitarlo, `r` reanudar, `Esc` volver |
 | Modo | `j`/`k` mover, `Enter` usarlo desde el siguiente turno, `Esc` volver |
+| Consumo | `j`/`k`, flechas o rueda para desplazarse, `PgUp`/`PgDn` para cambiar de página, `g`/`G` o `Inicio`/`Fin` para ir al principio o al final, `Esc`, `q` o `U` para volver |
 | Siempre | `Ctrl+C` detener el turno, `Ctrl+\` salir a la navegación |
 
 - Un permiso muestra el comando o los cambios completos. Ninguna opción viene elegida, y las teclas que escribes en un mensaje nunca responden.
@@ -102,6 +103,7 @@ En `poimen tui`, pulsa `Ctrl+\` y luego `C`, o escribe `:chat w1`. La lista mues
 - Lo que envías durante un turno espera en la cola. Tras detener un turno, la cola queda en pausa hasta que la reanudes.
 - La cabecera muestra el modo. Si el turno en curso usa otro, dice los dos: `ask next, now plan`.
 - `Ctrl+T` solo aparece si el agente admite correcciones.
+- `U` muestra el consumo por proveedor, cuenta y modelo, con las mismas reglas que `poimen thread usage`: tokens, gasto con su moneda y contexto del último turno, sin porcentajes combinados. Lo que el proveedor no informa aparece como `unknown`, y la vista dice hace cuántos segundos se leyó. Cuando el informe ocupa varias pantallas, la cabecera indica las líneas visibles y el total. Al volver al chat conservas la posición de lectura. Las ventanas de cuota y sus reinicios todavía no se leen.
 
 ## Enviar y seguir desde comandos
 
@@ -144,6 +146,16 @@ Lee `ask.detail` antes de aceptar: contiene el comando o los cambios. El valor d
 
 Un mensaje enviado durante un turno queda en cola. `stop` y `steer` actúan sobre el último turno; `--turn UID` nombra uno concreto.
 
+## Límites de uso
+
+Cuando la cuenta del agente llega a su límite, el turno falla con «The account of the agent reached its usage limit.» y `poimen thread show` muestra `limit` con su estado.
+
+- **Codex** dice cuándo termina el límite (`quota/status_update` con `resetsAt`). Con `poimen thread continue HILO [-- TEXTO]` autorizas que el hilo siga una sola vez a esa hora con ese mensaje. Sin texto se envía «The usage limit has ended. Go on with the task where you stopped.».
+- **Claude**, con una clave de API, solo dice que hubo un límite, no cuándo termina. Entonces `continue` responde `reset_unknown` y tienes que enviar tú el mensaje cuando quieras. Si el agente informa de la hora (`_claude/rateLimit` con `status: rejected`), se usa. Eso pasa con cuentas de suscripción y no está verificado.
+- Nada sigue solo sin tu autorización. Al continuar no se responden permisos ni preguntas y no cambia ni la cuenta ni el proveedor.
+- Enviar otro mensaje, interrumpir o cerrar el hilo anula la continuación, y borrarlo también.
+- Un reinicio del daemon, un cambio de reloj o un segundo aviso del mismo límite no producen dos continuaciones.
+
 ## Reanudar y bifurcar
 
 - **Reanudar:** si el agente de un hilo se cerró, el siguiente mensaje abre otro proceso que continúa la sesión del proveedor, siempre que el agente declare `resume` y lo confirme. Claude (`claude-agent-acp`) y Codex (`codex-acp`) lo declaran. Un hilo que tiene un agente abierto no se puede continuar en otro proceso.
@@ -157,7 +169,7 @@ Un mensaje enviado durante un turno queda en cola. `stop` y `steer` actúan sobr
 `poimen thread usage THREAD` devuelve en JSON lo que el proveedor informó de cada turno: tokens de entrada, salida, caché y razonamiento, el contexto usado sobre el total y el coste acumulado de la sesión, con el modelo y la cuenta cuando el agente los nombra.
 
 - Un dato que falta en el JSON es **desconocido**, no cero. Codex, por ejemplo, no informa del modelo ni del coste.
-- `totals` agrupa los turnos por vendor, cuenta y modelo, sin mezclarlos. Un total de tokens desaparece si algún turno del grupo no lo informó. El contexto no se suma nunca. El coste suma el último valor de cada sesión del proveedor, y desaparece si hay más de una moneda.
+- `totals` agrupa los turnos por vendor, cuenta y modelo, sin mezclarlos. Un total de tokens desaparece si algún turno del grupo no lo informó. El contexto no se suma nunca. El coste suma el último importe acumulado de cada sesión del proveedor. Al reanudar la misma sesión en otro proceso, solo cuenta el último importe. Si el proveedor no identifica la sesión, se conserva un importe por proceso. El total se omite si hay más de una moneda.
 - Poimen no estima nada ni lee archivos o historiales del proveedor: solo guarda lo que el agente manda en la conversación. Repetir o recuperar un evento no suma dos veces.
 - Se muestran los últimos 100 turnos; `omitted` cuenta los anteriores, que sí entran en los totales. Los datos se borran con el hilo.
 

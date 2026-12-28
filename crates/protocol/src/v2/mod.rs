@@ -78,6 +78,7 @@ pub const CAPABILITIES: &[&str] = &[
     "thread_set_mode",
     "thread_usage",
     "thread_fork",
+    "thread_continue",
     "artifact_manifest",
     "artifact_chunk",
 ];
@@ -405,6 +406,14 @@ pub enum Operation {
         #[serde(default)]
         worktree: bool,
     },
+    /// Allow the thread to go on once, with `text`, when its usage limit ends
+    /// (P69). Only a limit whose end the provider said, and that has not come.
+    /// Sending, interrupting or closing the thread cancels it.
+    ThreadContinue {
+        thread: Uuid,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        text: Option<String>,
+    },
     /// What the agent of the thread may do, and why.
     ThreadAccess {
         thread: Uuid,
@@ -592,6 +601,7 @@ impl Operation {
             Self::ThreadAnswer { .. } => "thread_answer",
             Self::ThreadUsage { .. } => "thread_usage",
             Self::ThreadFork { .. } => "thread_fork",
+            Self::ThreadContinue { .. } => "thread_continue",
             Self::ThreadAccess { .. } => "thread_access",
             Self::ThreadSetMode { .. } => "thread_set_mode",
         }
