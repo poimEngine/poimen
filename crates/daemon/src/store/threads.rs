@@ -7,13 +7,14 @@ use poimen_domain::{
     session::SessionId,
     thread::{
         AgentEvent, Ask, ChoiceKind, Ending, ItemKind, MAX_EVENT_TEXT, MAX_ITEM_NAME,
-        MAX_THREAD_TITLE, STEER_ITEM, THREAD_MARK, ThreadChange, ThreadEvent, chunks, clip, fills,
+        MAX_THREAD_TITLE, STEER_ITEM, THREAD_MARK, ThreadChange, ThreadEvent, Usage, chunks, clip,
+        fills,
     },
     topology::{MachineId, WorkspaceId},
 };
 use poimen_protocol::v2::threads::{
     PermissionMode, QueuedMessage, RequestAnswer, RequestDecision, SentMessage, ThreadQueue,
-    ThreadRequest, ThreadRequests,
+    ThreadRequest, ThreadRequests, ThreadUsage, TurnUsage, UsageTotal,
 };
 use poimen_protocol::{MAX_FRAME_LEN, v2::ENVELOPE_BUDGET};
 use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
@@ -89,6 +90,11 @@ pub(crate) const SCHEMA: &str = "
     CREATE UNIQUE INDEX IF NOT EXISTS thread_request_item
         ON thread_requests(thread_uid,turn_uid,item);
     CREATE UNIQUE INDEX IF NOT EXISTS thread_message_place ON thread_messages(thread_uid,place);
+    CREATE TABLE IF NOT EXISTS thread_usage (
+        thread_uid TEXT NOT NULL REFERENCES threads(uid) ON DELETE CASCADE,
+        turn_uid TEXT NOT NULL, attempt_uid TEXT, vendor TEXT, usage TEXT NOT NULL,
+        PRIMARY KEY(thread_uid,turn_uid)
+    ) STRICT;
 ";
 /// What a row costs besides its text, so that many tiny events also count.
 const EVENT_COST: i64 = 160;
@@ -492,10 +498,111 @@ fn apply(
                 )?;
                 touch(tx, owner, thread)?;
             }
+            AgentEvent::Usage(usage) => record_usage(tx, thread, turn()?, &usage)?,
             AgentEvent::EndTurn(ending) => end_turn(tx, owner, thread, turn()?, ending)?,
         }
     }
     Ok(())
+}
+
+/// One row per turn. A field the provider reports again replaces the old one,
+/// so a repeated or recovered event never counts twice.
+fn record_usage(tx: &Transaction<'_>, thread: Uuid, turn: Uuid, usage: &Usage) -> Result<()> {
+    let key = params![thread.to_string(), turn.to_string()];
+    let old: Option<String> = tx
+        .query_row(
+            "SELECT usage FROM thread_usage WHERE thread_uid=?1 AND turn_uid=?2",
+            key,
+            |r| r.get(0),
+        )
+        .optional()?;
+    let mut merged = match old {
+        Some(text) => serde_json::from_str(&text)?,
+        None => serde_json::Map::new(),
+    };
+    // Absent fields are not serialized, so only what it reports now replaces.
+    if let serde_json::Value::Object(new) = serde_json::to_value(usage)? {
+        merged.extend(new);
+    }
+    tx.execute(
+        "INSERT INTO thread_usage(thread_uid,turn_uid,attempt_uid,vendor,usage)
+         VALUES(?1,?2,
+             (SELECT uid FROM thread_attempts WHERE thread_uid=?1 AND ended=0),
+             (SELECT vendor FROM thread_queues WHERE thread_uid=?1),?3)
+         ON CONFLICT(thread_uid,turn_uid) DO UPDATE SET usage=excluded.usage",
+        params![
+            thread.to_string(),
+            turn.to_string(),
+            serde_json::to_string(&merged)?
+        ],
+    )?;
+    Ok(())
+}
+
+/// Turns shown one by one in a usage reply. The totals count all of them.
+// ponytail: a fixed window that fits one frame; page with `after` if threads grow longer.
+const USAGE_TURNS: usize = 100;
+
+/// The attempt, the vendor and the usage of one turn.
+type UsageRow = (Option<String>, Option<String>, Usage);
+
+/// Add up the turns of one vendor, account and model (see `UsageTotal`).
+fn usage_totals(rows: &[UsageRow]) -> Vec<UsageTotal> {
+    type Key = (Option<String>, Option<String>, Option<String>);
+    let mut groups: Vec<(Key, Vec<&UsageRow>)> = Vec::new();
+    for row in rows {
+        let key = (row.1.clone(), row.2.account.clone(), row.2.model.clone());
+        match groups.iter_mut().find(|g| g.0 == key) {
+            Some(group) => group.1.push(row),
+            None => groups.push((key, vec![row])),
+        }
+    }
+    groups
+        .into_iter()
+        .map(|((vendor, account, model), turns)| {
+            let sum =
+                |f: fn(&Usage) -> Option<u64>| turns.iter().map(|t| f(&t.2)).sum::<Option<u64>>();
+            // The cost is of the whole provider session: keep the last one of each.
+            let mut last: Vec<(&Option<String>, &str, &Option<String>)> = Vec::new();
+            for t in turns.iter().filter(|t| t.2.session_cost.is_some()) {
+                let cost = t.2.session_cost.as_deref().unwrap_or_default();
+                match last.iter_mut().find(|l| l.0 == &t.0) {
+                    Some(l) => *l = (&t.0, cost, &t.2.currency),
+                    None => last.push((&t.0, cost, &t.2.currency)),
+                }
+            }
+            let currency = last.first().and_then(|l| l.2.clone());
+            let one_currency = last.iter().all(|l| *l.2 == currency);
+            let cost = (!last.is_empty() && one_currency)
+                .then(|| {
+                    last.iter()
+                        .map(|l| l.1.parse::<f64>().ok())
+                        .sum::<Option<f64>>()
+                })
+                .flatten()
+                .map(|c| {
+                    let text = format!("{c:.6}");
+                    text.trim_end_matches('0').trim_end_matches('.').to_string()
+                });
+            UsageTotal {
+                vendor,
+                turns: turns.len() as u64,
+                usage: Usage {
+                    account,
+                    model,
+                    input_tokens: sum(|u| u.input_tokens),
+                    output_tokens: sum(|u| u.output_tokens),
+                    cached_read_tokens: sum(|u| u.cached_read_tokens),
+                    cached_write_tokens: sum(|u| u.cached_write_tokens),
+                    thought_tokens: sum(|u| u.thought_tokens),
+                    total_tokens: sum(|u| u.total_tokens),
+                    currency: cost.as_ref().and(currency),
+                    session_cost: cost,
+                    ..Usage::default()
+                },
+            }
+        })
+        .collect()
 }
 
 /// Does nothing without waiting messages, so it never stops a later one.
@@ -1653,6 +1760,43 @@ impl Store {
             events.push(event);
         }
         Ok(events)
+    }
+
+    /// Usage of every turn of a thread (P68).
+    pub fn thread_usage(&self, thread: Uuid) -> Result<ThreadUsage> {
+        self.thread(thread)?;
+        let mut query = self.conn.prepare_cached(
+            "SELECT turn_uid,attempt_uid,vendor,usage FROM thread_usage
+             WHERE thread_uid=?1 ORDER BY rowid",
+        )?;
+        let mut rows = Vec::new();
+        let mut turns = Vec::new();
+        for row in query.query_map([thread.to_string()], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get(1)?,
+                r.get(2)?,
+                r.get::<_, String>(3)?,
+            ))
+        })? {
+            let (turn, attempt, vendor, usage): (String, Option<String>, Option<String>, String) =
+                row?;
+            let usage: Usage = serde_json::from_str(&usage)?;
+            turns.push(TurnUsage {
+                turn: turn.parse().map_err(|_| ThreadError::Invalid)?,
+                vendor: vendor.clone(),
+                usage: usage.clone(),
+            });
+            rows.push((attempt, vendor, usage));
+        }
+        let omitted = turns.len().saturating_sub(USAGE_TURNS);
+        turns.drain(..omitted);
+        Ok(ThreadUsage {
+            thread,
+            turns,
+            omitted: omitted as u64,
+            totals: usage_totals(&rows),
+        })
     }
 
     /// Remove a thread and its text, also from the files. Only its UID stays.

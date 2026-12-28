@@ -55,6 +55,7 @@ Each request has a numeric correlation `id`, an absolute `deadline_ms` and an `o
 | `thread_queue_clear`, `thread_queue_resume` | Operator. Thread UID and the `version` of the queue. | `thread_queue` |
 | `thread_interrupt` | Operator. Thread UID and the UID of the `turn`. | `thread_message` |
 | `thread_steer` | Operator. Thread UID, the UID of the `turn`, UUIDv7 `request_id` and `text` up to 60 KiB as JSON. | `thread_message` |
+| `thread_usage` | `thread`. | `thread_usage` with each turn as the provider reported it (the last 100, `omitted` counts the rest) and `totals` by vendor, account and model. A field that is absent is unknown, never zero. |
 | `thread_requests` | Operator. Optional `thread`, `resolved` to include the ones that are over, `after` with a `place`, and `wait_ms` from 0 to 15,000. | `thread_requests` with what the agents ask, oldest first, or none at the end of a quiet wait |
 | `thread_answer` | Operator. Thread and `request` UID, UUIDv7 `request_id`, and `answer`: `{"kind":"option","id":…}`, `{"kind":"form","content":{…}}` or `{"kind":"reject"}`. | `thread_request` with the decision |
 | `thread_access` | Operator. Thread UID and, before the first message, optional `vendor`. | `thread_access` with the mode that applies, who limits it and the ones that can be chosen |

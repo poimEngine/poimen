@@ -14,7 +14,7 @@ use std::path::Path;
 use std::time::{Duration, Instant};
 
 const USAGE: &str = "usage: poimen thread create W [--cwd DIR] [--title TEXT] [--role ROLE] [--mode MODE] [--request-id UUIDv7]
-  list [W] [--before THREAD] | show/close THREAD | rename THREAD TITLE | delete THREAD --yes
+  list [W] [--before THREAD] | show/close/usage THREAD | rename THREAD TITLE | delete THREAD --yes
   mode THREAD [deny|ask|edit|full] [--vendor V]
   send THREAD [--vendor V] [--request-id UUIDv7] [-- TEXT...]
   steer THREAD [--turn UID] [--request-id UUIDv7] [-- TEXT...] | stop THREAD [--turn UID]
@@ -184,7 +184,7 @@ fn operation(runtime: &Path, command: &str, args: &[String]) -> Result<Operation
             &[],
         ),
         "list" => (&["--before"], &[]),
-        "show" | "close" | "rename" => (&[], &[]),
+        "show" | "close" | "rename" | "usage" => (&[], &[]),
         "delete" => (&[], &["--yes"]),
         "send" => (&["--vendor", "--request-id"], &[]),
         "mode" => (&["--vendor"], &[]),
@@ -242,6 +242,7 @@ fn operation(runtime: &Path, command: &str, args: &[String]) -> Result<Operation
             let thread = number(thread)?;
             match command {
                 "show" => Operation::ThreadGet { thread },
+                "usage" => Operation::ThreadUsage { thread },
                 "mode" => Operation::ThreadAccess {
                     thread,
                     vendor: args.get("--vendor").map(str::to_owned),

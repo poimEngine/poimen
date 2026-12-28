@@ -224,6 +224,43 @@ pub struct ThreadRequests {
     pub next: Option<u64>,
 }
 
+/// What one turn cost, as its provider reported it (P68).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct TurnUsage {
+    pub turn: Uuid,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vendor: Option<String>,
+    #[serde(flatten)]
+    pub usage: poimen_domain::thread::Usage,
+}
+
+/// The turns of one vendor, account and model together. A token count is
+/// absent when any of those turns did not report it. The context window is
+/// never added up. `session_cost` adds the last cost of every provider
+/// session, and is absent when they used more than one currency.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct UsageTotal {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vendor: Option<String>,
+    pub turns: u64,
+    #[serde(flatten)]
+    pub usage: poimen_domain::thread::Usage,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct ThreadUsage {
+    pub thread: Uuid,
+    /// The last turns with usage, oldest first.
+    pub turns: Vec<TurnUsage>,
+    /// Older turns left out of `turns`. The totals count them.
+    #[serde(default)]
+    pub omitted: u64,
+    pub totals: Vec<UsageTotal>,
+}
+
 /// What all the conversations of this user take together.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]

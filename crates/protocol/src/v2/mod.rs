@@ -17,7 +17,7 @@ use pulls::{PullDraft, PullPublication, RepoLink};
 use serde::{Deserialize, Serialize};
 use threads::{
     PermissionMode, RequestAnswer, RequestDecision, SentMessage, ThreadAccess, ThreadEvents,
-    ThreadInfo, ThreadPage, ThreadQueue, ThreadRequest, ThreadRequests,
+    ThreadInfo, ThreadPage, ThreadQueue, ThreadRequest, ThreadRequests, ThreadUsage,
 };
 pub use uuid::Uuid;
 
@@ -76,6 +76,7 @@ pub const CAPABILITIES: &[&str] = &[
     "thread_answer",
     "thread_access",
     "thread_set_mode",
+    "thread_usage",
     "artifact_manifest",
     "artifact_chunk",
 ];
@@ -503,6 +504,11 @@ pub enum Operation {
         #[serde(default)]
         wait_ms: u32,
     },
+    /// Tokens, context window and cost of each turn, as the provider reported
+    /// them, and their totals by vendor, account and model.
+    ThreadUsage {
+        thread: Uuid,
+    },
     /// Answer a request. Only the first answer reaches the agent. The others
     /// get `conflict` with its decision.
     ThreadAnswer {
@@ -569,6 +575,7 @@ impl Operation {
             Self::ThreadSteer { .. } => "thread_steer",
             Self::ThreadRequests { .. } => "thread_requests",
             Self::ThreadAnswer { .. } => "thread_answer",
+            Self::ThreadUsage { .. } => "thread_usage",
             Self::ThreadAccess { .. } => "thread_access",
             Self::ThreadSetMode { .. } => "thread_set_mode",
         }
@@ -694,6 +701,9 @@ pub enum Reply {
     },
     ThreadQueue {
         queue: ThreadQueue,
+    },
+    ThreadUsage {
+        usage: ThreadUsage,
     },
     ThreadRequests {
         page: ThreadRequests,

@@ -1933,6 +1933,25 @@
         },
         {
           "additionalProperties": false,
+          "description": "Tokens, context window and cost of each turn, as the provider reported\nthem, and their totals by vendor, account and model.",
+          "properties": {
+            "method": {
+              "const": "thread_usage",
+              "type": "string"
+            },
+            "thread": {
+              "format": "uuid",
+              "type": "string"
+            }
+          },
+          "required": [
+            "method",
+            "thread"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
           "description": "Answer a request. Only the first answer reaches the agent. The others\nget `conflict` with its decision.",
           "properties": {
             "answer": {

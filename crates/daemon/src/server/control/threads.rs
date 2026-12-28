@@ -152,6 +152,11 @@ impl Session<'_> {
         })
     }
 
+    pub(super) fn thread_usage(&self, thread: Uuid) -> Outcome<Reply> {
+        let usage = self.threads()?.thread_usage(thread).map_err(|e| e.code())?;
+        Ok(Reply::ThreadUsage { usage })
+    }
+
     pub(super) fn thread_access(&self, thread: Uuid, vendor: Option<&str>) -> Outcome<Reply> {
         let record = self.threads()?.thread(thread).map_err(|e| e.code())?;
         let name = record.vendor.as_deref().or(vendor);

@@ -1,6 +1,8 @@
 //! Agent Client Protocol v1 as Poimen speaks it. This file only translates
 //! lines. Whoever owns the process moves them and stops the agent on a fault.
-use poimen_domain::thread::{AgentEvent, Ask, Choice, ChoiceKind, Ending, ItemKind, MAX_ITEM_NAME};
+use poimen_domain::thread::{
+    AgentEvent, Ask, Choice, ChoiceKind, Ending, ItemKind, MAX_ITEM_NAME, Usage,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
@@ -208,6 +210,9 @@ pub struct Acp {
     /// Requests that wait for the user: their item and the ID that the agent
     /// gave them.
     asked: BTreeMap<String, Asked>,
+    /// The account the agent says it works with, as it names it.
+    #[serde(default)]
+    account: Option<String>,
 }
 
 fn request(id: u64, method: &str, params: Value) -> String {
@@ -298,6 +303,29 @@ fn detail(tool: &Value) -> Result<String, Fault> {
     Ok(parts.join("\n"))
 }
 
+/// The context window and the session cost of an `usage_update`.
+fn context_usage(update: &Value, account: &Option<String>) -> Usage {
+    let cost = &update["cost"];
+    let short = |v: &Value| {
+        v.as_str()
+            .filter(|t| !t.is_empty() && t.len() <= MAX_ITEM_NAME)
+            .map(str::to_owned)
+    };
+    Usage {
+        account: account.clone(),
+        model: short(&update["_meta"]["_claude/model"]),
+        context_used: update["used"].as_u64(),
+        context_size: update["size"].as_u64(),
+        // The number as the agent wrote it, so that nothing is rounded.
+        session_cost: cost["amount"]
+            .as_number()
+            .filter(|n| n.as_f64().is_some_and(|f| f >= 0.0))
+            .map(|n| n.to_string()),
+        currency: short(&cost["currency"]),
+        ..Usage::default()
+    }
+}
+
 /// The version to install instead, if this is an older one. Others are not known.
 fn old(agent: &Value) -> Option<&'static str> {
     let (_, tried, first) = TRIED.iter().find(|t| agent["name"] == t.0)?;
@@ -347,6 +375,7 @@ impl Acp {
             steering: false,
             steers: BTreeMap::new(),
             asked: BTreeMap::new(),
+            account: None,
         };
         // Neither files nor terminals are offered: the agent uses its own tools.
         // Forms are. Pages to open are not, because nobody can say that they did.
@@ -538,6 +567,14 @@ impl Acp {
             (Some("$/cancel_request"), None) => {
                 self.withdrawn(&message["params"]["requestId"], &mut step)
             }
+            (Some("auth/status_update"), None) => {
+                let accounts = message["params"]["accounts"].as_array();
+                let active = accounts.into_iter().flatten().find(|a| a["active"] == true);
+                self.account = active
+                    .and_then(|a| a["label"].as_str())
+                    .filter(|l| !l.is_empty() && l.len() <= MAX_ITEM_NAME)
+                    .map(str::to_owned);
+            }
             // Nobody waits for an answer to any other notification.
             (Some(_), None) => {}
             (None, Some(id)) if id.as_u64() == Some(self.request) => {
@@ -621,6 +658,20 @@ impl Acp {
             }
             (Phase::Prompt { cancelled }, None) => {
                 self.phase = Phase::Ready;
+                let tokens = &result["usage"];
+                if tokens.is_object() {
+                    let count = |key: &str| tokens[key].as_u64();
+                    step.events.push(AgentEvent::Usage(Usage {
+                        account: self.account.clone(),
+                        input_tokens: count("inputTokens"),
+                        output_tokens: count("outputTokens"),
+                        cached_read_tokens: count("cachedReadTokens"),
+                        cached_write_tokens: count("cachedWriteTokens"),
+                        thought_tokens: count("thoughtTokens"),
+                        total_tokens: count("totalTokens"),
+                        ..Usage::default()
+                    }));
+                }
                 self.finish(text(result, "stopReason")?, cancelled, &mut step.events)?;
             }
             _ => return Err(Fault::Message),
@@ -875,10 +926,16 @@ impl Acp {
     fn updated(&mut self, update: &Value, events: &mut Vec<AgentEvent>) -> Result<(), Fault> {
         let kind = text(update, "sessionUpdate")?;
         match kind {
-            "user_message_chunk"
-            | "available_commands_update"
-            | "session_info_update"
-            | "usage_update" => return Ok(()),
+            "user_message_chunk" | "available_commands_update" | "session_info_update" => {
+                return Ok(());
+            }
+            "usage_update" => {
+                // Only a turn has somewhere to keep it.
+                if self.in_turn() {
+                    events.push(AgentEvent::Usage(context_usage(update, &self.account)));
+                }
+                return Ok(());
+            }
             "current_mode_update" => return self.keeps_mode(&update["currentModeId"]),
             "config_option_update" => {
                 let options = update["configOptions"].as_array().ok_or(Fault::Message)?;

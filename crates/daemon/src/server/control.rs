@@ -1169,6 +1169,7 @@ impl Session<'_> {
                 self.thread_set_mode(deadline, thread, mode)
             }
             Operation::ThreadGet { thread } => self.thread_get(thread),
+            Operation::ThreadUsage { thread } => self.thread_usage(thread),
             Operation::ThreadList { workspace, before } => {
                 self.thread_list(workspace.as_deref(), before)
             }

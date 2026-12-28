@@ -453,6 +453,18 @@ fn two_turns_use_the_same_agent() {
     let said = d.text(thread, ItemKind::AgentMessage);
     assert_eq!(said, "Hello worldDone.Hello againDone.");
     assert_eq!(d.processes(), agents);
+    // Both turns reported their tokens; nobody named a model or a cost.
+    let out = d.run(&["thread", "usage", &thread.to_string()]);
+    assert!(out.status.success(), "{out:?}");
+    let usage: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    let usage = &usage["usage"];
+    assert_eq!(usage["turns"].as_array().unwrap().len(), 2);
+    let total = &usage["totals"][0];
+    assert_eq!(
+        (total["turns"].as_u64(), total["total_tokens"].as_u64()),
+        (Some(2), Some(20))
+    );
+    assert!(total.get("model").is_none() && total.get("session_cost").is_none());
     // Closing the agent leaves the conversation ready for another one.
     assert!(d.run(&["stop", "s1"]).status.success());
     until("the agent stayed", || !d.info(thread).agent);
