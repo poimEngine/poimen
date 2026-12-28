@@ -109,6 +109,12 @@ jobs:
     name: macOS arm64
     runs-on: macos-15
     timeout-minutes: 30
+    # One macOS job per branch at a time, so a burst of staging merges does not queue one each.
+    # A staging push keeps the job already running (promotion needs a complete run of its exact
+    # commit), and a newer push replaces only the one still waiting. Pull requests cancel it.
+    concurrency:
+      group: macos-${{ github.event.pull_request.number || github.ref }}
+      cancel-in-progress: ${{ github.event_name == 'pull_request' }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
