@@ -13,8 +13,8 @@ use poimen_domain::{
     topology::{MachineId, WorkspaceId},
 };
 use poimen_protocol::v2::threads::{
-    PermissionMode, QueuedMessage, RequestAnswer, RequestDecision, SentMessage, ThreadQueue,
-    ThreadRequest, ThreadRequests, ThreadUsage, TurnUsage, UsageTotal,
+    PermissionMode, QueuedMessage, RequestAnswer, RequestDecision, SentMessage, ThreadLimit,
+    ThreadQueue, ThreadRequest, ThreadRequests, ThreadUsage, TurnCheckpoint, TurnUsage, UsageTotal,
 };
 use poimen_protocol::{MAX_FRAME_LEN, v2::ENVELOPE_BUDGET};
 use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
@@ -90,6 +90,19 @@ pub(crate) const SCHEMA: &str = "
     CREATE UNIQUE INDEX IF NOT EXISTS thread_request_item
         ON thread_requests(thread_uid,turn_uid,item);
     CREATE UNIQUE INDEX IF NOT EXISTS thread_message_place ON thread_messages(thread_uid,place);
+    CREATE TABLE IF NOT EXISTS thread_checkpoints (
+        thread_uid TEXT NOT NULL REFERENCES threads(uid) ON DELETE CASCADE,
+        turn_uid TEXT NOT NULL, edge TEXT NOT NULL CHECK(edge IN ('start','end')),
+        state TEXT NOT NULL CHECK(state IN ('saved','failed','skipped','none')),
+        refname TEXT, commit_id TEXT, detail TEXT, at_ms INTEGER NOT NULL,
+        PRIMARY KEY(thread_uid,turn_uid,edge)
+    ) STRICT;
+    CREATE TABLE IF NOT EXISTS thread_limits (
+        thread_uid TEXT PRIMARY KEY REFERENCES threads(uid) ON DELETE CASCADE,
+        turn_uid TEXT NOT NULL, resets_at_ms INTEGER, seen_at_ms INTEGER NOT NULL,
+        message TEXT,
+        state TEXT NOT NULL CHECK(state IN ('waiting','scheduled','done','cancelled'))
+    ) STRICT;
     CREATE TABLE IF NOT EXISTS thread_forks (
         thread_uid TEXT PRIMARY KEY REFERENCES threads(uid) ON DELETE CASCADE,
         source_thread TEXT NOT NULL, source_turn TEXT, provider_session TEXT
@@ -202,6 +215,8 @@ pub struct ThreadRecord {
     pub role: Option<String>,
     pub mode: Option<PermissionMode>,
     pub origin: Option<ThreadOrigin>,
+    /// Its last usage limit, while it waits or is scheduled (P69).
+    pub limit: Option<ThreadLimit>,
 }
 
 /// Where a forked thread comes from (P66).
@@ -239,6 +254,17 @@ pub struct ThreadAttempt {
 
 fn digest(text: &str) -> String {
     format!("{:x}", Sha256::digest(text))
+}
+
+fn message_digest(text: &str, ids: &[Uuid]) -> String {
+    if ids.is_empty() {
+        return digest(text);
+    }
+    let mut hash = Sha256::new().chain_update(Sha256::digest(text));
+    for id in ids {
+        hash.update(id.as_bytes());
+    }
+    format!("attached:{:x}", hash.finalize())
 }
 
 fn valid_title(title: &str) -> bool {
@@ -528,6 +554,23 @@ fn apply(
                 touch(tx, owner, thread)?;
             }
             AgentEvent::Usage(usage) => record_usage(tx, thread, turn()?, &usage)?,
+            AgentEvent::Limit { resets_at_ms } => {
+                // The same turn told again keeps what was decided for it.
+                tx.execute(
+                    "INSERT INTO thread_limits VALUES(?1,?2,?3,?4,NULL,'waiting')
+                     ON CONFLICT(thread_uid) DO UPDATE SET
+                         resets_at_ms=excluded.resets_at_ms, seen_at_ms=excluded.seen_at_ms,
+                         state=CASE WHEN turn_uid=excluded.turn_uid THEN state ELSE 'waiting' END,
+                         message=CASE WHEN turn_uid=excluded.turn_uid THEN message ELSE NULL END,
+                         turn_uid=excluded.turn_uid",
+                    params![
+                        thread.to_string(),
+                        turn()?.to_string(),
+                        resets_at_ms,
+                        now_ms() as i64
+                    ],
+                )?;
+            }
             AgentEvent::EndTurn(ending) => end_turn(tx, owner, thread, turn()?, ending)?,
         }
     }
@@ -572,7 +615,7 @@ fn record_usage(tx: &Transaction<'_>, thread: Uuid, turn: Uuid, usage: &Usage) -
 // ponytail: a fixed window that fits one frame; page with `after` if threads grow longer.
 const USAGE_TURNS: usize = 100;
 
-/// The attempt, the vendor and the usage of one turn.
+/// The cost grouping key, the vendor and the usage of one turn.
 type UsageRow = (Option<String>, Option<String>, Usage);
 
 /// Add up the turns of one vendor, account and model (see `UsageTotal`).
@@ -867,6 +910,12 @@ fn unqueue(tx: &Transaction<'_>, thread: Uuid, uid: Uuid, state: &str) -> Result
         "UPDATE thread_messages SET state=?2,text=NULL WHERE uid=?1",
         params![uid.to_string(), state],
     )?;
+    if state == "removed" {
+        tx.execute(
+            "DELETE FROM thread_attachments WHERE thread_uid=?1 AND message_uid=?2",
+            params![thread.to_string(), uid.to_string()],
+        )?;
+    }
     weigh(tx, thread, -(text.len() as i64 + EVENT_COST))
 }
 
@@ -980,14 +1029,17 @@ impl Store {
                             .get::<_, Option<String>>(11)?
                             .map(|m| PermissionMode::parse(&m).unwrap_or(PermissionMode::Deny)),
                         origin: None,
+                        limit: None,
                     })
                 },
             )
             .optional()?
             .ok_or(ThreadError::Missing)
             .and_then(|record| {
+                let limit = self.thread_limit(uid)?;
                 Ok(ThreadRecord {
                     origin: self.thread_origin(uid)?,
+                    limit: limit.filter(|l| matches!(&*l.state, "waiting" | "scheduled")),
                     ..record
                 })
             })
@@ -1065,9 +1117,21 @@ impl Store {
     /// What became of a message, or `None` when the thread never got it. The
     /// same UID with another text is a conflict.
     pub fn sent_message(&self, thread: Uuid, uid: Uuid, text: &str) -> Result<Option<SentMessage>> {
+        self.sent_with_files(thread, uid, text, &[])
+    }
+
+    pub(crate) fn sent_with_files(
+        &self,
+        thread: Uuid,
+        uid: Uuid,
+        text: &str,
+        ids: &[Uuid],
+    ) -> Result<Option<SentMessage>> {
         match message(&self.conn, thread, uid)? {
             None => Ok(None),
-            Some(old) if old.digest == digest(text) => sent(&self.conn, thread, uid).map(Some),
+            Some(old) if old.digest == message_digest(text, ids) => {
+                sent(&self.conn, thread, uid).map(Some)
+            }
             Some(_) => Err(ThreadError::Conflict),
         }
     }
@@ -1087,7 +1151,23 @@ impl Store {
         free: bool,
         quota: u64,
     ) -> Result<(SentMessage, bool)> {
-        if let Some(old) = self.sent_message(thread, uid, text)? {
+        self.send_with_files(owner, thread, uid, text, vendor, free, quota, None)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn send_with_files(
+        &mut self,
+        owner: &MachineId,
+        thread: Uuid,
+        uid: Uuid,
+        text: &str,
+        vendor: Option<&str>,
+        free: bool,
+        quota: u64,
+        files: Option<(&poimen_domain::access::ActorId, &[Uuid])>,
+    ) -> Result<(SentMessage, bool)> {
+        let ids = files.map_or(&[][..], |(_, ids)| ids);
+        if let Some(old) = self.sent_with_files(thread, uid, text, ids)? {
             return Ok((old, false));
         }
         let tx = self.thread_tx()?;
@@ -1126,8 +1206,22 @@ impl Store {
         tx.execute(
             "INSERT INTO thread_messages SELECT ?1,?2,coalesce(max(place),0)+1,?3,1,?4,'queued'
              FROM thread_messages WHERE thread_uid=?2",
-            params![uid.to_string(), key, digest(text), text],
+            params![uid.to_string(), key, message_digest(text, ids), text],
         )?;
+        // The reservation becomes durable in the same transaction as the message.
+        if let Some((actor, ids)) = files {
+            for (position, id) in ids.iter().enumerate() {
+                let linked = tx.execute(
+                    "INSERT OR IGNORE INTO thread_attachments
+                     SELECT ?1, message_uid, ?2, uid FROM pending_attachments
+                     WHERE uid=?3 AND actor=?4 AND message_uid=?5 AND confirmed=size AND expires_ms>?6",
+                    params![key, position, id.to_string(), actor.as_str(), uid.to_string(), now_ms()],
+                )?;
+                if linked != 1 {
+                    return Err(ThreadError::Invalid);
+                }
+            }
+        }
         weigh(&tx, thread, text.len() as i64 + EVENT_COST)?;
         if now {
             start(&tx, owner, thread, uid)?;
@@ -1699,6 +1793,20 @@ impl Store {
             .collect()
     }
 
+    /// A ready agent did not receive any part of this turn. Its session and
+    /// reader remain active, so only fail the turn and pause its queue.
+    pub(crate) fn reject_prompt(
+        &mut self,
+        owner: &MachineId,
+        thread: Uuid,
+        why: Vec<AgentEvent>,
+    ) -> Result<()> {
+        let tx = self.thread_tx()?;
+        apply(&tx, owner, thread, why)?;
+        tx.commit()?;
+        Ok(())
+    }
+
     /// The agent process of the thread is gone, or never started. A turn that it
     /// left unfinished gets `why` and fails, or is cancelled if that was asked.
     pub fn interrupt_thread(
@@ -1852,6 +1960,22 @@ impl Store {
                 session
             ],
         )?;
+        // A fork can outlive its source. Only retain the history it inherits.
+        tx.execute(
+            "INSERT INTO thread_attachments
+             SELECT ?1,a.message_uid,a.position,a.uid FROM thread_attachments a
+             LEFT JOIN thread_messages m ON m.uid=a.message_uid AND m.thread_uid=?2
+             WHERE a.thread_uid=?2 AND (m.uid IS NULL OR (m.state='started'
+               AND m.uid IN (SELECT turn_uid FROM thread_events WHERE thread_uid=?2
+                 AND json_extract(change,'$.op')='turn_ended'
+                 AND (?3 IS NULL OR seq <= (SELECT max(seq) FROM thread_events
+                   WHERE thread_uid=?2 AND turn_uid=?3)))))",
+            params![
+                uid.to_string(),
+                source.to_string(),
+                turn.map(|t| t.to_string())
+            ],
+        )?;
         if let Some(vendor) = &from.vendor {
             tx.execute(
                 "INSERT INTO thread_queues VALUES(?1,?2,0,0)",
@@ -1976,12 +2100,186 @@ impl Store {
         )))
     }
 
+    /// What happened to the checkpoint of one edge of a turn (P64).
+    pub fn record_checkpoint(
+        &mut self,
+        thread: Uuid,
+        turn: Uuid,
+        point: &TurnCheckpoint,
+    ) -> Result<()> {
+        self.conn.execute(
+            "INSERT INTO thread_checkpoints VALUES(?1,?2,?3,?4,?5,?6,?7,?8)
+             ON CONFLICT(thread_uid,turn_uid,edge) DO UPDATE SET state=excluded.state,
+             refname=excluded.refname, commit_id=excluded.commit_id, detail=excluded.detail,
+             at_ms=excluded.at_ms",
+            params![
+                thread.to_string(),
+                turn.to_string(),
+                point.edge,
+                point.state,
+                point.refname,
+                point.commit,
+                point.detail,
+                point.at_ms
+            ],
+        )?;
+        Ok(())
+    }
+
+    /// Oldest turn first.
+    pub fn thread_checkpoints(&self, thread: Uuid) -> Result<Vec<TurnCheckpoint>> {
+        self.thread(thread)?;
+        let mut query = self.conn.prepare_cached(
+            "SELECT turn_uid,edge,state,refname,commit_id,detail,at_ms FROM thread_checkpoints
+             WHERE thread_uid=?1 ORDER BY at_ms, rowid",
+        )?;
+        let rows = query.query_map([thread.to_string()], |r| {
+            Ok(TurnCheckpoint {
+                turn: r.get::<_, String>(0)?.parse().unwrap_or_default(),
+                edge: r.get(1)?,
+                state: r.get(2)?,
+                refname: r.get(3)?,
+                commit: r.get(4)?,
+                detail: r.get(5)?,
+                at_ms: r.get(6)?,
+            })
+        })?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// Forget checkpoints whose references were deleted.
+    pub fn forget_checkpoints(&mut self, thread: Uuid, refs: &[String]) -> Result<()> {
+        for name in refs {
+            self.conn.execute(
+                "DELETE FROM thread_checkpoints WHERE thread_uid=?1 AND refname=?2",
+                params![thread.to_string(), name],
+            )?;
+        }
+        Ok(())
+    }
+
+    /// A note from Poimen in the turn that is going on (an item of kind `notice`).
+    pub fn notice(
+        &mut self,
+        owner: &MachineId,
+        thread: Uuid,
+        item: &str,
+        text: &str,
+    ) -> Result<()> {
+        let tx = self.thread_tx()?;
+        let Some(turn) = active_turn(&tx, thread)? else {
+            return Ok(());
+        };
+        open_item(&tx, thread, turn, item.into(), ItemKind::Notice, None)?;
+        write_text(&tx, thread, turn, item, text)?;
+        close_item(&tx, thread, turn, item.into(), Ending::Done)?;
+        touch(&tx, owner, thread)?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// The last usage limit of a thread (P69).
+    pub fn thread_limit(&self, thread: Uuid) -> Result<Option<ThreadLimit>> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT turn_uid,resets_at_ms,seen_at_ms,state,message FROM thread_limits
+                 WHERE thread_uid=?1",
+                [thread.to_string()],
+                |r| {
+                    Ok(ThreadLimit {
+                        turn: r.get::<_, String>(0)?.parse().unwrap_or_default(),
+                        resets_at_ms: r.get(1)?,
+                        seen_at_ms: r.get(2)?,
+                        state: r.get(3)?,
+                        message: r.get(4)?,
+                    })
+                },
+            )
+            .optional()?)
+    }
+
+    /// The operator allows one continuation with `message` once the limit ends.
+    /// Only a limit with a time that has not come yet, and that waits.
+    pub fn schedule_after_limit(
+        &mut self,
+        thread: Uuid,
+        message: &str,
+        now_ms: i64,
+    ) -> Result<ThreadLimit> {
+        let limit = self.thread_limit(thread)?.ok_or(ThreadError::Missing)?;
+        match (&*limit.state, limit.resets_at_ms) {
+            ("scheduled", _) if limit.message.as_deref() == Some(message) => return Ok(limit),
+            ("waiting", Some(at)) if at > now_ms => {}
+            ("waiting", _) => return Err(ThreadError::Invalid),
+            _ => return Err(ThreadError::Conflict),
+        }
+        self.conn.execute(
+            "UPDATE thread_limits SET state='scheduled', message=?2 WHERE thread_uid=?1 AND state='waiting'",
+            params![thread.to_string(), message],
+        )?;
+        self.thread_limit(thread)?.ok_or(ThreadError::Missing)
+    }
+
+    /// Scheduled continuations whose limit has ended.
+    pub fn due_continuations(&self, now_ms: i64) -> Result<Vec<(Uuid, ThreadLimit)>> {
+        let mut query = self.conn.prepare_cached(
+            "SELECT thread_uid FROM thread_limits WHERE state='scheduled' AND resets_at_ms<=?1",
+        )?;
+        let threads: Vec<String> = query
+            .query_map([now_ms], |r| r.get(0))?
+            .collect::<rusqlite::Result<_>>()?;
+        let mut out = vec![];
+        for thread in threads {
+            let uid: Uuid = thread.parse().map_err(|_| ThreadError::Invalid)?;
+            if let Some(limit) = self.thread_limit(uid)? {
+                out.push((uid, limit));
+            }
+        }
+        Ok(out)
+    }
+
+    /// The earliest time a scheduled continuation is due.
+    pub fn next_continuation_ms(&self) -> Result<Option<i64>> {
+        Ok(self.conn.query_row(
+            "SELECT min(resets_at_ms) FROM thread_limits WHERE state='scheduled'",
+            [],
+            |r| r.get(0),
+        )?)
+    }
+
+    /// Mark it sent. `false` if it was not scheduled any more.
+    pub fn continued_after_limit(&mut self, thread: Uuid, turn: Uuid) -> Result<bool> {
+        Ok(self.conn.execute(
+            "UPDATE thread_limits SET state='done'
+             WHERE thread_uid=?1 AND turn_uid=?2 AND state='scheduled'",
+            params![thread.to_string(), turn.to_string()],
+        )? == 1)
+    }
+
+    /// The user did something else with the thread: nothing goes on by itself.
+    pub fn cancel_continuation(&mut self, thread: Uuid) -> Result<()> {
+        self.conn.execute(
+            "UPDATE thread_limits SET state='cancelled'
+             WHERE thread_uid=?1 AND state IN ('waiting','scheduled')",
+            [thread.to_string()],
+        )?;
+        Ok(())
+    }
+
     /// Usage of every turn of a thread (P68).
     pub fn thread_usage(&self, thread: Uuid) -> Result<ThreadUsage> {
         self.thread(thread)?;
+        // A resumed provider session can span several attempts. Use its ID when
+        // known, keeping unnamed attempts in a separate namespace. Resolve this
+        // at read time so the same rule applies to previously stored turns.
         let mut query = self.conn.prepare_cached(
-            "SELECT turn_uid,attempt_uid,vendor,usage FROM thread_usage
-             WHERE thread_uid=?1 ORDER BY rowid",
+            "SELECT u.turn_uid,
+                    COALESCE('session:' || a.provider_session, 'attempt:' || u.attempt_uid),
+                    u.vendor, u.usage
+             FROM thread_usage u LEFT JOIN thread_attempts a
+               ON a.uid=u.attempt_uid AND a.thread_uid=u.thread_uid
+             WHERE u.thread_uid=?1 ORDER BY u.rowid",
         )?;
         let mut rows = Vec::new();
         let mut turns = Vec::new();
@@ -1993,7 +2291,7 @@ impl Store {
                 r.get::<_, String>(3)?,
             ))
         })? {
-            let (turn, attempt, vendor, usage): (String, Option<String>, Option<String>, String) =
+            let (turn, cost_key, vendor, usage): (String, Option<String>, Option<String>, String) =
                 row?;
             let usage: Usage = serde_json::from_str(&usage)?;
             turns.push(TurnUsage {
@@ -2001,7 +2299,7 @@ impl Store {
                 vendor: vendor.clone(),
                 usage: usage.clone(),
             });
-            rows.push((attempt, vendor, usage));
+            rows.push((cost_key, vendor, usage));
         }
         let omitted = turns.len().saturating_sub(USAGE_TURNS);
         turns.drain(..omitted);
