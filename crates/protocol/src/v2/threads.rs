@@ -50,6 +50,18 @@ pub struct ThreadInfo {
     /// The mode that the user chose. `thread_access` tells the one that applies.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mode: Option<PermissionMode>,
+    /// The thread it was forked from (P66).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub forked_from: Option<ThreadFork>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct ThreadFork {
+    pub thread: Uuid,
+    /// The last turn it copies. Absent: all of them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub turn: Option<Uuid>,
 }
 
 /// How much an agent can do without asking, from less to more. The agent
@@ -222,6 +234,43 @@ pub struct ThreadRequests {
     /// There are more: pass it as `after`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub next: Option<u64>,
+}
+
+/// What one turn cost, as its provider reported it (P68).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct TurnUsage {
+    pub turn: Uuid,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vendor: Option<String>,
+    #[serde(flatten)]
+    pub usage: poimen_domain::thread::Usage,
+}
+
+/// The turns of one vendor, account and model together. A token count is
+/// absent when any of those turns did not report it. The context window is
+/// never added up. `session_cost` adds the last cost of every provider
+/// session, and is absent when they used more than one currency.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct UsageTotal {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vendor: Option<String>,
+    pub turns: u64,
+    #[serde(flatten)]
+    pub usage: poimen_domain::thread::Usage,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct ThreadUsage {
+    pub thread: Uuid,
+    /// The last turns with usage, oldest first.
+    pub turns: Vec<TurnUsage>,
+    /// Older turns left out of `turns`. The totals count them.
+    #[serde(default)]
+    pub omitted: u64,
+    pub totals: Vec<UsageTotal>,
 }
 
 /// What all the conversations of this user take together.

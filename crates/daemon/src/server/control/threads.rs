@@ -6,8 +6,8 @@ use crate::server::conversation;
 use crate::store::ThreadRecord;
 use poimen_config::PermissionCeiling;
 use poimen_protocol::v2::threads::{
-    PermissionMode, RequestAnswer, ThreadAccess, ThreadEvents, ThreadInfo, ThreadPage,
-    ThreadStorage,
+    self as threads, PermissionMode, RequestAnswer, ThreadAccess, ThreadEvents, ThreadInfo,
+    ThreadPage, ThreadStorage,
 };
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::path::Path;
@@ -94,6 +94,10 @@ fn info(shared: &Shared, record: ThreadRecord) -> ThreadInfo {
         requests: record.requests,
         role: record.role,
         mode: record.mode,
+        forked_from: record.origin.map(|o| threads::ThreadFork {
+            thread: o.thread,
+            turn: o.turn,
+        }),
     }
 }
 
@@ -145,11 +149,53 @@ impl Session<'_> {
         })
     }
 
+    pub(super) fn thread_fork(
+        &self,
+        deadline: u64,
+        source: Uuid,
+        request: Uuid,
+        turn: Option<Uuid>,
+        title: &str,
+        worktree: bool,
+    ) -> Outcome<Reply> {
+        let from = self.threads()?.thread(source).map_err(|e| e.code())?;
+        self.operator(&from.resource.workspace)?;
+        self.thread_operator()?;
+        let repeated = self.threads()?.thread(request).is_ok();
+        let mut cwd = from.cwd.clone();
+        if worktree && !repeated {
+            let name = format!("fork-{}", &request.simple().to_string()[..8]);
+            cwd = match crate::adapters::maybe_create_git_worktree(&from.cwd, &name) {
+                Ok(Some((path, _branch))) => path,
+                Ok(None) => return Err("not_a_repository"),
+                Err(_) => return Err("worktree_failed"),
+            };
+        }
+        let title = match title {
+            "" => format!("{} (fork)", from.title).trim().to_string(),
+            title => title.to_string(),
+        };
+        check(deadline)?;
+        let thread = self
+            .threads()?
+            .fork_thread(&self.machine, source, request, turn, &title, &cwd)
+            .map_err(|e| e.code())?;
+        self.shared.control.signal();
+        Ok(Reply::Thread {
+            thread: info(self.shared, thread),
+        })
+    }
+
     pub(super) fn thread_get(&self, thread: Uuid) -> Outcome<Reply> {
         let thread = self.threads()?.thread(thread).map_err(|e| e.code())?;
         Ok(Reply::Thread {
             thread: info(self.shared, thread),
         })
+    }
+
+    pub(super) fn thread_usage(&self, thread: Uuid) -> Outcome<Reply> {
+        let usage = self.threads()?.thread_usage(thread).map_err(|e| e.code())?;
+        Ok(Reply::ThreadUsage { usage })
     }
 
     pub(super) fn thread_access(&self, thread: Uuid, vendor: Option<&str>) -> Outcome<Reply> {

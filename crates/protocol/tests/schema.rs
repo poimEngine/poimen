@@ -716,6 +716,64 @@ fn examples() -> Vec<(Operation, Reply)> {
             },
         ),
         (
+            Operation::ThreadFork {
+                thread: uid(20),
+                request_id: uid(22),
+                turn: Some(uid(21)),
+                title: "Try another parser".into(),
+                worktree: false,
+            },
+            Reply::Thread {
+                thread: threads::ThreadInfo {
+                    thread: uid(22),
+                    forked_from: Some(threads::ThreadFork {
+                        thread: uid(20),
+                        turn: Some(uid(21)),
+                    }),
+                    ..thread("Try another parser", 0)
+                },
+            },
+        ),
+        (
+            Operation::ThreadUsage { thread: uid(20) },
+            Reply::ThreadUsage {
+                usage: threads::ThreadUsage {
+                    thread: uid(20),
+                    turns: vec![threads::TurnUsage {
+                        turn: uid(21),
+                        vendor: Some("claude".into()),
+                        usage: poimen_domain::thread::Usage {
+                            account: Some("Anthropic API key".into()),
+                            model: Some("claude-opus-5-6".into()),
+                            input_tokens: Some(20),
+                            output_tokens: Some(10),
+                            total_tokens: Some(30),
+                            context_used: Some(15),
+                            context_size: Some(1_000_000),
+                            session_cost: Some("0.00042".into()),
+                            currency: Some("USD".into()),
+                            ..Default::default()
+                        },
+                    }],
+                    omitted: 0,
+                    totals: vec![threads::UsageTotal {
+                        vendor: Some("claude".into()),
+                        turns: 1,
+                        usage: poimen_domain::thread::Usage {
+                            account: Some("Anthropic API key".into()),
+                            model: Some("claude-opus-5-6".into()),
+                            input_tokens: Some(20),
+                            output_tokens: Some(10),
+                            total_tokens: Some(30),
+                            session_cost: Some("0.00042".into()),
+                            currency: Some("USD".into()),
+                            ..Default::default()
+                        },
+                    }],
+                },
+            },
+        ),
+        (
             Operation::ThreadRequests {
                 thread: None,
                 resolved: false,
@@ -768,6 +826,7 @@ fn thread(title: &str, last: u64) -> threads::ThreadInfo {
         requests: 0,
         role: Some("reviewer".into()),
         mode: Some(threads::PermissionMode::Ask),
+        forked_from: None,
     }
 }
 

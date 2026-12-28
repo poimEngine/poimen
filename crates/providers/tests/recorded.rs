@@ -1,6 +1,6 @@
 //! Conversations of the real agents with a model that was not real. Whatever Poimen said
 //! then, it has to say again. `certify.py --record` makes them.
-use poimen_domain::thread::{AgentEvent, Ending, ItemKind};
+use poimen_domain::thread::{AgentEvent, Ending, ItemKind, Usage};
 use poimen_providers::acp::{Acp, Fault};
 use serde_json::Value;
 use std::collections::{BTreeMap, VecDeque};
@@ -12,6 +12,7 @@ struct Talk {
     said: String,
     results: String,
     fault: Option<Fault>,
+    usage: Vec<Usage>,
 }
 
 /// One for each process of the agent.
@@ -66,6 +67,7 @@ fn one(name: &str, lines: &[(&str, Value)]) -> Talk {
                         _ => {}
                     },
                     AgentEvent::EndTurn(ending) => out.endings.push(ending),
+                    AgentEvent::Usage(usage) => out.usage.push(usage),
                     _ => {}
                 }
             }
@@ -133,4 +135,37 @@ fn a_plan_that_the_user_accepts_changes_the_mode_within_the_limits() {
     };
     assert_eq!((good.fault, &*good.endings), (None, &[Ending::Done; 2][..]));
     assert_eq!(bad.fault, Some(Fault::Mode));
+}
+
+#[test]
+fn usage_keeps_what_each_agent_reports_and_nothing_else() {
+    let claude = replay("claude-recovery").remove(0);
+    let last = |talk: &Talk, f: fn(&Usage) -> bool| talk.usage.iter().rev().find(|u| f(u)).cloned();
+    let window = last(&claude, |u| u.session_cost.is_some()).unwrap();
+    assert_eq!(window.session_cost.as_deref(), Some("0.00042"));
+    assert_eq!(window.currency.as_deref(), Some("USD"));
+    assert_eq!(window.model.as_deref(), Some("claude-opus-5-6"));
+    assert_eq!(
+        (window.context_used, window.context_size),
+        (Some(15), Some(1_000_000))
+    );
+    assert_eq!(window.account.as_deref(), Some("Anthropic API key"));
+    let turn = last(&claude, |u| u.total_tokens.is_some()).unwrap();
+    assert_eq!(
+        (turn.input_tokens, turn.output_tokens, turn.total_tokens),
+        (Some(20), Some(10), Some(30))
+    );
+    // Claude does not report thought tokens: unknown, not zero.
+    assert_eq!(turn.thought_tokens, None);
+
+    let codex = replay("codex-recovery").remove(0);
+    let turn = last(&codex, |u| u.total_tokens.is_some()).unwrap();
+    assert_eq!(turn.thought_tokens, Some(0));
+    // Codex names neither its model nor a cost.
+    assert!(
+        codex
+            .usage
+            .iter()
+            .all(|u| u.model.is_none() && u.session_cost.is_none())
+    );
 }

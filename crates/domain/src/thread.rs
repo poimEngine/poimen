@@ -30,6 +30,9 @@ pub enum ItemKind {
     Plan,
     Request,
     Error,
+    /// Written by Poimen, not by the agent: for example that it could not go on
+    /// with its earlier session and got a summary instead.
+    Notice,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -234,7 +237,43 @@ pub enum AgentEvent {
         of: Option<String>,
         ask: Ask,
     },
+    /// What the provider reported about the cost of the turn. Every field it
+    /// leaves out stays `None`: unknown, never zero.
+    Usage(Usage),
     EndTurn(Ending),
+}
+
+/// Usage as the provider reported it (P68). Nothing here is estimated.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct Usage {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub account: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    /// Tokens of this turn.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub input_tokens: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output_tokens: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cached_read_tokens: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cached_write_tokens: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thought_tokens: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub total_tokens: Option<u64>,
+    /// Tokens in the context window after the turn, and its size.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context_used: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context_size: Option<u64>,
+    /// What the whole provider session has cost so far, as a decimal text.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_cost: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub currency: Option<String>,
 }
 
 /// Split where a character starts, `size` bytes at most.

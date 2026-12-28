@@ -815,6 +815,11 @@
           "const": "reasoning_summary",
           "description": "The summary the provider publishes, never the private reasoning.",
           "type": "string"
+        },
+        {
+          "const": "notice",
+          "description": "Written by Poimen, not by the agent: for example that it could not go on\nwith its earlier session and got a summary instead.",
+          "type": "string"
         }
       ]
     },
@@ -1727,6 +1732,22 @@
         },
         {
           "properties": {
+            "type": {
+              "const": "thread_usage",
+              "type": "string"
+            },
+            "usage": {
+              "$ref": "#/$defs/ThreadUsage"
+            }
+          },
+          "required": [
+            "type",
+            "usage"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
             "page": {
               "$ref": "#/$defs/ThreadRequests"
             },
@@ -2292,6 +2313,26 @@
       ],
       "type": "object"
     },
+    "ThreadFork": {
+      "properties": {
+        "thread": {
+          "format": "uuid",
+          "type": "string"
+        },
+        "turn": {
+          "description": "The last turn it copies. Absent: all of them.",
+          "format": "uuid",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "thread"
+      ],
+      "type": "object"
+    },
     "ThreadInfo": {
       "properties": {
         "agent": {
@@ -2311,6 +2352,17 @@
         },
         "cwd": {
           "$ref": "#/$defs/GitPath"
+        },
+        "forked_from": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ThreadFork"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "The thread it was forked from (P66)."
         },
         "last": {
           "description": "The number of its last event.",
@@ -2572,6 +2624,261 @@
         "used",
         "quota",
         "nearly_full"
+      ],
+      "type": "object"
+    },
+    "ThreadUsage": {
+      "properties": {
+        "omitted": {
+          "default": 0,
+          "description": "Older turns left out of `turns`. The totals count them.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "thread": {
+          "format": "uuid",
+          "type": "string"
+        },
+        "totals": {
+          "items": {
+            "$ref": "#/$defs/UsageTotal"
+          },
+          "type": "array"
+        },
+        "turns": {
+          "description": "The last turns with usage, oldest first.",
+          "items": {
+            "$ref": "#/$defs/TurnUsage"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "thread",
+        "turns",
+        "totals"
+      ],
+      "type": "object"
+    },
+    "TurnUsage": {
+      "description": "What one turn cost, as its provider reported it (P68).",
+      "properties": {
+        "account": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "cached_read_tokens": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "cached_write_tokens": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "context_size": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "context_used": {
+          "description": "Tokens in the context window after the turn, and its size.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "currency": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "input_tokens": {
+          "description": "Tokens of this turn.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "model": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "output_tokens": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "session_cost": {
+          "description": "What the whole provider session has cost so far, as a decimal text.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "thought_tokens": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "total_tokens": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "turn": {
+          "format": "uuid",
+          "type": "string"
+        },
+        "vendor": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "turn"
+      ],
+      "type": "object"
+    },
+    "UsageTotal": {
+      "description": "The turns of one vendor, account and model together. A token count is\nabsent when any of those turns did not report it. The context window is\nnever added up. `session_cost` adds the last cost of every provider\nsession, and is absent when they used more than one currency.",
+      "properties": {
+        "account": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "cached_read_tokens": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "cached_write_tokens": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "context_size": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "context_used": {
+          "description": "Tokens in the context window after the turn, and its size.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "currency": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "input_tokens": {
+          "description": "Tokens of this turn.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "model": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "output_tokens": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "session_cost": {
+          "description": "What the whole provider session has cost so far, as a decimal text.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "thought_tokens": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "total_tokens": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "turns": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "vendor": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "turns"
       ],
       "type": "object"
     }

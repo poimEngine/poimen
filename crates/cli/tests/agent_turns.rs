@@ -54,6 +54,7 @@ fn config() -> String {
     let mut out = "schema_version = 1\n".to_string();
     for name in [
         "complete",
+        "resumable",
         "limit",
         "files",
         "permission",
@@ -453,6 +454,18 @@ fn two_turns_use_the_same_agent() {
     let said = d.text(thread, ItemKind::AgentMessage);
     assert_eq!(said, "Hello worldDone.Hello againDone.");
     assert_eq!(d.processes(), agents);
+    // Both turns reported their tokens; nobody named a model or a cost.
+    let out = d.run(&["thread", "usage", &thread.to_string()]);
+    assert!(out.status.success(), "{out:?}");
+    let usage: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    let usage = &usage["usage"];
+    assert_eq!(usage["turns"].as_array().unwrap().len(), 2);
+    let total = &usage["totals"][0];
+    assert_eq!(
+        (total["turns"].as_u64(), total["total_tokens"].as_u64()),
+        (Some(2), Some(20))
+    );
+    assert!(total.get("model").is_none() && total.get("session_cost").is_none());
     // Closing the agent leaves the conversation ready for another one.
     assert!(d.run(&["stop", "s1"]).status.success());
     until("the agent stayed", || !d.info(thread).agent);
@@ -2169,4 +2182,70 @@ fn an_agent_that_was_uninstalled_goes_on_and_the_next_one_waits_for_it() {
     d.step("four");
     d.resume(thread);
     until("not resumed", || d.endings(thread).len() == 4);
+}
+
+#[test]
+fn a_thread_goes_on_with_its_session_and_a_fork_copies_it_or_reads_a_summary() {
+    let d = Daemon::start("resumable");
+    let (thread, ending) = d.turn("resumable");
+    assert_eq!(ending, Ending::Done);
+    assert!(
+        d.text(thread, ItemKind::AgentMessage)
+            .starts_with("[new] Hello world")
+    );
+    let Reply::ThreadEvents { page } = d.call(Operation::ThreadRead {
+        thread,
+        after: 0,
+        wait_ms: 0,
+    }) else {
+        panic!()
+    };
+    let first_turn = page.events[0].turn;
+
+    // A new process of the same thread resumes the provider session.
+    assert!(d.run(&["stop", "s1"]).status.success());
+    until("the agent stayed", || !d.info(thread).agent);
+    assert_eq!(d.send(thread, "resumable", "again"), "working");
+    until("no second turn", || d.endings(thread).len() == 2);
+    let said = d.text(thread, ItemKind::AgentMessage);
+    assert!(said.contains("[resumed] Hello again"), "{said}");
+    assert_eq!(d.text(thread, ItemKind::Notice), "");
+
+    // A fork at the end copies the session; the source does not change.
+    let before = d.changes(thread);
+    let out = d.run(&["thread", "fork", &thread.to_string(), "--title", "copy"]);
+    assert!(out.status.success(), "{out:?}");
+    let fork: Value = serde_json::from_slice(&out.stdout).unwrap();
+    let fork: Uuid = fork["thread"]["thread"].as_str().unwrap().parse().unwrap();
+    assert_eq!(d.info(fork).forked_from.unwrap().thread, thread);
+    assert_eq!(d.info(fork).vendor.as_deref(), Some("resumable"));
+    assert_eq!(d.send(fork, "resumable", "branch"), "working");
+    until("the fork did not answer", || d.endings(fork).len() == 1);
+    assert!(
+        d.text(fork, ItemKind::AgentMessage)
+            .contains("[forked] Hello branch")
+    );
+    assert_eq!(d.changes(thread), before);
+
+    // From an earlier turn there is no session to copy: a summary, and a notice.
+    let first = first_turn.to_string();
+    let out = d.run(&["thread", "fork", &thread.to_string(), "--turn", &first]);
+    assert!(out.status.success(), "{out:?}");
+    let early: Value = serde_json::from_slice(&out.stdout).unwrap();
+    let early: Uuid = early["thread"]["thread"].as_str().unwrap().parse().unwrap();
+    assert_eq!(d.send(early, "resumable", "earlier"), "working");
+    until("the early fork did not answer", || {
+        d.endings(early).len() == 1
+    });
+    let said = d.text(early, ItemKind::AgentMessage);
+    assert!(said.starts_with("[new] Hello [Poimen]"), "{said}");
+    assert!(
+        said.contains("User: world") && !said.contains("again"),
+        "{said}"
+    );
+    assert!(d.text(early, ItemKind::Notice).contains("not the same"));
+
+    // A turn of another thread is refused.
+    let other = d.run(&["thread", "fork", &fork.to_string(), "--turn", &first]);
+    assert!(!other.status.success());
 }

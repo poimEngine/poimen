@@ -13,7 +13,7 @@ use poimen_domain::topology::MachineId;
 use poimen_protocol::holder::FrameKind;
 use poimen_protocol::v2::threads::{MAX_MESSAGE, RequestAnswer, SentMessage, ThreadRequest};
 use poimen_protocol::{ErrorCode, ResponseBody};
-use poimen_providers::acp::{Acp, Fault, failure};
+use poimen_providers::acp::{Acp, Fault, Origin, failure};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
@@ -50,6 +50,9 @@ pub(super) struct Talk {
     message: Option<String>,
     /// It takes no more messages. They wait for the next process.
     closing: bool,
+    /// Goes before the first message if the agent could not go on with its
+    /// earlier session (P66).
+    summary: Option<String>,
 }
 
 /// What a new daemon needs to go on with the agent. Lines are saved here before
@@ -61,6 +64,8 @@ struct Connection {
     /// holder drops the ones that it already had.
     input_seq: u64,
     lines: Vec<String>,
+    #[serde(default)]
+    summary: Option<String>,
 }
 
 impl Talk {
@@ -75,6 +80,7 @@ impl Talk {
             acp: acp.clone(),
             input_seq: self.input_seq,
             lines: self.lines.iter().chain(lines).cloned().collect(),
+            summary: self.summary.clone(),
         };
         serde_json::to_string(&connection).ok()
     }
@@ -83,8 +89,11 @@ impl Talk {
     /// turn: a new daemon gives it the same number, and it does not arrive twice.
     fn flush(&mut self) -> io::Result<()> {
         if self.acp.ready()
-            && let Some(message) = self.message.take()
+            && let Some(mut message) = self.message.take()
         {
+            if let Some(summary) = self.summary.take().filter(|_| !self.acp.continued()) {
+                message = format!("{summary}\n\n{message}");
+            }
             self.lines.extend(self.acp.prompt(&message));
         }
         if let Some(out) = &mut self.out {
@@ -299,8 +308,19 @@ fn run(
             return close(shared, thread, None, failure(NOT_STARTED));
         }
     };
-    let (mut acp, first) = Acp::start(&cwd, &agent.mode);
+    // A thread goes on with its own provider session, or a fork with the one it
+    // copies. Without that capability the agent reads a summary.
+    let continuation = lock(&shared.store).continuation(thread).unwrap_or_default();
+    let origin = match (continuation.resume, continuation.fork) {
+        (Some(session), _) => Origin::Resume(session),
+        (None, Some(session)) => Origin::Fork(session),
+        (None, None) => Origin::New,
+    };
+    let (mut acp, first) = Acp::start_from(&cwd, &agent.mode, origin);
     acp.allow(agent.allowed.clone());
+    if continuation.summary.is_some() {
+        acp.summarise();
+    }
     let talk = Arc::new(Mutex::new(Talk {
         acp,
         session: None,
@@ -309,6 +329,7 @@ fn run(
         input_seq: 0,
         message: Some(message),
         closing: false,
+        summary: continuation.summary,
     }));
     live.insert(thread, talk.clone());
     drop(live);
@@ -729,6 +750,7 @@ fn resume(shared: &Arc<Shared>, thread: Uuid, session: SessionId) -> bool {
         input_seq: connection.input_seq,
         message,
         closing: false,
+        summary: connection.summary,
     }));
     // An answer can come before the agent is reached.
     lock(&shared.conversations).insert(thread, talk.clone());

@@ -144,6 +144,23 @@ Lee `ask.detail` antes de aceptar: contiene el comando o los cambios. El valor d
 
 Un mensaje enviado durante un turno queda en cola. `stop` y `steer` actúan sobre el último turno; `--turn UID` nombra uno concreto.
 
+## Reanudar y bifurcar
+
+- **Reanudar:** si el agente de un hilo se cerró, el siguiente mensaje abre otro proceso que continúa la sesión del proveedor, siempre que el agente declare `resume` y lo confirme. Claude (`claude-agent-acp`) y Codex (`codex-acp`) lo declaran. Un hilo que tiene un agente abierto no se puede continuar en otro proceso.
+- **Bifurcar:** `poimen thread fork THREAD [--turn UID] [--title TEXT] [--worktree]` crea un hilo nuevo a partir de otro, sin cambiar el original. Sin `--turn`, o con el último turno, el agente copia la sesión (`fork`) si sabe hacerlo. Desde un turno anterior no hay sesión que copiar.
+- **Sin contexto idéntico:** cuando el agente no puede continuar ni copiar la sesión, recibe delante de tu mensaje un resumen de lo que se dijo hasta ese turno (los últimos 16 KiB), y el hilo muestra un aviso de Poimen: el contexto no es el mismo.
+- `--worktree` crea un worktree de Git nuevo desde `HEAD` (en `_worktrees/poimen-fork-…`) para que la bifurcación escriba aparte. Lo que no esté confirmado en el original no pasa al worktree.
+- `poimen thread show` indica el origen en `forked_from`.
+
+## Consumo de un hilo
+
+`poimen thread usage THREAD` devuelve en JSON lo que el proveedor informó de cada turno: tokens de entrada, salida, caché y razonamiento, el contexto usado sobre el total y el coste acumulado de la sesión, con el modelo y la cuenta cuando el agente los nombra.
+
+- Un dato que falta en el JSON es **desconocido**, no cero. Codex, por ejemplo, no informa del modelo ni del coste.
+- `totals` agrupa los turnos por vendor, cuenta y modelo, sin mezclarlos. Un total de tokens desaparece si algún turno del grupo no lo informó. El contexto no se suma nunca. El coste suma el último valor de cada sesión del proveedor, y desaparece si hay más de una moneda.
+- Poimen no estima nada ni lee archivos o historiales del proveedor: solo guarda lo que el agente manda en la conversación. Repetir o recuperar un evento no suma dos veces.
+- Se muestran los últimos 100 turnos; `omitted` cuenta los anteriores, que sí entran en los totales. Los datos se borran con el hilo.
+
 ## Cerrar y borrar
 
 `close T` detiene el proceso del agente. El texto se conserva, pero el agente olvida la conversación. `delete T --yes` borra la conversación para siempre; antes hay que cerrar el agente.

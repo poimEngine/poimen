@@ -87,6 +87,7 @@ pub(super) fn item(item: &Item, columns: usize) -> Vec<String> {
         Some(Plan) => "Plan",
         Some(Request) => "Asks",
         Some(Error) => "Error",
+        Some(Notice) => "Poimen",
     };
     let text = item.text.trim_end_matches('\n');
     if item.folds() || matches!(item.kind, Some(Request | Error)) {

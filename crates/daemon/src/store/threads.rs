@@ -7,13 +7,14 @@ use poimen_domain::{
     session::SessionId,
     thread::{
         AgentEvent, Ask, ChoiceKind, Ending, ItemKind, MAX_EVENT_TEXT, MAX_ITEM_NAME,
-        MAX_THREAD_TITLE, STEER_ITEM, THREAD_MARK, ThreadChange, ThreadEvent, chunks, clip, fills,
+        MAX_THREAD_TITLE, STEER_ITEM, THREAD_MARK, ThreadChange, ThreadEvent, Usage, chunks, clip,
+        fills,
     },
     topology::{MachineId, WorkspaceId},
 };
 use poimen_protocol::v2::threads::{
     PermissionMode, QueuedMessage, RequestAnswer, RequestDecision, SentMessage, ThreadQueue,
-    ThreadRequest, ThreadRequests,
+    ThreadRequest, ThreadRequests, ThreadUsage, TurnUsage, UsageTotal,
 };
 use poimen_protocol::{MAX_FRAME_LEN, v2::ENVELOPE_BUDGET};
 use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
@@ -89,6 +90,15 @@ pub(crate) const SCHEMA: &str = "
     CREATE UNIQUE INDEX IF NOT EXISTS thread_request_item
         ON thread_requests(thread_uid,turn_uid,item);
     CREATE UNIQUE INDEX IF NOT EXISTS thread_message_place ON thread_messages(thread_uid,place);
+    CREATE TABLE IF NOT EXISTS thread_forks (
+        thread_uid TEXT PRIMARY KEY REFERENCES threads(uid) ON DELETE CASCADE,
+        source_thread TEXT NOT NULL, source_turn TEXT, provider_session TEXT
+    ) STRICT;
+    CREATE TABLE IF NOT EXISTS thread_usage (
+        thread_uid TEXT NOT NULL REFERENCES threads(uid) ON DELETE CASCADE,
+        turn_uid TEXT NOT NULL, attempt_uid TEXT, vendor TEXT, usage TEXT NOT NULL,
+        PRIMARY KEY(thread_uid,turn_uid)
+    ) STRICT;
 ";
 /// What a row costs besides its text, so that many tiny events also count.
 const EVENT_COST: i64 = 160;
@@ -191,7 +201,32 @@ pub struct ThreadRecord {
     pub requests: u32,
     pub role: Option<String>,
     pub mode: Option<PermissionMode>,
+    pub origin: Option<ThreadOrigin>,
 }
+
+/// Where a forked thread comes from (P66).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ThreadOrigin {
+    pub thread: Uuid,
+    /// The last turn it copies. `None`: all of them.
+    pub turn: Option<Uuid>,
+    /// The provider session to fork natively, when the fork starts at its end.
+    pub provider_session: Option<String>,
+}
+
+/// How the next agent process of a thread should begin.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Continuation {
+    /// Go on with this provider session of the thread itself.
+    pub resume: Option<String>,
+    /// Or copy this one, for the first process of a fork.
+    pub fork: Option<String>,
+    /// What the agent reads instead when it cannot do either.
+    pub summary: Option<String>,
+}
+
+/// The most a summary takes; it keeps the end of the conversation.
+const MAX_SUMMARY: usize = 16 * 1024;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ThreadAttempt {
@@ -492,10 +527,111 @@ fn apply(
                 )?;
                 touch(tx, owner, thread)?;
             }
+            AgentEvent::Usage(usage) => record_usage(tx, thread, turn()?, &usage)?,
             AgentEvent::EndTurn(ending) => end_turn(tx, owner, thread, turn()?, ending)?,
         }
     }
     Ok(())
+}
+
+/// One row per turn. A field the provider reports again replaces the old one,
+/// so a repeated or recovered event never counts twice.
+fn record_usage(tx: &Transaction<'_>, thread: Uuid, turn: Uuid, usage: &Usage) -> Result<()> {
+    let key = params![thread.to_string(), turn.to_string()];
+    let old: Option<String> = tx
+        .query_row(
+            "SELECT usage FROM thread_usage WHERE thread_uid=?1 AND turn_uid=?2",
+            key,
+            |r| r.get(0),
+        )
+        .optional()?;
+    let mut merged = match old {
+        Some(text) => serde_json::from_str(&text)?,
+        None => serde_json::Map::new(),
+    };
+    // Absent fields are not serialized, so only what it reports now replaces.
+    if let serde_json::Value::Object(new) = serde_json::to_value(usage)? {
+        merged.extend(new);
+    }
+    tx.execute(
+        "INSERT INTO thread_usage(thread_uid,turn_uid,attempt_uid,vendor,usage)
+         VALUES(?1,?2,
+             (SELECT uid FROM thread_attempts WHERE thread_uid=?1 AND ended=0),
+             (SELECT vendor FROM thread_queues WHERE thread_uid=?1),?3)
+         ON CONFLICT(thread_uid,turn_uid) DO UPDATE SET usage=excluded.usage",
+        params![
+            thread.to_string(),
+            turn.to_string(),
+            serde_json::to_string(&merged)?
+        ],
+    )?;
+    Ok(())
+}
+
+/// Turns shown one by one in a usage reply. The totals count all of them.
+// ponytail: a fixed window that fits one frame; page with `after` if threads grow longer.
+const USAGE_TURNS: usize = 100;
+
+/// The attempt, the vendor and the usage of one turn.
+type UsageRow = (Option<String>, Option<String>, Usage);
+
+/// Add up the turns of one vendor, account and model (see `UsageTotal`).
+fn usage_totals(rows: &[UsageRow]) -> Vec<UsageTotal> {
+    type Key = (Option<String>, Option<String>, Option<String>);
+    let mut groups: Vec<(Key, Vec<&UsageRow>)> = Vec::new();
+    for row in rows {
+        let key = (row.1.clone(), row.2.account.clone(), row.2.model.clone());
+        match groups.iter_mut().find(|g| g.0 == key) {
+            Some(group) => group.1.push(row),
+            None => groups.push((key, vec![row])),
+        }
+    }
+    groups
+        .into_iter()
+        .map(|((vendor, account, model), turns)| {
+            let sum =
+                |f: fn(&Usage) -> Option<u64>| turns.iter().map(|t| f(&t.2)).sum::<Option<u64>>();
+            // The cost is of the whole provider session: keep the last one of each.
+            let mut last: Vec<(&Option<String>, &str, &Option<String>)> = Vec::new();
+            for t in turns.iter().filter(|t| t.2.session_cost.is_some()) {
+                let cost = t.2.session_cost.as_deref().unwrap_or_default();
+                match last.iter_mut().find(|l| l.0 == &t.0) {
+                    Some(l) => *l = (&t.0, cost, &t.2.currency),
+                    None => last.push((&t.0, cost, &t.2.currency)),
+                }
+            }
+            let currency = last.first().and_then(|l| l.2.clone());
+            let one_currency = last.iter().all(|l| *l.2 == currency);
+            let cost = (!last.is_empty() && one_currency)
+                .then(|| {
+                    last.iter()
+                        .map(|l| l.1.parse::<f64>().ok())
+                        .sum::<Option<f64>>()
+                })
+                .flatten()
+                .map(|c| {
+                    let text = format!("{c:.6}");
+                    text.trim_end_matches('0').trim_end_matches('.').to_string()
+                });
+            UsageTotal {
+                vendor,
+                turns: turns.len() as u64,
+                usage: Usage {
+                    account,
+                    model,
+                    input_tokens: sum(|u| u.input_tokens),
+                    output_tokens: sum(|u| u.output_tokens),
+                    cached_read_tokens: sum(|u| u.cached_read_tokens),
+                    cached_write_tokens: sum(|u| u.cached_write_tokens),
+                    thought_tokens: sum(|u| u.thought_tokens),
+                    total_tokens: sum(|u| u.total_tokens),
+                    currency: cost.as_ref().and(currency),
+                    session_cost: cost,
+                    ..Usage::default()
+                },
+            }
+        })
+        .collect()
 }
 
 /// Does nothing without waiting messages, so it never stops a later one.
@@ -843,11 +979,18 @@ impl Store {
                         mode: r
                             .get::<_, Option<String>>(11)?
                             .map(|m| PermissionMode::parse(&m).unwrap_or(PermissionMode::Deny)),
+                        origin: None,
                     })
                 },
             )
             .optional()?
             .ok_or(ThreadError::Missing)
+            .and_then(|record| {
+                Ok(ThreadRecord {
+                    origin: self.thread_origin(uid)?,
+                    ..record
+                })
+            })
     }
 
     /// Newest first, from the one before `before`.
@@ -1653,6 +1796,221 @@ impl Store {
             events.push(event);
         }
         Ok(events)
+    }
+
+    /// A new thread `uid` that starts from `source` up to `turn` (all of it
+    /// without one). `source` is not changed. Repeating the call returns it.
+    pub fn fork_thread(
+        &mut self,
+        owner: &MachineId,
+        source: Uuid,
+        uid: Uuid,
+        turn: Option<Uuid>,
+        title: &str,
+        cwd: &Path,
+    ) -> Result<ThreadRecord> {
+        let from = self.thread(source)?;
+        if let Some(origin) = self.thread_origin(uid)? {
+            return match origin.thread == source && origin.turn == turn {
+                true => self.thread(uid),
+                false => Err(ThreadError::Conflict),
+            };
+        }
+        let turns = self.ended_turns(source)?;
+        // Only a turn of this thread that is over.
+        if turn.is_some_and(|t| !turns.contains(&t)) {
+            return Err(ThreadError::Invalid);
+        }
+        // A native copy has all of the session: only when the fork starts at its end.
+        let native = (turn.is_none() || turn == turns.last().copied())
+            && self.active_turn(source)?.is_none();
+        let session = match native {
+            true => self.last_provider_session(source)?,
+            false => None,
+        };
+        let workspace = from
+            .resource
+            .workspace
+            .parse()
+            .map_err(|_| ThreadError::Invalid)?;
+        let record = self.create_thread(
+            owner,
+            workspace,
+            uid,
+            title,
+            cwd,
+            from.role.as_deref(),
+            from.mode,
+        )?;
+        let tx = self.thread_tx()?;
+        tx.execute(
+            "INSERT INTO thread_forks VALUES(?1,?2,?3,?4)",
+            params![
+                uid.to_string(),
+                source.to_string(),
+                turn.map(|t| t.to_string()),
+                session
+            ],
+        )?;
+        if let Some(vendor) = &from.vendor {
+            tx.execute(
+                "INSERT INTO thread_queues VALUES(?1,?2,0,0)",
+                params![uid.to_string(), vendor],
+            )?;
+        }
+        tx.commit()?;
+        drop(record);
+        self.thread(uid)
+    }
+
+    pub fn thread_origin(&self, thread: Uuid) -> Result<Option<ThreadOrigin>> {
+        let row: Option<(String, Option<String>, Option<String>)> = self
+            .conn
+            .query_row(
+                "SELECT source_thread,source_turn,provider_session FROM thread_forks
+                 WHERE thread_uid=?1",
+                [thread.to_string()],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .optional()?;
+        let uid = |t: String| t.parse().map_err(|_| ThreadError::Invalid);
+        row.map(|(source, turn, provider_session)| {
+            Ok(ThreadOrigin {
+                thread: uid(source)?,
+                turn: turn.map(uid).transpose()?,
+                provider_session,
+            })
+        })
+        .transpose()
+    }
+
+    /// The provider session of the last agent process that named one.
+    fn last_provider_session(&self, thread: Uuid) -> Result<Option<String>> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT provider_session FROM thread_attempts
+                 WHERE thread_uid=?1 AND provider_session IS NOT NULL ORDER BY rowid DESC LIMIT 1",
+                [thread.to_string()],
+                |r| r.get(0),
+            )
+            .optional()?)
+    }
+
+    /// Turns that ended, oldest first.
+    fn ended_turns(&self, thread: Uuid) -> Result<Vec<Uuid>> {
+        let mut query = self.conn.prepare_cached(
+            "SELECT turn_uid FROM thread_events WHERE thread_uid=?1
+             AND json_extract(change,'$.op')='turn_ended' ORDER BY seq",
+        )?;
+        let rows = query.query_map([thread.to_string()], |r| r.get::<_, String>(0))?;
+        rows.map(|t| t?.parse().map_err(|_| ThreadError::Invalid))
+            .collect()
+    }
+
+    /// How the next agent process of `thread` begins: with its own provider
+    /// session, with the copy of a fork, and the summary it reads otherwise.
+    pub fn continuation(&self, thread: Uuid) -> Result<Continuation> {
+        if let Some(session) = self.last_provider_session(thread)? {
+            let until = self.ended_turns(thread)?.last().copied();
+            return Ok(Continuation {
+                resume: Some(session),
+                summary: self.summary(thread, until)?,
+                ..Continuation::default()
+            });
+        }
+        let Some(origin) = self.thread_origin(thread)? else {
+            return Ok(Continuation::default());
+        };
+        let until = match origin.turn {
+            Some(turn) => Some(turn),
+            None => self.ended_turns(origin.thread)?.last().copied(),
+        };
+        Ok(Continuation {
+            fork: origin.provider_session,
+            summary: self.summary(origin.thread, until)?,
+            ..Continuation::default()
+        })
+    }
+
+    /// What the user and the agent said, up to the end of `until`.
+    fn summary(&self, thread: Uuid, until: Option<Uuid>) -> Result<Option<String>> {
+        let Some(until) = until else { return Ok(None) };
+        let mut query = self.conn.prepare_cached(
+            "SELECT turn_uid,change FROM thread_events WHERE thread_uid=?1 ORDER BY seq",
+        )?;
+        let mut rows = query.query([thread.to_string()])?;
+        let (mut said, mut kinds) = (String::new(), std::collections::BTreeMap::new());
+        let mut reached = false;
+        while let Some(row) = rows.next()? {
+            let turn: String = row.get(0)?;
+            let here = turn == until.to_string();
+            if reached && !here {
+                break;
+            }
+            reached |= here;
+            match serde_json::from_str(&row.get::<_, String>(1)?)? {
+                ThreadChange::ItemOpened { item, kind, .. } => {
+                    let who = match kind {
+                        ItemKind::UserMessage => "User",
+                        ItemKind::AgentMessage => "Agent",
+                        _ => continue,
+                    };
+                    said.push_str(&format!("\n{who}: "));
+                    kinds.insert(item, ());
+                }
+                ThreadChange::ItemText { item, text } if kinds.contains_key(&item) => {
+                    said.push_str(&text)
+                }
+                _ => {}
+            }
+        }
+        if said.is_empty() {
+            return Ok(None);
+        }
+        let start = said.ceil_char_boundary(said.len().saturating_sub(MAX_SUMMARY));
+        Ok(Some(format!(
+            "[Poimen] This conversation goes on from an earlier one that you cannot see. \
+             Here is what was said, the most recent part if it was long:\n{}\n[End of the earlier conversation]",
+            said[start..].trim()
+        )))
+    }
+
+    /// Usage of every turn of a thread (P68).
+    pub fn thread_usage(&self, thread: Uuid) -> Result<ThreadUsage> {
+        self.thread(thread)?;
+        let mut query = self.conn.prepare_cached(
+            "SELECT turn_uid,attempt_uid,vendor,usage FROM thread_usage
+             WHERE thread_uid=?1 ORDER BY rowid",
+        )?;
+        let mut rows = Vec::new();
+        let mut turns = Vec::new();
+        for row in query.query_map([thread.to_string()], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get(1)?,
+                r.get(2)?,
+                r.get::<_, String>(3)?,
+            ))
+        })? {
+            let (turn, attempt, vendor, usage): (String, Option<String>, Option<String>, String) =
+                row?;
+            let usage: Usage = serde_json::from_str(&usage)?;
+            turns.push(TurnUsage {
+                turn: turn.parse().map_err(|_| ThreadError::Invalid)?,
+                vendor: vendor.clone(),
+                usage: usage.clone(),
+            });
+            rows.push((attempt, vendor, usage));
+        }
+        let omitted = turns.len().saturating_sub(USAGE_TURNS);
+        turns.drain(..omitted);
+        Ok(ThreadUsage {
+            thread,
+            turns,
+            omitted: omitted as u64,
+            totals: usage_totals(&rows),
+        })
     }
 
     /// Remove a thread and its text, also from the files. Only its UID stays.

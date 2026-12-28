@@ -1713,7 +1713,7 @@
   "thread_answer": {
     "invalid_request": {
       "deadline_ms": 800000,
-      "id": 55,
+      "id": 57,
       "operation": {
         "answer": {
           "id": "allow",
@@ -1727,7 +1727,7 @@
       }
     },
     "rejection": {
-      "id": 55,
+      "id": 57,
       "result": {
         "code": "invalid_request",
         "message": "invalid_request",
@@ -1736,7 +1736,7 @@
     },
     "request": {
       "deadline_ms": 800000,
-      "id": 55,
+      "id": 57,
       "operation": {
         "answer": {
           "id": "allow",
@@ -1749,7 +1749,7 @@
       }
     },
     "response": {
-      "id": 55,
+      "id": 57,
       "result": {
         "request": {
           "ask": {
@@ -1792,7 +1792,7 @@
   "thread_close": {
     "invalid_request": {
       "deadline_ms": 800000,
-      "id": 56,
+      "id": 58,
       "operation": {
         "method": "thread_close",
         "principal": "untrusted",
@@ -1800,7 +1800,7 @@
       }
     },
     "rejection": {
-      "id": 56,
+      "id": 58,
       "result": {
         "code": "invalid_request",
         "message": "invalid_request",
@@ -1809,14 +1809,14 @@
     },
     "request": {
       "deadline_ms": 800000,
-      "id": 56,
+      "id": 58,
       "operation": {
         "method": "thread_close",
         "thread": "01990402-0000-7000-8000-000000000014"
       }
     },
     "response": {
-      "id": 56,
+      "id": 58,
       "result": {
         "thread": {
           "agent": true,
@@ -1934,6 +1934,70 @@
       "result": {
         "thread": "01990402-0000-7000-8000-000000000014",
         "type": "thread_deleted"
+      }
+    }
+  },
+  "thread_fork": {
+    "invalid_request": {
+      "deadline_ms": 800000,
+      "id": 54,
+      "operation": {
+        "method": "thread_fork",
+        "principal": "untrusted",
+        "request_id": "01990402-0000-7000-8000-000000000016",
+        "thread": "01990402-0000-7000-8000-000000000014",
+        "title": "Try another parser",
+        "turn": "01990402-0000-7000-8000-000000000015",
+        "worktree": false
+      }
+    },
+    "rejection": {
+      "id": 54,
+      "result": {
+        "code": "invalid_request",
+        "message": "invalid_request",
+        "type": "error"
+      }
+    },
+    "request": {
+      "deadline_ms": 800000,
+      "id": 54,
+      "operation": {
+        "method": "thread_fork",
+        "request_id": "01990402-0000-7000-8000-000000000016",
+        "thread": "01990402-0000-7000-8000-000000000014",
+        "title": "Try another parser",
+        "turn": "01990402-0000-7000-8000-000000000015",
+        "worktree": false
+      }
+    },
+    "response": {
+      "id": 54,
+      "result": {
+        "thread": {
+          "agent": true,
+          "bytes": 0,
+          "created_at_ms": 1800000000000,
+          "cwd": "L3dvcmsvcHJvamVjdA==",
+          "forked_from": {
+            "thread": "01990402-0000-7000-8000-000000000014",
+            "turn": "01990402-0000-7000-8000-000000000015"
+          },
+          "last": 0,
+          "mode": "ask",
+          "paused": false,
+          "phase": "idle",
+          "queued": 0,
+          "reason": "created",
+          "requests": 0,
+          "role": "reviewer",
+          "steering": true,
+          "thread": "01990402-0000-7000-8000-000000000016",
+          "title": "Try another parser",
+          "vendor": "claude-acp",
+          "workspace": "w1"
+        },
+        "type": "thread"
       }
     }
   },
@@ -2493,7 +2557,7 @@
   "thread_requests": {
     "invalid_request": {
       "deadline_ms": 800000,
-      "id": 54,
+      "id": 56,
       "operation": {
         "after": 0,
         "method": "thread_requests",
@@ -2503,7 +2567,7 @@
       }
     },
     "rejection": {
-      "id": 54,
+      "id": 56,
       "result": {
         "code": "invalid_request",
         "message": "invalid_request",
@@ -2512,7 +2576,7 @@
     },
     "request": {
       "deadline_ms": 800000,
-      "id": 54,
+      "id": 56,
       "operation": {
         "after": 0,
         "method": "thread_requests",
@@ -2521,7 +2585,7 @@
       }
     },
     "response": {
-      "id": 54,
+      "id": 56,
       "result": {
         "page": {
           "requests": [
@@ -2729,6 +2793,71 @@
           "version": 1
         },
         "type": "thread_message"
+      }
+    }
+  },
+  "thread_usage": {
+    "invalid_request": {
+      "deadline_ms": 800000,
+      "id": 55,
+      "operation": {
+        "method": "thread_usage",
+        "principal": "untrusted",
+        "thread": "01990402-0000-7000-8000-000000000014"
+      }
+    },
+    "rejection": {
+      "id": 55,
+      "result": {
+        "code": "invalid_request",
+        "message": "invalid_request",
+        "type": "error"
+      }
+    },
+    "request": {
+      "deadline_ms": 800000,
+      "id": 55,
+      "operation": {
+        "method": "thread_usage",
+        "thread": "01990402-0000-7000-8000-000000000014"
+      }
+    },
+    "response": {
+      "id": 55,
+      "result": {
+        "type": "thread_usage",
+        "usage": {
+          "omitted": 0,
+          "thread": "01990402-0000-7000-8000-000000000014",
+          "totals": [
+            {
+              "account": "Anthropic API key",
+              "currency": "USD",
+              "input_tokens": 20,
+              "model": "claude-opus-5-6",
+              "output_tokens": 10,
+              "session_cost": "0.00042",
+              "total_tokens": 30,
+              "turns": 1,
+              "vendor": "claude"
+            }
+          ],
+          "turns": [
+            {
+              "account": "Anthropic API key",
+              "context_size": 1000000,
+              "context_used": 15,
+              "currency": "USD",
+              "input_tokens": 20,
+              "model": "claude-opus-5-6",
+              "output_tokens": 10,
+              "session_cost": "0.00042",
+              "total_tokens": 30,
+              "turn": "01990402-0000-7000-8000-000000000015",
+              "vendor": "claude"
+            }
+          ]
+        }
       }
     }
   },

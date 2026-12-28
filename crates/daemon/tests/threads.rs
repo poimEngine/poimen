@@ -920,3 +920,130 @@ fn an_agent_that_is_gone_leaves_nothing_of_its_connection() {
     store.interrupt_thread(&me(), thread, vec![]).unwrap();
     assert_eq!(left(), 0);
 }
+
+#[test]
+fn usage_is_kept_per_turn_and_never_counted_twice() {
+    use poimen_domain::thread::Usage;
+    let dir = Fixture::new();
+    let mut store = dir.open();
+    let (thread, attempt) = working(&mut store, 9);
+    let window = Usage {
+        model: Some("MODEL-P68".into()),
+        context_used: Some(15),
+        context_size: Some(1000),
+        session_cost: Some("0.1".into()),
+        currency: Some("USD".into()),
+        ..Usage::default()
+    };
+    let tokens = Usage {
+        input_tokens: Some(20),
+        output_tokens: Some(10),
+        thought_tokens: Some(1),
+        total_tokens: Some(31),
+        ..Usage::default()
+    };
+    let apply = |s: &mut Store, seq, events| s.apply_agent_frame(&me(), attempt, seq, events, None);
+    apply(&mut store, 1, vec![AgentEvent::Usage(window.clone())]).unwrap();
+    apply(&mut store, 2, vec![AgentEvent::Usage(tokens.clone())]).unwrap();
+    // A frame that comes again, and the same report in a new frame after a recovery.
+    assert!(!apply(&mut store, 2, vec![AgentEvent::Usage(tokens.clone())]).unwrap());
+    apply(&mut store, 3, vec![AgentEvent::Usage(tokens.clone())]).unwrap();
+    finish(&mut store, attempt, 4, Ending::Done);
+
+    // The second turn does not report thought tokens and the session costs more.
+    assert!(send(&mut store, thread, Uuid::now_v7(), "again").unwrap().1);
+    let later = Usage {
+        model: Some("MODEL-P68".into()),
+        input_tokens: Some(5),
+        output_tokens: Some(5),
+        total_tokens: Some(10),
+        session_cost: Some("0.3".into()),
+        currency: Some("USD".into()),
+        ..Usage::default()
+    };
+    apply(&mut store, 5, vec![AgentEvent::Usage(later)]).unwrap();
+    finish(&mut store, attempt, 6, Ending::Done);
+
+    let usage = store.thread_usage(thread).unwrap();
+    assert_eq!(usage.turns.len(), 2);
+    let first = &usage.turns[0].usage;
+    assert_eq!(
+        (first.input_tokens, first.context_used),
+        (Some(20), Some(15))
+    );
+    assert_eq!(first.model.as_deref(), Some("MODEL-P68"));
+    assert_eq!(usage.turns[0].vendor.as_deref(), Some("fake"));
+    let [total] = &usage.totals[..] else {
+        panic!("{:?}", usage.totals)
+    };
+    assert_eq!(total.turns, 2);
+    assert_eq!(total.usage.input_tokens, Some(25));
+    assert_eq!(total.usage.total_tokens, Some(41));
+    // One turn did not say it: unknown, not 1.
+    assert_eq!(total.usage.thought_tokens, None);
+    // The windows are never added up; the cost is the last of the session.
+    assert_eq!(total.usage.context_used, None);
+    assert_eq!(total.usage.session_cost.as_deref(), Some("0.3"));
+    assert_eq!(total.usage.currency.as_deref(), Some("USD"));
+
+    store.interrupt_thread(&me(), thread, vec![]).unwrap();
+    store.delete_thread(&me(), thread).unwrap();
+    assert!(store.thread_usage(thread).is_err());
+    assert!(!dir.holds("MODEL-P68"), "the usage rows go with the thread");
+}
+
+#[test]
+fn a_fork_keeps_its_origin_and_the_next_process_knows_how_to_begin() {
+    let dir = Fixture::new();
+    let mut store = dir.open();
+    let (thread, attempt) = working(&mut store, 11);
+    let events = vec![
+        AgentEvent::ProviderSession("provider-9".into()),
+        open("m1", ItemKind::AgentMessage),
+        text("m1", "answer one"),
+    ];
+    store
+        .apply_agent_frame(&me(), attempt, 1, events, None)
+        .unwrap();
+    finish(&mut store, attempt, 2, Ending::Done);
+    let turn = store.thread_events(thread, 0).unwrap()[0].turn;
+
+    // Its own next process resumes, with a summary in case it cannot.
+    let next = store.continuation(thread).unwrap();
+    assert_eq!(next.resume.as_deref(), Some("provider-9"));
+    let summary = next.summary.unwrap();
+    assert!(summary.contains("User: hello") && summary.contains("Agent: answer one"));
+
+    let cwd = Path::new("/tmp");
+    let fork = Uuid::now_v7();
+    let record = store
+        .fork_thread(&me(), thread, fork, Some(turn), "f", cwd)
+        .unwrap();
+    assert_eq!(record.origin.as_ref().unwrap().thread, thread);
+    assert_eq!(record.vendor.as_deref(), Some("fake"));
+    // The same request again is the same fork; another source is a conflict.
+    assert_eq!(
+        store
+            .fork_thread(&me(), thread, fork, Some(turn), "f", cwd)
+            .unwrap()
+            .origin,
+        record.origin
+    );
+    let (other, _) = working(&mut store, 12);
+    assert!(matches!(
+        store.fork_thread(&me(), other, fork, None, "f", cwd),
+        Err(ThreadError::Conflict)
+    ));
+    // Only a turn of the source that is over.
+    assert!(matches!(
+        store.fork_thread(&me(), other, Uuid::now_v7(), Some(turn), "f", cwd),
+        Err(ThreadError::Invalid)
+    ));
+    // The fork begins as a copy of the provider session of its source.
+    let next = store.continuation(fork).unwrap();
+    assert_eq!(
+        (next.resume, next.fork.as_deref()),
+        (None, Some("provider-9"))
+    );
+    assert!(next.summary.unwrap().contains("answer one"));
+}

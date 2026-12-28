@@ -294,6 +294,21 @@ fn matches_request(op: &Operation, reply: &Reply) -> bool {
                     .all(|(e, seq)| e.seq == seq)
         }
         (Operation::ThreadDelete { thread }, Reply::ThreadDeleted { thread: id }) => thread == id,
+        (Operation::ThreadUsage { thread }, Reply::ThreadUsage { usage }) => {
+            *thread == usage.thread
+        }
+        (
+            Operation::ThreadFork {
+                thread, request_id, ..
+            },
+            Reply::Thread { thread: info },
+        ) => {
+            *request_id == info.thread
+                && info
+                    .forked_from
+                    .as_ref()
+                    .is_some_and(|f| f.thread == *thread)
+        }
         (
             Operation::ThreadSend {
                 thread,
