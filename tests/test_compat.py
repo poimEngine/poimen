@@ -77,5 +77,5 @@ class Compatibility(unittest.TestCase):
         self.assertIn('scripts/check/compat --base "$BASE_SHA" --head "$HEAD_SHA"', job)
         for token in ("secrets.", "write", "if:", "GITHUB_TOKEN"):
             self.assertNotIn(token, job)
-        self.assertIn("needs: [checks, compatibility]", text)
+        self.assertIn("needs: [checks, baseline, compatibility]", text)
         self.assertIn('test "${{ needs.compatibility.result }}" = "success"', text)
