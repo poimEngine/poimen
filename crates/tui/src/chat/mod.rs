@@ -12,7 +12,7 @@ use poimen_domain::thread::{ChoiceKind, Ending, ItemKind, ThreadChange, ThreadEv
 use poimen_protocol::v2::git::GitPath;
 use poimen_protocol::v2::threads::{
     Ask, PermissionMode, QueuedMessage, RequestAnswer, ThreadAccess, ThreadInfo, ThreadQueue,
-    ThreadRequest,
+    ThreadRequest, ThreadUsage,
 };
 use poimen_sdk::control::{Operation, Uuid};
 use std::collections::BTreeMap;
@@ -151,6 +151,8 @@ enum Update {
         info: Box<ThreadInfo>,
         requests: Vec<ThreadRequest>,
         queue: Option<ThreadQueue>,
+        /// What the provider reported, absent if the daemon cannot tell.
+        usage: Option<Box<ThreadUsage>>,
     },
     Access(Box<ThreadAccess>),
     /// Whether the daemon took an order, or the code of its refusal.
@@ -210,6 +212,8 @@ enum Mode {
     },
     /// What the agent may do, and the one of the available modes to choose.
     Access(usize),
+    /// What the provider reported about tokens, context and spend (#464).
+    Usage,
 }
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Choice {
@@ -241,6 +245,8 @@ struct Talk {
     access_of: String,
     /// The width of the rows of the items.
     columns: usize,
+    /// The last usage the daemon gave, and when.
+    usage: Option<(ThreadUsage, std::time::Instant)>,
 }
 
 pub(crate) struct Chat {
@@ -338,6 +344,7 @@ impl Chat {
             access: None,
             access_of: String::new(),
             columns: 0,
+            usage: None,
         });
         self.link.watch(Watch::Thread(thread));
     }
@@ -382,8 +389,12 @@ impl Chat {
                 info,
                 requests,
                 queue,
+                usage,
             } => {
                 if let Some(talk) = &mut self.talk {
+                    if usage.is_some() {
+                        talk.usage = usage.map(|u| (*u, std::time::Instant::now()));
+                    }
                     talk.read(cut, events);
                     if let Mode::Answer { request, .. } = talk.mode
                         && !requests.iter().any(|r| r.request == request)
@@ -582,6 +593,10 @@ impl Chat {
             Mode::Answer { .. } => self.answer_key(key.code),
             Mode::Queue { .. } => self.queue_key(key.code),
             Mode::Access(_) => self.access_key(key.code),
+            Mode::Usage if matches!(key.code, KeyCode::Esc | KeyCode::Char('q' | 'U')) => {
+                talk.mode = Mode::Read
+            }
+            Mode::Usage => {}
             Mode::Read if !control => self.read_key(key.code),
             Mode::Read => {}
         }
@@ -674,6 +689,7 @@ impl Chat {
                 }
             }
             KeyCode::Char('Q') => self.note = "Nothing waits in the queue".into(),
+            KeyCode::Char('U') => talk.mode = Mode::Usage,
             KeyCode::Char('M') => {
                 let access = talk.access.as_ref();
                 let now = access.and_then(|a| a.available.iter().position(|m| Some(*m) == a.mode));
