@@ -286,6 +286,7 @@ impl HistoryView {
 const HELP_ROWS: &[&str] = &[
     "PTY Escape Hatch (10 §3.5) & Read-Only Lock (06.8/06.10):",
     "  Ctrl-b / or PgUp     Pane history: PgUp/PgDn j/k g/G, / search, n older N newer, Esc",
+    "  Ctrl-b < > + - =     Narrower, wider, taller, shorter, equal panes (or drag a border)",
     "  Ctrl-\\               Exit PTY to NAV (keeps Esc & Ctrl-C for vim/k9s)",
     "  :send-sigquit        Send literal Ctrl-\\ (0x1c) to focused PTY",
     "  Ctrl-b l / Space a l Toggle Read-Only lock [RO] (:ro / :intervene)",
@@ -590,6 +591,8 @@ impl HitRegion {
 #[derive(Debug, Clone, Default)]
 pub struct LayoutMetrics {
     pub panes: Vec<(SessionId, Rect)>,
+    /// The area the pane splits share, for dragging separators.
+    pub pane_area: Rect,
     pub sidebar_rect: Option<Rect>,
     pub agents_rect: Option<Rect>,
     pub agent_start: usize,
@@ -680,6 +683,7 @@ pub fn render_with_layout(frame: &mut Frame<'_>, state: &ViewState) -> LayoutMet
         vertical[2]
     };
 
+    metrics.pane_area = pane_area;
     metrics.panes = render_panes(frame, pane_area, state, &palette, &mut metrics.regions);
     if foot_h > 0 {
         render_footer(frame, vertical[3], state, &palette, &mut metrics.regions);

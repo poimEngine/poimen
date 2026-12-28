@@ -266,3 +266,70 @@ fn router_supports_default_and_tmux_style_split_and_zoom_keybindings() {
         Action::SplitHorizontal
     );
 }
+
+#[test]
+fn panes_resize_by_keyboard_and_drag_within_limits() {
+    use poimen_tui::split::{MAX_RATIO, MIN_RATIO};
+    let (s1, s2, s3) = (SessionId::new(1), SessionId::new(2), SessionId::new(3));
+    let mut panes = PaneLayout::single(s1);
+    panes.split_focused(SplitAxis::Vertical, s2);
+    panes.split_focused(SplitAxis::Horizontal, s3);
+    let area = Rect::new(0, 0, 100, 40);
+    let width = |p: &PaneLayout, id| {
+        p.visible_rects(area)
+            .iter()
+            .find(|r| r.0 == id)
+            .unwrap()
+            .1
+            .width
+    };
+    let height = |p: &PaneLayout, id| {
+        p.visible_rects(area)
+            .iter()
+            .find(|r| r.0 == id)
+            .unwrap()
+            .1
+            .height
+    };
+    assert_eq!(width(&panes, s1), 50);
+
+    // s3 sits in the right half: growing it wide moves the outer separator left.
+    assert!(panes.resize_focused(SplitAxis::Vertical, true));
+    assert_eq!(width(&panes, s3), 55);
+    assert_eq!(width(&panes, s1), 45);
+    // Taller s3 (the second of its stack) takes rows from s2.
+    assert!(panes.resize_focused(SplitAxis::Horizontal, true));
+    assert_eq!(height(&panes, s3), 22);
+    // Never below the minimum share.
+    for _ in 0..20 {
+        panes.resize_focused(SplitAxis::Vertical, false);
+    }
+    assert_eq!(width(&panes, s3), 100 - MAX_RATIO);
+    for _ in 0..20 {
+        panes.resize_focused(SplitAxis::Vertical, true);
+    }
+    assert_eq!(width(&panes, s1), MIN_RATIO);
+    // No split on that axis above a lone pane.
+    assert!(!PaneLayout::single(s1).resize_focused(SplitAxis::Vertical, true));
+
+    panes.equalize();
+    assert_eq!(width(&panes, s1), 50);
+    assert_eq!(height(&panes, s3), 20);
+
+    // The outer separator is the border column of s1 or s2; drag it to column 30.
+    let path = panes.border_at(area, 49, 10).expect("outer separator");
+    assert_eq!(path, Vec::<bool>::new());
+    assert_eq!(panes.border_at(area, 50, 10), Some(Vec::new()));
+    panes.drag_border(&path, area, 29, 10);
+    assert_eq!(width(&panes, s1), 30);
+    // The inner separator of the right stack, then a pane interior that is no border.
+    let inner = panes.border_at(area, 70, 19).expect("inner separator");
+    assert_eq!(inner, vec![true]);
+    panes.drag_border(&inner, area, 70, 39);
+    assert_eq!(height(&panes, s3), 40 - 40 * MAX_RATIO / 100);
+    assert_eq!(panes.border_at(area, 10, 10), None);
+
+    // Closing a pane keeps the other split's ratio.
+    panes.remove_session(s2);
+    assert_eq!(width(&panes, s1), 30);
+}

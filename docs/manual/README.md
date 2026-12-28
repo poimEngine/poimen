@@ -183,6 +183,13 @@ Cada terminal muestra una marca corta entre corchetes en el borde del pane, en e
 - Las sesiones que se abrieron antes de esta versión no pueden mostrar su historial. La TUI lo dice y basta con reiniciar la sesión.
 - Cuánto historial se guarda depende de `terminal.scrollback_lines`.
 
+### Cambiar el tamaño de los panes
+- Con el teclado: `Ctrl-b <` y `Ctrl-b >` estrechan o ensanchan el pane activo, `Ctrl-b -` y `Ctrl-b +` lo hacen más bajo o más alto, y `Ctrl-b =` vuelve a repartir a partes iguales. También desde la paleta: `:resize <`, `:resize >`, `:resize +`, `:resize -` y `:resize =` (o `narrower`, `wider`, `taller`, `shorter`, `equal`).
+- Con el ratón: arrastra el borde que separa dos panes.
+- Ningún pane baja del 20 % del espacio de su división. El programa del pane recibe el tamaño nuevo al momento.
+- Si el pane no tiene ninguna división en esa dirección, la barra lo indica y no cambia nada.
+- Las proporciones duran mientras la TUI está abierta. Al desconectar (`Ctrl-b d`) y volver, cada división empieza otra vez al 50 %.
+
 ### Uso con ratón (elementos clickeables, activado por defecto)
 Toda la interfaz de `poimen tui` se puede manejar tanto con teclado como con **ratón** (`tui.mouse = true` por defecto):
 - **Sidebar (`Sessions`):** haz clic en cualquier sesión para seleccionarla y enfocarla en modo `PTY`, clic en `[+ New session]` para abrir una nueva, o usa la rueda del ratón sobre el sidebar para recorrer sesiones.
@@ -209,6 +216,9 @@ Toda la interfaz de `poimen tui` se puede manejar tanto con teclado como con **r
 | `Ctrl-b s` | Dividir el pane actual **horizontalmente** (arriba/abajo) |
 | `Ctrl-b o` | Rotar el foco al siguiente pane visible |
 | `Ctrl-b z` | Activar/desactivar **zoom** en el pane activo (`[ZOOM]`) |
+| `Ctrl-b <` / `Ctrl-b >` | Hacer el pane activo más estrecho o más ancho (5 % por pulsación) |
+| `Ctrl-b -` / `Ctrl-b +` | Hacer el pane activo más bajo o más alto |
+| `Ctrl-b =` | Repartir todos los panes a partes iguales |
 | `Ctrl-b n` | Crear una nueva sesión |
 | `Ctrl-b j` / `Ctrl-b k` | Siguiente / anterior sesión (en `NAV` también `↑`/`↓`) |
 | `Ctrl-b Tab` | Cambiar foco al sidebar (`NAV`) |
@@ -1227,3 +1237,4 @@ La salida estándar contiene un informe JSON. `queue_ms` mide la espera, `worker
 | 2026-12-27 | Issue #345 (P72 · seguimiento de CI y comentarios de PR hacia el hilo) | Añade `pr_feedback_watches` y `pr_feedback_items` (`STRICT`) en `state.db`, `controllers::pr_feedback`, consulta mediante `gh api -i` sin tokens en el daemon y los comandos solo-operador `poimen pr watch` y `poimen pr feedback`. Todos los comentarios y registros externos se envuelven como datos no confiables (`UNTRUSTED_START_MARKER` / `UNTRUSTED_END_MARKER`, neutralizando delimitadores y secuencias de control) sin cambiar permisos; por defecto prepara borradores (auto-envío solo con autorización por hilo y máximo de repeticiones), entrega cada fallo/comentario una única vez, respeta límites de API (`X-RateLimit-*`/`Retry-After`), se detiene al cerrar/fusionar el PR y muestra la antigüedad del dato. |
 | 2026-12-27 | Issue #346 (P73 · cierre de M12: iniciar un hilo desde una issue con revisión previa y confirmación separada) | Añade `thread_issue_links` (`STRICT`) en `state.db`, `controllers::issue_threads`, lectura y mutación vía `gh` sin tokens en el daemon, comandos solo-operador `poimen issue preview|start|comment|assign|close` y `:issue <URL> [role]` en la TUI (80 cols ASCII). Exige revisar el texto y rol (`review_digest`) antes de iniciar el agente, aísla el contenido de la issue como datos externos separados de las instrucciones de Poimen, muestra hilos o PRs ya existentes antes de crear otro (exigiendo `--allow-duplicate`) y exige un token de confirmación aparte ligado a cada acción para comentar, asignar o cerrar la issue. |
 | 2026-12-28 | Issue #461 (recorrer y buscar en el historial de un panel) | `Ctrl-b /`, `Ctrl-b PgUp`, `:find [patrón]` y la rueda del ratón abren el modo `HIST`: desplazamiento, búsqueda con regex (mayúsculas solo si el patrón las lleva), `n`/`N`, resaltado de la coincidencia y vista fija mientras llega salida. Ninguna tecla llega al PTY. Nuevas peticiones del holder `screen_at` y `find_history`; las sesiones anteriores avisan de que hay que reiniciarlas. |
+| 2026-12-28 | Issue #462 (cambiar el tamaño de los panes divididos) | Cada división guarda su proporción. `Ctrl-b <`/`>`/`-`/`+` la cambian en pasos del 5 %, `Ctrl-b =` la iguala, `:resize` hace lo mismo desde la paleta y arrastrar el borde entre panes la fija con el ratón. Mínimo del 20 % por pane. No se conserva al volver a conectar. |
