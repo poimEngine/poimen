@@ -6,7 +6,7 @@ on:
   push:
     branches: [staging]
   pull_request:
-    branches: [main, staging]
+    branches: [main, staging, rivaldito/staging]
 
 permissions:
   contents: read
