@@ -1,7 +1,8 @@
 use super::*;
 use poimen_domain::thread::Choice as Offered;
 use poimen_protocol::v2::threads::{
-    RestoreEdge, RestorePlan, ThreadCheckpoints, TurnCheckpoint, TurnDiff,
+    HandoffPlan, HandoffSubmit, RestoreEdge, RestorePlan, ThreadCheckpoints, ThreadLimit,
+    TurnCheckpoint, TurnDiff,
 };
 use ratatui::{Terminal, backend::TestBackend};
 use std::sync::mpsc::{Receiver, channel};
@@ -1053,4 +1054,159 @@ fn fork_from_a_turn_opens_a_new_thread_and_leaves_this_one() {
         panic!("no fork");
     };
     assert_eq!((from, turn), (thread, first));
+}
+
+fn now_ms() -> i64 {
+    let since = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH);
+    since.unwrap().as_millis() as i64
+}
+fn limited(thread: Uuid, state: &str, resets_at_ms: Option<i64>) -> ThreadInfo {
+    ThreadInfo {
+        phase: "idle".into(),
+        limit: Some(ThreadLimit {
+            turn: Uuid::now_v7(),
+            resets_at_ms,
+            seen_at_ms: 0,
+            state: state.into(),
+            message: None,
+        }),
+        ..info(thread)
+    }
+}
+fn now_is(chat: &mut Chat, info: ThreadInfo) {
+    chat.apply(Update::Events {
+        cut: false,
+        events: vec![],
+        info: Box::new(info),
+        requests: vec![],
+        queue: None,
+        usage: None,
+    });
+}
+
+#[test]
+fn a_thread_stopped_by_a_limit_is_marked_and_goes_on_only_when_allowed() {
+    let (mut chat, orders) = chat();
+    let thread = Uuid::now_v7();
+    let soon = Some(now_ms() + 90 * 60 * 1000);
+    chat.apply(Update::Threads(vec![
+        limited(thread, "waiting", soon),
+        info(Uuid::now_v7()),
+    ]));
+    assert!(screen(&mut chat).contains("[limit]"));
+    press(&mut chat, "\r");
+    now_is(&mut chat, limited(thread, "waiting", soon));
+    let shown = screen(&mut chat);
+    assert!(shown.contains("usage limit"), "{shown}");
+    assert!(shown.contains("L limit"), "{shown}");
+    press(&mut chat, "L");
+    let shown = screen(&mut chat);
+    assert!(shown.contains("stopped at its usage limit"), "{shown}");
+    assert!(shown.contains("ends in 1 h"), "{shown}");
+    assert!(shown.contains("c go on by itself"), "{shown}");
+    press(&mut chat, "c");
+    let go_on = Order::Continue { thread, text: None };
+    assert_eq!(orders.try_recv(), Ok(go_on.clone()));
+    chat.answered(go_on, Ok(()));
+    assert!(screen(&mut chat).contains("goes on by itself"));
+    now_is(&mut chat, limited(thread, "scheduled", soon));
+    assert!(screen(&mut chat).contains("It goes on by itself in 1 h"));
+    // Without a time from the provider it cannot be scheduled.
+    now_is(&mut chat, limited(thread, "waiting", None));
+    let shown = screen(&mut chat);
+    assert!(shown.contains("did not say when it ends"), "{shown}");
+    press(&mut chat, "c");
+    assert!(orders.try_recv().is_err());
+    // A limit whose end has come cannot be scheduled either.
+    now_is(&mut chat, limited(thread, "waiting", Some(now_ms() - 1000)));
+    assert!(screen(&mut chat).contains("said it ended"));
+    press(&mut chat, "c");
+    assert!(orders.try_recv().is_err());
+    assert!(screen(&mut chat).contains("already ended"));
+    // It went on: the view goes back to the conversation.
+    now_is(&mut chat, info(thread));
+    assert_eq!(chat.talk.as_ref().unwrap().mode, Mode::Read);
+    assert!(screen(&mut chat).contains("does not stop it any more"));
+    // A thread without a limit says so.
+    now_is(&mut chat, info(thread));
+    press(&mut chat, "L");
+    assert!(orders.try_recv().is_err());
+    assert_eq!(chat.talk.as_ref().unwrap().mode, Mode::Read);
+}
+
+#[test]
+fn another_provider_gets_only_the_context_the_user_reviewed() {
+    let (mut chat, orders) = chat();
+    let thread = Uuid::now_v7();
+    chat.enter(thread, Mode::Read);
+    now_is(&mut chat, limited(thread, "waiting", None));
+    press(&mut chat, "L");
+    assert!(screen(&mut chat).contains("closes the agent of this one first"));
+    press(&mut chat, "p");
+    // `one` answers now, so `two` is the only other one. Its agent is open.
+    assert_eq!(orders.try_recv(), Ok(Order::Close { thread }));
+    let preview = Order::Handoff {
+        thread,
+        vendor: "two".into(),
+        submit: None,
+    };
+    assert_eq!(orders.try_recv(), Ok(preview));
+    chat.apply(Update::Handoff(Box::new(HandoffPlan {
+        thread,
+        from: "one".into(),
+        vendor: "two".into(),
+        mode: "ask".into(),
+        context: "Summary: fix the bug\u{1b}[2J".into(),
+        warning: "New ACP session in the same folder.".into(),
+        confirm: "h1".into(),
+    })));
+    let shown = screen(&mut chat);
+    for words in [
+        "one to two",
+        "Summary: fix the bug",
+        "New ACP session",
+        "y send",
+        "e edit",
+    ] {
+        assert!(shown.contains(words), "{words}\n{shown}");
+    }
+    assert!(!shown.contains('\u{1b}'));
+    // Edited in the composer, then reviewed again.
+    press(&mut chat, "e!");
+    press(&mut chat, "\u{1b}");
+    assert!(screen(&mut chat).contains("fix the bug [2J!"));
+    press(&mut chat, "y");
+    let Ok(Order::Handoff {
+        submit:
+            Some(HandoffSubmit {
+                request_id,
+                confirm,
+                text,
+            }),
+        ..
+    }) = orders.try_recv()
+    else {
+        panic!("not sent");
+    };
+    // What it gets is what was on the screen, without what a terminal obeys.
+    assert_eq!((&*confirm, &*text), ("h1", "Summary: fix the bug [2J!"));
+    let sent = |text: &str| Order::Handoff {
+        thread,
+        vendor: "two".into(),
+        submit: Some(HandoffSubmit {
+            request_id,
+            confirm: "h1".into(),
+            text: text.into(),
+        }),
+    };
+    chat.answered(sent(&text), Err("conflict".into()));
+    assert!(screen(&mut chat).contains("Not switched: conflict"));
+    // The same request again, so it cannot arrive twice.
+    press(&mut chat, "y");
+    assert_eq!(orders.try_recv(), Ok(sent(&text)));
+    chat.answered(sent(&text), Ok(()));
+    assert!(screen(&mut chat).contains("two answers from now on"));
+    let talk = chat.talk.as_ref().unwrap();
+    assert_eq!(talk.mode, Mode::Read);
+    assert!(talk.handoff.is_none());
 }

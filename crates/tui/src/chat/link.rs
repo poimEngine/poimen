@@ -16,6 +16,8 @@ const WAIT: Duration = Duration::from_secs(2);
 /// How long an order looks for a daemon that restarts. Each has an ID that
 /// makes it safe to send again.
 const RETRY: Duration = Duration::from_secs(15);
+/// How long a provider switch waits for the agent that it closed.
+const CLOSING: Duration = Duration::from_secs(5);
 /// More conversations than these are only in `poimen thread list`.
 const MOST_THREADS: usize = 500;
 
@@ -42,12 +44,25 @@ impl Link {
         let (to, path) = (tx.clone(), socket.clone());
         thread::spawn(move || {
             for order in pending {
-                let (read, result) = match send(&path, &order) {
+                let mut reply = send(&path, &order);
+                // A closed agent takes a moment to go, and this only reads.
+                let until = Instant::now() + CLOSING;
+                while matches!(order, Order::Handoff { submit: None, .. })
+                    && matches!(&reply, Err(code) if code == "agent_open")
+                    && Instant::now() < until
+                {
+                    thread::sleep(Duration::from_millis(200));
+                    reply = send(&path, &order);
+                }
+                let (read, result) = match reply {
                     Ok(Reply::ThreadAccess { access }) => (Some(Update::Access(access)), Ok(())),
                     Ok(Reply::ThreadCheckpoints { checkpoints }) => {
                         (Some(Update::Checkpoints(Box::new(checkpoints))), Ok(()))
                     }
                     Ok(Reply::ThreadDiff { diff }) => (Some(Update::Diff(Box::new(diff))), Ok(())),
+                    Ok(Reply::ThreadHandoff { handoff }) => {
+                        (Some(Update::Handoff(Box::new(handoff))), Ok(()))
+                    }
                     Ok(Reply::ThreadRestore { restore }) => {
                         (Some(Update::Restore(Box::new(restore))), Ok(()))
                     }
