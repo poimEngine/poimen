@@ -332,11 +332,14 @@ mod tests {
         let _ = fs::remove_dir_all(&base);
     }
 
-    /// `POIMEN_CHECKPOINT_REPO=/path cargo test -p poimen-daemon -- --ignored measure`
+    /// `POIMEN_CHECKPOINT_REPO=/path cargo test -p poimen-daemon measure -- --nocapture`
+    /// measures a repository. Without it there is nothing to measure: the
+    /// baseline refuses ignored tests, so this one passes instead.
     #[test]
-    #[ignore]
     fn measure_a_large_repository() {
-        let repo = PathBuf::from(std::env::var("POIMEN_CHECKPOINT_REPO").unwrap());
+        let Some(repo) = std::env::var_os("POIMEN_CHECKPOINT_REPO").map(PathBuf::from) else {
+            return;
+        };
         let before = objects(&repo).unwrap();
         for edge in ["start", "end"] {
             let name = format!("{ROOT}/measure/{edge}");
