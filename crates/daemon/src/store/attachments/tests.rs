@@ -190,3 +190,81 @@ fn failed_ack_update_rolls_back_block() {
     s.conn.execute_batch("DROP TRIGGER fail_update").unwrap();
     assert_eq!(s.append_attachment(&actor(), spec.uid, 0, b"a").unwrap(), 1);
 }
+
+#[test]
+fn prompt_requires_complete_unexpired_files_owned_by_the_message_and_actor() {
+    let mut s = memory();
+    let first = upload(b"one");
+    let mut second = upload(b"two");
+    second.message_uid = first.message_uid;
+    let message = first.message_uid;
+    let ids = [second.uid, first.uid];
+    for spec in [&first, &second] {
+        s.begin_attachment(&actor(), spec, &LIMITS).unwrap();
+    }
+    s.append_attachment(&actor(), first.uid, 0, b"one").unwrap();
+    assert!(s.prompt_files(&actor(), message, &ids).is_err());
+    s.append_attachment(&actor(), second.uid, 0, b"two")
+        .unwrap();
+    let files = s.prompt_files(&actor(), message, &ids).unwrap();
+    assert_eq!(files[0].data, b"two");
+    assert_eq!(files[1].data, b"one");
+    let other = ActorId::parse("client:2").unwrap();
+    assert!(s.prompt_files(&other, message, &ids).is_err());
+    assert!(s.prompt_files(&actor(), Uuid::now_v7(), &ids).is_err());
+    assert!(s.prompt_files(&actor(), message, &[first.uid; 2]).is_err());
+    s.conn
+        .execute("UPDATE pending_attachments SET expires_ms=0", [])
+        .unwrap();
+    assert!(s.prompt_files(&actor(), message, &ids).is_err());
+}
+
+#[test]
+fn prompt_rechecks_bytes_after_confirmation() {
+    let mut s = memory();
+    let file = upload(b"abc");
+    s.begin_attachment(&actor(), &file, &LIMITS).unwrap();
+    s.append_attachment(&actor(), file.uid, 0, b"abc").unwrap();
+    s.conn
+        .execute("UPDATE attachment_blocks SET data=?1", [b"xyz"])
+        .unwrap();
+    assert!(
+        s.prompt_files(&actor(), file.message_uid, &[file.uid])
+            .is_err()
+    );
+}
+
+#[test]
+fn stored_text_is_checked_against_the_encoded_holder_limit_before_starting() {
+    let mut s = memory();
+    let spec = upload(b"document");
+    s.begin_attachment(&actor(), &spec, &LIMITS).unwrap();
+    s.append_attachment(&actor(), spec.uid, 0, b"document")
+        .unwrap();
+    let (mut acp, _) = Acp::start("/work", "ask");
+    let answers = [
+        serde_json::json!({"protocolVersion":1,"agentCapabilities":{"promptCapabilities":{"embeddedContext":true}}}),
+        serde_json::json!({"sessionId":"s","modes":{"availableModes":[{"id":"ask"}]}}),
+        serde_json::json!({}),
+    ];
+    for (i, result) in answers.into_iter().enumerate() {
+        let response = serde_json::json!({"id":i+1,"result":result});
+        acp.receive(response.to_string().as_bytes()).unwrap();
+    }
+    let long = "\n".repeat(MAX_INPUT_FRAME_BYTES / 2);
+    let send = |acp: &mut Acp, text: &str| {
+        s.attachment_prompt(&actor(), spec.message_uid, &[spec.uid], text, acp)
+    };
+    let err = send(&mut acp, &long).err().map(|e| e.to_string());
+    assert_eq!(
+        err.as_deref(),
+        Some("the encoded prompt exceeds the agent input limit")
+    );
+    assert!(acp.ready());
+    let line = send(&mut acp, "read").unwrap();
+    let prompt: serde_json::Value = serde_json::from_str(&line).unwrap();
+    assert_eq!(
+        prompt["params"]["prompt"][1]["resource"]["text"],
+        "document"
+    );
+}

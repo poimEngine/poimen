@@ -194,6 +194,7 @@ fn multi_pane_layout_and_zoom_render_cleanly_at_80x24_and_140x40() {
         work: Default::default(),
         catalog_lines: Vec::new(),
         catalog_pending: None,
+        history: None,
         pattern_rows: Vec::new(),
     };
 

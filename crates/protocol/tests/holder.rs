@@ -53,6 +53,20 @@ fn requests() -> Vec<(&'static str, HolderRequest)> {
         ("holder-req-snapshot", r(6, HolderRequestBody::Snapshot)),
         ("holder-req-screen", r(9, HolderRequestBody::Screen)),
         (
+            "holder-req-screen-at",
+            r(13, HolderRequestBody::ScreenAt { scroll: 40 }),
+        ),
+        (
+            "holder-req-find-history",
+            r(
+                14,
+                HolderRequestBody::FindHistory {
+                    pattern: "error|warn".into(),
+                    max: 500,
+                },
+            ),
+        ),
+        (
             "holder-req-subscribe",
             r(7, HolderRequestBody::Subscribe { from: Some(1024) }),
         ),
@@ -213,6 +227,46 @@ fn responses() -> Vec<(&'static str, HolderResponse)> {
                             ScreenRow { runs: Vec::new() },
                         ],
                     },
+                },
+            ),
+        ),
+        (
+            "holder-res-history",
+            r(
+                13,
+                HolderResponseBody::History {
+                    screen: ScreenSnapshot {
+                        seq: 12,
+                        output_offset: 1024,
+                        rows: 1,
+                        cols: 20,
+                        cursor_row: 0,
+                        cursor_col: 0,
+                        cursor_visible: false,
+                        alt_screen: false,
+                        mouse_reporting: false,
+                        mouse_sgr: false,
+                        lines: vec![ScreenRow {
+                            runs: vec![ScreenRun {
+                                text: "old line".into(),
+                                fg: ScreenColor::Default,
+                                bg: ScreenColor::Default,
+                                flags: 0,
+                            }],
+                        }],
+                    },
+                    scroll: 40,
+                    history_lines: 900,
+                },
+            ),
+        ),
+        (
+            "holder-res-history-matches",
+            r(
+                14,
+                HolderResponseBody::HistoryMatches {
+                    lines: vec![-812, -3, 0],
+                    history_lines: 900,
                 },
             ),
         ),

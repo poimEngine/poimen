@@ -3,7 +3,9 @@
 //! clients. The authenticated actor scopes access, never the supplied filename.
 use super::{Store, db_err, now_ms};
 use poimen_domain::access::ActorId;
+use poimen_protocol::holder::MAX_INPUT_FRAME_BYTES;
 use poimen_protocol::v2::artifacts::ARTIFACT_CHUNK_BYTES;
+use poimen_providers::acp::{Acp, PromptFile};
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use sha2::{Digest, Sha256};
 use std::io;
@@ -120,6 +122,72 @@ impl Store {
         Ok(0)
     }
 
+    /// Prepare a single bounded ACP request. On failure the caller can warn
+    /// the operator and retry the same turn without sending a partial prompt.
+    pub fn attachment_prompt(
+        &self,
+        actor: &ActorId,
+        message: Uuid,
+        ids: &[Uuid],
+        text: &str,
+        acp: &mut Acp,
+    ) -> io::Result<String> {
+        let files = self.prompt_files(actor, message, ids)?;
+        acp.prompt_with_attachments(text, &files, MAX_INPUT_FRAME_BYTES)
+            .map_err(io::Error::other)
+    }
+
+    /// Recheck ownership and bytes when preparing a prompt, even after restart.
+    /// No part of a mixed selection is returned if a single upload is missing.
+    fn prompt_files(
+        &self,
+        actor: &ActorId,
+        message: Uuid,
+        ids: &[Uuid],
+    ) -> io::Result<Vec<PromptFile>> {
+        let mut budget = MAX_INPUT_FRAME_BYTES;
+        let mut seen = std::collections::BTreeSet::new();
+        let mut files = Vec::new();
+        let now = now_ms();
+        let mut metadata = self
+            .conn
+            .prepare(
+                "SELECT size, digest FROM pending_attachments
+             WHERE uid=?1 AND actor=?2 AND message_uid=?3 AND expires_ms>?4 AND confirmed=size",
+            )
+            .map_err(db_err)?;
+        for &uid in ids {
+            if !seen.insert(uid) {
+                return Err(io::Error::other("duplicate attachment"));
+            }
+            let key = uid.to_string();
+            let (size, digest): (usize, [u8; 32]) = metadata
+                .query_row(
+                    params![key, actor.as_str(), message.to_string(), now],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .optional()
+                .map_err(db_err)?
+                .ok_or_else(|| io::Error::other("attachment unavailable"))?;
+            budget = budget
+                .checked_sub(size)
+                .ok_or_else(|| io::Error::other("attachments too large"))?;
+            let mut data = Vec::with_capacity(size);
+            let actual = scan_blocks(&self.conn, &key, |block| {
+                if block.len() > size - data.len() {
+                    return Err(io::Error::other("invalid attachment size"));
+                }
+                data.extend_from_slice(block);
+                Ok(())
+            })?;
+            if data.len() != size || actual != digest {
+                return Err(io::Error::other("attachment checksum mismatch"));
+            }
+            files.push(PromptFile { uid, data });
+        }
+        Ok(files)
+    }
+
     /// Commit one full block (or the final short tail) before acknowledging
     /// it. If an acknowledgement is lost, call begin_attachment again.
     pub fn append_attachment(
@@ -154,7 +222,7 @@ impl Store {
         )
         .map_err(db_err)?;
         let next = confirmed + expected;
-        if next == size && hash_blocks(&tx, &key)? != digest {
+        if next == size && scan_blocks(&tx, &key, |_| Ok(()))? != digest {
             // A bad earlier block cannot be repaired by retrying the tail.
             tx.execute("DELETE FROM pending_attachments WHERE uid=?1", [&key])
                 .map_err(db_err)?;
@@ -171,19 +239,24 @@ impl Store {
     }
 }
 
-fn hash_blocks(db: &Connection, uid: &str) -> io::Result<[u8; 32]> {
+fn scan_blocks(
+    db: &Connection,
+    uid: &str,
+    mut visit: impl FnMut(&[u8]) -> io::Result<()>,
+) -> io::Result<[u8; 32]> {
     let mut stmt = db
         .prepare("SELECT data FROM attachment_blocks WHERE uid=?1 ORDER BY pos")
         .map_err(db_err)?;
     let mut rows = stmt.query([uid]).map_err(db_err)?;
     let mut hash = Sha256::new();
     while let Some(row) = rows.next().map_err(db_err)? {
-        hash.update(
-            row.get_ref(0)
-                .map_err(db_err)?
-                .as_blob()
-                .map_err(io::Error::other)?,
-        );
+        let block = row
+            .get_ref(0)
+            .map_err(db_err)?
+            .as_blob()
+            .map_err(io::Error::other)?;
+        visit(block)?;
+        hash.update(block);
     }
     Ok(hash.finalize().into())
 }

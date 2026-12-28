@@ -1,0 +1,6 @@
+{
+  "id": 14,
+  "max": 500,
+  "pattern": "error|warn",
+  "type": "find_history"
+}

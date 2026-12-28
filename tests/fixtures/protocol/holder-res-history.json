@@ -1,0 +1,25 @@
+{
+  "history_lines": 900,
+  "id": 13,
+  "screen": {
+    "alt_screen": false,
+    "cols": 20,
+    "cursor_col": 0,
+    "cursor_row": 0,
+    "cursor_visible": false,
+    "lines": [
+      {
+        "runs": [
+          {
+            "text": "old line"
+          }
+        ]
+      }
+    ],
+    "output_offset": 1024,
+    "rows": 1,
+    "seq": 12
+  },
+  "scroll": 40,
+  "type": "history"
+}

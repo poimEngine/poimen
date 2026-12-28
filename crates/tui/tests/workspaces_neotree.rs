@@ -153,6 +153,7 @@ fn multi_workspace_state() -> (ViewState, WorkspaceId, WorkspaceId, TabId, TabId
         work: Default::default(),
         catalog_lines: Vec::new(),
         catalog_pending: None,
+        history: None,
         pattern_rows: Vec::new(),
     };
     (state, w1, w2, t1, t2, t3)

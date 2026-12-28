@@ -120,6 +120,7 @@ fn split_state() -> (ViewState, SessionId, SessionId) {
         work: Default::default(),
         catalog_lines: Vec::new(),
         catalog_pending: None,
+        history: None,
         pattern_rows: Vec::new(),
     };
     (state, s1, s2)
