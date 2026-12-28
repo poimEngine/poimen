@@ -256,7 +256,12 @@ pub(crate) fn draw(frame: &mut Frame<'_>, chat: &mut Chat, ascii: bool, accent: 
                 false => "No other agent can chat here to go on instead.",
                 true => "p go on with another provider: you review what it gets first",
             };
-            for text in text.iter().map(String::as_str).chain(["", more]) {
+            let open = talk.info.as_ref().is_some_and(|i| i.agent);
+            let closes = match open {
+                true => "Choosing another provider closes the agent of this one first.",
+                false => "",
+            };
+            for text in text.iter().map(String::as_str).chain(["", more, closes]) {
                 for range in rows(text, columns.max(1)) {
                     out.push(Line::from(text[range].to_owned()));
                 }
@@ -267,6 +272,11 @@ pub(crate) fn draw(frame: &mut Frame<'_>, chat: &mut Chat, ascii: bool, accent: 
             let now = talk.info.as_ref().and_then(|i| i.vendor.as_ref());
             let others = chat.vendors.iter().filter(|v| Some(*v) != now);
             let mut lines = vec![Line::from("Who goes on? It gets only what you review.")];
+            if talk.info.as_ref().is_some_and(|i| i.agent) {
+                lines.push(Line::from(
+                    "Enter closes the agent of this one first. That cancels a scheduled go on.",
+                ));
+            }
             lines.push(Line::default());
             lines.extend(others.enumerate().map(|(n, name)| {
                 let name = fit(&line(name), columns - 2);
@@ -898,10 +908,13 @@ fn restore_lines(plan: &RestorePlan, columns: usize) -> Vec<Line<'static>> {
 /// The limit, when it ends and what can be done.
 fn limit_lines(limit: &ThreadLimit) -> Vec<String> {
     let mut out = vec!["The agent stopped at its usage limit.".to_string()];
+    let now = now_ms();
+    if limit.resets_at_ms.is_some_and(|at| at <= now) {
+        out.push("The provider said it ended. Write when you want it to go on.".into());
+        return out;
+    }
     let left = limit.resets_at_ms.map(|at| {
-        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH);
-        let now = now.map_or(0, |d| d.as_millis() as i64);
-        let minutes = (at - now).max(0) / 60_000;
+        let minutes = (at - now) / 60_000;
         match (minutes / 60, minutes % 60) {
             (0, 0) => "less than a minute".to_string(),
             (0, m) => format!("{m} min"),

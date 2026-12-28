@@ -100,6 +100,10 @@ enum Order {
         id: Uuid,
         turn: Uuid,
     },
+    /// Stop its agent process. The conversation stays.
+    Close {
+        thread: Uuid,
+    },
     /// Go on once by itself when its usage limit ends (P69).
     Continue {
         thread: Uuid,
@@ -193,6 +197,7 @@ impl Order {
                 title: String::new(),
                 worktree: false,
             },
+            Self::Close { thread } => Operation::ThreadClose { thread },
             Self::Continue { thread, text } => Operation::ThreadContinue { thread, text },
             Self::Handoff {
                 thread,
@@ -713,6 +718,10 @@ impl Chat {
                 }
             }
             (Order::Fork { .. }, Err(why)) => self.note = format!("Not forked: {why}"),
+            (Order::Close { .. }, Ok(())) => {}
+            (Order::Close { .. }, Err(why)) => {
+                self.note = format!("Its agent did not close: {why}")
+            }
             (Order::Continue { .. }, Ok(())) => {
                 self.note = "It goes on by itself once, when the limit ends".into();
             }
@@ -1142,29 +1151,44 @@ impl Chat {
             talk.mode = Mode::Read;
             return;
         };
-        let (scheduled, ends) = (limit.state == "scheduled", limit.resets_at_ms.is_some());
+        let scheduled = limit.state == "scheduled";
+        let ends = limit.resets_at_ms;
         let thread = talk.thread;
         match code {
             KeyCode::Esc | KeyCode::Char('q' | 'L') => talk.mode = Mode::Read,
             KeyCode::Char('c') if scheduled => self.note = "It already goes on by itself".into(),
-            KeyCode::Char('c') if !ends => {
+            KeyCode::Char('c') if ends.is_none() => {
                 self.note = "The provider did not say when it ends: write when you want".into();
+            }
+            KeyCode::Char('c') if ends.is_some_and(|at| at <= now_ms()) => {
+                self.note = "The limit already ended: write when you want it to go on".into();
             }
             KeyCode::Char('c') => self.order(Order::Continue { thread, text: None }),
             KeyCode::Char('p') => match &others[..] {
                 [] => self.note = "No other agent can chat here".into(),
                 [one] => {
                     let vendor = one.clone();
-                    self.order(Order::Handoff {
-                        thread,
-                        vendor,
-                        submit: None,
-                    });
+                    self.hand_to(vendor);
                 }
                 _ => talk.mode = Mode::Switch(0),
             },
             _ => {}
         }
+    }
+
+    /// Ask what `vendor` would get. The open agent of this one closes first,
+    /// as the screen said before the user chose.
+    fn hand_to(&mut self, vendor: String) {
+        let Some(talk) = &self.talk else { return };
+        let thread = talk.thread;
+        if talk.info.as_ref().is_some_and(|i| i.agent) {
+            self.order(Order::Close { thread });
+        }
+        self.order(Order::Handoff {
+            thread,
+            vendor,
+            submit: None,
+        });
     }
 
     /// The agents that are not the one of this conversation.
@@ -1188,12 +1212,7 @@ impl Chat {
             KeyCode::Char('k') | KeyCode::Up => *at = at.saturating_sub(1),
             KeyCode::Enter => {
                 if let Some(vendor) = others.get(*at).cloned() {
-                    let thread = talk.thread;
-                    self.order(Order::Handoff {
-                        thread,
-                        vendor,
-                        submit: None,
-                    });
+                    self.hand_to(vendor);
                 }
             }
             KeyCode::Esc | KeyCode::Char('q') => talk.mode = Mode::Limit,
@@ -1490,6 +1509,11 @@ impl Chat {
             _ => {}
         }
     }
+}
+
+fn now_ms() -> i64 {
+    let since = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH);
+    since.map_or(0, |d| d.as_millis() as i64)
 }
 
 impl Talk {

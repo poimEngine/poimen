@@ -1117,6 +1117,12 @@ fn a_thread_stopped_by_a_limit_is_marked_and_goes_on_only_when_allowed() {
     assert!(shown.contains("did not say when it ends"), "{shown}");
     press(&mut chat, "c");
     assert!(orders.try_recv().is_err());
+    // A limit whose end has come cannot be scheduled either.
+    now_is(&mut chat, limited(thread, "waiting", Some(now_ms() - 1000)));
+    assert!(screen(&mut chat).contains("said it ended"));
+    press(&mut chat, "c");
+    assert!(orders.try_recv().is_err());
+    assert!(screen(&mut chat).contains("already ended"));
     // It went on: the view goes back to the conversation.
     now_is(&mut chat, info(thread));
     assert_eq!(chat.talk.as_ref().unwrap().mode, Mode::Read);
@@ -1134,8 +1140,11 @@ fn another_provider_gets_only_the_context_the_user_reviewed() {
     let thread = Uuid::now_v7();
     chat.enter(thread, Mode::Read);
     now_is(&mut chat, limited(thread, "waiting", None));
-    press(&mut chat, "Lp");
-    // `one` answers now, so `two` is the only other one.
+    press(&mut chat, "L");
+    assert!(screen(&mut chat).contains("closes the agent of this one first"));
+    press(&mut chat, "p");
+    // `one` answers now, so `two` is the only other one. Its agent is open.
+    assert_eq!(orders.try_recv(), Ok(Order::Close { thread }));
     let preview = Order::Handoff {
         thread,
         vendor: "two".into(),

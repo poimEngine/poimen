@@ -118,7 +118,7 @@ En `poimen tui`, pulsa `Ctrl+\` y luego `C`, o escribe `:chat w1`. La lista mues
 - Restaurar enseña primero los archivos que se escribirán, los que se eliminarán, los que tienen cambios preparados y los que se conservan, junto con el aviso de que la conversación no retrocede. Solo `y` restaura. Antes de escribir, Poimen guarda tus archivos actuales, así que `u` lo deshace. Si los archivos cambian entre la vista previa y la confirmación, o hay un turno activo, el daemon lo rechaza y no toca nada.
 - `f` crea una conversación nueva desde ese turno y la abre. La original no cambia.
 - Un hilo detenido por un límite de uso aparece como `[limit]` en la lista, y la cabecera dice `usage limit`. `L` explica cuándo termina el límite, si el proveedor lo dijo. `c` autoriza que siga solo una vez a esa hora, igual que `poimen thread continue`. Sin hora del proveedor no se puede programar, y la vista lo dice. Nada sigue sin esa autorización.
-- `p` prepara el paso a otro proveedor ACP, como `poimen thread handoff`. Muestra el aviso y el texto exacto que recibirá. `e` lo edita en el compositor, `Esc` vuelve a revisarlo y solo `y` lo envía. Si cambió el perfil desde la vista previa, el daemon lo rechaza.
+- `p` prepara el paso a otro proveedor ACP, como `poimen thread handoff`. Si el agente actual sigue abierto, la vista avisa de que se cierra primero, como con `thread close`, y eso anula una continuación programada. Muestra el aviso y el texto exacto que recibirá. `e` lo edita en el compositor, `Esc` vuelve a revisarlo y solo `y` lo envía. Si cambió el perfil desde la vista previa, el daemon lo rechaza.
 
 ## Enviar y seguir desde comandos
 
