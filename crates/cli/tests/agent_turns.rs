@@ -54,7 +54,10 @@ fn config() -> String {
     let mut out = "schema_version = 1\n".to_string();
     for name in [
         "complete",
+        "limited",
+        "attachments",
         "resumable",
+        "writes",
         "limit",
         "files",
         "permission",
@@ -2209,7 +2212,18 @@ fn a_thread_goes_on_with_its_session_and_a_fork_copies_it_or_reads_a_summary() {
     until("no second turn", || d.endings(thread).len() == 2);
     let said = d.text(thread, ItemKind::AgentMessage);
     assert!(said.contains("[resumed] Hello again"), "{said}");
-    assert_eq!(d.text(thread, ItemKind::Notice), "");
+    // A Git probe can fail independently of provider session resumption,
+    // for example when an ancestor of the temporary folder has an empty .git.
+    for change in d.changes(thread) {
+        if let ThreadChange::ItemOpened {
+            item,
+            kind: ItemKind::Notice,
+            ..
+        } = change
+        {
+            assert_eq!(item, "checkpoint", "unexpected notice after resume");
+        }
+    }
 
     // A fork at the end copies the session; the source does not change.
     let before = d.changes(thread);
@@ -2248,4 +2262,344 @@ fn a_thread_goes_on_with_its_session_and_a_fork_copies_it_or_reads_a_summary() {
     // A turn of another thread is refused.
     let other = d.run(&["thread", "fork", &fork.to_string(), "--turn", &first]);
     assert!(!other.status.success());
+}
+
+#[test]
+fn each_turn_has_a_checkpoint_at_its_start_and_its_end_and_a_diff() {
+    let d = Daemon::start("writes");
+    let repo = d.root.join("repo");
+    fs::create_dir_all(&repo).unwrap();
+    let git = |args: &[&str]| {
+        let out = Command::new("git")
+            .arg("-C")
+            .arg(&repo)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{args:?}");
+        String::from_utf8_lossy(&out.stdout).trim_end().to_string()
+    };
+    git(&["init", "-q", "-b", "main"]);
+    git(&["config", "user.email", "t@t"]);
+    git(&["config", "user.name", "t"]);
+    fs::write(repo.join("readme"), "hi\n").unwrap();
+    git(&["add", "."]);
+    git(&["commit", "-qm", "init"]);
+    let head = git(&["rev-parse", "HEAD"]);
+    let request_id = Uuid::now_v7();
+    d.call(Operation::ThreadCreate {
+        workspace: "w1".into(),
+        request_id,
+        title: "edits".into(),
+        cwd: GitPath::new(repo.as_os_str().as_encoded_bytes()),
+        role: None,
+        mode: None,
+    });
+    let thread = request_id;
+    assert_eq!(d.send(thread, "writes", "hello"), "working");
+    until("no ending", || d.endings(thread).len() == 1);
+    let points = || {
+        let Reply::ThreadCheckpoints { checkpoints } =
+            d.call(Operation::ThreadCheckpoints { thread })
+        else {
+            panic!()
+        };
+        checkpoints.checkpoints
+    };
+    until("no end checkpoint", || points().len() == 2);
+    let all = points();
+    assert!(all.iter().all(|p| p.state == "saved"), "{all:?}");
+    assert_eq!(
+        (all[0].edge.as_str(), all[1].edge.as_str()),
+        ("start", "end")
+    );
+    let turn = all[0].turn;
+    let out = d.run(&["thread", "diff", &thread.to_string(), &turn.to_string()]);
+    assert!(out.status.success(), "{out:?}");
+    let diff: Value = serde_json::from_slice(&out.stdout).unwrap();
+    let diff = &diff["diff"];
+    assert!(
+        diff["stat"].as_str().unwrap().contains("agent.txt"),
+        "{diff}"
+    );
+    assert!(diff["patch"].as_str().unwrap().contains("+hello"), "{diff}");
+    // The user's branch and index are as they were; the agent's file is untracked.
+    assert_eq!(git(&["rev-parse", "HEAD"]), head);
+    assert_eq!(git(&["status", "--porcelain"]), "?? agent.txt");
+    assert_eq!(git(&["branch", "--format=%(refname:short)"]), "main");
+    let refs = git(&[
+        "for-each-ref",
+        "--format=%(refname)",
+        "refs/poimen/checkpoints",
+    ]);
+    assert_eq!(refs.lines().count(), 2, "{refs}");
+
+    // A folder outside Git has none, and that is not an error.
+    let plain = d.thread();
+    assert_eq!(d.send(plain, "writes", "x"), "working");
+    until("no plain ending", || d.endings(plain).len() == 1);
+
+    // Deleting the thread deletes its checkpoints.
+    d.call(Operation::ThreadClose { thread });
+    until("the agent stayed", || !d.info(thread).agent);
+    d.call(Operation::ThreadDelete { thread });
+    let refs = git(&["for-each-ref", "refs/poimen/checkpoints"]);
+    assert!(refs.is_empty(), "{refs}");
+}
+
+#[test]
+fn after_a_usage_limit_the_thread_goes_on_once_and_only_if_allowed() {
+    let mut d = Daemon::start("limited");
+    let thread = d.thread();
+    assert_eq!(d.send(thread, "limited", "first"), "working");
+    until("the limited turn did not end", || {
+        d.endings(thread).len() == 1
+    });
+    assert_eq!(d.endings(thread), [Ending::Failed]);
+    let limit = d.info(thread).limit.expect("the limit is shown");
+    assert_eq!(limit.state, "waiting");
+    let resets = limit.resets_at_ms.expect("the agent said when");
+    // Nothing goes on without the operator.
+    thread::sleep(Duration::from_millis(500));
+    assert_eq!(d.endings(thread).len(), 1);
+
+    let out = d.run(&[
+        "thread",
+        "continue",
+        &thread.to_string(),
+        "--",
+        "go on please",
+    ]);
+    assert!(out.status.success(), "{out:?}");
+    assert_eq!(d.info(thread).limit.unwrap().state, "scheduled");
+    // Asking twice is the same; a restart in between does not send it twice.
+    assert!(
+        d.run(&[
+            "thread",
+            "continue",
+            &thread.to_string(),
+            "--",
+            "go on please"
+        ])
+        .status
+        .success()
+    );
+    d.crash(Duration::from_millis(200));
+    until("not continued", || d.endings(thread).len() == 2);
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as i64;
+    assert!(now >= resets, "it went on before the limit ended");
+    assert_eq!(d.endings(thread), [Ending::Failed, Ending::Done]);
+    thread::sleep(Duration::from_secs(2));
+    assert_eq!(d.endings(thread).len(), 2, "it went on twice");
+    assert!(
+        d.text(thread, ItemKind::AgentMessage)
+            .contains("Hello go on please")
+    );
+    assert!(d.info(thread).limit.is_none());
+}
+
+#[test]
+fn a_message_of_the_user_cancels_the_continuation_and_a_limit_without_time_is_never_scheduled() {
+    let d = Daemon::start("limited_cancel");
+    d.configure(&format!(
+        "[vendors.limited2]\ncommand = {AGENT:?}\nargs = [\"limited\"]\nacp_mode = \"ask\"\n"
+    ));
+    let thread = d.thread();
+    assert_eq!(d.send(thread, "limited2", "first"), "working");
+    until("the limited turn did not end", || {
+        d.endings(thread).len() == 1
+    });
+    assert!(
+        d.run(&["thread", "continue", &thread.to_string()])
+            .status
+            .success()
+    );
+    assert_eq!(d.send(thread, "limited2", "mine"), "working");
+    until("the user's turn did not end", || {
+        d.endings(thread).len() == 2
+    });
+    thread::sleep(Duration::from_secs(5));
+    assert_eq!(d.endings(thread).len(), 2, "the cancelled continuation ran");
+    // Without a limit there is nothing to continue.
+    let out = d.run(&["thread", "continue", &thread.to_string()]);
+    assert!(!out.status.success());
+}
+
+fn gif() -> Vec<u8> {
+    poimen_protocol::v2::artifacts::ArtifactChunk::decode(
+        "R0lGODdhAQABAIEAAH9/fwAAAAAAAAAAACwAAAAAAQABAAAIBAABBAQAOw==",
+    )
+    .unwrap()
+}
+
+#[test]
+fn attachments_resume_after_restart_wait_in_order_and_survive_a_fork() {
+    use poimen_protocol::v2::artifacts::ArtifactChunk;
+    let mut d = Daemon::start("attachments");
+    let thread = d.thread();
+    // Fixed SDK upload key for position zero of this request and these bytes.
+    let uid: Uuid = "97deaf91-9f39-dd6e-f5c4-9259a7a755e5".parse().unwrap();
+    let request_id: Uuid = "01990402-0000-7000-8000-000000000022".parse().unwrap();
+    let begin = || Operation::AttachmentBegin {
+        uid,
+        message_uid: request_id,
+        size: 32769,
+        sha256: [
+            205, 114, 199, 100, 134, 201, 28, 64, 50, 160, 179, 87, 82, 47, 224, 52, 19, 56, 13,
+            55, 173, 125, 134, 97, 189, 152, 254, 181, 32, 159, 27, 246,
+        ],
+    };
+    let confirmed = |reply| match reply {
+        Reply::AttachmentOffset { uid: id, confirmed } if id == uid => confirmed,
+        _ => panic!("missing offset"),
+    };
+    assert_eq!(confirmed(d.call(begin())), 0);
+    let bytes = vec![b'x'; 32769];
+    assert_eq!(
+        confirmed(d.call(Operation::AttachmentAppend {
+            uid,
+            offset: 0,
+            data: ArtifactChunk::encode(&bytes[..32768])
+        })),
+        32768
+    );
+    d.crash(Duration::from_millis(100));
+    assert_eq!(confirmed(d.call(begin())), 32768);
+    let attached = |attachments| Operation::ThreadSendAttached {
+        thread,
+        request_id,
+        vendor: Some("attachments".into()),
+        text: "read".into(),
+        attachments,
+    };
+    assert_eq!(d.message(attached(vec![uid])), "invalid_request");
+    assert_eq!(d.send(thread, "attachments", "hold"), "working");
+    let file = d.root.join("data");
+    let image = d.root.join("no-extension");
+    fs::write(&file, bytes).unwrap();
+    fs::write(&image, gif()).unwrap();
+    let submit = || {
+        d.run(&[
+            "thread",
+            "send",
+            &thread.to_string(),
+            "--request-id",
+            &request_id.to_string(),
+            "--attach",
+            file.to_str().unwrap(),
+            "--attach",
+            image.to_str().unwrap(),
+            "--",
+            "read",
+        ])
+    };
+    for _ in 0..2 {
+        let out = submit();
+        assert!(out.status.success(), "{out:?}");
+    }
+    assert_eq!(d.waiting(thread), ["read"]);
+    assert_eq!(d.message(attached(vec![uid])), "conflict");
+    assert_eq!(d.send_as(thread, request_id, None, "read"), "conflict");
+    d.says(thread, "holding");
+    // Accepted attachments no longer expire, even when the queue is paused
+    // by a restart. No client file is needed to dispatch the stored message.
+    fs::remove_file(file).unwrap();
+    fs::remove_file(image).unwrap();
+    rusqlite::Connection::open(d.state())
+        .unwrap()
+        .execute("UPDATE pending_attachments SET expires_ms=0", [])
+        .unwrap();
+    d.crash(Duration::ZERO);
+    d.step("release");
+    until("hold never ended", || d.endings(thread).len() == 1);
+    assert_eq!(d.waiting(thread), ["read"]);
+    d.resume(thread);
+    until("missing delivery", || d.endings(thread).len() == 2);
+    assert_eq!(d.endings(thread), [Ending::Done, Ending::Done]);
+    d.says(thread, "holdingreceived both");
+    let fork = Uuid::now_v7();
+    d.call(Operation::ThreadFork {
+        thread,
+        request_id: fork,
+        turn: None,
+        title: "fork".into(),
+        worktree: false,
+    });
+    d.call(Operation::ThreadClose { thread });
+    until("agent stayed", || !d.info(thread).agent);
+    let count = || {
+        rusqlite::Connection::open(d.state())
+            .unwrap()
+            .query_row("SELECT count(*) FROM attachment_blocks", [], |row| {
+                row.get::<_, usize>(0)
+            })
+            .unwrap()
+    };
+    d.call(Operation::ThreadDelete { thread });
+    assert_eq!(count(), 3);
+    d.call(Operation::ThreadDelete { thread: fork });
+    assert_eq!(count(), 0);
+}
+
+#[test]
+fn attachments_never_send_text_alone_to_an_agent_without_image_support() {
+    let d = Daemon::start("noimage");
+    d.step("forbidden");
+    let thread = d.thread();
+    let image = d.root.join("not-a-text-file.txt");
+    fs::write(&image, gif()).unwrap();
+    let submit = |thread: Uuid| {
+        d.run(&[
+            "thread",
+            "send",
+            &thread.to_string(),
+            "--vendor",
+            "counts",
+            "--attach",
+            image.to_str().unwrap(),
+            "--",
+            "forbidden",
+        ])
+    };
+    let out = submit(thread);
+    assert!(out.status.success(), "{out:?}");
+    until("missing warning", || !d.endings(thread).is_empty());
+    assert_eq!(d.endings(thread), [Ending::Failed]);
+    assert!(
+        d.text(thread, ItemKind::Error)
+            .contains("does not accept images")
+    );
+    let heard = fs::read_to_string(d.root.join("heard")).unwrap();
+    assert!(
+        heard.contains("initialize") && !heard.contains("session/prompt"),
+        "{heard}"
+    );
+    // A rejection on a warm agent leaves its existing session usable.
+    until("cold agent stayed", || !d.info(thread).agent);
+    let thread = d.thread();
+    d.step("ok");
+    assert_eq!(d.send(thread, "counts", "ok"), "working");
+    until("plain turn did not end", || d.endings(thread).len() == 1);
+    let agent = d.pids("counts");
+    assert_eq!(agent.len(), 1);
+    assert!(submit(thread).status.success());
+    until("no warning from warm agent", || {
+        d.endings(thread).len() == 2
+    });
+    assert_eq!(d.endings(thread), [Ending::Done, Ending::Failed]);
+    assert_eq!(d.pids("counts"), agent);
+    assert_eq!(
+        d.text(thread, ItemKind::Error)
+            .matches("does not accept images")
+            .count(),
+        1
+    );
+    assert!(
+        !fs::read_to_string(d.root.join("heard"))
+            .unwrap()
+            .contains("forbidden")
+    );
 }

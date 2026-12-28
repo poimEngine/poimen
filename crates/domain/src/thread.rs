@@ -240,6 +240,11 @@ pub enum AgentEvent {
     /// What the provider reported about the cost of the turn. Every field it
     /// leaves out stays `None`: unknown, never zero.
     Usage(Usage),
+    /// The provider refused the turn because the account reached its usage
+    /// limit (P69). `resets_at_ms` only when the provider said when, as a time.
+    Limit {
+        resets_at_ms: Option<i64>,
+    },
     EndTurn(Ending),
 }
 
