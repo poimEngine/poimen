@@ -15,7 +15,7 @@ allow = [
 
 # Existing transitive WebAssembly dependencies; changes require owner review.
 exceptions = [
-  { crate = "async_io_stream@=0.3.3", allow = ["Unlicense"] },
-  { crate = "pharos@=0.5.3", allow = ["Unlicense"] },
-  { crate = "ws_stream_wasm@=0.7.5", allow = ["Unlicense"] },
+  { crate = "async_io_stream@0.3.3", allow = ["Unlicense"] },
+  { crate = "pharos@0.5.3", allow = ["Unlicense"] },
+  { crate = "ws_stream_wasm@0.7.5", allow = ["Unlicense"] },
 ]
