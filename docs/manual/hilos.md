@@ -144,6 +144,16 @@ Lee `ask.detail` antes de aceptar: contiene el comando o los cambios. El valor d
 
 Un mensaje enviado durante un turno queda en cola. `stop` y `steer` actúan sobre el último turno; `--turn UID` nombra uno concreto.
 
+## Límites de uso
+
+Cuando la cuenta del agente llega a su límite, el turno falla con «The account of the agent reached its usage limit.» y `poimen thread show` muestra `limit` con su estado.
+
+- **Codex** dice cuándo termina el límite (`quota/status_update` con `resetsAt`). Con `poimen thread continue HILO [-- TEXTO]` autorizas que el hilo siga una sola vez a esa hora con ese mensaje. Sin texto se envía «The usage limit has ended. Go on with the task where you stopped.».
+- **Claude**, con una clave de API, solo dice que hubo un límite, no cuándo termina. Entonces `continue` responde `reset_unknown` y tienes que enviar tú el mensaje cuando quieras. Si el agente informa de la hora (`_claude/rateLimit` con `status: rejected`), se usa. Eso pasa con cuentas de suscripción y no está verificado.
+- Nada sigue solo sin tu autorización. Al continuar no se responden permisos ni preguntas y no cambia ni la cuenta ni el proveedor.
+- Enviar otro mensaje, interrumpir o cerrar el hilo anula la continuación, y borrarlo también.
+- Un reinicio del daemon, un cambio de reloj o un segundo aviso del mismo límite no producen dos continuaciones.
+
 ## Reanudar y bifurcar
 
 - **Reanudar:** si el agente de un hilo se cerró, el siguiente mensaje abre otro proceso que continúa la sesión del proveedor, siempre que el agente declare `resume` y lo confirme. Claude (`claude-agent-acp`) y Codex (`codex-acp`) lo declaran. Un hilo que tiene un agente abierto no se puede continuar en otro proceso.

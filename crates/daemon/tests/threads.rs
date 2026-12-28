@@ -1047,3 +1047,70 @@ fn a_fork_keeps_its_origin_and_the_next_process_knows_how_to_begin() {
     );
     assert!(next.summary.unwrap().contains("answer one"));
 }
+
+#[test]
+fn a_usage_limit_goes_on_once_only_with_a_time_and_the_operator() {
+    let dir = Fixture::new();
+    let mut store = dir.open();
+    let (thread, attempt) = working(&mut store, 21);
+    let turn = store.active_turn(thread).unwrap().unwrap();
+    let limit = |at| vec![AgentEvent::Limit { resets_at_ms: at }];
+    // Claude names the kind of error but not the time: never scheduled.
+    store
+        .apply_agent_frame(&me(), attempt, 1, limit(None), None)
+        .unwrap();
+    assert!(matches!(
+        store.schedule_after_limit(thread, "go on", 0),
+        Err(ThreadError::Invalid)
+    ));
+    // Told again with a time, for the same turn.
+    store
+        .apply_agent_frame(&me(), attempt, 2, limit(Some(5_000)), None)
+        .unwrap();
+    // A time that has already come is not a reason to wait.
+    assert!(matches!(
+        store.schedule_after_limit(thread, "go on", 6_000),
+        Err(ThreadError::Invalid)
+    ));
+    let scheduled = store.schedule_after_limit(thread, "go on", 1_000).unwrap();
+    assert_eq!(
+        (scheduled.state.as_str(), scheduled.message.as_deref()),
+        ("scheduled", Some("go on"))
+    );
+    // The same again is the same; another text is a conflict.
+    assert_eq!(
+        store.schedule_after_limit(thread, "go on", 1_000).unwrap(),
+        scheduled
+    );
+    assert!(matches!(
+        store.schedule_after_limit(thread, "other", 1_000),
+        Err(ThreadError::Conflict)
+    ));
+    // A second notice of that turn keeps it scheduled.
+    store
+        .apply_agent_frame(&me(), attempt, 3, limit(Some(5_000)), None)
+        .unwrap();
+    assert_eq!(
+        store.thread_limit(thread).unwrap().unwrap().state,
+        "scheduled"
+    );
+    assert!(store.due_continuations(4_999).unwrap().is_empty());
+    assert_eq!(store.due_continuations(5_000).unwrap().len(), 1);
+    assert!(store.continued_after_limit(thread, turn).unwrap());
+    assert!(
+        !store.continued_after_limit(thread, turn).unwrap(),
+        "it went on twice"
+    );
+    assert!(store.due_continuations(9_000).unwrap().is_empty());
+    finish(&mut store, attempt, 4, Ending::Failed);
+    assert!(store.thread(thread).unwrap().limit.is_none());
+
+    // A cancelled one never goes.
+    let (other, attempt) = working(&mut store, 22);
+    store
+        .apply_agent_frame(&me(), attempt, 1, limit(Some(5_000)), None)
+        .unwrap();
+    store.schedule_after_limit(other, "go on", 1_000).unwrap();
+    store.cancel_continuation(other).unwrap();
+    assert!(store.due_continuations(9_000).unwrap().is_empty());
+}
