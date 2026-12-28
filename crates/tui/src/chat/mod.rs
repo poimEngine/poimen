@@ -213,7 +213,9 @@ enum Mode {
     /// What the agent may do, and the one of the available modes to choose.
     Access(usize),
     /// What the provider reported about tokens, context and spend (#464).
-    Usage,
+    Usage {
+        top: usize,
+    },
 }
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Choice {
@@ -565,6 +567,12 @@ impl Chat {
     fn scroll(&mut self, down: bool) {
         let by = if down { 3 } else { -3 };
         match &mut self.talk {
+            Some(Talk {
+                mode: Mode::Usage { top },
+                ..
+            }) => {
+                *top = top.saturating_add_signed(by);
+            }
             Some(talk) => talk.step(by, self.size),
             None => self.select(by.signum()),
         }
@@ -593,10 +601,19 @@ impl Chat {
             Mode::Answer { .. } => self.answer_key(key.code),
             Mode::Queue { .. } => self.queue_key(key.code),
             Mode::Access(_) => self.access_key(key.code),
-            Mode::Usage if matches!(key.code, KeyCode::Esc | KeyCode::Char('q' | 'U')) => {
-                talk.mode = Mode::Read
+            Mode::Usage { ref mut top } => {
+                let page = view::usage_page(self.size.1);
+                match key.code {
+                    KeyCode::Esc | KeyCode::Char('q' | 'U') => talk.mode = Mode::Read,
+                    KeyCode::Char('j') | KeyCode::Down => *top = top.saturating_add(1),
+                    KeyCode::Char('k') | KeyCode::Up => *top = top.saturating_sub(1),
+                    KeyCode::PageDown | KeyCode::Char(' ') => *top = top.saturating_add(page),
+                    KeyCode::PageUp => *top = top.saturating_sub(page),
+                    KeyCode::Home | KeyCode::Char('g') => *top = 0,
+                    KeyCode::End | KeyCode::Char('G') => *top = usize::MAX,
+                    _ => {}
+                }
             }
-            Mode::Usage => {}
             Mode::Read if !control => self.read_key(key.code),
             Mode::Read => {}
         }
@@ -689,7 +706,7 @@ impl Chat {
                 }
             }
             KeyCode::Char('Q') => self.note = "Nothing waits in the queue".into(),
-            KeyCode::Char('U') => talk.mode = Mode::Usage,
+            KeyCode::Char('U') => talk.mode = Mode::Usage { top: 0 },
             KeyCode::Char('M') => {
                 let access = talk.access.as_ref();
                 let now = access.and_then(|a| a.available.iter().position(|m| Some(*m) == a.mode));
