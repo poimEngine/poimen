@@ -4,7 +4,15 @@ Puedes conversar con agentes que hablan ACP (Agent Client Protocol) desde la TUI
 
 ## Preparar un proveedor
 
-El proveedor debe tener `acp_mode` en tu configuración de usuario. Usa un nombre propio para conservar el `claude` o `codex` de terminal:
+Poimen trae dos proveedores ACP de serie, `claude-acp` y `codex-acp`. Aparecen en `:chat` en cuanto su adaptador está en el `PATH`, sin tocar la configuración:
+
+```sh
+npm install -g --prefix ~/.local @agentclientprotocol/codex-acp @agentclientprotocol/claude-agent-acp
+```
+
+Si no hay ninguno, `:chat` muestra estos pasos en lugar de la lista. El `claude` y el `codex` de terminal siguen igual. Los dos empiezan en el modo `ask` y puedes cambiarlo por conversación.
+
+Para otro agente ACP, o para cambiar las opciones de uno de serie, declara un proveedor con `acp_mode` en tu configuración de usuario:
 
 ```toml
 # ~/.config/poimen/config.toml
@@ -24,8 +32,6 @@ Antes del primer turno, Poimen comprueba que el agente puede trabajar:
 | Una cuenta | `The agent has no account to work with. …` | Inicia sesión con el comando del propio agente o dale una clave de API, y envía el mensaje otra vez. |
 
 Poimen se lo pregunta al agente. No lee ni copia tus credenciales.
-
-Los dos adaptadores se instalan con `npm install -g @agentclientprotocol/claude-agent-acp @agentclientprotocol/codex-acp`.
 
 - **Codex** usa la sesión que ya tiene su comando (`codex login`).
 - **Claude** necesita una clave de API en este modo. Defínela como `ANTHROPIC_API_KEY` en el entorno desde el que arranca el daemon, no en la configuración de Poimen. Para usar tu suscripción, lanza Claude en una terminal (`poimen spawn`). Falta probarlo con una clave real: la prueba usó un modelo simulado.

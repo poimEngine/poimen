@@ -270,10 +270,26 @@ fn hint(chat: &Chat) -> String {
     format!(" {text}")
 }
 
+/// What to do when no agent on this machine speaks ACP.
+const SETUP: &[&str] = &[
+    "No agent can chat yet. Install an ACP adapter:",
+    "",
+    "  npm install -g --prefix ~/.local @agentclientprotocol/codex-acp",
+    "  npm install -g --prefix ~/.local @agentclientprotocol/claude-agent-acp",
+    "",
+    "Codex uses the account of `codex login`.",
+    "Claude needs ANTHROPIC_API_KEY where the daemon starts.",
+    "Then open :chat again.",
+];
+
 fn list(chat: &Chat, body: Rect) -> Vec<Line<'static>> {
     let Some(all) = &chat.threads else {
         return vec![Line::from("Loading")];
     };
+    if chat.vendors.is_empty() {
+        let width = body.width as usize;
+        return SETUP.iter().map(|l| Line::from(fit(l, width))).collect();
+    }
     if all.is_empty() {
         return vec![
             Line::from("No conversations in this workspace."),

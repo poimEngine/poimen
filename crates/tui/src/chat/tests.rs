@@ -349,7 +349,7 @@ fn a_new_conversation_asks_who_answers() {
     let (mut chat, orders) = chat();
     chat.vendors.clear();
     press(&mut chat, "n");
-    assert!(chat.note.contains("acp_mode"));
+    assert!(chat.note.contains("ACP adapter"));
     chat.vendors = vec!["one".into(), "two".into()];
     press(&mut chat, "nn");
     let new = orders.try_recv().unwrap();
