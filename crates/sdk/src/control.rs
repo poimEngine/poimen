@@ -297,6 +297,15 @@ fn matches_request(op: &Operation, reply: &Reply) -> bool {
         (Operation::ThreadUsage { thread }, Reply::ThreadUsage { usage }) => {
             *thread == usage.thread
         }
+        (Operation::ThreadCheckpoints { thread }, Reply::ThreadCheckpoints { checkpoints }) => {
+            *thread == checkpoints.thread
+        }
+        (Operation::ThreadDiff { thread, turn }, Reply::ThreadDiff { diff }) => {
+            *thread == diff.thread && *turn == diff.turn
+        }
+        (Operation::ThreadContinue { thread, .. }, Reply::Thread { thread: info }) => {
+            *thread == info.thread
+        }
         (
             Operation::ThreadFork {
                 thread, request_id, ..

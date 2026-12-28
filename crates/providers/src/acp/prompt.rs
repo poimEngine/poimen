@@ -71,6 +71,7 @@ impl Acp {
         self.request = self.last;
         self.phase = Phase::Prompt { cancelled: false };
         self.turn = Turn::default();
+        self.limit_resets_ms = None;
         Ok(line)
     }
 }
