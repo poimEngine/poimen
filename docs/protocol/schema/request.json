@@ -1745,6 +1745,119 @@
         },
         {
           "additionalProperties": false,
+          "description": "Reserve a file for a specific message, or resume a matching upload.",
+          "properties": {
+            "message_uid": {
+              "format": "uuid",
+              "type": "string"
+            },
+            "method": {
+              "const": "attachment_begin",
+              "type": "string"
+            },
+            "sha256": {
+              "items": {
+                "format": "uint8",
+                "maximum": 255,
+                "minimum": 0,
+                "type": "integer"
+              },
+              "maxItems": 32,
+              "minItems": 32,
+              "type": "array"
+            },
+            "size": {
+              "format": "uint64",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "uid": {
+              "format": "uuid",
+              "type": "string"
+            }
+          },
+          "required": [
+            "method",
+            "uid",
+            "message_uid",
+            "size",
+            "sha256"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "description": "A base64 block, at most ARTIFACT_CHUNK_BYTES before encoding.",
+          "properties": {
+            "data": {
+              "type": "string"
+            },
+            "method": {
+              "const": "attachment_append",
+              "type": "string"
+            },
+            "offset": {
+              "format": "uint64",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "uid": {
+              "format": "uuid",
+              "type": "string"
+            }
+          },
+          "required": [
+            "method",
+            "uid",
+            "offset",
+            "data"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "description": "Require support for attachments. Never fall back to a text-only send.",
+          "properties": {
+            "attachments": {
+              "items": {
+                "format": "uuid",
+                "type": "string"
+              },
+              "type": "array"
+            },
+            "method": {
+              "const": "thread_send_attached",
+              "type": "string"
+            },
+            "request_id": {
+              "format": "uuid",
+              "type": "string"
+            },
+            "text": {
+              "type": "string"
+            },
+            "thread": {
+              "format": "uuid",
+              "type": "string"
+            },
+            "vendor": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
+          "required": [
+            "method",
+            "thread",
+            "request_id",
+            "text",
+            "attachments"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
           "description": "Send a message to the agent, or leave it in the queue while there is a\nturn in progress. `request_id` is also the UID of its turn, so repeating\nit returns what became of the message and never sends it twice.",
           "properties": {
             "method": {

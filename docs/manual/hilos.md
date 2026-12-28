@@ -127,6 +127,20 @@ poimen thread follow "$T"
 - `read` devuelve una página y termina. Con `--wait-ms` (máximo 15000) espera al siguiente evento.
 - `--request-id` con un UUIDv7 permite repetir `create`, `send`, `steer` o `answer` sin hacerlo dos veces.
 
+## Adjuntar archivos e imágenes
+
+Añade `--attach` una vez por archivo. El orden de los argumentos es el que recibe el agente.
+
+```sh
+poimen thread send "$T" --attach informe.txt --attach captura.png -- "Contrasta los dos archivos"
+poimen thread follow "$T"
+```
+
+- Acepta texto UTF-8 e imágenes PNG, JPEG, GIF o WebP según su contenido. El agente debe admitir el tipo de adjunto. Si lo rechaza o el mensaje codificado no cabe, el hilo muestra el error y el agente no recibe ninguna parte del mensaje.
+- Puedes adjuntar hasta 16 archivos de 512 KiB como máximo cada uno, con un total de 704 KiB por mensaje y 64 MiB por usuario. El mensaje ya codificado debe ocupar menos de 1 MiB.
+- Para reanudar una carga interrumpida, usa `--request-id` con el mismo UUIDv7 desde el primer intento. Repite el comando con los mismos archivos en el mismo orden y el mismo texto. Poimen recupera el último bloque confirmado de 32 KiB y comprueba el SHA-256 al completar el archivo.
+- El daemon guarda los adjuntos fuera del proyecto. Las cargas sin usar caducan tras 24 horas de inactividad. Borrar un hilo conserva los archivos que aún necesita una bifurcación y elimina los que ya no tienen referencias.
+
 ## Responder a permisos y preguntas
 
 ```sh

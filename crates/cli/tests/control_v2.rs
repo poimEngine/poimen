@@ -1279,7 +1279,10 @@ fn an_agent_never_sees_a_conversation() {
     };
     let path = Path::new(&socket);
     let mut c = ControlClient::connect_until(path, deadline()).unwrap();
-    for method in v2::CAPABILITIES.iter().filter(|m| m.starts_with("thread_")) {
+    for method in v2::CAPABILITIES
+        .iter()
+        .filter(|m| m.starts_with("thread_") || m.starts_with("attachment_"))
+    {
         assert!(!c.supports(method));
     }
     assert!(everything(&mut c, Some("Thread")).0.is_empty());
