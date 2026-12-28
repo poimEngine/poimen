@@ -16,6 +16,7 @@ use std::time::{Duration, Instant};
 const USAGE: &str = "usage: poimen thread create W [--cwd DIR] [--title TEXT] [--role ROLE] [--mode MODE] [--request-id UUIDv7]
   list [W] [--before THREAD] | show/close/usage/checkpoints THREAD | rename THREAD TITLE | delete THREAD --yes
   diff THREAD TURN
+  restore THREAD SOURCE start|end|undo [--path FILE] [--confirm TOKEN]
   mode THREAD [deny|ask|edit|full] [--vendor V]
   fork THREAD [--turn UID] [--title TEXT] [--worktree] [--request-id UUIDv7]
   continue THREAD [-- TEXT]   go on once when its usage limit ends
@@ -223,6 +224,7 @@ fn operation(runtime: &Path, command: &str, args: &[String]) -> Result<Operation
         ),
         "list" => (&["--before"], &[]),
         "show" | "close" | "rename" | "usage" | "checkpoints" | "diff" => (&[], &[]),
+        "restore" => (&["--path", "--confirm"], &[]),
         "delete" => (&[], &["--yes"]),
         "send" => (&["--vendor", "--request-id", "--attach"], &[]),
         "mode" => (&["--vendor"], &[]),
@@ -268,6 +270,18 @@ fn operation(runtime: &Path, command: &str, args: &[String]) -> Result<Operation
             turn: args.parse("--turn")?,
             title: args.get("--title").unwrap_or_default().into(),
             worktree: args.get("--worktree").is_some(),
+        },
+        ("restore", [thread, source, edge]) => Operation::ThreadRestore {
+            thread: number(thread)?,
+            source: number(source)?,
+            edge: match *edge {
+                "start" => RestoreEdge::Start,
+                "end" => RestoreEdge::End,
+                "undo" => RestoreEdge::Undo,
+                _ => return Err(usage()),
+            },
+            path: args.get("--path").map(str::to_owned),
+            confirm: args.get("--confirm").map(str::to_owned),
         },
         ("diff", [thread, turn]) => Operation::ThreadDiff {
             thread: number(thread)?,
