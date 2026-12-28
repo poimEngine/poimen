@@ -21,6 +21,7 @@ const HELP: &[&str] = &[
     "  Enter         unfold or fold a tool, its result or a thought",
     "  Q             the messages that wait: change, remove, go on",
     "  M             what the agent can do without asking",
+    "  U             tokens, context and spend, as the provider reports them",
     "  Esc           back to the conversations; the agent goes on",
     "Writing",
     "  Enter         send            Alt-Enter or Ctrl-J   new line",
@@ -178,6 +179,24 @@ pub(crate) fn draw(frame: &mut Frame<'_>, chat: &mut Chat, ascii: bool, accent: 
         Mode::Answer { .. } => card(frame, talk, body, strong),
         Mode::Queue { at, .. } => queue(frame, talk, at, body, strong),
         Mode::Access(at) => access(frame, talk, at, body, strong),
+        Mode::Usage => {
+            let mut out = vec![Line::from("Usage, as the provider reported it").style(strong)];
+            match &talk.usage {
+                Some((usage, when)) => {
+                    let age = when.elapsed().as_secs();
+                    out.push(Line::from(format!(
+                        "Read {age} s ago. Unknown means it was not reported."
+                    )));
+                    out.extend(
+                        usage_lines(usage)
+                            .into_iter()
+                            .map(|l| Line::from(fit(&l, body.width as usize))),
+                    );
+                }
+                None => out.push(Line::from("This daemon does not report usage yet.")),
+            }
+            frame.render_widget(Paragraph::new(out), body);
+        }
         Mode::Read | Mode::Write => {
             let draft = match &talk.editing {
                 Some((_, draft)) => draft.clone(),
@@ -258,6 +277,7 @@ fn hint(chat: &Chat) -> String {
             "Tab/arrows move | Space mark | Enter next | PgUp/PgDn read | Esc not now"
         }
         Mode::Access(_) => "j/k move | Enter use it from the next turn on | Esc back",
+        Mode::Usage => "Esc back",
         Mode::Vendor(_) => "j/k move | Enter choose | Esc later",
         Mode::Answer { choice: None, .. } => {
             "1-9 or Tab choose | x reject | j/k read | Esc not now"
@@ -629,4 +649,70 @@ fn card(frame: &mut Frame<'_>, talk: &mut Talk, body: Rect, strong: Style) {
     out.push(Line::from(edge).style(strong));
     out.extend(below.into_iter().skip(skip).take(options));
     frame.render_widget(Paragraph::new(out), body);
+}
+
+/// Usage by provider, account and model (contract 13): nothing added across
+/// them, the context window never added up, and spend apart from tokens.
+pub(super) fn usage_lines(usage: &ThreadUsage) -> Vec<String> {
+    fn n(v: Option<u64>) -> String {
+        v.map_or("unknown".into(), |v| v.to_string())
+    }
+    let name = |v: &Option<String>| v.clone().unwrap_or_else(|| "unknown".into());
+    let mut out = vec![];
+    if usage.totals.is_empty() {
+        out.push(String::new());
+        out.push("No turn has reported anything yet.".into());
+    }
+    for total in &usage.totals {
+        let u = &total.usage;
+        out.push(String::new());
+        out.push(format!(
+            "{} | account {} | model {} | {} turns",
+            name(&total.vendor),
+            name(&u.account),
+            name(&u.model),
+            total.turns
+        ));
+        out.push(format!(
+            "  tokens  in {}  out {}  total {}",
+            n(u.input_tokens),
+            n(u.output_tokens),
+            n(u.total_tokens)
+        ));
+        out.push(format!(
+            "          cache read {}  cache write {}  thought {}",
+            n(u.cached_read_tokens),
+            n(u.cached_write_tokens),
+            n(u.thought_tokens)
+        ));
+        let spend = match (&u.session_cost, &u.currency) {
+            (Some(cost), Some(currency)) => format!("{cost} {currency}, the sessions so far"),
+            _ => "unknown".into(),
+        };
+        out.push(format!("  spend   {spend}"));
+        // The window of the last turn of this group; windows are never added.
+        let last = usage.turns.iter().rev().find(|t| {
+            t.vendor == total.vendor
+                && t.usage.account == u.account
+                && t.usage.model == u.model
+                && t.usage.context_used.is_some()
+        });
+        let context = last.map_or("unknown".into(), |t| {
+            format!(
+                "{} of {} tokens, after its last report",
+                n(t.usage.context_used),
+                n(t.usage.context_size)
+            )
+        });
+        out.push(format!("  context {context}"));
+    }
+    if usage.omitted > 0 {
+        out.push(format!(
+            "{} older turns count in the totals.",
+            usage.omitted
+        ));
+    }
+    out.push(String::new());
+    out.push("Quota windows and resets: Poimen does not read them yet.".into());
+    out
 }

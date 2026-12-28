@@ -114,6 +114,7 @@ fn news(chat: &mut Chat, turn: Uuid, changes: Vec<ThreadChange>, requests: Vec<T
         info: Box::new(info(thread)),
         requests,
         queue: None,
+        usage: None,
     });
 }
 fn permission(thread: Uuid, detail: &str) -> ThreadRequest {
@@ -337,6 +338,7 @@ fn a_new_conversation_asks_who_answers() {
         info: Box::new(empty),
         requests: vec![],
         queue: None,
+        usage: None,
     });
     press(&mut chat, "\r");
     let Order::Send { vendor, thread, .. } = orders.try_recv().unwrap() else {
@@ -429,6 +431,7 @@ fn what_waits_is_changed_and_only_the_message_that_was_asked_is_removed() {
                 messages,
                 next: None,
             }),
+            usage: None,
         });
     };
     wait(&mut chat, vec![], false);
@@ -632,4 +635,75 @@ fn the_mode_is_chosen_from_what_the_agent_has_and_says_what_it_covers() {
     assert!(screen(&mut chat).contains("no mode that is allowed here"));
     press(&mut chat, "\r\u{1b}");
     assert!(taken.try_recv().is_err());
+}
+
+#[test]
+fn usage_shows_each_provider_apart_and_says_what_is_unknown() {
+    use poimen_domain::thread::Usage;
+    use poimen_protocol::v2::threads::{ThreadUsage, TurnUsage, UsageTotal};
+    let (mut chat, _orders) = chat();
+    let thread = Uuid::now_v7();
+    chat.enter(thread, Mode::Read);
+    press(&mut chat, "U");
+    assert!(screen(&mut chat).contains("does not report usage yet"));
+    let claude = Usage {
+        account: Some("Anthropic API key".into()),
+        model: Some("claude-opus-5-6".into()),
+        input_tokens: Some(20),
+        total_tokens: Some(30),
+        session_cost: Some("0.00042".into()),
+        currency: Some("USD".into()),
+        ..Usage::default()
+    };
+    let turn = |vendor: &str, usage: Usage| TurnUsage {
+        turn: Uuid::now_v7(),
+        vendor: Some(vendor.into()),
+        usage,
+    };
+    let window = Usage {
+        context_used: Some(15),
+        context_size: Some(1_000_000),
+        ..claude.clone()
+    };
+    let usage = ThreadUsage {
+        thread,
+        turns: vec![turn("claude", window), turn("codex", Usage::default())],
+        omitted: 0,
+        totals: vec![
+            UsageTotal {
+                vendor: Some("claude".into()),
+                turns: 1,
+                usage: claude,
+            },
+            UsageTotal {
+                vendor: Some("codex".into()),
+                turns: 1,
+                usage: Usage::default(),
+            },
+        ],
+    };
+    chat.apply(Update::Events {
+        cut: false,
+        events: vec![],
+        info: Box::new(info(thread)),
+        requests: vec![],
+        queue: None,
+        usage: Some(Box::new(usage)),
+    });
+    let shown = screen(&mut chat);
+    assert!(
+        shown.contains("claude | account Anthropic API key | model claude-opus-5-6 | 1 turns"),
+        "{shown}"
+    );
+    assert!(shown.contains("in 20  out unknown  total 30"), "{shown}");
+    assert!(shown.contains("spend   0.00042 USD"), "{shown}");
+    assert!(shown.contains("context 15 of 1000000 tokens"), "{shown}");
+    assert!(
+        shown.contains("codex | account unknown | model unknown"),
+        "{shown}"
+    );
+    // Never a combined percentage.
+    assert!(!shown.contains('%'));
+    press(&mut chat, "\u{1b}");
+    assert!(!screen(&mut chat).contains("Usage, as the provider"));
 }
