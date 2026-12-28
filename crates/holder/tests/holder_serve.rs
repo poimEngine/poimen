@@ -947,3 +947,77 @@ fn holder_rejects_links_before_it_launches_the_child() {
     }
     fs::remove_dir_all(root).unwrap();
 }
+
+#[test]
+fn screen_at_and_find_history_read_the_scrollback() {
+    let h = RunningHolder::start(
+        SessionId::new(29),
+        unique_dir(),
+        "sh",
+        sh_args(r#"stty -echo; while IFS= read -r line; do eval "$line"; done"#),
+        Duration::from_millis(100),
+    );
+    let (mut c, _) = h.connect_and_hello();
+    assert_eq!(
+        c.call(HolderRequestBody::Write {
+            input_seq: 1,
+            data: b"i=0; while [ $i -lt 300 ]; do echo row_$i; i=$((i+1)); done; echo HIST_DONE\n"
+                .to_vec(),
+            grant_id: None,
+        }),
+        HolderResponseBody::Done
+    );
+    wait_snapshot_contains(&mut c, "HIST_DONE");
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let lines = loop {
+        match c.call(HolderRequestBody::FindHistory {
+            pattern: "row_7 ".into(),
+            max: 10,
+        }) {
+            HolderResponseBody::HistoryMatches {
+                lines,
+                history_lines,
+            } if !lines.is_empty() => {
+                assert!(history_lines > 0);
+                break lines;
+            }
+            HolderResponseBody::HistoryMatches { .. } => {}
+            other => panic!("expected history_matches, got {other:?}"),
+        }
+        assert!(Instant::now() < deadline, "row_7 never reached the history");
+        thread::sleep(Duration::from_millis(20));
+    };
+    assert_eq!(lines.len(), 1);
+    assert!(lines[0] < 0, "row_7 is history, not screen");
+
+    // Scrolling so that line sits at the top shows it there, without a cursor.
+    let scroll = (-lines[0]) as u32;
+    match c.call(HolderRequestBody::ScreenAt { scroll }) {
+        HolderResponseBody::History {
+            screen,
+            scroll: got,
+            ..
+        } => {
+            assert_eq!(got, scroll);
+            assert!(!screen.cursor_visible);
+            let top: String = screen.lines[0]
+                .runs
+                .iter()
+                .map(|r| r.text.as_str())
+                .collect();
+            assert_eq!(top, "row_7");
+        }
+        other => panic!("expected history, got {other:?}"),
+    }
+    assert!(matches!(
+        c.call(HolderRequestBody::FindHistory {
+            pattern: "(".into(),
+            max: 10,
+        }),
+        HolderResponseBody::Error {
+            code: ErrorCode::InvalidRequest,
+            ..
+        }
+    ));
+}

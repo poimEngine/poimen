@@ -136,6 +136,7 @@ fn sample_overlay_state(overlay: OverlayMode, ascii_only: bool) -> ViewState {
         work: Default::default(),
         catalog_lines: Vec::new(),
         catalog_pending: None,
+        history: None,
         pattern_rows: Vec::new(),
     }
 }

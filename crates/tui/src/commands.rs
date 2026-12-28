@@ -10,6 +10,10 @@ pub enum RenameLevel {
 /// Parsed command executed from the `:` LazyVim command bar.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PaletteCommand {
+    /// `:find [pattern]`: open the pane history, searching when a pattern is given.
+    Find(Option<String>),
+    /// `:resize < | > | + | - | =`: narrower, wider, taller, shorter or equal panes.
+    Resize(Option<(crate::split::SplitAxis, bool)>),
     NewWorkspace,
     NewTab,
     RenameTab,
@@ -335,6 +339,23 @@ pub fn parse_command(raw: &str) -> Result<PaletteCommand, String> {
                 "unknown pattern command {other:?} (try :pattern list | :pattern run <name> [task])"
             )),
         },
+        "find" | "history" | "hist" => {
+            let rest = trimmed[parts[0].len()..].trim();
+            Ok(PaletteCommand::Find(
+                (!rest.is_empty()).then(|| rest.to_string()),
+            ))
+        }
+        "resize" => {
+            use crate::split::SplitAxis::{Horizontal, Vertical};
+            match parts.get(1).copied() {
+                Some("=" | "equal") => Ok(PaletteCommand::Resize(None)),
+                Some(">" | "wider") => Ok(PaletteCommand::Resize(Some((Vertical, true)))),
+                Some("<" | "narrower") => Ok(PaletteCommand::Resize(Some((Vertical, false)))),
+                Some("+" | "taller") => Ok(PaletteCommand::Resize(Some((Horizontal, true)))),
+                Some("-" | "shorter") => Ok(PaletteCommand::Resize(Some((Horizontal, false)))),
+                _ => Err("usage: :resize < | > | + | - | =".to_string()),
+            }
+        }
         "nb" | "next-blocked" | "attention" => Ok(PaletteCommand::JumpNextAttention),
         "zoom" | "z" => Ok(PaletteCommand::ToggleZoom),
         "neotree" | "explorer" | "tree" | "sidebar" => Ok(PaletteCommand::ToggleSidebar),
@@ -351,6 +372,30 @@ pub fn parse_command(raw: &str) -> Result<PaletteCommand, String> {
 #[cfg(test)]
 mod tests {
     use super::{PaletteCommand, parse_command};
+
+    #[test]
+    fn find_keeps_the_pattern_spaces() {
+        assert_eq!(parse_command(":find"), Ok(PaletteCommand::Find(None)));
+        assert_eq!(
+            parse_command(":find error:  disk full"),
+            Ok(PaletteCommand::Find(Some("error:  disk full".into())))
+        );
+    }
+
+    #[test]
+    fn resize_takes_a_direction_or_equal() {
+        use crate::split::SplitAxis::{Horizontal, Vertical};
+        assert_eq!(parse_command(":resize ="), Ok(PaletteCommand::Resize(None)));
+        assert_eq!(
+            parse_command(":resize wider"),
+            Ok(PaletteCommand::Resize(Some((Vertical, true))))
+        );
+        assert_eq!(
+            parse_command(":resize -"),
+            Ok(PaletteCommand::Resize(Some((Horizontal, false))))
+        );
+        assert!(parse_command(":resize").is_err());
+    }
 
     #[test]
     fn issue_command_parses_url_and_optional_role() {

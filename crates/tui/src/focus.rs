@@ -13,6 +13,8 @@ pub enum FocusMode {
     Command,
     /// Neo-tree `/` live tree filter input.
     Filter,
+    /// Reading the focused pane's history (`Ctrl-b /`). No key reaches the PTY.
+    History,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -39,7 +41,10 @@ pub enum Action {
     CloseSelected,
     CloseTab,
     CloseWorkspace,
-    ApplyRename { target: String, name: String },
+    ApplyRename {
+        target: String,
+        name: String,
+    },
     ToggleSidebar,
     NewSession,
     NewWorkspace,
@@ -60,10 +65,23 @@ pub enum Action {
     OpenPatternsOverlay,
     OpenChat,
     OpenHelpOverlay,
+    EnterHistory,
+    /// Lines to move: positive goes up into older output.
+    HistoryScroll(i32),
+    /// `true` jumps to the oldest line, `false` back to the live bottom.
+    HistoryEdge(bool),
+    HistoryQuery(Option<String>),
+    HistorySearch(String),
+    /// `true` moves to the next older match.
+    HistoryJump(bool),
+    ExitHistory,
     StopSession,
     StopPane(poimen_domain::session::SessionId),
     SplitVertical,
     SplitHorizontal,
+    /// Grow (`true`) or shrink the focused pane along the split axis (#462).
+    ResizePane(crate::split::SplitAxis, bool),
+    EqualizePanes,
     NextPane,
     ToggleZoom,
     ReloadConfig,
@@ -82,6 +100,8 @@ pub struct InputRouter {
     pub filter_input: String,
     // Bound once when the editor opens. A refresh can move the selected row.
     rename_target: Option<String>,
+    /// The search typed after `/` in `FocusMode::History`.
+    history_query: Option<String>,
     keymap: KeymapConfig,
 }
 
@@ -100,6 +120,7 @@ impl InputRouter {
             command_input: String::new(),
             filter_input: String::new(),
             rename_target: None,
+            history_query: None,
             keymap,
         }
     }
@@ -150,6 +171,66 @@ impl InputRouter {
             FocusMode::Nav => self.handle_nav_key(key),
             FocusMode::Command => self.handle_command_key(key),
             FocusMode::Filter => self.handle_filter_key(key),
+            FocusMode::History => self.handle_history_key(key),
+        }
+    }
+
+    /// Open the history view of the focused pane.
+    pub fn enter_history(&mut self) -> Action {
+        self.prefix_armed = false;
+        self.history_query = None;
+        self.focus = FocusMode::History;
+        Action::EnterHistory
+    }
+
+    fn handle_history_key(&mut self, key: KeyEvent) -> Action {
+        if let Some(query) = &mut self.history_query {
+            match key.code {
+                KeyCode::Esc => self.history_query = None,
+                KeyCode::Enter => {
+                    let q = self.history_query.take().unwrap_or_default();
+                    return if q.is_empty() {
+                        Action::HistoryQuery(None)
+                    } else {
+                        Action::HistorySearch(q)
+                    };
+                }
+                KeyCode::Backspace => {
+                    query.pop();
+                }
+                KeyCode::Char('u') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                    query.clear()
+                }
+                KeyCode::Char(c) if !key.modifiers.contains(KeyModifiers::CONTROL) => query.push(c),
+                _ => {}
+            }
+            return Action::HistoryQuery(self.history_query.clone());
+        }
+        let page = 10;
+        match key.code {
+            KeyCode::Esc | KeyCode::Char('q') => {
+                self.focus = FocusMode::Pty;
+                Action::ExitHistory
+            }
+            KeyCode::PageUp => Action::HistoryScroll(page),
+            KeyCode::PageDown => Action::HistoryScroll(-page),
+            KeyCode::Char('u') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                Action::HistoryScroll(page)
+            }
+            KeyCode::Char('d') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                Action::HistoryScroll(-page)
+            }
+            KeyCode::Up | KeyCode::Char('k') => Action::HistoryScroll(1),
+            KeyCode::Down | KeyCode::Char('j') => Action::HistoryScroll(-1),
+            KeyCode::Home | KeyCode::Char('g') => Action::HistoryEdge(true),
+            KeyCode::End | KeyCode::Char('G') => Action::HistoryEdge(false),
+            KeyCode::Char('/') => {
+                self.history_query = Some(String::new());
+                Action::HistoryQuery(Some(String::new()))
+            }
+            KeyCode::Char('n') => Action::HistoryJump(true),
+            KeyCode::Char('N') => Action::HistoryJump(false),
+            _ => Action::None,
         }
     }
 
@@ -255,6 +336,18 @@ impl InputRouter {
                 KeyCode::Char(']' | 'L') => Action::NextTab,
                 KeyCode::Char('[' | 'H') => Action::PrevTab,
                 KeyCode::Char('!') => Action::JumpNextAttention,
+                KeyCode::Char('/') => self.enter_history(),
+                KeyCode::PageUp => {
+                    self.enter_history();
+                    Action::HistoryScroll(10)
+                }
+                KeyCode::Char('>') => Action::ResizePane(crate::split::SplitAxis::Vertical, true),
+                KeyCode::Char('<') => Action::ResizePane(crate::split::SplitAxis::Vertical, false),
+                KeyCode::Char('+') => Action::ResizePane(crate::split::SplitAxis::Horizontal, true),
+                KeyCode::Char('-') => {
+                    Action::ResizePane(crate::split::SplitAxis::Horizontal, false)
+                }
+                KeyCode::Char('=') => Action::EqualizePanes,
                 KeyCode::Char('l') => Action::ToggleReadOnly,
                 KeyCode::Char(d @ '1'..='9') => Action::SelectTabIndex((d as u8 - b'1') as usize),
                 KeyCode::Char('q') => Action::QuitDetach,
@@ -739,5 +832,92 @@ mod tests {
             }
         );
         assert_eq!(router.focus, FocusMode::Nav);
+    }
+
+    #[test]
+    fn history_mode_never_writes_to_the_pty_and_searches_on_enter() {
+        let mut router = InputRouter::default();
+        let key = |code| KeyEvent::new(code, KeyModifiers::NONE);
+        let ctrl = |c| KeyEvent::new(KeyCode::Char(c), KeyModifiers::CONTROL);
+        assert_eq!(router.handle_key(ctrl('b')), Action::PrefixChanged(true));
+        assert_eq!(
+            router.handle_key(key(KeyCode::Char('/'))),
+            Action::EnterHistory
+        );
+        assert_eq!(router.focus, FocusMode::History);
+
+        // Every ordinary key, Ctrl-c and the prefix included, stays in the view.
+        let mut keys: Vec<KeyEvent> = "abcxyz019 ;!"
+            .chars()
+            .map(|c| key(KeyCode::Char(c)))
+            .collect();
+        keys.extend([ctrl('c'), ctrl('b'), key(KeyCode::Enter), key(KeyCode::Tab)]);
+        for k in keys {
+            assert!(!matches!(router.handle_key(k), Action::SendPty(_)), "{k:?}");
+            assert_eq!(router.focus, FocusMode::History);
+        }
+        assert_eq!(
+            router.handle_key(key(KeyCode::PageUp)),
+            Action::HistoryScroll(10)
+        );
+        assert_eq!(
+            router.handle_key(key(KeyCode::Char('j'))),
+            Action::HistoryScroll(-1)
+        );
+        assert_eq!(
+            router.handle_key(key(KeyCode::Char('g'))),
+            Action::HistoryEdge(true)
+        );
+        assert_eq!(
+            router.handle_key(key(KeyCode::Char('n'))),
+            Action::HistoryJump(true)
+        );
+
+        // `/` types a search; letters are text, not commands, until Enter.
+        router.handle_key(key(KeyCode::Char('/')));
+        for c in "err q".chars() {
+            router.handle_key(key(KeyCode::Char(c)));
+        }
+        assert_eq!(router.focus, FocusMode::History);
+        assert_eq!(
+            router.handle_key(key(KeyCode::Backspace)),
+            Action::HistoryQuery(Some("err ".into()))
+        );
+        assert_eq!(
+            router.handle_key(key(KeyCode::Enter)),
+            Action::HistorySearch("err ".into())
+        );
+        // An empty search just closes the prompt.
+        router.handle_key(key(KeyCode::Char('/')));
+        assert_eq!(
+            router.handle_key(key(KeyCode::Enter)),
+            Action::HistoryQuery(None)
+        );
+
+        assert_eq!(router.handle_key(key(KeyCode::Esc)), Action::ExitHistory);
+        assert_eq!(router.focus, FocusMode::Pty);
+        assert_eq!(
+            router.handle_key(key(KeyCode::Char('a'))),
+            Action::SendPty(b"a".to_vec())
+        );
+    }
+
+    #[test]
+    fn prefix_resize_keys_map_to_pane_actions() {
+        use crate::split::SplitAxis::{Horizontal, Vertical};
+        let mut router = InputRouter::default();
+        let ctrl_b = KeyEvent::new(KeyCode::Char('b'), KeyModifiers::CONTROL);
+        for (c, want) in [
+            ('>', Action::ResizePane(Vertical, true)),
+            ('<', Action::ResizePane(Vertical, false)),
+            ('+', Action::ResizePane(Horizontal, true)),
+            ('-', Action::ResizePane(Horizontal, false)),
+            ('=', Action::EqualizePanes),
+        ] {
+            router.handle_key(ctrl_b);
+            let got = router.handle_key(KeyEvent::new(KeyCode::Char(c), KeyModifiers::SHIFT));
+            assert_eq!(got, want, "{c}");
+            assert_eq!(router.focus, FocusMode::Pty);
+        }
     }
 }

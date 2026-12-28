@@ -7,6 +7,9 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 
+mod prompt;
+pub use prompt::{PromptError, PromptFile};
+
 pub const PROTOCOL_VERSION: u64 = 1;
 /// Tool output that waits for its tools to finish, in one turn.
 const MAX_WAITING: usize = 32 * 1024 * 1024;
@@ -205,6 +208,8 @@ pub struct Acp {
     turn: Turn,
     /// Whether the agent takes corrections in the middle of a turn.
     steering: bool,
+    #[serde(default)]
+    attachments: prompt::Capabilities,
     /// Corrections without an answer. `None` once their turn is over.
     steers: BTreeMap<u64, Option<String>>,
     /// Requests that wait for the user: their item and the ID that the agent
@@ -373,6 +378,7 @@ impl Acp {
             last: 0,
             turn: Turn::default(),
             steering: false,
+            attachments: Default::default(),
             steers: BTreeMap::new(),
             asked: BTreeMap::new(),
             account: None,
@@ -435,14 +441,7 @@ impl Acp {
 
     /// `None` unless the agent is ready.
     pub fn prompt(&mut self, message: &str) -> Option<String> {
-        if !self.ready() {
-            return None;
-        }
-        self.phase = Phase::Prompt { cancelled: false };
-        self.turn = Turn::default();
-        let prompt = json!([{"type": "text", "text": message}]);
-        let params = json!({"sessionId": self.session, "prompt": prompt});
-        Some(self.ask("session/prompt", params))
+        self.prompt_with_attachments(message, &[], usize::MAX).ok()
     }
 
     /// Ask the agent to stop its turn. The turn goes on until it answers, but
@@ -626,6 +625,11 @@ impl Acp {
                 if let Some(tried) = old(&result["agentInfo"]) {
                     return Err(Fault::Old(tried));
                 }
+                let caps = &result["agentCapabilities"]["promptCapabilities"];
+                self.attachments = prompt::Capabilities {
+                    image: caps["image"] == true,
+                    embedded: caps["embeddedContext"] == true,
+                };
                 self.steering = result["_meta"]["steering"]["supported"] == true;
                 self.phase = Phase::NewSession;
                 let params = json!({"cwd": self.cwd, "mcpServers": []});
