@@ -49,6 +49,9 @@ Each request has a numeric correlation `id`, an absolute `deadline_ms` and an `o
 | `thread_list` | Operator. Optional `workspace`, and `before` with the `next` of the previous page. | `threads`, newest first, and the storage used by all of them |
 | `thread_read` | Operator. Thread UID, `after` and `wait_ms` from 0 to 15,000. | `thread_events` with the events after that number, or none at the end of a quiet wait |
 | `thread_delete` | Operator. Thread UID. | `thread_deleted` |
+| `attachment_begin` | Operator. File `uid`, future message UUIDv7 `message_uid`, byte `size` and 32 SHA-256 bytes. Reserve up to 512 KiB per file, 704 KiB per message and 64 MiB per user. | `attachment_offset` with the file UID and confirmed byte count. Repeat after interruption with identical metadata. Unused uploads expire after 24 hours of inactivity. |
+| `attachment_append` | Operator. File `uid`, confirmed `offset` and standard base64 `data` for exactly 32 KiB or the remaining tail. | `attachment_offset` after commit. A final checksum mismatch discards the upload. |
+| `thread_send_attached` | Operator. Same fields as `thread_send` plus 1–16 distinct ordered `attachments` UIDs uploaded for that request. | `thread_message` acknowledges acceptance or queuing. Follow thread events for capability or encoding failures before dispatch. Never retry as plain text. |
 | `thread_send` | Operator. Thread UID, UUIDv7 `request_id`, `text` up to 60 KiB as JSON and `vendor`, which the first message needs. | `thread_message` with its state, version and how many go before it |
 | `thread_queue` | Operator. Thread UID, `after` with the `next` of the previous page, and `seen` with `wait_ms` to wait for another version. | `thread_queue` with the waiting messages in order |
 | `thread_message_edit`, `thread_message_remove` | Operator. Thread and message UID. To edit, also the `version` of the message and the new `text`. | `thread_message` |

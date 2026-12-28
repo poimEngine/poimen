@@ -260,6 +260,17 @@ fn digest(text: &str) -> String {
     format!("{:x}", Sha256::digest(text))
 }
 
+fn message_digest(text: &str, ids: &[Uuid]) -> String {
+    if ids.is_empty() {
+        return digest(text);
+    }
+    let mut hash = Sha256::new().chain_update(Sha256::digest(text));
+    for id in ids {
+        hash.update(id.as_bytes());
+    }
+    format!("attached:{:x}", hash.finalize())
+}
+
 fn valid_title(title: &str) -> bool {
     title.len() <= MAX_THREAD_TITLE && !title.chars().any(char::is_control)
 }
@@ -903,6 +914,12 @@ fn unqueue(tx: &Transaction<'_>, thread: Uuid, uid: Uuid, state: &str) -> Result
         "UPDATE thread_messages SET state=?2,text=NULL WHERE uid=?1",
         params![uid.to_string(), state],
     )?;
+    if state == "removed" {
+        tx.execute(
+            "DELETE FROM thread_attachments WHERE thread_uid=?1 AND message_uid=?2",
+            params![thread.to_string(), uid.to_string()],
+        )?;
+    }
     weigh(tx, thread, -(text.len() as i64 + EVENT_COST))
 }
 
@@ -1104,9 +1121,21 @@ impl Store {
     /// What became of a message, or `None` when the thread never got it. The
     /// same UID with another text is a conflict.
     pub fn sent_message(&self, thread: Uuid, uid: Uuid, text: &str) -> Result<Option<SentMessage>> {
+        self.sent_with_files(thread, uid, text, &[])
+    }
+
+    pub(crate) fn sent_with_files(
+        &self,
+        thread: Uuid,
+        uid: Uuid,
+        text: &str,
+        ids: &[Uuid],
+    ) -> Result<Option<SentMessage>> {
         match message(&self.conn, thread, uid)? {
             None => Ok(None),
-            Some(old) if old.digest == digest(text) => sent(&self.conn, thread, uid).map(Some),
+            Some(old) if old.digest == message_digest(text, ids) => {
+                sent(&self.conn, thread, uid).map(Some)
+            }
             Some(_) => Err(ThreadError::Conflict),
         }
     }
@@ -1126,7 +1155,23 @@ impl Store {
         free: bool,
         quota: u64,
     ) -> Result<(SentMessage, bool)> {
-        if let Some(old) = self.sent_message(thread, uid, text)? {
+        self.send_with_files(owner, thread, uid, text, vendor, free, quota, None)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn send_with_files(
+        &mut self,
+        owner: &MachineId,
+        thread: Uuid,
+        uid: Uuid,
+        text: &str,
+        vendor: Option<&str>,
+        free: bool,
+        quota: u64,
+        files: Option<(&poimen_domain::access::ActorId, &[Uuid])>,
+    ) -> Result<(SentMessage, bool)> {
+        let ids = files.map_or(&[][..], |(_, ids)| ids);
+        if let Some(old) = self.sent_with_files(thread, uid, text, ids)? {
             return Ok((old, false));
         }
         let tx = self.thread_tx()?;
@@ -1165,8 +1210,22 @@ impl Store {
         tx.execute(
             "INSERT INTO thread_messages SELECT ?1,?2,coalesce(max(place),0)+1,?3,1,?4,'queued'
              FROM thread_messages WHERE thread_uid=?2",
-            params![uid.to_string(), key, digest(text), text],
+            params![uid.to_string(), key, message_digest(text, ids), text],
         )?;
+        // The reservation becomes durable in the same transaction as the message.
+        if let Some((actor, ids)) = files {
+            for (position, id) in ids.iter().enumerate() {
+                let linked = tx.execute(
+                    "INSERT OR IGNORE INTO thread_attachments
+                     SELECT ?1, message_uid, ?2, uid FROM pending_attachments
+                     WHERE uid=?3 AND actor=?4 AND message_uid=?5 AND confirmed=size AND expires_ms>?6",
+                    params![key, position, id.to_string(), actor.as_str(), uid.to_string(), now_ms()],
+                )?;
+                if linked != 1 {
+                    return Err(ThreadError::Invalid);
+                }
+            }
+        }
         weigh(&tx, thread, text.len() as i64 + EVENT_COST)?;
         if now {
             start(&tx, owner, thread, uid)?;
@@ -1738,6 +1797,20 @@ impl Store {
             .collect()
     }
 
+    /// A ready agent did not receive any part of this turn. Its session and
+    /// reader remain active, so only fail the turn and pause its queue.
+    pub(crate) fn reject_prompt(
+        &mut self,
+        owner: &MachineId,
+        thread: Uuid,
+        why: Vec<AgentEvent>,
+    ) -> Result<()> {
+        let tx = self.thread_tx()?;
+        apply(&tx, owner, thread, why)?;
+        tx.commit()?;
+        Ok(())
+    }
+
     /// The agent process of the thread is gone, or never started. A turn that it
     /// left unfinished gets `why` and fails, or is cancelled if that was asked.
     pub fn interrupt_thread(
@@ -1889,6 +1962,22 @@ impl Store {
                 source.to_string(),
                 turn.map(|t| t.to_string()),
                 session
+            ],
+        )?;
+        // A fork can outlive its source. Only retain the history it inherits.
+        tx.execute(
+            "INSERT INTO thread_attachments
+             SELECT ?1,a.message_uid,a.position,a.uid FROM thread_attachments a
+             LEFT JOIN thread_messages m ON m.uid=a.message_uid AND m.thread_uid=?2
+             WHERE a.thread_uid=?2 AND (m.uid IS NULL OR (m.state='started'
+               AND m.uid IN (SELECT turn_uid FROM thread_events WHERE thread_uid=?2
+                 AND json_extract(change,'$.op')='turn_ended'
+                 AND (?3 IS NULL OR seq <= (SELECT max(seq) FROM thread_events
+                   WHERE thread_uid=?2 AND turn_uid=?3)))))",
+            params![
+                uid.to_string(),
+                source.to_string(),
+                turn.map(|t| t.to_string())
             ],
         )?;
         if let Some(vendor) = &from.vendor {

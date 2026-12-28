@@ -398,3 +398,7 @@ pub struct ThreadEvents {
     pub last: u64,
     pub events: Vec<ThreadEvent>,
 }
+
+/// Local attachment upload limits before encoding for the agent.
+pub const MAX_ATTACHMENT_BYTES: usize = 512 * 1024;
+pub const MAX_ATTACHMENTS: usize = 16;

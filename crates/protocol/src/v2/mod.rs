@@ -65,6 +65,9 @@ pub const CAPABILITIES: &[&str] = &[
     "thread_rename",
     "thread_delete",
     "thread_send",
+    "attachment_begin",
+    "attachment_append",
+    "thread_send_attached",
     "thread_queue",
     "thread_message_edit",
     "thread_message_remove",
@@ -476,6 +479,28 @@ pub enum Operation {
     ThreadDelete {
         thread: Uuid,
     },
+    /// Reserve a file for a specific message, or resume a matching upload.
+    AttachmentBegin {
+        uid: Uuid,
+        message_uid: Uuid,
+        size: u64,
+        sha256: [u8; 32],
+    },
+    /// A base64 block, at most ARTIFACT_CHUNK_BYTES before encoding.
+    AttachmentAppend {
+        uid: Uuid,
+        offset: u64,
+        data: String,
+    },
+    /// Require support for attachments. Never fall back to a text-only send.
+    ThreadSendAttached {
+        thread: Uuid,
+        request_id: Uuid,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        vendor: Option<String>,
+        text: String,
+        attachments: Vec<Uuid>,
+    },
     /// Send a message to the agent, or leave it in the queue while there is a
     /// turn in progress. `request_id` is also the UID of its turn, so repeating
     /// it returns what became of the message and never sends it twice.
@@ -614,6 +639,9 @@ impl Operation {
             Self::ThreadRename { .. } => "thread_rename",
             Self::ThreadDelete { .. } => "thread_delete",
             Self::ThreadSend { .. } => "thread_send",
+            Self::AttachmentBegin { .. } => "attachment_begin",
+            Self::AttachmentAppend { .. } => "attachment_append",
+            Self::ThreadSendAttached { .. } => "thread_send_attached",
             Self::ThreadQueue { .. } => "thread_queue",
             Self::ThreadMessageEdit { .. } => "thread_message_edit",
             Self::ThreadMessageRemove { .. } => "thread_message_remove",
@@ -749,6 +777,10 @@ pub enum Reply {
     },
     ThreadDeleted {
         thread: Uuid,
+    },
+    AttachmentOffset {
+        uid: Uuid,
+        confirmed: u64,
     },
     ThreadMessage {
         message: SentMessage,
