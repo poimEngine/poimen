@@ -174,6 +174,28 @@ Si la carpeta del hilo está en un repositorio Git, Poimen guarda su estado al e
 - `git push`, `--all` y `--tags` no las suben. `git push --mirror` sí, y `git log --all` las muestra.
 - Medido en local: un repositorio de 20.000 archivos tarda entre 70 y 110 ms por captura, y un turno que cambia 100 archivos añade unos 0,8 MiB.
 
+## Restaurar archivos de un turno
+
+`poimen thread checkpoints HILO` muestra los turnos y las copias de recuperación en `backups`. Elige el inicio (`start`) o el final (`end`) de un turno guardado. Para recuperar un solo archivo, añade `--path` con su ruta desde la raíz del repositorio.
+
+```sh
+poimen thread restore HILO TURNO start --path src/main.rs
+poimen thread restore HILO TURNO start --path src/main.rs --confirm TOKEN
+```
+
+El primer comando muestra los archivos que se escribirán (`write`), los que se eliminarán (`remove`), los que tienen cambios preparados (`staged`) y los omitidos (`skipped`). Revisa las listas y el aviso sobre la conversación. Usa el valor de `restore.confirm` como `TOKEN` solo si aceptas esos cambios. Sin `--path`, la selección abarca el repositorio. Si cambian los archivos o el índice, pide otra vista previa. Espera a que termine cualquier turno activo en ese directorio.
+
+Se restauran archivos normales y se conservan los adicionales, los ignorados, los enlaces y los submódulos. No se mueve la rama, `HEAD` ni el índice. La conversación sigue en su punto actual. Para continuar desde un turno anterior en otro hilo, usa `poimen thread fork HILO --turn TURNO`.
+
+Antes de escribir, Poimen guarda la copia de recuperación en Git. La respuesta incluye su identificador en `restore.backup`. Si se interrumpe el daemon, consulta `poimen thread checkpoints HILO` al reiniciar. La primera entrada de `backups` es la más reciente. Para deshacer, revisa y confirma de nuevo.
+
+```sh
+poimen thread restore HILO COPIA undo
+poimen thread restore HILO COPIA undo --confirm TOKEN
+```
+
+Deshacer solo afecta a las rutas de esa operación. Si la restauración creó un archivo, solo se elimina al deshacer si sigue igual. Las referencias de recuperación se eliminan al borrar el hilo.
+
 ## Reanudar y bifurcar
 
 - **Reanudar:** si el agente de un hilo se cerró, el siguiente mensaje abre otro proceso que continúa la sesión del proveedor, siempre que el agente declare `resume` y lo confirme. Claude (`claude-agent-acp`) y Codex (`codex-acp`) lo declaran. Un hilo que tiene un agente abierto no se puede continuar en otro proceso.
