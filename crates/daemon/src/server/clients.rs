@@ -18,7 +18,10 @@ use std::sync::mpsc::{SyncSender, sync_channel};
 use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-fn now() -> u64 {
+/// How often an open terminal looks at its grant again, which also renews it.
+pub(super) const RECHECK_MS: u64 = 60_000;
+
+pub(super) fn now() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(u64::MAX, |d| d.as_millis() as u64)
@@ -233,42 +236,135 @@ fn worker(weak: Weak<Shared>, link: Link, id: u64) -> io::Result<Worker> {
     })
 }
 
-fn answer(shared: &Shared, host: &str, endpoint: &str, request: Request) -> Answer {
-    match request {
-        Request::Call { .. } => Answer::Denied,
-        Request::Pair { code } => lock(&shared.store)
-            .pair_client(host, endpoint, &code, now())
-            .unwrap_or(Answer::Denied),
-        Request::Watch { workspace } => {
-            let Ok(id) = workspace.parse::<poimen_domain::topology::WorkspaceId>() else {
-                return Answer::Denied;
-            };
-            if !lock(&shared.registry)
-                .topology
-                .workspaces()
-                .contains_key(&id)
-            {
-                return Answer::Denied;
-            }
-            match lock(&shared.store).authorize_client(
-                host,
-                endpoint,
-                &workspace,
-                &[Right::Observe],
-                now(),
-            ) {
-                Ok(grant) => Answer::Granted { grant },
-                Err(_) => Answer::Denied,
-            }
-        }
+/// What a client may do in the terminals of `workspace`. Asking renews its grant.
+pub(super) fn terminal_access(
+    shared: &Shared,
+    endpoint: &str,
+    workspace: &str,
+) -> Option<poimen_protocol::terminal::Access> {
+    use poimen_protocol::terminal::Access;
+    let host = lock(&shared.client_host).as_ref()?.host.clone();
+    let grant = lock(&shared.store)
+        .authorize_client(&host, endpoint, workspace, &[], now())
+        .ok()?;
+    let has = |r| grant.rights.contains(&r);
+    match (has(Right::TerminalWrite), has(Right::TerminalRead)) {
+        (true, _) => Some(Access::Write),
+        (false, true) => Some(Access::Observe),
+        _ => None,
     }
 }
 
-pub(super) struct Helper(Child);
+fn answer(shared: &Shared, host: &str, endpoint: &str, request: Request) -> Answer {
+    let (workspace, right) = match request {
+        Request::Call { .. } => return Answer::Denied,
+        Request::Pair { code } => {
+            return lock(&shared.store)
+                .pair_client(host, endpoint, &code, now())
+                .unwrap_or(Answer::Denied);
+        }
+        Request::Watch { workspace } => (workspace, None),
+        Request::Terminal { workspace } => {
+            if terminal_access(shared, endpoint, &workspace).is_none() {
+                return Answer::Denied;
+            }
+            (workspace, Some(()))
+        }
+    };
+    let Ok(id) = workspace.parse::<poimen_domain::topology::WorkspaceId>() else {
+        return Answer::Denied;
+    };
+    if !lock(&shared.registry)
+        .topology
+        .workspaces()
+        .contains_key(&id)
+    {
+        return Answer::Denied;
+    }
+    // A terminal checked its own rights above; following needs `observe`.
+    let rights: &[Right] = match right {
+        Some(()) => &[],
+        None => &[Right::Observe],
+    };
+    match lock(&shared.store).authorize_client(host, endpoint, &workspace, rights, now()) {
+        Ok(grant) => Answer::Granted { grant },
+        Err(_) => Answer::Denied,
+    }
+}
+
+/// Where the helper hands over granted terminal streams. Only it knows the token, and every
+/// connection is a client's: a peer never comes through here.
+struct Door {
+    path: std::path::PathBuf,
+    stop: Arc<std::sync::atomic::AtomicBool>,
+}
+impl Drop for Door {
+    fn drop(&mut self) {
+        self.stop.store(true, std::sync::atomic::Ordering::SeqCst);
+        let _ = std::fs::remove_file(&self.path);
+    }
+}
+
+fn open_door(shared: &Arc<Shared>) -> io::Result<(Door, String)> {
+    use poimen_protocol::netd::DoorHello;
+    use std::os::unix::fs::PermissionsExt;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let path = shared.cfg.runtime_dir.join("client-terminals.sock");
+    let _ = std::fs::remove_file(&path);
+    let listener = std::os::unix::net::UnixListener::bind(&path)?;
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))?;
+    listener.set_nonblocking(true)?;
+    let token = crate::netd_client::random_hex(32)?;
+    let stop = Arc::new(AtomicBool::new(false));
+    let (flag, expected, weak) = (stop.clone(), token.clone(), Arc::downgrade(shared));
+    std::thread::Builder::new()
+        .name("client-terminals".into())
+        .spawn(move || {
+            while !flag.load(Ordering::SeqCst) {
+                let Ok((conn, _)) = listener.accept() else {
+                    std::thread::sleep(Duration::from_millis(100));
+                    continue;
+                };
+                let (expected, weak) = (expected.clone(), weak.clone());
+                std::thread::spawn(move || {
+                    let _ = conn.set_nonblocking(false);
+                    let _ = conn.set_read_timeout(Some(Duration::from_secs(10)));
+                    let Ok(mut reader) = conn.try_clone() else {
+                        return;
+                    };
+                    let Ok(hello) = read_frame::<_, DoorHello>(&mut reader) else {
+                        return;
+                    };
+                    if hello.token != expected || !crate::valid_peer(&hello.peer) {
+                        return;
+                    }
+                    let _ = conn.set_read_timeout(None);
+                    if let Some(shared) = weak.upgrade() {
+                        let host = super::terminal_host(&shared);
+                        drop(shared);
+                        host.serve(&format!("{}{}", super::CLIENT, hello.peer), conn);
+                    }
+                });
+            }
+        })?;
+    Ok((
+        Door {
+            path: path.clone(),
+            stop,
+        },
+        token,
+    ))
+}
+
+/// The helper process, and the door it hands terminals to, which closes with it.
+pub(super) struct Helper {
+    child: Child,
+    _door: Option<Door>,
+}
 impl Drop for Helper {
     fn drop(&mut self) {
-        let _ = self.0.kill();
-        let _ = self.0.wait();
+        let _ = self.child.kill();
+        let _ = self.child.wait();
     }
 }
 
@@ -290,8 +386,17 @@ fn launch(shared: &Arc<Shared>, bind: &str, mesh: &poimen_config::Mesh) -> io::R
     let (mut reader, child) = UnixStream::pair()?;
     let sender = reader.try_clone()?;
     sender.set_write_timeout(Some(Duration::from_secs(1)))?;
-    let child = Helper(
-        Command::new(helper)
+    // Without the door, clients still work; only their terminals do not.
+    let (door, token) = match open_door(shared) {
+        Ok((door, token)) => (Some(door), Some(token)),
+        Err(e) => {
+            eprintln!("poimen: terminals for clients are off: {e}");
+            (None, None)
+        }
+    };
+    let door_path = door.as_ref().map(|d| d.path.display().to_string());
+    let child = Helper {
+        child: Command::new(helper)
             .arg("clients")
             .arg(&key)
             .arg(bind)
@@ -300,7 +405,8 @@ fn launch(shared: &Arc<Shared>, bind: &str, mesh: &poimen_config::Mesh) -> io::R
             .stdin(Stdio::from(OwnedFd::from(child)))
             .stdout(Stdio::null())
             .spawn()?,
-    );
+        _door: door,
+    };
     let weak = Arc::downgrade(shared);
     std::thread::Builder::new()
         .name("client-access".into())
@@ -312,6 +418,9 @@ fn launch(shared: &Arc<Shared>, bind: &str, mesh: &poimen_config::Mesh) -> io::R
                 host,
                 socket: Arc::new(Mutex::new(sender)),
             };
+            if let (Some(path), Some(token)) = (door_path, token) {
+                link.send(ToHelper::Door { path, token });
+            }
             if let Some(shared) = weak.upgrade() {
                 *lock(&shared.client_host) = Some(link.clone());
             }

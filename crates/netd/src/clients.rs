@@ -47,6 +47,8 @@ struct Session {
     pending: Option<oneshot::Sender<Answer>>,
 }
 type Sessions = Arc<Mutex<HashMap<u64, Session>>>;
+/// Where the daemon takes granted terminal streams, once it has said.
+type Door = Arc<Mutex<Option<(String, String)>>>;
 
 #[tokio::main(flavor = "current_thread")]
 pub async fn host(mut socket: UnixStream, args: &[String]) -> io::Result<()> {
@@ -63,6 +65,8 @@ pub async fn host(mut socket: UnixStream, args: &[String]) -> io::Result<()> {
         .map_err(|_| io::Error::other("daemon unavailable"))?;
     let sessions = Sessions::default();
     let live = sessions.clone();
+    let door = Door::default();
+    let known = door.clone();
     let (end, mut closed) = oneshot::channel::<()>();
     let (tx, mut asks) = mpsc::channel::<FromHelper>(64);
     let mut writer = socket.try_clone()?;
@@ -83,6 +87,9 @@ pub async fn host(mut socket: UnixStream, args: &[String]) -> io::Result<()> {
                     if let Some(reply) = live.get_mut(&id).and_then(|s| s.pending.take()) {
                         let _ = reply.send(answer);
                     }
+                }
+                ToHelper::Door { path, token } => {
+                    *known.lock().unwrap() = Some((path, token));
                 }
                 ToHelper::Disconnect(endpoint) => {
                     for s in live
@@ -114,13 +121,14 @@ pub async fn host(mut socket: UnixStream, args: &[String]) -> io::Result<()> {
                 id += 1;
                 let sessions = sessions.clone();
                 let tx = tx.clone();
+                let door = door.clone();
                 tasks.spawn(async move {
                     let Ok(Ok(conn)) = timeout(WAIT, async { incoming.await }).await else {
                         return;
                     };
                     let session = Session { connection: conn.clone(), pending: None };
                     sessions.lock().unwrap().insert(id, session);
-                    let _ = serve(&conn, id, &sessions, tx.clone()).await;
+                    let _ = serve(&conn, id, &sessions, tx.clone(), &door).await;
                     sessions.lock().unwrap().remove(&id);
                     let _ = tx.send(FromHelper::Gone(id)).await;
                 });
@@ -173,6 +181,7 @@ async fn serve(
     id: u64,
     sessions: &Sessions,
     tx: mpsc::Sender<FromHelper>,
+    door: &Door,
 ) -> Option<()> {
     let pair = conn.alpn() == PAIR;
     let mut first = true;
@@ -197,6 +206,17 @@ async fn serve(
             Request::Watch { workspace } if !pair && first => {
                 return watch(conn, id, sessions, &tx, send, workspace.clone()).await;
             }
+            Request::Terminal { .. } if !pair && first => {
+                let answer = ask(conn, id, sessions, &tx, request, WAIT).await?;
+                let granted = matches!(answer, Answer::Granted { .. });
+                write(&mut send, &answer).await?;
+                finish(send).await;
+                if !granted {
+                    return Some(());
+                }
+                let door = door.lock().unwrap().clone()?;
+                return terminal(conn, &door).await;
+            }
             Request::Call { timeout_ms, .. } if !pair => {
                 let wait = Duration::from_millis((*timeout_ms).min(CALL_MS)) + WAIT;
                 let answer = ask(conn, id, sessions, &tx, request, wait).await?;
@@ -207,6 +227,29 @@ async fn serve(
         }
         first = false;
     }
+}
+
+/// Carry the client's next stream to the daemon's door, which checks the terminal itself.
+async fn terminal(conn: &Connection, (path, token): &(String, String)) -> Option<()> {
+    let (mut send, mut recv) = timeout(WAIT, conn.accept_bi()).await.ok()?.ok()?;
+    let mut daemon = UnixStream::connect(path).ok()?;
+    let hello = poimen_protocol::netd::DoorHello {
+        token: token.clone(),
+        peer: conn.remote_id().to_string(),
+        kind: poimen_protocol::netd::DoorKind::Terminal,
+    };
+    write_frame(&mut daemon, &hello).ok()?;
+    daemon.set_nonblocking(true).ok()?;
+    let daemon = tokio::net::UnixStream::from_std(daemon).ok()?;
+    let (mut from, mut to) = daemon.into_split();
+    tokio::select! {
+        _ = tokio::io::copy(&mut recv, &mut to) => {}
+        _ = tokio::io::copy(&mut from, &mut send) => {}
+        _ = conn.closed() => return None,
+    }
+    // The last words of the daemon must reach the client before the connection goes.
+    finish(send).await;
+    Some(())
 }
 
 async fn watch(
@@ -246,6 +289,8 @@ pub enum Mode<'a> {
     Watch(&'a str),
     /// One operation, read as JSON from stdin.
     Call(&'a str),
+    /// One terminal of the workspace, carried to and from the socket on stdin.
+    Terminal(&'a str),
 }
 
 fn stdin_text(limit: u64) -> Result<String, String> {
@@ -265,6 +310,12 @@ pub async fn connect(args: &[String], mode: Mode<'_>) -> Result<(), String> {
     let (request, alpn) = match mode {
         Mode::Watch(workspace) => (
             Request::Watch {
+                workspace: workspace.to_owned(),
+            },
+            ACCESS,
+        ),
+        Mode::Terminal(workspace) => (
+            Request::Terminal {
                 workspace: workspace.to_owned(),
             },
             ACCESS,
@@ -292,6 +343,7 @@ pub async fn connect(args: &[String], mode: Mode<'_>) -> Result<(), String> {
     };
     let call = matches!(request, Request::Call { .. });
     let pairing = matches!(request, Request::Pair { .. });
+    let terminal = matches!(request, Request::Terminal { .. });
     let mut target = EndpointAddr::new(args[1].parse().map_err(|_| "invalid host fingerprint")?);
     let mut relays = vec![];
     if args[2].starts_with("https://") {
@@ -314,11 +366,58 @@ pub async fn connect(args: &[String], mode: Mode<'_>) -> Result<(), String> {
         .await
         .map_err(|_| "connection timeout")?
         .map_err(|_| lost)?;
-    let result = exchange(&conn, request, call, pairing).await;
+    let result = match terminal {
+        true => carry(&conn, request).await,
+        false => exchange(&conn, request, call, pairing).await,
+    };
     // Say goodbye: otherwise the host keeps the connection until it times out.
     conn.close(0u32.into(), b"done");
     endpoint.close().await;
     result
+}
+
+/// Ask for a terminal, then carry the socket on stdin over a stream of its own until either
+/// side ends. What flows is `poimen_protocol::terminal`, which the caller speaks.
+async fn carry(conn: &Connection, request: Request) -> Result<(), String> {
+    use std::os::fd::AsFd;
+    let lost = "client connection closed";
+    let (mut send, mut recv) = conn.open_bi().await.map_err(|_| lost)?;
+    send.write_all(&serde_json::to_vec(&request).map_err(|_| lost)?)
+        .await
+        .map_err(|_| lost)?;
+    send.finish().map_err(|_| lost)?;
+    let answer = timeout(WAIT, recv.read_to_end(MAX))
+        .await
+        .map_err(|_| lost)?
+        .map_err(|_| lost)?;
+    let answer: Answer =
+        serde_json::from_slice(answer.get(4..).unwrap_or_default()).map_err(|_| lost)?;
+    match answer {
+        Answer::Granted { .. } => {}
+        Answer::Unsupported { versions } => {
+            return Err(format!(
+                "the host speaks client protocol versions {versions:?}; update this installation"
+            ));
+        }
+        _ => return Err("access denied".into()),
+    }
+    // The caller hands over a socket on stdin.
+    let local = io::stdin()
+        .as_fd()
+        .try_clone_to_owned()
+        .map(UnixStream::from)
+        .map_err(|_| "stdin is not a socket")?;
+    local.set_nonblocking(true).map_err(|_| lost)?;
+    let local = tokio::net::UnixStream::from_std(local).map_err(|_| lost)?;
+    let (mut from, mut to) = local.into_split();
+    let (mut send, mut recv) = conn.open_bi().await.map_err(|_| lost)?;
+    // A closed connection ends the reading side too, after what had already arrived.
+    tokio::select! {
+        _ = tokio::io::copy(&mut from, &mut send) => {}
+        _ = tokio::io::copy(&mut recv, &mut to) => {}
+    }
+    let _ = send.finish();
+    Ok(())
 }
 
 async fn exchange(

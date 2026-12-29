@@ -36,6 +36,10 @@ fn main() -> ExitCode {
         Some("client-watch") if args.len() == 6 => {
             poimen_netd::clients::connect(&args[1..], poimen_netd::clients::Mode::Watch(&args[5]))
         }
+        Some("client-terminal") if args.len() == 6 => poimen_netd::clients::connect(
+            &args[1..],
+            poimen_netd::clients::Mode::Terminal(&args[5]),
+        ),
         Some("client-call") if args.len() == 6 => {
             poimen_netd::clients::connect(&args[1..], poimen_netd::clients::Mode::Call(&args[5]))
         }

@@ -76,6 +76,11 @@ pub enum Request {
         operation: serde_json::Value,
         timeout_ms: u64,
     },
+    /// One terminal of the workspace. Once granted, the client opens one more
+    /// stream on this connection, and it carries `crate::terminal` messages.
+    Terminal {
+        workspace: String,
+    },
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -111,6 +116,14 @@ pub enum FromHelper {
 }
 #[derive(Serialize, Deserialize)]
 pub enum ToHelper {
-    Reply { id: u64, answer: Answer },
+    Reply {
+        id: u64,
+        answer: Answer,
+    },
     Disconnect(String),
+    /// Where granted terminal streams go. The token stays between daemon and helper.
+    Door {
+        path: String,
+        token: String,
+    },
 }
