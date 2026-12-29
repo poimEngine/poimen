@@ -1,6 +1,7 @@
 //! Single-binary `poimen` CLI: `daemon`, `holder`, and session client commands (`start`, `list`, `inspect`, `attach`, `stop`).
 
 mod attach;
+mod capacity;
 mod client;
 mod clients;
 mod commands;
@@ -86,6 +87,7 @@ COMMANDS:
   client id | pair HOST ADDRESS | watch HOST ADDRESS WORKSPACE
   client invite WORKSPACE ENDPOINT RIGHTS --out FILE | list WORKSPACE | revoke WORKSPACE UUID
   mesh id                      Print this machine's peer id for the network link (needs poimen-net)
+  mesh capacity preview|submit|show|watch|cancel   Place a new task or inspect its queue state
   mesh fleet [--json]          Show the other machines of the network: state, route, latency and load
   mesh enable [--relay URL]... [--port PORT] [--bind IP] [--advertise IP:PORT]... | disable   Switch the network link on or off in your configuration
   mesh relay --host HOST [--contact EMAIL]   Print the configuration of a relay for your own machines
@@ -1183,7 +1185,7 @@ fn mesh_config() -> Option<poimen_config::Mesh> {
     cfg.enabled.then_some(cfg)
 }
 
-const MESH_USAGE: &str = "usage: poimen mesh id | grant PEER WORKSPACE [--kind KIND]... | terminals PEER WORKSPACE observe|write|off | ssh PEER on|off | ssh PEER [USER] [SSH_ARGS]... | quota PEER MIB SESSIONS | quota PEER off | terminal PEER SESSION [--write] | sessions PEER | revoke PEER [WORKSPACE] | grants [PEER] | create NETWORK | invite MEMBER | join INVITATION [--wait SECS] | remove MEMBER | members | fleet [--json] | propose --memory-mib MIB [--role worker|lead] [--transfer-bytes N] [--transfer-files N] [--quota PEER=MIB[:SESSIONS]]... [--max-rtt-ms MS] [--json] | enable [--relay URL]... [--port PORT] [--bind IP] [--advertise IP:PORT]... | disable | relay --host HOST [--contact EMAIL] | tunnel [--allow ID]... | doctor | pair | pending | approve CODE|ID | deny CODE|ID";
+const MESH_USAGE: &str = "usage: poimen mesh id | grant PEER WORKSPACE [--kind KIND]... | terminals PEER WORKSPACE observe|write|off | ssh PEER on|off | ssh PEER [USER] [SSH_ARGS]... | quota PEER MIB SESSIONS | quota PEER off | terminal PEER SESSION [--write] | sessions PEER | revoke PEER [WORKSPACE] | grants [PEER] | create NETWORK | invite MEMBER | join INVITATION [--wait SECS] | remove MEMBER | members | fleet [--json] | capacity preview|submit|show|cancel|watch ... | propose --memory-mib MIB [--role worker|lead] [--transfer-bytes N] [--transfer-files N] [--quota PEER=MIB[:SESSIONS]]... [--max-rtt-ms MS] [--json] | enable [--relay URL]... [--port PORT] [--bind IP] [--advertise IP:PORT]... | disable | relay --host HOST [--contact EMAIL] | tunnel [--allow ID]... | doctor | pair | pending | approve CODE|ID | deny CODE|ID";
 
 fn run_mesh(runtime_dir: &Path, args: &[String]) -> Result<(), String> {
     match args.first().map(String::as_str) {
@@ -1217,6 +1219,7 @@ fn run_mesh(runtime_dir: &Path, args: &[String]) -> Result<(), String> {
             mesh_access(runtime_dir, args)
         }
         Some("fleet") => mesh_fleet(runtime_dir, args),
+        Some("capacity") => capacity::run(runtime_dir, &args[1..]),
         Some("propose") => mesh_propose(runtime_dir, args),
         Some("enable" | "disable") => mesh_switch(args),
         Some("relay") => mesh_relay(runtime_dir, args),
@@ -1695,12 +1698,15 @@ fn mesh_propose(runtime_dir: &Path, args: &[String]) -> Result<(), String> {
 
     let proposal = propose_machine(&demand, &candidates);
     if json {
+        let mut output = serde_json::to_value(&proposal).map_err(|e| e.to_string())?;
+        output["estimate"] = serde_json::Value::Bool(true);
         println!(
             "{}",
-            serde_json::to_string_pretty(&proposal).map_err(|e| e.to_string())?
+            serde_json::to_string_pretty(&output).map_err(|e| e.to_string())?
         );
         return Ok(());
     }
+    println!("ESTIMATE ONLY  Manual quota hints cannot authorize a launch.");
 
     match &proposal.selected {
         Some(win) => {
