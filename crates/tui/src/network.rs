@@ -15,16 +15,19 @@ pub enum Tab {
     Hosts,
     Network,
     Peers,
+    /// External installations paired with this host (P59).
+    Clients,
     Requests,
     Settings,
     Ssh,
 }
 
-pub(crate) const TABS: [Tab; 6] = [
+pub(crate) const TABS: [Tab; 7] = [
     Tab::Hosts,
     Tab::Network,
     Tab::Peers,
     Tab::Requests,
+    Tab::Clients,
     Tab::Settings,
     Tab::Ssh,
 ];
@@ -185,6 +188,8 @@ pub(crate) enum Screen {
     Ssh(ssh::Form),
     Switch(bool),
     Remove(String),
+    /// Confirm taking a client's access back.
+    Revoke(poimen_protocol::clients::Grant),
     Busy(String),
     Report {
         title: String,
@@ -204,6 +209,9 @@ pub struct View {
     pub role: Option<String>,
     pub(crate) note: String,
     pub(crate) restart: bool,
+    /// The clients of this host's workspaces, or why there are none to show.
+    pub clients: Vec<poimen_protocol::clients::Grant>,
+    pub clients_note: String,
 }
 
 impl View {
@@ -282,6 +290,7 @@ pub(crate) fn len(state: &ViewState) -> usize {
     match state.network.tab {
         Tab::Hosts => state.machine_rows.len(),
         Tab::Peers => state.fleet.rows.len(),
+        Tab::Clients => state.network.clients.len(),
         Tab::Ssh => ssh::rows(state).count(),
         Tab::Requests => state.pending.len(),
         _ => state.network.items().len(),
@@ -306,6 +315,8 @@ pub enum Effect {
     Sidebar,
     Answer(String, bool),
     Ssh,
+    /// Take back the client grant with this id in that workspace.
+    Revoke(String, poimen_protocol::v2::Uuid),
 }
 
 /// Shared by Hosts and `mesh pending`. Each line fits the 80-column modal.
@@ -430,6 +441,15 @@ pub fn key(state: &mut ViewState, key: KeyEvent) -> Effect {
             }
             return Effect::Handled;
         }
+        Screen::Revoke(grant) => {
+            if code == Char('y') {
+                return Effect::Revoke(grant.workspace.clone(), grant.id);
+            }
+            if code == Char('n') {
+                view.screen = Screen::Menu;
+            }
+            return Effect::Handled;
+        }
         Screen::Switch(on) => {
             if code == Char('y') {
                 return Effect::Save(MeshOption::Enabled(*on));
@@ -498,6 +518,19 @@ pub fn key(state: &mut ViewState, key: KeyEvent) -> Effect {
         Char('x') if tab == self::Tab::Peers => {
             if let Some(peer) = state.fleet.rows.get(row) {
                 state.network.screen = Screen::Remove(peer.id.clone());
+            }
+        }
+        Char('x') if tab == self::Tab::Clients => {
+            if let Some(grant) = state.network.clients.get(row) {
+                state.network.note.clear();
+                state.network.screen = Screen::Revoke(grant.clone());
+            }
+        }
+        Enter if tab == self::Tab::Clients => {
+            if let Some(grant) = state.network.clients.get(row) {
+                state
+                    .network
+                    .report("Client ID", grant.endpoint.clone(), true);
             }
         }
         Enter if tab == self::Tab::Peers => {
