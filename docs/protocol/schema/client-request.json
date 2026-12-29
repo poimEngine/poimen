@@ -1,0 +1,66 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "oneOf": [
+    {
+      "additionalProperties": false,
+      "properties": {
+        "code": {
+          "type": "string"
+        },
+        "method": {
+          "const": "pair",
+          "type": "string"
+        }
+      },
+      "required": [
+        "method",
+        "code"
+      ],
+      "type": "object"
+    },
+    {
+      "additionalProperties": false,
+      "properties": {
+        "method": {
+          "const": "watch",
+          "type": "string"
+        },
+        "workspace": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "method",
+        "workspace"
+      ],
+      "type": "object"
+    },
+    {
+      "additionalProperties": false,
+      "description": "One v2 operation, checked against the grant's rights and workspace.",
+      "properties": {
+        "method": {
+          "const": "call",
+          "type": "string"
+        },
+        "operation": true,
+        "timeout_ms": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "workspace": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "method",
+        "workspace",
+        "operation",
+        "timeout_ms"
+      ],
+      "type": "object"
+    }
+  ],
+  "title": "Request"
+}

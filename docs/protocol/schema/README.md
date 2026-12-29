@@ -2,6 +2,8 @@
 
 The public Rust types in [protocol/v2](../../../crates/protocol/src/v2/mod.rs) define the [request](request.json), [response](response.json) and [positive and negative examples for each method](examples.json). The examples use illustrative local clock values and cursor placeholders. A real request needs a fresh deadline and the exact cursor returned to the caller. The wire encoding is a four-byte big-endian length and at most 65,536 bytes of UTF-8 JSON. The decoder rejects a larger length before allocating the body.
 
+External client installations reach these operations through a separate listener, with per-operation rights: see [External clients](../clients.md).
+
 ## Negotiation
 
 Use a dedicated Unix connection and the [authenticated v1 hello](../local.md#unix-authentication) with `versions: [2, 1]`. Check the returned version and `capabilities` on this connection. The daemon selects v2 for resource control and still selects v1 for a client offering only v1. Existing session and holder APIs keep using v1 on their own sockets. The holder's numeric output revision and the resource stream's opaque cursor belong to different protocols.
