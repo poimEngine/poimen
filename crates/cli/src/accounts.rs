@@ -2,8 +2,8 @@
 //! Only references are stored; status comes from the provider's own CLI.
 use crate::json_cli::CliError;
 use poimen_config::accounts::{
-    Access, Account, accounts_file, check_profile, find, load_accounts, parse_utc, profile_env,
-    save_accounts, set_default,
+    Access, Account, accounts_file, check_profile, find, load_accounts, parse_utc, prefer_in,
+    profile_env, save_accounts, set_default,
 };
 use poimen_config::{config_root, load as load_config};
 use serde_json::{Value, json};
@@ -13,7 +13,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-const USAGE: &str = "usage: poimen account add PROVIDER ALIAS [--profile DIR] [--access subscription|api_key|unknown] [--default] | list | check [ALIAS|ID] | default ALIAS | rename ALIAS NEW | unlink ALIAS|ID [--yes] | login ALIAS";
+const USAGE: &str = "usage: poimen account add PROVIDER ALIAS [--profile DIR] [--access subscription|api_key|unknown] [--default] | list | check [ALIAS|ID] | default ALIAS [--workspace W] | rename ALIAS NEW | unlink ALIAS|ID [--yes] | login ALIAS";
 const PROBE_TIMEOUT: Duration = Duration::from_secs(20);
 
 fn usage() -> CliError {
@@ -73,6 +73,7 @@ fn describe(a: &Account) -> Value {
         "profile": a.profile,
         "default": a.default,
         "unlinked": !a.active(),
+        "workspaces": a.workspaces,
     })
 }
 
@@ -140,6 +141,7 @@ pub fn run(args: &[String]) -> Result<(), CliError> {
                 profile,
                 default: false,
                 unlinked_ms: None,
+                workspaces: Vec::new(),
             });
             if first || make_default {
                 set_default(&mut accounts, &id).map_err(io)?;
@@ -149,11 +151,17 @@ pub fn run(args: &[String]) -> Result<(), CliError> {
             print(&json!({ "ok": true, "account": added }));
         }
         "default" => {
+            let workspace = option(&mut args, "--workspace")?;
             let [sel] = <[String; 1]>::try_from(args).map_err(|_| usage())?;
             let id = selected(&mut accounts, &sel)?.id.clone();
-            set_default(&mut accounts, &id).map_err(|e| fail("account_unlinked", e.to_string()))?;
+            let unlinked = |e: std::io::Error| fail("account_unlinked", e.to_string());
+            match &workspace {
+                // Only new work in that workspace; running agents keep theirs.
+                Some(w) => prefer_in(&mut accounts, &id, w).map_err(unlinked)?,
+                None => set_default(&mut accounts, &id).map_err(unlinked)?,
+            }
             save(&path, &accounts)?;
-            print(&json!({ "ok": true, "default": id }));
+            print(&json!({ "ok": true, "default": id, "workspace": workspace }));
         }
         "rename" => {
             let [sel, new] = <[String; 2]>::try_from(args).map_err(|_| usage())?;

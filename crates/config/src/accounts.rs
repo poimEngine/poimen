@@ -46,6 +46,9 @@ pub struct Account {
     /// Set when unlinked. The record stays so history keeps its identity.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub unlinked_ms: Option<u64>,
+    /// Workspaces where the user prefers it over the provider default (#474).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub workspaces: Vec<String>,
 }
 
 impl Account {
@@ -116,6 +119,7 @@ pub fn validate(accounts: &[Account]) -> io::Result<()> {
     let mut aliases = std::collections::BTreeSet::new();
     let mut profiles = std::collections::BTreeSet::new();
     let mut defaults = std::collections::BTreeSet::new();
+    let mut preferred = std::collections::BTreeSet::new();
     for a in accounts {
         crate::validate_slug(&a.alias).map_err(invalid)?;
         crate::validate_slug(&a.provider).map_err(invalid)?;
@@ -154,6 +158,14 @@ pub fn validate(accounts: &[Account]) -> io::Result<()> {
         if a.default && !defaults.insert(a.provider.as_str()) {
             return Err(invalid(format!("two default accounts for {}", a.provider)));
         }
+        for w in &a.workspaces {
+            if !preferred.insert((a.provider.as_str(), w.as_str())) {
+                return Err(invalid(format!(
+                    "two preferred {} accounts for workspace {w}",
+                    a.provider
+                )));
+            }
+        }
     }
     Ok(())
 }
@@ -187,12 +199,14 @@ pub fn find<'a>(accounts: &'a mut [Account], selector: &str) -> Option<&'a mut A
 }
 
 /// The account a new run of `provider` uses. `wanted` is an alias or an id
-/// that someone asked for. Without it, the provider's default. `Ok(None)` when
-/// the user registered no account for that provider: nothing changes then.
+/// that someone asked for. Without it, the one the user prefers in
+/// `workspace`, then the provider's default. `Ok(None)` when the user
+/// registered no account for that provider: nothing changes then.
 pub fn pick<'a>(
     accounts: &'a [Account],
     provider: &str,
     wanted: Option<&str>,
+    workspace: Option<&str>,
 ) -> Result<Option<&'a Account>, &'static str> {
     if let Some(sel) = wanted {
         let a = accounts
@@ -215,7 +229,38 @@ pub fn pick<'a>(
     if mine.peek().is_none() {
         return Ok(None);
     }
-    mine.find(|a| a.default).map(Some).ok_or("account_required")
+    let mine: Vec<&Account> = mine.collect();
+    let here = workspace.and_then(|w| mine.iter().find(|a| a.workspaces.iter().any(|x| x == w)));
+    here.or_else(|| mine.iter().find(|a| a.default))
+        .map(|a| Some(*a))
+        .ok_or("account_required")
+}
+
+/// Load the user's accounts and pick one, as `pick` does.
+pub fn resolve(
+    root: &Path,
+    provider: &str,
+    wanted: Option<&str>,
+    workspace: Option<&str>,
+) -> Result<Option<Account>, &'static str> {
+    let all = load_accounts(&accounts_file(root)).map_err(|_| "accounts_unreadable")?;
+    pick(&all, provider, wanted, workspace).map(|a| a.cloned())
+}
+
+/// Make `id` the account preferred in `workspace` among its provider's.
+pub fn prefer_in(accounts: &mut [Account], id: &str, workspace: &str) -> io::Result<()> {
+    let provider = accounts
+        .iter()
+        .find(|a| a.id == id && a.active())
+        .map(|a| a.provider.clone())
+        .ok_or_else(|| invalid("only an active account can be preferred"))?;
+    for a in accounts.iter_mut().filter(|a| a.provider == provider) {
+        a.workspaces.retain(|w| w != workspace);
+        if a.id == id {
+            a.workspaces.push(workspace.to_owned());
+        }
+    }
+    Ok(())
 }
 
 /// The variable and directory that select `account` in its provider's
@@ -276,6 +321,7 @@ mod tests {
             profile: Some(profile.into()),
             default: false,
             unlinked_ms: None,
+            workspaces: Vec::new(),
         }
     }
 
@@ -326,22 +372,52 @@ mod tests {
     fn pick_follows_explicit_then_default_and_refuses_ambiguity() {
         let mut all = vec![acct("1", "work", "/a"), acct("2", "home", "/b")];
         assert_eq!(
-            pick(&all, "codex", None),
+            pick(&all, "codex", None, None),
             Ok(None),
             "no accounts: nothing changes"
         );
-        assert_eq!(pick(&all, "claude", None), Err("account_required"));
+        assert_eq!(pick(&all, "claude", None, None), Err("account_required"));
         all[1].default = true;
-        assert_eq!(pick(&all, "claude", None).unwrap().unwrap().id, "2");
-        assert_eq!(pick(&all, "claude", Some("work")).unwrap().unwrap().id, "1");
-        assert_eq!(pick(&all, "claude", Some("1")).unwrap().unwrap().id, "1");
+        assert_eq!(pick(&all, "claude", None, None).unwrap().unwrap().id, "2");
         assert_eq!(
-            pick(&all, "codex", Some("work")),
+            pick(&all, "claude", Some("work"), None)
+                .unwrap()
+                .unwrap()
+                .id,
+            "1"
+        );
+        assert_eq!(
+            pick(&all, "claude", Some("1"), None).unwrap().unwrap().id,
+            "1"
+        );
+        assert_eq!(
+            pick(&all, "codex", Some("work"), None),
             Err("account_provider_mismatch")
         );
-        assert_eq!(pick(&all, "claude", Some("nope")), Err("account_not_found"));
+        assert_eq!(
+            pick(&all, "claude", Some("nope"), None),
+            Err("account_not_found")
+        );
         all[0].unlinked_ms = Some(1);
-        assert_eq!(pick(&all, "claude", Some("1")), Err("account_unavailable"));
+        assert_eq!(
+            pick(&all, "claude", Some("1"), None),
+            Err("account_unavailable")
+        );
+        // A workspace preference wins over the default, only in that workspace.
+        prefer_in(&mut all, "2", "w9").unwrap();
+        all[1].default = false;
+        all.push(Account {
+            default: true,
+            ..acct("4", "d", "/d")
+        });
+        assert_eq!(
+            pick(&all, "claude", None, Some("w9")).unwrap().unwrap().id,
+            "2"
+        );
+        assert_eq!(
+            pick(&all, "claude", None, Some("w1")).unwrap().unwrap().id,
+            "4"
+        );
         let gem = Account {
             provider: "gemini".into(),
             ..acct("3", "g", "/g")

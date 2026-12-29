@@ -3354,6 +3354,7 @@ pub fn run_tui(runtime_dir: &Path, poimen_exe: &Path, ascii_only: bool) -> Resul
                                             can_spawn: false,
                                             read_only: false,
                                             permission_ceiling: "deny".into(),
+                                            account: None,
                                         }),
                                     ) {
                                         Ok((sid, _, _, _)) => {
@@ -4911,8 +4912,21 @@ fn spawn_role_in_tui(
             ),
         };
 
+    // The account the user prefers in this workspace, else the default (#474).
+    let account = match cfg_root.map(|root| {
+        poimen_config::accounts::resolve(root, &vendor_name, None, Some(&ws.to_string()))
+    }) {
+        Some(Ok(account)) => account,
+        Some(Err(code)) => {
+            state.status_message = Some(format!(
+                "{code}: choose an account with `poimen spawn {role_name} --account ALIAS`"
+            ));
+            return None;
+        }
+        None => None,
+    };
     let plan = match poimen_daemon::adapters::Plan::check(cfg, role, &vendor_name, note.is_some()) {
-        Ok(plan) => plan.with_skills(choices),
+        Ok(plan) => plan.with_skills(choices).with_account(account),
         Err(e) => {
             state.status_message = Some(e);
             return None;

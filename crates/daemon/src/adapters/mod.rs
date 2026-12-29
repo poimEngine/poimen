@@ -31,6 +31,7 @@ pub struct Plan<'a> {
     vendor: &'a str,
     adapter: Adapter,
     choices: BTreeMap<String, bool>,
+    account: Option<poimen_config::accounts::Account>,
 }
 
 pub struct Prepared {
@@ -79,12 +80,20 @@ impl<'a> Plan<'a> {
             vendor,
             adapter,
             choices: BTreeMap::new(),
+            account: None,
         })
     }
 
     /// Only affects this delivery. A disabled skill cannot be re-enabled by a client.
     pub fn with_skills(mut self, choices: BTreeMap<String, bool>) -> Self {
         self.choices = choices;
+        self
+    }
+
+    /// Run the agent with this registered account (#474): its profile goes
+    /// only to this process, and the policy records its id.
+    pub fn with_account(mut self, account: Option<poimen_config::accounts::Account>) -> Self {
+        self.account = account;
         self
     }
 
@@ -231,6 +240,12 @@ impl<'a> Plan<'a> {
         if let Some(path) = worktree {
             env.insert("POIMEN_WORKTREE".into(), path.display().to_string());
         }
+        if let Some(account) = &self.account
+            && let Some((var, dir)) =
+                poimen_config::accounts::account_env(account).map_err(io::Error::other)?
+        {
+            env.insert(var.into(), dir.display().to_string());
+        }
         if self.adapter == Adapter::Simulator {
             program = std::env::current_exe()?.display().to_string();
             args = vec!["agent".into(), "simulate".into()];
@@ -253,6 +268,7 @@ impl<'a> Plan<'a> {
                     && !role.read_only_default
                     && role.permission_ceiling != poimen_config::PermissionCeiling::Deny,
                 read_only: role.read_only_default,
+                account: self.account.as_ref().map(|a| a.id.clone()),
             },
             launch,
             env,
