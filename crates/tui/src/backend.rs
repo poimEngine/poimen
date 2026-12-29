@@ -58,6 +58,8 @@ struct DaemonConn {
     stream: UnixStream,
     next_id: u64,
     pending_directory: Option<Directory>,
+    /// When any client last looked at each session (#71), from the latest list.
+    seen: BTreeMap<SessionId, u64>,
     coordination: bool,
     close_empty: bool,
 }
@@ -94,6 +96,7 @@ impl DaemonConn {
             stream,
             next_id: 1,
             pending_directory: None,
+            seen: BTreeMap::new(),
             coordination: false,
             close_empty: false,
         };
@@ -630,60 +633,65 @@ fn load_sessions(
         );
     }
     match daemon.call(RequestBody::List)? {
-        ResponseBody::Sessions { sessions } => Ok(sessions
-            .into_iter()
-            .filter(|s| {
-                matches!(
-                    s.state,
-                    StateInfo::Running | StateInfo::Starting | StateInfo::Stopping
-                )
-            })
-            .map(|s| {
-                let child_pid = if matches!(s.state, StateInfo::Starting) {
-                    None
-                } else {
-                    read_meta(&session_dir(runtime_dir, s.id))
-                        .ok()
-                        .map(|m| m.child_pid)
-                };
-                let (workspace, tab, pane_id) = match s.topology {
-                    Some(t) => (Some(t.workspace), Some(t.tab), Some(t.pane.to_string())),
-                    None => (None, None, None),
-                };
-                let (memory_bytes, activity) = prev_map
-                    .get(&s.id)
-                    .copied()
-                    .unwrap_or((None, AgentActivity::Unknown));
-                let agent = agent_by_session.get(&s.id).copied();
-                let names = SessionNames {
-                    workspace: workspace.and_then(|w| labels.get(&w.to_string()).cloned()),
-                    tab: tab.and_then(|t| labels.get(&t.to_string()).cloned()),
-                    pane: pane_id.as_ref().and_then(|p| labels.get(p).cloned()),
-                };
-                let mark = match agent.and_then(|a| a.provider.as_deref()) {
-                    Some(p) => Some(crate::marks::provider_mark(p)),
-                    None => {
-                        child_pid.and_then(|pid| crate::marks::foreground_mark(pid, &proc_table))
+        ResponseBody::Sessions { sessions } => Ok({
+            daemon.seen = sessions
+                .iter()
+                .filter_map(|s| Some((s.id, s.seen_at_ms?)))
+                .collect();
+            sessions
+                .into_iter()
+                .filter(|s| {
+                    matches!(
+                        s.state,
+                        StateInfo::Running | StateInfo::Starting | StateInfo::Stopping
+                    )
+                })
+                .map(|s| {
+                    let child_pid = if matches!(s.state, StateInfo::Starting) {
+                        None
+                    } else {
+                        read_meta(&session_dir(runtime_dir, s.id))
+                            .ok()
+                            .map(|m| m.child_pid)
+                    };
+                    let (workspace, tab, pane_id) = match s.topology {
+                        Some(t) => (Some(t.workspace), Some(t.tab), Some(t.pane.to_string())),
+                        None => (None, None, None),
+                    };
+                    let (memory_bytes, activity) = prev_map
+                        .get(&s.id)
+                        .copied()
+                        .unwrap_or((None, AgentActivity::Unknown));
+                    let agent = agent_by_session.get(&s.id).copied();
+                    let names = SessionNames {
+                        workspace: workspace.and_then(|w| labels.get(&w.to_string()).cloned()),
+                        tab: tab.and_then(|t| labels.get(&t.to_string()).cloned()),
+                        pane: pane_id.as_ref().and_then(|p| labels.get(p).cloned()),
+                    };
+                    let mark = match agent.and_then(|a| a.provider.as_deref()) {
+                        Some(p) => Some(crate::marks::provider_mark(p)),
+                        None => child_pid
+                            .and_then(|pid| crate::marks::foreground_mark(pid, &proc_table)),
+                    };
+                    SessionSummary {
+                        id: s.id,
+                        state: s.state,
+                        attached_clients: s.attached_clients,
+                        child_pid,
+                        workspace,
+                        tab,
+                        pane_id,
+                        memory_bytes,
+                        agent_name: agent.map(|a| a.name.clone()),
+                        agent_role: agent.and_then(|a| a.role.clone()),
+                        agent_provider: agent.and_then(|a| a.provider.clone()),
+                        activity,
+                        names,
+                        mark,
                     }
-                };
-                SessionSummary {
-                    id: s.id,
-                    state: s.state,
-                    attached_clients: s.attached_clients,
-                    child_pid,
-                    workspace,
-                    tab,
-                    pane_id,
-                    memory_bytes,
-                    agent_name: agent.map(|a| a.name.clone()),
-                    agent_role: agent.and_then(|a| a.role.clone()),
-                    agent_provider: agent.and_then(|a| a.provider.clone()),
-                    activity,
-                    names,
-                    mark,
-                }
-            })
-            .collect()),
+                })
+                .collect()
+        }),
         other => Err(format!("unexpected list reply: {other:?}")),
     }
 }
@@ -1204,6 +1212,26 @@ fn switch_to_tab(
     sync_selected_to_focused(state);
 }
 
+/// Ask the terminal for a notification (OSC 9) that `s` needs the user. Only its name goes out,
+/// never what is on its screen.
+fn notify_attention(s: &SessionSummary) {
+    use std::io::Write;
+    let name = s
+        .agent_name
+        .clone()
+        .or_else(|| s.names.pane.clone())
+        .or_else(|| s.pane_id.clone())
+        .unwrap_or_else(|| s.id.to_string());
+    let name: String = name
+        .chars()
+        .filter(|c| c.is_ascii_graphic() || *c == ' ')
+        .take(40)
+        .collect();
+    let mut out = std::io::stdout();
+    let _ = write!(out, "\x1b]9;poimen: {name} needs you\x07");
+    let _ = out.flush();
+}
+
 fn focus_session_anywhere(
     state: &mut ViewState,
     tab_layouts: &mut BTreeMap<TabId, PaneLayout>,
@@ -1409,6 +1437,8 @@ pub fn run_tui(runtime_dir: &Path, poimen_exe: &Path, ascii_only: bool) -> Resul
     let mut last_pane_sizes: BTreeMap<SessionId, (u16, u16)> = BTreeMap::new();
     let mut dirty_panes: BTreeSet<SessionId> = BTreeSet::new();
     let mut tracker = ActivityTracker::default();
+    // False until the first look at the sessions, so a launch does not notify about old news.
+    let mut attention_ready = false;
     let mut last_layout = LayoutMetrics::default();
     let mut actions: Option<crate::layout::actions::Menu> = None;
     let mut closing: Option<ClosePrompt> = None;
@@ -1672,6 +1702,27 @@ pub fn run_tui(runtime_dir: &Path, poimen_exe: &Path, ascii_only: bool) -> Resul
                     needs_draw = true;
                 }
             }
+            // What another client already looked at is not new here either (#71).
+            for s in &state.sessions {
+                if let Some(&at) = daemon.seen.get(&s.id) {
+                    tracker.apply_seen(s.id, at);
+                }
+            }
+            for session in tracker.take_seen_here() {
+                let _ = daemon.call(RequestBody::MarkSeen { session });
+            }
+            let entered = tracker.take_entered();
+            // The first look at the sessions is not news: only what starts waiting afterwards is.
+            if attention_ready && state.tui.attention_notify {
+                for sid in entered {
+                    if let Some(s) = state.session_by_id(sid)
+                        && tracker.unseen_sessions().contains(&sid)
+                    {
+                        notify_attention(s);
+                    }
+                }
+            }
+            attention_ready = true;
             let new_unseen = tracker.unseen_sessions().clone();
             if state.unseen_attention != new_unseen {
                 state.unseen_attention = new_unseen;
@@ -5145,6 +5196,7 @@ mod tests {
             stream: client,
             next_id: 1,
             pending_directory: None,
+            seen: BTreeMap::new(),
             coordination: false,
             close_empty: false,
         };
@@ -5206,6 +5258,7 @@ mod tests {
                 stream: client,
                 next_id: 1,
                 pending_directory: None,
+                seen: BTreeMap::new(),
                 coordination: false,
                 close_empty: false,
             };

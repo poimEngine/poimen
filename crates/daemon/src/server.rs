@@ -78,6 +78,8 @@ pub(crate) struct SessionEntry {
     pub(crate) holder: Option<Process>,
     pub(crate) attempt: Option<Uuid>,
     pub(crate) topology: Option<SessionTopology>,
+    /// When a client last looked at it. Kept in memory: after a restart it is unseen again.
+    pub(crate) seen_at_ms: Option<u64>,
 }
 
 impl SessionEntry {
@@ -88,6 +90,7 @@ impl SessionEntry {
             state: StateInfo::from(self.session.state()),
             attached_clients: self.session.attached().count() as u32,
             topology: self.topology.clone(),
+            seen_at_ms: self.seen_at_ms,
         }
     }
 }
@@ -527,6 +530,7 @@ fn handle_client(shared: Arc<Shared>, mut conn: UnixStream, client_id: ClientId)
             RequestBody::Inspect { session } => handle_inspect(&shared, session),
             RequestBody::Attach { session } => handle_attach(&shared, session, client_id),
             RequestBody::Detach { session } => handle_detach(&shared, session, client_id),
+            RequestBody::MarkSeen { session } => handle_seen(&shared, session),
             RequestBody::Stop { session } => handle_stop(&shared, session),
             RequestBody::PeerGrant {
                 peer,
@@ -1225,6 +1229,20 @@ fn handle_detach(shared: &Shared, id: SessionId, client_id: ClientId) -> Respons
     };
     entry.session.detach(client_id);
     ResponseBody::Detached
+}
+
+fn handle_seen(shared: &Shared, id: SessionId) -> ResponseBody {
+    let mut reg = lock(&shared.registry);
+    let Some(entry) = reg.sessions.get_mut(&id) else {
+        return err(ErrorCode::UnknownSession, format!("unknown session {id}"));
+    };
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_millis() as u64);
+    // The clock can go back; a later look must still count as later.
+    let at_ms = now.max(entry.seen_at_ms.map_or(0, |s| s + 1));
+    entry.seen_at_ms = Some(at_ms);
+    ResponseBody::Seen { at_ms }
 }
 
 fn handle_stop(shared: &Shared, id: SessionId) -> ResponseBody {
@@ -2398,7 +2416,9 @@ fn allowed_for_pane(
         | RequestBody::IssueMutate { .. }
         | RequestBody::SetLabel { .. }
         | RequestBody::CloseEmpty { .. }
-        | RequestBody::CreateWorkspace => false,
+        | RequestBody::CreateWorkspace
+        // Only the person at a client looks at a terminal; an agent cannot clear it for them.
+        | RequestBody::MarkSeen { .. } => false,
         // Handshake and authenticated coordination have separate checks.
         RequestBody::Hello { .. } | RequestBody::Coordinate { .. } => false,
         RequestBody::RegisterAgent {

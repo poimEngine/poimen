@@ -1281,3 +1281,53 @@ fn lost_grant_and_withdrawal_are_reconciled_without_restarting() {
     daemon.stop().unwrap();
     fs::remove_dir_all(root).unwrap();
 }
+
+/// What one client looked at, every client sees as seen (#71). Only a client may say so.
+#[test]
+fn a_session_seen_in_one_client_is_seen_in_every_client() {
+    let root = unique_dir();
+    fs::create_dir(&root).unwrap();
+    let runtime = root.join("poimen");
+    let daemon = RunningDaemon::start(runtime.clone(), write_fake_holder(&root));
+    let (mut one, mut two) = (daemon.connect(), daemon.connect());
+    one.hello();
+    two.hello();
+    let info = match one.call(RequestBody::Create {
+        program: "sleep".into(),
+        args: vec!["30".into()],
+        cwd: None,
+        workspace: None,
+        tab: None,
+        request_id: None,
+        extra_env: Default::default(),
+    }) {
+        ResponseBody::Created { info } => info,
+        other => panic!("expected Created, got {other:?}"),
+    };
+    assert_eq!(info.seen_at_ms, None);
+    let seen = |c: &mut Client| match c.call(RequestBody::List) {
+        ResponseBody::Sessions { sessions } => sessions[0].seen_at_ms,
+        other => panic!("{other:?}"),
+    };
+    assert_eq!(seen(&mut two), None);
+    let first = match one.call(RequestBody::MarkSeen { session: info.id }) {
+        ResponseBody::Seen { at_ms } => at_ms,
+        other => panic!("{other:?}"),
+    };
+    assert_eq!(seen(&mut two), Some(first));
+    // A later look is always later, even within the same millisecond.
+    let again = match two.call(RequestBody::MarkSeen { session: info.id }) {
+        ResponseBody::Seen { at_ms } => at_ms,
+        other => panic!("{other:?}"),
+    };
+    assert!(again > first);
+    assert_eq!(seen(&mut one), Some(again));
+    match one.call(RequestBody::MarkSeen {
+        session: SessionId::new(99),
+    }) {
+        ResponseBody::Error { code, .. } => assert_eq!(code, ErrorCode::UnknownSession),
+        other => panic!("{other:?}"),
+    }
+    drop(daemon);
+    let _ = fs::remove_dir_all(root);
+}

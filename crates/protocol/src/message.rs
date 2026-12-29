@@ -174,6 +174,11 @@ pub enum RequestBody {
         #[serde(with = "session_id")]
         session: SessionId,
     },
+    /// The user looked at this session: every client stops counting it as unseen (#71).
+    MarkSeen {
+        #[serde(with = "session_id")]
+        session: SessionId,
+    },
     Stop {
         #[serde(with = "session_id")]
         session: SessionId,
@@ -554,6 +559,10 @@ pub enum ResponseBody {
         info: SessionInfo,
     },
     Detached,
+    /// When the session was marked seen, in Unix milliseconds.
+    Seen {
+        at_ms: u64,
+    },
     /// The stop request was accepted; the session ends when its process does.
     Stopping {
         info: SessionInfo,
@@ -1059,6 +1068,9 @@ pub struct SessionInfo {
     pub attached_clients: u32,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub topology: Option<SessionTopology>,
+    /// When any client last looked at this session, in Unix milliseconds (#71).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub seen_at_ms: Option<u64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
