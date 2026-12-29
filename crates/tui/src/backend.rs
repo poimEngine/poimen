@@ -716,17 +716,18 @@ fn load_pending(daemon: &mut DaemonConn) -> Vec<poimen_protocol::PendingJoinInfo
     }
 }
 
-/// Approve or deny the request whose code the user confirmed; returns what to tell the user.
-fn answer_pending(daemon: &mut DaemonConn, code: &str, approve: bool) -> String {
+/// Approve or deny the request whose ID and code the user confirmed; returns what to tell the user.
+fn answer_pending(daemon: &mut DaemonConn, who: &str, approve: bool) -> String {
     let body = if approve {
         RequestBody::MeshApprove {
-            who: code.to_owned(),
+            who: who.to_owned(),
         }
     } else {
         RequestBody::MeshDeny {
-            who: code.to_owned(),
+            who: who.to_owned(),
         }
     };
+    let code = who.rsplit('@').next().unwrap_or(who);
     match daemon.call(body) {
         Ok(ResponseBody::Error { message, .. }) => message,
         Ok(_) if approve => format!("approved {code}"),
@@ -736,8 +737,8 @@ fn answer_pending(daemon: &mut DaemonConn, code: &str, approve: bool) -> String 
 }
 
 /// `answer_pending`, then bring the open Hosts modal up to date.
-fn answer_and_refresh(daemon: &mut DaemonConn, state: &mut ViewState, code: &str, approve: bool) {
-    state.network.note = answer_pending(daemon, code, approve);
+fn answer_and_refresh(daemon: &mut DaemonConn, state: &mut ViewState, who: &str, approve: bool) {
+    state.network.note = answer_pending(daemon, who, approve);
     state.pending_confirm = None;
     refresh_network(daemon, state);
 }
@@ -761,15 +762,9 @@ fn refresh_network(daemon: &mut DaemonConn, state: &mut ViewState) -> bool {
     state.network.role = role;
     let changed =
         fleet != state.fleet || pending != state.pending || status != state.network.status;
-    if let Some(i) = network::request_index(state)
-        && state.pending.get(i).map(|p| (&p.member, &p.code))
-            != pending.get(i).map(|p| (&p.member, &p.code))
-    {
-        state.pending_confirm = None;
-    }
     state.network.status = status;
     state.fleet = fleet;
-    state.pending = pending;
+    network::replace_pending(state, pending);
     changed
 }
 
@@ -1923,8 +1918,8 @@ pub fn run_tui(runtime_dir: &Path, poimen_exe: &Path, ascii_only: bool) -> Resul
                                 }
                             }
                         }
-                        Effect::Answer(code, approve) => {
-                            answer_and_refresh(&mut daemon, &mut state, &code, approve)
+                        Effect::Answer(who, approve) => {
+                            answer_and_refresh(&mut daemon, &mut state, &who, approve)
                         }
                         Effect::Sidebar => {
                             state.remote_tree.hidden = !state.remote_tree.hidden;
@@ -5100,7 +5095,7 @@ mod tests {
         assert!(odd.rows.is_empty() && odd.note.is_some());
     }
     #[test]
-    fn approving_or_denying_names_the_code_and_reports_the_daemon_answer() {
+    fn approving_or_denying_names_the_id_and_code_and_reports_the_daemon_answer() {
         let ask = |approve: bool, reply: ResponseBody| {
             let (client, mut server) = UnixStream::pair().unwrap();
             let handle = thread::spawn(move || {
@@ -5126,17 +5121,17 @@ mod tests {
                 coordination: false,
                 close_empty: false,
             };
-            let said = answer_pending(&mut daemon, "ABCD-1234", approve);
+            let said = answer_pending(&mut daemon, "machine@123-456", approve);
             (said, handle.join().unwrap())
         };
         let ok = || ResponseBody::MeshPending { rows: vec![] };
         assert_eq!(
             ask(true, ok()),
-            ("approved ABCD-1234".into(), "ABCD-1234".into())
+            ("approved 123-456".into(), "machine@123-456".into())
         );
         assert_eq!(
             ask(false, ok()),
-            ("denied ABCD-1234".into(), "ABCD-1234".into())
+            ("denied 123-456".into(), "machine@123-456".into())
         );
         // A refusal from the daemon is shown as it is, never reported as done.
         let refused = ResponseBody::Error {
