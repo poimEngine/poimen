@@ -1,0 +1,24 @@
+name: Repository checks
+on:
+  pull_request:
+    branches: [staging, main]
+  push:
+    branches: [staging]
+permissions:
+  contents: read
+jobs:
+  verify:
+    name: Repository checks
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - name: Test pull request policy
+        run: python3 -B -m unittest discover -s .github/policy
+      - name: Check repository documents
+        run: |
+          test -s README.md
+          test -s docs/development/branches.md
+          test -s .github/PULL_REQUEST_TEMPLATE.md
