@@ -31,6 +31,7 @@ pub(super) fn draw(
         "Network".into(),
         format!("Peers {}", state.fleet.rows.len()),
         format!("Requests {}", state.pending.len()),
+        format!("Clients {}", view.clients.len()),
         "Settings".into(),
         "SSH".into(),
     ];
@@ -330,6 +331,33 @@ pub(super) fn draw(
                         targets.len()
                     );
                 }
+                Tab::Clients => {
+                    lines.push(Line::styled(CLIENT_HEADER, bold));
+                    if view.clients.is_empty() {
+                        let why = match view.clients_note.is_empty() {
+                            true => "No clients. Invite one with poimen client invite.",
+                            false => view.clients_note.as_str(),
+                        };
+                        lines.push(Line::from(format!(" {why}")));
+                    } else {
+                        let now = std::time::SystemTime::now()
+                            .duration_since(std::time::UNIX_EPOCH)
+                            .map_or(0, |d| d.as_millis() as u64);
+                        for (i, _, grant) in visible_rows(
+                            &view.clients,
+                            row,
+                            bottom.saturating_sub(lines.len()) as u16,
+                        ) {
+                            let text = client_row(grant, now, width.saturating_sub(2));
+                            list_row(&mut lines, i, text, HitAction::NetworkRow(i));
+                        }
+                        hint = format!(
+                            "Tab section | j/k {}/{} | Enter ID | x revoke | Esc close",
+                            row + 1,
+                            view.clients.len()
+                        );
+                    }
+                }
                 Tab::Peers => {
                     lines.push(Line::styled(FLEET_HEADER, bold));
                     if state.fleet.rows.is_empty() {
@@ -438,6 +466,16 @@ pub(super) fn draw(
             lines.push(Line::from(format!(" {member}")));
             hint = "y remove | n cancel | Esc back".into();
         }
+        Screen::Revoke(grant) => {
+            lines.push(Line::default());
+            lines.push(Line::styled(" Take this client's access back now?", bold));
+            lines.push(Line::from(format!(" {}", grant.endpoint)));
+            lines.push(Line::from(format!(
+                " Workspace {}. Its connections and terminals close at once.",
+                grant.workspace
+            )));
+            hint = "y revoke | n cancel | Esc back".into();
+        }
         Screen::Busy(message) => {
             lines.push(Line::default());
             lines.push(Line::styled(format!(" {message}"), bold));
@@ -519,6 +557,43 @@ fn wrap(text: &str, width: usize) -> Vec<String> {
 }
 
 const FLEET_HEADER: &str = "  MACHINE      STATE      VIA        RTT    AGE SESS     FREE";
+
+const CLIENT_HEADER: &str = "  CLIENT       SPACE  STATE    LEFT    RIGHTS";
+
+/// One client in at most `width` columns: who, where, its state, how long the grant still holds
+/// and what it may do.
+fn client_row(g: &poimen_protocol::clients::Grant, now: u64, width: usize) -> String {
+    use poimen_protocol::clients::State;
+    let (state, left) = match g.state {
+        State::Active => ("active", g.expires_ms.saturating_sub(now)),
+        State::Pending => ("invited", g.expires_ms.saturating_sub(now)),
+        State::Expired => ("expired", 0),
+        State::Revoked => ("revoked", 0),
+    };
+    let left = match left {
+        0 => "-".to_string(),
+        ms => format!("{}m{:02}s", ms / 60_000, ms / 1000 % 60),
+    };
+    let rights: Vec<_> = g
+        .rights
+        .iter()
+        .map(|r| {
+            serde_json::to_value(r)
+                .ok()
+                .and_then(|v| v.as_str().map(str::to_owned))
+        })
+        .map(Option::unwrap_or_default)
+        .collect();
+    let line = format!(
+        "{:<12} {:<6} {:<8} {:<7} {}",
+        truncate_id(&g.endpoint),
+        truncate_chars(&g.workspace, 6),
+        state,
+        left,
+        rights.join(",")
+    );
+    truncate_chars(&line, width)
+}
 
 fn truncate_id(id: &str) -> String {
     id.chars().take(12).collect()

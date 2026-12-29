@@ -390,6 +390,8 @@ La concesión dura cinco minutos desde su último uso: cada orden o comprobació
 
 La invitación acepta una lista separada por comas, por ejemplo `observe,converse`. Solo el operador local puede emitir invitaciones; un cliente no puede invitar ni cambiar permisos, ni siquiera con `admin`.
 
+**Desde la TUI.** En la vista de equipos (`Hosts`), la pestaña `Clients` lista los clientes de tus espacios: identidad abreviada, espacio, estado, tiempo que le queda a la concesión y permisos. `Enter` muestra la identidad completa para copiarla. `x` pide confirmación y `y` revoca al cliente, que pierde sus conexiones y terminales en el acto; `n` o `Esc` cancela. Invitar sigue siendo un comando, porque el código debe ir a un archivo privado.
+
 #### Enviar una orden desde un cliente (P60, experimental)
 
 `poimen client call HUELLA_HOST IP_DEL_HOST:7654 w1 < ORDEN.json` envía una operación del protocolo v2 y escribe la respuesta en JSON. El host comprueba en cada orden que la concesión sigue activa, que la operación es del espacio concedido (o de un hilo de ese espacio) y que el permiso la cubre. Si no, responde `client_forbidden`.
@@ -1328,3 +1330,4 @@ La salida estándar contiene un informe JSON. `queue_ms` mide la espera, `worker
 | 2026-12-29 | Issue #334 (P60 · seguimiento con cursor para clientes) | Con `observe`, un cliente lista recursos y sigue sus cambios con `watch` y un cursor; si el cursor caduca, vuelve a listar. |
 | 2026-12-29 | Issue #334 (P60 · contrato y coste del acceso de clientes) | Esquemas `client-request.json` y `client-answer.json`, contrato en `docs/protocol/clients.md` y medida con `scripts/measure-clients.py`. Cada `poimen client call` cierra su conexión al terminar, y el host cierra la conexión que pasa 30 segundos sin órdenes. |
 | 2026-12-29 | Issue #336 (P62 · avisos de atención) | Un aviso por hilo que pide permiso, pregunta, termina o falla, compartido entre clientes: `poimen control attention` y `poimen control read`, operación `attention_read` (permiso `observe` para clientes externos). Ver [Saber qué hilo te necesita](#saber-qué-hilo-te-necesita-avisos-p62). |
+| 2026-12-29 | Issue #333 (P59 · clientes en la TUI) | Pestaña `Clients` en la vista de equipos: lista los clientes de cada espacio y revoca con `x` y confirmación. Ver [Emparejar y revocar un cliente externo](#emparejar-y-revocar-un-cliente-externo-p59-experimental). |
