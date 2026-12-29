@@ -949,6 +949,30 @@ fn examples() -> Vec<(Operation, Reply)> {
                 state:"approved".into(),confirm:None,transferred_bytes:5,result:None
             })},
         ),
+        (
+            Operation::AttentionRead {
+                workspace: "w1".into(),
+                uid: run.uid,
+            },
+            Reply::Resource {
+                resource: {
+                    let mut notice = run.clone();
+                    notice.kind = "Attention".into();
+                    notice.name = "attention".into();
+                    notice.spec = serde_json::from_value(serde_json::json!({
+                        "poimen_thread": "v1",
+                        "target": uid(20),
+                        "turn": uid(21),
+                        "reason": "permission",
+                        "request": uid(22),
+                    }))
+                    .unwrap();
+                    notice.status.phase = "read".into();
+                    notice.status.reason = "read".into();
+                    notice
+                },
+            },
+        ),
     ]
 }
 

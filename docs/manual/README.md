@@ -400,7 +400,7 @@ echo '{"method":"thread_list"}' | poimen client call HUELLA_HOST IP_DEL_HOST:765
 
 | Permiso | Operaciones |
 |---|---|
-| `observe` | Leer hilos (`thread_list`, `thread_get`, `thread_read`, `thread_usage`, `thread_checkpoints`, `thread_diff`, `thread_requests`, `thread_access`) y seguir los recursos del espacio (`list_resources`, `get_resource`, `watch`, `cancel_watch`). |
+| `observe` | Leer hilos (`thread_list`, `thread_get`, `thread_read`, `thread_usage`, `thread_checkpoints`, `thread_diff`, `thread_requests`, `thread_access`) y seguir los recursos del espacio (`list_resources`, `get_resource`, `watch`, `cancel_watch`). Marcar avisos leídos (`attention_read`). |
 | `converse` | Bifurcar, escribir, encolar, interrumpir, renombrar, cerrar, continuar y pasar a otro proveedor. Crear un hilo elige una carpeta del host y pide además `admin`. |
 | `approve` | Responder permisos y preguntas (`thread_answer`), cambiar el modo y elegir el modo de un hilo nuevo. |
 | `files` | `files_*` y `thread_restore`. |
@@ -768,6 +768,24 @@ poimen control watch w1 "$cursor"
 La espera termina al recibir un cambio o tras un máximo de 15 segundos de observación. Guarda `frame.cursor` después de aplicar el cambio. Ante `frame: null` conserva el cursor anterior. Un latido indica que el lector sigue disponible. Si recibes `cursor_expired`, vuelve a listar. Si recibes `unsupported_version`, el daemon sigue usando el protocolo anterior y las sesiones clásicas continúan disponibles.
 
 Los comandos de `control` son de consulta. El [SDK v2](../protocol/schema/README.md) permite que un operador registre un plan y solicite su cancelación. Registrar el plan lo deja en cola. El [lector de cambios](list-watch.md) describe la recuperación de una vista.
+
+### Saber qué hilo te necesita (avisos, P62)
+
+Cuando un hilo pide permiso, hace una pregunta, termina o falla, el daemon crea un aviso. Lo ven todos tus clientes a la vez: la TUI, la CLI y los clientes externos con `observe`.
+
+```sh
+poimen control attention w1            # avisos del espacio, en JSON
+poimen control read w1 "$uid"          # marcarlo leído para todos
+```
+
+| Motivo (`spec.reason`) | Aparece | Desaparece |
+|---|---|---|
+| `permission`, `question` | El agente espera una respuesta (`spec.request` es la petición) | Al responderla o al cancelarse |
+| `done`, `failed` | El turno terminó bien o falló | Al empezar el siguiente turno o al borrar el hilo |
+
+Un turno que cancelas tú no crea aviso. `status.phase` es `unread` o `read`, y leerlo en un cliente lo marca en los demás. Un reinicio del daemon no duplica avisos ni recupera los retirados. Un cliente que vuelve a listar recibe solo los vigentes; si sigue la lista con `watch`, ve cada aviso nuevo, leído o retirado. Para filtrar, usa el selector: `kind` `Attention`, `target` con el hilo o `phase`.
+
+El aviso solo contiene identificadores, el motivo y la hora, nunca texto de la conversación, órdenes ni código. Para leer qué pide un permiso, consulta la petición con `poimen thread requests`, que respeta los permisos de quien pregunta.
 
 ### Identificar la sesión de un panel
 
@@ -1309,3 +1327,4 @@ La salida estándar contiene un informe JSON. `queue_ms` mide la espera, `worker
 | 2026-12-29 | Issue #334 (P60 · órdenes de clientes, primera parte) | `poimen client call` envía una operación v2 comprobada contra el permiso y el espacio de la concesión. La concesión se renueva con cada uso. |
 | 2026-12-29 | Issue #334 (P60 · seguimiento con cursor para clientes) | Con `observe`, un cliente lista recursos y sigue sus cambios con `watch` y un cursor; si el cursor caduca, vuelve a listar. |
 | 2026-12-29 | Issue #334 (P60 · contrato y coste del acceso de clientes) | Esquemas `client-request.json` y `client-answer.json`, contrato en `docs/protocol/clients.md` y medida con `scripts/measure-clients.py`. Cada `poimen client call` cierra su conexión al terminar, y el host cierra la conexión que pasa 30 segundos sin órdenes. |
+| 2026-12-29 | Issue #336 (P62 · avisos de atención) | Un aviso por hilo que pide permiso, pregunta, termina o falla, compartido entre clientes: `poimen control attention` y `poimen control read`, operación `attention_read` (permiso `observe` para clientes externos). Ver [Saber qué hilo te necesita](#saber-qué-hilo-te-necesita-avisos-p62). |

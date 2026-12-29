@@ -2506,6 +2506,29 @@
             "answer"
           ],
           "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "description": "Mark an `Attention` notice read for every client (P62). List and follow\nthem with `ListResources` and `Watch`, kind `Attention`.",
+          "properties": {
+            "method": {
+              "const": "attention_read",
+              "type": "string"
+            },
+            "uid": {
+              "format": "uuid",
+              "type": "string"
+            },
+            "workspace": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "method",
+            "workspace",
+            "uid"
+          ],
+          "type": "object"
         }
       ]
     },

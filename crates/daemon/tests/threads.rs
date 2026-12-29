@@ -1205,3 +1205,132 @@ fn distinct_or_unnamed_provider_sessions_keep_separate_costs() {
     assert_eq!(cost_after_reopening(None, None), "0.4");
     assert_eq!(cost_after_reopening(Some("one"), None), "0.4");
 }
+
+/// The notices of a thread, as every client lists them: reason and phase.
+fn notices(dir: &Fixture, thread: Uuid) -> Vec<(String, String, String)> {
+    let db = dir.db();
+    let mut query = db
+        .prepare(
+            "SELECT uid,json_extract(spec,'$.reason'),phase FROM resources
+             WHERE kind='Attention' AND target=?1 ORDER BY rowid",
+        )
+        .unwrap();
+    query
+        .query_map([thread.to_string()], |r| {
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+        })
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap()
+}
+
+#[test]
+fn a_notice_is_raised_once_shared_and_withdrawn_when_resolved() {
+    let dir = Fixture::new();
+    let mut store = dir.open();
+    let (thread, attempt) = working(&mut store, 1);
+    let frame = vec![ask("a", "SECRET"), ask("b", "SECRET")];
+    store
+        .apply_agent_frame(&me(), attempt, 1, frame.clone(), None)
+        .unwrap();
+    let raised = notices(&dir, thread);
+    let reasons: Vec<_> = raised
+        .iter()
+        .map(|(_, r, p)| (r.as_str(), p.as_str()))
+        .collect();
+    assert_eq!(
+        reasons,
+        [("permission", "unread"), ("permission", "unread")]
+    );
+    // The same frame after a restart raises nothing new.
+    drop(store);
+    let mut store = dir.open();
+    let _ = store.apply_agent_frame(&me(), attempt, 1, frame, None);
+    assert_eq!(notices(&dir, thread), raised);
+    // Read once for every client. Reading again changes nothing.
+    let uid: Uuid = raised[0].0.parse().unwrap();
+    let read = store.read_attention(&me(), uid).unwrap();
+    assert_eq!(read.status.phase, "read");
+    let again = store.read_attention(&me(), uid).unwrap();
+    assert_eq!(again.resource_version, read.resource_version);
+    assert_eq!(notices(&dir, thread)[0].2, "read");
+    // The answer withdraws its notice, and it never comes back.
+    let requests = store.thread_requests(None, false, 0).unwrap().requests;
+    let state = |_: &_| Some("state".into());
+    let yes = RequestAnswer::Option { id: "yes".into() };
+    store
+        .answer_request(
+            &me(),
+            thread,
+            requests[0].request,
+            Uuid::now_v7(),
+            &yes,
+            "me",
+            state,
+        )
+        .unwrap();
+    assert_eq!(notices(&dir, thread), raised[1..]);
+    // The end of the turn cancels the other request and tells that it ended.
+    finish(&mut store, attempt, 2, Ending::Done);
+    let left: Vec<_> = notices(&dir, thread)
+        .into_iter()
+        .map(|(_, r, _)| r)
+        .collect();
+    assert_eq!(left, ["done"]);
+    let retired = |uid: &str| -> bool {
+        dir.db()
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM retired_resources WHERE uid=?1)",
+                [uid],
+                |r| r.get(0),
+            )
+            .unwrap()
+    };
+    assert!(raised.iter().all(|(uid, ..)| retired(uid)));
+    // No text of the conversation is in a notice.
+    let count: u32 = dir
+        .db()
+        .query_row(
+            "SELECT count(*) FROM resources WHERE kind='Attention' AND instr(document,'SECRET')>0",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(count, 0);
+    // A rebuilt projection has the same notices.
+    let before = notices(&dir, thread);
+    store.rebuild_projection().unwrap();
+    assert_eq!(notices(&dir, thread), before);
+    // A deleted thread takes its notices with it.
+    store.interrupt_thread(&me(), thread, vec![]).unwrap();
+    store.delete_thread(&me(), thread).unwrap();
+    assert!(notices(&dir, thread).is_empty());
+}
+
+#[test]
+fn a_failed_turn_is_noticed_and_a_cancelled_one_is_not() {
+    let dir = Fixture::new();
+    let mut store = dir.open();
+    let (failed, attempt) = working(&mut store, 1);
+    finish(&mut store, attempt, 1, Ending::Failed);
+    let reasons: Vec<_> = notices(&dir, failed)
+        .into_iter()
+        .map(|(_, r, _)| r)
+        .collect();
+    assert_eq!(reasons, ["failed"]);
+    let (cancelled, attempt) = working(&mut store, 2);
+    finish(&mut store, attempt, 1, Ending::Cancelled);
+    assert!(notices(&dir, cancelled).is_empty());
+}
+
+#[test]
+fn a_new_turn_withdraws_what_the_last_one_said() {
+    let dir = Fixture::new();
+    let mut store = dir.open();
+    let (thread, attempt) = working(&mut store, 1);
+    finish(&mut store, attempt, 1, Ending::Done);
+    assert_eq!(notices(&dir, thread).len(), 1);
+    let (_, started) = send(&mut store, thread, Uuid::now_v7(), "more").unwrap();
+    assert!(started);
+    assert!(notices(&dir, thread).is_empty());
+}

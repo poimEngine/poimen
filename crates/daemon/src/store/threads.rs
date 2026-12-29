@@ -466,6 +466,15 @@ fn close_item(
     if cancelled == 1 {
         ending = Ending::Cancelled;
     }
+    // Answered or cancelled, nobody needs to look at it any more.
+    match read_kind(tx, attention_uid(thread, turn, &item), ATTENTION) {
+        Ok(row) => {
+            let owner = MachineId::parse(&row.owner_machine).map_err(|_| ThreadError::Invalid)?;
+            purge(tx, &owner, &row)?;
+        }
+        Err(ThreadError::Missing) => {}
+        Err(e) => return Err(e),
+    }
     let closed = tx.execute(
         "UPDATE thread_items SET state='closed'
          WHERE thread_uid=?1 AND turn_uid=?2 AND item=?3 AND state<>'closed'",
@@ -515,6 +524,9 @@ fn end_turn(
         pause(tx, thread)?;
     }
     observe(tx, owner, &row, ending.as_str(), "turn_ended")?;
+    if ending != Ending::Cancelled {
+        raise(tx, owner, thread, turn, "end", ending.as_str(), None)?;
+    }
     let row = read_kind(tx, thread, "Thread")?;
     observe(tx, owner, &row, "idle", ending.as_str())
 }
@@ -549,11 +561,17 @@ fn apply(
                 write_text(tx, thread, turn, &item, ask.title())?;
                 let body = serde_json::to_string(&ask)?;
                 weigh(tx, thread, body.len() as i64 + EVENT_COST)?;
+                let request = Uuid::now_v7();
+                let reason = match ask {
+                    Ask::Permission { .. } => "permission",
+                    Ask::Question { .. } => "question",
+                };
+                raise(tx, owner, thread, turn, &item, reason, Some(request))?;
                 tx.execute(
                     "INSERT INTO thread_requests(uid,thread_uid,turn_uid,item,ask,asked_at_ms,state)
                      VALUES(?1,?2,?3,?4,?5,?6,'pending')",
                     params![
-                        Uuid::now_v7().to_string(),
+                        request.to_string(),
                         thread.to_string(),
                         turn.to_string(),
                         item,
@@ -939,6 +957,7 @@ fn start(tx: &Transaction<'_>, owner: &MachineId, thread: Uuid, turn: Uuid) -> R
     let workspace = row.workspace.parse().map_err(|_| ThreadError::Invalid)?;
     let new = resource(turn, "Turn", owner, workspace, Some(thread), WORKING)?;
     resources::insert(tx, &new)?;
+    clear_thread(tx, owner, thread)?;
     append(tx, thread, turn, &ThreadChange::TurnStarted)?;
     // Retain the executing profile even when ACP reports no usage or identity.
     record_usage(tx, thread, turn, &Usage::default())?;
@@ -953,6 +972,71 @@ fn start(tx: &Transaction<'_>, owner: &MachineId, thread: Uuid, turn: Uuid) -> R
 fn purge(tx: &Transaction<'_>, owner: &MachineId, row: &Resource) -> Result<()> {
     let row = change(tx, owner, row, Mutation::RequestDeletion)?;
     change(tx, owner, &row, Mutation::Delete).map(|_| ())
+}
+
+/// Resources of this kind tell every client that a thread needs someone (P62).
+/// They carry identifiers only: the text stays in the thread, because nothing
+/// leaves the resource journal once written.
+pub const ATTENTION: &str = "Attention";
+
+/// The same fact always names the same notice, so a replay cannot add a second
+/// one, and a notice once removed cannot come back.
+fn attention_uid(thread: Uuid, turn: Uuid, fact: &str) -> Uuid {
+    let hash = Sha256::new()
+        .chain_update(b"poimen-attention\0")
+        .chain_update(thread.as_bytes())
+        .chain_update(turn.as_bytes())
+        .chain_update(fact.as_bytes())
+        .finalize();
+    let mut bytes = [0; 16];
+    bytes.copy_from_slice(&hash[..16]);
+    // Resources take version 7. Its time bits come from the hash here.
+    uuid::Builder::from_bytes(bytes)
+        .with_version(uuid::Version::SortRand)
+        .with_variant(uuid::Variant::RFC4122)
+        .into_uuid()
+}
+
+fn raise(
+    tx: &Transaction<'_>,
+    owner: &MachineId,
+    thread: Uuid,
+    turn: Uuid,
+    fact: &str,
+    reason: &str,
+    request: Option<Uuid>,
+) -> Result<()> {
+    let workspace = read_kind(tx, thread, "Thread")?.workspace;
+    let workspace = workspace.parse().map_err(|_| ThreadError::Invalid)?;
+    let uid = attention_uid(thread, turn, fact);
+    let mut row = resource(uid, ATTENTION, owner, workspace, Some(thread), "unread")?;
+    row.spec.insert("turn".into(), json!(turn));
+    row.spec.insert("reason".into(), json!(reason));
+    if let Some(request) = request {
+        row.spec.insert("request".into(), json!(request));
+    }
+    tx.execute(
+        "INSERT INTO resources(uid,document) SELECT ?1,?2
+         WHERE NOT EXISTS(SELECT 1 FROM retired_resources WHERE uid=?1)
+         ON CONFLICT(uid) DO NOTHING",
+        params![uid.to_string(), serde_json::to_string(&row)?],
+    )?;
+    Ok(())
+}
+
+/// What the thread was waiting for is over: it started again or is gone.
+fn clear_thread(tx: &Transaction<'_>, owner: &MachineId, thread: Uuid) -> Result<()> {
+    let rows: Vec<String> = tx
+        .prepare(
+            "SELECT document FROM resources WHERE kind=?1 AND target=?2
+             AND json_extract(spec,'$.poimen_thread')='v1'",
+        )?
+        .query_map(params![ATTENTION, thread.to_string()], |r| r.get(0))?
+        .collect::<rusqlite::Result<_>>()?;
+    for row in rows {
+        purge(tx, owner, &serde_json::from_str(&row)?)?;
+    }
+    Ok(())
 }
 
 impl Store {
@@ -1698,6 +1782,18 @@ impl Store {
         keep_connection(&tx, &attempt, Some(&state))?;
         tx.commit()?;
         Ok((new, true))
+    }
+
+    /// Mark a notice read for every client. Reading it again changes nothing.
+    pub fn read_attention(&mut self, owner: &MachineId, uid: Uuid) -> Result<Resource> {
+        let tx = self.thread_tx()?;
+        let row = read_kind(&tx, uid, ATTENTION)?;
+        if row.status.phase != "read" {
+            observe(&tx, owner, &row, "read", "read")?;
+        }
+        let row = read_kind(&tx, uid, ATTENTION)?;
+        tx.commit()?;
+        Ok(row)
     }
 
     pub fn active_turn(&self, thread: Uuid) -> Result<Option<Uuid>> {
@@ -2480,6 +2576,7 @@ impl Store {
         for turn in turns {
             purge(&tx, owner, &serde_json::from_str(&turn)?)?;
         }
+        clear_thread(&tx, owner, uid)?;
         purge(&tx, owner, &row)?;
         tx.execute("DELETE FROM threads WHERE uid=?1", [&key])?;
         tx.commit()?;

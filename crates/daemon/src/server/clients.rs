@@ -94,7 +94,8 @@ fn needs(op: &Operation) -> Option<&'static [Right]> {
         | O::ListResources { .. }
         | O::GetResource { .. }
         | O::Watch { .. }
-        | O::CancelWatch { .. } => &[Observe],
+        | O::CancelWatch { .. }
+        | O::AttentionRead { .. } => &[Observe],
         // A new thread picks any folder of the host, which only an admin may do.
         // Choosing its permission mode is also an approval.
         O::ThreadCreate { mode: Some(_), .. } => &[Converse, Approve, Admin],
@@ -408,6 +409,13 @@ mod tests {
         assert_eq!(
             needs(&op(
                 r#"{"method":"watch","selector":{"workspace":"w1"},"cursor":"","watch_id":"00000000-0000-0000-0000-000000000000","wait_ms":0}"#
+            )),
+            Some(&[Right::Observe][..])
+        );
+        // Reading a notice is part of following the threads.
+        assert_eq!(
+            needs(&op(
+                r#"{"method":"attention_read","workspace":"w1","uid":"00000000-0000-0000-0000-000000000000"}"#
             )),
             Some(&[Right::Observe][..])
         );

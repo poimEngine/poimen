@@ -213,9 +213,10 @@ fn matches_request(op: &Operation, reply: &Reply) -> bool {
         (Operation::ListResources { selector, .. }, Reply::Resources { page }) => {
             page.items.iter().all(|r| selector.matches(r))
         }
-        (Operation::GetResource { workspace, uid }, Reply::Resource { resource }) => {
-            resource.uid == *uid && resource.workspace == *workspace
-        }
+        (
+            Operation::GetResource { workspace, uid } | Operation::AttentionRead { workspace, uid },
+            Reply::Resource { resource },
+        ) => resource.uid == *uid && resource.workspace == *workspace,
         (Operation::Watch { selector, .. }, Reply::Watched { frame }) => {
             match frame.as_ref().map(|f| &f.change) {
                 Some(Change::Added { resource } | Change::Modified { resource }) => {

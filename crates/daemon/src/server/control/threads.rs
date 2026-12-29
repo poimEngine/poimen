@@ -118,7 +118,7 @@ fn info(shared: &Shared, record: ThreadRecord) -> ThreadInfo {
 }
 
 impl Session<'_> {
-    fn thread_operator(&self) -> Outcome<()> {
+    pub(super) fn thread_operator(&self) -> Outcome<()> {
         if self.pane.is_some() || !self.client && peer_pane(self.shared, self.lineage) != Ok(None) {
             return Err("forbidden");
         }
