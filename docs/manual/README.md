@@ -404,12 +404,24 @@ echo '{"method":"thread_list"}' | poimen client call HUELLA_HOST IP_DEL_HOST:765
 | `converse` | Bifurcar, escribir, encolar, interrumpir, renombrar, cerrar, continuar y pasar a otro proveedor. Crear un hilo elige una carpeta del host y pide además `admin`. |
 | `approve` | Responder permisos y preguntas (`thread_answer`), cambiar el modo y elegir el modo de un hilo nuevo. |
 | `files` | `files_*` y `thread_restore`. |
+| `terminal_read` | Listar y ver los terminales del espacio (ver más abajo). |
+| `terminal_write` | Además, escribir en ellos. |
 | `git` | `git_*`. |
 | `admin` | `thread_delete`. |
 
 Para seguir los cambios, el cliente lista los recursos y pasa a `watch` el cursor de `next.watch`. Cada `watch` espera como mucho `wait_ms` y devuelve un cambio con su cursor siguiente, o ninguno. `thread_read` y `thread_requests` funcionan igual con `after` y `wait_ms`. El daemon no guarda una cola por cliente: uno lento solo se queda atrás. Si su cursor ya no existe, recibe `cursor_expired` y vuelve a listar. Al cerrarse la conexión, termina cualquier espera pendiente.
 
-Los patrones, las solicitudes de cambios, los adjuntos y los terminales todavía no están disponibles para clientes. El contrato completo, sus esquemas y su coste medido están en [Clientes externos](../protocol/clients.md). Una conexión que pasa 30 segundos sin órdenes se cierra. Una instalación con otra versión del protocolo recibe la lista de versiones que acepta el host.
+Los patrones, las solicitudes de cambios y los adjuntos todavía no están disponibles para clientes. El contrato completo, sus esquemas y su coste medido están en [Clientes externos](../protocol/clients.md). Una conexión que pasa 30 segundos sin órdenes se cierra. Una instalación con otra versión del protocolo recibe la lista de versiones que acepta el host.
+
+#### Ver o escribir en un terminal desde un cliente (P60)
+
+```sh
+poimen client terminals HUELLA_HOST IP_DEL_HOST:7654 w1              # terminales que puedes abrir
+poimen client terminal HUELLA_HOST IP_DEL_HOST:7654 w1 OBJETIVO       # verlo
+poimen client terminal HUELLA_HOST IP_DEL_HOST:7654 w1 OBJETIVO --write   # escribir en él
+```
+
+Con `terminal_read` ves los terminales del espacio concedido; con `terminal_write` también escribes. `Ctrl-]` sale. Siguen las mismas reglas que los terminales de otro equipo: solo escribe uno a la vez, sea un equipo o un cliente (el segundo recibe «only lets you watch»). Un terminal que no existe y uno que no puedes abrir dan la misma respuesta. Revocar al cliente cierra en el acto lo que tenga abierto. Mientras el terminal está abierto, la concesión se renueva sola.
 
 ### Enlace entre equipos (`[mesh]`, experimental)
 
@@ -1352,3 +1364,4 @@ La salida estándar contiene un informe JSON. `queue_ms` mide la espera, `worker
 | 2026-12-29 | Issue #334 (P60 · seguimiento con cursor para clientes) | Con `observe`, un cliente lista recursos y sigue sus cambios con `watch` y un cursor; si el cursor caduca, vuelve a listar. |
 | 2026-12-29 | Issue #334 (P60 · contrato y coste del acceso de clientes) | Esquemas `client-request.json` y `client-answer.json`, contrato en `docs/protocol/clients.md` y medida con `scripts/measure-clients.py`. Cada `poimen client call` cierra su conexión al terminar, y el host cierra la conexión que pasa 30 segundos sin órdenes. |
 | 2026-12-29 | Issue #336 (P62 · avisos de atención) | Un aviso por hilo que pide permiso, pregunta, termina o falla, compartido entre clientes: `poimen control attention` y `poimen control read`, operación `attention_read` (permiso `observe` para clientes externos). Ver [Saber qué hilo te necesita](#saber-qué-hilo-te-necesita-avisos-p62). |
+| 2026-12-29 | Issue #334 (P60 · terminales para clientes) | `poimen client terminals` y `poimen client terminal … [--write]`. Los permisos `terminal_read` y `terminal_write` ya sirven; un solo escritor por terminal entre equipos y clientes, y revocar cierra el terminal. Ver [Ver o escribir en un terminal desde un cliente](#ver-o-escribir-en-un-terminal-desde-un-cliente-p60). |

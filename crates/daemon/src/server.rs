@@ -135,6 +135,8 @@ struct Shared {
     /// The network helper, when the link is on: peer-access changes and `mesh` requests reach it.
     client_host: Mutex<Option<clients::Link>>,
     netd: std::sync::OnceLock<Arc<crate::netd_client::Netd>>,
+    /// One host for every remote terminal, so peers and clients share one writer (#166).
+    terminals: std::sync::OnceLock<Arc<crate::terminal_host::Host<DaemonTerminals>>>,
 }
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -259,6 +261,7 @@ fn serve_inner(
         governor,
         client_host: Mutex::default(),
         netd: std::sync::OnceLock::new(),
+        terminals: std::sync::OnceLock::new(),
     });
 
     recovery::start(Arc::downgrade(&shared))?;
@@ -1475,6 +1478,21 @@ struct DaemonTerminals {
     shared: Weak<Shared>,
 }
 
+/// How an external client is named to the terminal host, apart from any peer and from the
+/// local `client:N` attachments.
+const CLIENT: &str = "external:";
+
+fn terminal_host(shared: &Arc<Shared>) -> Arc<crate::terminal_host::Host<DaemonTerminals>> {
+    shared
+        .terminals
+        .get_or_init(|| {
+            crate::terminal_host::Host::new(Arc::new(DaemonTerminals {
+                shared: Arc::downgrade(shared),
+            }))
+        })
+        .clone()
+}
+
 impl crate::terminal_host::Env for DaemonTerminals {
     fn access(
         &self,
@@ -1485,6 +1503,9 @@ impl crate::terminal_host::Env for DaemonTerminals {
             .shared
             .upgrade()
             .ok_or_else(|| io::Error::other("stopping"))?;
+        if let Some(endpoint) = peer.strip_prefix(CLIENT) {
+            return Ok(clients::terminal_access(&shared, endpoint, workspace));
+        }
         lock(&shared.store).peer_terminal_access(peer, workspace)
     }
 
@@ -1493,7 +1514,15 @@ impl crate::terminal_host::Env for DaemonTerminals {
             .shared
             .upgrade()
             .ok_or_else(|| io::Error::other("stopping"))?;
-        lock(&shared.store).peer_epoch()
+        let store = lock(&shared.store);
+        // Clients count too, and a lease that runs out moves nothing: look again every slot.
+        let slot = clients::now() / clients::RECHECK_MS;
+        Ok(store
+            .peer_epoch()?
+            .wrapping_mul(1_000_003)
+            .wrapping_add(store.client_epoch().map_err(io::Error::other)?)
+            .wrapping_mul(1_000_003)
+            .wrapping_add(slot))
     }
 
     fn running(&self) -> Vec<crate::terminal_host::Whereabouts> {
@@ -1536,12 +1565,12 @@ impl crate::terminal_host::Env for DaemonTerminals {
             .shared
             .upgrade()
             .ok_or_else(|| io::Error::other("stopping"))?;
-        match handle_grant_access(
-            &shared,
-            session,
-            &format!("peer:{peer}"),
-            AccessRoleInfo::Writer,
-        ) {
+        // A client's principal already says what it is.
+        let actor = match peer.starts_with(CLIENT) {
+            true => peer.to_owned(),
+            false => format!("peer:{peer}"),
+        };
+        match handle_grant_access(&shared, session, &actor, AccessRoleInfo::Writer) {
             ResponseBody::AccessGranted { grant } => Ok(grant.grant_id),
             ResponseBody::Error { message, .. } => Err(io::Error::other(message)),
             other => Err(io::Error::other(format!("unexpected: {other:?}"))),
@@ -1625,9 +1654,7 @@ fn open_terminal_door(
         return None;
     }
     let stop = Arc::new(AtomicBool::new(false));
-    let host = crate::terminal_host::Host::new(Arc::new(DaemonTerminals {
-        shared: Arc::downgrade(shared),
-    }));
+    let host = terminal_host(shared);
     let ssh = crate::ssh_host::Host::new(Arc::new(DaemonSsh {
         shared: Arc::downgrade(shared),
         port: ssh_port,
