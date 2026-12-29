@@ -119,6 +119,7 @@ fn responses() -> Vec<(&'static str, HolderResponse)> {
         last_input_seq: 5,
         exit: None,
         rss_bytes: None,
+        drain: None,
         cgroup_memory_bytes: None,
         scrollback_bytes: None,
         descendant_count: None,
@@ -286,6 +287,20 @@ fn responses() -> Vec<(&'static str, HolderResponse)> {
                 0,
                 HolderResponseBody::Exited {
                     exit: ExitInfo::Code(0),
+                    drain: None,
+                },
+            ),
+        ),
+        (
+            "holder-res-exited-drain",
+            r(
+                0,
+                HolderResponseBody::Exited {
+                    exit: ExitInfo::Code(3),
+                    drain: Some(DrainInfo {
+                        outcome: DrainOutcome::HeldOpen,
+                        bytes_after_exit: 4096,
+                    }),
                 },
             ),
         ),
@@ -408,6 +423,7 @@ fn holder_status_telemetry_fields_round_trip() {
         last_input_seq: 3,
         exit: None,
         rss_bytes: Some(12 * 1024 * 1024),
+        drain: None,
         cgroup_memory_bytes: Some(14 * 1024 * 1024),
         scrollback_bytes: Some(64 * 1024),
         descendant_count: Some(2),

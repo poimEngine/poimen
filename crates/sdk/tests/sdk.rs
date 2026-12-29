@@ -86,6 +86,7 @@ fn unavailable_rss_is_distinct_from_zero_and_cgroup_takes_precedence() {
         last_input_seq: 0,
         exit: None,
         rss_bytes: None,
+        drain: None,
         cgroup_memory_bytes: None,
         scrollback_bytes: None,
         descendant_count: None,

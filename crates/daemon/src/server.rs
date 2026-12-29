@@ -80,6 +80,8 @@ pub(crate) struct SessionEntry {
     pub(crate) topology: Option<SessionTopology>,
     /// When a client last looked at it. Kept in memory: after a restart it is unseen again.
     pub(crate) seen_at_ms: Option<u64>,
+    /// How the holder finished reading the terminal after the exit, as last reported.
+    pub(crate) drain: Option<poimen_protocol::holder::DrainInfo>,
 }
 
 impl SessionEntry {
@@ -91,6 +93,7 @@ impl SessionEntry {
             attached_clients: self.session.attached().count() as u32,
             topology: self.topology.clone(),
             seen_at_ms: self.seen_at_ms,
+            drain: self.drain,
         }
     }
 }
@@ -955,7 +958,7 @@ fn refresh_entry_with_timeout(registry: &Mutex<Registry>, id: SessionId, timeout
     };
     let event = if holder.gone() {
         crate::cleanup::may_retire(&dir, id, holder.pid, Some(child_pid))
-            .then_some(Event::HolderLost)
+            .then_some((Event::HolderLost, None))
     } else {
         match probe_with_timeout(&dir, id, timeout) {
             Ok((meta, st))
@@ -963,12 +966,12 @@ fn refresh_entry_with_timeout(registry: &Mutex<Registry>, id: SessionId, timeout
             {
                 st.exit
                     .filter(|_| !crate::cleanup::pending(&dir, id, holder.pid, child_pid))
-                    .map(|e| Event::ProcessExited(to_domain_exit(e)))
+                    .map(|e| (Event::ProcessExited(to_domain_exit(e)), st.drain))
             }
             _ => None,
         }
     };
-    if let Some(event) = event {
+    if let Some((event, drain)) = event {
         let mut reg = lock(registry);
         if let Some(entry) = reg.sessions.get_mut(&id)
             && entry.attempt == attempt
@@ -977,6 +980,7 @@ fn refresh_entry_with_timeout(registry: &Mutex<Registry>, id: SessionId, timeout
             && !entry.session.state().is_final()
         {
             let _ = entry.session.apply(event);
+            entry.drain = drain;
         }
     }
 }

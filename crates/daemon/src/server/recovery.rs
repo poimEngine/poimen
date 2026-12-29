@@ -152,6 +152,7 @@ fn reconcile(weak: &Weak<Shared>, id: SessionId, uid: Uuid) -> io::Result<()> {
             let _ = entry
                 .session
                 .apply(Event::ProcessExited(to_domain_exit(exit)));
+            entry.drain = status.drain;
         }
         shared.identity_ready.notify_all();
     }
