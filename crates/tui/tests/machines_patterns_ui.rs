@@ -867,3 +867,83 @@ fn ssh_is_visible_and_reviews_direct_and_network_logins_before_connecting() {
         );
     }
 }
+
+#[test]
+fn clients_are_listed_in_80_columns_and_revoked_after_confirmation() {
+    use KeyCode::*;
+    use poimen_protocol::clients::{Grant, Right, State};
+    let mut state = hosts();
+    let endpoint = format!("{}{}", "c".repeat(12), "d".repeat(52));
+    let grant = Grant {
+        host: "h".repeat(64),
+        id: poimen_protocol::v2::Uuid::now_v7(),
+        endpoint: endpoint.clone(),
+        workspace: "w1".into(),
+        rights: vec![Right::Observe, Right::TerminalRead],
+        state: State::Active,
+        version: 2,
+        expires_ms: u64::MAX,
+    };
+    state.network.clients = vec![grant.clone()];
+    state.network.tab = network::Tab::Clients;
+    state.overlay_selected = 0;
+    let (_, screen) = render_metrics(&state, 80, 24);
+    for text in [
+        "[Clients 1]",
+        "CLIENT",
+        "cccccccccccc",
+        "w1",
+        "active",
+        "observe,terminal_read",
+        "x revoke",
+    ] {
+        assert!(screen.contains(text), "missing {text}\n{screen}");
+    }
+    assert!(
+        !screen.contains(&endpoint),
+        "the list shows a short ID\n{screen}"
+    );
+    let key = |s: &mut ViewState, code: KeyCode| network::key(s, code.into());
+    // Nothing is revoked without a second, explicit answer.
+    for cancel in [Char('n'), Esc] {
+        assert!(matches!(key(&mut state, Char('x')), Effect::Handled));
+        let (_, screen) = render_metrics(&state, 80, 24);
+        for text in [
+            "Take this client's access back",
+            endpoint.as_str(),
+            "y revoke",
+            "n cancel",
+        ] {
+            assert!(screen.contains(text), "missing {text}\n{screen}");
+        }
+        assert!(matches!(key(&mut state, cancel), Effect::Handled));
+        assert!(!matches!(key(&mut state, Char('y')), Effect::Revoke(..)));
+    }
+    key(&mut state, Char('x'));
+    assert!(matches!(
+        key(&mut state, Char('y')),
+        Effect::Revoke(ws, id) if ws == "w1" && id == grant.id
+    ));
+    // An empty list says how to invite one.
+    key(&mut state, Char('n'));
+    state.network.clients.clear();
+    let (_, screen) = render_metrics(&state, 80, 24);
+    assert!(screen.contains("poimen client invite"), "{screen}");
+}
+
+#[test]
+fn every_network_tab_fits_in_80_columns() {
+    let state = hosts();
+    let (_, screen) = render_metrics(&state, 80, 24);
+    for tab in [
+        "[Hosts]",
+        "[Network]",
+        "[Peers",
+        "[Clients",
+        "[Requests",
+        "[Settings]",
+        "[SSH]",
+    ] {
+        assert!(screen.contains(tab), "missing {tab}\n{screen}");
+    }
+}
