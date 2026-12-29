@@ -279,7 +279,8 @@ pub(super) fn thread_account(
         _ => return Ok(None),
     };
     let all = accounts()?;
-    poimen_config::accounts::pick(&all, vendor, wanted).map(|a| a.cloned())
+    let workspace = Some(thread.resource.workspace.as_str());
+    poimen_config::accounts::pick(&all, vendor, wanted, workspace).map(|a| a.cloned())
 }
 
 /// The user has to fix these first. Until then the queue waits.

@@ -352,6 +352,21 @@ fn three_tier_skill_catalog_precedence_global_disabled_and_language_detection() 
     assert!(eff.contains(&"lang-rust".to_string()));
     assert!(!eff.contains(&"lang-ts".to_string()));
 
+    // Language skills go only to roles that touch code (#548).
+    let names = |role: &str| -> Vec<String> {
+        effective_skills_for_role(&roles[role], &catalog, &skills_cfg, Some(&repo_dir))
+            .into_iter()
+            .map(|s| s.name)
+            .collect()
+    };
+    assert!(names("coder").contains(&"lang-rust".to_string()));
+    for role in ["docs", "brain", "researcher", "architect"] {
+        assert!(
+            !names(role).contains(&"lang-rust".to_string()),
+            "{role} must not get language skills"
+        );
+    }
+
     // Materialize private session bundle (`0700` dir, `0600` files).
     let bundle_dir = root.join("session-skills");
     let eff_docs =

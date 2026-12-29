@@ -16,6 +16,9 @@ pub struct AgentPolicy {
     pub can_spawn: bool,
     pub read_only: bool,
     pub permission_ceiling: String,
+    /// The id of the registered account its process runs with (#474).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub account: Option<String>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
