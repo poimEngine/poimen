@@ -2,9 +2,11 @@
 use crate::net::iroh_transport::{endpoint_builder, load_or_create_key, load_relay_roots};
 use iroh::{EndpointAddr, RelayUrl, endpoint::Connection};
 use poimen_protocol::{
-    clients::{ACCESS, Answer, FromHelper, PAIR, Request, ToHelper},
+    MAX_FRAME_LEN,
+    clients::{ACCESS, Answer, FromHelper, PAIR, Request, ToHelper, VERSIONS},
     read_frame, write_frame,
 };
+use serde_json::Value;
 use std::{
     collections::HashMap,
     io::{self, IsTerminal, Read, Write},
@@ -21,7 +23,9 @@ use tokio::{
 };
 
 const WAIT: Duration = Duration::from_secs(8);
-const MAX: usize = 4096;
+const MAX: usize = MAX_FRAME_LEN;
+/// A client asks for at most this long; the daemon caps it again.
+const CALL_MS: u64 = 60_000;
 
 fn builder(key: &str, ca: &str, urls: &[String]) -> io::Result<iroh::endpoint::Builder> {
     let roots = if ca.is_empty() {
@@ -114,8 +118,9 @@ pub async fn host(mut socket: UnixStream, args: &[String]) -> io::Result<()> {
                     };
                     let session = Session { connection: conn.clone(), pending: None };
                     sessions.lock().unwrap().insert(id, session);
-                    let _ = serve(&conn, id, &sessions, tx).await;
+                    let _ = serve(&conn, id, &sessions, tx.clone()).await;
                     sessions.lock().unwrap().remove(&id);
+                    let _ = tx.send(FromHelper::Gone(id)).await;
                 });
             }
         }
@@ -123,89 +128,170 @@ pub async fn host(mut socket: UnixStream, args: &[String]) -> io::Result<()> {
     Ok(())
 }
 
+async fn ask(
+    conn: &Connection,
+    id: u64,
+    sessions: &Sessions,
+    tx: &mpsc::Sender<FromHelper>,
+    request: Request,
+    wait: Duration,
+) -> Option<Answer> {
+    let (reply, rx) = oneshot::channel();
+    sessions.lock().unwrap().get_mut(&id)?.pending = Some(reply);
+    tx.try_send(FromHelper::Ask {
+        id,
+        endpoint: conn.remote_id().to_string(),
+        request,
+    })
+    .ok()?;
+    timeout(wait, rx).await.ok()?.ok()
+}
+
+async fn write(send: &mut iroh::endpoint::SendStream, answer: &Answer) -> Option<()> {
+    let body = serde_json::to_vec(answer).ok()?;
+    timeout(WAIT, async {
+        send.write_all(&(body.len() as u32).to_be_bytes()).await?;
+        send.write_all(&body).await
+    })
+    .await
+    .ok()?
+    .ok()
+}
+
+async fn finish(mut send: iroh::endpoint::SendStream) {
+    if send.finish().is_ok() {
+        let _ = timeout(WAIT, send.stopped()).await;
+    }
+}
+
+/// A pairing connection carries one stream. An access connection carries one
+/// watch, or calls one stream at a time, each answered before the next.
 async fn serve(
     conn: &Connection,
     id: u64,
     sessions: &Sessions,
     tx: mpsc::Sender<FromHelper>,
 ) -> Option<()> {
-    let (mut send, mut recv) = timeout(WAIT, conn.accept_bi()).await.ok()?.ok()?;
-    let bytes = timeout(WAIT, recv.read_to_end(MAX)).await.ok()?.ok()?;
-    let mut request: Request = serde_json::from_slice(&bytes).ok()?;
-    let watch = match &request {
-        Request::Pair { .. } if conn.alpn() == PAIR => None,
-        Request::Watch { workspace } if conn.alpn() == ACCESS => Some(workspace.clone()),
-        _ => return None,
-    };
+    let pair = conn.alpn() == PAIR;
+    let mut first = true;
+    loop {
+        let (mut send, mut recv) = if first {
+            timeout(WAIT, conn.accept_bi()).await.ok()?.ok()?
+        } else {
+            conn.accept_bi().await.ok()?
+        };
+        let bytes = timeout(WAIT, recv.read_to_end(MAX)).await.ok()?.ok()?;
+        let Ok(request) = serde_json::from_slice::<Request>(&bytes) else {
+            let versions = VERSIONS.to_vec();
+            write(&mut send, &Answer::Unsupported { versions }).await?;
+            finish(send).await;
+            return None;
+        };
+        match &request {
+            Request::Pair { .. } if pair && first => {
+                let answer = ask(conn, id, sessions, &tx, request, WAIT).await?;
+                write(&mut send, &answer).await?;
+                finish(send).await;
+                return Some(());
+            }
+            Request::Watch { workspace } if !pair && first => {
+                return watch(conn, id, sessions, &tx, send, workspace.clone()).await;
+            }
+            Request::Call { timeout_ms, .. } if !pair => {
+                let wait = Duration::from_millis((*timeout_ms).min(CALL_MS)) + WAIT;
+                let answer = ask(conn, id, sessions, &tx, request, wait).await?;
+                write(&mut send, &answer).await?;
+                finish(send).await;
+            }
+            _ => return None,
+        }
+        first = false;
+    }
+}
+
+async fn watch(
+    conn: &Connection,
+    id: u64,
+    sessions: &Sessions,
+    tx: &mpsc::Sender<FromHelper>,
+    mut send: iroh::endpoint::SendStream,
+    workspace: String,
+) -> Option<()> {
     let mut lease = None;
     loop {
-        let (reply, rx) = oneshot::channel();
-        sessions.lock().unwrap().get_mut(&id)?.pending = Some(reply);
-        tx.try_send(FromHelper::Ask {
-            id,
-            endpoint: conn.remote_id().to_string(),
-            request,
-        })
-        .ok()?;
-        let answer = timeout(WAIT, rx).await.ok()?.ok()?;
-        let granted = if let Answer::Granted { grant } = &answer {
-            let version = (grant.id, grant.version);
-            if lease.replace(version).is_some_and(|v| v != version) {
-                return None;
-            }
-            true
-        } else {
-            false
+        let request = Request::Watch {
+            workspace: workspace.clone(),
         };
-        let body = serde_json::to_vec(&answer).ok()?;
-        timeout(WAIT, async {
-            send.write_all(&(body.len() as u32).to_be_bytes()).await?;
-            send.write_all(&body).await
-        })
-        .await
-        .ok()?
-        .ok()?;
-        let Some(workspace) = watch.as_ref().filter(|_| granted) else {
-            send.finish().ok()?;
-            let _ = timeout(WAIT, send.stopped()).await;
+        let answer = ask(conn, id, sessions, tx, request, WAIT).await?;
+        let Answer::Granted { grant } = &answer else {
+            write(&mut send, &answer).await?;
+            finish(send).await;
             return Some(());
         };
+        let version = (grant.id, grant.version);
+        if lease.replace(version).is_some_and(|v| v != version) {
+            return None;
+        }
+        write(&mut send, &answer).await?;
         tokio::select! {
             _ = conn.closed() => return None,
             _ = tokio::time::sleep(Duration::from_secs(3)) => {}
         }
-        request = Request::Watch {
-            workspace: workspace.clone(),
-        };
     }
 }
 
+/// What a client connection does.
+pub enum Mode<'a> {
+    Pair,
+    Watch(&'a str),
+    /// One operation, read as JSON from stdin.
+    Call(&'a str),
+}
+
+fn stdin_text(limit: u64) -> Result<String, String> {
+    if io::stdin().is_terminal() {
+        return Err("read the input from a file".into());
+    }
+    let mut text = String::new();
+    io::stdin()
+        .take(limit)
+        .read_to_string(&mut text)
+        .map_err(|_| "invalid input")?;
+    Ok(text)
+}
+
 #[tokio::main(flavor = "current_thread")]
-pub async fn connect(args: &[String], workspace: Option<&str>) -> Result<(), String> {
-    let (request, alpn) = if let Some(workspace) = workspace {
-        (
+pub async fn connect(args: &[String], mode: Mode<'_>) -> Result<(), String> {
+    let (request, alpn) = match mode {
+        Mode::Watch(workspace) => (
             Request::Watch {
                 workspace: workspace.to_owned(),
             },
             ACCESS,
-        )
-    } else {
-        if io::stdin().is_terminal() {
-            return Err("read the code from a private file".into());
+        ),
+        Mode::Call(workspace) => {
+            let operation: Value = serde_json::from_str(&stdin_text(MAX as u64 + 1)?)
+                .map_err(|_| "the operation is not JSON")?;
+            let request = Request::Call {
+                workspace: workspace.to_owned(),
+                operation,
+                timeout_ms: CALL_MS,
+            };
+            (request, ACCESS)
         }
-        let mut code = String::new();
-        io::stdin()
-            .take(66)
-            .read_to_string(&mut code)
-            .map_err(|_| "invalid code")?;
-        if code.ends_with('\n') {
-            code.pop();
+        Mode::Pair => {
+            let mut code = stdin_text(66).map_err(|_| "read the code from a private file")?;
+            if code.ends_with('\n') {
+                code.pop();
+            }
+            if code.len() != 64 {
+                return Err("invalid code".into());
+            }
+            (Request::Pair { code }, PAIR)
         }
-        if code.len() != 64 {
-            return Err("invalid code".into());
-        }
-        (Request::Pair { code }, PAIR)
     };
+    let call = matches!(request, Request::Call { .. });
+    let pairing = matches!(request, Request::Pair { .. });
     let mut target = EndpointAddr::new(args[1].parse().map_err(|_| "invalid host fingerprint")?);
     let mut relays = vec![];
     if args[2].starts_with("https://") {
@@ -235,7 +321,12 @@ pub async fn connect(args: &[String], workspace: Option<&str>) -> Result<(), Str
     send.finish().map_err(|_| lost)?;
     let mut first = true;
     loop {
-        let answer: Answer = timeout(WAIT, async {
+        let wait = if call {
+            Duration::from_millis(CALL_MS) + WAIT * 2
+        } else {
+            WAIT
+        };
+        let answer: Answer = timeout(wait, async {
             let mut head = [0; 4];
             recv.read_exact(&mut head).await.ok()?;
             let len = u32::from_be_bytes(head) as usize;
@@ -250,9 +341,18 @@ pub async fn connect(args: &[String], workspace: Option<&str>) -> Result<(), Str
         .map_err(|_| lost)?
         .ok_or(lost)?;
         match answer {
+            Answer::Result { result } => {
+                println!("{}", serde_json::to_string(&result).map_err(|_| lost)?);
+                return Ok(());
+            }
+            Answer::Unsupported { versions } => {
+                return Err(format!(
+                    "the host speaks client protocol versions {versions:?}; update this installation"
+                ));
+            }
             Answer::Limited => return Err("pairing rate limited".into()),
             Answer::Denied => return Err("access denied".into()),
-            Answer::Granted { .. } if workspace.is_none() => {
+            Answer::Granted { .. } if pairing => {
                 println!("paired");
                 return Ok(());
             }
