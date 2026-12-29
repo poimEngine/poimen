@@ -1480,7 +1480,9 @@ fn activity_style(activity: AgentActivity, ascii: bool, palette: &Palette) -> St
             .fg(palette.accent_pty)
             .add_modifier(Modifier::BOLD),
         AgentActivity::Done => Style::default().fg(palette.accent_nav),
-        AgentActivity::Idle | AgentActivity::Exited => Style::default().fg(palette.border_inactive),
+        AgentActivity::Idle | AgentActivity::Exited | AgentActivity::Unknown => {
+            Style::default().fg(palette.border_inactive)
+        }
     }
 }
 
