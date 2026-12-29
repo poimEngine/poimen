@@ -2083,6 +2083,81 @@
       }
     }
   },
+  "thread_context": {
+    "invalid_request": {
+      "deadline_ms": 800000,
+      "id": 67,
+      "operation": {
+        "command": {
+          "action": "status",
+          "attempt": "01990402-0000-7000-8000-00000000001e"
+        },
+        "method": "thread_context",
+        "principal": "untrusted",
+        "thread": "01990402-0000-7000-8000-000000000014"
+      }
+    },
+    "rejection": {
+      "id": 67,
+      "result": {
+        "code": "invalid_request",
+        "message": "invalid_request",
+        "type": "error"
+      }
+    },
+    "request": {
+      "deadline_ms": 800000,
+      "id": 67,
+      "operation": {
+        "command": {
+          "action": "status",
+          "attempt": "01990402-0000-7000-8000-00000000001e"
+        },
+        "method": "thread_context",
+        "thread": "01990402-0000-7000-8000-000000000014"
+      }
+    },
+    "response": {
+      "id": 67,
+      "result": {
+        "context": {
+          "confirm": null,
+          "manifest": {
+            "commit": null,
+            "deferred": [],
+            "dirty": [],
+            "entries": [
+              {
+                "path": "objective",
+                "sha256": "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
+                "size": 5
+              }
+            ],
+            "worktree": null
+          },
+          "result": null,
+          "scope": {
+            "assignment": "01990402-0000-7000-8000-00000000001d",
+            "attempt": "01990402-0000-7000-8000-00000000001e",
+            "expires_ms": 1800000000000,
+            "machine": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+            "manifest_sha256": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+            "origin": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "provider": "claude",
+            "revision": 4,
+            "role": "tester",
+            "thread": "01990402-0000-7000-8000-000000000014",
+            "turn": "01990402-0000-7000-8000-000000000015",
+            "version": 1,
+            "workspace": "w1"
+          },
+          "state": "approved",
+          "transferred_bytes": 5
+        },
+        "type": "thread_context"
+      }
+    }
+  },
   "thread_continue": {
     "invalid_request": {
       "deadline_ms": 800000,

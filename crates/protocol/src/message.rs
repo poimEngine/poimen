@@ -257,11 +257,11 @@ pub enum RequestBody {
     MeshPair,
     /// Requests to join that wait for a person. Authority only.
     MeshPending,
-    /// Approve a request to join, by the pairing code or by the start of the machine's id.
+    /// Approve a request to join, by full ID@CODE, code or unambiguous ID prefix.
     MeshApprove {
         who: String,
     },
-    /// Refuse a request to join, by the pairing code or by the start of the machine's id.
+    /// Refuse a request to join, by full ID@CODE, code or unambiguous ID prefix.
     MeshDeny {
         who: String,
     },
@@ -899,6 +899,13 @@ pub struct PendingJoinInfo {
     pub member: String,
     pub code: String,
     pub age_secs: u64,
+}
+
+impl PendingJoinInfo {
+    /// Bind a local approval or denial to both values the operator compared.
+    pub fn selector(&self) -> String {
+        format!("{}@{}", self.member, self.code)
+    }
 }
 
 /// One machine of the network as this machine sees it. `state` is `online`, `unknown` (no signal

@@ -5,7 +5,7 @@ pub(crate) mod restore;
 use super::git;
 use poimen_local::command::run_piped;
 use std::fs;
-use std::os::unix::fs::MetadataExt;
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -125,13 +125,27 @@ fn snapshot(top: &Path, dir: &Path) -> Result<(String, Vec<String>), String> {
     result
 }
 
+fn copy_index(source: &Path, index: &Path) -> std::io::Result<()> {
+    let mut original = match fs::File::open(source) {
+        Ok(file) => file,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(e),
+    };
+    // Git rechecks same-size files whose timestamp matches the index. A fresh
+    // mtime on the copy could make Git trust stale staged bytes instead.
+    // Read metadata and bytes from one handle in case Git replaces the index.
+    let modified = original.metadata()?.modified()?;
+    let mut copy = fs::OpenOptions::new()
+        .create_new(true)
+        .write(true)
+        .mode(0o600)
+        .open(index)?;
+    std::io::copy(&mut original, &mut copy)?;
+    copy.set_modified(modified)
+}
+
 fn snapshot_with(top: &Path, dir: &Path, index: &Path) -> Result<(String, Vec<String>), String> {
-    // The copy starts as the index of the user, so what is staged stays staged.
-    match fs::copy(dir.join("index"), index) {
-        Ok(_) => {}
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-        Err(e) => return Err(format!("cannot copy the index: {e}")),
-    }
+    copy_index(&dir.join("index"), index).map_err(|e| format!("cannot copy the index: {e}"))?;
     let with = |args: &[&str]| {
         let mut command = git(top);
         command.env("GIT_INDEX_FILE", index).args(args);
@@ -240,6 +254,34 @@ mod tests {
             String::from_utf8_lossy(&out.stderr)
         );
         String::from_utf8_lossy(&out.stdout).trim_end().to_string()
+    }
+
+    #[test]
+    fn snapshot_rechecks_same_size_edits_at_the_index_timestamp() {
+        let repo = std::env::temp_dir().join(format!("checkpoint-{}", uuid::Uuid::now_v7()));
+        fs::create_dir(&repo).unwrap();
+        sh(&repo, &["init", "-q"]);
+        // Model a filesystem where Git can only distinguish whole seconds.
+        sh(&repo, &["config", "core.checkStat", "minimal"]);
+        sh(&repo, &["config", "core.trustctime", "false"]);
+        let file = repo.join("a");
+        let dir = repo.join(".git");
+        let index = dir.join("index");
+        let tick = std::time::UNIX_EPOCH + Duration::from_secs(1_600_000_000);
+        let stamp = |path: &Path| fs::File::open(path).unwrap().set_modified(tick).unwrap();
+        fs::write(&file, "staged\n").unwrap();
+        stamp(&file);
+        sh(&repo, &["add", "a"]);
+        stamp(&index);
+        let staged = fs::read(&index).unwrap();
+
+        fs::write(&file, "before\n").unwrap();
+        stamp(&file);
+        let (tree, _) = snapshot(&repo, &dir).unwrap();
+        assert_eq!(sh(&repo, &["show", &format!("{tree}:a")]), "before");
+        assert_eq!(fs::read(&index).unwrap(), staged);
+        assert_eq!(fs::metadata(&index).unwrap().modified().unwrap(), tick);
+        fs::remove_dir_all(repo).unwrap();
     }
 
     #[test]

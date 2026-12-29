@@ -268,6 +268,7 @@ fn serve_inner(
     conversation::start_continuations(Arc::downgrade(&shared))?;
     // The network helper, stopped when this function returns however it returns.
     let _net = net.and_then(|mut settings| start_net(&shared, &mut settings));
+    delegation::context::start(Arc::downgrade(&shared))?;
     let _clients = clients::start(&shared);
     capacity_tasks::start(Arc::downgrade(&shared), capacity_events)?;
     let mut next_reap = std::time::Instant::now();

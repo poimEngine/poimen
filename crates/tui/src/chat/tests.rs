@@ -1210,3 +1210,20 @@ fn another_provider_gets_only_the_context_the_user_reviewed() {
     assert_eq!(talk.mode, Mode::Read);
     assert!(talk.handoff.is_none());
 }
+
+#[test]
+fn remote_context_notice_shows_provenance_and_access_decision() {
+    let (mut chat, _) = chat();
+    chat.enter(Uuid::now_v7(), Mode::Read);
+    let note = "Remote result r (review required)\nTask t / attempt a / fence 1\nMachine b / profile tester\nSource turn c / revision 3 / current 8\nReference only. Content withheld.";
+    news(
+        &mut chat,
+        Uuid::now_v7(),
+        said("remote-result:r", ItemKind::Notice, note),
+        vec![],
+    );
+    let view = screen(&mut chat);
+    for line in note.lines() {
+        assert!(view.contains(line), "{view}");
+    }
+}
