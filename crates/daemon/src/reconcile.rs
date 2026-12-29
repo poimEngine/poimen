@@ -149,6 +149,7 @@ pub(crate) fn reconcile_sessions(
                 child_birth,
                 holder: Some(holder),
                 topology: Some(t),
+                seen_at_ms: None,
                 drain,
             },
         );
@@ -249,6 +250,7 @@ pub(crate) fn reconcile_sessions(
                         birth: poimen_local::process_birth(hmeta.holder_pid)?,
                     }),
                     topology: session_topo,
+                    seen_at_ms: None,
                     drain,
                 },
             );

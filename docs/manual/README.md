@@ -96,6 +96,7 @@ Cuando hay sesiones con topología (`w1`/`w2`, `t1`/`t2`), la TUI muestra:
 - **Barra de pestañas**. Haz clic en una pestaña para activarla. Cada una conserva su propia distribución de paneles. Al navegar con `H` y `L` en `NAV`, la barra se desplaza para mantener visible la pestaña activa. A la derecha encontrarás `[Rename tab]`, `[+Tab]` y `[+WS]`.
 - **Explorador `Workspaces` (estilo Neo-tree):** árbol colapsable `Workspace → Tab → Pane` en la parte superior del sidebar (`▸`/`▾`), filtrable en vivo con `/`.
 - **Panel `Agents` (estilo Herdr):** lista en tiempo real en la parte inferior del sidebar ordenada por prioridad (`! blocked`, `● working`, `○ idle`, `? unknown`) mostrando identidad neutral `@nombre [rol·vendor]` y badge de atención no vista (`!N`) en la barra superior; haz clic en cualquier agente o pulsa `Ctrl-b !` para saltar directo a su workspace/tab/pane.
+  - **Atención compartida entre clientes (#71):** cuando miras un agente que te necesitaba (lo enfocas, haces clic o saltas con `Ctrl-b !`), deja de contar como no visto en todas las TUI conectadas, no solo en la tuya. Cuando un agente que no estás mirando empieza a esperar, la TUI pide al terminal una notificación (OSC 9; Ghostty y otros la muestran en el escritorio) con solo el nombre del panel, nunca su contenido. Al abrir la TUI no se notifica lo que ya esperaba. Desactívala con `attention_notify = false` en `[tui]`. Tras reiniciar el daemon, un agente que seguía esperando puede volver a contar como no visto.
 - **Estado `unknown` (`?`):** un terminal en marcha sin pantalla en vivo ni espera de la que deducir su estado, por ejemplo uno de otra pestaña, se muestra como `unknown` en vez de suponer `idle`. Una pregunta de aprobación en pantalla nunca se lee como `done`. Un agente suspendido con Ctrl+Z conserva su marca (`[Cl]`, `[Cx]`, `[Gm]`) aunque la shell ejecute después otras herramientas.
 - **Candado de observación solo lectura `[RO]` (`06.8` / `06.10`):** los roles de solo lectura (`reviewer`, `auditor`, `researcher`, `architect`) arrancan bloqueados en `[RO]` para observar sin enviar teclas por accidente; alterna en cualquier momento con `Ctrl-b l`, `Space a l`, `:ro`, `:intervene` o clic en `[RO]`/`[RW]` en la barra superior.
 - **Modales interactivos clickeables (`[Roles]`, `[Skills]`, `[Diff]`, `[Tasks]`, `[Hosts]`, `[Network]`, `[Patterns]`, `[?]`):** pulsa `R`, `S`, `G`, `T`, `M`, `N`, `P` o `?` en `NAV` (o haz clic en la barra superior) para abrir el modal centrado:
@@ -282,6 +283,7 @@ border_style = "rounded"         # "rounded" | "plain" | "ascii"
 ascii_only = false
 show_top_bar = true
 show_footer = true
+attention_notify = true    # notificación del terminal cuando un agente que no miras empieza a esperar
 mouse = true                     # panes, sidebar y botones inferiores clickeables
 
 [theme]
@@ -984,7 +986,9 @@ poimen account list
 - `check` llama a `claude auth status` con `CLAUDE_CONFIG_DIR` o a `codex login status` con `CODEX_HOME` apuntando al perfil. Estados: `ok`, `unverified` (hay sesión pero no se sabe de quién, o la respuesta no se entiende), `no_session`, `expired` y `unsupported` (Antigravity y los demás proveedores, por ahora). `same_account_as` avisa si dos perfiles son la misma cuenta; la identidad no se muestra ni se guarda.
 - El perfil debe ser una carpeta tuya, cerrada a grupo y otros. Dos cuentas activas no pueden compartir alias ni perfil.
 - Desvincular no borra el perfil ni cambia sesiones en marcha; el registro queda para el historial y el alias vuelve a estar libre.
-- Sin `accounts.toml` todo funciona como antes. Elegir la cuenta de cada agente o hilo llegará con #474.
+- Sin `accounts.toml` todo funciona como antes.
+
+**Cuenta de cada hilo (#474).** `poimen thread create W --account ALIAS` fija la cuenta del hilo. Sin `--account`, el primer mensaje usa la predeterminada del proveedor que elijas. `poimen thread mode HILO --vendor V`, `poimen thread show` y la cabecera de `:chat` (`claude@trabajo`) la muestran antes de enviar nada. El hilo guarda esa cuenta: reabrirlo, bifurcarlo, procesar su cola o reiniciar el daemon no la cambia, aunque cambies la predeterminada. Si la cuenta se desvincula, el hilo no arranca y lo explica (`account_unavailable`); crea otro hilo con la cuenta que quieras. Una cuenta de otro proveedor se rechaza (`account_provider_mismatch`). Si hay cuentas del proveedor pero ninguna predeterminada, elige una (`account_required`). El perfil solo se pasa al proceso de ese agente. Los hilos anteriores a esta versión siguen sin cuenta.
 
 ### Comandos JSON de `vendor`, `role`, `skill`, `machine` y `pattern`
 ```bash
@@ -1110,6 +1114,7 @@ chmod 600 ~/.config/poimen/config.toml ~/.config/poimen/init.lua 2>/dev/null || 
 
 | Fecha | Issues / PRs | Cambios reflejados en este manual |
 |---|---|---|
+| 2026-12-29 | Issue #474 (cuenta de cada hilo) | `poimen thread create --account`, cuenta efectiva en `thread mode`, `thread show` y la cabecera de `:chat`; el hilo conserva su cuenta al reabrirlo, bifurcarlo o reiniciar el daemon. |
 | 2026-12-29 | Issue #473 (varias cuentas por proveedor) | Nuevo `poimen account add\|list\|check\|default\|rename\|unlink\|login`: registra cuentas de Claude y Codex con perfiles separados y comprueba su sesión sin guardar credenciales. Ver [Varias cuentas por proveedor](#varias-cuentas-por-proveedor-poimen-account-473). |
 | 2026-12-26 | Issue #329 (Claude y Codex comprobados) | Los adaptadores reales de Claude y Codex completan turnos con herramientas, permisos, interrupción y reinicio del daemon. `hilos.md` dice cómo instalarlos, qué cuenta necesita cada uno, cuánta memoria ocupan y qué hace de verdad cada modo. |
 | 2026-12-26 | Issue #329 (comprobaciones al empezar) | Si el agente ACP no está instalado, es demasiado antiguo o no tiene cuenta, Poimen lo dice antes del primer turno y explica qué hacer. Funcionan los adaptadores reales de Claude y Codex, y aceptar un plan de Claude ya no corta el turno. Ver [Preparar un proveedor](hilos.md#preparar-un-proveedor). |
@@ -1370,6 +1375,7 @@ La salida estándar contiene un informe JSON. `queue_ms` mide la espera, `worker
 | 2026-12-29 | Issue #336 (P62 · avisos de atención) | Un aviso por hilo que pide permiso, pregunta, termina o falla, compartido entre clientes: `poimen control attention` y `poimen control read`, operación `attention_read` (permiso `observe` para clientes externos). Ver [Saber qué hilo te necesita](#saber-qué-hilo-te-necesita-avisos-p62). |
 | 2026-12-29 | Issue #334 (P60 · terminales para clientes) | `poimen client terminals` y `poimen client terminal … [--write]`. Los permisos `terminal_read` y `terminal_write` ya sirven; un solo escritor por terminal entre equipos y clientes, y revocar cierra el terminal. Ver [Ver o escribir en un terminal desde un cliente](#ver-o-escribir-en-un-terminal-desde-un-cliente-p60). |
 | 2026-12-29 | Issue #333 (P59 · clientes en la TUI) | Pestaña `Clients` en la vista de equipos: lista los clientes de cada espacio y revoca con `x` y confirmación. Ver [Emparejar y revocar un cliente externo](#emparejar-y-revocar-un-cliente-externo-p59-experimental). |
+| 2026-12-29 | Issue #71 (atención compartida) | Mirar un agente que esperaba lo marca como visto en todos los clientes (`MarkSeen`, `seen_at_ms` en la lista de sesiones). Notificación del terminal cuando un agente empieza a esperar, con `[tui] attention_notify` para apagarla. |
 | 2026-12-29 | Issue #70 (estado de los agentes) | Nuevo estado `unknown` (`?`) sin evidencia en lugar de suponer `idle`, también para terminales de otras pestañas; una aprobación en pantalla nunca da `done`; un agente suspendido con Ctrl+Z conserva su marca aunque la shell ejecute otras herramientas. |
 | 2026-12-29 | Issue #80 (red privada en `mesh doctor`) | `poimen mesh doctor` lista las interfaces privadas para `[mesh] bind`, dice si no hay ninguna, falla si `bind` no es una IP del equipo y avisa si es pública. |
 | 2026-12-29 | Issue #30 (vaciado final del terminal) | `poimen inspect` muestra cómo terminó la lectura tras la salida (`drain: complete`, `held_open` o `error` y los bytes leídos después); el holder lo publica en `exited` y `status` como campo opcional. |

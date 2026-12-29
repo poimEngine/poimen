@@ -186,6 +186,48 @@ pub fn find<'a>(accounts: &'a mut [Account], selector: &str) -> Option<&'a mut A
     accounts.get_mut(pos)
 }
 
+/// The account a new run of `provider` uses. `wanted` is an alias or an id
+/// that someone asked for. Without it, the provider's default. `Ok(None)` when
+/// the user registered no account for that provider: nothing changes then.
+pub fn pick<'a>(
+    accounts: &'a [Account],
+    provider: &str,
+    wanted: Option<&str>,
+) -> Result<Option<&'a Account>, &'static str> {
+    if let Some(sel) = wanted {
+        let a = accounts
+            .iter()
+            .find(|a| a.active() && a.alias == sel)
+            .or_else(|| accounts.iter().find(|a| a.id == sel))
+            .ok_or("account_not_found")?;
+        if !a.active() {
+            return Err("account_unavailable");
+        }
+        if a.provider != provider {
+            return Err("account_provider_mismatch");
+        }
+        return Ok(Some(a));
+    }
+    let mut mine = accounts
+        .iter()
+        .filter(|a| a.active() && a.provider == provider)
+        .peekable();
+    if mine.peek().is_none() {
+        return Ok(None);
+    }
+    mine.find(|a| a.default).map(Some).ok_or("account_required")
+}
+
+/// The variable and directory that select `account` in its provider's
+/// process. `None` for the usual location, which needs nothing.
+pub fn account_env(account: &Account) -> Result<Option<(&'static str, &Path)>, &'static str> {
+    match (&account.profile, profile_env(&account.provider)) {
+        (None, _) => Ok(None),
+        (Some(p), Some(var)) => Ok(Some((var, p.as_path()))),
+        (Some(_), None) => Err("account_unisolated"),
+    }
+}
+
 /// Make `id` the only default of its provider.
 pub fn set_default(accounts: &mut [Account], id: &str) -> io::Result<()> {
     let provider = accounts
@@ -278,6 +320,44 @@ mod tests {
         find(&mut all, "home").unwrap().alias = "personal".into();
         assert_eq!(find(&mut all, "2").unwrap().alias, "personal");
         assert!(find(&mut all, "home").is_none());
+    }
+
+    #[test]
+    fn pick_follows_explicit_then_default_and_refuses_ambiguity() {
+        let mut all = vec![acct("1", "work", "/a"), acct("2", "home", "/b")];
+        assert_eq!(
+            pick(&all, "codex", None),
+            Ok(None),
+            "no accounts: nothing changes"
+        );
+        assert_eq!(pick(&all, "claude", None), Err("account_required"));
+        all[1].default = true;
+        assert_eq!(pick(&all, "claude", None).unwrap().unwrap().id, "2");
+        assert_eq!(pick(&all, "claude", Some("work")).unwrap().unwrap().id, "1");
+        assert_eq!(pick(&all, "claude", Some("1")).unwrap().unwrap().id, "1");
+        assert_eq!(
+            pick(&all, "codex", Some("work")),
+            Err("account_provider_mismatch")
+        );
+        assert_eq!(pick(&all, "claude", Some("nope")), Err("account_not_found"));
+        all[0].unlinked_ms = Some(1);
+        assert_eq!(pick(&all, "claude", Some("1")), Err("account_unavailable"));
+        let gem = Account {
+            provider: "gemini".into(),
+            ..acct("3", "g", "/g")
+        };
+        assert_eq!(account_env(&gem), Err("account_unisolated"));
+        assert_eq!(
+            account_env(&Account {
+                profile: None,
+                ..gem
+            }),
+            Ok(None)
+        );
+        assert_eq!(
+            account_env(&all[1]).unwrap().unwrap().0,
+            "CLAUDE_CONFIG_DIR"
+        );
     }
 
     #[test]

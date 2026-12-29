@@ -14,6 +14,7 @@ fn info(state: StateInfo) -> SessionInfo {
         state,
         attached_clients: 1,
         topology: None,
+        seen_at_ms: None,
         drain: None,
     }
 }
@@ -86,6 +87,10 @@ fn requests() -> Vec<(&'static str, Request)> {
         ("req-attach", r(5, RequestBody::Attach { session: sid(7) })),
         ("req-detach", r(6, RequestBody::Detach { session: sid(7) })),
         ("req-stop", r(7, RequestBody::Stop { session: sid(7) })),
+        (
+            "req-mark-seen",
+            r(8, RequestBody::MarkSeen { session: sid(7) }),
+        ),
     ]
 }
 
@@ -195,6 +200,15 @@ fn responses() -> Vec<(&'static str, Response)> {
             ),
         ),
         ("res-detached", r(6, ResponseBody::Detached)),
+        (
+            "res-seen",
+            r(
+                8,
+                ResponseBody::Seen {
+                    at_ms: 1_798_000_000_000,
+                },
+            ),
+        ),
         (
             "res-stopping",
             r(
@@ -365,6 +379,7 @@ fn topology_fields_round_trip_and_reject_bad_ids() {
                     tab: "w1:t2".parse().unwrap(),
                     pane: "w1:p3".parse().unwrap(),
                 }),
+                seen_at_ms: None,
                 drain: None,
             },
         },

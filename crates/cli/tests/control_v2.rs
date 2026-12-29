@@ -407,6 +407,7 @@ fn older_daemon_or_missing_capability_receives_no_incompatible_request() {
                         tab: "w1:t1".parse().unwrap(),
                         pane: "w1:p1".parse().unwrap(),
                     }),
+                    seen_at_ms: None,
                     drain: None,
                 };
                 write_frame(
@@ -1061,6 +1062,7 @@ fn create(thread: Uuid, title: &str) -> Operation {
         cwd: v2::git::GitPath::new(b"/work"),
         role: None,
         mode: None,
+        account: None,
     }
 }
 /// Every resource of the workspace, and where to watch from.
