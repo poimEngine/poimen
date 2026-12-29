@@ -16,7 +16,7 @@ use std::time::{Duration, Instant};
 use uuid::Uuid;
 
 impl Registry {
-    fn admission_targets(&self) -> Vec<crate::admission::Candidate> {
+    pub(super) fn admission_targets(&self) -> Vec<crate::admission::Candidate> {
         self.sessions
             .iter()
             .filter(|(_, e)| !e.session.state().is_final())

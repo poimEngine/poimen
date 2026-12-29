@@ -24,6 +24,18 @@ pub const MAX_TASK_BYTES: usize = 64 * 1024;
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
 pub enum DelegationRequest {
+    Capacity {
+        version: u8,
+        requirements: crate::capacity::Requirements,
+    },
+    CapacityLaunch {
+        launch: LaunchId,
+        workspace: String,
+        name: String,
+        task: String,
+        memory_mib: u64,
+        requirements: crate::capacity::Requirements,
+    },
     /// Prepare without starting. A distinct wire name makes one-step peers fail closed
     /// in either direction. A permit is only valid on this same authenticated stream.
     #[serde(rename = "prepare_launch")]
@@ -66,6 +78,38 @@ pub enum DelegationRequest {
 impl DelegationRequest {
     pub fn check(&self) -> Result<(), &'static str> {
         match self {
+            Self::Capacity {
+                version,
+                requirements,
+            } => {
+                if *version != crate::capacity::VERSION || !requirements.bounded() {
+                    return Err("unsupported_capacity");
+                }
+                Ok(())
+            }
+            Self::CapacityLaunch {
+                launch,
+                workspace,
+                name,
+                task,
+                memory_mib,
+                requirements,
+            } => {
+                if !requirements.bounded()
+                    || launch.fence == 0
+                    || *memory_mib == 0
+                    || *memory_mib > 16 * 1024 * 1024
+                    || workspace.len() > 64
+                    || workspace.trim().is_empty()
+                    || name.len() > 64
+                    || name.trim().is_empty()
+                    || task.len() > MAX_TASK_BYTES
+                    || task.trim().is_empty()
+                {
+                    return Err("invalid_request");
+                }
+                Ok(())
+            }
             Self::Launch {
                 fence,
                 workspace,
@@ -138,6 +182,9 @@ pub struct StartPermit {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
 pub enum DelegationReply {
+    Capacity {
+        report: crate::capacity::CapacityReport,
+    },
     Prepared {
         launch: LaunchId,
     },

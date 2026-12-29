@@ -33,6 +33,7 @@ pub(crate) mod assignments;
 pub(crate) mod attachments;
 pub(crate) mod attempts;
 pub(crate) mod autonomy;
+pub(crate) mod capacity;
 mod effects;
 pub(crate) mod evidence;
 pub(crate) mod issue_threads;
@@ -219,6 +220,7 @@ impl Store {
         conn.execute_batch(peers::SCHEMA).map_err(db_err)?;
         conn.execute_batch(clients::SCHEMA).map_err(db_err)?;
         conn.execute_batch(assignments::SCHEMA).map_err(db_err)?;
+        conn.execute_batch(capacity::SCHEMA).map_err(db_err)?;
         conn.execute_batch(autonomy::SCHEMA).map_err(db_err)?;
         conn.execute_batch(results::SCHEMA).map_err(db_err)?;
         conn.execute_batch(ledger::SCHEMA).map_err(db_err)?;

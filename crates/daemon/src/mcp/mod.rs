@@ -9,7 +9,7 @@ use std::time::Instant;
 const MAX_ACTIVE: usize = 4;
 const MAX_DEPTH: u8 = 3;
 
-struct CoordErr {
+pub(super) struct CoordErr {
     code: ErrorCode,
     message: String,
 }
@@ -513,6 +513,7 @@ fn delegate(
         &prepared.env,
         Some(&scope),
         true, // the role comes from the daemon's own configuration
+        None,
     ) {
         ResponseBody::Created { info } => Ok(
             json!({"name":name,"role":role.name,"session":info.id.to_string(),
@@ -816,12 +817,19 @@ fn launch_remote(
 }
 
 fn remote_status(shared: &Shared, pane: PaneId, assignment_uid_str: String) -> Result<Value> {
-    use crate::store::results::{AcceptRemoteResult, sha256_hex};
-    use poimen_protocol::delegation::{DelegationReply, DelegationRequest};
-
     let assignment_uid: uuid::Uuid = assignment_uid_str.parse().map_err(|_| {
         CoordErr::with_msg(ErrorCode::InvalidRequest, "invalid assignment_uid UUID")
     })?;
+    remote_status_workspace(shared, &pane.workspace().to_string(), assignment_uid)
+}
+
+pub(super) fn remote_status_workspace(
+    shared: &Shared,
+    workspace: &str,
+    assignment_uid: Uuid,
+) -> Result<Value> {
+    use crate::store::results::{AcceptRemoteResult, sha256_hex};
+    use poimen_protocol::delegation::{DelegationReply, DelegationRequest};
     let authority_a = origin_machine_id(shared);
     let rec = {
         let store = lock(&shared.store);
@@ -834,7 +842,7 @@ fn remote_status(shared: &Shared, pane: PaneId, assignment_uid_str: String) -> R
         let doc = store
             .resource(assignment_uid)
             .map_err(|e| CoordErr::with_msg(ErrorCode::Internal, format!("read failed: {e:?}")))?;
-        if doc.workspace != pane.workspace().to_string() {
+        if doc.workspace != workspace {
             return Err(ErrorCode::PermissionDenied.into());
         }
         rec
@@ -989,6 +997,15 @@ fn remote_cancel(
     assignment_uid_str: String,
     reason: Option<String>,
 ) -> Result<Value> {
+    assignment_cancel(shared, pane.workspace(), assignment_uid_str, reason)
+}
+
+pub(super) fn assignment_cancel(
+    shared: &Shared,
+    workspace: WorkspaceId,
+    assignment_uid_str: String,
+    reason: Option<String>,
+) -> Result<Value> {
     use crate::store::assignments::{AckAssignmentStop, AssignmentPhase, CancelAssignment};
     use poimen_protocol::delegation::{DelegationReply, DelegationRequest};
 
@@ -1009,7 +1026,7 @@ fn remote_cancel(
         let doc = store
             .resource(assignment_uid)
             .map_err(|e| CoordErr::with_msg(ErrorCode::Internal, format!("read failed: {e:?}")))?;
-        if doc.workspace != pane.workspace().to_string() {
+        if doc.workspace != workspace.to_string() {
             return Err(ErrorCode::PermissionDenied.into());
         }
         (rec, doc.resource_version)
