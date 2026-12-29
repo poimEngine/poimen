@@ -86,7 +86,7 @@ impl Instance {
         command
             .args(["--exact", "daemon_process"])
             .env_clear()
-            .env("PATH", "/usr/bin:/bin")
+            .env("PATH", std::env::var_os("PATH").unwrap())
             .env("HOME", root)
             .env("CHANNEL_ROOT", root)
             .stdin(Stdio::null())
@@ -109,7 +109,7 @@ impl Instance {
     fn run(&self, args: &[&str]) -> Output {
         Command::new(BIN)
             .env_clear()
-            .env("PATH", "/usr/bin:/bin")
+            .env("PATH", std::env::var_os("PATH").unwrap())
             .env("HOME", &self.root)
             .arg("--runtime-dir")
             .arg(self.root.join("run"))
@@ -127,7 +127,7 @@ impl Instance {
 }
 impl Drop for Instance {
     fn drop(&mut self) {
-        for id in ["s1", "s2"] {
+        for id in ["s1", "s2", "s3", "s4"] {
             let _ = self.run(&["stop", id]);
         }
         let _ = self.daemon.kill();
@@ -180,6 +180,67 @@ fn an_agent_that_ended_while_the_daemon_was_down_blocks_nothing() {
     let holder = read_meta(&i.dir()).unwrap().holder_pid;
     channel.confirm(2).unwrap();
     until("the holder stayed", || !alive(holder));
+}
+
+#[test]
+fn concurrent_short_agents_leave_frames_but_do_not_block_restarts() {
+    let mut instance = Instance::start("short", false);
+    let run = instance.root.join("run");
+    let ids = [1, 2, 3, 4].map(SessionId::new);
+    // Both children exit together, leaving their holders alive for delivery.
+    for _ in 0..2 {
+        instance.agent("read -r message; echo \"$message\"");
+    }
+    thread::scope(|scope| {
+        for id in &ids[..2] {
+            let dir = session_dir(&run, *id);
+            scope.spawn(move || {
+                let mut channel = AgentChannel::open(&dir, *id).unwrap();
+                assert!(channel.send(1, id.to_string().as_bytes()).unwrap());
+            });
+        }
+    });
+    let ended = |id| {
+        query_status(&session_dir(&run, id), id)
+            .unwrap()
+            .exit
+            .is_some()
+    };
+    until("first pair did not exit", || ended(ids[0]) && ended(ids[1]));
+    // No List or Inspect calls to refresh the registry before these launches.
+    thread::scope(|scope| {
+        scope.spawn(|| instance.agent("echo next"));
+        scope.spawn(|| instance.agent("echo next"));
+    });
+    until("second pair did not exit", || {
+        ended(ids[2]) && ended(ids[3])
+    });
+    let holders = ids.map(|id| read_meta(&session_dir(&run, id)).unwrap().holder_pid);
+    instance.crash(false);
+    for (index, id) in ids.into_iter().enumerate() {
+        let dir = session_dir(&run, id);
+        assert_eq!(read_meta(&dir).unwrap().holder_pid, holders[index]);
+        let mut channel = AgentChannel::open(&dir, id).unwrap();
+        assert_eq!(channel.first_unconfirmed(), 1);
+        let expected = if index < 2 {
+            id.to_string()
+        } else {
+            "next".to_owned()
+        };
+        assert_eq!(
+            channel.read(1, WAIT).unwrap(),
+            Received::Frame {
+                kind: FrameKind::Complete,
+                size: expected.len() as u64,
+                data: expected.into_bytes(),
+            }
+        );
+        assert_eq!(channel.read(2, WAIT).unwrap(), Received::Ended);
+        channel.confirm(1).unwrap();
+    }
+    until("holders stayed after acknowledgement", || {
+        holders.iter().all(|&pid| !alive(pid))
+    });
 }
 
 #[test]
