@@ -1,0 +1,290 @@
+//! Provider accounts (#473). The user file `<root>/poimen/accounts.toml` keeps
+//! references only: a stable id, an alias and the path of a provider profile.
+//! Tokens and credential contents never pass through Poimen. Project files
+//! cannot define accounts: this file is read from the user scope only.
+use serde::{Deserialize, Serialize};
+use std::fs;
+use std::io::{self, ErrorKind};
+use std::os::unix::fs::MetadataExt;
+use std::path::{Path, PathBuf};
+
+const MAX_BYTES: u64 = 65536;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Access {
+    Subscription,
+    ApiKey,
+    Unknown,
+}
+
+impl Access {
+    pub fn parse(s: &str) -> Option<Self> {
+        match s {
+            "subscription" => Some(Self::Subscription),
+            "api_key" => Some(Self::ApiKey),
+            "unknown" => Some(Self::Unknown),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Account {
+    /// Stable identity. Renaming changes `alias`, never this.
+    pub id: String,
+    pub provider: String,
+    pub alias: String,
+    pub access: Access,
+    /// Absolute path of the provider's own profile directory. `None` is the
+    /// provider's usual location, used without any override.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub profile: Option<PathBuf>,
+    #[serde(default)]
+    pub default: bool,
+    /// Set when unlinked. The record stays so history keeps its identity.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unlinked_ms: Option<u64>,
+}
+
+impl Account {
+    pub fn active(&self) -> bool {
+        self.unlinked_ms.is_none()
+    }
+}
+
+#[derive(Debug, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct File {
+    schema_version: u32,
+    #[serde(default, rename = "account")]
+    accounts: Vec<Account>,
+}
+
+/// The environment variable that points a provider CLI at another profile.
+/// `None` means Poimen cannot isolate that provider's accounts yet.
+pub fn profile_env(provider: &str) -> Option<&'static str> {
+    match provider {
+        "claude" => Some("CLAUDE_CONFIG_DIR"),
+        "codex" => Some("CODEX_HOME"),
+        _ => None,
+    }
+}
+
+pub fn accounts_file(root: &Path) -> PathBuf {
+    root.join("poimen").join("accounts.toml")
+}
+
+fn invalid(msg: impl Into<String>) -> io::Error {
+    io::Error::new(ErrorKind::InvalidInput, msg.into())
+}
+
+/// A missing file means no registered accounts: today's behaviour.
+pub fn load_accounts(path: &Path) -> io::Result<Vec<Account>> {
+    let text = match crate::load::read_limited(path, MAX_BYTES, Some(crate::load::euid())) {
+        Ok(t) => t,
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => return Err(e),
+    };
+    let file: File =
+        toml::from_str(&text).map_err(|e| io::Error::new(ErrorKind::InvalidData, e.to_string()))?;
+    if file.schema_version != 1 {
+        return Err(io::Error::new(
+            ErrorKind::InvalidData,
+            "unsupported accounts schema_version",
+        ));
+    }
+    validate(&file.accounts).map_err(|e| io::Error::new(ErrorKind::InvalidData, e.to_string()))?;
+    Ok(file.accounts)
+}
+
+pub fn save_accounts(path: &Path, accounts: &[Account]) -> io::Result<()> {
+    validate(accounts)?;
+    let file = File {
+        schema_version: 1,
+        accounts: accounts.to_vec(),
+    };
+    let text = toml::to_string_pretty(&file).map_err(io::Error::other)?;
+    crate::load::write_private(path, text.as_bytes(), true)
+}
+
+/// Unique ids, unique aliases and profiles among active accounts, and at most
+/// one default per provider.
+pub fn validate(accounts: &[Account]) -> io::Result<()> {
+    let mut ids = std::collections::BTreeSet::new();
+    let mut aliases = std::collections::BTreeSet::new();
+    let mut profiles = std::collections::BTreeSet::new();
+    let mut defaults = std::collections::BTreeSet::new();
+    for a in accounts {
+        crate::validate_slug(&a.alias).map_err(invalid)?;
+        crate::validate_slug(&a.provider).map_err(invalid)?;
+        if a.id.is_empty() || !ids.insert(a.id.as_str()) {
+            return Err(invalid(format!("duplicate account id {:?}", a.id)));
+        }
+        if a.profile.as_ref().is_some_and(|p| !p.is_absolute()) {
+            return Err(invalid("the profile must be an absolute path"));
+        }
+        if !a.active() {
+            if a.default {
+                return Err(invalid("an unlinked account cannot be the default"));
+            }
+            continue;
+        }
+        if !aliases.insert(a.alias.as_str()) {
+            return Err(invalid(format!(
+                "the alias {:?} is already in use",
+                a.alias
+            )));
+        }
+        // The usual location counts once per provider.
+        let key = (
+            a.profile.is_none().then_some(a.provider.as_str()),
+            a.profile.as_deref(),
+        );
+        if !profiles.insert(key) {
+            return Err(invalid(match &a.profile {
+                Some(p) => format!("another account already uses the profile {}", p.display()),
+                None => format!(
+                    "another {} account already uses the usual profile",
+                    a.provider
+                ),
+            }));
+        }
+        if a.default && !defaults.insert(a.provider.as_str()) {
+            return Err(invalid(format!("two default accounts for {}", a.provider)));
+        }
+    }
+    Ok(())
+}
+
+/// Resolve a profile directory: it must exist, belong to the user and be closed
+/// to group and others, so nobody else can plant a login there.
+pub fn check_profile(path: &Path) -> io::Result<PathBuf> {
+    if !path.is_absolute() {
+        return Err(invalid("the profile must be an absolute path"));
+    }
+    let real = fs::canonicalize(path)?;
+    let meta = fs::metadata(&real)?;
+    if !meta.is_dir() {
+        return Err(invalid("the profile must be a directory"));
+    }
+    if meta.uid() != crate::load::euid() || meta.mode() & 0o022 != 0 {
+        return Err(invalid(
+            "the profile must belong to you and not be writable by group or others",
+        ));
+    }
+    Ok(real)
+}
+
+/// An active account by alias, or any account by id.
+pub fn find<'a>(accounts: &'a mut [Account], selector: &str) -> Option<&'a mut Account> {
+    let pos = accounts
+        .iter()
+        .position(|a| a.active() && a.alias == selector)
+        .or_else(|| accounts.iter().position(|a| a.id == selector))?;
+    accounts.get_mut(pos)
+}
+
+/// Make `id` the only default of its provider.
+pub fn set_default(accounts: &mut [Account], id: &str) -> io::Result<()> {
+    let provider = accounts
+        .iter()
+        .find(|a| a.id == id && a.active())
+        .map(|a| a.provider.clone())
+        .ok_or_else(|| invalid("only an active account can be the default"))?;
+    for a in accounts.iter_mut().filter(|a| a.provider == provider) {
+        a.default = a.id == id;
+    }
+    Ok(())
+}
+
+/// Seconds since the epoch for `YYYY-MM-DDTHH:MM:SS…Z`, as provider CLIs report.
+pub fn parse_utc(s: &str) -> Option<i64> {
+    let b = s.as_bytes();
+    if b.len() < 20 || !s.ends_with('Z') || b[4] != b'-' || b[10] != b'T' {
+        return None;
+    }
+    let n = |r: std::ops::Range<usize>| s.get(r)?.parse::<i64>().ok();
+    let (y, m, d) = (n(0..4)?, n(5..7)?, n(8..10)?);
+    let (hh, mm, ss) = (n(11..13)?, n(14..16)?, n(17..19)?);
+    if !(1..=12).contains(&m) || !(1..=31).contains(&d) || hh > 23 || mm > 59 || ss > 60 {
+        return None;
+    }
+    // Howard Hinnant's days-from-civil.
+    let y = if m <= 2 { y - 1 } else { y };
+    let era = y.div_euclid(400);
+    let yoe = y - era * 400;
+    let doy = (153 * ((m + 9) % 12) + 2) / 5 + d - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days = era * 146097 + doe - 719468;
+    Some(days * 86400 + hh * 3600 + mm * 60 + ss)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn acct(id: &str, alias: &str, profile: &str) -> Account {
+        Account {
+            id: id.into(),
+            provider: "claude".into(),
+            alias: alias.into(),
+            access: Access::Subscription,
+            profile: Some(profile.into()),
+            default: false,
+            unlinked_ms: None,
+        }
+    }
+
+    #[test]
+    fn aliases_profiles_and_defaults_must_not_collide() {
+        assert!(validate(&[acct("1", "work", "/a"), acct("2", "home", "/b")]).is_ok());
+        assert!(validate(&[acct("1", "work", "/a"), acct("2", "work", "/b")]).is_err());
+        assert!(validate(&[acct("1", "work", "/a"), acct("2", "home", "/a")]).is_err());
+        assert!(validate(&[acct("1", "work", "/a"), acct("1", "home", "/b")]).is_err());
+        assert!(validate(&[acct("1", "w", "relative")]).is_err());
+        // One account per provider may use the usual location.
+        let usual = |id: &str, alias: &str, provider: &str| Account {
+            profile: None,
+            provider: provider.into(),
+            ..acct(id, alias, "/x")
+        };
+        assert!(validate(&[usual("1", "a", "claude"), usual("2", "b", "codex")]).is_ok());
+        assert!(validate(&[usual("1", "a", "claude"), usual("2", "b", "claude")]).is_err());
+        let mut two = [acct("1", "work", "/a"), acct("2", "home", "/b")];
+        two[0].default = true;
+        two[1].default = true;
+        assert!(validate(&two).is_err());
+        // An unlinked account frees its alias and profile.
+        two[0].unlinked_ms = Some(1);
+        two[0].default = false;
+        two[1].alias = "work".into();
+        two[1].profile = Some("/a".into());
+        assert!(validate(&two).is_ok());
+    }
+
+    #[test]
+    fn default_is_unique_per_provider_and_rename_keeps_id() {
+        let mut all = vec![acct("1", "work", "/a"), acct("2", "home", "/b")];
+        all.push(Account {
+            provider: "codex".into(),
+            default: true,
+            ..acct("3", "cx", "/c")
+        });
+        set_default(&mut all, "1").unwrap();
+        set_default(&mut all, "2").unwrap();
+        assert!(!all[0].default && all[1].default && all[2].default);
+        find(&mut all, "home").unwrap().alias = "personal".into();
+        assert_eq!(find(&mut all, "2").unwrap().alias, "personal");
+        assert!(find(&mut all, "home").is_none());
+    }
+
+    #[test]
+    fn utc_timestamps_parse_and_reject_garbage() {
+        assert_eq!(parse_utc("1970-01-01T00:00:00.000Z"), Some(0));
+        assert_eq!(parse_utc("2026-12-29T00:00:00Z"), Some(1_798_502_400));
+        assert_eq!(parse_utc("2026-13-01T00:00:00Z"), None);
+        assert_eq!(parse_utc("yesterday"), None);
+    }
+}
