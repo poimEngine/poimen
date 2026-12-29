@@ -385,6 +385,7 @@ pub(super) fn reserve(
                 holder: None,
                 attempt: Some(uid),
                 topology: Some(session_topo),
+                drain: None,
             },
         );
         (id, dir, ctx)

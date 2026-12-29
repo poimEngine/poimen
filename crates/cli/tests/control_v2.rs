@@ -407,6 +407,7 @@ fn older_daemon_or_missing_capability_receives_no_incompatible_request() {
                         tab: "w1:t1".parse().unwrap(),
                         pane: "w1:p1".parse().unwrap(),
                     }),
+                    drain: None,
                 };
                 write_frame(
                     &mut stream,

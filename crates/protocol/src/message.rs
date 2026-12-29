@@ -1059,6 +1059,9 @@ pub struct SessionInfo {
     pub attached_clients: u32,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub topology: Option<SessionTopology>,
+    /// How the holder finished reading the terminal after the exit, when the daemon saw it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub drain: Option<crate::holder::DrainInfo>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

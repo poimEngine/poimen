@@ -657,7 +657,7 @@ poimen stop s1
 
 1. Ejecuta `poimen start --request-id revision-42 -- /bin/sh` con el daemon activo. Conserva el ID que devuelve, por ejemplo `s1`.
 2. En `poimen tui` pulsa `Ctrl-\` para navegar. `T` abre Tasks. Comprueba el PID y la RAM, selecciona una fila y pulsa Enter para escribir en esa terminal. `Ctrl-b d` desconecta el cliente.
-3. Desde otra terminal, `poimen inspect s1` consulta el estado y `poimen attach s1` recupera la pantalla. `Ctrl-]` sale de la conexión CLI.
+3. Desde otra terminal, `poimen inspect s1` consulta el estado y `poimen attach s1` recupera la pantalla. `Ctrl-]` sale de la conexión CLI. Cuando una sesión termina sola, `poimen inspect` muestra `drain: complete`, `held_open` o `error` con los bytes leídos tras la salida: `complete` significa que llegó toda la salida; `held_open`, que el terminal siguió abierto tras 500 ms y puede faltar salida posterior. El dato vive en memoria del daemon y no sobrevive a un reinicio del daemon.
 4. Guarda los cambios antes de pulsar `x` en Tasks o ejecutar `poimen stop s1`. Si aparece `stop unconfirmed`, vuelve a consultar el estado antes de dar por terminado el proceso.
 
 ### Resolver un cierre incompleto
@@ -1372,3 +1372,4 @@ La salida estándar contiene un informe JSON. `queue_ms` mide la espera, `worker
 | 2026-12-29 | Issue #333 (P59 · clientes en la TUI) | Pestaña `Clients` en la vista de equipos: lista los clientes de cada espacio y revoca con `x` y confirmación. Ver [Emparejar y revocar un cliente externo](#emparejar-y-revocar-un-cliente-externo-p59-experimental). |
 | 2026-12-29 | Issue #70 (estado de los agentes) | Nuevo estado `unknown` (`?`) sin evidencia en lugar de suponer `idle`, también para terminales de otras pestañas; una aprobación en pantalla nunca da `done`; un agente suspendido con Ctrl+Z conserva su marca aunque la shell ejecute otras herramientas. |
 | 2026-12-29 | Issue #80 (red privada en `mesh doctor`) | `poimen mesh doctor` lista las interfaces privadas para `[mesh] bind`, dice si no hay ninguna, falla si `bind` no es una IP del equipo y avisa si es pública. |
+| 2026-12-29 | Issue #30 (vaciado final del terminal) | `poimen inspect` muestra cómo terminó la lectura tras la salida (`drain: complete`, `held_open` o `error` y los bytes leídos después); el holder lo publica en `exited` y `status` como campo opcional. |

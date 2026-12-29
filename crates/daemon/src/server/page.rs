@@ -167,6 +167,7 @@ mod tests {
                 holder: None,
                 attempt: None,
                 topology: None,
+                drain: None,
             },
         )
     }

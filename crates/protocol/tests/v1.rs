@@ -14,6 +14,7 @@ fn info(state: StateInfo) -> SessionInfo {
         state,
         attached_clients: 1,
         topology: None,
+        drain: None,
     }
 }
 
@@ -364,6 +365,7 @@ fn topology_fields_round_trip_and_reject_bad_ids() {
                     tab: "w1:t2".parse().unwrap(),
                     pane: "w1:p3".parse().unwrap(),
                 }),
+                drain: None,
             },
         },
     };

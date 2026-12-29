@@ -106,6 +106,7 @@ pub(crate) fn reconcile_sessions(
         let mut session = Session::new(id, Owner(owner_uid));
         let mut child_pid = None;
         let mut child_birth = None;
+        let mut drain = None;
         if is_owned_regular_or_socket(&path, owner_uid)
             && is_owned_regular_or_socket(&path.join("meta.json"), owner_uid)
             && is_owned_regular_or_socket(&path.join("holder.sock"), owner_uid)
@@ -123,6 +124,7 @@ pub(crate) fn reconcile_sessions(
                 let _ = session.apply(Event::TerminateRequested);
             } else if let Some(exit) = status.exit {
                 let _ = session.apply(Event::ProcessExited(to_domain_exit(exit)));
+                drain = status.drain;
                 store.release(attempt.uid, None)?;
             }
             report.adopted.push(id);
@@ -147,6 +149,7 @@ pub(crate) fn reconcile_sessions(
                 child_birth,
                 holder: Some(holder),
                 topology: Some(t),
+                drain,
             },
         );
     }
@@ -244,6 +247,7 @@ pub(crate) fn reconcile_sessions(
                         birth: poimen_local::process_birth(hmeta.holder_pid)?,
                     }),
                     topology: session_topo,
+                    drain: status.exit.and(status.drain),
                 },
             );
             report.adopted.push(id);
