@@ -749,6 +749,7 @@ fn run_role_skill_mut(args: &[String], add: bool) -> Result<(), CliError> {
         "role": role_name,
         "skills": skills,
         "path": target_toml.display().to_string(),
+        "takes_effect": TAKES_EFFECT,
     }));
     Ok(())
 }
@@ -895,6 +896,10 @@ pub fn run_catalog(args: &[String], legacy: bool) -> Result<(), CliError> {
     print_json(&value);
     Ok(())
 }
+
+/// Each agent gets a private copy of its skills when it starts, so a change
+/// never reaches an agent that is already running (#550).
+const TAKES_EFFECT: &str = "next_start";
 
 pub fn run_skill(args: &[String]) -> Result<(), CliError> {
     let Some(sub) = args.first().map(String::as_str) else {
@@ -1076,6 +1081,7 @@ fn run_skill_create(args: &[String]) -> Result<(), CliError> {
         "scope": if project_scope { "project" } else { "user" },
         "global": make_global,
         "attached_role": attached_to,
+        "takes_effect": TAKES_EFFECT,
     }));
     Ok(())
 }
@@ -1160,6 +1166,7 @@ fn run_skill_toggle_list(args: &[String], field: &str) -> Result<(), CliError> {
         "field": field,
         "items": list,
         "path": cfg_path.display().to_string(),
+        "takes_effect": TAKES_EFFECT,
     }));
     Ok(())
 }
@@ -1182,6 +1189,7 @@ fn run_skill_reset(args: &[String]) -> Result<(), CliError> {
         "skill": skill,
         "removed_override": removed,
         "scope": if project_scope { "project" } else { "user" },
+        "takes_effect": TAKES_EFFECT,
     }));
     Ok(())
 }
