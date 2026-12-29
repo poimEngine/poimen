@@ -543,7 +543,7 @@ mod network {
 
     #[test]
     fn a_new_machine_pairs_by_comparing_a_code_without_knowing_any_id() {
-        use std::io::{BufRead, BufReader};
+        use std::io::{BufRead, BufReader, Write};
         let (a, b) = (sandbox("pair-a"), sandbox("pair-b"));
         enable_mesh(&a);
         enable_mesh(&b);
@@ -557,7 +557,9 @@ mod network {
         };
         assert!(line.starts_with("poimen-invite-1:"));
 
-        // B uses the line; it prints the code it will compare and then waits for approval.
+        // Send the invitation over a private pipe, never in the process arguments.
+        let b_id = out(&run(&b, &["id"])).trim().to_string();
+        assert_eq!(b_id.len(), 64);
         let runtime = b.join("run");
         let mut joiner = cmd(&b)
             .args([
@@ -565,14 +567,16 @@ mod network {
                 &runtime.display().to_string(),
                 "mesh",
                 "join",
-                &line,
+                "-",
                 "--wait",
                 "60",
             ])
+            .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .spawn()
             .unwrap();
+        writeln!(joiner.stdin.take().unwrap(), "{line}").unwrap();
         let mut lines = BufReader::new(joiner.stdout.take().unwrap()).lines();
         let first = lines.next().unwrap().unwrap();
         let code = first
@@ -581,12 +585,30 @@ mod network {
             .unwrap_or_else(|| panic!("no code in {first:?}"))
             .to_string();
 
-        // A lists the request with the same code, and approves it by that code.
+        // A sees the exact selector and the effective scope before any membership change.
+        let selector = format!("{b_id}@{code}");
         let deadline = Instant::now() + Duration::from_secs(20);
         loop {
             let shown = out(&run(&a, &["pending"]));
             if shown.contains(&code) {
-                assert!(shown.contains("approve <code>"), "{shown}");
+                assert!(!shown.contains("poimen-invite-") && !shown.contains(&line));
+                assert!(shown.lines().all(|row| row.len() <= 80));
+                for detail in [
+                    selector.as_str(),
+                    "approve ID@CODE",
+                    "deny ID@CODE",
+                    "Membership",
+                    "No new grants",
+                    "grants ID",
+                    "grant (reads)",
+                    "terminals",
+                    "ssh (SSH)",
+                    "quota (execution)",
+                    "revoke ID",
+                    "remove ID",
+                ] {
+                    assert!(shown.contains(detail), "missing {detail}");
+                }
                 break;
             }
             assert!(
@@ -601,7 +623,12 @@ mod network {
         );
         // A person takes longer than the 10 s an ordinary request is given.
         thread::sleep(Duration::from_secs(11));
-        let approved = run(&a, &["approve", &code]);
+        assert!(
+            !run(&a, &["approve", &format!("{b_id}@wrong")])
+                .status
+                .success()
+        );
+        let approved = run(&a, &["approve", &selector]);
         assert!(approved.status.success(), "{}", err(&approved));
         let status = joiner.wait().unwrap();
         let rest: String = lines.map(|l| l.unwrap()).collect::<Vec<_>>().join("\n");
@@ -611,6 +638,8 @@ mod network {
             "{rest}"
         );
         assert!(out(&run(&a, &["pending"])).contains("no requests waiting"));
+        assert!(out(&run(&a, &["grants", &b_id])).contains("no peer grants"));
+        assert!(!run(&a, &["approve", &selector]).status.success());
         let _ = fs::remove_dir_all(&a);
         let _ = fs::remove_dir_all(&b);
     }
@@ -907,6 +936,9 @@ mod network {
         let line = out(&invite).trim().to_string();
         assert!(line.starts_with("poimen-invite-1:"));
         assert!(err(&invite).contains("works once"));
+        assert!(err(&invite).contains("without further approval"));
+        assert!(err(&invite).contains("No new grants"));
+        assert!(!err(&invite).contains("poimen-invite-"));
 
         let joined = run(&b, &["join", &line, "--wait", "20"]);
         assert!(joined.status.success(), "{}", err(&joined));
