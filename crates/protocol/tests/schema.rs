@@ -577,6 +577,7 @@ fn examples() -> Vec<(Operation, Reply)> {
                 cwd: git::GitPath::new(b"/work/project"),
                 role: Some("reviewer".into()),
                 mode: Some(threads::PermissionMode::Ask),
+                account: Some("work".into()),
             },
             Reply::Thread {
                 thread: thread("Fix the parser", 0),
@@ -997,6 +998,11 @@ fn thread(title: &str, last: u64) -> threads::ThreadInfo {
         mode: Some(threads::PermissionMode::Ask),
         forked_from: None,
         limit: None,
+        account: Some(threads::ThreadAccount {
+            id: "0190f0c2-0000-7000-8000-000000000001".into(),
+            provider: "claude".into(),
+            alias: Some("work".into()),
+        }),
     }
 }
 
@@ -1015,6 +1021,7 @@ fn access(mode: threads::PermissionMode) -> Reply {
             native: Some(if mode == Deny { "plan" } else { "default" }.into()),
             problem: None,
             current: Some("default".into()),
+            account: None,
             applies: "next_turn".into(),
         }),
     }

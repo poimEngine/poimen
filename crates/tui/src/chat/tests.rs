@@ -58,6 +58,7 @@ fn info(thread: Uuid) -> ThreadInfo {
         mode: None,
         forked_from: None,
         limit: None,
+        account: None,
     }
 }
 fn press(chat: &mut Chat, keys: &str) {
@@ -614,6 +615,7 @@ fn access(thread: Uuid, available: &[PermissionMode]) -> ThreadAccess {
         native: Some("default".into()),
         problem: None,
         current: None,
+        account: None,
         applies: "next_turn".into(),
     }
 }
@@ -1226,4 +1228,25 @@ fn remote_context_notice_shows_provenance_and_access_decision() {
     for line in note.lines() {
         assert!(view.contains(line), "{view}");
     }
+}
+
+#[test]
+fn the_header_names_the_account_next_to_the_vendor() {
+    let (mut chat, _orders) = chat();
+    let thread = Uuid::now_v7();
+    let with = |alias: Option<&str>| ThreadInfo {
+        vendor: Some("claude".into()),
+        account: Some(poimen_protocol::v2::threads::ThreadAccount {
+            id: "id-a".into(),
+            provider: "claude".into(),
+            alias: alias.map(str::to_owned),
+        }),
+        ..info(thread)
+    };
+    chat.apply(Update::Threads(vec![with(Some("work"))]));
+    press(&mut chat, "\r");
+    now_is(&mut chat, with(Some("work")));
+    assert!(screen(&mut chat).contains("claude@work"));
+    now_is(&mut chat, with(None));
+    assert!(screen(&mut chat).contains("claude@unlinked"));
 }

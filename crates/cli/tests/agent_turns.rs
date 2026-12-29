@@ -20,6 +20,8 @@ mod restore;
 mod support;
 use support::{MiniVtScreen, wait_screen_contains};
 
+#[path = "agent_turns/accounts.rs"]
+mod accounts;
 #[path = "agent_turns/handoff.rs"]
 mod handoff;
 
@@ -339,6 +341,7 @@ impl Daemon {
             cwd: GitPath::new(self.root.as_os_str().as_encoded_bytes()),
             role: role.map(str::to_owned),
             mode,
+            account: None,
         })?;
         Ok(request_id)
     }
@@ -2303,6 +2306,7 @@ fn each_turn_has_a_checkpoint_at_its_start_and_its_end_and_a_diff() {
         cwd: GitPath::new(repo.as_os_str().as_encoded_bytes()),
         role: None,
         mode: None,
+        account: None,
     });
     let thread = request_id;
     assert_eq!(d.send(thread, "writes", "hello"), "working");

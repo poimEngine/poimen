@@ -1061,6 +1061,7 @@ fn create(thread: Uuid, title: &str) -> Operation {
         cwd: v2::git::GitPath::new(b"/work"),
         role: None,
         mode: None,
+        account: None,
     }
 }
 /// Every resource of the workspace, and where to watch from.

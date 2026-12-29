@@ -2511,6 +2511,17 @@
     "ThreadAccess": {
       "description": "What the agent of a thread may do from its next turn on.",
       "properties": {
+        "account": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ThreadAccount"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "The account the next agent would run with (#474)."
+        },
         "applies": {
           "description": "When a change applies. It is always `next_turn`.",
           "type": "string"
@@ -2596,6 +2607,30 @@
         "limited_by",
         "available",
         "applies"
+      ],
+      "type": "object"
+    },
+    "ThreadAccount": {
+      "description": "A registered account, by reference only: never a credential (#474).",
+      "properties": {
+        "alias": {
+          "description": "Absent once the account is unlinked.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "id": {
+          "description": "Stable, it survives a rename.",
+          "type": "string"
+        },
+        "provider": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "id",
+        "provider"
       ],
       "type": "object"
     },
@@ -2829,6 +2864,17 @@
     },
     "ThreadInfo": {
       "properties": {
+        "account": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ThreadAccount"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "The account its agent runs with (#474). Absent when none is registered."
+        },
         "agent": {
           "default": false,
           "description": "An agent process is open. The thread cannot be deleted until it closes.",

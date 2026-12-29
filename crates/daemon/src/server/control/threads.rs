@@ -114,6 +114,23 @@ fn info(shared: &Shared, record: ThreadRecord) -> ThreadInfo {
             turn: o.turn,
         }),
         limit: record.limit,
+        account: record
+            .account
+            .map(|(provider, id)| account_ref(provider, id)),
+    }
+}
+
+/// An account by reference, with its alias while it stays linked.
+fn account_ref(provider: String, id: String) -> threads::ThreadAccount {
+    let alias = conversation::accounts().ok().and_then(|all| {
+        all.into_iter()
+            .find(|a| a.id == id && a.active())
+            .map(|a| a.alias)
+    });
+    threads::ThreadAccount {
+        id,
+        provider,
+        alias,
     }
 }
 
@@ -140,6 +157,7 @@ impl Session<'_> {
         cwd: &git::GitPath,
         role: Option<&str>,
         mode: Option<PermissionMode>,
+        account: Option<&str>,
     ) -> Outcome<Reply> {
         self.operator(workspace)?;
         let id = workspace.parse().map_err(|_| "invalid_request")?;
@@ -153,10 +171,35 @@ impl Session<'_> {
                 return Err("mode_above_ceiling");
             }
         }
+        // Chosen explicitly: only the user file says which accounts exist.
+        let account = match account {
+            Some(sel) => {
+                let all = conversation::accounts()?;
+                let a = all
+                    .iter()
+                    .find(|a| a.active() && a.alias == sel)
+                    .or_else(|| all.iter().find(|a| a.id == sel))
+                    .ok_or("account_not_found")?;
+                if !a.active() {
+                    return Err("account_unavailable");
+                }
+                Some((a.provider.clone(), a.id.clone()))
+            }
+            None => None,
+        };
         let mut store = self.threads()?;
         check(deadline)?;
         let thread = store
-            .create_thread(&self.machine, id, request, title, cwd.as_ref(), role, mode)
+            .create_thread_with_account(
+                &self.machine,
+                id,
+                request,
+                title,
+                cwd.as_ref(),
+                role,
+                mode,
+                account.as_ref().map(|(p, a)| (p.as_str(), a.as_str())),
+            )
             .map_err(|e| e.code())?;
         drop(store);
         self.shared.control.signal();
@@ -409,9 +452,18 @@ impl Session<'_> {
             conversation::installed(&record, vendor)?;
             Ok((level, native.to_owned()))
         });
-        let (next, problem) = match next.transpose() {
+        let (next, mut problem) = match next.transpose() {
             Ok(next) => (next, None),
             Err(code) => (None, Some(code)),
+        };
+        // Shown before the first message, so nobody sends with a surprise account.
+        let account = match name.map(|n| conversation::thread_account(&record, n)) {
+            Some(Ok(a)) => a.map(|a| account_ref(a.provider, a.id)),
+            Some(Err(code)) => {
+                problem = problem.or(Some(code));
+                None
+            }
+            None => None,
         };
         let modes = vendor.and_then(Outcome::ok).map(|v| &v.acp_modes);
         let named = |wanted| {
@@ -436,6 +488,7 @@ impl Session<'_> {
                 native: next.map(|(_, native)| native),
                 problem: problem.map(str::to_owned),
                 current: conversation::mode(self.shared, thread),
+                account,
                 applies: "next_turn".into(),
             }),
         })

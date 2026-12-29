@@ -342,8 +342,16 @@ fn header(chat: &Chat) -> String {
     };
     let vendor = info.vendor.as_ref().or(talk.vendor.as_ref());
     out += &format!(" | {}", state(info));
+    // The account goes with the vendor, also before the first message (#474).
+    let account = info
+        .account
+        .as_ref()
+        .or(talk.access.as_ref().and_then(|a| a.account.as_ref()));
     if let Some(vendor) = vendor {
         out += &format!(" | {}", line(vendor));
+        if let Some(a) = account {
+            out += &format!("@{}", line(a.alias.as_deref().unwrap_or("unlinked")));
+        }
     }
     let allowed = talk.access.as_ref().map(allowed).unwrap_or_default();
     if !allowed.is_empty() {
