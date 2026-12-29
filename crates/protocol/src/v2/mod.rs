@@ -24,6 +24,7 @@ pub use uuid::Uuid;
 
 pub const VERSIONS: &[u32] = &[2, 1];
 pub const CAPABILITIES: &[&str] = &[
+    "client_manage",
     "list_resources",
     "get_resource",
     "watch",
@@ -122,6 +123,11 @@ pub struct Request {
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(tag = "method", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Operation {
+    /// Only the local operator can issue, inspect or withdraw client grants.
+    ClientManage {
+        workspace: String,
+        command: crate::clients::Manage,
+    },
     ListResources {
         selector: Selector,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -660,6 +666,7 @@ impl Operation {
             Self::ThreadSteer { .. } => "thread_steer",
             Self::ThreadRequests { .. } => "thread_requests",
             Self::ThreadAnswer { .. } => "thread_answer",
+            Self::ClientManage { .. } => "client_manage",
             Self::ThreadHandoff { .. } => "thread_handoff",
             Self::ThreadUsage { .. } => "thread_usage",
             Self::ThreadFork { .. } => "thread_fork",
@@ -684,6 +691,11 @@ pub struct Response {
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum Reply {
+    Clients {
+        workspace: String,
+        host: Option<String>,
+        entries: Vec<crate::clients::Grant>,
+    },
     Resources {
         page: Page,
     },

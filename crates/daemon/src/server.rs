@@ -5,6 +5,7 @@ mod capacity;
 mod mcp;
 use crate::store::coordination::Scope;
 use poimen_protocol::coordination::{COORDINATION, EVIDENCE};
+mod clients;
 mod control;
 mod conversation;
 mod delegation;
@@ -129,6 +130,7 @@ struct Shared {
     /// Checkpoints being read; cleaning skips them (P64).
     checkpoints_in_use: Mutex<std::collections::BTreeSet<String>>,
     /// The network helper, when the link is on: peer-access changes and `mesh` requests reach it.
+    client_host: Mutex<Option<clients::Link>>,
     netd: std::sync::OnceLock<Arc<crate::netd_client::Netd>>,
 }
 
@@ -249,6 +251,7 @@ fn serve_inner(
         stops: Mutex::default(),
         creates: Mutex::default(),
         governor,
+        client_host: Mutex::default(),
         netd: std::sync::OnceLock::new(),
     });
 
@@ -259,6 +262,7 @@ fn serve_inner(
     conversation::start_continuations(Arc::downgrade(&shared))?;
     // The network helper, stopped when this function returns however it returns.
     let _net = net.and_then(|mut settings| start_net(&shared, &mut settings));
+    let _clients = clients::start(&shared);
     let mut next_reap = std::time::Instant::now();
     while !shutdown.load(Ordering::SeqCst) {
         // Keep ownership of our child handles. Never wait for external holders

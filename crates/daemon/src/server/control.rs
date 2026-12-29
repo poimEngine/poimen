@@ -28,7 +28,7 @@ mod files;
 mod pulls;
 mod threads;
 use crate::git::Asked;
-pub(super) use threads::{level, limits, threads_quota};
+pub(super) use threads::{level, limits, threads_quota, user_config};
 
 type Key = (String, String, Uuid);
 #[derive(Default)]
@@ -647,6 +647,10 @@ impl Session<'_> {
         check(deadline)?;
         let shared = self.shared;
         match op {
+            Operation::ClientManage { workspace, command } => {
+                self.operator(&workspace)?;
+                super::clients::manage(shared, workspace, command)
+            }
             Operation::PatternStart {
                 request_id,
                 workspace,
@@ -1347,6 +1351,7 @@ fn reason(code: &str) -> &str {
         "invalid_text" => {
             "needs a title of one line up to 256 characters and a plain description up to 16 KiB"
         }
+        "clients_disabled" => "the client listener is disabled or not ready",
         "vendor_required" => "the first message of a conversation has to name its vendor",
         "unknown_vendor" => "no enabled vendor with this name in your configuration",
         "agent_not_found" => {

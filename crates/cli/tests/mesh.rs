@@ -1374,3 +1374,161 @@ mod tunnel {
         let _ = fs::remove_dir_all(&root);
     }
 }
+
+#[test]
+fn single_use_and_live_revocation() {
+    use serde_json::Value;
+    use std::{
+        io::{BufRead, BufReader},
+        net::UdpSocket,
+        sync::mpsc,
+    };
+
+    let root = sandbox("clients");
+    let remote = root.join("remote");
+    let config = root.join("config/poimen");
+    fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(&config)
+        .unwrap();
+    let addr = UdpSocket::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .to_string();
+    let path = config.join("config.toml");
+    fs::write(
+        &path,
+        format!("schema_version = 1\n[mesh]\nclient_bind = \"{addr}\"\n"),
+    )
+    .unwrap();
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+    let operator = || {
+        let mut c = cmd(&root);
+        c.arg("--runtime-dir").arg(root.join("run"));
+        c
+    };
+    let daemon = Daemon(
+        operator()
+            .arg("daemon")
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap(),
+    );
+    let deadline = Instant::now() + Duration::from_secs(15);
+    while !root.join("run/daemon.sock").exists() {
+        assert!(Instant::now() < deadline);
+        thread::sleep(Duration::from_millis(20));
+    }
+    assert!(
+        operator()
+            .args(["workspace", "new"])
+            .output()
+            .unwrap()
+            .status
+            .success()
+    );
+    let host = loop {
+        let out = operator().args(["client", "list", "w1"]).output().unwrap();
+        assert!(out.status.success(), "listing clients failed");
+        let list: Value = serde_json::from_slice(&out.stdout).unwrap();
+        if let Some(host) = list["host"].as_str() {
+            break host.to_owned();
+        }
+        assert!(Instant::now() < deadline, "listener unavailable");
+        thread::sleep(Duration::from_millis(20));
+    };
+    let client = || {
+        let mut c = cmd(&remote);
+        c.arg("--runtime-dir").arg(remote.join("run")).arg("client");
+        c
+    };
+    let identity = client().arg("id").output().unwrap();
+    assert!(identity.status.success());
+    let key = String::from_utf8(identity.stdout).unwrap();
+    assert!(!root.join("state/poimen/mesh.key").exists());
+    let file = root.join("invitation");
+    let invite = || {
+        operator()
+            .args(["client", "invite", "w1", key.trim(), "observe", "--out"])
+            .arg(&file)
+            .output()
+            .unwrap()
+    };
+    let out = invite();
+    assert!(out.status.success());
+    let granted: Value = serde_json::from_slice(&out.stdout).unwrap();
+    let id = granted["entries"][0]["id"].as_str().unwrap();
+    assert_eq!(
+        fs::metadata(&file).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+    let code = fs::read_to_string(&file).unwrap();
+    assert_eq!(code.trim().len(), 64);
+    assert!(!invite().status.success());
+    let pair = || {
+        client()
+            .args(["pair", &host, &addr])
+            .stdin(fs::File::open(&file).unwrap())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap()
+    };
+    let a = pair();
+    let b = pair();
+    let results = [a.wait_with_output().unwrap(), b.wait_with_output().unwrap()];
+    fs::remove_file(file).unwrap();
+    for result in results.iter().chain([&out]) {
+        assert!(!String::from_utf8_lossy(&result.stdout).contains(code.trim()));
+        assert!(!String::from_utf8_lossy(&result.stderr).contains(code.trim()));
+    }
+    assert_eq!(results.iter().filter(|o| o.status.success()).count(), 1);
+    assert!(
+        results
+            .iter()
+            .any(|o| String::from_utf8_lossy(&o.stderr).contains("access denied"))
+    );
+    let watch = || {
+        client()
+            .args(["watch", &host, &addr, "w1"])
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap()
+    };
+    let mut open = watch();
+    let stdout = open.stdout.take().unwrap();
+    let (tx, rx) = mpsc::channel();
+    thread::spawn(move || {
+        tx.send(BufReader::new(stdout).lines().next().unwrap().unwrap())
+            .unwrap()
+    });
+    assert_eq!(
+        rx.recv_timeout(Duration::from_secs(12)).unwrap(),
+        "observing"
+    );
+    assert!(
+        operator()
+            .args(["client", "revoke", "w1", id])
+            .output()
+            .unwrap()
+            .status
+            .success()
+    );
+    // A kick must beat the three-second reauthorization interval.
+    let until = Instant::now() + Duration::from_secs(2);
+    while open.try_wait().unwrap().is_none() {
+        if Instant::now() >= until {
+            let _ = open.kill();
+            let _ = open.wait();
+            panic!("revocation did not interrupt the open stream");
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+    assert!(!watch().wait().unwrap().success());
+    drop(daemon);
+    fs::remove_dir_all(root).unwrap();
+}
