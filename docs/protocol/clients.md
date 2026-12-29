@@ -9,7 +9,7 @@ QUIC through `poimen-net`, authenticated by the endpoint keys. The host never tr
 | ALPN | Streams | Request |
 | --- | --- | --- |
 | `poimen/client-pair/v1` | One | `pair` with the one-use code |
-| `poimen/client/v1` | One `watch`, or any number of `call` streams one after another | `watch` or `call` |
+| `poimen/client/v1` | One `watch`, one `terminal` and the stream it opens, or any number of `call` streams one after another | `watch`, `terminal` or `call` |
 
 The client writes a JSON request and finishes the stream. Each answer is a four-byte big-endian length followed by at most 65,536 bytes of JSON. An access connection that stays without a new stream for 30 seconds is closed. A client closes its connection when it is done.
 
@@ -18,6 +18,7 @@ The client writes a JSON request and finishes the stream. Each answer is a four-
 - `pair {code}` answers `granted` with the grant, `denied` or `limited` (five attempts per identity and 64 in all per minute).
 - `watch {workspace}` answers `granted` every three seconds while the grant holds, then `denied`. Revocation closes the connection at once.
 - `call {workspace, operation, timeout_ms}` carries one operation of the [local control v2](schema/README.md) protocol. `timeout_ms` replaces the absolute deadline and is capped at 60,000. The answer is `result` with the v2 reply or error.
+- `terminal {workspace}` answers `granted` when the grant holds `terminal_read` or `terminal_write`, otherwise `denied`. After `granted`, the client opens one more stream on the same connection. That stream carries the [terminal protocol](../../crates/protocol/src/terminal.rs) that peers use: `list`, or `open` with a target and a mode, then output and keys. See [Terminals](#terminals).
 - A request the host cannot parse gets `unsupported {versions}` with the request versions it speaks, then the connection closes.
 
 ## Authorization
@@ -41,7 +42,18 @@ Otherwise the result is the error `client_forbidden`. A revoked or expired grant
 
 - `thread_create` needs `converse` and `admin`, because it picks a folder of the host. With a `mode`, it also needs `approve`.
 - Any other method is refused, `client_manage` included: a client can never grant rights.
-- `terminal_read` and `terminal_write` are reserved for the terminal operations, which are not served yet.
+- `terminal_read` lets the client list and watch the workspace's terminals; `terminal_write` also lets it type. They are checked by the terminal itself, not per call.
+
+## Terminals
+
+A client's terminals go through the same host as a peer's, so they share its rules:
+
+- Only terminals of the grant's workspace can be listed or opened. One that does not exist and one the client may not open get the same refusal.
+- A watcher never types or resizes. Asking for `write` without `terminal_write` is refused with `read_only`.
+- There is one writer per terminal, peer or client. A second writer is refused with `read_only` while the first holds it.
+- The grant is read again when any client grant changes, and at least once a minute, which renews it while the terminal is open. Revoking the client ends the stream with `access_revoked`, or `write_revoked` if only typing was taken away.
+
+`poimen client terminals HOST ADDRESS WORKSPACE` lists them, and `poimen client terminal HOST ADDRESS WORKSPACE TARGET [--write]` opens one. Ctrl-] leaves it.
 
 ## Flow control
 
