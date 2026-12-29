@@ -1,5 +1,6 @@
 //! Versioned TOML configuration and safe resolution of user and project settings.
 
+pub mod accounts;
 pub mod catalog;
 pub mod limits;
 mod load;
@@ -30,7 +31,7 @@ pub use machines_patterns::{
 pub use poimen_domain::validation::{ValidationLimits, ValidationMode};
 pub use policy::{
     AutonomyOutcome, AutonomyPolicy, AutonomyRequest, MAX_POLICY_CONCURRENT,
-    MAX_POLICY_DURATION_SECS, PolicyPreview, PolicyViolation, evaluate_autonomy,
+    MAX_POLICY_DURATION_SECS, PolicyPreview, PolicyViolation, PressurePolicy, evaluate_autonomy,
 };
 pub use resolve::{Resolved, Source, resolve, resolve_with_lua};
 pub use roles::{

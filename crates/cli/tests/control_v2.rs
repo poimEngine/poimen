@@ -407,6 +407,7 @@ fn older_daemon_or_missing_capability_receives_no_incompatible_request() {
                         tab: "w1:t1".parse().unwrap(),
                         pane: "w1:p1".parse().unwrap(),
                     }),
+                    seen_at_ms: None,
                 };
                 write_frame(
                     &mut stream,
@@ -1060,6 +1061,7 @@ fn create(thread: Uuid, title: &str) -> Operation {
         cwd: v2::git::GitPath::new(b"/work"),
         role: None,
         mode: None,
+        account: None,
     }
 }
 /// Every resource of the workspace, and where to watch from.
@@ -1180,7 +1182,9 @@ fn a_conversation_is_created_read_in_pages_followed_and_deleted() {
     // The resources say that something happened, never what.
     let (rows, selector, cursor) = everything(&mut c, None);
     let kinds: Vec<_> = rows.iter().map(|r| &*r.kind).collect();
-    assert_eq!(kinds, ["Thread", "Turn"]);
+    // The turn that ended raises a notice for every client (P62).
+    assert_eq!(kinds, ["Thread", "Turn", "Attention"]);
+    assert_eq!(rows[2].spec["reason"], "done");
     assert!(!serde_json::to_string(&rows).unwrap().contains("SECRET"));
     assert_eq!(rows[1].spec["target"], serde_json::json!(thread));
     let rename = Operation::ThreadRename {
@@ -1279,7 +1283,9 @@ fn an_agent_never_sees_a_conversation() {
     };
     let path = Path::new(&socket);
     let mut c = ControlClient::connect_until(path, deadline()).unwrap();
-    for method in v2::CAPABILITIES.iter().filter(|m| m.starts_with("thread_")) {
+    for method in v2::CAPABILITIES.iter().filter(|m| {
+        m.starts_with("thread_") || m.starts_with("attachment_") || m.starts_with("attention_")
+    }) {
         assert!(!c.supports(method));
     }
     assert!(everything(&mut c, Some("Thread")).0.is_empty());

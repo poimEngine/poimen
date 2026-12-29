@@ -1,6 +1,6 @@
 //! Hosts overview and full, independently navigable network lists.
 use super::*;
-use crate::network::{Screen, TABS, Tab, ssh};
+use crate::network::{PAIRING_SCOPE, Screen, TABS, Tab, ssh};
 use crossterm::event::KeyCode;
 
 pub(super) fn draw(
@@ -31,6 +31,7 @@ pub(super) fn draw(
         "Network".into(),
         format!("Peers {}", state.fleet.rows.len()),
         format!("Requests {}", state.pending.len()),
+        format!("Clients {}", view.clients.len()),
         "Settings".into(),
         "SSH".into(),
     ];
@@ -115,7 +116,7 @@ pub(super) fn draw(
                     }
                     if let Some(first) = state.pending.first() {
                         lines.push(Line::styled(
-                            " WAITING TO JOIN - compare the code on both screens",
+                            " WAITING TO JOIN - verify ID and code independently",
                             accent,
                         ));
                         lines.push(Line::from(format!(
@@ -124,7 +125,10 @@ pub(super) fn draw(
                             truncate_id(&first.member),
                             first.age_secs
                         )));
-                        lines.push(Line::styled(answer_hint(state, 0), bold));
+                        lines.push(Line::styled(
+                            " a review first | d deny first | Requests to select another",
+                            bold,
+                        ));
                     }
                     lines.push(Line::default());
                     let sidebar = if state.remote_tree.hidden {
@@ -221,7 +225,7 @@ pub(super) fn draw(
                     {
                         note = match item {
                             crate::network::Item::Pair => {
-                                "Compare the code on both screens before you approve.".into()
+                                "Verify the ID and code independently before you approve.".into()
                             }
                             crate::network::Item::Invite => {
                                 "The invited ID can join without a second approval.".into()
@@ -240,19 +244,12 @@ pub(super) fn draw(
                 }
                 Tab::Requests => {
                     lines.push(Line::styled(
-                        " WAITING TO JOIN - compare the code on both screens",
+                        " WAITING TO JOIN - verify ID and code via an independent channel",
                         accent,
                     ));
-                    if state.pending.is_empty() {
-                        lines.push(Line::from(
-                            " No requests. Use Network > Pair a machine to invite one.",
-                        ));
-                    } else {
-                        for (i, _, p) in visible_rows(
-                            &state.pending,
-                            row,
-                            bottom.saturating_sub(lines.len()) as u16,
-                        ) {
+                    if let Some(request) = state.pending.get(row) {
+                        let room = bottom.saturating_sub(lines.len() + PAIRING_SCOPE.len() + 2);
+                        for (i, _, p) in visible_rows(&state.pending, row, room as u16) {
                             list_row(
                                 &mut lines,
                                 i,
@@ -265,17 +262,36 @@ pub(super) fn draw(
                                 HitAction::NetworkRow(i),
                             );
                         }
-                        if state.pending_confirm.is_some() || view.note.is_empty() {
-                            note = answer_hint(state, row);
-                        }
-                        hint = format!(
-                            "Tab section | j/k {}/{} | Enter review | Esc close",
-                            row + 1,
-                            state.pending.len()
+                        lines.push(Line::styled(format!(" ID  {}", request.member), bold));
+                        lines.push(Line::styled(
+                            format!(
+                                " Code {}  |  Approval spends this one-use invitation.",
+                                request.code
+                            ),
+                            accent,
+                        ));
+                        lines.extend(
+                            PAIRING_SCOPE
+                                .iter()
+                                .map(|line| Line::from(format!(" {line}"))),
                         );
-                        if state.pending_confirm.is_some() {
+                        if state.pending_confirm.as_ref() == Some(&request.selector()) {
+                            note = format!("Approve {} for the ID above?", request.code);
                             hint = "y approve | n cancel | Esc back".into();
+                        } else {
+                            hint = format!(
+                                "Tab section | j/k {}/{} | Enter review | d deny | Esc close",
+                                row + 1,
+                                state.pending.len()
+                            );
+                            if note.is_empty() {
+                                note = "Press a or Enter to review before approving.".into();
+                            }
                         }
+                    } else {
+                        lines.push(Line::from(
+                            " No requests. Use Network > Pair a machine to invite one.",
+                        ));
                     }
                 }
                 Tab::Ssh => {
@@ -314,6 +330,33 @@ pub(super) fn draw(
                         row + 1,
                         targets.len()
                     );
+                }
+                Tab::Clients => {
+                    lines.push(Line::styled(CLIENT_HEADER, bold));
+                    if view.clients.is_empty() {
+                        let why = match view.clients_note.is_empty() {
+                            true => "No clients. Invite one with poimen client invite.",
+                            false => view.clients_note.as_str(),
+                        };
+                        lines.push(Line::from(format!(" {why}")));
+                    } else {
+                        let now = std::time::SystemTime::now()
+                            .duration_since(std::time::UNIX_EPOCH)
+                            .map_or(0, |d| d.as_millis() as u64);
+                        for (i, _, grant) in visible_rows(
+                            &view.clients,
+                            row,
+                            bottom.saturating_sub(lines.len()) as u16,
+                        ) {
+                            let text = client_row(grant, now, width.saturating_sub(2));
+                            list_row(&mut lines, i, text, HitAction::NetworkRow(i));
+                        }
+                        hint = format!(
+                            "Tab section | j/k {}/{} | Enter ID | x revoke | Esc close",
+                            row + 1,
+                            view.clients.len()
+                        );
+                    }
                 }
                 Tab::Peers => {
                     lines.push(Line::styled(FLEET_HEADER, bold));
@@ -393,6 +436,13 @@ pub(super) fn draw(
                     .collect()
             };
             lines.push(Line::styled(format!(" > {text}_"), selected));
+            if *item == crate::network::Item::Invite {
+                lines.extend(
+                    PAIRING_SCOPE
+                        .iter()
+                        .map(|line| Line::from(format!(" {line}"))),
+                );
+            }
             hint = "Enter submit | Ctrl-u clear | Esc cancel".into();
         }
         Screen::Switch(on) => {
@@ -415,6 +465,16 @@ pub(super) fn draw(
             ));
             lines.push(Line::from(format!(" {member}")));
             hint = "y remove | n cancel | Esc back".into();
+        }
+        Screen::Revoke(grant) => {
+            lines.push(Line::default());
+            lines.push(Line::styled(" Take this client's access back now?", bold));
+            lines.push(Line::from(format!(" {}", grant.endpoint)));
+            lines.push(Line::from(format!(
+                " Workspace {}. Its connections and terminals close at once.",
+                grant.workspace
+            )));
+            hint = "y revoke | n cancel | Esc back".into();
         }
         Screen::Busy(message) => {
             lines.push(Line::default());
@@ -484,18 +544,6 @@ pub(super) fn draw(
     frame.render_widget(Paragraph::new(lines), area);
 }
 
-fn answer_hint(state: &ViewState, row: usize) -> String {
-    if let Some(code) = &state.pending_confirm
-        && state.pending.get(row).is_some_and(|p| p.code == *code)
-    {
-        format!(" Approve {code}? y = yes, n = no")
-    } else if state.network.tab == Tab::Hosts {
-        " a approve first | d deny first | Requests to select another".into()
-    } else {
-        " a approve selected | d deny selected".into()
-    }
-}
-
 fn wrap(text: &str, width: usize) -> Vec<String> {
     text.lines()
         .flat_map(|line| {
@@ -509,6 +557,43 @@ fn wrap(text: &str, width: usize) -> Vec<String> {
 }
 
 const FLEET_HEADER: &str = "  MACHINE      STATE      VIA        RTT    AGE SESS     FREE";
+
+const CLIENT_HEADER: &str = "  CLIENT       SPACE  STATE    LEFT    RIGHTS";
+
+/// One client in at most `width` columns: who, where, its state, how long the grant still holds
+/// and what it may do.
+fn client_row(g: &poimen_protocol::clients::Grant, now: u64, width: usize) -> String {
+    use poimen_protocol::clients::State;
+    let (state, left) = match g.state {
+        State::Active => ("active", g.expires_ms.saturating_sub(now)),
+        State::Pending => ("invited", g.expires_ms.saturating_sub(now)),
+        State::Expired => ("expired", 0),
+        State::Revoked => ("revoked", 0),
+    };
+    let left = match left {
+        0 => "-".to_string(),
+        ms => format!("{}m{:02}s", ms / 60_000, ms / 1000 % 60),
+    };
+    let rights: Vec<_> = g
+        .rights
+        .iter()
+        .map(|r| {
+            serde_json::to_value(r)
+                .ok()
+                .and_then(|v| v.as_str().map(str::to_owned))
+        })
+        .map(Option::unwrap_or_default)
+        .collect();
+    let line = format!(
+        "{:<12} {:<6} {:<8} {:<7} {}",
+        truncate_id(&g.endpoint),
+        truncate_chars(&g.workspace, 6),
+        state,
+        left,
+        rights.join(",")
+    );
+    truncate_chars(&line, width)
+}
 
 fn truncate_id(id: &str) -> String {
     id.chars().take(12).collect()
