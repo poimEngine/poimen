@@ -56,6 +56,8 @@ pub struct Config {
 /// Link to other machines (ADR-0017). Off by default; user scope only.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Mesh {
+    /// Separate listener for external clients. Never inferred from mesh.enabled.
+    pub client_bind: Option<String>,
     pub enabled: bool,
     /// Relay URLs (`https://...`). Empty means no relay: only direct addresses work.
     pub relays: Vec<String>,
@@ -513,6 +515,7 @@ pub(crate) mod raw {
     #[derive(Deserialize, Default)]
     #[serde(deny_unknown_fields)]
     pub struct RawMesh {
+        pub client_bind: Option<String>,
         pub enabled: Option<bool>,
         pub relays: Option<Vec<String>>,
         pub allowed: Option<Vec<String>>,
@@ -954,6 +957,7 @@ pub(crate) struct Partial {
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct PartialMesh {
+    pub client_bind: Option<String>,
     pub enabled: Option<bool>,
     pub relays: Option<Vec<String>>,
     pub allowed: Option<Vec<String>>,
@@ -967,6 +971,7 @@ pub(crate) struct PartialMesh {
 impl PartialMesh {
     pub(crate) fn is_set(&self) -> bool {
         self.enabled.is_some()
+            || self.client_bind.is_some()
             || self.relays.is_some()
             || self.allowed.is_some()
             || self.ssh_port.is_some()
@@ -1332,6 +1337,16 @@ impl Partial {
                 "must be a port from 1 to 65535".to_string(),
             ));
         }
+        if let Some(addr) = &root.mesh.client_bind
+            && !addr
+                .parse::<std::net::SocketAddr>()
+                .is_ok_and(|a| a.port() != 0)
+        {
+            return Err(err(
+                Some("mesh.client_bind"),
+                "expected IP:PORT with nonzero port".into(),
+            ));
+        }
         if root.mesh.port == Some(0) {
             return Err(err(
                 Some("mesh.port"),
@@ -1385,6 +1400,7 @@ impl Partial {
             ));
         }
         let mesh = PartialMesh {
+            client_bind: root.mesh.client_bind,
             enabled: root.mesh.enabled,
             ssh_port: root.mesh.ssh_port,
             relay_ca: root.mesh.relay_ca,
@@ -1771,6 +1787,9 @@ impl Partial {
         for (k, v) in other.patterns {
             self.patterns.insert(k, v);
         }
+        if other.mesh.client_bind.is_some() {
+            self.mesh.client_bind = other.mesh.client_bind;
+        }
         if other.mesh.enabled.is_some() {
             self.mesh.enabled = other.mesh.enabled;
         }
@@ -2006,6 +2025,7 @@ impl Partial {
             machines: base.machines,
             patterns: base.patterns,
             mesh: Mesh {
+                client_bind: self.mesh.client_bind.or(base.mesh.client_bind),
                 enabled: self.mesh.enabled.unwrap_or(base.mesh.enabled),
                 relays: self.mesh.relays.unwrap_or(base.mesh.relays),
                 allowed: self.mesh.allowed.unwrap_or(base.mesh.allowed),

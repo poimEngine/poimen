@@ -1,4 +1,7 @@
-//! `poimen-net`: the network helper. Three modes:
+//! Network helper. External clients use a separate listener (clients),
+//! an invitation over stdin (client-pair), a subscription (client-watch) or
+//! one operation over stdin (client-call).
+//! The mesh uses the following modes.
 //!
 //! - `run`: serve the daemon over standard input, which the daemon made a socket for us (what the
 //!   daemon starts; nothing else needs it).
@@ -21,6 +24,21 @@ fn flag(args: &[String], name: &str) -> Option<String> {
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let result = match args.first().map(String::as_str) {
+        Some("clients") if args.len() >= 4 => std::io::stdin()
+            .as_fd()
+            .try_clone_to_owned()
+            .map(UnixStream::from)
+            .and_then(|socket| poimen_netd::clients::host(socket, &args[1..]))
+            .map_err(|_| "client listener unavailable".to_string()),
+        Some("client-pair") if args.len() == 5 => {
+            poimen_netd::clients::connect(&args[1..], poimen_netd::clients::Mode::Pair)
+        }
+        Some("client-watch") if args.len() == 6 => {
+            poimen_netd::clients::connect(&args[1..], poimen_netd::clients::Mode::Watch(&args[5]))
+        }
+        Some("client-call") if args.len() == 6 => {
+            poimen_netd::clients::connect(&args[1..], poimen_netd::clients::Mode::Call(&args[5]))
+        }
         Some("run") => std::io::stdin()
             .as_fd()
             .try_clone_to_owned()
