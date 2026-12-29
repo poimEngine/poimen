@@ -1,6 +1,8 @@
 //! The easy path to the network link: switch it on, generate a relay's configuration, and say in
 //! plain words why two machines do not connect. Everything here is plain ASCII.
+use poimen_local::interfaces;
 use poimen_protocol::FleetRowInfo;
+use std::net::IpAddr;
 
 pub const PUBLIC_RELAY_MARK: &str = ".n0.iroh.link";
 
@@ -57,6 +59,8 @@ pub struct Inputs<'a> {
     pub port: Option<u16>,
     pub bind: Option<&'a str>,
     pub advertise: &'a [String],
+    /// This machine's interface addresses (`poimen_local::interfaces::addresses`).
+    pub interfaces: &'a [(String, IpAddr)],
     /// `None` when the daemon cannot be reached.
     pub daemon: Option<DaemonView>,
 }
@@ -128,6 +132,7 @@ pub fn diagnose(i: &Inputs<'_>) -> Vec<Check> {
         )),
         list => out.push(Check::new(Level::Ok, format!("{} relay(s) configured", list.len()), None)),
     }
+    out.push(listen_check(i.bind, i.interfaces));
     let Some(daemon) = &i.daemon else {
         out.push(Check::new(
             Level::Fail,
@@ -172,6 +177,81 @@ pub fn diagnose(i: &Inputs<'_>) -> Vec<Check> {
         }
     }
     out
+}
+
+/// Where the link listens: `mesh.bind` must be an address of this machine, and a private one keeps
+/// the port off the public network. Reachability is never trust: machines still need approval.
+fn listen_check(bind: Option<&str>, interfaces: &[(String, IpAddr)]) -> Check {
+    // Container and VM bridges are private but local to this machine: no other machine is there.
+    let local_bridge = |name: &str| {
+        [
+            "docker", "br-", "veth", "virbr", "cni", "podman", "lxc", "vmnet",
+        ]
+        .iter()
+        .any(|p| name.starts_with(p))
+    };
+    let usable: Vec<&(String, IpAddr)> = interfaces
+        .iter()
+        .filter(|(name, ip)| interfaces::is_private(*ip) && !local_bridge(name))
+        .collect();
+    let private: Vec<String> = usable
+        .iter()
+        .map(|(name, ip)| format!("{name} {ip}"))
+        .collect();
+    let mut names: Vec<&str> = usable.iter().map(|(name, _)| name.as_str()).collect();
+    names.dedup();
+    let choose = (!private.is_empty()).then(|| {
+        format!(
+            "to listen only there, set bind in [mesh] to one of: {}",
+            private.join(", ")
+        )
+    });
+    let Some(bind) = bind else {
+        return match choose {
+            Some(fix) => Check::new(
+                Level::Ok,
+                format!("private network interfaces found: {}", names.join(", ")),
+                Some(&fix),
+            ),
+            None => Check::new(
+                Level::Ok,
+                "no private network interface found (WireGuard, Tailscale or a LAN); nothing changed",
+                None,
+            ),
+        };
+    };
+    let Ok(ip) = bind.parse::<IpAddr>() else {
+        return Check::new(
+            Level::Fail,
+            format!("mesh.bind {bind:?} is not an IP address"),
+            choose.as_deref(),
+        );
+    };
+    match interfaces.iter().find(|(_, a)| *a == ip) {
+        None => Check::new(
+            Level::Fail,
+            format!(
+                "mesh.bind {ip} is not an address of this machine: the link cannot listen there"
+            ),
+            Some(
+                choose
+                    .as_deref()
+                    .unwrap_or("bring the interface up, or remove bind from [mesh]"),
+            ),
+        ),
+        Some((name, _)) if interfaces::is_private(ip) => Check::new(
+            Level::Ok,
+            format!("the link listens only on {name} {ip}, a private network"),
+            None,
+        ),
+        Some((name, _)) => Check::new(
+            Level::Warn,
+            format!(
+                "mesh.bind {ip} on {name} is public: anyone can reach the port, though machines still need approval"
+            ),
+            choose.as_deref(),
+        ),
+    }
 }
 
 fn machine_check(r: &FleetRowInfo) -> Check {
@@ -313,6 +393,7 @@ mod tests {
             port: None,
             bind: None,
             advertise: &[],
+            interfaces: &[],
             daemon,
         }
     }
@@ -366,6 +447,58 @@ mod tests {
         assert!(healthy(&alone));
     }
 
+    fn nic(name: &str, ip: &str) -> (String, IpAddr) {
+        (name.into(), ip.parse().unwrap())
+    }
+
+    #[test]
+    fn the_listen_address_is_judged_against_this_machines_interfaces() {
+        let lan = [
+            nic("lo", "127.0.0.1"),
+            nic("eth0", "203.0.113.7"),
+            nic("wg0", "10.8.0.1"),
+            nic("docker0", "172.17.0.1"),
+        ];
+        // Nothing chosen: the private interfaces are offered, and loopback and public ones are not.
+        let offer = listen_check(None, &lan);
+        assert_eq!(offer.level, Level::Ok);
+        assert!(
+            offer.what.ends_with("found: wg0")
+                && !offer.what.contains("eth0")
+                && !offer.what.contains("lo ")
+        );
+        assert!(
+            offer
+                .fix
+                .as_deref()
+                .is_some_and(|f| f.contains("bind") && f.contains("wg0 10.8.0.1"))
+        );
+        // A container bridge is local to this machine, not a network to other machines.
+        assert!(!offer.what.contains("docker0") && !offer.fix.unwrap().contains("docker0"));
+        // No private network: say so and change nothing.
+        let none = listen_check(None, &[nic("lo", "127.0.0.1"), nic("eth0", "203.0.113.7")]);
+        assert_eq!(none.level, Level::Ok);
+        assert!(none.what.contains("no private network interface") && none.fix.is_none());
+        // A private bind is fine, a public one is a warning, and an address elsewhere fails.
+        assert_eq!(listen_check(Some("10.8.0.1"), &lan).level, Level::Ok);
+        let public = listen_check(Some("203.0.113.7"), &lan);
+        assert_eq!(public.level, Level::Warn);
+        assert!(
+            public
+                .fix
+                .as_deref()
+                .is_some_and(|f| f.contains("wg0 10.8.0.1"))
+        );
+        let gone = listen_check(Some("10.9.0.1"), &lan);
+        assert_eq!(gone.level, Level::Fail);
+        assert_eq!(listen_check(Some("wg0"), &lan).level, Level::Fail);
+        // A Tailscale address counts as private.
+        assert_eq!(
+            listen_check(Some("100.101.1.2"), &[nic("tailscale0", "100.101.1.2")]).level,
+            Level::Ok
+        );
+    }
+
     #[test]
     fn relays_are_judged_as_policy_says() {
         let none = run(base_inputs(true, true, &[], None));
@@ -381,6 +514,7 @@ mod tests {
             port: Some(7845),
             bind: Some("10.8.0.1"),
             advertise: &[],
+            interfaces: &[],
             daemon: None,
         });
         assert!(direct.iter().any(|c| c.level == Level::Ok

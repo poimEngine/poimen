@@ -526,6 +526,7 @@ poimen mesh fleet             # en A o en B
 ```
 - Cada equipo manda una señal de vida cada 15 s con sesiones y memoria libre, nunca contenido. Debe aparecer el otro equipo `online`, con la ruta (`direct` o `relay`) y la latencia.
 - Si no aparece: `poimen mesh doctor` revisa en orden el binario, la configuración, los relays, el daemon, la red y cada equipo, y dice qué comando ejecutar.
+- `poimen mesh doctor` también mira las interfaces de red del equipo. Sin `bind` en `[mesh]`, lista las privadas (WireGuard, Tailscale `100.64.0.0/10`, LAN RFC 1918 o IPv6 `fc00::/7`) y propone escuchar solo en una de ellas; los puentes de Docker o de máquinas virtuales no cuentan. Si no hay ninguna, lo dice y no cambia nada. Con `bind`, falla si esa IP no es de este equipo y avisa si es pública: cualquiera puede llegar al puerto, aunque los equipos siguen necesitando aprobación.
 
 **6. Dar permisos (en A)**
 Cada equipo decide qué comparte. Las lecturas y los terminales se conceden por workspace. SSH y la cuota de ejecución se gestionan por equipo.
@@ -1341,3 +1342,4 @@ La salida estándar contiene un informe JSON. `queue_ms` mide la espera, `worker
 | 2026-12-29 | Issue #334 (P60 · contrato y coste del acceso de clientes) | Esquemas `client-request.json` y `client-answer.json`, contrato en `docs/protocol/clients.md` y medida con `scripts/measure-clients.py`. Cada `poimen client call` cierra su conexión al terminar, y el host cierra la conexión que pasa 30 segundos sin órdenes. |
 | 2026-12-29 | Issue #336 (P62 · avisos de atención) | Un aviso por hilo que pide permiso, pregunta, termina o falla, compartido entre clientes: `poimen control attention` y `poimen control read`, operación `attention_read` (permiso `observe` para clientes externos). Ver [Saber qué hilo te necesita](#saber-qué-hilo-te-necesita-avisos-p62). |
 | 2026-12-29 | Issue #334 (P60 · terminales para clientes) | `poimen client terminals` y `poimen client terminal … [--write]`. Los permisos `terminal_read` y `terminal_write` ya sirven; un solo escritor por terminal entre equipos y clientes, y revocar cierra el terminal. Ver [Ver o escribir en un terminal desde un cliente](#ver-o-escribir-en-un-terminal-desde-un-cliente-p60). |
+| 2026-12-29 | Issue #80 (red privada en `mesh doctor`) | `poimen mesh doctor` lista las interfaces privadas para `[mesh] bind`, dice si no hay ninguna, falla si `bind` no es una IP del equipo y avisa si es pública. |

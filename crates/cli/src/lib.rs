@@ -1388,6 +1388,7 @@ fn mesh_doctor(runtime_dir: &Path) -> Result<(), String> {
         port: mesh.port,
         bind: mesh.bind.as_deref(),
         advertise: &mesh.advertise,
+        interfaces: &poimen_local::interfaces::addresses(),
         daemon,
     });
     for check in &checks {
