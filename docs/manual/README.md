@@ -399,14 +399,16 @@ echo '{"method":"thread_list"}' | poimen client call HUELLA_HOST IP_DEL_HOST:765
 
 | Permiso | Operaciones |
 |---|---|
-| `observe` | Leer hilos: `thread_list`, `thread_get`, `thread_read`, `thread_usage`, `thread_checkpoints`, `thread_diff`, `thread_requests`, `thread_access`. |
+| `observe` | Leer hilos (`thread_list`, `thread_get`, `thread_read`, `thread_usage`, `thread_checkpoints`, `thread_diff`, `thread_requests`, `thread_access`) y seguir los recursos del espacio (`list_resources`, `get_resource`, `watch`, `cancel_watch`). |
 | `converse` | Bifurcar, escribir, encolar, interrumpir, renombrar, cerrar, continuar y pasar a otro proveedor. Crear un hilo elige una carpeta del host y pide además `admin`. |
 | `approve` | Responder permisos y preguntas (`thread_answer`), cambiar el modo y elegir el modo de un hilo nuevo. |
 | `files` | `files_*` y `thread_restore`. |
 | `git` | `git_*`. |
 | `admin` | `thread_delete`. |
 
-Las suscripciones, los recursos, los patrones, las solicitudes de cambios, los adjuntos y los terminales todavía no están disponibles para clientes. Una instalación con otra versión del protocolo recibe la lista de versiones que acepta el host.
+Para seguir los cambios, el cliente lista los recursos y pasa a `watch` el cursor de `next.watch`. Cada `watch` espera como mucho `wait_ms` y devuelve un cambio con su cursor siguiente, o ninguno. `thread_read` y `thread_requests` funcionan igual con `after` y `wait_ms`. El daemon no guarda una cola por cliente: uno lento solo se queda atrás. Si su cursor ya no existe, recibe `cursor_expired` y vuelve a listar. Al cerrarse la conexión, termina cualquier espera pendiente.
+
+Los patrones, las solicitudes de cambios, los adjuntos y los terminales todavía no están disponibles para clientes. Una instalación con otra versión del protocolo recibe la lista de versiones que acepta el host.
 
 ### Enlace entre equipos (`[mesh]`, experimental)
 
@@ -1308,3 +1310,4 @@ La salida estándar contiene un informe JSON. `queue_ms` mide la espera, `worker
 | 2026-12-28 | Issue #463 (diff por turno, restaurar y bifurcar desde `:chat`) | En `:chat`, `d` abre los cambios del turno del cursor con el estado de sus checkpoints. `r` y `R` restauran a antes o después del turno tras una vista previa que solo confirma `y`, y `u` deshace la última restauración. `f` bifurca desde ese turno y abre el hilo nuevo. Un turno sin checkpoint lo indica y no deja restaurar ese lado. |
 | 2026-12-28 | Issue #464 (límite de uso en la TUI, segunda parte) | En `:chat`, un hilo detenido por un límite aparece como `[limit]` y la cabecera lo dice. `L` muestra cuándo termina el límite; `c` autoriza que siga solo una vez a esa hora (P69) y `p` pasa a otro proveedor tras revisar y poder editar el texto que recibe (P67). Sin hora del proveedor no se programa nada. |
 | 2026-12-29 | Issue #334 (P60 · órdenes de clientes, primera parte) | `poimen client call` envía una operación v2 comprobada contra el permiso y el espacio de la concesión. La concesión se renueva con cada uso. |
+| 2026-12-29 | Issue #334 (P60 · seguimiento con cursor para clientes) | Con `observe`, un cliente lista recursos y sigue sus cambios con `watch` y un cursor; si el cursor caduca, vuelve a listar. |
