@@ -8,6 +8,7 @@
 //!   capacity before launching any session, refusing with `zero_quota` / `quota_sessions` /
 //!   `quota_memory` / `capacity_wait` when unauthorized or full.
 //! - Payloads and identifiers are strictly bounded.
+use crate::v2::{artifacts::ArtifactChunk, context};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
@@ -51,6 +52,33 @@ pub enum DelegationRequest {
         memory_mib: u64,
         permission_ceiling: String,
         read_only: bool,
+    },
+    /// Distinct wire type. A legacy peer cannot start an uncontextualized task.
+    ContextLaunch {
+        scope: Box<context::Scope>,
+        fence: u64,
+        request_id: Uuid,
+        name: String,
+        permission_ceiling: String,
+    },
+    ContextRead {
+        scope: Box<context::Scope>,
+        /// None requests the authorized manifest, including for cache hits.
+        path: Option<String>,
+        offset: u64,
+    },
+    /// A deferred path requires a fresh origin decision even on warm hits.
+    /// None only revalidates retention, never authorizes content access.
+    ContextCheck {
+        scope: Box<context::Scope>,
+        path: Option<String>,
+    },
+    ContextFetch {
+        scope: Box<context::Scope>,
+        path: String,
+    },
+    ContextRevoke {
+        scope: Box<context::Scope>,
     },
     /// Query status (and finished result + SHA-256 evidence, if ready) of a delegated attempt on B.
     Status {
@@ -136,6 +164,23 @@ impl DelegationRequest {
                 }
                 Ok(())
             }
+            Self::ContextLaunch {
+                scope, fence, name, ..
+            } => {
+                if scope.version != context::VERSION {
+                    return Err("context_incompatible");
+                }
+                if *fence == 0 || name.is_empty() || name.len() > 64 {
+                    return Err("invalid_request");
+                }
+                Ok(())
+            }
+            Self::ContextRead { scope, .. }
+            | Self::ContextCheck { scope, .. }
+            | Self::ContextFetch { scope, .. }
+            | Self::ContextRevoke { scope } => (scope.version == context::VERSION)
+                .then_some(())
+                .ok_or("context_incompatible"),
             Self::Status { fence, .. } => {
                 if *fence == 0 {
                     return Err("invalid_request");
@@ -185,6 +230,13 @@ pub enum DelegationReply {
     Capacity {
         report: crate::capacity::CapacityReport,
     },
+    ContextManifest {
+        manifest: Box<context::Manifest>,
+    },
+    ContextBlock {
+        chunk: ArtifactChunk,
+    },
+    ContextDone,
     Prepared {
         launch: LaunchId,
     },

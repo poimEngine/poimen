@@ -941,6 +941,14 @@ fn examples() -> Vec<(Operation, Reply)> {
             Operation::ClientManage { workspace: "w1".into(), command: poimen_protocol::clients::Manage::List },
             Reply::Clients { workspace: "w1".into(), host: None, entries: vec![] },
         ),
+        (
+            Operation::ThreadContext {thread:uid(20), command:v2::context::Command::Status {attempt:uid(30)}},
+            Reply::ThreadContext {context:Box::new(v2::context::Context {
+                scope:v2::context::Scope { version:1, assignment:uid(29), attempt:uid(30), origin:"a".repeat(64), machine:"b".repeat(64), workspace:"w1".into(),thread:uid(20),turn:uid(21), revision:4,provider:"claude".into(),role:"tester".into(),expires_ms:1800000000000,manifest_sha256:"e".repeat(64) },
+                manifest:v2::context::Manifest {commit:None,worktree:None,dirty:vec![],entries:vec![artifacts::ArtifactEntry{path:"objective".into(),size:5,sha256:"f".repeat(64)}],deferred:vec![]},
+                state:"approved".into(),confirm:None,transferred_bytes:5,result:None
+            })},
+        ),
     ]
 }
 

@@ -1,5 +1,106 @@
 {
   "$defs": {
+    "Command": {
+      "oneOf": [
+        {
+          "additionalProperties": false,
+          "properties": {
+            "action": {
+              "const": "preview",
+              "type": "string"
+            },
+            "selection": {
+              "$ref": "#/$defs/Selection"
+            }
+          },
+          "required": [
+            "action",
+            "selection"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "action": {
+              "const": "approve",
+              "type": "string"
+            },
+            "attempt": {
+              "format": "uuid",
+              "type": "string"
+            },
+            "confirm": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "action",
+            "attempt",
+            "confirm"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "action": {
+              "const": "status",
+              "type": "string"
+            },
+            "attempt": {
+              "format": "uuid",
+              "type": "string"
+            }
+          },
+          "required": [
+            "action",
+            "attempt"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "action": {
+              "const": "fetch",
+              "type": "string"
+            },
+            "attempt": {
+              "format": "uuid",
+              "type": "string"
+            },
+            "path": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "action",
+            "attempt",
+            "path"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "action": {
+              "const": "revoke",
+              "type": "string"
+            },
+            "attempt": {
+              "format": "uuid",
+              "type": "string"
+            }
+          },
+          "required": [
+            "action",
+            "attempt"
+          ],
+          "type": "object"
+        }
+      ]
+    },
     "Dependency": {
       "additionalProperties": false,
       "properties": {
@@ -2333,6 +2434,29 @@
         },
         {
           "additionalProperties": false,
+          "description": "Operator-only preview, approval and lifecycle of a pinned remote task.",
+          "properties": {
+            "command": {
+              "$ref": "#/$defs/Command"
+            },
+            "method": {
+              "const": "thread_context",
+              "type": "string"
+            },
+            "thread": {
+              "format": "uuid",
+              "type": "string"
+            }
+          },
+          "required": [
+            "method",
+            "thread",
+            "command"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
           "description": "Tokens, context window and cost of each turn, as the provider reported\nthem, and their totals by vendor, account and model.",
           "properties": {
             "method": {
@@ -2541,6 +2665,89 @@
         "admin"
       ],
       "type": "string"
+    },
+    "Selection": {
+      "additionalProperties": false,
+      "description": "A terminal excerpt is explicitly pasted, never scraped from a holder.",
+      "properties": {
+        "attachments": {
+          "default": [],
+          "items": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "decisions": {
+          "default": [],
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "deferred": {
+          "default": [],
+          "description": "Selected paths that are only pulled on an explicit later request.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "files": {
+          "default": [],
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "machine": {
+          "description": "Full authenticated peer ID.",
+          "type": "string"
+        },
+        "messages": {
+          "default": [],
+          "description": "Exact user/assistant ItemText event sequences.",
+          "items": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "type": "array"
+        },
+        "objective": {
+          "type": "string"
+        },
+        "provider": {
+          "description": "Exact configured vendor profile on the destination.",
+          "type": "string"
+        },
+        "role": {
+          "type": "string"
+        },
+        "terminal_excerpt": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "ttl_ms": {
+          "format": "int64",
+          "type": "integer"
+        },
+        "turn": {
+          "format": "uuid",
+          "type": "string"
+        }
+      },
+      "required": [
+        "turn",
+        "objective",
+        "machine",
+        "provider",
+        "role",
+        "ttl_ms"
+      ],
+      "type": "object"
     },
     "Selector": {
       "additionalProperties": false,

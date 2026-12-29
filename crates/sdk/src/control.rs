@@ -2,6 +2,7 @@
 //! session v1, where only existing reads can be performed.
 use crate::{PoimenClient, SdkError};
 use poimen_local::deadline::monotonic_ms;
+pub use poimen_protocol::v2::context;
 pub use poimen_protocol::v2::threads::RequestDecision;
 pub use poimen_protocol::v2::{Dependency, Node, Operation, Plan, Reply, Resource, Selector, Uuid};
 use poimen_protocol::v2::{MAX_DEADLINE_MS, Request, Response, VERSIONS};
@@ -372,6 +373,22 @@ fn matches_request(op: &Operation, reply: &Reply) -> bool {
             },
             Reply::ThreadMessage { message },
         ) => *thread == message.thread && submit.request_id == message.message,
+        (Operation::ThreadContext { thread, command }, Reply::ThreadContext { context }) => {
+            use context::Command::*;
+            *thread == context.scope.thread
+                && match command {
+                    Preview { selection } => {
+                        selection.turn == context.scope.turn
+                            && selection.machine == context.scope.machine
+                            && selection.provider == context.scope.provider
+                            && selection.role == context.scope.role
+                    }
+                    Status { attempt }
+                    | Approve { attempt, .. }
+                    | Fetch { attempt, .. }
+                    | Revoke { attempt } => *attempt == context.scope.attempt,
+                }
+        }
         (Operation::ThreadUsage { thread }, Reply::ThreadUsage { usage }) => {
             *thread == usage.thread
         }

@@ -2,6 +2,7 @@
 //! continue to use their existing negotiations and their own connections.
 use crate::watch::{Frame, Page};
 pub mod artifacts;
+pub mod context;
 pub mod files;
 pub mod git;
 pub mod pulls;
@@ -82,6 +83,7 @@ pub const CAPABILITIES: &[&str] = &[
     "thread_access",
     "thread_set_mode",
     "thread_handoff",
+    "thread_context",
     "thread_usage",
     "thread_fork",
     "thread_checkpoints",
@@ -592,6 +594,11 @@ pub enum Operation {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         submit: Option<threads::HandoffSubmit>,
     },
+    /// Operator-only preview, approval and lifecycle of a pinned remote task.
+    ThreadContext {
+        thread: Uuid,
+        command: context::Command,
+    },
     /// Tokens, context window and cost of each turn, as the provider reported
     /// them, and their totals by vendor, account and model.
     ThreadUsage {
@@ -668,6 +675,7 @@ impl Operation {
             Self::ThreadAnswer { .. } => "thread_answer",
             Self::ClientManage { .. } => "client_manage",
             Self::ThreadHandoff { .. } => "thread_handoff",
+            Self::ThreadContext { .. } => "thread_context",
             Self::ThreadUsage { .. } => "thread_usage",
             Self::ThreadFork { .. } => "thread_fork",
             Self::ThreadCheckpoints { .. } => "thread_checkpoints",
@@ -811,6 +819,9 @@ pub enum Reply {
     },
     ThreadHandoff {
         handoff: threads::HandoffPlan,
+    },
+    ThreadContext {
+        context: Box<context::Context>,
     },
     ThreadUsage {
         usage: ThreadUsage,

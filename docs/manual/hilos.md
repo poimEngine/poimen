@@ -264,3 +264,49 @@ Deshacer solo afecta a las rutas de esa operación. Si la restauración creó un
 ## Salida
 
 Cada comando escribe JSON y usa los códigos `0`, `1` y `2` del [contrato de la CLI](README.md#contrato-de-salida-de-la-cli-json). Los caracteres que tu terminal podría obedecer salen como `\u…`, sin perder nada. `jq -r` los restaura: no lo uses con texto del agente si lo vas a ver en la terminal.
+
+## Delegar una revisión del chat
+
+El operador local elige una máquina de la malla y un perfil de proveedor de terminal con entrega de instrucciones. El destino debe tener ese perfil disponible y haber dado al origen cuota para una sesión de 256 MiB. El rol conserva el límite de permisos más estricto y la tarea se declara de solo lectura. Un perfil debe identificar una sola cuenta si la política exige distinguir cuentas. El daemon no inspecciona las credenciales del proveedor.
+
+Busca el turno y el número de cada evento de texto en `poimen thread read "$HILO"`. Usa el ID completo del destino de `poimen mesh fleet --json`. Por ejemplo, para compartir el evento 3 y dos archivos de la carpeta del hilo, dejando el segundo para más tarde, prepara la selección en la entrada estándar.
+
+```sh
+poimen thread context preview "$HILO" <<EOF_SELECTION
+{
+  "turn": "$TURNO",
+  "machine": "$DESTINO",
+  "provider": "claude",
+  "role": "tester",
+  "ttl_ms": 600000,
+  "objective": "Revisa los casos de prueba de esta función.",
+  "messages": [3],
+  "decisions": ["Mantener la API pública."],
+  "files": ["src/lib.rs", "tests/cases.rs"],
+  "deferred": ["files/tests/cases.rs"]
+}
+EOF_SELECTION
+```
+
+Revisa `context.scope` y `context.manifest`. Confirma el destino, el perfil, el turno, la revisión, el commit y los nombres, tamaños y sumas SHA-256. `dirty` indica qué archivos elegidos tenían cambios locales. Se comparte su contenido completo en ese momento. Las ediciones posteriores no lo cambian. Para una tarea de conversación puedes omitir `files`. Cada referencia en `messages` señala un evento `item_text` de usuario o agente. Un mensaje largo puede ocupar varios eventos. También puedes indicar los UUID de adjuntos de texto del hilo en `attachments` o pegar hasta 2048 bytes en `terminal_excerpt`. Nunca se lee automáticamente el historial del terminal.
+
+Usa `context.scope.attempt` como `INTENTO` y `context.confirm` como `CONFIRMACION`. La aprobación intenta iniciar el agente una sola vez.
+
+```sh
+poimen thread context approve "$HILO" "$INTENTO" "$CONFIRMACION"
+poimen thread context status "$HILO" "$INTENTO"
+poimen thread context fetch "$HILO" "$INTENTO" files/tests/cases.rs
+poimen thread context revoke "$HILO" "$INTENTO"
+```
+
+`fetch` sirve durante la ejecución y solo para una referencia diferida del manifiesto. Cualquier ampliación, cambio de destino, perfil, revisión o intento exige otra vista previa y aprobación. Si se pierde la respuesta de inicio, consulta el estado del mismo intento antes de delegar otra vez. Un destino antiguo responde con incompatibilidad antes del inicio. Se conserva la delegación ordinaria sin contexto.
+
+El daemon recoge el recibo aunque cierres el cliente. En `:chat` y `thread read` aparece el mismo aviso con la tarea, máquina, perfil, intento, turno de origen, revisión inicial y actual y referencia verificada de salida. Si los cambios necesitan revisión verás `review required`. El resultado no aplica parches. El aviso solo comparte la referencia y su digest. El contenido del terminal queda fuera del chat.
+
+### Alcance y retirada
+
+Se admiten hasta 32 elementos, 2 MiB por selección, 512 KiB por archivo o adjunto de texto, 8192 bytes de objetivo y una hora desde la vista previa. Revisa cada entrada antes de aprobarla. Los filtros de rutas y patrones de credenciales conocidas no detectan todos los secretos incrustados en texto arbitrario.
+
+La malla autentica y cifra el transporte. Los datos se guardan en SQLite y directorios privados del usuario, sin cifrado adicional en disco. El destino reserva hasta 8 MiB de entradas por origen, espacio y perfil, y 64 MiB en total. La caché deduplica por digest en ese ámbito. `transferred_bytes` cuenta los bytes de contenido servidos, incluidos reintentos, sin contar metadatos.
+
+Al revocar se cortan las lecturas en origen y se avisa al destino. El destino vuelve a consultar al origen, incluso para usar una copia en caché. La caducidad local y la limpieza funcionan sin conexión y se reanudan tras reiniciar. La retirada elimina archivos administrados y bloques sin referencias. No detiene procesos, no garantiza borrado físico y no recupera lo que un proceso, proveedor, copia de seguridad u otro programa del mismo usuario ya haya leído o exportado.

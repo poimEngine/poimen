@@ -297,7 +297,7 @@ impl Store {
     }
 }
 
-fn scan_blocks(
+pub(super) fn scan_blocks(
     db: &Connection,
     uid: &str,
     mut visit: impl FnMut(&[u8]) -> io::Result<()>,
