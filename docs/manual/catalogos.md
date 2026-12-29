@@ -56,6 +56,8 @@ poimen spawn coder --skill debug --no-skill write-tests "Investigar la regresió
 
 En la paleta usa `:spawn coder --skill debug --no-skill write-tests Investigar la regresión`. Coloca las opciones antes de la tarea. Las demás skills se heredan. Las prohibiciones de configuración prevalecen sobre `--skill`. El agente puede consultar `$POIMEN_SKILLS_DIR/delivery.json` para ver el origen, los motivos y la huella de cada skill entregada.
 
+Cada agente recibe una copia privada de sus skills al arrancar. Crear, editar, adjuntar, desactivar o restaurar una skill no cambia la copia de un agente que ya está en marcha: se aplica la próxima vez que arranque. Por eso los comandos `skill` y `role add-skill` responden con `"takes_effect": "next_start"`.
+
 ## Plantillas incluidas
 
 `pattern run` conserva `feature-flow`, `bugfix-fast` y `audit-hardening`. Para `pattern plan` y `pattern start` usa `@` seguido de `coordinator-workers`, `hierarchy`, `blackboard`, `proposal-selection`, `iterative-review`, `tests-first`, `independent-tests`, `mutation-testing`, `module-coverage` o `memory-debugging`. Son grafos de tareas. Las pruebas, mediciones y revisiones corresponden a los agentes y herramientas elegidos.
