@@ -2398,3 +2398,100 @@ fn a_plugin_is_approved_in_an_80_column_terminal_and_its_notice_is_shown() {
     drop(daemon);
     fs::remove_dir_all(root).unwrap();
 }
+
+/// #474: `poimen spawn` runs each agent with the account it resolved, and
+/// only that process gets the profile.
+#[test]
+fn spawn_runs_each_agent_with_its_resolved_account() {
+    let root = temp_dir("spawn-accounts");
+    let runtime = root.join("run");
+    let repo = root.join("repo");
+    let xdg = root.join("xdg");
+    fs::create_dir_all(&repo).unwrap();
+    let path = "/usr/bin:/bin";
+    let log = root.join("profiles.log");
+    let agent = root.join("agent.sh");
+    fs::write(
+        &agent,
+        format!(
+            "#!/bin/sh\nprintf '%s\\n' \"${{CODEX_HOME:-none}}\" >> '{}'\nexec sleep 30\n",
+            log.display()
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&agent, fs::Permissions::from_mode(0o700)).unwrap();
+    let mut accounts = String::from("schema_version = 1\n");
+    for (id, provider, alias, default) in [
+        ("id-x", "codex", "x", true),
+        ("id-y", "codex", "y", false),
+        ("id-z", "claude", "z", true),
+    ] {
+        let dir = root.join(format!("profile-{alias}"));
+        fs::DirBuilder::new().mode(0o700).create(&dir).unwrap();
+        accounts += &format!(
+            "[[account]]\nid = {id:?}\nprovider = {provider:?}\nalias = {alias:?}\naccess = \"subscription\"\nprofile = {:?}\ndefault = {default}\n",
+            dir.display().to_string()
+        );
+    }
+    write_private(&xdg.join("poimen/accounts.toml"), &accounts);
+    let daemon = start_daemon(&runtime, path);
+    let script = agent.display().to_string();
+    let spawn = |extra: &[&str]| {
+        let mut args = vec!["spawn", "coder", "--command", &script, "--no-worktree"];
+        args.extend_from_slice(extra);
+        run_poimen(&runtime, &xdg, &repo, path, &args)
+    };
+    let lines = |n: usize| {
+        let end = Instant::now() + Duration::from_secs(10);
+        loop {
+            let text = fs::read_to_string(&log).unwrap_or_default();
+            if text.lines().count() >= n {
+                return text.lines().map(str::to_owned).collect::<Vec<_>>();
+            }
+            assert!(Instant::now() < end, "the agent did not start: {text:?}");
+            thread::sleep(Duration::from_millis(20));
+        }
+    };
+    let profile = |alias: &str| root.join(format!("profile-{alias}")).display().to_string();
+
+    // The provider default, then an explicit account.
+    let first = parse_json(&spawn(&[]));
+    assert_eq!(first["account"]["alias"], "x");
+    assert_eq!(lines(1)[0], profile("x"));
+    let second = parse_json(&spawn(&["--account", "y"]));
+    assert_eq!(second["account"]["id"], "id-y");
+    assert_eq!(lines(2)[1], profile("y"));
+
+    // The workspace preference wins over the default for new agents only.
+    let ws = first["workspace"].as_str().unwrap();
+    let pref = run_poimen(
+        &runtime,
+        &xdg,
+        &repo,
+        path,
+        &["account", "default", "y", "--workspace", ws],
+    );
+    assert!(pref.status.success(), "{pref:?}");
+    let third = parse_json(&spawn(&["--workspace", ws]));
+    assert_eq!(third["account"]["alias"], "y");
+    assert_eq!(lines(3)[2], profile("y"));
+
+    // Another provider's account is refused before anything starts.
+    let wrong = spawn(&["--account", "z"]);
+    assert!(!wrong.status.success());
+    let failure: Value = serde_json::from_slice(&wrong.stderr).unwrap();
+    assert_eq!(failure["error"]["code"], "account_provider_mismatch");
+    assert_eq!(lines(3).len(), 3);
+
+    for s in [&first, &second, &third] {
+        run_poimen(
+            &runtime,
+            &xdg,
+            &repo,
+            path,
+            &["stop", s["session"].as_str().unwrap()],
+        );
+    }
+    drop(daemon);
+    fs::remove_dir_all(root).unwrap();
+}

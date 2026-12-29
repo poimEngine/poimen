@@ -1385,6 +1385,7 @@ fn run_agent_start(runtime_dir: &Path, args: &[String]) -> Result<(), CliError> 
                 can_spawn: false,
                 read_only: false,
                 permission_ceiling: "deny".into(),
+                account: None,
             }),
             program,
             args: prog_args,

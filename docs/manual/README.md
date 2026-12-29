@@ -990,6 +990,8 @@ poimen account list
 
 **Cuenta de cada hilo (#474).** `poimen thread create W --account ALIAS` fija la cuenta del hilo. Sin `--account`, el primer mensaje usa la predeterminada del proveedor que elijas. `poimen thread mode HILO --vendor V`, `poimen thread show` y la cabecera de `:chat` (`claude@trabajo`) la muestran antes de enviar nada. El hilo guarda esa cuenta: reabrirlo, bifurcarlo, procesar su cola o reiniciar el daemon no la cambia, aunque cambies la predeterminada. Si la cuenta se desvincula, el hilo no arranca y lo explica (`account_unavailable`); crea otro hilo con la cuenta que quieras. Una cuenta de otro proveedor se rechaza (`account_provider_mismatch`). Si hay cuentas del proveedor pero ninguna predeterminada, elige una (`account_required`). El perfil solo se pasa al proceso de ese agente. Los hilos anteriores a esta versión siguen sin cuenta.
 
+**Cuenta de cada agente lanzado (#474).** `poimen spawn ROL --account ALIAS` lanza el agente con esa cuenta. Sin `--account` se usa la preferida del workspace y, si no hay, la predeterminada del proveedor. La salida JSON trae `account` (`id` y `alias`). `:spawn` en la TUI sigue el mismo orden, y si no puede elegir lo dice en la barra de estado. Para preferir una cuenta en un workspace: `poimen account default ALIAS --workspace W`; solo afecta a lo que se lance después. El perfil va solo al proceso de ese agente y su `id` queda en la política del agente, así que se conserva al reiniciar el daemon. `poimen agent start` y la delegación entre agentes siguen sin cuenta por ahora.
+
 ### Comandos JSON de `vendor`, `role`, `skill`, `machine` y `pattern`
 ```bash
 # Vendors instalados y detectados en $PATH
@@ -1114,6 +1116,7 @@ chmod 600 ~/.config/poimen/config.toml ~/.config/poimen/init.lua 2>/dev/null || 
 
 | Fecha | Issues / PRs | Cambios reflejados en este manual |
 |---|---|---|
+| 2026-12-29 | Issue #474 (cuenta de cada agente lanzado) | `poimen spawn --account`, `poimen account default ALIAS --workspace W` y `:spawn` en la TUI con preferencia del workspace y predeterminada del proveedor. |
 | 2026-12-29 | Issue #474 (cuenta de cada hilo) | `poimen thread create --account`, cuenta efectiva en `thread mode`, `thread show` y la cabecera de `:chat`; el hilo conserva su cuenta al reabrirlo, bifurcarlo o reiniciar el daemon. |
 | 2026-12-29 | Issue #473 (varias cuentas por proveedor) | Nuevo `poimen account add\|list\|check\|default\|rename\|unlink\|login`: registra cuentas de Claude y Codex con perfiles separados y comprueba su sesión sin guardar credenciales. Ver [Varias cuentas por proveedor](#varias-cuentas-por-proveedor-poimen-account-473). |
 | 2026-12-26 | Issue #329 (Claude y Codex comprobados) | Los adaptadores reales de Claude y Codex completan turnos con herramientas, permisos, interrupción y reinicio del daemon. `hilos.md` dice cómo instalarlos, qué cuenta necesita cada uno, cuánta memoria ocupan y qué hace de verdad cada modo. |
