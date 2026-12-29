@@ -653,7 +653,7 @@ fn load_sessions(
                 let (memory_bytes, activity) = prev_map
                     .get(&s.id)
                     .copied()
-                    .unwrap_or((None, AgentActivity::Idle));
+                    .unwrap_or((None, AgentActivity::Unknown));
                 let agent = agent_by_session.get(&s.id).copied();
                 let names = SessionNames {
                     workspace: workspace.and_then(|w| labels.get(&w.to_string()).cloned()),

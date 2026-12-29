@@ -19,6 +19,8 @@ pub enum AgentActivity {
     Done,
     /// Exited with non-zero code, signal, or terminated.
     Exited,
+    /// Running, but there is no screen or wait to judge from: shown instead of a guess.
+    Unknown,
 }
 
 impl AgentActivity {
@@ -30,6 +32,7 @@ impl AgentActivity {
                 Self::Idle => ".",
                 Self::Done => "+",
                 Self::Exited => "x",
+                Self::Unknown => "?",
             }
         } else {
             match self {
@@ -38,6 +41,7 @@ impl AgentActivity {
                 Self::Idle => "○",
                 Self::Done => "✓",
                 Self::Exited => "✗",
+                Self::Unknown => "?",
             }
         }
     }
@@ -49,6 +53,7 @@ impl AgentActivity {
             Self::Idle => "idle",
             Self::Done => "done",
             Self::Exited => "exited",
+            Self::Unknown => "unknown",
         }
     }
 
@@ -114,9 +119,10 @@ impl ActivityTracker {
         now: Instant,
     ) -> AgentActivity {
         let activity = match state {
+            // A clean exit with a question still on screen did not finish its work.
             StateInfo::Exited {
                 status: ExitInfo::Code(0),
-            } => AgentActivity::Done,
+            } if !screen.is_some_and(looks_blocked_prompt) => AgentActivity::Done,
             StateInfo::Exited { .. } | StateInfo::Terminated { .. } | StateInfo::Failed => {
                 AgentActivity::Exited
             }
@@ -140,6 +146,8 @@ impl ActivityTracker {
                     AgentActivity::Blocked
                 } else if recently_active {
                     AgentActivity::Working
+                } else if screen.is_none() {
+                    AgentActivity::Unknown
                 } else {
                     AgentActivity::Idle
                 }

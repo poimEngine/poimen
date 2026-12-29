@@ -128,6 +128,16 @@ mod tests {
     }
 
     #[test]
+    fn a_suspended_agent_keeps_its_mark_under_the_shell() {
+        // Ctrl+Z stops the agent but leaves it in the shell's tree, so the pane keeps its identity.
+        let t = table(&[(10, 1, "zsh"), (11, 10, "claude")]);
+        assert_eq!(
+            foreground_mark(10, &t),
+            Some(process_mark("claude").unwrap())
+        );
+    }
+
+    #[test]
     fn proc_table_reads_this_process() {
         assert!(read_proc_table().contains_key(&std::process::id()));
     }
