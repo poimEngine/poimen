@@ -1,6 +1,13 @@
+## Resolved issues
+
+<!-- Replace N with a real local issue number. Repeat the plain line for each
+issue delivered by this PR. Use ordinary references for dependencies. -->
+
+Closes #N
+
 ## Changes
 
-<!-- Describe the outcome, linked issue and relevant architecture decision. -->
+<!-- Describe the outcome and relevant architecture decision. -->
 
 ## Verification
 
