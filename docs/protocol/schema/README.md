@@ -2,6 +2,8 @@
 
 The public Rust types in [protocol/v2](../../../crates/protocol/src/v2/mod.rs) define the [request](request.json), [response](response.json) and [positive and negative examples for each method](examples.json). The examples use illustrative local clock values and cursor placeholders. A real request needs a fresh deadline and the exact cursor returned to the caller. The wire encoding is a four-byte big-endian length and at most 65,536 bytes of UTF-8 JSON. The decoder rejects a larger length before allocating the body.
 
+External client installations reach these operations through a separate listener, with per-operation rights: see [External clients](../clients.md).
+
 ## Negotiation
 
 Use a dedicated Unix connection and the [authenticated v1 hello](../local.md#unix-authentication) with `versions: [2, 1]`. Check the returned version and `capabilities` on this connection. The daemon selects v2 for resource control and still selects v1 for a client offering only v1. Existing session and holder APIs keep using v1 on their own sockets. The holder's numeric output revision and the resource stream's opaque cursor belong to different protocols.
@@ -16,6 +18,7 @@ Each request has a numeric correlation `id`, an absolute `deadline_ms` and an `o
 
 | Method | Input and behavior | Success |
 | --- | --- | --- |
+| `client_manage` | Local operator and workspace. Use `list`, `invite` with the authenticated endpoint to expect, explicit rights and SHA-256 verifier, or `revoke` with a grant ID. | `clients` returns the workspace, listener fingerprint when available and matching entries. |
 | `list_resources` | Selector with `workspace` and optional `kind`, `phase`, `target`. Keep the connection and selector for continuations. | `resources` with a page and either `next.continue` or `next.watch` |
 | `get_resource` | Workspace and resource UID. A different scope cannot return that document. | `resource` with the current owner projection |
 | `watch` | Same selector, opaque cursor, distinct `watch_id` and `wait_ms` from 0 to 15,000. | `watched` with at most one frame, or `frame: null` at the end of a quiet slice |
@@ -49,19 +52,40 @@ Each request has a numeric correlation `id`, an absolute `deadline_ms` and an `o
 | `thread_list` | Operator. Optional `workspace`, and `before` with the `next` of the previous page. | `threads`, newest first, and the storage used by all of them |
 | `thread_read` | Operator. Thread UID, `after` and `wait_ms` from 0 to 15,000. | `thread_events` with the events after that number, or none at the end of a quiet wait |
 | `thread_delete` | Operator. Thread UID. | `thread_deleted` |
+| `attachment_begin` | Operator. File `uid`, future message UUIDv7 `message_uid`, byte `size` and 32 SHA-256 bytes. Reserve up to 512 KiB per file, 704 KiB per message and 64 MiB per user. | `attachment_offset` with the file UID and confirmed byte count. Repeat after interruption with identical metadata. Unused uploads expire after 24 hours of inactivity. |
+| `attachment_append` | Operator. File `uid`, confirmed `offset` and standard base64 `data` for exactly 32 KiB or the remaining tail. | `attachment_offset` after commit. A final checksum mismatch discards the upload. |
+| `thread_send_attached` | Operator. Same fields as `thread_send` plus 1–16 distinct ordered `attachments` UIDs uploaded for that request. | `thread_message` acknowledges acceptance or queuing. Follow thread events for capability or encoding failures before dispatch. Never retry as plain text. |
 | `thread_send` | Operator. Thread UID, UUIDv7 `request_id`, `text` up to 60 KiB as JSON and `vendor`, which the first message needs. | `thread_message` with its state, version and how many go before it |
 | `thread_queue` | Operator. Thread UID, `after` with the `next` of the previous page, and `seen` with `wait_ms` to wait for another version. | `thread_queue` with the waiting messages in order |
 | `thread_message_edit`, `thread_message_remove` | Operator. Thread and message UID. To edit, also the `version` of the message and the new `text`. | `thread_message` |
 | `thread_queue_clear`, `thread_queue_resume` | Operator. Thread UID and the `version` of the queue. | `thread_queue` |
 | `thread_interrupt` | Operator. Thread UID and the UID of the `turn`. | `thread_message` |
 | `thread_steer` | Operator. Thread UID, the UID of the `turn`, UUIDv7 `request_id` and `text` up to 60 KiB as JSON. | `thread_message` |
+| `thread_checkpoints` | `thread`. | `thread_checkpoints` with the last 100 checkpoints, oldest first: `edge` `start` or `end`, `state` `saved`, `failed`, `skipped` (the repository is over its limit) or `none` (not in Git), and the reference under `refs/poimen/checkpoints/` |
+| `thread_restore` | Operator. `thread`, `source` (turn UUID for `start` or `end`, backup UUID for `undo`), `edge`, optional UTF-8 repository-relative file `path`. Omit `confirm` to preview. | Review `write`, `remove`, `staged`, `skipped` and `warning`. Repeat with the returned `confirm` token to apply. A changed tree or index invalidates the preview. On success `backup` identifies the pre-write state. Check `thread_checkpoints.backups` (newest 100 first) after an interrupted request. |
+| `thread_diff` | Operator. `thread` and `turn`. | `thread_diff` with `stat` and `patch` (40 KiB at most, `cut` when longer) between the two checkpoints of the turn. It says what changed during the turn, not who changed it. `checkpoint_missing` without both |
+| `thread_continue` | Operator. `thread` and optional `text` (a default message otherwise). | `thread` with `limit` in state `scheduled`. Only for a usage limit whose end the provider gave as a time that has not come (`reset_unknown` otherwise); the same `text` again is the same, another is `conflict`. At that time the daemon sends `text` once, also after a restart. `thread_send`, `thread_interrupt` and `thread_close` cancel it |
 | `thread_fork` | Operator. `thread`, `request_id` for the new one, optional `turn` (the last turn it copies; it must be over), `title` and `worktree` (a new Git worktree from `HEAD`). | `thread` with `forked_from`. The source does not change. Repeating `request_id` returns the same fork; with another source it is `conflict` |
+| `thread_handoff` | Operator. `thread`, target ACP profile `vendor`. Omit `submit` for a preview. | `thread_handoff` with the suggested context, native permission mode, warning and confirmation token. Submit `{request_id, confirm, text}` for a `thread_message` starting a fresh session with exactly that text. Requires an idle thread, a closed agent and an empty queue. A stale preview returns `conflict`. |
+| `thread_context` | Local operator only. `thread` and `command` with action `preview`, `approve`, `status`, `fetch` or `revoke`. | `thread_context` with the pinned scope, manifest, grant state, bytes served and optional result notice. See [remote context](../context.md). |
 | `thread_usage` | `thread`. | `thread_usage` with each turn as the provider reported it (the last 100, `omitted` counts the rest) and `totals` by vendor, account and model. A field that is absent is unknown, never zero. |
 | `thread_requests` | Operator. Optional `thread`, `resolved` to include the ones that are over, `after` with a `place`, and `wait_ms` from 0 to 15,000. | `thread_requests` with what the agents ask, oldest first, or none at the end of a quiet wait |
 | `thread_answer` | Operator. Thread and `request` UID, UUIDv7 `request_id`, and `answer`: `{"kind":"option","id":…}`, `{"kind":"form","content":{…}}` or `{"kind":"reject"}`. | `thread_request` with the decision |
 | `thread_access` | Operator. Thread UID and, before the first message, optional `vendor`. | `thread_access` with the mode that applies, who limits it and the ones that can be chosen |
 | `thread_set_mode` | Operator. Thread UID and `mode`: `deny`, `ask`, `edit` or `full`. | `thread_access` |
+| `attention_read` | Operator. Workspace and the UID of an `Attention` resource. List and follow them with `list_resources` and `watch`, kind `Attention`: `spec.target` is the thread, `spec.reason` is `permission`, `question`, `done` or `failed`, and `spec.request` names a pending request. They carry no conversation text. A request's notice goes when it is answered or cancelled, and an ending's when the next turn starts or the thread is deleted. | `resource` with `status.phase` `read`, for every client |
 | `thread_close` | Operator. Thread UID. Answers once the stop begins. | `thread`. The process is gone when `agent` is false |
+
+## External clients
+
+The local operator negotiates `client_manage` over v2. An older daemon lacks this capability. There is no v1 fallback. Only a user-configured `mesh.client_bind` starts the separate listener. Remove that setting and restart to disable it. The additional SQLite tables can remain in place on rollback.
+
+Each external connection uses a separate iroh identity and one bidirectional stream. Send one UTF-8 JSON request of at most 4096 bytes and finish the sending half. The authenticated endpoint comes from QUIC. The application cannot supply a different identity.
+
+- `poimen/client-pair/v1` accepts only `pair` with a single-use code of 64 lowercase hex characters. The verifier hashes the ASCII string without the trailing newline. The host checks both endpoint fingerprints and consumes the invitation atomically.
+- `poimen/client/v1` accepts only `watch` with a workspace. Each authorization checks the explicit `observe` right. This initial stream reports grant status only. It accepts no commands.
+
+The `method` field selects the request. Each reply starts with a four-byte big-endian length and carries JSON with `status` equal to `denied`, `limited` or `granted`. A successful reply includes `grant`. A watch repeats the check every three seconds without extending the five-minute lease. A changed grant ends the stream. Revocation interrupts connections directly and discards pending authorization replies.
 
 ## Conversations
 
@@ -79,7 +103,7 @@ Phases are `idle`, `working` and `cancel_pending` for a thread, and `working`, `
 
 **Access.** Only the operator can use these methods, even when the workspace no longer exists. A managed panel and a remote peer do not see conversations, nor in `list_resources` or `watch`.
 
-**Sending.** The `request_id` of a message is also the UID of its turn. Repeat the request after a lost reply: it returns what became of the message and never sends it twice, even if it was edited or removed. The same ID with another text is a `conflict`. The first message names the vendor, which has to be in the user's own configuration with `acp_mode`, and the thread keeps it. The [provider contract](../../providers/contract.md) says how its agent runs.
+**Sending.** The `request_id` of a message is also the UID of its turn. Repeat the request after a lost reply: it returns what became of the message and never sends it twice, even if it was edited or removed. The same ID with another text is a `conflict`. The first message names the vendor, which has to be in the user's own configuration with `acp_mode`, and only an explicit `thread_handoff` can change it. The [provider contract](../../providers/contract.md) says how its agent runs.
 
 **Permission modes.** `deny` only reads and plans, `ask` asks before each action, `edit` edits files and asks before the rest, and `full` does everything. The agent applies its mode to its own tools, together with its own settings, so a mode does not isolate the file system. The mode that applies is the lowest of three: `threads.permission_ceiling` of the user, the ceiling of the thread's `role` and the chosen `mode`, or the `acp_mode` of the vendor when nobody chose one. A role with `read_only_default` has the ceiling `deny`. The project in the folder of the thread can lower the ceiling of a role and never raise it. The role is fixed when the thread is created and gives it nothing but its ceiling. `acp_modes` in the vendor says what the agent calls each mode. If it lacks the one that applies, nothing is sent and the answer is `mode_unavailable`: Poimen does not choose another one or approve on behalf of the user. `mode_unclassified` means that there is a ceiling and `acp_mode` is not in `acp_modes`. A change applies from the next turn on, also to the messages that already wait, and `applies` says so. The turn in progress keeps the mode in `current`: interrupt it to stop what it does. A queue that cannot go on because of its mode is paused, with the code in the `reason` of the thread.
 

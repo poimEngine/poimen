@@ -11,8 +11,9 @@ use link::{Link, Watch};
 use poimen_domain::thread::{ChoiceKind, Ending, ItemKind, ThreadChange, ThreadEvent};
 use poimen_protocol::v2::git::GitPath;
 use poimen_protocol::v2::threads::{
-    Ask, PermissionMode, QueuedMessage, RequestAnswer, ThreadAccess, ThreadInfo, ThreadQueue,
-    ThreadRequest,
+    Ask, HandoffPlan, HandoffSubmit, PermissionMode, QueuedMessage, RequestAnswer, RestoreEdge,
+    RestorePlan, ThreadAccess, ThreadCheckpoints, ThreadInfo, ThreadLimit, ThreadQueue,
+    ThreadRequest, ThreadUsage, TurnCheckpoint, TurnDiff,
 };
 use poimen_sdk::control::{Operation, Uuid};
 use std::collections::BTreeMap;
@@ -77,6 +78,43 @@ enum Order {
         thread: Uuid,
         mode: PermissionMode,
     },
+    /// Only reads the checkpoints of its turns (P64).
+    Checkpoints {
+        thread: Uuid,
+    },
+    /// Only reads what a turn changed.
+    Diff {
+        thread: Uuid,
+        turn: Uuid,
+    },
+    /// Without `confirm` it only shows what would change (P65).
+    Restore {
+        thread: Uuid,
+        source: Uuid,
+        edge: RestoreEdge,
+        confirm: Option<String>,
+    },
+    /// A new conversation `id` that goes on from `turn` (P66).
+    Fork {
+        thread: Uuid,
+        id: Uuid,
+        turn: Uuid,
+    },
+    /// Stop its agent process. The conversation stays.
+    Close {
+        thread: Uuid,
+    },
+    /// Go on once by itself when its usage limit ends (P69).
+    Continue {
+        thread: Uuid,
+        text: Option<String>,
+    },
+    /// Without `submit` it only shows what the other provider would get (P67).
+    Handoff {
+        thread: Uuid,
+        vendor: String,
+        submit: Option<HandoffSubmit>,
+    },
 }
 impl Order {
     fn operation(self) -> Operation {
@@ -88,6 +126,7 @@ impl Order {
                 cwd,
                 role: None,
                 mode: None,
+                account: None,
             },
             Self::Send {
                 thread,
@@ -138,6 +177,38 @@ impl Order {
             Self::Resume { thread, version } => Operation::ThreadQueueResume { thread, version },
             Self::Access { thread, vendor } => Operation::ThreadAccess { thread, vendor },
             Self::Allow { thread, mode } => Operation::ThreadSetMode { thread, mode },
+            Self::Checkpoints { thread } => Operation::ThreadCheckpoints { thread },
+            Self::Diff { thread, turn } => Operation::ThreadDiff { thread, turn },
+            Self::Restore {
+                thread,
+                source,
+                edge,
+                confirm,
+            } => Operation::ThreadRestore {
+                thread,
+                source,
+                edge,
+                path: None,
+                confirm,
+            },
+            Self::Fork { thread, id, turn } => Operation::ThreadFork {
+                thread,
+                request_id: id,
+                turn: Some(turn),
+                title: String::new(),
+                worktree: false,
+            },
+            Self::Close { thread } => Operation::ThreadClose { thread },
+            Self::Continue { thread, text } => Operation::ThreadContinue { thread, text },
+            Self::Handoff {
+                thread,
+                vendor,
+                submit,
+            } => Operation::ThreadHandoff {
+                thread,
+                vendor,
+                submit,
+            },
         }
     }
 }
@@ -151,8 +222,15 @@ enum Update {
         info: Box<ThreadInfo>,
         requests: Vec<ThreadRequest>,
         queue: Option<ThreadQueue>,
+        /// What the provider reported, absent if the daemon cannot tell.
+        usage: Option<Box<ThreadUsage>>,
     },
     Access(Box<ThreadAccess>),
+    Checkpoints(Box<ThreadCheckpoints>),
+    Diff(Box<TurnDiff>),
+    /// What a restore would change, or what it changed if it has a backup.
+    Restore(Box<RestorePlan>),
+    Handoff(Box<HandoffPlan>),
     /// Whether the daemon took an order, or the code of its refusal.
     Answer(Order, Result<(), String>),
     Offline(String),
@@ -210,6 +288,37 @@ enum Mode {
     },
     /// What the agent may do, and the one of the available modes to choose.
     Access(usize),
+    /// What the provider reported about tokens, context and spend (#464).
+    Usage {
+        top: usize,
+    },
+    /// What a turn changed, and what can be done from it (#463).
+    Turn {
+        turn: Uuid,
+        top: usize,
+    },
+    /// What a restore would change, until the user says yes or no.
+    Restore {
+        turn: Uuid,
+        plan: Box<RestorePlan>,
+        top: usize,
+    },
+    /// The usage limit that stopped it, and how it can go on (#464).
+    Limit,
+    /// Which other provider goes on.
+    Switch(usize),
+    /// What the other provider gets, until the user sends it or not.
+    Handoff {
+        top: usize,
+    },
+}
+
+/// What goes to another provider. The same request is sent again until the
+/// daemon takes it, so it cannot arrive twice.
+struct Handoff {
+    plan: HandoffPlan,
+    id: Uuid,
+    draft: Draft,
 }
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Choice {
@@ -241,6 +350,12 @@ struct Talk {
     access_of: String,
     /// The width of the rows of the items.
     columns: usize,
+    /// The last usage the daemon gave, and when.
+    usage: Option<(ThreadUsage, std::time::Instant)>,
+    checkpoints: Option<ThreadCheckpoints>,
+    /// What the turn on the screen changed, or why it cannot be read.
+    diff: Option<Result<TurnDiff, String>>,
+    handoff: Option<Handoff>,
 }
 
 pub(crate) struct Chat {
@@ -291,7 +406,7 @@ impl Chat {
     pub(crate) fn open(&mut self, workspace: String, cwd: PathBuf, config: &poimen_config::Config) {
         let vendors = config.vendors.iter();
         self.vendors = vendors
-            .filter(|(_, v)| v.acp_mode.is_some() && !v.disabled)
+            .filter(|(_, v)| v.acp_mode.is_some() && v.available())
             .map(|(name, _)| name.clone())
             .collect();
         self.workspace = workspace;
@@ -338,6 +453,10 @@ impl Chat {
             access: None,
             access_of: String::new(),
             columns: 0,
+            usage: None,
+            checkpoints: None,
+            diff: None,
+            handoff: None,
         });
         self.link.watch(Watch::Thread(thread));
     }
@@ -382,8 +501,12 @@ impl Chat {
                 info,
                 requests,
                 queue,
+                usage,
             } => {
                 if let Some(talk) = &mut self.talk {
+                    if usage.is_some() {
+                        talk.usage = usage.map(|u| (*u, std::time::Instant::now()));
+                    }
                     talk.read(cut, events);
                     if let Mode::Answer { request, .. } = talk.mode
                         && !requests.iter().any(|r| r.request == request)
@@ -392,6 +515,10 @@ impl Chat {
                         self.note = "That request does not wait any more".into();
                     }
                     talk.info = Some(*info);
+                    if talk.mode == Mode::Limit && talk.limit().is_none() {
+                        talk.mode = Mode::Read;
+                        self.note = "The usage limit does not stop it any more".into();
+                    }
                     talk.requests = requests;
                     talk.queue = queue;
                     let asks = |id: &Uuid| talk.requests.iter().any(|r| r.request == *id);
@@ -417,6 +544,56 @@ impl Chat {
                         *at = now.unwrap_or(0);
                     }
                     talk.access = Some(*access);
+                }
+            }
+            Update::Checkpoints(points) => {
+                if let Some(talk) = self.talk.as_mut().filter(|t| t.thread == points.thread) {
+                    talk.checkpoints = Some(*points);
+                }
+            }
+            Update::Diff(diff) => {
+                if let Some(talk) = self.talk.as_mut().filter(|t| t.thread == diff.thread)
+                    && matches!(talk.mode, Mode::Turn { turn, .. } if turn == diff.turn)
+                {
+                    talk.diff = Some(Ok(*diff));
+                }
+            }
+            Update::Restore(plan) => {
+                let Some(talk) = self.talk.as_mut().filter(|t| t.thread == plan.thread) else {
+                    return;
+                };
+                let turn = match talk.mode {
+                    Mode::Turn { turn, .. } | Mode::Restore { turn, .. } => Some(turn),
+                    _ => None,
+                };
+                if plan.backup.is_none() {
+                    // A preview for a view that the user already left is not shown.
+                    if let Some(turn) = turn {
+                        talk.mode = Mode::Restore { turn, plan, top: 0 };
+                    }
+                    return;
+                }
+                // The files changed: say so wherever the user is now.
+                self.note = match plan.edge {
+                    RestoreEdge::Undo => "Undone. u undoes this too".into(),
+                    _ => "Restored. u undoes it".into(),
+                };
+                let thread = plan.thread;
+                self.order(Order::Checkpoints { thread });
+            }
+            Update::Handoff(plan) => {
+                if let Some(talk) = self.talk.as_mut().filter(|t| t.thread == plan.thread)
+                    && matches!(talk.mode, Mode::Limit | Mode::Switch(_))
+                {
+                    let mut draft = Draft::default();
+                    draft.insert(&plan.context);
+                    let id = Uuid::now_v7();
+                    talk.handoff = Some(Handoff {
+                        plan: *plan,
+                        id,
+                        draft,
+                    });
+                    talk.mode = Mode::Handoff { top: 0 };
                 }
             }
             Update::Answer(order, result) => self.answered(order, result),
@@ -507,6 +684,70 @@ impl Chat {
                 self.note = format!("From the next turn on: {}", view::level(mode).0);
             }
             (Order::Allow { .. }, Err(why)) => self.note = format!("Not changed: {why}"),
+            (Order::Checkpoints { .. } | Order::Diff { .. } | Order::Restore { .. }, Ok(())) => {}
+            (Order::Checkpoints { thread }, Err(why)) => {
+                if let Some(talk) = self.talk.as_mut().filter(|t| t.thread == thread) {
+                    talk.checkpoints = Some(ThreadCheckpoints {
+                        thread,
+                        backups: vec![],
+                        checkpoints: vec![],
+                        omitted: 0,
+                    });
+                }
+                self.note = format!("The checkpoints cannot be read: {why}");
+            }
+            (Order::Diff { thread, turn }, Err(why)) => {
+                if let Some(talk) = self.talk.as_mut().filter(|t| t.thread == thread)
+                    && matches!(talk.mode, Mode::Turn { turn: now, .. } if now == turn)
+                {
+                    talk.diff = Some(Err(why));
+                }
+            }
+            (Order::Restore { thread, .. }, Err(why)) => {
+                if let Some(talk) = self.talk.as_mut().filter(|t| t.thread == thread)
+                    && let Mode::Restore { turn, .. } = talk.mode
+                {
+                    talk.mode = Mode::Turn { turn, top: 0 };
+                }
+                self.note = format!("Not restored: {why}");
+            }
+            (Order::Fork { thread, id, .. }, Ok(())) => {
+                if self.talk.as_ref().is_some_and(|t| t.thread == thread) {
+                    self.enter(id, Mode::Read);
+                    self.note =
+                        "A new conversation from that turn. The other one did not change".into();
+                }
+            }
+            (Order::Fork { .. }, Err(why)) => self.note = format!("Not forked: {why}"),
+            (Order::Close { .. }, Ok(())) => {}
+            (Order::Close { .. }, Err(why)) => {
+                self.note = format!("Its agent did not close: {why}")
+            }
+            (Order::Continue { .. }, Ok(())) => {
+                self.note = "It goes on by itself once, when the limit ends".into();
+            }
+            (Order::Continue { .. }, Err(why)) => self.note = format!("Not scheduled: {why}"),
+            (Order::Handoff { submit: None, .. }, Ok(())) => {}
+            (Order::Handoff { submit: None, .. }, Err(why)) => {
+                self.note = format!("Cannot switch: {why}");
+            }
+            (
+                Order::Handoff {
+                    thread,
+                    vendor,
+                    submit: Some(_),
+                },
+                result,
+            ) => match result {
+                Err(why) => self.note = format!("Not switched: {why}"),
+                Ok(()) => {
+                    if let Some(talk) = self.talk.as_mut().filter(|t| t.thread == thread) {
+                        talk.handoff = None;
+                        talk.mode = Mode::Read;
+                    }
+                    self.note = format!("{} answers from now on", text::line(&vendor));
+                }
+            },
             (Order::Access { .. }, Ok(())) => {}
             (Order::Access { thread, .. }, Err(why)) => {
                 if let Some(talk) = self.talk.as_mut().filter(|t| t.thread == thread) {
@@ -538,10 +779,14 @@ impl Chat {
     /// Text from the clipboard. It never acts as keys.
     fn paste(&mut self, text: &str) {
         match &mut self.talk {
-            Some(talk) if talk.mode == Mode::Write => match &mut talk.editing {
-                Some((_, draft)) => draft.insert(text),
-                None => self.drafts.entry(talk.thread).or_default().insert(text),
-            },
+            Some(talk) if talk.mode == Mode::Write => {
+                match (&mut talk.editing, &mut talk.handoff) {
+                    (Some((_, draft)), _) | (None, Some(Handoff { draft, .. })) => {
+                        draft.insert(text)
+                    }
+                    (None, None) => self.drafts.entry(talk.thread).or_default().insert(text),
+                }
+            }
             Some(Talk {
                 mode: Mode::Answer { .. },
                 form: Some((_, form)),
@@ -554,6 +799,16 @@ impl Chat {
     fn scroll(&mut self, down: bool) {
         let by = if down { 3 } else { -3 };
         match &mut self.talk {
+            Some(Talk {
+                mode:
+                    Mode::Usage { top }
+                    | Mode::Turn { top, .. }
+                    | Mode::Restore { top, .. }
+                    | Mode::Handoff { top },
+                ..
+            }) => {
+                *top = top.saturating_add_signed(by);
+            }
             Some(talk) => talk.step(by, self.size),
             None => self.select(by.signum()),
         }
@@ -582,6 +837,24 @@ impl Chat {
             Mode::Answer { .. } => self.answer_key(key.code),
             Mode::Queue { .. } => self.queue_key(key.code),
             Mode::Access(_) => self.access_key(key.code),
+            Mode::Usage { ref mut top } => {
+                let page = view::usage_page(self.size.1);
+                match key.code {
+                    KeyCode::Esc | KeyCode::Char('q' | 'U') => talk.mode = Mode::Read,
+                    KeyCode::Char('j') | KeyCode::Down => *top = top.saturating_add(1),
+                    KeyCode::Char('k') | KeyCode::Up => *top = top.saturating_sub(1),
+                    KeyCode::PageDown | KeyCode::Char(' ') => *top = top.saturating_add(page),
+                    KeyCode::PageUp => *top = top.saturating_sub(page),
+                    KeyCode::Home | KeyCode::Char('g') => *top = 0,
+                    KeyCode::End | KeyCode::Char('G') => *top = usize::MAX,
+                    _ => {}
+                }
+            }
+            Mode::Turn { .. } => self.turn_key(key.code),
+            Mode::Restore { .. } => self.restore_key(key.code),
+            Mode::Limit => self.limit_key(key.code),
+            Mode::Switch(_) => self.switch_key(key.code),
+            Mode::Handoff { .. } => self.handoff_key(key.code),
             Mode::Read if !control => self.read_key(key.code),
             Mode::Read => {}
         }
@@ -616,7 +889,7 @@ impl Chat {
 
     fn create(&mut self) {
         if self.vendors.is_empty() {
-            self.note = "No agent can talk here: set acp_mode in a vendor of config.toml".into();
+            self.note = "No agent can chat yet: install an ACP adapter".into();
             return;
         }
         let id = Uuid::now_v7();
@@ -633,7 +906,7 @@ impl Chat {
     fn choose_vendor(&mut self) {
         if let Some(talk) = &mut self.talk {
             match &self.vendors[..] {
-                [] => self.note = "No agent: set acp_mode in a vendor of config.toml".into(),
+                [] => self.note = "No agent can chat yet: install an ACP adapter".into(),
                 [one] => talk.vendor = Some(one.clone()),
                 _ => talk.mode = Mode::Vendor(0),
             }
@@ -674,6 +947,22 @@ impl Chat {
                 }
             }
             KeyCode::Char('Q') => self.note = "Nothing waits in the queue".into(),
+            KeyCode::Char('U') => talk.mode = Mode::Usage { top: 0 },
+            KeyCode::Char('d') => match talk.focused() {
+                Some(turn) => {
+                    talk.mode = Mode::Turn { turn, top: 0 };
+                    talk.diff = None;
+                    let thread = talk.thread;
+                    self.order(Order::Checkpoints { thread });
+                    self.order(Order::Diff { thread, turn });
+                }
+                None => self.note = "No turn yet".into(),
+            },
+            KeyCode::Char('f') => self.fork(),
+            KeyCode::Char('L') => match talk.limit() {
+                Some(_) => talk.mode = Mode::Limit,
+                None => self.note = "No usage limit stopped this conversation".into(),
+            },
             KeyCode::Char('M') => {
                 let access = talk.access.as_ref();
                 let now = access.and_then(|a| a.available.iter().position(|m| Some(*m) == a.mode));
@@ -724,15 +1013,19 @@ impl Chat {
 
     fn write_key(&mut self, code: KeyCode, modifiers: KeyModifiers) {
         let Some(talk) = &mut self.talk else { return };
-        let editing = talk.editing.is_some();
-        let draft = match &mut talk.editing {
-            Some((_, draft)) => draft,
-            None => self.drafts.entry(talk.thread).or_default(),
+        let handing = talk.handoff.is_some();
+        let editing = talk.editing.is_some() || handing;
+        let draft = match (&mut talk.editing, &mut talk.handoff) {
+            (Some((_, draft)), _) | (None, Some(Handoff { draft, .. })) => draft,
+            (None, None) => self.drafts.entry(talk.thread).or_default(),
         };
         let most = self.size.0;
         let control = modifiers.contains(KeyModifiers::CONTROL);
         let alt = modifiers.contains(KeyModifiers::ALT);
         match code {
+            // Back to what the other provider gets, to read it again.
+            KeyCode::Esc if handing => talk.mode = Mode::Handoff { top: 0 },
+            KeyCode::Enter if handing => draft.insert("\n"),
             KeyCode::Esc => {
                 talk.editing = None;
                 talk.mode = Mode::Read;
@@ -756,6 +1049,230 @@ impl Chat {
             KeyCode::End => draft.go(most, 0, Some(usize::MAX)),
             _ => {}
         }
+    }
+
+    /// The changes of a turn. Its checkpoints say what can be restored.
+    fn turn_key(&mut self, code: KeyCode) {
+        let page = view::usage_page(self.size.1);
+        let Some(talk) = &mut self.talk else { return };
+        let Mode::Turn { turn, top } = &mut talk.mode else {
+            return;
+        };
+        let turn = *turn;
+        let (edge, at, side) = match code {
+            KeyCode::Esc | KeyCode::Char('q' | 'd') => {
+                talk.mode = Mode::Read;
+                return;
+            }
+            KeyCode::Char('j') | KeyCode::Down => return *top = top.saturating_add(1),
+            KeyCode::Char('k') | KeyCode::Up => return *top = top.saturating_sub(1),
+            KeyCode::PageDown | KeyCode::Char(' ') => return *top = top.saturating_add(page),
+            KeyCode::PageUp => return *top = top.saturating_sub(page),
+            KeyCode::Home | KeyCode::Char('g') => return *top = 0,
+            KeyCode::End | KeyCode::Char('G') => return *top = usize::MAX,
+            KeyCode::Char('f') => return self.fork(),
+            KeyCode::Char('r') => (RestoreEdge::Start, "start", "before"),
+            KeyCode::Char('R') => (RestoreEdge::End, "end", "after"),
+            KeyCode::Char('u') => (RestoreEdge::Undo, "", ""),
+            _ => return,
+        };
+        let thread = talk.thread;
+        let Some(points) = &talk.checkpoints else {
+            self.note = "Still loading".into();
+            return;
+        };
+        let source = if edge == RestoreEdge::Undo {
+            match points.backups.first() {
+                Some(backup) => *backup,
+                None => {
+                    self.note = "No restore to undo in this conversation".into();
+                    return;
+                }
+            }
+        } else {
+            match talk.point(turn, at) {
+                Some(p) if p.state == "saved" => turn,
+                found => {
+                    let state = found.map_or("none", |p| &p.state);
+                    self.note =
+                        format!("No checkpoint {side} this turn ({state}): nothing to restore");
+                    return;
+                }
+            }
+        };
+        self.order(Order::Restore {
+            thread,
+            source,
+            edge,
+            confirm: None,
+        });
+    }
+
+    /// Only `y` restores the exact preview on the screen.
+    fn restore_key(&mut self, code: KeyCode) {
+        let page = view::usage_page(self.size.1);
+        let Some(talk) = &mut self.talk else { return };
+        let Mode::Restore { turn, plan, top } = &mut talk.mode else {
+            return;
+        };
+        match code {
+            KeyCode::Char('y') => {
+                let order = Order::Restore {
+                    thread: plan.thread,
+                    source: plan.source,
+                    edge: plan.edge,
+                    confirm: Some(plan.confirm.clone()),
+                };
+                // Out of the preview, so a second y cannot send it again.
+                talk.mode = Mode::Turn {
+                    turn: *turn,
+                    top: 0,
+                };
+                self.note = "Restoring".into();
+                self.order(order);
+            }
+            KeyCode::Char('n' | 'q') | KeyCode::Esc => {
+                talk.mode = Mode::Turn {
+                    turn: *turn,
+                    top: 0,
+                };
+            }
+            KeyCode::Char('j') | KeyCode::Down => *top = top.saturating_add(1),
+            KeyCode::Char('k') | KeyCode::Up => *top = top.saturating_sub(1),
+            KeyCode::PageDown | KeyCode::Char(' ') => *top = top.saturating_add(page),
+            KeyCode::PageUp => *top = top.saturating_sub(page),
+            _ => {}
+        }
+    }
+
+    fn limit_key(&mut self, code: KeyCode) {
+        let others = self.others();
+        let Some(talk) = &mut self.talk else { return };
+        let Some(limit) = talk.limit() else {
+            talk.mode = Mode::Read;
+            return;
+        };
+        let scheduled = limit.state == "scheduled";
+        let ends = limit.resets_at_ms;
+        let thread = talk.thread;
+        match code {
+            KeyCode::Esc | KeyCode::Char('q' | 'L') => talk.mode = Mode::Read,
+            KeyCode::Char('c') if scheduled => self.note = "It already goes on by itself".into(),
+            KeyCode::Char('c') if ends.is_none() => {
+                self.note = "The provider did not say when it ends: write when you want".into();
+            }
+            KeyCode::Char('c') if ends.is_some_and(|at| at <= now_ms()) => {
+                self.note = "The limit already ended: write when you want it to go on".into();
+            }
+            KeyCode::Char('c') => self.order(Order::Continue { thread, text: None }),
+            KeyCode::Char('p') => match &others[..] {
+                [] => self.note = "No other agent can chat here".into(),
+                [one] => {
+                    let vendor = one.clone();
+                    self.hand_to(vendor);
+                }
+                _ => talk.mode = Mode::Switch(0),
+            },
+            _ => {}
+        }
+    }
+
+    /// Ask what `vendor` would get. The open agent of this one closes first,
+    /// as the screen said before the user chose.
+    fn hand_to(&mut self, vendor: String) {
+        let Some(talk) = &self.talk else { return };
+        let thread = talk.thread;
+        if talk.info.as_ref().is_some_and(|i| i.agent) {
+            self.order(Order::Close { thread });
+        }
+        self.order(Order::Handoff {
+            thread,
+            vendor,
+            submit: None,
+        });
+    }
+
+    /// The agents that are not the one of this conversation.
+    fn others(&self) -> Vec<String> {
+        let now = self.talk.as_ref().and_then(|t| t.info.as_ref());
+        let now = now.and_then(|i| i.vendor.as_ref());
+        let all = self.vendors.iter().filter(|v| Some(*v) != now);
+        all.cloned().collect()
+    }
+
+    fn switch_key(&mut self, code: KeyCode) {
+        let others = self.others();
+        let Some(talk) = &mut self.talk else { return };
+        let Mode::Switch(at) = &mut talk.mode else {
+            return;
+        };
+        match code {
+            KeyCode::Char('j') | KeyCode::Down => {
+                *at = (*at + 1).min(others.len().saturating_sub(1))
+            }
+            KeyCode::Char('k') | KeyCode::Up => *at = at.saturating_sub(1),
+            KeyCode::Enter => {
+                if let Some(vendor) = others.get(*at).cloned() {
+                    self.hand_to(vendor);
+                }
+            }
+            KeyCode::Esc | KeyCode::Char('q') => talk.mode = Mode::Limit,
+            _ => {}
+        }
+    }
+
+    /// Only `y` sends, and only the text on the screen.
+    fn handoff_key(&mut self, code: KeyCode) {
+        let page = view::usage_page(self.size.1);
+        let Some(talk) = &mut self.talk else { return };
+        let (Mode::Handoff { top }, Some(handoff)) = (&mut talk.mode, &talk.handoff) else {
+            talk.mode = Mode::Read;
+            return;
+        };
+        match code {
+            KeyCode::Char('y') if handoff.draft.text.trim().is_empty() => {
+                self.note = "Write what it gets first: e".into();
+            }
+            KeyCode::Char('y') => {
+                let order = Order::Handoff {
+                    thread: talk.thread,
+                    vendor: handoff.plan.vendor.clone(),
+                    submit: Some(HandoffSubmit {
+                        request_id: handoff.id,
+                        confirm: handoff.plan.confirm.clone(),
+                        text: handoff.draft.text.clone(),
+                    }),
+                };
+                self.note = "Sending".into();
+                self.order(order);
+            }
+            KeyCode::Char('e') => talk.mode = Mode::Write,
+            KeyCode::Char('n' | 'q') | KeyCode::Esc => {
+                talk.handoff = None;
+                talk.mode = Mode::Read;
+            }
+            KeyCode::Char('j') | KeyCode::Down => *top = top.saturating_add(1),
+            KeyCode::Char('k') | KeyCode::Up => *top = top.saturating_sub(1),
+            KeyCode::PageDown | KeyCode::Char(' ') => *top = top.saturating_add(page),
+            KeyCode::PageUp => *top = top.saturating_sub(page),
+            _ => {}
+        }
+    }
+
+    /// A new conversation from the focused turn. This one does not change.
+    fn fork(&mut self) {
+        let Some(talk) = &self.talk else { return };
+        let turn = match talk.mode {
+            Mode::Turn { turn, .. } => Some(turn),
+            _ => talk.focused(),
+        };
+        let Some(turn) = turn else {
+            self.note = "No turn yet".into();
+            return;
+        };
+        let (thread, id) = (talk.thread, Uuid::now_v7());
+        self.note = "Forking".into();
+        self.order(Order::Fork { thread, id, turn });
     }
 
     /// Replace the waiting message with what the user wrote.
@@ -995,7 +1512,31 @@ impl Chat {
     }
 }
 
+fn now_ms() -> i64 {
+    let since = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH);
+    since.map_or(0, |d| d.as_millis() as i64)
+}
+
 impl Talk {
+    /// The turn of the cursor, or the last one.
+    fn focused(&self) -> Option<Uuid> {
+        let at = self
+            .spot
+            .map_or(self.items.len().checked_sub(1), |(item, _)| Some(item));
+        at.and_then(|at| self.items.get(at)).map(|item| item.turn)
+    }
+
+    /// The usage limit that keeps it stopped, if any.
+    fn limit(&self) -> Option<&ThreadLimit> {
+        let limit = self.info.as_ref()?.limit.as_ref()?;
+        matches!(&*limit.state, "waiting" | "scheduled").then_some(limit)
+    }
+
+    fn point(&self, turn: Uuid, edge: &str) -> Option<&TurnCheckpoint> {
+        let all = self.checkpoints.as_ref()?.checkpoints.iter();
+        all.rev().find(|p| p.turn == turn && p.edge == edge)
+    }
+
     fn loading_turn(&self) -> bool {
         self.info
             .as_ref()

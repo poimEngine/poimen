@@ -58,6 +58,8 @@ struct DaemonConn {
     stream: UnixStream,
     next_id: u64,
     pending_directory: Option<Directory>,
+    /// When any client last looked at each session (#71), from the latest list.
+    seen: BTreeMap<SessionId, u64>,
     coordination: bool,
     close_empty: bool,
 }
@@ -94,6 +96,7 @@ impl DaemonConn {
             stream,
             next_id: 1,
             pending_directory: None,
+            seen: BTreeMap::new(),
             coordination: false,
             close_empty: false,
         };
@@ -630,60 +633,65 @@ fn load_sessions(
         );
     }
     match daemon.call(RequestBody::List)? {
-        ResponseBody::Sessions { sessions } => Ok(sessions
-            .into_iter()
-            .filter(|s| {
-                matches!(
-                    s.state,
-                    StateInfo::Running | StateInfo::Starting | StateInfo::Stopping
-                )
-            })
-            .map(|s| {
-                let child_pid = if matches!(s.state, StateInfo::Starting) {
-                    None
-                } else {
-                    read_meta(&session_dir(runtime_dir, s.id))
-                        .ok()
-                        .map(|m| m.child_pid)
-                };
-                let (workspace, tab, pane_id) = match s.topology {
-                    Some(t) => (Some(t.workspace), Some(t.tab), Some(t.pane.to_string())),
-                    None => (None, None, None),
-                };
-                let (memory_bytes, activity) = prev_map
-                    .get(&s.id)
-                    .copied()
-                    .unwrap_or((None, AgentActivity::Idle));
-                let agent = agent_by_session.get(&s.id).copied();
-                let names = SessionNames {
-                    workspace: workspace.and_then(|w| labels.get(&w.to_string()).cloned()),
-                    tab: tab.and_then(|t| labels.get(&t.to_string()).cloned()),
-                    pane: pane_id.as_ref().and_then(|p| labels.get(p).cloned()),
-                };
-                let mark = match agent.and_then(|a| a.provider.as_deref()) {
-                    Some(p) => Some(crate::marks::provider_mark(p)),
-                    None => {
-                        child_pid.and_then(|pid| crate::marks::foreground_mark(pid, &proc_table))
+        ResponseBody::Sessions { sessions } => Ok({
+            daemon.seen = sessions
+                .iter()
+                .filter_map(|s| Some((s.id, s.seen_at_ms?)))
+                .collect();
+            sessions
+                .into_iter()
+                .filter(|s| {
+                    matches!(
+                        s.state,
+                        StateInfo::Running | StateInfo::Starting | StateInfo::Stopping
+                    )
+                })
+                .map(|s| {
+                    let child_pid = if matches!(s.state, StateInfo::Starting) {
+                        None
+                    } else {
+                        read_meta(&session_dir(runtime_dir, s.id))
+                            .ok()
+                            .map(|m| m.child_pid)
+                    };
+                    let (workspace, tab, pane_id) = match s.topology {
+                        Some(t) => (Some(t.workspace), Some(t.tab), Some(t.pane.to_string())),
+                        None => (None, None, None),
+                    };
+                    let (memory_bytes, activity) = prev_map
+                        .get(&s.id)
+                        .copied()
+                        .unwrap_or((None, AgentActivity::Unknown));
+                    let agent = agent_by_session.get(&s.id).copied();
+                    let names = SessionNames {
+                        workspace: workspace.and_then(|w| labels.get(&w.to_string()).cloned()),
+                        tab: tab.and_then(|t| labels.get(&t.to_string()).cloned()),
+                        pane: pane_id.as_ref().and_then(|p| labels.get(p).cloned()),
+                    };
+                    let mark = match agent.and_then(|a| a.provider.as_deref()) {
+                        Some(p) => Some(crate::marks::provider_mark(p)),
+                        None => child_pid
+                            .and_then(|pid| crate::marks::foreground_mark(pid, &proc_table)),
+                    };
+                    SessionSummary {
+                        id: s.id,
+                        state: s.state,
+                        attached_clients: s.attached_clients,
+                        child_pid,
+                        workspace,
+                        tab,
+                        pane_id,
+                        memory_bytes,
+                        agent_name: agent.map(|a| a.name.clone()),
+                        agent_role: agent.and_then(|a| a.role.clone()),
+                        agent_provider: agent.and_then(|a| a.provider.clone()),
+                        activity,
+                        names,
+                        mark,
                     }
-                };
-                SessionSummary {
-                    id: s.id,
-                    state: s.state,
-                    attached_clients: s.attached_clients,
-                    child_pid,
-                    workspace,
-                    tab,
-                    pane_id,
-                    memory_bytes,
-                    agent_name: agent.map(|a| a.name.clone()),
-                    agent_role: agent.and_then(|a| a.role.clone()),
-                    agent_provider: agent.and_then(|a| a.provider.clone()),
-                    activity,
-                    names,
-                    mark,
-                }
-            })
-            .collect()),
+                })
+                .collect()
+        }),
         other => Err(format!("unexpected list reply: {other:?}")),
     }
 }
@@ -716,17 +724,18 @@ fn load_pending(daemon: &mut DaemonConn) -> Vec<poimen_protocol::PendingJoinInfo
     }
 }
 
-/// Approve or deny the request whose code the user confirmed; returns what to tell the user.
-fn answer_pending(daemon: &mut DaemonConn, code: &str, approve: bool) -> String {
+/// Approve or deny the request whose ID and code the user confirmed; returns what to tell the user.
+fn answer_pending(daemon: &mut DaemonConn, who: &str, approve: bool) -> String {
     let body = if approve {
         RequestBody::MeshApprove {
-            who: code.to_owned(),
+            who: who.to_owned(),
         }
     } else {
         RequestBody::MeshDeny {
-            who: code.to_owned(),
+            who: who.to_owned(),
         }
     };
+    let code = who.rsplit('@').next().unwrap_or(who);
     match daemon.call(body) {
         Ok(ResponseBody::Error { message, .. }) => message,
         Ok(_) if approve => format!("approved {code}"),
@@ -736,10 +745,78 @@ fn answer_pending(daemon: &mut DaemonConn, code: &str, approve: bool) -> String 
 }
 
 /// `answer_pending`, then bring the open Hosts modal up to date.
-fn answer_and_refresh(daemon: &mut DaemonConn, state: &mut ViewState, code: &str, approve: bool) {
-    state.network.note = answer_pending(daemon, code, approve);
+fn answer_and_refresh(daemon: &mut DaemonConn, state: &mut ViewState, who: &str, approve: bool) {
+    state.network.note = answer_pending(daemon, who, approve);
     state.pending_confirm = None;
     refresh_network(daemon, state);
+}
+
+/// The clients of every workspace in the tree, read again while their tab is open.
+fn refresh_clients(socket: &Path, state: &mut ViewState) -> bool {
+    use poimen_protocol::clients::Manage;
+    use poimen_sdk::{
+        ControlClient,
+        control::{Operation, Reply},
+    };
+    let workspaces: Vec<String> = state
+        .tree_rows()
+        .iter()
+        .filter_map(|r| match r {
+            TreeRow::Workspace { id, .. } => Some(id.to_string()),
+            _ => None,
+        })
+        .collect();
+    let until = Instant::now() + Duration::from_secs(2);
+    let read = || -> Result<Vec<poimen_protocol::clients::Grant>, String> {
+        let mut client = ControlClient::connect_until(socket, until).map_err(|e| e.to_string())?;
+        let mut all = Vec::new();
+        for workspace in workspaces {
+            let list = Operation::ClientManage {
+                workspace,
+                command: Manage::List,
+            };
+            match client.call_until(list, until).map_err(|e| e.to_string())? {
+                Reply::Clients { entries, .. } => all.extend(entries),
+                _ => return Err("unexpected reply".into()),
+            }
+        }
+        Ok(all)
+    };
+    let (clients, note) = match read() {
+        Ok(clients) => (clients, String::new()),
+        Err(e) => (Vec::new(), format!("Cannot list clients: {e}")),
+    };
+    let ids = |v: &[poimen_protocol::clients::Grant]| {
+        v.iter()
+            .map(|g| (g.id, g.version, g.state))
+            .collect::<Vec<_>>()
+    };
+    let changed =
+        ids(&clients) != ids(&state.network.clients) || note != state.network.clients_note;
+    state.network.clients = clients;
+    state.network.clients_note = note;
+    if state.network.tab == network::Tab::Clients {
+        state.overlay_selected = state
+            .overlay_selected
+            .min(state.network.clients.len().saturating_sub(1));
+    }
+    changed
+}
+
+/// Take a client's access back; its connections close at once.
+fn revoke_client(socket: &Path, workspace: String, id: poimen_protocol::v2::Uuid) -> String {
+    use poimen_protocol::clients::Manage;
+    use poimen_sdk::{ControlClient, control::Operation};
+    let until = Instant::now() + Duration::from_secs(5);
+    let revoke = Operation::ClientManage {
+        workspace,
+        command: Manage::Revoke { id },
+    };
+    match ControlClient::connect_until(socket, until).and_then(|mut c| c.call_until(revoke, until))
+    {
+        Ok(_) => "Client revoked. Its connections are closed.".into(),
+        Err(e) => format!("Could not revoke the client: {e}"),
+    }
 }
 
 fn refresh_network(daemon: &mut DaemonConn, state: &mut ViewState) -> bool {
@@ -761,15 +838,9 @@ fn refresh_network(daemon: &mut DaemonConn, state: &mut ViewState) -> bool {
     state.network.role = role;
     let changed =
         fleet != state.fleet || pending != state.pending || status != state.network.status;
-    if let Some(i) = network::request_index(state)
-        && state.pending.get(i).map(|p| (&p.member, &p.code))
-            != pending.get(i).map(|p| (&p.member, &p.code))
-    {
-        state.pending_confirm = None;
-    }
     state.network.status = status;
     state.fleet = fleet;
-    state.pending = pending;
+    network::replace_pending(state, pending);
     changed
 }
 
@@ -1141,6 +1212,26 @@ fn switch_to_tab(
     sync_selected_to_focused(state);
 }
 
+/// Ask the terminal for a notification (OSC 9) that `s` needs the user. Only its name goes out,
+/// never what is on its screen.
+fn notify_attention(s: &SessionSummary) {
+    use std::io::Write;
+    let name = s
+        .agent_name
+        .clone()
+        .or_else(|| s.names.pane.clone())
+        .or_else(|| s.pane_id.clone())
+        .unwrap_or_else(|| s.id.to_string());
+    let name: String = name
+        .chars()
+        .filter(|c| c.is_ascii_graphic() || *c == ' ')
+        .take(40)
+        .collect();
+    let mut out = std::io::stdout();
+    let _ = write!(out, "\x1b]9;poimen: {name} needs you\x07");
+    let _ = out.flush();
+}
+
 fn focus_session_anywhere(
     state: &mut ViewState,
     tab_layouts: &mut BTreeMap<TabId, PaneLayout>,
@@ -1346,6 +1437,8 @@ pub fn run_tui(runtime_dir: &Path, poimen_exe: &Path, ascii_only: bool) -> Resul
     let mut last_pane_sizes: BTreeMap<SessionId, (u16, u16)> = BTreeMap::new();
     let mut dirty_panes: BTreeSet<SessionId> = BTreeSet::new();
     let mut tracker = ActivityTracker::default();
+    // False until the first look at the sessions, so a launch does not notify about old news.
+    let mut attention_ready = false;
     let mut last_layout = LayoutMetrics::default();
     let mut actions: Option<crate::layout::actions::Menu> = None;
     let mut closing: Option<ClosePrompt> = None;
@@ -1571,6 +1664,10 @@ pub fn run_tui(runtime_dir: &Path, poimen_exe: &Path, ascii_only: bool) -> Resul
             // Presence and age move on their own: keep the open Hosts modal current.
             if state.overlay == OverlayMode::Machines {
                 needs_draw |= refresh_network(&mut daemon, &mut state);
+                if state.network.tab == network::Tab::Clients {
+                    let socket = poimen_daemon::socket_path(&runtime_dir);
+                    needs_draw |= refresh_clients(&socket, &mut state);
+                }
             }
             if state.overlay == OverlayMode::Plugins {
                 let before = state.plugins.clone();
@@ -1587,10 +1684,15 @@ pub fn run_tui(runtime_dir: &Path, poimen_exe: &Path, ascii_only: bool) -> Resul
             tracker.prune(&live_ids);
             for s in &mut state.sessions {
                 let has_wait = pane_has_pending_wait(s.pane_id.as_deref(), &waits);
+                // A pane outside the active tab keeps its last screen, but it is frozen, not evidence.
+                let screen = holders
+                    .contains_key(&s.id)
+                    .then(|| state.screens.get(&s.id))
+                    .flatten();
                 let act = tracker.observe(
                     s.id,
                     &s.state,
-                    state.screens.get(&s.id),
+                    screen,
                     has_wait,
                     focused_id == Some(s.id),
                     now,
@@ -1600,6 +1702,27 @@ pub fn run_tui(runtime_dir: &Path, poimen_exe: &Path, ascii_only: bool) -> Resul
                     needs_draw = true;
                 }
             }
+            // What another client already looked at is not new here either (#71).
+            for s in &state.sessions {
+                if let Some(&at) = daemon.seen.get(&s.id) {
+                    tracker.apply_seen(s.id, at);
+                }
+            }
+            for session in tracker.take_seen_here() {
+                let _ = daemon.call(RequestBody::MarkSeen { session });
+            }
+            let entered = tracker.take_entered();
+            // The first look at the sessions is not news: only what starts waiting afterwards is.
+            if attention_ready && state.tui.attention_notify {
+                for sid in entered {
+                    if let Some(s) = state.session_by_id(sid)
+                        && tracker.unseen_sessions().contains(&sid)
+                    {
+                        notify_attention(s);
+                    }
+                }
+            }
+            attention_ready = true;
             let new_unseen = tracker.unseen_sessions().clone();
             if state.unseen_attention != new_unseen {
                 state.unseen_attention = new_unseen;
@@ -1906,6 +2029,11 @@ pub fn run_tui(runtime_dir: &Path, poimen_exe: &Path, ascii_only: bool) -> Resul
                 if let Some(key) = key {
                     needs_draw = true;
                     let effect = network::key(&mut state, key);
+                    if state.network.tab == network::Tab::Clients
+                        && matches!(state.network.screen, Screen::Menu)
+                    {
+                        refresh_clients(&poimen_daemon::socket_path(&runtime_dir), &mut state);
+                    }
                     event = if matches!(effect, Effect::Pass) {
                         Event::Key(key)
                     } else {
@@ -1923,8 +2051,14 @@ pub fn run_tui(runtime_dir: &Path, poimen_exe: &Path, ascii_only: bool) -> Resul
                                 }
                             }
                         }
-                        Effect::Answer(code, approve) => {
-                            answer_and_refresh(&mut daemon, &mut state, &code, approve)
+                        Effect::Answer(who, approve) => {
+                            answer_and_refresh(&mut daemon, &mut state, &who, approve)
+                        }
+                        Effect::Revoke(workspace, id) => {
+                            let socket = poimen_daemon::socket_path(&runtime_dir);
+                            state.network.note = revoke_client(&socket, workspace, id);
+                            state.network.screen = Screen::Menu;
+                            refresh_clients(&socket, &mut state);
                         }
                         Effect::Sidebar => {
                             state.remote_tree.hidden = !state.remote_tree.hidden;
@@ -5062,6 +5196,7 @@ mod tests {
             stream: client,
             next_id: 1,
             pending_directory: None,
+            seen: BTreeMap::new(),
             coordination: false,
             close_empty: false,
         };
@@ -5100,7 +5235,7 @@ mod tests {
         assert!(odd.rows.is_empty() && odd.note.is_some());
     }
     #[test]
-    fn approving_or_denying_names_the_code_and_reports_the_daemon_answer() {
+    fn approving_or_denying_names_the_id_and_code_and_reports_the_daemon_answer() {
         let ask = |approve: bool, reply: ResponseBody| {
             let (client, mut server) = UnixStream::pair().unwrap();
             let handle = thread::spawn(move || {
@@ -5123,20 +5258,21 @@ mod tests {
                 stream: client,
                 next_id: 1,
                 pending_directory: None,
+                seen: BTreeMap::new(),
                 coordination: false,
                 close_empty: false,
             };
-            let said = answer_pending(&mut daemon, "ABCD-1234", approve);
+            let said = answer_pending(&mut daemon, "machine@123-456", approve);
             (said, handle.join().unwrap())
         };
         let ok = || ResponseBody::MeshPending { rows: vec![] };
         assert_eq!(
             ask(true, ok()),
-            ("approved ABCD-1234".into(), "ABCD-1234".into())
+            ("approved 123-456".into(), "machine@123-456".into())
         );
         assert_eq!(
             ask(false, ok()),
-            ("denied ABCD-1234".into(), "ABCD-1234".into())
+            ("denied 123-456".into(), "machine@123-456".into())
         );
         // A refusal from the daemon is shown as it is, never reported as done.
         let refused = ResponseBody::Error {
