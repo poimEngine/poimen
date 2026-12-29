@@ -168,6 +168,215 @@
       }
     }
   },
+  "attachment_append": {
+    "invalid_request": {
+      "deadline_ms": 800000,
+      "id": 63,
+      "operation": {
+        "data": "YWJj",
+        "method": "attachment_append",
+        "offset": 0,
+        "principal": "untrusted",
+        "uid": "01990402-0000-7000-8000-000000000028"
+      }
+    },
+    "rejection": {
+      "id": 63,
+      "result": {
+        "code": "invalid_request",
+        "message": "invalid_request",
+        "type": "error"
+      }
+    },
+    "request": {
+      "deadline_ms": 800000,
+      "id": 63,
+      "operation": {
+        "data": "YWJj",
+        "method": "attachment_append",
+        "offset": 0,
+        "uid": "01990402-0000-7000-8000-000000000028"
+      }
+    },
+    "response": {
+      "id": 63,
+      "result": {
+        "confirmed": 3,
+        "type": "attachment_offset",
+        "uid": "01990402-0000-7000-8000-000000000028"
+      }
+    }
+  },
+  "attachment_begin": {
+    "invalid_request": {
+      "deadline_ms": 800000,
+      "id": 62,
+      "operation": {
+        "message_uid": "01990402-0000-7000-8000-000000000016",
+        "method": "attachment_begin",
+        "principal": "untrusted",
+        "sha256": [
+          186,
+          120,
+          22,
+          191,
+          143,
+          1,
+          207,
+          234,
+          65,
+          65,
+          64,
+          222,
+          93,
+          174,
+          34,
+          35,
+          176,
+          3,
+          97,
+          163,
+          150,
+          23,
+          122,
+          156,
+          180,
+          16,
+          255,
+          97,
+          242,
+          0,
+          21,
+          173
+        ],
+        "size": 3,
+        "uid": "01990402-0000-7000-8000-000000000028"
+      }
+    },
+    "rejection": {
+      "id": 62,
+      "result": {
+        "code": "invalid_request",
+        "message": "invalid_request",
+        "type": "error"
+      }
+    },
+    "request": {
+      "deadline_ms": 800000,
+      "id": 62,
+      "operation": {
+        "message_uid": "01990402-0000-7000-8000-000000000016",
+        "method": "attachment_begin",
+        "sha256": [
+          186,
+          120,
+          22,
+          191,
+          143,
+          1,
+          207,
+          234,
+          65,
+          65,
+          64,
+          222,
+          93,
+          174,
+          34,
+          35,
+          176,
+          3,
+          97,
+          163,
+          150,
+          23,
+          122,
+          156,
+          180,
+          16,
+          255,
+          97,
+          242,
+          0,
+          21,
+          173
+        ],
+        "size": 3,
+        "uid": "01990402-0000-7000-8000-000000000028"
+      }
+    },
+    "response": {
+      "id": 62,
+      "result": {
+        "confirmed": 0,
+        "type": "attachment_offset",
+        "uid": "01990402-0000-7000-8000-000000000028"
+      }
+    }
+  },
+  "attention_read": {
+    "invalid_request": {
+      "deadline_ms": 800000,
+      "id": 68,
+      "operation": {
+        "method": "attention_read",
+        "principal": "untrusted",
+        "uid": "01990402-0000-7000-8000-000000000003",
+        "workspace": "w1"
+      }
+    },
+    "rejection": {
+      "id": 68,
+      "result": {
+        "code": "invalid_request",
+        "message": "invalid_request",
+        "type": "error"
+      }
+    },
+    "request": {
+      "deadline_ms": 800000,
+      "id": 68,
+      "operation": {
+        "method": "attention_read",
+        "uid": "01990402-0000-7000-8000-000000000003",
+        "workspace": "w1"
+      }
+    },
+    "response": {
+      "id": 68,
+      "result": {
+        "resource": {
+          "api_version": "v2",
+          "deletion_timestamp": null,
+          "finalizers": [
+            "poimen/execution"
+          ],
+          "generation": 1,
+          "kind": "Attention",
+          "name": "attention",
+          "owner_machine": "local",
+          "resource_version": 1,
+          "spec": {
+            "poimen_thread": "v1",
+            "reason": "permission",
+            "request": "01990402-0000-7000-8000-000000000016",
+            "target": "01990402-0000-7000-8000-000000000014",
+            "turn": "01990402-0000-7000-8000-000000000015"
+          },
+          "status": {
+            "conditions": [],
+            "observed_generation": 1,
+            "phase": "read",
+            "reason": "read",
+            "updated_at": 1800000000000
+          },
+          "uid": "01990402-0000-7000-8000-000000000003",
+          "workspace": "w1"
+        },
+        "type": "resource"
+      }
+    }
+  },
   "cancel": {
     "invalid_request": {
       "deadline_ms": 800000,
@@ -243,6 +452,48 @@
       "result": {
         "found": true,
         "type": "watch_cancelled"
+      }
+    }
+  },
+  "client_manage": {
+    "invalid_request": {
+      "deadline_ms": 800000,
+      "id": 66,
+      "operation": {
+        "command": {
+          "action": "list"
+        },
+        "method": "client_manage",
+        "principal": "untrusted",
+        "workspace": "w1"
+      }
+    },
+    "rejection": {
+      "id": 66,
+      "result": {
+        "code": "invalid_request",
+        "message": "invalid_request",
+        "type": "error"
+      }
+    },
+    "request": {
+      "deadline_ms": 800000,
+      "id": 66,
+      "operation": {
+        "command": {
+          "action": "list"
+        },
+        "method": "client_manage",
+        "workspace": "w1"
+      }
+    },
+    "response": {
+      "id": 66,
+      "result": {
+        "entries": [],
+        "host": null,
+        "type": "clients",
+        "workspace": "w1"
       }
     }
   },
@@ -1713,7 +1964,7 @@
   "thread_answer": {
     "invalid_request": {
       "deadline_ms": 800000,
-      "id": 57,
+      "id": 60,
       "operation": {
         "answer": {
           "id": "allow",
@@ -1727,7 +1978,7 @@
       }
     },
     "rejection": {
-      "id": 57,
+      "id": 60,
       "result": {
         "code": "invalid_request",
         "message": "invalid_request",
@@ -1736,7 +1987,7 @@
     },
     "request": {
       "deadline_ms": 800000,
-      "id": 57,
+      "id": 60,
       "operation": {
         "answer": {
           "id": "allow",
@@ -1749,7 +2000,7 @@
       }
     },
     "response": {
-      "id": 57,
+      "id": 60,
       "result": {
         "request": {
           "ask": {
@@ -1789,18 +2040,18 @@
       }
     }
   },
-  "thread_close": {
+  "thread_checkpoints": {
     "invalid_request": {
       "deadline_ms": 800000,
-      "id": 58,
+      "id": 55,
       "operation": {
-        "method": "thread_close",
+        "method": "thread_checkpoints",
         "principal": "untrusted",
         "thread": "01990402-0000-7000-8000-000000000014"
       }
     },
     "rejection": {
-      "id": 58,
+      "id": 55,
       "result": {
         "code": "invalid_request",
         "message": "invalid_request",
@@ -1809,14 +2060,68 @@
     },
     "request": {
       "deadline_ms": 800000,
-      "id": 58,
+      "id": 55,
+      "operation": {
+        "method": "thread_checkpoints",
+        "thread": "01990402-0000-7000-8000-000000000014"
+      }
+    },
+    "response": {
+      "id": 55,
+      "result": {
+        "checkpoints": {
+          "checkpoints": [
+            {
+              "at_ms": 1766880000000,
+              "commit": "4b825dc642cb6eb9a060e54bf8d69288fbee4904",
+              "edge": "start",
+              "refname": "refs/poimen/checkpoints/01990402-0000-7000-8000-000000000014/01990402-0000-7000-8000-000000000015-start",
+              "state": "saved",
+              "turn": "01990402-0000-7000-8000-000000000015"
+            },
+            {
+              "at_ms": 1766880060000,
+              "detail": "Git failed (exit Some(128))",
+              "edge": "end",
+              "state": "failed",
+              "turn": "01990402-0000-7000-8000-000000000015"
+            }
+          ],
+          "omitted": 0,
+          "thread": "01990402-0000-7000-8000-000000000014"
+        },
+        "type": "thread_checkpoints"
+      }
+    }
+  },
+  "thread_close": {
+    "invalid_request": {
+      "deadline_ms": 800000,
+      "id": 61,
+      "operation": {
+        "method": "thread_close",
+        "principal": "untrusted",
+        "thread": "01990402-0000-7000-8000-000000000014"
+      }
+    },
+    "rejection": {
+      "id": 61,
+      "result": {
+        "code": "invalid_request",
+        "message": "invalid_request",
+        "type": "error"
+      }
+    },
+    "request": {
+      "deadline_ms": 800000,
+      "id": 61,
       "operation": {
         "method": "thread_close",
         "thread": "01990402-0000-7000-8000-000000000014"
       }
     },
     "response": {
-      "id": 58,
+      "id": 61,
       "result": {
         "thread": {
           "agent": true,
@@ -1834,6 +2139,142 @@
           "steering": true,
           "thread": "01990402-0000-7000-8000-000000000014",
           "title": "Parser",
+          "vendor": "claude-acp",
+          "workspace": "w1"
+        },
+        "type": "thread"
+      }
+    }
+  },
+  "thread_context": {
+    "invalid_request": {
+      "deadline_ms": 800000,
+      "id": 67,
+      "operation": {
+        "command": {
+          "action": "status",
+          "attempt": "01990402-0000-7000-8000-00000000001e"
+        },
+        "method": "thread_context",
+        "principal": "untrusted",
+        "thread": "01990402-0000-7000-8000-000000000014"
+      }
+    },
+    "rejection": {
+      "id": 67,
+      "result": {
+        "code": "invalid_request",
+        "message": "invalid_request",
+        "type": "error"
+      }
+    },
+    "request": {
+      "deadline_ms": 800000,
+      "id": 67,
+      "operation": {
+        "command": {
+          "action": "status",
+          "attempt": "01990402-0000-7000-8000-00000000001e"
+        },
+        "method": "thread_context",
+        "thread": "01990402-0000-7000-8000-000000000014"
+      }
+    },
+    "response": {
+      "id": 67,
+      "result": {
+        "context": {
+          "confirm": null,
+          "manifest": {
+            "commit": null,
+            "deferred": [],
+            "dirty": [],
+            "entries": [
+              {
+                "path": "objective",
+                "sha256": "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
+                "size": 5
+              }
+            ],
+            "worktree": null
+          },
+          "result": null,
+          "scope": {
+            "assignment": "01990402-0000-7000-8000-00000000001d",
+            "attempt": "01990402-0000-7000-8000-00000000001e",
+            "expires_ms": 1800000000000,
+            "machine": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+            "manifest_sha256": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+            "origin": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "provider": "claude",
+            "revision": 4,
+            "role": "tester",
+            "thread": "01990402-0000-7000-8000-000000000014",
+            "turn": "01990402-0000-7000-8000-000000000015",
+            "version": 1,
+            "workspace": "w1"
+          },
+          "state": "approved",
+          "transferred_bytes": 5
+        },
+        "type": "thread_context"
+      }
+    }
+  },
+  "thread_continue": {
+    "invalid_request": {
+      "deadline_ms": 800000,
+      "id": 57,
+      "operation": {
+        "method": "thread_continue",
+        "principal": "untrusted",
+        "text": "The limit has ended. Go on.",
+        "thread": "01990402-0000-7000-8000-000000000014"
+      }
+    },
+    "rejection": {
+      "id": 57,
+      "result": {
+        "code": "invalid_request",
+        "message": "invalid_request",
+        "type": "error"
+      }
+    },
+    "request": {
+      "deadline_ms": 800000,
+      "id": 57,
+      "operation": {
+        "method": "thread_continue",
+        "text": "The limit has ended. Go on.",
+        "thread": "01990402-0000-7000-8000-000000000014"
+      }
+    },
+    "response": {
+      "id": 57,
+      "result": {
+        "thread": {
+          "agent": true,
+          "bytes": 700,
+          "created_at_ms": 1800000000000,
+          "cwd": "L3dvcmsvcHJvamVjdA==",
+          "last": 4,
+          "limit": {
+            "message": "The limit has ended. Go on.",
+            "resets_at_ms": 1798452767000,
+            "seen_at_ms": 1798449167000,
+            "state": "scheduled",
+            "turn": "01990402-0000-7000-8000-000000000015"
+          },
+          "mode": "ask",
+          "paused": false,
+          "phase": "idle",
+          "queued": 0,
+          "reason": "created",
+          "requests": 0,
+          "role": "reviewer",
+          "steering": true,
+          "thread": "01990402-0000-7000-8000-000000000014",
+          "title": "Fix the parser",
           "vendor": "claude-acp",
           "workspace": "w1"
         },
@@ -1934,6 +2375,48 @@
       "result": {
         "thread": "01990402-0000-7000-8000-000000000014",
         "type": "thread_deleted"
+      }
+    }
+  },
+  "thread_diff": {
+    "invalid_request": {
+      "deadline_ms": 800000,
+      "id": 56,
+      "operation": {
+        "method": "thread_diff",
+        "principal": "untrusted",
+        "thread": "01990402-0000-7000-8000-000000000014",
+        "turn": "01990402-0000-7000-8000-000000000015"
+      }
+    },
+    "rejection": {
+      "id": 56,
+      "result": {
+        "code": "invalid_request",
+        "message": "invalid_request",
+        "type": "error"
+      }
+    },
+    "request": {
+      "deadline_ms": 800000,
+      "id": 56,
+      "operation": {
+        "method": "thread_diff",
+        "thread": "01990402-0000-7000-8000-000000000014",
+        "turn": "01990402-0000-7000-8000-000000000015"
+      }
+    },
+    "response": {
+      "id": 56,
+      "result": {
+        "diff": {
+          "cut": false,
+          "patch": "diff --git a/src/parser.rs b/src/parser.rs\n-old\n+new\n",
+          "stat": " src/parser.rs | 2 +-\n 1 file changed, 1 insertion(+), 1 deletion(-)",
+          "thread": "01990402-0000-7000-8000-000000000014",
+          "turn": "01990402-0000-7000-8000-000000000015"
+        },
+        "type": "thread_diff"
       }
     }
   },
@@ -2050,6 +2533,50 @@
           "workspace": "w1"
         },
         "type": "thread"
+      }
+    }
+  },
+  "thread_handoff": {
+    "invalid_request": {
+      "deadline_ms": 800000,
+      "id": 65,
+      "operation": {
+        "method": "thread_handoff",
+        "principal": "untrusted",
+        "thread": "01990402-0000-7000-8000-000000000014",
+        "vendor": "review"
+      }
+    },
+    "rejection": {
+      "id": 65,
+      "result": {
+        "code": "invalid_request",
+        "message": "invalid_request",
+        "type": "error"
+      }
+    },
+    "request": {
+      "deadline_ms": 800000,
+      "id": 65,
+      "operation": {
+        "method": "thread_handoff",
+        "thread": "01990402-0000-7000-8000-000000000014",
+        "vendor": "review"
+      }
+    },
+    "response": {
+      "id": 65,
+      "result": {
+        "handoff": {
+          "confirm": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "context": "Review the parser.",
+          "from": "claude-acp",
+          "mode": "plan",
+          "thread": "01990402-0000-7000-8000-000000000014",
+          "vendor": "review",
+          "warning": "New session. Send only the edited text."
+        },
+        "type": "thread_handoff"
       }
     }
   },
@@ -2557,7 +3084,7 @@
   "thread_requests": {
     "invalid_request": {
       "deadline_ms": 800000,
-      "id": 56,
+      "id": 59,
       "operation": {
         "after": 0,
         "method": "thread_requests",
@@ -2567,7 +3094,7 @@
       }
     },
     "rejection": {
-      "id": 56,
+      "id": 59,
       "result": {
         "code": "invalid_request",
         "message": "invalid_request",
@@ -2576,7 +3103,7 @@
     },
     "request": {
       "deadline_ms": 800000,
-      "id": 56,
+      "id": 59,
       "operation": {
         "after": 0,
         "method": "thread_requests",
@@ -2585,7 +3112,7 @@
       }
     },
     "response": {
-      "id": 56,
+      "id": 59,
       "result": {
         "page": {
           "requests": [
@@ -2653,6 +3180,56 @@
       }
     }
   },
+  "thread_restore": {
+    "invalid_request": {
+      "deadline_ms": 800000,
+      "id": 1,
+      "operation": {
+        "edge": "start",
+        "method": "thread_restore",
+        "principal": "untrusted",
+        "source": "01990402-0000-7000-8000-000000000015",
+        "thread": "01990402-0000-7000-8000-000000000014"
+      }
+    },
+    "rejection": {
+      "id": 1,
+      "result": {
+        "code": "invalid_request",
+        "message": "invalid_request",
+        "type": "error"
+      }
+    },
+    "request": {
+      "deadline_ms": 800000,
+      "id": 1,
+      "operation": {
+        "edge": "start",
+        "method": "thread_restore",
+        "source": "01990402-0000-7000-8000-000000000015",
+        "thread": "01990402-0000-7000-8000-000000000014"
+      }
+    },
+    "response": {
+      "id": 1,
+      "result": {
+        "restore": {
+          "confirm": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "edge": "start",
+          "remove": [],
+          "skipped": [],
+          "source": "01990402-0000-7000-8000-000000000015",
+          "staged": [],
+          "thread": "01990402-0000-7000-8000-000000000014",
+          "warning": "Files only. The conversation stays at its current turn. Use thread fork to branch from an earlier turn.",
+          "write": [
+            "src/parser.rs"
+          ]
+        },
+        "type": "thread_restore"
+      }
+    }
+  },
   "thread_send": {
     "invalid_request": {
       "deadline_ms": 800000,
@@ -2687,6 +3264,58 @@
     },
     "response": {
       "id": 46,
+      "result": {
+        "message": {
+          "ahead": 1,
+          "message": "01990402-0000-7000-8000-000000000016",
+          "state": "queued",
+          "thread": "01990402-0000-7000-8000-000000000014",
+          "version": 1
+        },
+        "type": "thread_message"
+      }
+    }
+  },
+  "thread_send_attached": {
+    "invalid_request": {
+      "deadline_ms": 800000,
+      "id": 64,
+      "operation": {
+        "attachments": [
+          "01990402-0000-7000-8000-000000000028"
+        ],
+        "method": "thread_send_attached",
+        "principal": "untrusted",
+        "request_id": "01990402-0000-7000-8000-000000000016",
+        "text": "Read this",
+        "thread": "01990402-0000-7000-8000-000000000014",
+        "vendor": "claude-acp"
+      }
+    },
+    "rejection": {
+      "id": 64,
+      "result": {
+        "code": "invalid_request",
+        "message": "invalid_request",
+        "type": "error"
+      }
+    },
+    "request": {
+      "deadline_ms": 800000,
+      "id": 64,
+      "operation": {
+        "attachments": [
+          "01990402-0000-7000-8000-000000000028"
+        ],
+        "method": "thread_send_attached",
+        "request_id": "01990402-0000-7000-8000-000000000016",
+        "text": "Read this",
+        "thread": "01990402-0000-7000-8000-000000000014",
+        "vendor": "claude-acp"
+      }
+    },
+    "response": {
+      "id": 64,
       "result": {
         "message": {
           "ahead": 1,
@@ -2799,7 +3428,7 @@
   "thread_usage": {
     "invalid_request": {
       "deadline_ms": 800000,
-      "id": 55,
+      "id": 58,
       "operation": {
         "method": "thread_usage",
         "principal": "untrusted",
@@ -2807,7 +3436,7 @@
       }
     },
     "rejection": {
-      "id": 55,
+      "id": 58,
       "result": {
         "code": "invalid_request",
         "message": "invalid_request",
@@ -2816,14 +3445,14 @@
     },
     "request": {
       "deadline_ms": 800000,
-      "id": 55,
+      "id": 58,
       "operation": {
         "method": "thread_usage",
         "thread": "01990402-0000-7000-8000-000000000014"
       }
     },
     "response": {
-      "id": 55,
+      "id": 58,
       "result": {
         "type": "thread_usage",
         "usage": {

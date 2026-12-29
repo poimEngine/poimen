@@ -3,7 +3,7 @@ pub(crate) mod ssh;
 use crate::layout::ViewState;
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use poimen_config::{Mesh, mesh::MeshOption};
-use poimen_protocol::{RequestBody, ResponseBody};
+use poimen_protocol::{PendingJoinInfo, RequestBody, ResponseBody};
 use std::path::Path;
 use std::process::{Command, Stdio};
 use std::sync::mpsc::{self, Receiver};
@@ -15,16 +15,19 @@ pub enum Tab {
     Hosts,
     Network,
     Peers,
+    /// External installations paired with this host (P59).
+    Clients,
     Requests,
     Settings,
     Ssh,
 }
 
-pub(crate) const TABS: [Tab; 6] = [
+pub(crate) const TABS: [Tab; 7] = [
     Tab::Hosts,
     Tab::Network,
     Tab::Peers,
     Tab::Requests,
+    Tab::Clients,
     Tab::Settings,
     Tab::Ssh,
 ];
@@ -185,6 +188,8 @@ pub(crate) enum Screen {
     Ssh(ssh::Form),
     Switch(bool),
     Remove(String),
+    /// Confirm taking a client's access back.
+    Revoke(poimen_protocol::clients::Grant),
     Busy(String),
     Report {
         title: String,
@@ -204,6 +209,9 @@ pub struct View {
     pub role: Option<String>,
     pub(crate) note: String,
     pub(crate) restart: bool,
+    /// The clients of this host's workspaces, or why there are none to show.
+    pub clients: Vec<poimen_protocol::clients::Grant>,
+    pub clients_note: String,
 }
 
 impl View {
@@ -282,6 +290,7 @@ pub(crate) fn len(state: &ViewState) -> usize {
     match state.network.tab {
         Tab::Hosts => state.machine_rows.len(),
         Tab::Peers => state.fleet.rows.len(),
+        Tab::Clients => state.network.clients.len(),
         Tab::Ssh => ssh::rows(state).count(),
         Tab::Requests => state.pending.len(),
         _ => state.network.items().len(),
@@ -306,9 +315,42 @@ pub enum Effect {
     Sidebar,
     Answer(String, bool),
     Ssh,
+    /// Take back the client grant with this id in that workspace.
+    Revoke(String, poimen_protocol::v2::Uuid),
 }
 
-pub(crate) fn request_index(state: &ViewState) -> Option<usize> {
+/// Shared by Hosts and `mesh pending`. Each line fits the 80-column modal.
+pub const PAIRING_SCOPE: &[&str] = &[
+    "Membership allows connections and shares member IDs, presence,",
+    "session counts and memory. No new grants. Existing grants still apply.",
+    "Check each host with poimen mesh grants ID. Use poimen mesh with",
+    "grant (reads), terminals (observe/write), ssh (SSH), quota (execution).",
+    "revoke ID clears local grants. Membership stays.",
+    "remove ID permanently bars this ID as peers receive the updated list.",
+];
+
+/// Track the selected request across refreshes, even when earlier rows disappear.
+pub fn replace_pending(state: &mut ViewState, pending: Vec<PendingJoinInfo>) {
+    if state.network.tab == Tab::Requests {
+        let selected = state.pending.get(state.overlay_selected);
+        let position = selected.and_then(|old| {
+            pending
+                .iter()
+                .position(|p| p.member == old.member && p.code == old.code)
+        });
+        if let Some(index) = position {
+            state.overlay_selected = index;
+        } else {
+            state.overlay_selected = state.overlay_selected.min(pending.len().saturating_sub(1));
+            if state.pending_confirm.take().is_some() {
+                state.network.note = "Request changed or expired. Review again.".into();
+            }
+        }
+    }
+    state.pending = pending;
+}
+
+fn request_index(state: &ViewState) -> Option<usize> {
     match state.network.tab {
         Tab::Hosts => Some(0),
         Tab::Requests => Some(state.overlay_selected),
@@ -399,6 +441,15 @@ pub fn key(state: &mut ViewState, key: KeyEvent) -> Effect {
             }
             return Effect::Handled;
         }
+        Screen::Revoke(grant) => {
+            if code == Char('y') {
+                return Effect::Revoke(grant.workspace.clone(), grant.id);
+            }
+            if code == Char('n') {
+                view.screen = Screen::Menu;
+            }
+            return Effect::Handled;
+        }
         Screen::Switch(on) => {
             if code == Char('y') {
                 return Effect::Save(MeshOption::Enabled(*on));
@@ -427,12 +478,22 @@ pub fn key(state: &mut ViewState, key: KeyEvent) -> Effect {
     {
         match code {
             Char('a') | Enter if code != Enter || tab == self::Tab::Requests => {
-                state.pending_confirm = Some(p.code.clone());
+                let who = p.selector();
+                // The Hosts shortcut must show the same full review as Requests.
+                if tab == self::Tab::Hosts {
+                    select(state, self::Tab::Requests);
+                }
+                state.network.note.clear();
+                state.pending_confirm = Some(who);
                 return Effect::Handled;
             }
-            Char('d') => return Effect::Answer(p.code.clone(), false),
-            Char('y') if state.pending_confirm.as_ref() == Some(&p.code) => {
-                return Effect::Answer(p.code.clone(), true);
+            Char('d') => return Effect::Answer(p.selector(), false),
+            Char('y') if state.pending_confirm.is_some() => {
+                let who = p.selector();
+                if state.pending_confirm.take().as_ref() == Some(&who) {
+                    return Effect::Answer(who, true);
+                }
+                return Effect::Handled;
             }
             Char('n') | Esc if state.pending_confirm.take().is_some() => return Effect::Handled,
             _ => {}
@@ -457,6 +518,19 @@ pub fn key(state: &mut ViewState, key: KeyEvent) -> Effect {
         Char('x') if tab == self::Tab::Peers => {
             if let Some(peer) = state.fleet.rows.get(row) {
                 state.network.screen = Screen::Remove(peer.id.clone());
+            }
+        }
+        Char('x') if tab == self::Tab::Clients => {
+            if let Some(grant) = state.network.clients.get(row) {
+                state.network.note.clear();
+                state.network.screen = Screen::Revoke(grant.clone());
+            }
+        }
+        Enter if tab == self::Tab::Clients => {
+            if let Some(grant) = state.network.clients.get(row) {
+                state
+                    .network
+                    .report("Client ID", grant.endpoint.clone(), true);
             }
         }
         Enter if tab == self::Tab::Peers => {
@@ -496,8 +570,8 @@ pub(crate) enum Update {
     Done(String),
 }
 
-// The helper owns the identity. Keep the one-use invitation out of process arguments.
-fn pairing_code(invitation: &str) -> Option<String> {
+/// The helper owns the identity. Keep the one-use invitation out of helper arguments.
+pub fn pairing_code(invitation: &str) -> Option<String> {
     use std::io::Write;
     let mut child = Command::new(poimen_daemon::find_helper()?)
         .arg("code")
