@@ -404,12 +404,24 @@ echo '{"method":"thread_list"}' | poimen client call HUELLA_HOST IP_DEL_HOST:765
 | `converse` | Bifurcar, escribir, encolar, interrumpir, renombrar, cerrar, continuar y pasar a otro proveedor. Crear un hilo elige una carpeta del host y pide además `admin`. |
 | `approve` | Responder permisos y preguntas (`thread_answer`), cambiar el modo y elegir el modo de un hilo nuevo. |
 | `files` | `files_*` y `thread_restore`. |
+| `terminal_read` | Listar y ver los terminales del espacio (ver más abajo). |
+| `terminal_write` | Además, escribir en ellos. |
 | `git` | `git_*`. |
 | `admin` | `thread_delete`. |
 
 Para seguir los cambios, el cliente lista los recursos y pasa a `watch` el cursor de `next.watch`. Cada `watch` espera como mucho `wait_ms` y devuelve un cambio con su cursor siguiente, o ninguno. `thread_read` y `thread_requests` funcionan igual con `after` y `wait_ms`. El daemon no guarda una cola por cliente: uno lento solo se queda atrás. Si su cursor ya no existe, recibe `cursor_expired` y vuelve a listar. Al cerrarse la conexión, termina cualquier espera pendiente.
 
-Los patrones, las solicitudes de cambios, los adjuntos y los terminales todavía no están disponibles para clientes. El contrato completo, sus esquemas y su coste medido están en [Clientes externos](../protocol/clients.md). Una conexión que pasa 30 segundos sin órdenes se cierra. Una instalación con otra versión del protocolo recibe la lista de versiones que acepta el host.
+Los patrones, las solicitudes de cambios y los adjuntos todavía no están disponibles para clientes. El contrato completo, sus esquemas y su coste medido están en [Clientes externos](../protocol/clients.md). Una conexión que pasa 30 segundos sin órdenes se cierra. Una instalación con otra versión del protocolo recibe la lista de versiones que acepta el host.
+
+#### Ver o escribir en un terminal desde un cliente (P60)
+
+```sh
+poimen client terminals HUELLA_HOST IP_DEL_HOST:7654 w1              # terminales que puedes abrir
+poimen client terminal HUELLA_HOST IP_DEL_HOST:7654 w1 OBJETIVO       # verlo
+poimen client terminal HUELLA_HOST IP_DEL_HOST:7654 w1 OBJETIVO --write   # escribir en él
+```
+
+Con `terminal_read` ves los terminales del espacio concedido; con `terminal_write` también escribes. `Ctrl-]` sale. Siguen las mismas reglas que los terminales de otro equipo: solo escribe uno a la vez, sea un equipo o un cliente (el segundo recibe «only lets you watch»). Un terminal que no existe y uno que no puedes abrir dan la misma respuesta. Revocar al cliente cierra en el acto lo que tenga abierto. Mientras el terminal está abierto, la concesión se renueva sola.
 
 ### Enlace entre equipos (`[mesh]`, experimental)
 
@@ -947,6 +959,29 @@ Consulta [Conversar con un agente](hilos.md) para crear un hilo, enviar mensajes
 
 Consulta [Catálogos locales](catalogos.md) para copiar plantillas, revisar la precedencia antes de guardar y asignar skills a una sola sesión.
 
+### Varias cuentas por proveedor (`poimen account`, #473)
+
+Registra, por ejemplo, una cuenta de Claude personal y otra de trabajo. Poimen guarda solo referencias en `~/.config/poimen/accounts.toml` (permisos `0600`): un identificador estable, el alias, el tipo de acceso y la carpeta del perfil del proveedor. Nunca guarda tokens ni lee archivos de credenciales. Un `.poimen/config.toml` de proyecto no puede definir cuentas.
+
+```bash
+mkdir -m 700 ~/.claude-trabajo
+poimen account add claude personal --access subscription   # sin --profile: la instalación de siempre
+poimen account add claude trabajo --profile ~/.claude-trabajo --access subscription
+poimen account login trabajo        # inicio de sesión oficial de Claude con ese perfil
+poimen account check                # estado de cada cuenta
+poimen account default trabajo      # predeterminada de su proveedor
+poimen account rename trabajo studio
+poimen account unlink studio --yes  # sin --yes explica el efecto y no cambia nada
+poimen account list
+```
+
+- Sin `--profile`, la cuenta usa la ubicación habitual del proveedor tal cual (no apuntes `--profile` a `~/.claude`: Claude guarda parte de esa sesión en `~/.claude.json`). Solo una cuenta por proveedor puede usarla. Las demás necesitan una carpeta propia.
+- La primera cuenta de un proveedor queda como predeterminada. Renombrar cambia el alias, no el `id`.
+- `check` llama a `claude auth status` con `CLAUDE_CONFIG_DIR` o a `codex login status` con `CODEX_HOME` apuntando al perfil. Estados: `ok`, `unverified` (hay sesión pero no se sabe de quién, o la respuesta no se entiende), `no_session`, `expired` y `unsupported` (Antigravity y los demás proveedores, por ahora). `same_account_as` avisa si dos perfiles son la misma cuenta; la identidad no se muestra ni se guarda.
+- El perfil debe ser una carpeta tuya, cerrada a grupo y otros. Dos cuentas activas no pueden compartir alias ni perfil.
+- Desvincular no borra el perfil ni cambia sesiones en marcha; el registro queda para el historial y el alias vuelve a estar libre.
+- Sin `accounts.toml` todo funciona como antes. Elegir la cuenta de cada agente o hilo llegará con #474.
+
 ### Comandos JSON de `vendor`, `role`, `skill`, `machine` y `pattern`
 ```bash
 # Vendors instalados y detectados en $PATH
@@ -1071,6 +1106,7 @@ chmod 600 ~/.config/poimen/config.toml ~/.config/poimen/init.lua 2>/dev/null || 
 
 | Fecha | Issues / PRs | Cambios reflejados en este manual |
 |---|---|---|
+| 2026-12-29 | Issue #473 (varias cuentas por proveedor) | Nuevo `poimen account add\|list\|check\|default\|rename\|unlink\|login`: registra cuentas de Claude y Codex con perfiles separados y comprueba su sesión sin guardar credenciales. Ver [Varias cuentas por proveedor](#varias-cuentas-por-proveedor-poimen-account-473). |
 | 2026-12-26 | Issue #329 (Claude y Codex comprobados) | Los adaptadores reales de Claude y Codex completan turnos con herramientas, permisos, interrupción y reinicio del daemon. `hilos.md` dice cómo instalarlos, qué cuenta necesita cada uno, cuánta memoria ocupan y qué hace de verdad cada modo. |
 | 2026-12-26 | Issue #329 (comprobaciones al empezar) | Si el agente ACP no está instalado, es demasiado antiguo o no tiene cuenta, Poimen lo dice antes del primer turno y explica qué hacer. Funcionan los adaptadores reales de Claude y Codex, y aceptar un plan de Claude ya no corta el turno. Ver [Preparar un proveedor](hilos.md#preparar-un-proveedor). |
 | 2026-12-25 | Issue #327 (modos de permiso, comandos y `:chat`) | `poimen thread create --role --mode` y `poimen thread mode`. En `:chat`, `M` muestra y cambia el modo, y la cabecera dice cuál se aplica. |
@@ -1328,3 +1364,4 @@ La salida estándar contiene un informe JSON. `queue_ms` mide la espera, `worker
 | 2026-12-29 | Issue #334 (P60 · seguimiento con cursor para clientes) | Con `observe`, un cliente lista recursos y sigue sus cambios con `watch` y un cursor; si el cursor caduca, vuelve a listar. |
 | 2026-12-29 | Issue #334 (P60 · contrato y coste del acceso de clientes) | Esquemas `client-request.json` y `client-answer.json`, contrato en `docs/protocol/clients.md` y medida con `scripts/measure-clients.py`. Cada `poimen client call` cierra su conexión al terminar, y el host cierra la conexión que pasa 30 segundos sin órdenes. |
 | 2026-12-29 | Issue #336 (P62 · avisos de atención) | Un aviso por hilo que pide permiso, pregunta, termina o falla, compartido entre clientes: `poimen control attention` y `poimen control read`, operación `attention_read` (permiso `observe` para clientes externos). Ver [Saber qué hilo te necesita](#saber-qué-hilo-te-necesita-avisos-p62). |
+| 2026-12-29 | Issue #334 (P60 · terminales para clientes) | `poimen client terminals` y `poimen client terminal … [--write]`. Los permisos `terminal_read` y `terminal_write` ya sirven; un solo escritor por terminal entre equipos y clientes, y revocar cierra el terminal. Ver [Ver o escribir en un terminal desde un cliente](#ver-o-escribir-en-un-terminal-desde-un-cliente-p60). |
