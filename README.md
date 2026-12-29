@@ -74,6 +74,10 @@ Detaching closes the view. The holder continues running, so the next client can 
 
 ## Contribute
 
+Start a topic branch from `main` and [open the PR against staging](docs/development/branches.md).
+Include one plain `Closes #N` line for each [core issue the PR resolves](docs/development/resolved-issues.md).
+Use ordinary links for dependencies and work tracked in other repositories.
+
 Start with a workflow you can reproduce. For terminal or session behavior, include the command, OS, revision and what you saw before and after detaching. For a change to the Rust workspace, run the dependency check and the affected crate’s tests. For example, when working on the SDK:
 
 ```sh
