@@ -202,6 +202,20 @@ impl Store {
         Ok(result)
     }
 
+    /// Moves whenever a grant is invited, paired, replaced or revoked, never on a mere use, so an
+    /// open terminal looks at its access again only when it may have changed.
+    pub(crate) fn client_epoch(&self) -> Result<u64> {
+        self.conn
+            .query_row(
+                "SELECT count(*)+coalesce(sum(json_extract(body,'$.version')),0)
+                 +coalesce(sum(json_extract(body,'$.state')='revoked'),0) FROM external_clients",
+                [],
+                |r| r.get::<_, i64>(0),
+            )
+            .map(|n| n as u64)
+            .map_err(|_| "internal")
+    }
+
     /// Each use renews the lease, so an idle or lost client expires on its own.
     pub(crate) fn authorize_client(
         &mut self,

@@ -60,6 +60,24 @@
         "timeout_ms"
       ],
       "type": "object"
+    },
+    {
+      "additionalProperties": false,
+      "description": "One terminal of the workspace. Once granted, the client opens one more\nstream on this connection, and it carries `crate::terminal` messages.",
+      "properties": {
+        "method": {
+          "const": "terminal",
+          "type": "string"
+        },
+        "workspace": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "method",
+        "workspace"
+      ],
+      "type": "object"
     }
   ],
   "title": "Request"
