@@ -5,6 +5,7 @@
 //! peer's grant (`poimen_protocol::netd`).
 pub use poimen_net as net;
 
+pub mod clients;
 pub mod mesh;
 pub mod network;
 pub mod server;

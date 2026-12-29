@@ -1,0 +1,79 @@
+name: Beta Gitflow
+on:
+  pull_request:
+    branches: [staging, main]
+    types: [opened, synchronize, reopened, edited, ready_for_review]
+permissions:
+  contents: read
+  actions: read
+  statuses: read
+jobs:
+  promotion:
+    name: Beta branch policy
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Verify PR title, production notes and topic history
+        run: python3 -B .github/policy/pr_policy.py
+      - name: Verify the staging test runs for this production candidate
+        if: github.base_ref == 'main'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          CANDIDATE: ${{ github.event.pull_request.head.sha }}
+        run: |
+          set -eu
+          for workflow in repository.yml ci.yml targets.yml dependencies.yml; do
+            gh api "repos/$GITHUB_REPOSITORY/actions/workflows/$workflow/runs?branch=staging&event=push&head_sha=$CANDIDATE&per_page=1" |
+              jq -e --arg sha "$CANDIDATE" '.workflow_runs[0] | .head_sha == $sha and .status == "completed" and .conclusion == "success"' ||
+              { echo "Missing or unsuccessful staging run for $workflow at $CANDIDATE"; exit 1; }
+          done
+      - name: Verify the proposed branch
+        env:
+          BASE: ${{ github.base_ref }}
+          SOURCE: ${{ github.head_ref }}
+          SOURCE_REPO: ${{ github.event.pull_request.head.repo.full_name }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ "$BASE" == staging ]]; then exit 0; fi
+          [[ "$BASE" == main && "$SOURCE_REPO" == "$GITHUB_REPOSITORY" ]]
+          case "$SOURCE" in
+            release/*)
+              git merge-base --is-ancestor "$HEAD_SHA" refs/remotes/origin/staging ||
+                { echo 'Merge the complete release candidate into staging first.'; exit 1; }
+              ;;
+            hotfix/*)
+              git merge-base --is-ancestor "$BASE_SHA" "$HEAD_SHA"
+              prior=$(git describe --tags --match 'v*-beta.*' --abbrev=0 "$BASE_SHA") ||
+                { echo 'A hotfix requires a released beta in main history.'; exit 1; }
+              git merge-base --is-ancestor "$prior" "$HEAD_SHA"
+              ;;
+            *) echo 'Open a reviewed release/* or hotfix/* PR from this repository.'; exit 1 ;;
+          esac
+
+      - name: Require installed evidence for this exact component revision
+        if: github.base_ref == 'main'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          EXPECTED_BOT: ${{ vars.BETA_STATUS_BOT }}
+        run: |
+          set -euo pipefail
+          test -n "$EXPECTED_BOT" || { echo 'Configure the distribution status publisher first.'; exit 1; }
+          if [[ "$GITHUB_REPOSITORY" == poimEngine/poimen-dist ]]; then
+            candidate=$HEAD_SHA
+          else
+            candidate=$(jq -r '.pull_request.body // ""' "$GITHUB_EVENT_PATH" | tr -d '\r' | sed -nE 's/^Product candidate: ([0-9a-f]{40})$/\1/p')
+            [[ "$candidate" =~ ^[a-f0-9]{40}$ ]] || { echo 'Specify one Product candidate: <full distribution SHA> line in the promotion PR.'; exit 1; }
+          fi
+          gh api "repos/$GITHUB_REPOSITORY/commits/$HEAD_SHA/status" |
+            jq -e --arg bot "$EXPECTED_BOT" --arg tuple "Installed product $candidate" 'any(.statuses[];
+              .context == "Poimen / installed beta" and .state == "success" and
+              .creator.type == "Bot" and .creator.login == $bot and .description == $tuple and
+              (.target_url | test("^https://github.com/poimEngine/poimen-dist/actions/runs/[0-9]+$")))'

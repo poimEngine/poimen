@@ -22,6 +22,7 @@ pub mod scheduler;
 mod server;
 mod ssh_host;
 mod store;
+pub use store::clients::client_verifier;
 pub mod terminal_client;
 pub mod terminal_host;
 mod topology_state;
