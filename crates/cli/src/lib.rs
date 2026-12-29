@@ -1,5 +1,6 @@
 //! Single-binary `poimen` CLI: `daemon`, `holder`, and session client commands (`start`, `list`, `inspect`, `attach`, `stop`).
 
+mod accounts;
 mod attach;
 mod capacity;
 mod client;
@@ -80,6 +81,8 @@ COMMANDS:
   catalog import role FILE | import skill|pattern NAME FILE | copy KIND SOURCE NAME
   catalog assign PATTERN NODE ROLE
                                Review edits with [--project] then repeat with --accept RECEIPT
+  account <add|list|check|default|rename|unlink|login>
+                               Register provider accounts and check their sign-in
   vendor <list>                List built-in and configured agent CLI vendors
   role <list|show|create|add-skill|remove-skill|delete|export|import>
                                Manage built-in and custom agent roles
@@ -87,6 +90,7 @@ COMMANDS:
                                Manage 3-tier agent skills (project > user > built-in)
   machine <list>               List local and configured private WireGuard machines
   client id | pair HOST ADDRESS | watch HOST ADDRESS WORKSPACE
+  client terminals HOST ADDRESS WORKSPACE | terminal HOST ADDRESS WORKSPACE TARGET [--write]
   client invite WORKSPACE ENDPOINT RIGHTS --out FILE | list WORKSPACE | revoke WORKSPACE UUID
   mesh id                      Print this machine's peer id for the network link (needs poimen-net)
   mesh capacity preview|submit|show|watch|cancel   Place a new task or inspect its queue state
@@ -337,6 +341,7 @@ where
                 extract_runtime_dir(runtime_override, rest).map_err(CliError::Message)?;
             issue::run(&runtime, &rest).map_err(CliError::Message)
         }
+        "account" => accounts::run(&rest),
         "vendor" => roles_cli::run_vendor(&rest),
         "role" => roles_cli::run_role(&rest),
         "skill" => roles_cli::run_skill(&rest),
