@@ -29,7 +29,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           # Immutable Git blob of .github/policy/resolved_issues.py for bases
           # predating rollout. Refresh with git hash-object when updating it.
-          BOOTSTRAP: 8e2b8fa571dfcb1d49e2cd34d298010b9d0a7b20
+          BOOTSTRAP: 06712ee30fb5e7f1a85c0b4ddde04b5cda6ba117
         run: |
           set -euo pipefail
           # On synchronize, event.before is a contributor revision.

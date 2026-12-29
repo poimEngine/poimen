@@ -14,7 +14,7 @@ import resolved_issues as policy
 REPO = "poimEngine/project"
 BODY = "Why this matters. Related #50.\r\n\r\nCloses #2\r\nCloses #3\r\n\r\n## Fixes\r\n- None"
 HTML = ('<p dir="auto">Why this matters. Related #50.</p>\n'
-        '<p dir="auto">Closes <a href="/issues/2">#2</a><br>\n'
+        '<p dir="auto"><span class="issue-keyword">Closes</span> <a href="/issues/2">#2</a><br>\n'
         'Closes <a href="/issues/3">#3</a></p><h2>Fixes</h2><ul><li>None</li></ul>')
 
 

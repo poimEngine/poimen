@@ -46,7 +46,7 @@ class Paragraphs(HTMLParser):
             self.text.append("\n")
 
     def handle_data(self, data):
-        if self.stack in (["p"], ["p", "a"]):
+        if self.stack in (["p"], ["p", "a"], ["p", "span"]):
             self.text.append(data)
 
 
