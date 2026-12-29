@@ -743,6 +743,74 @@ fn answer_and_refresh(daemon: &mut DaemonConn, state: &mut ViewState, who: &str,
     refresh_network(daemon, state);
 }
 
+/// The clients of every workspace in the tree, read again while their tab is open.
+fn refresh_clients(socket: &Path, state: &mut ViewState) -> bool {
+    use poimen_protocol::clients::Manage;
+    use poimen_sdk::{
+        ControlClient,
+        control::{Operation, Reply},
+    };
+    let workspaces: Vec<String> = state
+        .tree_rows()
+        .iter()
+        .filter_map(|r| match r {
+            TreeRow::Workspace { id, .. } => Some(id.to_string()),
+            _ => None,
+        })
+        .collect();
+    let until = Instant::now() + Duration::from_secs(2);
+    let read = || -> Result<Vec<poimen_protocol::clients::Grant>, String> {
+        let mut client = ControlClient::connect_until(socket, until).map_err(|e| e.to_string())?;
+        let mut all = Vec::new();
+        for workspace in workspaces {
+            let list = Operation::ClientManage {
+                workspace,
+                command: Manage::List,
+            };
+            match client.call_until(list, until).map_err(|e| e.to_string())? {
+                Reply::Clients { entries, .. } => all.extend(entries),
+                _ => return Err("unexpected reply".into()),
+            }
+        }
+        Ok(all)
+    };
+    let (clients, note) = match read() {
+        Ok(clients) => (clients, String::new()),
+        Err(e) => (Vec::new(), format!("Cannot list clients: {e}")),
+    };
+    let ids = |v: &[poimen_protocol::clients::Grant]| {
+        v.iter()
+            .map(|g| (g.id, g.version, g.state))
+            .collect::<Vec<_>>()
+    };
+    let changed =
+        ids(&clients) != ids(&state.network.clients) || note != state.network.clients_note;
+    state.network.clients = clients;
+    state.network.clients_note = note;
+    if state.network.tab == network::Tab::Clients {
+        state.overlay_selected = state
+            .overlay_selected
+            .min(state.network.clients.len().saturating_sub(1));
+    }
+    changed
+}
+
+/// Take a client's access back; its connections close at once.
+fn revoke_client(socket: &Path, workspace: String, id: poimen_protocol::v2::Uuid) -> String {
+    use poimen_protocol::clients::Manage;
+    use poimen_sdk::{ControlClient, control::Operation};
+    let until = Instant::now() + Duration::from_secs(5);
+    let revoke = Operation::ClientManage {
+        workspace,
+        command: Manage::Revoke { id },
+    };
+    match ControlClient::connect_until(socket, until).and_then(|mut c| c.call_until(revoke, until))
+    {
+        Ok(_) => "Client revoked. Its connections are closed.".into(),
+        Err(e) => format!("Could not revoke the client: {e}"),
+    }
+}
+
 fn refresh_network(daemon: &mut DaemonConn, state: &mut ViewState) -> bool {
     let fleet = load_fleet(daemon);
     let pending = load_pending(daemon);
@@ -1566,6 +1634,10 @@ pub fn run_tui(runtime_dir: &Path, poimen_exe: &Path, ascii_only: bool) -> Resul
             // Presence and age move on their own: keep the open Hosts modal current.
             if state.overlay == OverlayMode::Machines {
                 needs_draw |= refresh_network(&mut daemon, &mut state);
+                if state.network.tab == network::Tab::Clients {
+                    let socket = poimen_daemon::socket_path(&runtime_dir);
+                    needs_draw |= refresh_clients(&socket, &mut state);
+                }
             }
             if state.overlay == OverlayMode::Plugins {
                 let before = state.plugins.clone();
@@ -1906,6 +1978,11 @@ pub fn run_tui(runtime_dir: &Path, poimen_exe: &Path, ascii_only: bool) -> Resul
                 if let Some(key) = key {
                     needs_draw = true;
                     let effect = network::key(&mut state, key);
+                    if state.network.tab == network::Tab::Clients
+                        && matches!(state.network.screen, Screen::Menu)
+                    {
+                        refresh_clients(&poimen_daemon::socket_path(&runtime_dir), &mut state);
+                    }
                     event = if matches!(effect, Effect::Pass) {
                         Event::Key(key)
                     } else {
@@ -1925,6 +2002,12 @@ pub fn run_tui(runtime_dir: &Path, poimen_exe: &Path, ascii_only: bool) -> Resul
                         }
                         Effect::Answer(who, approve) => {
                             answer_and_refresh(&mut daemon, &mut state, &who, approve)
+                        }
+                        Effect::Revoke(workspace, id) => {
+                            let socket = poimen_daemon::socket_path(&runtime_dir);
+                            state.network.note = revoke_client(&socket, workspace, id);
+                            state.network.screen = Screen::Menu;
+                            refresh_clients(&socket, &mut state);
                         }
                         Effect::Sidebar => {
                             state.remote_tree.hidden = !state.remote_tree.hidden;

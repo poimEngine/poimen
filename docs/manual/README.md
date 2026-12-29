@@ -391,6 +391,8 @@ La concesión dura cinco minutos desde su último uso: cada orden o comprobació
 
 La invitación acepta una lista separada por comas, por ejemplo `observe,converse`. Solo el operador local puede emitir invitaciones; un cliente no puede invitar ni cambiar permisos, ni siquiera con `admin`.
 
+**Desde la TUI.** En la vista de equipos (`Hosts`), la pestaña `Clients` lista los clientes de tus espacios: identidad abreviada, espacio, estado, tiempo que le queda a la concesión y permisos. `Enter` muestra la identidad completa para copiarla. `x` pide confirmación y `y` revoca al cliente, que pierde sus conexiones y terminales en el acto; `n` o `Esc` cancela. Invitar sigue siendo un comando, porque el código debe ir a un archivo privado.
+
 #### Enviar una orden desde un cliente (P60, experimental)
 
 `poimen client call HUELLA_HOST IP_DEL_HOST:7654 w1 < ORDEN.json` envía una operación del protocolo v2 y escribe la respuesta en JSON. El host comprueba en cada orden que la concesión sigue activa, que la operación es del espacio concedido (o de un hilo de ese espacio) y que el permiso la cubre. Si no, responde `client_forbidden`.
@@ -960,6 +962,29 @@ Consulta [Conversar con un agente](hilos.md) para crear un hilo, enviar mensajes
 
 Consulta [Catálogos locales](catalogos.md) para copiar plantillas, revisar la precedencia antes de guardar y asignar skills a una sola sesión.
 
+### Varias cuentas por proveedor (`poimen account`, #473)
+
+Registra, por ejemplo, una cuenta de Claude personal y otra de trabajo. Poimen guarda solo referencias en `~/.config/poimen/accounts.toml` (permisos `0600`): un identificador estable, el alias, el tipo de acceso y la carpeta del perfil del proveedor. Nunca guarda tokens ni lee archivos de credenciales. Un `.poimen/config.toml` de proyecto no puede definir cuentas.
+
+```bash
+mkdir -m 700 ~/.claude-trabajo
+poimen account add claude personal --access subscription   # sin --profile: la instalación de siempre
+poimen account add claude trabajo --profile ~/.claude-trabajo --access subscription
+poimen account login trabajo        # inicio de sesión oficial de Claude con ese perfil
+poimen account check                # estado de cada cuenta
+poimen account default trabajo      # predeterminada de su proveedor
+poimen account rename trabajo studio
+poimen account unlink studio --yes  # sin --yes explica el efecto y no cambia nada
+poimen account list
+```
+
+- Sin `--profile`, la cuenta usa la ubicación habitual del proveedor tal cual (no apuntes `--profile` a `~/.claude`: Claude guarda parte de esa sesión en `~/.claude.json`). Solo una cuenta por proveedor puede usarla. Las demás necesitan una carpeta propia.
+- La primera cuenta de un proveedor queda como predeterminada. Renombrar cambia el alias, no el `id`.
+- `check` llama a `claude auth status` con `CLAUDE_CONFIG_DIR` o a `codex login status` con `CODEX_HOME` apuntando al perfil. Estados: `ok`, `unverified` (hay sesión pero no se sabe de quién, o la respuesta no se entiende), `no_session`, `expired` y `unsupported` (Antigravity y los demás proveedores, por ahora). `same_account_as` avisa si dos perfiles son la misma cuenta; la identidad no se muestra ni se guarda.
+- El perfil debe ser una carpeta tuya, cerrada a grupo y otros. Dos cuentas activas no pueden compartir alias ni perfil.
+- Desvincular no borra el perfil ni cambia sesiones en marcha; el registro queda para el historial y el alias vuelve a estar libre.
+- Sin `accounts.toml` todo funciona como antes. Elegir la cuenta de cada agente o hilo llegará con #474.
+
 ### Comandos JSON de `vendor`, `role`, `skill`, `machine` y `pattern`
 ```bash
 # Vendors instalados y detectados en $PATH
@@ -1084,6 +1109,7 @@ chmod 600 ~/.config/poimen/config.toml ~/.config/poimen/init.lua 2>/dev/null || 
 
 | Fecha | Issues / PRs | Cambios reflejados en este manual |
 |---|---|---|
+| 2026-12-29 | Issue #473 (varias cuentas por proveedor) | Nuevo `poimen account add\|list\|check\|default\|rename\|unlink\|login`: registra cuentas de Claude y Codex con perfiles separados y comprueba su sesión sin guardar credenciales. Ver [Varias cuentas por proveedor](#varias-cuentas-por-proveedor-poimen-account-473). |
 | 2026-12-26 | Issue #329 (Claude y Codex comprobados) | Los adaptadores reales de Claude y Codex completan turnos con herramientas, permisos, interrupción y reinicio del daemon. `hilos.md` dice cómo instalarlos, qué cuenta necesita cada uno, cuánta memoria ocupan y qué hace de verdad cada modo. |
 | 2026-12-26 | Issue #329 (comprobaciones al empezar) | Si el agente ACP no está instalado, es demasiado antiguo o no tiene cuenta, Poimen lo dice antes del primer turno y explica qué hacer. Funcionan los adaptadores reales de Claude y Codex, y aceptar un plan de Claude ya no corta el turno. Ver [Preparar un proveedor](hilos.md#preparar-un-proveedor). |
 | 2026-12-25 | Issue #327 (modos de permiso, comandos y `:chat`) | `poimen thread create --role --mode` y `poimen thread mode`. En `:chat`, `M` muestra y cambia el modo, y la cabecera dice cuál se aplica. |
@@ -1342,4 +1368,5 @@ La salida estándar contiene un informe JSON. `queue_ms` mide la espera, `worker
 | 2026-12-29 | Issue #334 (P60 · contrato y coste del acceso de clientes) | Esquemas `client-request.json` y `client-answer.json`, contrato en `docs/protocol/clients.md` y medida con `scripts/measure-clients.py`. Cada `poimen client call` cierra su conexión al terminar, y el host cierra la conexión que pasa 30 segundos sin órdenes. |
 | 2026-12-29 | Issue #336 (P62 · avisos de atención) | Un aviso por hilo que pide permiso, pregunta, termina o falla, compartido entre clientes: `poimen control attention` y `poimen control read`, operación `attention_read` (permiso `observe` para clientes externos). Ver [Saber qué hilo te necesita](#saber-qué-hilo-te-necesita-avisos-p62). |
 | 2026-12-29 | Issue #334 (P60 · terminales para clientes) | `poimen client terminals` y `poimen client terminal … [--write]`. Los permisos `terminal_read` y `terminal_write` ya sirven; un solo escritor por terminal entre equipos y clientes, y revocar cierra el terminal. Ver [Ver o escribir en un terminal desde un cliente](#ver-o-escribir-en-un-terminal-desde-un-cliente-p60). |
+| 2026-12-29 | Issue #333 (P59 · clientes en la TUI) | Pestaña `Clients` en la vista de equipos: lista los clientes de cada espacio y revoca con `x` y confirmación. Ver [Emparejar y revocar un cliente externo](#emparejar-y-revocar-un-cliente-externo-p59-experimental). |
 | 2026-12-29 | Issue #70 (estado de los agentes) | Nuevo estado `unknown` (`?`) sin evidencia en lugar de suponer `idle`, también para terminales de otras pestañas; una aprobación en pantalla nunca da `done`; un agente suspendido con Ctrl+Z conserva su marca aunque la shell ejecute otras herramientas. |
