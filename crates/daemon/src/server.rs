@@ -23,7 +23,7 @@ mod withdrawals;
 mod worktrees;
 use crate::access::{from_role_info, to_grant_info, to_holder_role};
 use crate::holder_client::{
-    grant_holder_access, query_status, revoke_holder_access, spawn_holder, to_domain_exit,
+    grant_holder_access, probe_with_timeout, revoke_holder_access, spawn_holder, to_domain_exit,
 };
 use crate::reconcile::reconcile_sessions;
 use crate::store::attempts::Process;
@@ -929,7 +929,11 @@ fn start_reserved(
 }
 
 fn refresh_entry(registry: &Mutex<Registry>, id: SessionId) {
-    let (dir, holder, child_pid) = {
+    refresh_entry_with_timeout(registry, id, Duration::from_secs(5));
+}
+
+fn refresh_entry_with_timeout(registry: &Mutex<Registry>, id: SessionId, timeout: Duration) {
+    let (dir, holder, child_pid, attempt) = {
         let reg = lock(registry);
         let Some(entry) = reg.sessions.get(&id) else {
             return;
@@ -940,24 +944,28 @@ fn refresh_entry(registry: &Mutex<Registry>, id: SessionId) {
         let (Some(holder), Some(child)) = (entry.holder.clone(), entry.child_pid) else {
             return;
         };
-        (entry.dir.clone(), holder, child)
+        (entry.dir.clone(), holder, child, entry.attempt)
     };
     let event = if holder.gone() {
         crate::cleanup::may_retire(&dir, id, holder.pid, Some(child_pid))
             .then_some(Event::HolderLost)
     } else {
-        match query_status(&dir, id) {
-            Ok(st) if st.child_pid == child_pid => st
-                .exit
-                .filter(|_| !crate::cleanup::pending(&dir, id, holder.pid, child_pid))
-                .map(|e| Event::ProcessExited(to_domain_exit(e))),
+        match probe_with_timeout(&dir, id, timeout) {
+            Ok((meta, st))
+                if st.child_pid == child_pid && holder.verify(meta.holder_pid).is_ok() =>
+            {
+                st.exit
+                    .filter(|_| !crate::cleanup::pending(&dir, id, holder.pid, child_pid))
+                    .map(|e| Event::ProcessExited(to_domain_exit(e)))
+            }
             _ => None,
         }
     };
     if let Some(event) = event {
         let mut reg = lock(registry);
         if let Some(entry) = reg.sessions.get_mut(&id)
-            && entry.holder.as_ref().is_some_and(|p| p.pid == holder.pid)
+            && entry.attempt == attempt
+            && entry.holder.as_ref() == Some(&holder)
             && entry.child_pid == Some(child_pid)
             && !entry.session.state().is_final()
         {
