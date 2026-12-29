@@ -1,5 +1,106 @@
 {
   "$defs": {
+    "Command": {
+      "oneOf": [
+        {
+          "additionalProperties": false,
+          "properties": {
+            "action": {
+              "const": "preview",
+              "type": "string"
+            },
+            "selection": {
+              "$ref": "#/$defs/Selection"
+            }
+          },
+          "required": [
+            "action",
+            "selection"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "action": {
+              "const": "approve",
+              "type": "string"
+            },
+            "attempt": {
+              "format": "uuid",
+              "type": "string"
+            },
+            "confirm": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "action",
+            "attempt",
+            "confirm"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "action": {
+              "const": "status",
+              "type": "string"
+            },
+            "attempt": {
+              "format": "uuid",
+              "type": "string"
+            }
+          },
+          "required": [
+            "action",
+            "attempt"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "action": {
+              "const": "fetch",
+              "type": "string"
+            },
+            "attempt": {
+              "format": "uuid",
+              "type": "string"
+            },
+            "path": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "action",
+            "attempt",
+            "path"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "action": {
+              "const": "revoke",
+              "type": "string"
+            },
+            "attempt": {
+              "format": "uuid",
+              "type": "string"
+            }
+          },
+          "required": [
+            "action",
+            "attempt"
+          ],
+          "type": "object"
+        }
+      ]
+    },
     "Dependency": {
       "additionalProperties": false,
       "properties": {
@@ -130,6 +231,28 @@
       ],
       "type": "string"
     },
+    "HandoffSubmit": {
+      "additionalProperties": false,
+      "properties": {
+        "confirm": {
+          "type": "string"
+        },
+        "request_id": {
+          "format": "uuid",
+          "type": "string"
+        },
+        "text": {
+          "description": "The complete prompt. The daemon never appends the suggested history.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "request_id",
+        "confirm",
+        "text"
+      ],
+      "type": "object"
+    },
     "Input": {
       "additionalProperties": false,
       "properties": {
@@ -145,6 +268,69 @@
         "format"
       ],
       "type": "object"
+    },
+    "Manage": {
+      "oneOf": [
+        {
+          "additionalProperties": false,
+          "properties": {
+            "action": {
+              "const": "invite",
+              "type": "string"
+            },
+            "endpoint": {
+              "type": "string"
+            },
+            "rights": {
+              "items": {
+                "$ref": "#/$defs/Right"
+              },
+              "type": "array"
+            },
+            "verifier": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "action",
+            "endpoint",
+            "rights",
+            "verifier"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "action": {
+              "const": "list",
+              "type": "string"
+            }
+          },
+          "required": [
+            "action"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "action": {
+              "const": "revoke",
+              "type": "string"
+            },
+            "id": {
+              "format": "uuid",
+              "type": "string"
+            }
+          },
+          "required": [
+            "action",
+            "id"
+          ],
+          "type": "object"
+        }
+      ]
     },
     "Node": {
       "additionalProperties": false,
@@ -227,6 +413,28 @@
     },
     "Operation": {
       "oneOf": [
+        {
+          "additionalProperties": false,
+          "description": "Only the local operator can issue, inspect or withdraw client grants.",
+          "properties": {
+            "command": {
+              "$ref": "#/$defs/Manage"
+            },
+            "method": {
+              "const": "client_manage",
+              "type": "string"
+            },
+            "workspace": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "method",
+            "workspace",
+            "command"
+          ],
+          "type": "object"
+        },
         {
           "additionalProperties": false,
           "properties": {
@@ -1425,6 +1633,13 @@
           "additionalProperties": false,
           "description": "Open an empty conversation. `request_id` is also its UID, so a repeated\nrequest returns the same one.",
           "properties": {
+            "account": {
+              "description": "An alias or id of a registered account (#474). Without it, the\nfirst message uses the default account of its vendor.",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
             "cwd": {
               "$ref": "#/$defs/GitPath"
             },
@@ -1506,6 +1721,114 @@
             "method",
             "thread",
             "request_id"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "description": "The checkpoints of the turns of a thread (P64): saved, failed, skipped\nor none (not in Git).",
+          "properties": {
+            "method": {
+              "const": "thread_checkpoints",
+              "type": "string"
+            },
+            "thread": {
+              "format": "uuid",
+              "type": "string"
+            }
+          },
+          "required": [
+            "method",
+            "thread"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "description": "Preview file changes or confirm the exact preview returned for this source.",
+          "properties": {
+            "confirm": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "edge": {
+              "$ref": "#/$defs/RestoreEdge"
+            },
+            "method": {
+              "const": "thread_restore",
+              "type": "string"
+            },
+            "path": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "source": {
+              "format": "uuid",
+              "type": "string"
+            },
+            "thread": {
+              "format": "uuid",
+              "type": "string"
+            }
+          },
+          "required": [
+            "method",
+            "thread",
+            "source",
+            "edge"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "description": "What changed in the folder of the thread during `turn`, between its two\ncheckpoints. It does not say who changed it.",
+          "properties": {
+            "method": {
+              "const": "thread_diff",
+              "type": "string"
+            },
+            "thread": {
+              "format": "uuid",
+              "type": "string"
+            },
+            "turn": {
+              "format": "uuid",
+              "type": "string"
+            }
+          },
+          "required": [
+            "method",
+            "thread",
+            "turn"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "description": "Allow the thread to go on once, with `text`, when its usage limit ends\n(P69). Only a limit whose end the provider said, and that has not come.\nSending, interrupting or closing the thread cancels it.",
+          "properties": {
+            "method": {
+              "const": "thread_continue",
+              "type": "string"
+            },
+            "text": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "thread": {
+              "format": "uuid",
+              "type": "string"
+            }
+          },
+          "required": [
+            "method",
+            "thread"
           ],
           "type": "object"
         },
@@ -1672,6 +1995,119 @@
           "required": [
             "method",
             "thread"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "description": "Reserve a file for a specific message, or resume a matching upload.",
+          "properties": {
+            "message_uid": {
+              "format": "uuid",
+              "type": "string"
+            },
+            "method": {
+              "const": "attachment_begin",
+              "type": "string"
+            },
+            "sha256": {
+              "items": {
+                "format": "uint8",
+                "maximum": 255,
+                "minimum": 0,
+                "type": "integer"
+              },
+              "maxItems": 32,
+              "minItems": 32,
+              "type": "array"
+            },
+            "size": {
+              "format": "uint64",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "uid": {
+              "format": "uuid",
+              "type": "string"
+            }
+          },
+          "required": [
+            "method",
+            "uid",
+            "message_uid",
+            "size",
+            "sha256"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "description": "A base64 block, at most ARTIFACT_CHUNK_BYTES before encoding.",
+          "properties": {
+            "data": {
+              "type": "string"
+            },
+            "method": {
+              "const": "attachment_append",
+              "type": "string"
+            },
+            "offset": {
+              "format": "uint64",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "uid": {
+              "format": "uuid",
+              "type": "string"
+            }
+          },
+          "required": [
+            "method",
+            "uid",
+            "offset",
+            "data"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "description": "Require support for attachments. Never fall back to a text-only send.",
+          "properties": {
+            "attachments": {
+              "items": {
+                "format": "uuid",
+                "type": "string"
+              },
+              "type": "array"
+            },
+            "method": {
+              "const": "thread_send_attached",
+              "type": "string"
+            },
+            "request_id": {
+              "format": "uuid",
+              "type": "string"
+            },
+            "text": {
+              "type": "string"
+            },
+            "thread": {
+              "format": "uuid",
+              "type": "string"
+            },
+            "vendor": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
+          "required": [
+            "method",
+            "thread",
+            "request_id",
+            "text",
+            "attachments"
           ],
           "type": "object"
         },
@@ -1972,6 +2408,62 @@
         },
         {
           "additionalProperties": false,
+          "description": "Review the context for a new ACP profile or send only the edited text.",
+          "properties": {
+            "method": {
+              "const": "thread_handoff",
+              "type": "string"
+            },
+            "submit": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/HandoffSubmit"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "thread": {
+              "format": "uuid",
+              "type": "string"
+            },
+            "vendor": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "method",
+            "thread",
+            "vendor"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "description": "Operator-only preview, approval and lifecycle of a pinned remote task.",
+          "properties": {
+            "command": {
+              "$ref": "#/$defs/Command"
+            },
+            "method": {
+              "const": "thread_context",
+              "type": "string"
+            },
+            "thread": {
+              "format": "uuid",
+              "type": "string"
+            }
+          },
+          "required": [
+            "method",
+            "thread",
+            "command"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
           "description": "Tokens, context window and cost of each turn, as the provider reported\nthem, and their totals by vendor, account and model.",
           "properties": {
             "method": {
@@ -2019,6 +2511,29 @@
             "request",
             "request_id",
             "answer"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "description": "Mark an `Attention` notice read for every client (P62). List and follow\nthem with `ListResources` and `Watch`, kind `Attention`.",
+          "properties": {
+            "method": {
+              "const": "attention_read",
+              "type": "string"
+            },
+            "uid": {
+              "format": "uuid",
+              "type": "string"
+            },
+            "workspace": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "method",
+            "workspace",
+            "uid"
           ],
           "type": "object"
         }
@@ -2158,6 +2673,111 @@
           "type": "object"
         }
       ]
+    },
+    "RestoreEdge": {
+      "description": "Start or end of a completed turn, or the backup of a previous restore.",
+      "enum": [
+        "start",
+        "end",
+        "undo"
+      ],
+      "type": "string"
+    },
+    "Right": {
+      "enum": [
+        "observe",
+        "converse",
+        "approve",
+        "terminal_read",
+        "terminal_write",
+        "git",
+        "files",
+        "admin"
+      ],
+      "type": "string"
+    },
+    "Selection": {
+      "additionalProperties": false,
+      "description": "A terminal excerpt is explicitly pasted, never scraped from a holder.",
+      "properties": {
+        "attachments": {
+          "default": [],
+          "items": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "decisions": {
+          "default": [],
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "deferred": {
+          "default": [],
+          "description": "Selected paths that are only pulled on an explicit later request.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "files": {
+          "default": [],
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "machine": {
+          "description": "Full authenticated peer ID.",
+          "type": "string"
+        },
+        "messages": {
+          "default": [],
+          "description": "Exact user/assistant ItemText event sequences.",
+          "items": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "type": "array"
+        },
+        "objective": {
+          "type": "string"
+        },
+        "provider": {
+          "description": "Exact configured vendor profile on the destination.",
+          "type": "string"
+        },
+        "role": {
+          "type": "string"
+        },
+        "terminal_excerpt": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "ttl_ms": {
+          "format": "int64",
+          "type": "integer"
+        },
+        "turn": {
+          "format": "uuid",
+          "type": "string"
+        }
+      },
+      "required": [
+        "turn",
+        "objective",
+        "machine",
+        "provider",
+        "role",
+        "ttl_ms"
+      ],
+      "type": "object"
     },
     "Selector": {
       "additionalProperties": false,

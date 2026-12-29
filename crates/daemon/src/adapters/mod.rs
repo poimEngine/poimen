@@ -31,6 +31,7 @@ pub struct Plan<'a> {
     vendor: &'a str,
     adapter: Adapter,
     choices: BTreeMap<String, bool>,
+    account: Option<poimen_config::accounts::Account>,
 }
 
 pub struct Prepared {
@@ -41,6 +42,9 @@ pub struct Prepared {
     pub skills: Vec<String>,
     pub delivery: Value,
     pub task_delivered: bool,
+    /// What to paste into the terminal of a vendor without `Instructions`: where its
+    /// role, limits and skills are, then the task. `None` when the adapter reads them itself.
+    pub first_prompt: Option<String>,
 }
 
 impl<'a> Plan<'a> {
@@ -76,12 +80,20 @@ impl<'a> Plan<'a> {
             vendor,
             adapter,
             choices: BTreeMap::new(),
+            account: None,
         })
     }
 
     /// Only affects this delivery. A disabled skill cannot be re-enabled by a client.
     pub fn with_skills(mut self, choices: BTreeMap<String, bool>) -> Self {
         self.choices = choices;
+        self
+    }
+
+    /// Run the agent with this registered account (#474): its profile goes
+    /// only to this process, and the policy records its id.
+    pub fn with_account(mut self, account: Option<poimen_config::accounts::Account>) -> Self {
+        self.account = account;
         self
     }
 
@@ -178,8 +190,11 @@ impl<'a> Plan<'a> {
         crate::ensure_owned_dir(&root, crate::current_uid()?)?;
         let directory = root.canonicalize()?.join(uuid::Uuid::now_v7().to_string());
         DirBuilder::new().mode(0o700).create(&directory)?;
-        let task = task.filter(|t| self.injects_instructions() && !t.trim().is_empty());
-        let brief = json!({"role_prompt":role.prompt, "objective":task});
+        let objective = task.filter(|t| !t.trim().is_empty());
+        let task = objective.filter(|_| self.injects_instructions());
+        let brief = json!({"role_prompt":role.prompt, "objective":objective});
+        let first_prompt = (!self.injects_instructions())
+            .then(|| first_prompt(name, &role.name, &directory, objective));
         let files = || -> io::Result<()> {
             write_session_skills_bundle(&directory, &docs)?;
             for (file, bytes) in [
@@ -225,6 +240,12 @@ impl<'a> Plan<'a> {
         if let Some(path) = worktree {
             env.insert("POIMEN_WORKTREE".into(), path.display().to_string());
         }
+        if let Some(account) = &self.account
+            && let Some((var, dir)) =
+                poimen_config::accounts::account_env(account).map_err(io::Error::other)?
+        {
+            env.insert(var.into(), dir.display().to_string());
+        }
         if self.adapter == Adapter::Simulator {
             program = std::env::current_exe()?.display().to_string();
             args = vec!["agent".into(), "simulate".into()];
@@ -247,6 +268,7 @@ impl<'a> Plan<'a> {
                     && !role.read_only_default
                     && role.permission_ceiling != poimen_config::PermissionCeiling::Deny,
                 read_only: role.read_only_default,
+                account: self.account.as_ref().map(|a| a.id.clone()),
             },
             launch,
             env,
@@ -254,6 +276,7 @@ impl<'a> Plan<'a> {
             delivery,
             skills: docs.into_iter().map(|d| d.name).collect(),
             task_delivered: task.is_some(),
+            first_prompt,
         })
     }
 }
@@ -397,4 +420,17 @@ pub fn discard_unused_worktree(path: &Path, branch: &str) -> Result<(), String> 
         ));
     }
     Ok(())
+}
+
+/// The first message for a terminal agent that cannot be given instructions at launch.
+fn first_prompt(name: &str, role: &str, directory: &Path, task: Option<&str>) -> String {
+    let dir = directory.display();
+    let next = match task {
+        Some(task) => format!("Then work on this task within those limits:\n\n{task}"),
+        None => "Then wait for instructions.".into(),
+    };
+    format!(
+        "You are Poimen agent {name} with role {role}. Before anything else, read {dir}/{GUIDE} \
+         (your role, permission limits and skills) and {dir}/{TASK} (role brief and objective). {next}"
+    )
 }
