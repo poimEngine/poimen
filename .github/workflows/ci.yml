@@ -55,6 +55,14 @@ jobs:
           save-if: false
       - name: Metadata resolves with the committed lockfile
         run: cargo metadata --locked --format-version 1 > /dev/null
+      - name: Declared MSRV matches the pinned toolchain
+        run: |
+          python3 - <<'PY'
+          import tomllib
+          msrv = tomllib.load(open("Cargo.toml", "rb"))["workspace"]["package"]["rust-version"]
+          pinned = tomllib.load(open("rust-toolchain.toml", "rb"))["toolchain"]["channel"]
+          assert pinned == msrv or pinned.startswith(msrv + "."), f"rust-version {msrv} != toolchain {pinned}"
+          PY
       - name: Dependency layout
         run: python3 scripts/check-deps.py
       - name: Format
