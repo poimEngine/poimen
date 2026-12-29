@@ -56,7 +56,13 @@ fn current_uid(existing_path: &Path) -> u32 {
 #[test]
 fn builtins_ship_expected_vendors_roles_and_skills() {
     let vendors = builtin_vendors();
-    assert_eq!(vendors.len(), 4);
+    assert_eq!(vendors.len(), 6);
+    for chat in ["claude-acp", "codex-acp"] {
+        let v = &vendors[chat];
+        assert_eq!(v.adapter(), poimen_providers::Adapter::Acp);
+        // Every built-in default is a mode that one of its levels names.
+        assert!(v.acp_modes.values().any(|m| Some(m) == v.acp_mode.as_ref()));
+    }
     assert!(vendors.contains_key("claude"));
     assert!(vendors.contains_key("codex"));
     assert!(vendors.contains_key("gemini"));
