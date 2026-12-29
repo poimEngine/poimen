@@ -1708,14 +1708,13 @@ fn spawn_role_inner(
 
     let wt_str = worktree_path.as_ref().map(|p| p.display().to_string());
     let mut prompt_sent = prepared.task_delivered;
-    if !plan.injects_instructions()
+    if let Some(text) = prepared.first_prompt.as_deref()
         && !used_shell_fallback
         && opts.command_override.is_none()
-        && !opts.task.is_empty()
         && !opts.no_prompt_paste
     {
         thread::sleep(Duration::from_millis(80));
-        let payload = poimen_local::bracketed_paste(opts.task);
+        let payload = poimen_local::bracketed_paste(text);
         prompt_sent = holder_write(runtime_dir, created.id, payload).is_ok();
     }
 
