@@ -249,21 +249,17 @@ Verify you are running inside a managed Poimen pane before issuing control comma
         ),
         (
             "poimen-events",
-            "Use when collaborating via partitioned topics, partition keys, consumer groups, fenced lease acks, and read-only historical replay in Poimen multi-agent patterns.",
-            "# Event-Driven Collaboration in Poimen\n\n\
-Poimen supports decoupled, event-driven multi-agent collaboration over durable partitioned topics (P24a) alongside typed managed patterns.\n\n\
-## Topics, Keys, Consumer Groups, and Leases\n\
-1. **Topics:** Publish domain events to named topics (`orders`, `results`, `blackboard`, `ask`, `bid`, `transaction`) rather than hard-coding peer panes.\n\
-2. **Partition Keys (`subtask_key`):** Provide a stable key (e.g. `task_id`, `module`) when per-entity ordering matters. Identical keys route deterministically via FNV-1a to the same partition; unkeyed events rotate round-robin across partitions.\n\
-3. **Consumer Groups & Fenced Leases:** Worker pools join a consumer group. Each partition lease carries a monotonically increasing `lease_generation`; if a consumer exits or is replaced, the new owner gets a higher generation and stale acks from the previous consumer are rejected.\n\
-4. **Idempotent Delivery & Acks:** Deduplicate published events by `message_uid` and confirm offsets only after processing finishes (at-least-once delivery).\n\
-5. **Read-Only Replay:** Replay historical messages from an earlier offset to audit or debug without mutating any group's active committed offset.\n\n\
-## Multi-Agent Event Topologies (Shepherd & Poimen)\n\
-- **Orchestrator-Worker (`@orchestrator-worker` / `@coordinator-workers`):** Central orchestrator fans out tasks to parallel workers and aggregates results.\n\
-- **Hierarchical (`@hierarchical` / `@hierarchy`):** Director delegates to managers, managers dispatch specialists, and outcomes roll back up.\n\
-- **Blackboard (`@blackboard`):** Multiple specialists post hypotheses, constraints, and synthesis on a shared board.\n\
-- **Market / Proposal Selection (`@market` / `@proposal-selection`):** Requesters publish asks, rival solvers submit bids, and a selector chooses the winner to execute.\n\
-- **Specialized Recipes:** `@agentcoder`, `@reflection-loop`, `@tdd`, `@planner-workers-reviewer`, `@self-debug`, `@mutation-testing`, `@module-coverage`, `@memory-debugging`.",
+            "Use when coordinating with other agents through events in a Poimen multi-agent pattern.",
+            "# Event-Style Collaboration in Poimen\n\n\
+Poimen agents coordinate through the durable agent bus. Treat each message as an event: say what happened, not what the peer must type.\n\n\
+## What you can use today\n\
+1. **Discover peers:** `poimen agent whoami` and `poimen agent list`.\n\
+2. **Publish an event:** `poimen agent send --to <agent|pane> --kind <brief|update|deliverable|question> \"<payload>\"`; omit `--to` to broadcast to your workspace.\n\
+3. **Consume events:** `poimen agent inbox --current --unread`.\n\
+4. **Acknowledge only after processing:** `poimen agent ack <MSG_ID> --current`. Delivery is at least once, so make handling idempotent.\n\
+5. **Wait on a peer:** `poimen agent register-wait --await <agent|pane> --reason \"...\"`, then `resolve-wait` or `cancel-wait`.\n\n\
+## Not available yet\n\
+Named topics, partitions, consumer groups and replay are not exposed to agents yet. Do not run or invent `poimen topic` commands or topic tools. If a pattern names topics such as `orders` or `board`, prefix the payload with that name instead (for example `board: tests ready on branch x`).",
         ),
     ];
 
@@ -543,6 +539,7 @@ pub fn explain_skills(
         add(name, "role");
     }
     if skills_cfg.auto_detect_language
+        && writes_code(role)
         && let Some(dir) = repo_dir
     {
         for name in detect_repo_language_skills(dir) {
@@ -550,6 +547,16 @@ pub fn explain_skills(
         }
     }
     selected
+}
+
+/// Language skills only help roles that write, test, review or debug code.
+fn writes_code(role: &RoleSpec) -> bool {
+    role.skills.iter().any(|name| {
+        matches!(
+            name.as_str(),
+            "implement-task" | "write-tests" | "code-review" | "debug"
+        ) || name.starts_with("lang-")
+    })
 }
 
 /// Create `<base_skills_dir>/<name>/SKILL.md` with private `0700`/`0600` permissions.
