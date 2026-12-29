@@ -295,3 +295,6 @@ fn two_origins_race_for_one_worker_and_resume_after_release() {
     assert_eq!(b.count("remote_reservations", "phase!='released'"), 0);
     assert_eq!(b.count("remote_attempts", "phase='finished'"), 2);
 }
+
+#[path = "capacity/scoped.rs"]
+mod scoped;
