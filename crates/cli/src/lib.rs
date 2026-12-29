@@ -1,5 +1,6 @@
 //! Single-binary `poimen` CLI: `daemon`, `holder`, and session client commands (`start`, `list`, `inspect`, `attach`, `stop`).
 
+mod accounts;
 mod attach;
 mod capacity;
 mod client;
@@ -80,6 +81,8 @@ COMMANDS:
   catalog import role FILE | import skill|pattern NAME FILE | copy KIND SOURCE NAME
   catalog assign PATTERN NODE ROLE
                                Review edits with [--project] then repeat with --accept RECEIPT
+  account <add|list|check|default|rename|unlink|login>
+                               Register provider accounts and check their sign-in
   vendor <list>                List built-in and configured agent CLI vendors
   role <list|show|create|add-skill|remove-skill|delete|export|import>
                                Manage built-in and custom agent roles
@@ -337,6 +340,7 @@ where
                 extract_runtime_dir(runtime_override, rest).map_err(CliError::Message)?;
             issue::run(&runtime, &rest).map_err(CliError::Message)
         }
+        "account" => accounts::run(&rest),
         "vendor" => roles_cli::run_vendor(&rest),
         "role" => roles_cli::run_role(&rest),
         "skill" => roles_cli::run_skill(&rest),
