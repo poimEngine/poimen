@@ -158,6 +158,8 @@ pub struct TuiConfig {
     /// Enable clickable mouse support in the TUI (panes, sidebar sessions, action buttons, and
     /// forwarding to inner apps that request mouse reporting).
     pub mouse: bool,
+    /// Send a terminal notification (OSC 9) when an agent you are not looking at starts waiting.
+    pub attention_notify: bool,
 }
 
 impl Default for TuiConfig {
@@ -170,6 +172,7 @@ impl Default for TuiConfig {
             show_top_bar: true,
             show_footer: true,
             mouse: true,
+            attention_notify: true,
         }
     }
 }
@@ -560,6 +563,7 @@ pub(crate) mod raw {
         pub show_top_bar: Option<bool>,
         pub show_footer: Option<bool>,
         pub mouse: Option<bool>,
+        pub attention_notify: Option<bool>,
     }
 
     #[derive(Deserialize, Default)]
@@ -753,6 +757,7 @@ ascii_only = false
 show_top_bar = true
 show_footer = true
 mouse = true               # clickable panes, sidebar sessions, and action buttons
+attention_notify = true    # terminal notification when an agent you are not looking at waits
 
 [theme]
 preset = "dark"            # "dark" | "light" | "ansi"
@@ -802,6 +807,7 @@ pub(crate) struct PartialTui {
     pub show_top_bar: Option<bool>,
     pub show_footer: Option<bool>,
     pub mouse: Option<bool>,
+    pub attention_notify: Option<bool>,
 }
 
 impl PartialTui {
@@ -813,6 +819,7 @@ impl PartialTui {
             || self.show_top_bar.is_some()
             || self.show_footer.is_some()
             || self.mouse.is_some()
+            || self.attention_notify.is_some()
     }
 }
 
@@ -1184,6 +1191,7 @@ impl Partial {
             show_top_bar: root.tui.show_top_bar,
             show_footer: root.tui.show_footer,
             mouse: root.tui.mouse,
+            attention_notify: root.tui.attention_notify,
         };
 
         let preset = match root.theme.preset {
@@ -1634,6 +1642,9 @@ impl Partial {
         if other.tui.show_top_bar.is_some() {
             self.tui.show_top_bar = other.tui.show_top_bar;
         }
+        if other.tui.attention_notify.is_some() {
+            self.tui.attention_notify = other.tui.attention_notify;
+        }
         if other.tui.show_footer.is_some() {
             self.tui.show_footer = other.tui.show_footer;
         }
@@ -1980,6 +1991,10 @@ impl Partial {
                 show_top_bar: self.tui.show_top_bar.unwrap_or(base.tui.show_top_bar),
                 show_footer: self.tui.show_footer.unwrap_or(base.tui.show_footer),
                 mouse: self.tui.mouse.unwrap_or(base.tui.mouse),
+                attention_notify: self
+                    .tui
+                    .attention_notify
+                    .unwrap_or(base.tui.attention_notify),
             },
             theme: ThemeConfig {
                 preset: self.theme.preset.unwrap_or(base.theme.preset),
