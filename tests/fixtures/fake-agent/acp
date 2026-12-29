@@ -113,6 +113,9 @@ def turn():
         account = {"active": True, "label": "account-" + scenario}
         send(method="auth/status_update", params={"accounts": [account]})
         update("usage_update", used=4, size=100, _meta={"_claude/model": "model-" + scenario})
+    if scenario == "whoami":
+        # Only the profile Poimen selected for this process, never a credential.
+        say("profile:" + os.environ.get("CLAUDE_CONFIG_DIR", "none") + "|")
     if scenario == "exit_in_turn":
         say("half an ans")
         sys.exit(0)

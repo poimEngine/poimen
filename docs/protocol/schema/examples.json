@@ -2124,6 +2124,11 @@
       "id": 61,
       "result": {
         "thread": {
+          "account": {
+            "alias": "work",
+            "id": "0190f0c2-0000-7000-8000-000000000001",
+            "provider": "claude"
+          },
           "agent": true,
           "bytes": 700,
           "created_at_ms": 1800000000000,
@@ -2253,6 +2258,11 @@
       "id": 57,
       "result": {
         "thread": {
+          "account": {
+            "alias": "work",
+            "id": "0190f0c2-0000-7000-8000-000000000001",
+            "provider": "claude"
+          },
           "agent": true,
           "bytes": 700,
           "created_at_ms": 1800000000000,
@@ -2287,6 +2297,7 @@
       "deadline_ms": 800000,
       "id": 38,
       "operation": {
+        "account": "work",
         "cwd": "L3dvcmsvcHJvamVjdA==",
         "method": "thread_create",
         "mode": "ask",
@@ -2309,6 +2320,7 @@
       "deadline_ms": 800000,
       "id": 38,
       "operation": {
+        "account": "work",
         "cwd": "L3dvcmsvcHJvamVjdA==",
         "method": "thread_create",
         "mode": "ask",
@@ -2322,6 +2334,11 @@
       "id": 38,
       "result": {
         "thread": {
+          "account": {
+            "alias": "work",
+            "id": "0190f0c2-0000-7000-8000-000000000001",
+            "provider": "claude"
+          },
           "agent": true,
           "bytes": 0,
           "created_at_ms": 1800000000000,
@@ -2458,6 +2475,11 @@
       "id": 54,
       "result": {
         "thread": {
+          "account": {
+            "alias": "work",
+            "id": "0190f0c2-0000-7000-8000-000000000001",
+            "provider": "claude"
+          },
           "agent": true,
           "bytes": 0,
           "created_at_ms": 1800000000000,
@@ -2514,6 +2536,11 @@
       "id": 41,
       "result": {
         "thread": {
+          "account": {
+            "alias": "work",
+            "id": "0190f0c2-0000-7000-8000-000000000001",
+            "provider": "claude"
+          },
           "agent": true,
           "bytes": 700,
           "created_at_ms": 1800000000000,
@@ -2659,6 +2686,11 @@
           },
           "threads": [
             {
+              "account": {
+                "alias": "work",
+                "id": "0190f0c2-0000-7000-8000-000000000001",
+                "provider": "claude"
+              },
               "agent": true,
               "bytes": 700,
               "created_at_ms": 1800000000000,
@@ -3059,6 +3091,11 @@
       "id": 44,
       "result": {
         "thread": {
+          "account": {
+            "alias": "work",
+            "id": "0190f0c2-0000-7000-8000-000000000001",
+            "provider": "claude"
+          },
           "agent": true,
           "bytes": 700,
           "created_at_ms": 1800000000000,

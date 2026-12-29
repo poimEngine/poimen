@@ -28,6 +28,7 @@ fn setup(name: &str, vendor: &str) -> (Daemon, PathBuf, Uuid, Uuid) {
         cwd: GitPath::new(root.as_os_str().as_encoded_bytes()),
         role: None,
         mode: None,
+        account: None,
     });
     let turn = Uuid::now_v7();
     assert_eq!(d.send_as(thread, turn, Some(vendor), "wait"), "working");

@@ -124,6 +124,10 @@ struct Agent {
     mode: String,
     /// All the modes that the limits allow.
     allowed: Vec<String>,
+    /// The id of the account it runs with (#474).
+    account: Option<String>,
+    /// Only for this process: the variable that selects the account profile.
+    env: BTreeMap<String, String>,
 }
 
 /// Locked after `Shared::conversations` and before the store.
@@ -230,19 +234,67 @@ fn agent(shared: &Shared, thread: &ThreadRecord, vendor: &str) -> Result<Agent, 
     let (_, mode) = vendor.mode(thread.mode.map(level), limits.ceiling)?;
     installed(thread, vendor)?;
     let allowed = vendor.acp_modes.range(..=limits.ceiling);
+    let account = thread_account(thread, &vendor.name)?;
+    let mut env = BTreeMap::new();
+    if let Some(a) = &account
+        && let Some((var, dir)) = poimen_config::accounts::account_env(a)?
+    {
+        env.insert(var.to_owned(), dir.display().to_string());
+    }
     Ok(Agent {
         allowed: allowed.map(|(_, mode)| mode.clone()).collect(),
         program: vendor.command.clone(),
         args: vendor.args.clone(),
         mode: mode.into(),
+        account: account.map(|a| a.id),
+        env,
     })
+}
+
+/// The registered accounts. A missing file means there are none.
+pub(super) fn accounts() -> Result<Vec<poimen_config::accounts::Account>, &'static str> {
+    let root = poimen_config::config_root(
+        std::env::var_os("XDG_CONFIG_HOME").as_deref(),
+        std::env::var_os("HOME").as_deref(),
+    )
+    .map_err(|_| "accounts_unreadable")?;
+    poimen_config::accounts::load_accounts(&poimen_config::accounts::accounts_file(&root))
+        .map_err(|_| "accounts_unreadable")
+}
+
+/// The account the agent of `vendor` runs with (#474). A thread keeps the one
+/// recorded when its vendor was chosen; a new default never changes it. A
+/// message that chooses the vendor (the first one or a handoff) resolves it.
+/// A thread from before accounts existed keeps running without one.
+pub(super) fn thread_account(
+    thread: &ThreadRecord,
+    vendor: &str,
+) -> Result<Option<poimen_config::accounts::Account>, &'static str> {
+    let choosing = thread.vendor.as_deref() != Some(vendor);
+    let wanted = match &thread.account {
+        Some((provider, id)) if provider == vendor => Some(id.as_str()),
+        // Chosen at creation for another provider: refuse, do not swap.
+        Some(_) if thread.vendor.is_none() => return Err("account_provider_mismatch"),
+        _ if choosing => None,
+        _ => return Ok(None),
+    };
+    let all = accounts()?;
+    poimen_config::accounts::pick(&all, vendor, wanted).map(|a| a.cloned())
 }
 
 /// The user has to fix these first. Until then the queue waits.
 fn fixable(code: &str) -> bool {
     matches!(
         code,
-        "unknown_role" | "mode_unavailable" | "mode_unclassified" | "agent_not_found"
+        "unknown_role"
+            | "mode_unavailable"
+            | "mode_unclassified"
+            | "agent_not_found"
+            | "account_unavailable"
+            | "account_not_found"
+            | "account_required"
+            | "account_unisolated"
+            | "accounts_unreadable"
     )
 }
 
@@ -368,6 +420,7 @@ pub(super) fn send(
             shared.threads_quota,
             files,
             None,
+            agent.account.as_deref(),
         )
         .map_err(|e| e.code())?;
     if started {
@@ -765,7 +818,7 @@ fn start(
         launch.abandon(shared, "conversation unavailable");
         return (None, Err(NOT_STARTED));
     };
-    let env = BTreeMap::new();
+    let env = &agent.env;
     let (program, args) = (&agent.program, &agent.args);
     match start_reserved(
         shared,
@@ -773,7 +826,7 @@ fn start(
         program,
         args,
         Some(cwd),
-        &env,
+        env,
         None,
         false,
         true,

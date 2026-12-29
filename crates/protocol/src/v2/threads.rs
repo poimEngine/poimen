@@ -78,6 +78,9 @@ pub struct ThreadInfo {
     /// Its last usage limit, while it waits or is scheduled (P69).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub limit: Option<ThreadLimit>,
+    /// The account its agent runs with (#474). Absent when none is registered.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub account: Option<ThreadAccount>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -154,8 +157,23 @@ pub struct ThreadAccess {
     /// in progress ends.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub current: Option<String>,
+    /// The account the next agent would run with (#474).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub account: Option<ThreadAccount>,
     /// When a change applies. It is always `next_turn`.
     pub applies: String,
+}
+
+/// A registered account, by reference only: never a credential (#474).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct ThreadAccount {
+    /// Stable, it survives a rename.
+    pub id: String,
+    pub provider: String,
+    /// Absent once the account is unlinked.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub alias: Option<String>,
 }
 
 /// Longest message, as JSON.

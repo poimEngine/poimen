@@ -1173,6 +1173,7 @@ impl Session<'_> {
                 cwd,
                 role,
                 mode,
+                account,
             } => self.thread_create(
                 deadline,
                 &workspace,
@@ -1181,6 +1182,7 @@ impl Session<'_> {
                 &cwd,
                 role.as_deref(),
                 mode,
+                account.as_deref(),
             ),
             Operation::ThreadAccess { thread, vendor } => {
                 self.thread_access(thread, vendor.as_deref())
