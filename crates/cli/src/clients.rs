@@ -44,7 +44,7 @@ pub fn run(runtime: &Path, args: &[String]) -> Result<(), CliError> {
     let action = args.first().map(String::as_str);
     let mut created = None;
     let (workspace, command) = match (action, args) {
-        (Some("id"), [_]) | (Some("pair"), [_, _, _]) | (Some("watch"), [_, _, _, _]) => {
+        (Some("id"), [_]) | (Some("pair"), [_, _, _]) | (Some("watch" | "call"), [_, _, _, _]) => {
             return helper(args);
         }
         (Some("list"), [_, ws]) => (ws, Manage::List),
@@ -85,7 +85,7 @@ pub fn run(runtime: &Path, args: &[String]) -> Result<(), CliError> {
         }
         _ => {
             return Err(error(
-                "usage: poimen client id | pair HOST ADDRESS < FILE | watch HOST ADDRESS WORKSPACE | invite WORKSPACE ENDPOINT RIGHTS --out FILE | list WORKSPACE | revoke WORKSPACE UUID",
+                "usage: poimen client id | pair HOST ADDRESS < FILE | watch HOST ADDRESS WORKSPACE | call HOST ADDRESS WORKSPACE < OPERATION.json | invite WORKSPACE ENDPOINT RIGHTS --out FILE | list WORKSPACE | revoke WORKSPACE UUID",
             ));
         }
     };

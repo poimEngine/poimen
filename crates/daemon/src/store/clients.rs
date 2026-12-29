@@ -202,22 +202,26 @@ impl Store {
         Ok(result)
     }
 
+    /// Each use renews the lease, so an idle or lost client expires on its own.
     pub(crate) fn authorize_client(
-        &self,
+        &mut self,
         host: &str,
         endpoint: &str,
         workspace: &str,
-        right: Right,
+        rights: &[Right],
         now: u64,
     ) -> Result<Grant> {
-        lookup(&self.conn, endpoint, now)?
+        let mut grant = lookup(&self.conn, endpoint, now)?
             .filter(|g| {
                 g.state == State::Active
                     && g.host == host
                     && g.workspace == workspace
-                    && g.rights.contains(&right)
+                    && rights.iter().all(|r| g.rights.contains(r))
             })
-            .ok_or("forbidden")
+            .ok_or("forbidden")?;
+        grant.expires_ms = now.saturating_add(LEASE_MS);
+        save(&self.conn, &grant, None)?;
+        Ok(grant)
     }
 }
 
@@ -286,20 +290,24 @@ mod tests {
         let mut db = store();
         let g = invite(&mut db);
         let ep = &g.endpoint;
-        let allowed =
-            |db: &Store, ws, right, time| db.authorize_client("host", ep, ws, right, time).is_ok();
-        assert!(!allowed(&db, "w1", Right::Admin, 0));
+        let allowed = |db: &mut Store, ws, right, time| {
+            db.authorize_client("host", ep, ws, &[right], time).is_ok()
+        };
+        assert!(!allowed(&mut db, "w1", Right::Admin, 0));
         db.pair_client("host", ep, &"b".repeat(64), 1).unwrap();
-        assert!(allowed(&db, "w1", Right::Admin, 1));
-        assert!(!allowed(&db, "w2", Right::Admin, 1));
-        assert!(!allowed(&db, "w1", Right::Observe, 1));
-        assert!(!allowed(&db, "w1", Right::Admin, 300_001));
+        assert!(allowed(&mut db, "w1", Right::Admin, 1));
+        assert!(!allowed(&mut db, "w2", Right::Admin, 1));
+        assert!(!allowed(&mut db, "w1", Right::Observe, 1));
+        // A use renews the lease; five idle minutes end it.
+        assert!(allowed(&mut db, "w1", Right::Admin, 299_999));
+        assert!(allowed(&mut db, "w1", Right::Admin, 599_998));
+        assert!(!allowed(&mut db, "w1", Right::Admin, 899_998));
         for _ in 0..2 {
             let revoked = db
                 .manage_client("w1", None, Manage::Revoke { id: g.id }, 2)
                 .unwrap();
             assert_eq!(revoked[0].version, g.version + 1);
-            assert!(!allowed(&db, "w1", Right::Admin, 2));
+            assert!(!allowed(&mut db, "w1", Right::Admin, 2));
         }
         assert!(
             db.manage_client(

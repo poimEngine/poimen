@@ -148,6 +148,8 @@ struct Session<'a> {
     machine: MachineId,
     reader: Option<(Scope, watch::Reader)>,
     git: Option<Kept>,
+    /// A paired client: no local process to verify, its grant was checked instead.
+    client: bool,
 }
 
 /// One Git or files answer kept between pages. A new request replaces it.
@@ -173,7 +175,7 @@ impl Session<'_> {
             return Err("invalid_request");
         }
         if self.pane.is_some_and(|p| p.workspace() != id)
-            || peer_pane(self.shared, self.lineage) != Ok(self.pane)
+            || !self.client && peer_pane(self.shared, self.lineage) != Ok(self.pane)
         {
             return Err("forbidden");
         }
@@ -893,12 +895,11 @@ impl Session<'_> {
                 let until = Instant::now()
                     + Duration::from_millis((wait_ms as u64).min(deadline.saturating_sub(now()?)));
                 let key = (self.principal.clone(), selector.workspace.clone(), watch_id);
-                let lineage = self.lineage;
-                let pane = self.pane;
+                let (lineage, pane, client) = (self.lineage, self.pane, self.client);
                 let (scope, reader) = self.select(selector)?;
                 let seen = shared.control.wait(conn, key, until, || {
                     check(deadline)?;
-                    if peer_pane(shared, lineage) != Ok(pane) {
+                    if !client && peer_pane(shared, lineage) != Ok(pane) {
                         return Err("forbidden");
                     }
                     let frame = reader.watch(scope, &cursor).map_err(map_read)?;
@@ -1314,7 +1315,33 @@ impl Session<'_> {
     }
 }
 
-fn error(code: &str) -> Reply {
+/// A paired client acts for the operator, and only after its grant was checked.
+pub(super) struct Client<'a>(Session<'a>);
+
+impl<'a> Client<'a> {
+    pub(super) fn new(shared: &'a Arc<Shared>) -> Self {
+        Client(Session {
+            shared,
+            lineage: &[],
+            pane: None,
+            principal: format!("uid:{}/operator", shared.cfg.owner_uid),
+            machine: lock(&shared.registry).topology.machine().clone(),
+            reader: None,
+            git: None,
+            client: true,
+        })
+    }
+
+    pub(super) fn call(&mut self, conn: &UnixStream, timeout_ms: u64, op: Operation) -> Reply {
+        let deadline = match now() {
+            Ok(now) => now.saturating_add(timeout_ms.clamp(1, v2::MAX_DEADLINE_MS)),
+            Err(code) => return error(code),
+        };
+        self.0.dispatch(conn, deadline, op).unwrap_or_else(error)
+    }
+}
+
+pub(super) fn error(code: &str) -> Reply {
     Reply::Error {
         code: code.into(),
         message: reason(code).into(),
@@ -1352,6 +1379,8 @@ fn reason(code: &str) -> &str {
             "needs a title of one line up to 256 characters and a plain description up to 16 KiB"
         }
         "clients_disabled" => "the client listener is disabled or not ready",
+        "client_busy" => "this connection already has a call running: wait for its answer",
+        "client_forbidden" => "this client's grant does not allow that operation in this workspace",
         "vendor_required" => "the first message of a conversation has to name its vendor",
         "unknown_vendor" => "no enabled vendor with this name in your configuration",
         "agent_not_found" => {
@@ -1459,6 +1488,7 @@ pub(super) fn serve(shared: &Arc<Shared>, conn: &mut UnixStream, lineage: &[u32]
         machine: lock(&shared.registry).topology.machine().clone(),
         reader: None,
         git: None,
+        client: false,
     };
     loop {
         let incoming: Envelope = match read_frame(conn) {
