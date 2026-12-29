@@ -2,6 +2,7 @@
 
 pub mod activity;
 mod backend;
+pub mod capacity;
 mod chat;
 pub mod commands;
 pub mod focus;

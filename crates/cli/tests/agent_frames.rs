@@ -201,7 +201,8 @@ fn reader_process() {
 
 #[test]
 fn a_killed_reader_loses_and_repeats_nothing() {
-    let holder = Holder::agent("i=0; while [ $i -lt 3000 ]; do i=$((i+1)); echo \"line $i\"; done");
+    let mut holder =
+        Holder::agent("i=0; while [ $i -lt 3000 ]; do i=$((i+1)); echo \"line $i\"; done");
     let stored = holder.root.join("stored");
     let pid = holder.client().pid;
     let reader = || {
@@ -225,6 +226,9 @@ fn a_killed_reader_loses_and_repeats_nothing() {
     assert!(reader().wait().unwrap().success());
     let expected: String = (1..=3000).map(|n| format!("line {n}\n")).collect();
     assert_eq!(fs::read_to_string(&stored).unwrap(), expected);
+    // After the final confirmation the holder exits on its own. Let it finish
+    // before Drop can race that exit with a Terminate request.
+    until("the drained holder stayed alive", || holder.ended());
 }
 
 #[test]
