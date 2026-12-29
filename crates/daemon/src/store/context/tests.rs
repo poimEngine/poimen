@@ -361,7 +361,15 @@ fn out_of_order_receipts_survive_ack_loss_restart_and_deletion() {
     accept(&mut db, &two.scope, result);
     drop(db);
     let mut db = root.open();
-    assert_eq!(db.pending_context().unwrap().len(), 2);
+    let now = now_ms() as i64;
+    assert_eq!(
+        db.next_context_poll(Poll::Result, now).unwrap().unwrap(),
+        one.scope
+    );
+    assert_eq!(
+        db.next_context_poll(Poll::Result, now).unwrap().unwrap(),
+        two.scope
+    );
     let me = MachineId::local();
     assert!(
         db.context_notice(
@@ -396,4 +404,157 @@ fn out_of_order_receipts_survive_ack_loss_restart_and_deletion() {
     accept(&mut db, &late.scope, Uuid::now_v7());
     assert!(db.context_notice(&me, &late.scope, None, 1 << 24).is_err());
     assert!(db.context(late.scope.attempt).is_err());
+}
+
+#[test]
+fn sqlite_disk_full_rolls_back_the_block_and_confirmation_offset() {
+    let fixture = Fixture::new();
+    let mut db = fixture.open();
+    let (t, sel) = source(&mut db);
+    let bytes = vec![b'z'; MAX_ATTACHMENT_BYTES];
+    let c = pin(&mut db, t, sel, Some(bytes.clone())).unwrap();
+    let s = &c.scope;
+    db.reserve_context(s, &c.manifest).unwrap();
+    let e = c.manifest.entries.last().unwrap();
+    let pages: u64 = db
+        .conn
+        .query_row("PRAGMA page_count", [], |r| r.get(0))
+        .unwrap();
+    db.conn
+        .execute_batch(&format!("PRAGMA max_page_count={pages};"))
+        .unwrap();
+    let first = chunk(s.attempt, &e.path, 0, &bytes).unwrap();
+    assert_eq!(
+        db.receive_context(s, e, first.clone()),
+        Err("storage_error")
+    );
+    assert_eq!(db.context_offset(s, e).unwrap(), 0);
+    assert!(db.cached_input(s, &c.manifest, e).unwrap().is_none());
+    db.conn
+        .execute_batch("PRAGMA max_page_count=1073741823;")
+        .unwrap();
+    db.receive_context(s, e, first).unwrap();
+    assert_eq!(
+        db.context_offset(s, e).unwrap(),
+        ARTIFACT_CHUNK_BYTES as u64
+    );
+}
+
+#[test]
+fn attachment_must_be_complete_linked_and_scoped_to_the_thread() {
+    use crate::store::attachments::{AttachmentLimits, AttachmentUpload};
+    use poimen_domain::access::ActorId;
+    use sha2::{Digest, Sha256};
+    let root = Fixture::new();
+    let mut db = root.open();
+    let (t, mut sel) = source(&mut db);
+    let actor = ActorId::parse("client:1").unwrap();
+    let data = b"attachment";
+    let upload = AttachmentUpload {
+        uid: Uuid::now_v7(),
+        message_uid: Uuid::now_v7(),
+        size: data.len() as u64,
+        sha256: Sha256::digest(data).into(),
+    };
+    db.begin_attachment(
+        &actor,
+        &upload,
+        &AttachmentLimits {
+            file: 64,
+            message: 64,
+            user: 64,
+        },
+    )
+    .unwrap();
+    sel.attachments.push(upload.uid);
+    assert_eq!(pin(&mut db, t, sel.clone(), None), Err("missing_reference"));
+    db.append_attachment(&actor, upload.uid, 0, data).unwrap();
+    assert_eq!(pin(&mut db, t, sel.clone(), None), Err("missing_reference"));
+    db.send_with_files(
+        &MachineId::local(),
+        t,
+        upload.message_uid,
+        "see attached",
+        None,
+        true,
+        1 << 24,
+        Some((&actor, &[upload.uid])),
+        None,
+    )
+    .unwrap();
+    let c = pin(&mut db, t, sel, None).unwrap();
+    authorize(&mut db, &c);
+    let e = c.manifest.entries.last().unwrap();
+    assert_eq!(e.path, format!("attachments/{}", upload.uid));
+    assert_eq!(
+        db.context_block(&c.scope.machine, &c.scope, &e.path, 0)
+            .unwrap()
+            .bytes()
+            .unwrap(),
+        data
+    );
+    let (other, mut sel) = source(&mut db);
+    sel.attachments.push(upload.uid);
+    assert_eq!(pin(&mut db, other, sel, None), Err("missing_reference"));
+}
+
+#[test]
+fn unreachable_peer_does_not_starve_other_results_or_lease_checks() {
+    let root = Fixture::new();
+    let mut db = root.open();
+    let (t, mut sel) = source(&mut db);
+    let offline = pin(&mut db, t, sel.clone(), None).unwrap();
+    let same_peer = pin(&mut db, t, sel.clone(), None).unwrap();
+    sel.machine = "c".repeat(64);
+    let healthy = pin(&mut db, t, sel, None).unwrap();
+    for c in [&offline, &same_peer, &healthy] {
+        authorize(&mut db, c);
+    }
+    let now = now_ms() as i64;
+    let s = db.next_context_poll(Poll::Result, now).unwrap().unwrap();
+    assert_eq!(s, offline.scope);
+    // Simulate an outstanding call. Other tasks on that peer wait their turn.
+    assert_eq!(
+        db.next_context_poll(Poll::Result, now).unwrap().unwrap(),
+        healthy.scope
+    );
+    assert_eq!(db.next_context_poll(Poll::Result, now).unwrap(), None);
+    let incoming = Scope {
+        origin: s.machine.clone(),
+        machine: s.origin.clone(),
+        ..s.clone()
+    };
+    db.reserve_context(&incoming, &offline.manifest).unwrap();
+    assert_eq!(
+        db.next_context_poll(Poll::Lease, now).unwrap().unwrap(),
+        incoming
+    );
+    db.finish_context_poll(Poll::Result, &s, false, now)
+        .unwrap();
+    db.finish_context_poll(Poll::Result, &healthy.scope, true, now)
+        .unwrap();
+    assert_eq!(
+        db.next_context_poll(Poll::Result, now + 2999).unwrap(),
+        None
+    );
+    assert_eq!(
+        db.next_context_poll(Poll::Result, now + 3000)
+            .unwrap()
+            .unwrap(),
+        same_peer.scope
+    );
+    assert_eq!(
+        db.next_context_poll(Poll::Result, now + 3000)
+            .unwrap()
+            .unwrap(),
+        healthy.scope
+    );
+    drop(db);
+    let db = root.open();
+    assert_eq!(
+        db.next_context_poll(Poll::Lease, now + 3000)
+            .unwrap()
+            .unwrap(),
+        incoming
+    );
 }
