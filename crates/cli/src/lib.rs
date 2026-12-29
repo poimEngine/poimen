@@ -1,7 +1,10 @@
 //! Single-binary `poimen` CLI: `daemon`, `holder`, and session client commands (`start`, `list`, `inspect`, `attach`, `stop`).
 
+mod accounts;
 mod attach;
+mod capacity;
 mod client;
+mod clients;
 mod commands;
 mod issue;
 pub mod json_cli;
@@ -57,6 +60,8 @@ COMMANDS:
   control get <WORKSPACE> <UID>
   control watch <WORKSPACE> <CURSOR>
                                Read one resource or wait for one change (JSON)
+  control attention <WORKSPACE> | read <WORKSPACE> <UID>
+                               List threads that need you, or mark one notice read for every client
   policy [ESTIMATE_MIB BUDGET_MIB]
                                Probe the daemon's worker policy on an empty synthetic host (JSON)
   resources [--json]           Show memory use and reservations as admission counts them
@@ -76,13 +81,19 @@ COMMANDS:
   catalog import role FILE | import skill|pattern NAME FILE | copy KIND SOURCE NAME
   catalog assign PATTERN NODE ROLE
                                Review edits with [--project] then repeat with --accept RECEIPT
+  account <add|list|check|default|rename|unlink|login>
+                               Register provider accounts and check their sign-in
   vendor <list>                List built-in and configured agent CLI vendors
   role <list|show|create|add-skill|remove-skill|delete|export|import>
                                Manage built-in and custom agent roles
   skill <list|show|create|attach|global|disable|reset|explain>
                                Manage 3-tier agent skills (project > user > built-in)
   machine <list>               List local and configured private WireGuard machines
+  client id | pair HOST ADDRESS | watch HOST ADDRESS WORKSPACE
+  client terminals HOST ADDRESS WORKSPACE | terminal HOST ADDRESS WORKSPACE TARGET [--write]
+  client invite WORKSPACE ENDPOINT RIGHTS --out FILE | list WORKSPACE | revoke WORKSPACE UUID
   mesh id                      Print this machine's peer id for the network link (needs poimen-net)
+  mesh capacity preview|submit|show|watch|cancel   Place a new task or inspect its queue state
   mesh fleet [--json]          Show the other machines of the network: state, route, latency and load
   mesh enable [--relay URL]... [--port PORT] [--bind IP] [--advertise IP:PORT]... | disable   Switch the network link on or off in your configuration
   mesh relay --host HOST [--contact EMAIL]   Print the configuration of a relay for your own machines
@@ -305,6 +316,11 @@ where
             json_cli::run_agent(&runtime, &rest)
         }
         "catalog" => roles_cli::run_catalog(&rest, false),
+        "client" => {
+            let (runtime, rest) =
+                extract_runtime_dir(runtime_override, rest).map_err(CliError::Message)?;
+            clients::run(&runtime, &rest)
+        }
         "mesh" => {
             let (runtime, rest) =
                 extract_runtime_dir(runtime_override, rest).map_err(CliError::Message)?;
@@ -325,6 +341,7 @@ where
                 extract_runtime_dir(runtime_override, rest).map_err(CliError::Message)?;
             issue::run(&runtime, &rest).map_err(CliError::Message)
         }
+        "account" => accounts::run(&rest),
         "vendor" => roles_cli::run_vendor(&rest),
         "role" => roles_cli::run_role(&rest),
         "skill" => roles_cli::run_skill(&rest),
@@ -1175,7 +1192,7 @@ fn mesh_config() -> Option<poimen_config::Mesh> {
     cfg.enabled.then_some(cfg)
 }
 
-const MESH_USAGE: &str = "usage: poimen mesh id | grant PEER WORKSPACE [--kind KIND]... | terminals PEER WORKSPACE observe|write|off | ssh PEER on|off | ssh PEER [USER] [SSH_ARGS]... | quota PEER MIB SESSIONS | quota PEER off | terminal PEER SESSION [--write] | sessions PEER | revoke PEER [WORKSPACE] | grants [PEER] | create NETWORK | invite MEMBER | join INVITATION [--wait SECS] | remove MEMBER | members | fleet [--json] | propose --memory-mib MIB [--role worker|lead] [--transfer-bytes N] [--transfer-files N] [--quota PEER=MIB[:SESSIONS]]... [--max-rtt-ms MS] [--json] | enable [--relay URL]... [--port PORT] [--bind IP] [--advertise IP:PORT]... | disable | relay --host HOST [--contact EMAIL] | tunnel [--allow ID]... | doctor | pair | pending | approve CODE|ID | deny CODE|ID";
+const MESH_USAGE: &str = "usage: poimen mesh id | grant PEER WORKSPACE [--kind KIND]... | terminals PEER WORKSPACE observe|write|off | ssh PEER on|off | ssh PEER [USER] [SSH_ARGS]... | quota PEER MIB SESSIONS | quota PEER off | terminal PEER SESSION [--write] | sessions PEER | revoke PEER [WORKSPACE] | grants [PEER] | create NETWORK | invite MEMBER | join INVITATION|- [--wait SECS] | remove MEMBER | members | fleet [--json] | capacity preview|submit|show|cancel|watch ... | propose --memory-mib MIB [--role worker|lead] [--transfer-bytes N] [--transfer-files N] [--quota PEER=MIB[:SESSIONS]]... [--max-rtt-ms MS] [--json] | enable [--relay URL]... [--port PORT] [--bind IP] [--advertise IP:PORT]... | disable | relay --host HOST [--contact EMAIL] | tunnel [--allow ID]... | doctor | pair | pending | approve ID@CODE|CODE|ID | deny ID@CODE|CODE|ID";
 
 fn run_mesh(runtime_dir: &Path, args: &[String]) -> Result<(), String> {
     match args.first().map(String::as_str) {
@@ -1209,6 +1226,7 @@ fn run_mesh(runtime_dir: &Path, args: &[String]) -> Result<(), String> {
             mesh_access(runtime_dir, args)
         }
         Some("fleet") => mesh_fleet(runtime_dir, args),
+        Some("capacity") => capacity::run(runtime_dir, &args[1..]),
         Some("propose") => mesh_propose(runtime_dir, args),
         Some("enable" | "disable") => mesh_switch(args),
         Some("relay") => mesh_relay(runtime_dir, args),
@@ -1341,16 +1359,20 @@ fn mesh_relay(runtime_dir: &Path, args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
-/// `poimen mesh doctor`: why two machines might not connect, in the order a person would check.
-fn mesh_doctor(runtime_dir: &Path) -> Result<(), String> {
-    let mesh = config_root(
+fn user_mesh() -> poimen_config::Mesh {
+    config_root(
         std::env::var_os("XDG_CONFIG_HOME").as_deref(),
         std::env::var_os("HOME").as_deref(),
     )
     .ok()
     .and_then(|root| load_config(&root, None, current_uid().ok()?).ok())
     .map(|r| r.config.mesh)
-    .unwrap_or_default();
+    .unwrap_or_default()
+}
+
+/// `poimen mesh doctor`: why two machines might not connect, in the order a person would check.
+fn mesh_doctor(runtime_dir: &Path) -> Result<(), String> {
+    let mesh = user_mesh();
     let daemon = DaemonClient::connect(runtime_dir).ok().map(|mut c| {
         let network = match c.call(RequestBody::MeshStatus) {
             Ok(ResponseBody::MeshNetwork { role, members, .. }) => Ok((role, members.len())),
@@ -1386,32 +1408,37 @@ fn mesh_doctor(runtime_dir: &Path) -> Result<(), String> {
 /// one, before waiting. The authority shows the same code next to the request. Returns whether
 /// the invitation was open.
 fn announce_pairing_code(invitation: &str) -> bool {
-    let Ok(key) = poimen_daemon::default_key_path() else {
+    let Some(code) = poimen_tui::network::pairing_code(invitation) else {
         return false;
     };
-    // The helper knows this machine's key: it says no for an invitation made for one key.
-    match helper(&[
-        "code",
-        "--key",
-        &key.display().to_string(),
-        "--invitation",
-        invitation,
-    ]) {
-        Ok(code) => {
-            println!(
-                "pairing code: {}   compare it with the one the other machine shows, then approve it there",
-                code.trim()
-            );
-            println!(
-                "waiting for approval (poimen mesh pending / approve on the other machine)..."
-            );
-            true
-        }
-        Err(_) => false,
-    }
+    println!("pairing code: {code}");
+    println!("Verify the code and machine ID independently with the operator.");
+    println!("Waiting for approval (poimen mesh pending on the other machine)...");
+    true
 }
 
-/// Run the network helper for a one-shot answer (`id`, `code`) and return what it printed.
+/// Read one private line without putting the invitation in shell history or argv.
+fn read_invitation() -> Result<String, String> {
+    use std::io::{BufRead, IsTerminal, Read};
+    let stdin = std::io::stdin();
+    if stdin.is_terminal() {
+        return Err(
+            "pipe the private invitation to mesh join - or use Join network in Hosts".into(),
+        );
+    }
+    let mut line = String::new();
+    stdin
+        .lock()
+        .take(16385)
+        .read_line(&mut line)
+        .map_err(|e| e.to_string())?;
+    if line.len() > 16384 || line.trim().is_empty() {
+        return Err("expected one invitation line on stdin".into());
+    }
+    Ok(line.trim().to_owned())
+}
+
+/// Run the network helper to get the public machine ID.
 fn machine_id() -> Result<String, String> {
     let key = poimen_daemon::default_key_path().map_err(|e| e.to_string())?;
     helper(&["id", "--key", &key.display().to_string()])
@@ -1441,17 +1468,17 @@ fn mesh_pending(runtime_dir: &Path) -> Result<(), String> {
                 println!("no requests waiting");
                 return Ok(());
             }
-            println!("{:<12} {:<8} {:>6}", "MACHINE", "CODE", "AGE");
+            println!("{:<72} {:>5}", "MACHINE ID@CODE", "AGE");
             for r in rows {
-                println!(
-                    "{:<12} {:<8} {:>5}s",
-                    &r.member[..12.min(r.member.len())],
-                    r.code,
-                    r.age_secs
-                );
+                println!("{:<72} {:>4}s", r.selector(), r.age_secs);
             }
+            println!("Verify the full ID and code with the other operator independently.");
+            for line in poimen_tui::network::PAIRING_SCOPE {
+                println!("{line}");
+            }
+            println!("poimen mesh approve ID@CODE spends the invitation for this machine.");
             println!(
-                "compare the code with the one on that machine, then: poimen mesh approve <code>"
+                "poimen mesh deny ID@CODE rejects this request and keeps the invitation valid."
             );
             Ok(())
         }
@@ -1683,12 +1710,15 @@ fn mesh_propose(runtime_dir: &Path, args: &[String]) -> Result<(), String> {
 
     let proposal = propose_machine(&demand, &candidates);
     if json {
+        let mut output = serde_json::to_value(&proposal).map_err(|e| e.to_string())?;
+        output["estimate"] = serde_json::Value::Bool(true);
         println!(
             "{}",
-            serde_json::to_string_pretty(&proposal).map_err(|e| e.to_string())?
+            serde_json::to_string_pretty(&output).map_err(|e| e.to_string())?
         );
         return Ok(());
     }
+    println!("ESTIMATE ONLY  Manual quota hints cannot authorize a launch.");
 
     match &proposal.selected {
         Some(win) => {
@@ -1764,7 +1794,12 @@ fn mesh_network(runtime_dir: &Path, args: &[String]) -> Result<(), String> {
         [cmd, who] if cmd == "deny" => RequestBody::MeshDeny { who: who.clone() },
         [cmd, invitation, rest @ ..] if cmd == "join" => {
             // An open invitation waits for a person on the other side: say which code to compare, now.
-            let open = announce_pairing_code(invitation);
+            let invitation = if invitation == "-" {
+                read_invitation()?
+            } else {
+                invitation.clone()
+            };
+            let open = announce_pairing_code(&invitation);
             let wait = match rest {
                 [] if open => 120,
                 [] => 30,
@@ -1772,7 +1807,7 @@ fn mesh_network(runtime_dir: &Path, args: &[String]) -> Result<(), String> {
                 _ => return Err(usage()),
             };
             RequestBody::MeshJoin {
-                invitation: invitation.clone(),
+                invitation,
                 wait_ms: wait.saturating_mul(1000),
             }
         }
@@ -1802,16 +1837,18 @@ fn mesh_network(runtime_dir: &Path, args: &[String]) -> Result<(), String> {
             if let Some(text) = invitation {
                 println!("{text}");
                 if args.first().is_some_and(|c| c == "pair") {
+                    eprintln!("Share privately. The invitation works once for 15 minutes.");
                     eprintln!(
-                        "give this line to the new machine by a channel you trust; it works once, for 15 minutes"
-                    );
-                    eprintln!(
-                        "when it asks to join, run: poimen mesh pending   and compare the code, then: poimen mesh approve <code>"
+                        "Review poimen mesh pending and compare the ID and code independently."
                     );
                 } else {
                     eprintln!(
-                        "give this line to the invited machine by a channel you trust; it works once, for 15 minutes"
+                        "Share privately with the verified ID. It works once for 15 minutes."
                     );
+                    eprintln!("This ID can join without further approval.");
+                    for line in poimen_tui::network::PAIRING_SCOPE {
+                        eprintln!("{line}");
+                    }
                 }
                 return Ok(());
             }

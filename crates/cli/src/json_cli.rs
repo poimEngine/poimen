@@ -2184,7 +2184,7 @@ pub fn run_control(runtime: &Path, args: &[String]) -> Result<(), CliError> {
     use std::io::Write;
     let help = || {
         usage(
-            "poimen control capabilities | list WORKSPACE | get WORKSPACE UID | watch WORKSPACE CURSOR",
+            "poimen control capabilities | list WORKSPACE | get WORKSPACE UID | watch WORKSPACE CURSOR\n  | attention WORKSPACE | read WORKSPACE UID",
         )
     };
     let workspace = |arg: &str| {
@@ -2192,19 +2192,25 @@ pub fn run_control(runtime: &Path, args: &[String]) -> Result<(), CliError> {
             .map(|id| id.to_string())
             .map_err(|_| help())
     };
+    let attention = args.first().is_some_and(|cmd| cmd == "attention");
     let selector = |arg: &str| -> Result<_, CliError> {
         Ok(Selector {
             workspace: workspace(arg)?,
+            kind: attention.then(|| "Attention".into()),
             ..Default::default()
         })
     };
     let op = match args {
         [cmd] if cmd == "capabilities" => None,
-        [cmd, w] if cmd == "list" => Some(Operation::ListResources {
+        [cmd, w] if cmd == "list" || cmd == "attention" => Some(Operation::ListResources {
             selector: selector(w)?,
             continuation: None,
         }),
         [cmd, w, uid] if cmd == "get" => Some(Operation::GetResource {
+            workspace: workspace(w)?,
+            uid: uid.parse().map_err(|_| help())?,
+        }),
+        [cmd, w, uid] if cmd == "read" => Some(Operation::AttentionRead {
             workspace: workspace(w)?,
             uid: uid.parse().map_err(|_| help())?,
         }),

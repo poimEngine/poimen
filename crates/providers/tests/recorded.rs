@@ -13,6 +13,7 @@ struct Talk {
     results: String,
     fault: Option<Fault>,
     usage: Vec<Usage>,
+    limits: Vec<Option<i64>>,
 }
 
 /// One for each process of the agent.
@@ -67,6 +68,7 @@ fn one(name: &str, lines: &[(&str, Value)]) -> Talk {
                         _ => {}
                     },
                     AgentEvent::EndTurn(ending) => out.endings.push(ending),
+                    AgentEvent::Limit { resets_at_ms } => out.limits.push(resets_at_ms),
                     AgentEvent::Usage(usage) => out.usage.push(usage),
                     _ => {}
                 }
@@ -168,4 +170,39 @@ fn usage_keeps_what_each_agent_reports_and_nothing_else() {
             .iter()
             .all(|u| u.model.is_none() && u.session_cost.is_none())
     );
+}
+
+#[test]
+fn a_usage_limit_is_told_and_only_codex_says_when_it_ends() {
+    use poimen_providers::acp::iso_ms;
+    // At the first call of a turn and in the middle of one, after a tool.
+    for talk in replay("claude-limit") {
+        assert_eq!(talk.fault, None);
+        assert_eq!(talk.endings, [Ending::Failed]);
+        // Claude names the kind of error, but not when the limit ends.
+        assert_eq!(talk.limits, [None]);
+    }
+    let log = std::fs::read_to_string(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../tests/fixtures/real-agents/recorded/codex-limit.log"
+    ))
+    .unwrap();
+    let resets: Vec<i64> = log
+        .lines()
+        .filter(|l| l.contains("\"exceeded\""))
+        .filter_map(|l| {
+            l.split("\"resetsAt\": \"")
+                .nth(1)?
+                .split('"')
+                .next()
+                .and_then(iso_ms)
+        })
+        .collect();
+    let talks = replay("codex-limit");
+    assert_eq!(talks.len(), 2);
+    for (talk, reset) in talks.iter().zip(&resets) {
+        assert_eq!(talk.fault, None);
+        assert_eq!(talk.endings, [Ending::Failed]);
+        assert_eq!(talk.limits, [Some(*reset)]);
+    }
 }
