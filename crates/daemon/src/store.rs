@@ -38,6 +38,7 @@ pub(crate) mod evidence;
 pub(crate) mod issue_threads;
 pub(crate) mod results;
 pub use effects::{Receipt, ResourceCommand};
+pub(crate) mod clients;
 mod journal;
 pub(crate) mod ledger;
 mod lifecycle;
@@ -216,6 +217,7 @@ impl Store {
             }
         }
         conn.execute_batch(peers::SCHEMA).map_err(db_err)?;
+        conn.execute_batch(clients::SCHEMA).map_err(db_err)?;
         conn.execute_batch(assignments::SCHEMA).map_err(db_err)?;
         conn.execute_batch(autonomy::SCHEMA).map_err(db_err)?;
         conn.execute_batch(results::SCHEMA).map_err(db_err)?;
