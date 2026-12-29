@@ -1,6 +1,7 @@
 //! Local session v1 and resource v2 server for the per-user daemon.
 
 mod capacity;
+mod capacity_tasks;
 #[path = "mcp/mod.rs"]
 mod mcp;
 use crate::store::coordination::Scope;
@@ -100,6 +101,8 @@ struct Registry {
 // Lock order when both are needed: registry, then store. Never keep a
 // store guard across a registry lookup (including temporaries in a match).
 struct Shared {
+    capacity_wake: std::sync::mpsc::SyncSender<()>,
+    capacity_refresh: Mutex<BTreeMap<String, std::time::Instant>>,
     key: Arc<poimen_local::ListenerKey>,
     cfg: Config,
     registry: Arc<Mutex<Registry>>,
@@ -225,7 +228,10 @@ fn serve_inner(
         plugins.pids.clone(),
     )?;
     let (patterns, wake) = std::sync::mpsc::sync_channel(1);
+    let (capacity_wake, capacity_events) = std::sync::mpsc::sync_channel(1);
     let shared = Arc::new(Shared {
+        capacity_wake,
+        capacity_refresh: Mutex::default(),
         patterns,
         plugins,
         key: Arc::clone(&owned.key),
@@ -263,6 +269,7 @@ fn serve_inner(
     // The network helper, stopped when this function returns however it returns.
     let _net = net.and_then(|mut settings| start_net(&shared, &mut settings));
     let _clients = clients::start(&shared);
+    capacity_tasks::start(Arc::downgrade(&shared), capacity_events)?;
     let mut next_reap = std::time::Instant::now();
     while !shutdown.load(Ordering::SeqCst) {
         // Keep ownership of our child handles. Never wait for external holders
@@ -477,6 +484,7 @@ fn handle_client(shared: Arc<Shared>, mut conn: UnixStream, client_id: ClientId)
                     &extra_env,
                     Some(&agent),
                     scope.is_none(),
+                    None,
                 )
             }
             RequestBody::Create {
@@ -499,6 +507,7 @@ fn handle_client(shared: Arc<Shared>, mut conn: UnixStream, client_id: ClientId)
                 &extra_env,
                 None,
                 scope.is_none(),
+                None,
             ),
             RequestBody::List => handle_list(&shared, None, scope),
             RequestBody::ListAfter { cursor } => handle_list(&shared, Some(cursor), scope),
@@ -507,6 +516,9 @@ fn handle_client(shared: Arc<Shared>, mut conn: UnixStream, client_id: ClientId)
                 budget_mib,
             } => policy_probe(shared.governor.as_ref(), estimate_mib, budget_mib),
             RequestBody::Resources => shared.resources(),
+            RequestBody::CapacityTask { workspace, action } => {
+                capacity_tasks::handle(&shared, workspace, *action)
+            }
             RequestBody::ResolvePane { pane } => handle_resolve_pane(&shared, pane),
             RequestBody::Inspect { session } => handle_inspect(&shared, session),
             RequestBody::Attach { session } => handle_attach(&shared, session, client_id),
@@ -681,6 +693,7 @@ fn handle_create(
     extra_env: &BTreeMap<String, String>,
     scope: Option<&Scope>,
     trusted_role: bool,
+    requested_bytes: Option<u64>,
 ) -> ResponseBody {
     if let Some(scope) = scope
         && (poimen_config::validate_slug(&scope.policy.name).is_err()
@@ -791,10 +804,14 @@ fn handle_create(
         }
     }
 
-    let reservation = shared.roles.request(
+    let mut reservation = shared.roles.request(
         extra_env.get("POIMEN_ROLE").map(String::as_str),
         trusted_role,
     );
+    if let Some(bytes) = requested_bytes {
+        reservation.role = ResourceRole::Worker;
+        reservation.estimated_bytes = bytes;
+    }
     let launch = match capacity::reserve(
         shared,
         capacity::Caller::Client(requester),
@@ -2260,6 +2277,7 @@ fn allowed_for_pane(
             workspace.is_none_or(|w| w == pane.workspace())
                 && tab.is_none_or(|t| t.workspace() == pane.workspace())
         }
+        RequestBody::CapacityTask { workspace, action } => *workspace==pane.workspace() && matches!(**action, poimen_protocol::capacity::TaskAction::Show{..}),
         RequestBody::CreateTab { workspace } => *workspace == pane.workspace(),
         RequestBody::ResolvePane { pane: target } => target.workspace() == pane.workspace(),
         RequestBody::ListAgents { workspace } => workspace.is_none_or(|ws| ws == pane.workspace()),

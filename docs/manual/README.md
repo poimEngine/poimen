@@ -5,6 +5,7 @@
 ---
 
 [Coordinar agentes con la CLI y MCP](coordinacion.md)
+[Elegir máquina y esperar capacidad](capacidad.md)
 
 ## 1. Qué es Poimen
 
