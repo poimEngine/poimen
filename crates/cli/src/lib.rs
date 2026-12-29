@@ -87,6 +87,7 @@ COMMANDS:
                                Manage 3-tier agent skills (project > user > built-in)
   machine <list>               List local and configured private WireGuard machines
   client id | pair HOST ADDRESS | watch HOST ADDRESS WORKSPACE
+  client terminals HOST ADDRESS WORKSPACE | terminal HOST ADDRESS WORKSPACE TARGET [--write]
   client invite WORKSPACE ENDPOINT RIGHTS --out FILE | list WORKSPACE | revoke WORKSPACE UUID
   mesh id                      Print this machine's peer id for the network link (needs poimen-net)
   mesh capacity preview|submit|show|watch|cancel   Place a new task or inspect its queue state
