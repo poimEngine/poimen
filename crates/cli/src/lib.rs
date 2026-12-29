@@ -87,6 +87,7 @@ COMMANDS:
   client id | pair HOST ADDRESS | watch HOST ADDRESS WORKSPACE
   client invite WORKSPACE ENDPOINT RIGHTS --out FILE | list WORKSPACE | revoke WORKSPACE UUID
   mesh id                      Print this machine's peer id for the network link (needs poimen-net)
+  mesh capacity preview|submit|show|watch|cancel   Place a new task or inspect its queue state
   mesh fleet [--json]          Show the other machines of the network: state, route, latency and load
   mesh enable [--relay URL]... [--port PORT] [--bind IP] [--advertise IP:PORT]... | disable   Switch the network link on or off in your configuration
   mesh relay --host HOST [--contact EMAIL]   Print the configuration of a relay for your own machines

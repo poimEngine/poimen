@@ -283,3 +283,53 @@ max_transfer_bytes=128
     forged["quota"] = serde_json::json!(10000);
     assert!(serde_json::from_value::<TaskSpec>(forged).is_err());
 }
+
+#[test]
+fn pane_ownership_is_checked_before_reading_any_queue_entry() {
+    let request_id = Uuid::now_v7();
+    let me: PaneId = "w1:p1".parse().unwrap();
+    let allowed = |ws, action| {
+        allowed_for_pane(
+            me,
+            &RequestBody::CapacityTask {
+                workspace: WorkspaceId::new(ws),
+                action: Box::new(action),
+            },
+            |_| None,
+            |_| None,
+        )
+    };
+    assert!(allowed(1, TaskAction::Show { request_id }));
+    assert!(!allowed(2, TaskAction::Show { request_id }));
+    assert!(!allowed(1, TaskAction::Cancel { request_id }));
+    assert!(!allowed(
+        1,
+        TaskAction::Submit {
+            request_id,
+            spec: job().spec
+        }
+    ));
+}
+
+#[test]
+fn full_queue_keeps_existing_identity_and_coalesces_release_signals() {
+    let path = dir();
+    let db = Store::open(&path).unwrap();
+    let first = job();
+    db.submit_capacity(&first).unwrap();
+    let mut full = first.clone();
+    db.save_capacity(&mut full, now() + 15000).unwrap();
+    for _ in 1..256 {
+        db.submit_capacity(&job()).unwrap();
+    }
+    assert_eq!(
+        db.submit_capacity(&job()).unwrap_err().kind(),
+        io::ErrorKind::WouldBlock
+    );
+    assert_eq!(db.submit_capacity(&first).unwrap().revision, 1);
+    assert_eq!(db.due_capacity(now()).unwrap().len(), 255);
+    db.capacity_released().unwrap();
+    db.capacity_released().unwrap();
+    assert_eq!(db.due_capacity(now()).unwrap().len(), 256);
+    fs::remove_dir(path).unwrap();
+}

@@ -72,7 +72,7 @@ impl Sample {
         db: &Store,
         peer: &str,
         provider: Option<bool>,
-    ) -> Result<CapacityReport, DelegationReply> {
+    ) -> Result<CapacityReport, delegation::QuotaError> {
         let (grant, slots, active) = delegation::remaining_quota(db, peer, None)?;
         Ok(CapacityReport {
             version: VERSION,
@@ -122,7 +122,7 @@ pub(in crate::server) fn answer(
             report.disk = disk;
             DelegationReply::Capacity { report }
         }
-        Err(e) => e,
+        Err((code, _)) => refused(code),
     }
 }
 
@@ -139,11 +139,12 @@ pub(in crate::server) fn capabilities(
     req: &Requirements,
 ) -> (Option<bool>, Option<bool>) {
     let cpu = req.cpu_millis.and_then(|needed| {
-        let mut limit = u64::try_from(thread::available_parallelism().ok()?.get())
+        let limit = u64::try_from(thread::available_parallelism().ok()?.get())
             .ok()?
             .saturating_mul(1000);
         #[cfg(target_os = "linux")]
-        if let Some(group) = poimen_local::cgroup::CgroupV2::current().ok()? {
+        let limit = if let Some(group) = poimen_local::cgroup::CgroupV2::current().ok()? {
+            let mut limit = limit;
             for dir in group.ancestors() {
                 let value = match std::fs::read_to_string(dir.join("cpu.max")) {
                     Ok(text) => text,
@@ -163,7 +164,10 @@ pub(in crate::server) fn capabilities(
                         .checked_div(parts.next()?.parse().ok()?)?,
                 );
             }
-        }
+            limit
+        } else {
+            limit
+        };
         Some(limit >= u64::from(needed))
     });
     let disk = req.disk_bytes.and_then(|needed| {

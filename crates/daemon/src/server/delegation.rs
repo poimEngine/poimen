@@ -316,17 +316,14 @@ pub(super) fn refresh_holders(shared: &Shared, peer: &str) {
     for att in prior {
         if att.phase == RemoteAttemptPhase::Running
             && let Some(sid) = att.holder_uid.and_then(|id| id.parse::<SessionId>().ok())
-        {
-            if lock(&shared.registry)
+            && lock(&shared.registry)
                 .sessions
                 .get(&sid)
                 .is_some_and(|e| e.session.state().is_final())
-            {
-                let store = lock(&shared.store);
-                let _ =
-                    store.set_remote_attempt_phase(att.attempt_uid, RemoteAttemptPhase::Finished);
-                let _ = store.set_remote_reservation_phase(att.attempt_uid, "released");
-            }
+        {
+            let store = lock(&shared.store);
+            let _ = store.set_remote_attempt_phase(att.attempt_uid, RemoteAttemptPhase::Finished);
+            let _ = store.set_remote_reservation_phase(att.attempt_uid, "released");
         }
     }
 }
@@ -601,7 +598,7 @@ fn quota_error(
 ) -> Option<DelegationReply> {
     let (free, slots, _) = match remaining_quota(store, peer, exclude) {
         Ok(q) => q,
-        Err(e) => return Some(e),
+        Err((code, message)) => return Some(refused(code, message)),
     };
     if slots == 0 {
         return Some(refused("quota_sessions", "no remaining session slots"));
@@ -615,26 +612,28 @@ fn quota_error(
     None
 }
 
+pub(super) type QuotaError = (&'static str, &'static str);
+
 pub(super) fn remaining_quota(
     store: &Store,
     peer: &str,
     exclude: Option<Uuid>,
-) -> Result<(u64, u32, u32), DelegationReply> {
+) -> Result<(u64, u32, u32), QuotaError> {
     if peer == "local" {
         return Ok((u64::MAX, u32::MAX, 0));
     }
     let quota = match store.peer_quota(peer) {
         Ok(Some(q)) => q,
         Ok(None) => {
-            return Err(refused(
+            return Err((
                 "zero_quota",
                 "target offers zero quota; run poimen mesh quota <PEER> <MIB> <SESSIONS> on the target",
             ));
         }
-        Err(_) => return Err(refused("internal", "quota lookup failed")),
+        Err(_) => return Err(("internal", "quota lookup failed")),
     };
     let Ok(prior) = store.active_remote_attempts(peer, now_epoch_ms()) else {
-        return Err(refused("internal", "cannot check active attempts"));
+        return Err(("internal", "cannot check active attempts"));
     };
     let mut sessions = 0u32;
     let mut used = 0u64;
@@ -648,7 +647,7 @@ pub(super) fn remaining_quota(
             continue;
         }
         let Ok(Some(res)) = store.remote_reservation(att.attempt_uid) else {
-            return Err(refused("internal", "cannot verify remote reservation"));
+            return Err(("internal", "cannot verify remote reservation"));
         };
         // A crashed preparation cannot consume quota forever. An expired permit is rejected below.
         if att.phase == RemoteAttemptPhase::Claiming && res.expires_at_ms < now_epoch_ms() {
