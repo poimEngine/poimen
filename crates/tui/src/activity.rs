@@ -104,9 +104,24 @@ pub struct ActivityTracker {
     last_offsets: BTreeMap<SessionId, (u64, Instant)>,
     unseen_attention: BTreeSet<SessionId>,
     last_states: BTreeMap<SessionId, AgentActivity>,
+    /// When each unseen session started needing attention, in Unix ms, less `SEEN_GRACE_MS`.
+    since: BTreeMap<SessionId, u64>,
+    /// Sessions that started needing attention since the last `take_entered`.
+    entered: Vec<SessionId>,
+    /// Sessions this client looked at since the last `take_seen_here`, to tell the daemon.
+    seen_here: Vec<SessionId>,
 }
 
 const WORKING_WINDOW: Duration = Duration::from_secs(3);
+/// Each client notices a state on its own refresh. A look this close before it still counts,
+/// so a state seen in one client is not shown as new in another that noticed it a moment later.
+const SEEN_GRACE_MS: u64 = 3_000;
+
+fn wall_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_millis() as u64)
+}
 
 impl ActivityTracker {
     pub fn observe(
@@ -156,18 +171,52 @@ impl ActivityTracker {
 
         let prev = self.last_states.insert(session, activity);
         if is_focused {
-            self.unseen_attention.remove(&session);
+            self.mark_seen(session);
         } else if activity.needs_attention() && prev != Some(activity) {
-            self.unseen_attention.insert(session);
+            if self.unseen_attention.insert(session) {
+                self.since
+                    .insert(session, wall_ms().saturating_sub(SEEN_GRACE_MS));
+                self.entered.push(session);
+            }
         } else if !activity.needs_attention() {
             self.unseen_attention.remove(&session);
+            self.since.remove(&session);
         }
 
         activity
     }
 
+    /// This client looked at `session`. The daemon is told on the next `take_seen_here`.
     pub fn mark_seen(&mut self, session: SessionId) {
-        self.unseen_attention.remove(&session);
+        if self.unseen_attention.remove(&session) {
+            self.since.remove(&session);
+            self.seen_here.push(session);
+        }
+    }
+
+    /// Another client, or this one, looked at `session` at `at_ms`: if that was after it started
+    /// needing attention, it is no longer unseen here either. Returns whether it changed.
+    pub fn apply_seen(&mut self, session: SessionId, at_ms: u64) -> bool {
+        if self
+            .since
+            .get(&session)
+            .is_some_and(|&since| at_ms >= since)
+        {
+            self.unseen_attention.remove(&session);
+            self.since.remove(&session);
+            return true;
+        }
+        false
+    }
+
+    /// Sessions that just started needing attention, each once: what to notify about.
+    pub fn take_entered(&mut self) -> Vec<SessionId> {
+        std::mem::take(&mut self.entered)
+    }
+
+    /// Sessions this client just looked at: what to tell the daemon.
+    pub fn take_seen_here(&mut self) -> Vec<SessionId> {
+        std::mem::take(&mut self.seen_here)
     }
 
     pub fn unseen_count(&self) -> usize {
@@ -202,6 +251,9 @@ impl ActivityTracker {
         self.last_offsets.retain(|k, _| live.contains(k));
         self.unseen_attention.retain(|k| live.contains(k));
         self.last_states.retain(|k, _| live.contains(k));
+        self.since.retain(|k, _| live.contains(k));
+        self.entered.retain(|k| live.contains(k));
+        self.seen_here.retain(|k| live.contains(k));
     }
 }
 
