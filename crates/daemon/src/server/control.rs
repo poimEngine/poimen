@@ -1179,6 +1179,9 @@ impl Session<'_> {
                 vendor,
                 submit,
             } => self.thread_handoff(deadline, thread, &vendor, submit),
+            Operation::ThreadContext { thread, command } => {
+                self.thread_context(conn, deadline, thread, command)
+            }
             Operation::ThreadUsage { thread } => self.thread_usage(thread),
             Operation::ThreadCheckpoints { thread } => self.thread_checkpoints(thread),
             Operation::ThreadRestore {

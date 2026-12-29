@@ -857,3 +857,130 @@ impl Session<'_> {
         }
     }
 }
+
+impl Session<'_> {
+    pub(super) fn thread_context(
+        &self,
+        conn: &UnixStream,
+        deadline: u64,
+        thread: Uuid,
+        command: poimen_protocol::v2::context::Command,
+    ) -> Outcome<Reply> {
+        use crate::server::{delegation, mcp};
+        use poimen_protocol::delegation::DelegationRequest;
+        use poimen_protocol::v2::context::{Command, MAX_BYTES, MAX_ITEMS};
+        use std::io::Read;
+        if self.client {
+            return Err("forbidden");
+        }
+        let record = self.threads()?.thread(thread).map_err(|e| e.code())?;
+        self.operator(&record.resource.workspace)?;
+        let attempt = match &command {
+            Command::Preview { .. } => None,
+            Command::Status { attempt }
+            | Command::Approve { attempt, .. }
+            | Command::Fetch { attempt, .. }
+            | Command::Revoke { attempt } => Some(*attempt),
+        };
+        let context = if let Some(id) = attempt {
+            let c = self.threads()?.context(id)?;
+            let s = &c.scope;
+            if s.thread != thread || s.workspace != record.resource.workspace {
+                return Err("forbidden");
+            }
+            match command {
+                Command::Approve { confirm, .. } => {
+                    let limits = limits(
+                        self.shared.cfg.owner_uid,
+                        record.role.as_deref(),
+                        &record.cwd,
+                    )?;
+                    let ceiling = record
+                        .mode
+                        .map(level)
+                        .unwrap_or(limits.ceiling)
+                        .min(limits.ceiling);
+                    check(deadline)?;
+                    if let Err((code, message)) =
+                        mcp::context_launch(self.shared, s, &confirm, ceiling.as_str())
+                    {
+                        return Ok(Reply::Error {
+                            code: code.into(),
+                            message,
+                            decision: None,
+                        });
+                    }
+                }
+                Command::Revoke { .. } => {
+                    self.threads()?.revoke_context(s)?;
+                    if c.state != "preview" {
+                        let _ = delegation::call_peer(
+                            self.shared,
+                            &s.machine,
+                            &DelegationRequest::ContextRevoke {
+                                scope: Box::new(s.clone()),
+                            },
+                        );
+                    }
+                }
+                Command::Fetch { path, .. } => delegation::context::fetch(self.shared, &c, path)?,
+                Command::Status { .. } => {
+                    if c.result.is_none() && c.state != "preview" && c.state != "revoked" {
+                        let _ = delegation::context::collect(self.shared, s);
+                    }
+                }
+                Command::Preview { .. } => unreachable!(),
+            }
+            self.threads()?.context(id)?
+        } else {
+            let Command::Preview { selection } = command else {
+                unreachable!()
+            };
+            let origin = self
+                .shared
+                .netd
+                .get()
+                .and_then(|n| n.id())
+                .ok_or("network_off")?;
+            if selection.files.len() > MAX_ITEMS {
+                return Err("quota_exceeded");
+            }
+            let git = self.git_call(conn, deadline)?;
+            let base = git.context_base(&record.cwd, &selection.files)?;
+            let mut files = BTreeMap::new();
+            let mut left = MAX_BYTES;
+            for name in &selection.files {
+                let rel = crate::artifacts::validate_rel_path(name).map_err(|_| "unsafe_path")?;
+                if name.split('/').any(|p| {
+                    matches!(
+                        p.to_ascii_lowercase().as_str(),
+                        ".codex" | ".claude" | ".config" | "auth.json" | ".git-credentials"
+                    )
+                }) {
+                    return Err("sensitive_context");
+                }
+                let mut data = vec![];
+                let max = left.min(threads::MAX_ATTACHMENT_BYTES);
+                poimen_local::open_regular_beneath(&record.cwd, &rel)
+                    .map_err(|_| "missing_reference")?
+                    .take(max as u64 + 1)
+                    .read_to_end(&mut data)
+                    .map_err(|_| "unreadable_file")?;
+                if data.len() > max {
+                    return Err("quota_exceeded");
+                }
+                left -= data.len();
+                files.insert(name.clone(), data);
+            }
+            if !files.is_empty() && git.context_base(&record.cwd, &selection.files)? != base {
+                return Err("conflict");
+            }
+            check(deadline)?;
+            self.threads()?
+                .pin_context(&origin, &record, *selection, base, files)?
+        };
+        Ok(Reply::ThreadContext {
+            context: Box::new(context),
+        })
+    }
+}

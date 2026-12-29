@@ -356,6 +356,44 @@
       ],
       "type": "string"
     },
+    "Context": {
+      "additionalProperties": false,
+      "properties": {
+        "confirm": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "manifest": {
+          "$ref": "#/$defs/Manifest"
+        },
+        "result": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "scope": {
+          "$ref": "#/$defs/Scope"
+        },
+        "state": {
+          "type": "string"
+        },
+        "transferred_bytes": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "scope",
+        "manifest",
+        "state",
+        "transferred_bytes"
+      ],
+      "type": "object"
+    },
     "Ending": {
       "enum": [
         "done",
@@ -905,6 +943,47 @@
           "type": "string"
         }
       ]
+    },
+    "Manifest": {
+      "additionalProperties": false,
+      "properties": {
+        "commit": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "deferred": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "dirty": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "entries": {
+          "items": {
+            "$ref": "#/$defs/ArtifactEntry"
+          },
+          "type": "array"
+        },
+        "worktree": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "dirty",
+        "entries",
+        "deferred"
+      ],
+      "type": "object"
     },
     "Next": {
       "oneOf": [
@@ -1883,6 +1962,22 @@
         },
         {
           "properties": {
+            "context": {
+              "$ref": "#/$defs/Context"
+            },
+            "type": {
+              "const": "thread_context",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "context"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
             "type": {
               "const": "thread_usage",
               "type": "string"
@@ -2263,6 +2358,75 @@
         "admin"
       ],
       "type": "string"
+    },
+    "Scope": {
+      "additionalProperties": false,
+      "properties": {
+        "assignment": {
+          "format": "uuid",
+          "type": "string"
+        },
+        "attempt": {
+          "format": "uuid",
+          "type": "string"
+        },
+        "expires_ms": {
+          "format": "int64",
+          "type": "integer"
+        },
+        "machine": {
+          "type": "string"
+        },
+        "manifest_sha256": {
+          "type": "string"
+        },
+        "origin": {
+          "type": "string"
+        },
+        "provider": {
+          "type": "string"
+        },
+        "revision": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "role": {
+          "type": "string"
+        },
+        "thread": {
+          "format": "uuid",
+          "type": "string"
+        },
+        "turn": {
+          "format": "uuid",
+          "type": "string"
+        },
+        "version": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "workspace": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "version",
+        "assignment",
+        "attempt",
+        "origin",
+        "machine",
+        "workspace",
+        "thread",
+        "turn",
+        "revision",
+        "provider",
+        "role",
+        "expires_ms",
+        "manifest_sha256"
+      ],
+      "type": "object"
     },
     "SentMessage": {
       "description": "Where a message is now.",

@@ -15,6 +15,8 @@ use std::time::{Duration, Instant};
 
 const USAGE: &str = "usage: poimen thread create W [--cwd DIR] [--title TEXT] [--role ROLE] [--mode MODE] [--request-id UUIDv7]
   list [W] [--before THREAD] | show/close/usage/checkpoints THREAD | rename THREAD TITLE | delete THREAD --yes
+  context preview THREAD < selection.json | context approve THREAD ATTEMPT CONFIRM
+  context status|revoke THREAD ATTEMPT | context fetch THREAD ATTEMPT PATH
   diff THREAD TURN
   restore THREAD SOURCE start|end|undo [--path FILE] [--confirm TOKEN]
   mode THREAD [deny|ask|edit|full] [--vendor V]
@@ -175,6 +177,36 @@ pub(crate) fn run(runtime: &Path, args: &[String]) -> Result<(), CliError> {
                 number(thread)?,
                 args.parse("--after")?.unwrap_or(0),
             );
+        }
+        "context" => {
+            use poimen_protocol::v2::context::Command;
+            let [action, thread, tail @ ..] = rest else {
+                return Err(usage());
+            };
+            let command = match (action.as_str(), tail) {
+                ("preview", []) if !std::io::stdin().is_terminal() => Command::Preview {
+                    selection: serde_json::from_str(&stdin()?).map_err(|_| usage())?,
+                },
+                ("approve", [id, confirm]) => Command::Approve {
+                    attempt: number(id)?,
+                    confirm: confirm.clone(),
+                },
+                ("status", [id]) => Command::Status {
+                    attempt: number(id)?,
+                },
+                ("revoke", [id]) => Command::Revoke {
+                    attempt: number(id)?,
+                },
+                ("fetch", [id, path]) => Command::Fetch {
+                    attempt: number(id)?,
+                    path: path.clone(),
+                },
+                _ => return Err(usage()),
+            };
+            Operation::ThreadContext {
+                thread: number(thread)?,
+                command,
+            }
         }
         "queue" => queue(rest)?,
         _ => operation(runtime, command, rest)?,
