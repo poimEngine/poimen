@@ -33,3 +33,37 @@ class TargetTests(unittest.TestCase):
             (Path(tmp) / "candidate.json").write_text(json.dumps(manifest))
             with self.assertRaisesRegex(ValueError, "targets"):
                 candidate.verify(Path(tmp), "r")
+
+
+class ArchiveTests(unittest.TestCase):
+    def fixture(self, tmp):
+        import shutil
+        bins = Path(tmp) / "bins"
+        bins.mkdir()
+        for name in ("poimen", "poimen-net"):
+            shutil.copy("/bin/true", bins / name)
+        (Path(tmp) / "LICENSE").write_text("license\n")
+        return bins
+
+    def test_two_builds_of_the_same_inputs_are_identical(self):
+        import tempfile, time
+        with tempfile.TemporaryDirectory() as tmp:
+            bins = self.fixture(tmp)
+            a, b = Path(tmp) / "a.tar.gz", Path(tmp) / "b.tar.gz"
+            candidate.package_archive(a, bins, Path(tmp) / "LICENSE", "poimen 0.1.0-beta.1 t r\n", 1700000000)
+            time.sleep(1.1)
+            (bins / "poimen").touch()
+            candidate.package_archive(b, bins, Path(tmp) / "LICENSE", "poimen 0.1.0-beta.1 t r\n", 1700000000)
+            self.assertEqual(candidate.digest(a), candidate.digest(b))
+
+    def test_a_missing_binary_fails_packaging(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as tmp:
+            bins = self.fixture(tmp)
+            (bins / "poimen-net").unlink()
+            with self.assertRaises(FileNotFoundError):
+                candidate.package_archive(Path(tmp) / "x.tar.gz", bins, Path(tmp) / "LICENSE", "x\n", 0)
+
+    def test_a_dynamically_linked_binary_is_not_static(self):
+        # /bin/true on a glibc system asks for the dynamic loader.
+        self.assertFalse(candidate.is_static_elf(Path("/bin/true")))
