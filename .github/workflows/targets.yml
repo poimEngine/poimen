@@ -22,7 +22,8 @@ jobs:
       - run: rustup target add "${{ matrix.target }}"
       - if: matrix.target == 'x86_64-unknown-linux-musl'
         run: sudo apt-get update -qq && sudo apt-get install -y musl-tools
-      - run: cargo build --locked -p poimen-cli --target "${{ matrix.target }}"
+      # Both binaries the beta archives ship (scripts/release/candidate.py).
+      - run: cargo build --locked -p poimen-cli -p poimen-netd --target "${{ matrix.target }}"
       - run: target/${{ matrix.target }}/debug/poimen --version
   transport:
     name: Network feature tests
