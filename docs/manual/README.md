@@ -983,7 +983,9 @@ poimen account list
 - `check` llama a `claude auth status` con `CLAUDE_CONFIG_DIR` o a `codex login status` con `CODEX_HOME` apuntando al perfil. Estados: `ok`, `unverified` (hay sesión pero no se sabe de quién, o la respuesta no se entiende), `no_session`, `expired` y `unsupported` (Antigravity y los demás proveedores, por ahora). `same_account_as` avisa si dos perfiles son la misma cuenta; la identidad no se muestra ni se guarda.
 - El perfil debe ser una carpeta tuya, cerrada a grupo y otros. Dos cuentas activas no pueden compartir alias ni perfil.
 - Desvincular no borra el perfil ni cambia sesiones en marcha; el registro queda para el historial y el alias vuelve a estar libre.
-- Sin `accounts.toml` todo funciona como antes. Elegir la cuenta de cada agente o hilo llegará con #474.
+- Sin `accounts.toml` todo funciona como antes.
+
+**Cuenta de cada hilo (#474).** `poimen thread create W --account ALIAS` fija la cuenta del hilo. Sin `--account`, el primer mensaje usa la predeterminada del proveedor que elijas. `poimen thread mode HILO --vendor V`, `poimen thread show` y la cabecera de `:chat` (`claude@trabajo`) la muestran antes de enviar nada. El hilo guarda esa cuenta: reabrirlo, bifurcarlo, procesar su cola o reiniciar el daemon no la cambia, aunque cambies la predeterminada. Si la cuenta se desvincula, el hilo no arranca y lo explica (`account_unavailable`); crea otro hilo con la cuenta que quieras. Una cuenta de otro proveedor se rechaza (`account_provider_mismatch`). Si hay cuentas del proveedor pero ninguna predeterminada, elige una (`account_required`). El perfil solo se pasa al proceso de ese agente. Los hilos anteriores a esta versión siguen sin cuenta.
 
 ### Comandos JSON de `vendor`, `role`, `skill`, `machine` y `pattern`
 ```bash
@@ -1109,6 +1111,7 @@ chmod 600 ~/.config/poimen/config.toml ~/.config/poimen/init.lua 2>/dev/null || 
 
 | Fecha | Issues / PRs | Cambios reflejados en este manual |
 |---|---|---|
+| 2026-12-29 | Issue #474 (cuenta de cada hilo) | `poimen thread create --account`, cuenta efectiva en `thread mode`, `thread show` y la cabecera de `:chat`; el hilo conserva su cuenta al reabrirlo, bifurcarlo o reiniciar el daemon. |
 | 2026-12-29 | Issue #473 (varias cuentas por proveedor) | Nuevo `poimen account add\|list\|check\|default\|rename\|unlink\|login`: registra cuentas de Claude y Codex con perfiles separados y comprueba su sesión sin guardar credenciales. Ver [Varias cuentas por proveedor](#varias-cuentas-por-proveedor-poimen-account-473). |
 | 2026-12-26 | Issue #329 (Claude y Codex comprobados) | Los adaptadores reales de Claude y Codex completan turnos con herramientas, permisos, interrupción y reinicio del daemon. `hilos.md` dice cómo instalarlos, qué cuenta necesita cada uno, cuánta memoria ocupan y qué hace de verdad cada modo. |
 | 2026-12-26 | Issue #329 (comprobaciones al empezar) | Si el agente ACP no está instalado, es demasiado antiguo o no tiene cuenta, Poimen lo dice antes del primer turno y explica qué hacer. Funcionan los adaptadores reales de Claude y Codex, y aceptar un plan de Claude ya no corta el turno. Ver [Preparar un proveedor](hilos.md#preparar-un-proveedor). |

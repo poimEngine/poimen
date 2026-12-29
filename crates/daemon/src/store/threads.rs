@@ -71,6 +71,10 @@ pub(crate) const SCHEMA: &str = "
         vendor TEXT NOT NULL, paused INTEGER NOT NULL CHECK(paused IN (0,1)),
         version INTEGER NOT NULL
     ) STRICT;
+    CREATE TABLE IF NOT EXISTS thread_accounts (
+        thread_uid TEXT PRIMARY KEY REFERENCES threads(uid) ON DELETE CASCADE,
+        provider TEXT NOT NULL, account TEXT NOT NULL
+    ) STRICT;
     CREATE TABLE IF NOT EXISTS thread_modes (
         thread_uid TEXT PRIMARY KEY REFERENCES threads(uid) ON DELETE CASCADE,
         role TEXT, mode TEXT
@@ -227,6 +231,8 @@ pub struct ThreadRecord {
     pub origin: Option<ThreadOrigin>,
     /// Its last usage limit, while it waits or is scheduled (P69).
     pub limit: Option<ThreadLimit>,
+    /// The provider and id of the account its agent runs with (#474).
+    pub account: Option<(String, String)>,
 }
 
 /// Where a forked thread comes from (P66).
@@ -1058,6 +1064,22 @@ impl Store {
         role: Option<&str>,
         mode: Option<PermissionMode>,
     ) -> Result<ThreadRecord> {
+        self.create_thread_with_account(owner, workspace, uid, title, cwd, role, mode, None)
+    }
+
+    /// `account` is the provider and id that someone chose for it (#474).
+    #[allow(clippy::too_many_arguments)]
+    pub fn create_thread_with_account(
+        &mut self,
+        owner: &MachineId,
+        workspace: WorkspaceId,
+        uid: Uuid,
+        title: &str,
+        cwd: &Path,
+        role: Option<&str>,
+        mode: Option<PermissionMode>,
+        account: Option<(&str, &str)>,
+    ) -> Result<ThreadRecord> {
         if !valid_title(title) || !cwd.is_absolute() {
             return Err(ThreadError::Invalid);
         }
@@ -1066,7 +1088,8 @@ impl Store {
             Ok(old)
                 if old.resource.workspace == workspace.to_string()
                     && old.cwd == cwd
-                    && old.role.as_deref() == role =>
+                    && old.role.as_deref() == role
+                    && old.account.as_ref().map(|(p, a)| (p.as_str(), a.as_str())) == account =>
             {
                 return Ok(old);
             }
@@ -1089,6 +1112,12 @@ impl Store {
             "INSERT INTO thread_modes VALUES(?1,?2,?3)",
             params![uid.to_string(), role, mode.map(PermissionMode::as_str)],
         )?;
+        if let Some((provider, id)) = account {
+            tx.execute(
+                "INSERT INTO thread_accounts VALUES(?1,?2,?3)",
+                params![uid.to_string(), provider, id],
+            )?;
+        }
         tx.commit()?;
         self.thread(uid)
     }
@@ -1103,9 +1132,10 @@ impl Store {
                      EXISTS(SELECT 1 FROM thread_attempts WHERE thread_uid=threads.uid AND ended=0),
                      (SELECT count(*) FROM thread_requests
                       WHERE thread_uid=threads.uid AND state='pending'),
-                     role,mode
+                     role,mode,a.provider,a.account
                  FROM threads LEFT JOIN thread_queues q ON q.thread_uid=uid
-                 LEFT JOIN thread_modes m ON m.thread_uid=uid WHERE uid=?1",
+                 LEFT JOIN thread_modes m ON m.thread_uid=uid
+                 LEFT JOIN thread_accounts a ON a.thread_uid=uid WHERE uid=?1",
                 [uid.to_string()],
                 |r| {
                     Ok(ThreadRecord {
@@ -1127,6 +1157,10 @@ impl Store {
                             .map(|m| PermissionMode::parse(&m).unwrap_or(PermissionMode::Deny)),
                         origin: None,
                         limit: None,
+                        account: match (r.get(12)?, r.get(13)?) {
+                            (Some(p), Some(a)) => Some((p, a)),
+                            _ => None,
+                        },
                     })
                 },
             )
@@ -1248,7 +1282,9 @@ impl Store {
         free: bool,
         quota: u64,
     ) -> Result<(SentMessage, bool)> {
-        self.send_with_files(owner, thread, uid, text, vendor, free, quota, None, None)
+        self.send_with_files(
+            owner, thread, uid, text, vendor, free, quota, None, None, None,
+        )
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1263,6 +1299,9 @@ impl Store {
         quota: u64,
         files: Option<(&poimen_domain::access::ActorId, &[Uuid])>,
         handoff: Option<&str>,
+        // The account the vendor chosen now runs with (#474). Used only when
+        // this message chooses the vendor: first message or handoff.
+        account: Option<&str>,
     ) -> Result<(SentMessage, bool)> {
         let ids = files.map_or(&[][..], |(_, ids)| ids);
         if let Some(old) = self.sent_with_files(thread, uid, text, ids)? {
@@ -1291,6 +1330,7 @@ impl Store {
             if changed != 1 {
                 return Err(ThreadError::Conflict);
             }
+            set_account(&tx, &key, target, account)?;
             tx.execute(
                 "INSERT INTO thread_handoffs
                  SELECT uid,?2,?3,?4,seq+1,
@@ -1320,6 +1360,7 @@ impl Store {
                     "INSERT INTO thread_queues VALUES(?1,?2,0,0)",
                     params![key, new],
                 )?;
+                set_account(&tx, &key, new, account)?;
                 false
             }
         };
@@ -2120,6 +2161,12 @@ impl Store {
                 params![uid.to_string(), vendor],
             )?;
         }
+        // A fork keeps the account of its source (#474).
+        tx.execute(
+            "INSERT INTO thread_accounts SELECT ?1,provider,account
+             FROM thread_accounts WHERE thread_uid=?2",
+            params![uid.to_string(), source.to_string()],
+        )?;
         tx.commit()?;
         drop(record);
         self.thread(uid)
@@ -2582,6 +2629,23 @@ impl Store {
         tx.commit()?;
         Ok(())
     }
+}
+
+/// Record the account of the vendor that a message chose, or that it has none.
+fn set_account(
+    tx: &rusqlite::Transaction<'_>,
+    thread: &str,
+    vendor: &str,
+    account: Option<&str>,
+) -> rusqlite::Result<()> {
+    tx.execute("DELETE FROM thread_accounts WHERE thread_uid=?1", [thread])?;
+    if let Some(id) = account {
+        tx.execute(
+            "INSERT INTO thread_accounts VALUES(?1,?2,?3)",
+            params![thread, vendor, id],
+        )?;
+    }
+    Ok(())
 }
 
 /// Copy the write-ahead log into the database and empty it. A deletion is only

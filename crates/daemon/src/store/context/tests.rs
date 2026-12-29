@@ -480,6 +480,7 @@ fn attachment_must_be_complete_linked_and_scoped_to_the_thread() {
         1 << 24,
         Some((&actor, &[upload.uid])),
         None,
+        None,
     )
     .unwrap();
     let c = pin(&mut db, t, sel, None).unwrap();

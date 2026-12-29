@@ -13,7 +13,7 @@ use std::os::unix::ffi::OsStrExt;
 use std::path::Path;
 use std::time::{Duration, Instant};
 
-const USAGE: &str = "usage: poimen thread create W [--cwd DIR] [--title TEXT] [--role ROLE] [--mode MODE] [--request-id UUIDv7]
+const USAGE: &str = "usage: poimen thread create W [--cwd DIR] [--title TEXT] [--role ROLE] [--mode MODE] [--account ALIAS|ID] [--request-id UUIDv7]
   list [W] [--before THREAD] | show/close/usage/checkpoints THREAD | rename THREAD TITLE | delete THREAD --yes
   context preview THREAD < selection.json | context approve THREAD ATTEMPT CONFIRM
   context status|revoke THREAD ATTEMPT | context fetch THREAD ATTEMPT PATH
@@ -252,7 +252,14 @@ fn upload(runtime: &Path, message: Uuid, paths: Vec<&str>) -> Result<Vec<Uuid>, 
 fn operation(runtime: &Path, command: &str, args: &[String]) -> Result<Operation, CliError> {
     let (known, switches): (&[&str], &[&str]) = match command {
         "create" => (
-            &["--cwd", "--title", "--role", "--mode", "--request-id"],
+            &[
+                "--cwd",
+                "--title",
+                "--role",
+                "--mode",
+                "--account",
+                "--request-id",
+            ],
             &[],
         ),
         "list" => (&["--before"], &[]),
@@ -304,6 +311,7 @@ fn operation(runtime: &Path, command: &str, args: &[String]) -> Result<Operation
                 cwd: GitPath::new(cwd.as_os_str().as_bytes()),
                 role: args.get("--role").map(str::to_owned),
                 mode: args.get("--mode").map(mode).transpose()?,
+                account: args.get("--account").map(str::to_owned),
             }
         }
         ("list", workspace @ ([] | [_])) => Operation::ThreadList {

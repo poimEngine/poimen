@@ -408,6 +408,10 @@ pub enum Operation {
         /// Without it, the `acp_mode` of the vendor.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         mode: Option<PermissionMode>,
+        /// An alias or id of a registered account (#474). Without it, the
+        /// first message uses the default account of its vendor.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        account: Option<String>,
     },
     /// A new thread `request_id` that goes on from `thread` up to `turn` (all of
     /// it without one). The agent copies its session when it can and the fork

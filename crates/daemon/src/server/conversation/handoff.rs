@@ -100,6 +100,7 @@ pub(in crate::server) fn handoff(
             shared.threads_quota,
             None,
             Some(&s.confirm),
+            target.account.as_deref(),
         )
         .map_err(|e| e.code())?;
     if started {

@@ -1633,6 +1633,13 @@
           "additionalProperties": false,
           "description": "Open an empty conversation. `request_id` is also its UID, so a repeated\nrequest returns the same one.",
           "properties": {
+            "account": {
+              "description": "An alias or id of a registered account (#474). Without it, the\nfirst message uses the default account of its vendor.",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
             "cwd": {
               "$ref": "#/$defs/GitPath"
             },
