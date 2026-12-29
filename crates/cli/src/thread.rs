@@ -14,10 +14,14 @@ use std::path::Path;
 use std::time::{Duration, Instant};
 
 const USAGE: &str = "usage: poimen thread create W [--cwd DIR] [--title TEXT] [--role ROLE] [--mode MODE] [--request-id UUIDv7]
-  list [W] [--before THREAD] | show/close/usage THREAD | rename THREAD TITLE | delete THREAD --yes
+  list [W] [--before THREAD] | show/close/usage/checkpoints THREAD | rename THREAD TITLE | delete THREAD --yes
+  diff THREAD TURN
+  restore THREAD SOURCE start|end|undo [--path FILE] [--confirm TOKEN]
   mode THREAD [deny|ask|edit|full] [--vendor V]
   fork THREAD [--turn UID] [--title TEXT] [--worktree] [--request-id UUIDv7]
-  send THREAD [--vendor V] [--request-id UUIDv7] [-- TEXT...]
+  continue THREAD [-- TEXT]   go on once when its usage limit ends
+  handoff THREAD --vendor PROFILE [--confirm TOKEN [--request-id UUIDv7] [-- TEXT...]]
+  send THREAD [--vendor V] [--request-id UUIDv7] [--attach FILE]... [-- TEXT...]
   steer THREAD [--turn UID] [--request-id UUIDv7] [-- TEXT...] | stop THREAD [--turn UID]
   read THREAD [--after N] [--wait-ms N] | follow THREAD [--after N]
   queue list THREAD [--after N] | queue remove THREAD MESSAGE
@@ -44,7 +48,7 @@ fn number<T: std::str::FromStr>(text: &str) -> Result<T, CliError> {
     text.parse().map_err(|_| usage())
 }
 
-/// The options of one command, each at most once, and what is not an option.
+/// Options and positional arguments. Only --attach can be repeated.
 struct Args<'a> {
     options: Vec<(&'a str, &'a str)>,
     rest: Vec<&'a str>,
@@ -67,7 +71,7 @@ impl<'a> Args<'a> {
                     continue;
                 }
             };
-            if options.iter().any(|(name, _)| *name == arg) {
+            if arg != "--attach" && options.iter().any(|(name, _)| *name == arg) {
                 return Err(usage());
             }
             options.push((arg, value));
@@ -178,6 +182,41 @@ pub(crate) fn run(runtime: &Path, args: &[String]) -> Result<(), CliError> {
     print(to_value(call(runtime, operation)?).map_err(failed)?)
 }
 
+fn upload(runtime: &Path, message: Uuid, paths: Vec<&str>) -> Result<Vec<Uuid>, CliError> {
+    if paths.len() > MAX_ATTACHMENTS {
+        return Err(usage());
+    }
+    let deadline = Instant::now() + RECONNECT;
+    let mut client = ControlClient::connect_until(&poimen_daemon::socket_path(runtime), deadline)
+        .map_err(control_error)?;
+    if !client.supports("thread_send_attached") {
+        return Err(control_error(ControlError::MissingCapability(
+            "thread_send_attached",
+        )));
+    }
+    let mut ids = Vec::new();
+    for (index, path) in paths.into_iter().enumerate() {
+        if !Path::new(path).is_file() {
+            return Err(failed("attachment must be a regular file"));
+        }
+        let mut bytes = Vec::new();
+        std::fs::File::open(path)
+            .map_err(failed)?
+            .take(MAX_ATTACHMENT_BYTES as u64 + 1)
+            .read_to_end(&mut bytes)
+            .map_err(failed)?;
+        if bytes.is_empty() || bytes.len() > MAX_ATTACHMENT_BYTES {
+            return Err(failed("attachment must be between 1 byte and 512 KiB"));
+        }
+        ids.push(
+            client
+                .upload_attachment_until(message, index as u32, &bytes, deadline)
+                .map_err(control_error)?,
+        );
+    }
+    Ok(ids)
+}
+
 fn operation(runtime: &Path, command: &str, args: &[String]) -> Result<Operation, CliError> {
     let (known, switches): (&[&str], &[&str]) = match command {
         "create" => (
@@ -185,11 +224,14 @@ fn operation(runtime: &Path, command: &str, args: &[String]) -> Result<Operation
             &[],
         ),
         "list" => (&["--before"], &[]),
-        "show" | "close" | "rename" | "usage" => (&[], &[]),
+        "show" | "close" | "rename" | "usage" | "checkpoints" | "diff" => (&[], &[]),
+        "restore" => (&["--path", "--confirm"], &[]),
         "delete" => (&[], &["--yes"]),
-        "send" => (&["--vendor", "--request-id"], &[]),
+        "handoff" => (&["--vendor", "--confirm", "--request-id"], &[]),
+        "send" => (&["--vendor", "--request-id", "--attach"], &[]),
         "mode" => (&["--vendor"], &[]),
         "fork" => (&["--turn", "--title", "--request-id"], &["--worktree"]),
+        "continue" => (&[], &[]),
         "steer" => (&["--turn", "--request-id"], &[]),
         "stop" => (&["--turn"], &[]),
         "read" => (&["--after", "--wait-ms"], &[]),
@@ -198,12 +240,28 @@ fn operation(runtime: &Path, command: &str, args: &[String]) -> Result<Operation
         _ => return Err(usage()),
     };
     let args = Args::new(args, known, switches)?;
-    if args.text.is_some() && !matches!(command, "send" | "steer") {
+    if args.text.is_some() && !matches!(command, "send" | "steer" | "continue" | "handoff") {
         return Err(usage());
     }
     let after = || Ok::<_, CliError>(args.parse("--after")?.unwrap_or(0));
     let wait_ms = || Ok::<_, CliError>(args.parse("--wait-ms")?.unwrap_or(0));
     Ok(match (command, &args.rest[..]) {
+        ("handoff", [thread]) => {
+            let submit = match args.get("--confirm") {
+                Some(token) => Some(HandoffSubmit {
+                    request_id: args.request()?,
+                    confirm: token.to_owned(),
+                    text: args.text()?,
+                }),
+                None if args.text.is_none() && args.get("--request-id").is_none() => None,
+                None => return Err(usage()),
+            };
+            Operation::ThreadHandoff {
+                thread: number(thread)?,
+                vendor: args.get("--vendor").ok_or_else(usage)?.to_owned(),
+                submit,
+            }
+        }
         ("create", [workspace]) => {
             let cwd = args.get("--cwd").unwrap_or(".");
             let cwd = Path::new(cwd).canonicalize().map_err(failed)?;
@@ -220,12 +278,32 @@ fn operation(runtime: &Path, command: &str, args: &[String]) -> Result<Operation
             workspace: workspace.first().map(|w| w.to_string()),
             before: args.parse("--before")?,
         },
+        ("continue", [thread]) => Operation::ThreadContinue {
+            thread: number(thread)?,
+            text: args.text.clone(),
+        },
         ("fork", [thread]) => Operation::ThreadFork {
             thread: number(thread)?,
             request_id: args.request()?,
             turn: args.parse("--turn")?,
             title: args.get("--title").unwrap_or_default().into(),
             worktree: args.get("--worktree").is_some(),
+        },
+        ("restore", [thread, source, edge]) => Operation::ThreadRestore {
+            thread: number(thread)?,
+            source: number(source)?,
+            edge: match *edge {
+                "start" => RestoreEdge::Start,
+                "end" => RestoreEdge::End,
+                "undo" => RestoreEdge::Undo,
+                _ => return Err(usage()),
+            },
+            path: args.get("--path").map(str::to_owned),
+            confirm: args.get("--confirm").map(str::to_owned),
+        },
+        ("diff", [thread, turn]) => Operation::ThreadDiff {
+            thread: number(thread)?,
+            turn: number(turn)?,
         },
         ("rename", [thread, title]) => Operation::ThreadRename {
             thread: number(thread)?,
@@ -252,6 +330,7 @@ fn operation(runtime: &Path, command: &str, args: &[String]) -> Result<Operation
             match command {
                 "show" => Operation::ThreadGet { thread },
                 "usage" => Operation::ThreadUsage { thread },
+                "checkpoints" => Operation::ThreadCheckpoints { thread },
                 "mode" => Operation::ThreadAccess {
                     thread,
                     vendor: args.get("--vendor").map(str::to_owned),
@@ -263,6 +342,23 @@ fn operation(runtime: &Path, command: &str, args: &[String]) -> Result<Operation
                     after: after()?,
                     wait_ms: wait_ms()?,
                 },
+                "send" if args.get("--attach").is_some() => {
+                    let request_id = args.request()?;
+                    let text = args.text()?;
+                    let paths = args
+                        .options
+                        .iter()
+                        .filter(|(k, _)| *k == "--attach")
+                        .map(|(_, v)| *v);
+                    let attachments = upload(runtime, request_id, paths.collect())?;
+                    Operation::ThreadSendAttached {
+                        thread,
+                        request_id,
+                        vendor: args.get("--vendor").map(str::to_owned),
+                        text,
+                        attachments,
+                    }
+                }
                 "send" => Operation::ThreadSend {
                     thread,
                     request_id: args.request()?,
