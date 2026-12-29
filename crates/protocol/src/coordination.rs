@@ -1,8 +1,150 @@
 //! Additive, negotiated commands for locally authenticated agents.
+use poimen_domain::topology::WorkspaceId;
 use serde::{Deserialize, Serialize};
 
 pub const EVIDENCE: &str = "agent_evidence_v1";
 pub const COORDINATION: &str = "agent_coordination_v1";
+
+mod workspace_id {
+    use super::WorkspaceId;
+    use serde::{Deserialize, Deserializer, Serializer, de::Error};
+
+    pub fn serialize<S: Serializer>(id: &WorkspaceId, s: S) -> Result<S::Ok, S::Error> {
+        s.collect_str(id)
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<WorkspaceId, D::Error> {
+        String::deserialize(d)?
+            .parse()
+            .map_err(|e| D::Error::custom(format!("invalid workspace id ({e})")))
+    }
+}
+
+mod opt_workspace_id {
+    use super::WorkspaceId;
+    use serde::{Deserialize, Deserializer, Serializer, de::Error};
+
+    pub fn serialize<S: Serializer>(id: &Option<WorkspaceId>, s: S) -> Result<S::Ok, S::Error> {
+        match id {
+            Some(v) => s.collect_str(v),
+            None => s.serialize_none(),
+        }
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<Option<WorkspaceId>, D::Error> {
+        match Option::<String>::deserialize(d)? {
+            Some(raw) => raw
+                .parse()
+                .map(Some)
+                .map_err(|e| D::Error::custom(format!("invalid workspace id ({e})"))),
+            None => Ok(None),
+        }
+    }
+}
+
+fn default_partitions() -> u32 {
+    1
+}
+
+/// Operator/CLI actions over the durable partitioned topic bus (#551).
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
+pub enum TopicAction {
+    List {
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            with = "opt_workspace_id"
+        )]
+        workspace: Option<WorkspaceId>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        run_uid: Option<String>,
+    },
+    Create {
+        #[serde(with = "workspace_id")]
+        workspace: WorkspaceId,
+        topic: String,
+        #[serde(default = "default_partitions")]
+        partitions: u32,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        max_messages: Option<u32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        run_uid: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        owner: Option<String>,
+        #[serde(default)]
+        owner_only: bool,
+    },
+    Publish {
+        #[serde(with = "workspace_id")]
+        workspace: WorkspaceId,
+        topic: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        run_uid: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        sender: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        key: Option<String>,
+        payload: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        message_uid: Option<String>,
+    },
+    Subscribe {
+        #[serde(with = "workspace_id")]
+        workspace: WorkspaceId,
+        topic: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        run_uid: Option<String>,
+        consumer: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        group: Option<String>,
+    },
+    Tail {
+        #[serde(with = "workspace_id")]
+        workspace: WorkspaceId,
+        topic: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        run_uid: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        partition: Option<u32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        limit: Option<u32>,
+    },
+    Replay {
+        #[serde(with = "workspace_id")]
+        workspace: WorkspaceId,
+        topic: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        run_uid: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        partition: Option<u32>,
+        #[serde(default)]
+        from_offset: u64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        limit: Option<u32>,
+    },
+    Groups {
+        #[serde(with = "workspace_id")]
+        workspace: WorkspaceId,
+        topic: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        run_uid: Option<String>,
+    },
+}
+
+impl TopicAction {
+    pub fn workspace(&self) -> Option<WorkspaceId> {
+        match self {
+            Self::List { workspace, .. } => *workspace,
+            Self::Create { workspace, .. }
+            | Self::Publish { workspace, .. }
+            | Self::Subscribe { workspace, .. }
+            | Self::Tail { workspace, .. }
+            | Self::Replay { workspace, .. }
+            | Self::Groups { workspace, .. } => Some(*workspace),
+        }
+    }
+}
 
 /// Only an operator may supply an initial policy. Children receive the daemon's intersection.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -106,6 +248,82 @@ pub enum Coordination {
     Waits {},
     /// Cancel this agent's pending dependency.
     Cancel { wait_id: String },
+    /// List partitioned topics visible in this workspace or run.
+    TopicList {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        run_uid: Option<String>,
+    },
+    /// Create a partitioned topic in this workspace or run with an optional max_messages cap.
+    TopicCreate {
+        topic: String,
+        #[serde(default = "default_partitions")]
+        partitions: u32,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        max_messages: Option<u32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        run_uid: Option<String>,
+    },
+    /// Publish a message to a topic partition (keyed or persistent round-robin) and wake idle subscribers.
+    TopicPublish {
+        topic: String,
+        payload: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        key: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        run_uid: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        message_uid: Option<String>,
+    },
+    /// Join a consumer group on a topic (inherits existing group if omitted) and receive assigned partitions.
+    TopicSubscribe {
+        topic: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        group: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        run_uid: Option<String>,
+    },
+    /// Poll uncommitted messages from this agent's leased partitions on a topic.
+    TopicPoll {
+        topic: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        group: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        partition: Option<u32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        limit: Option<u32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        run_uid: Option<String>,
+    },
+    /// Acknowledge a processed partition offset fenced by this agent's active lease generation.
+    TopicAck {
+        topic: String,
+        partition: u32,
+        offset: u64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        group: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        lease_generation: Option<u64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        run_uid: Option<String>,
+    },
+    /// Read-only historical replay from a topic starting at from_offset without changing group offsets.
+    TopicReplay {
+        topic: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        partition: Option<u32>,
+        #[serde(default)]
+        from_offset: u64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        limit: Option<u32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        run_uid: Option<String>,
+    },
+    /// Inspect consumer groups, partition leases, and lag for a topic.
+    TopicGroups {
+        topic: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        run_uid: Option<String>,
+    },
 }
 
 impl Coordination {
