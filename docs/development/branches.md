@@ -1,5 +1,7 @@
 # Branches and pull requests
 
+Identify each [resolved issue](resolved-issues.md) on a plain `Closes #N` line in the description of every development and promotion PR.
+
 `main` is the production baseline. Start each topic from the current `origin/main`, even when GitHub opens the repository on `staging`. Target `staging` when opening the PR.
 
 ```sh
