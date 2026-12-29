@@ -1,10 +1,12 @@
 //! Local session v1 and resource v2 server for the per-user daemon.
 
 mod capacity;
+mod capacity_tasks;
 #[path = "mcp/mod.rs"]
 mod mcp;
 use crate::store::coordination::Scope;
 use poimen_protocol::coordination::{COORDINATION, EVIDENCE};
+mod clients;
 mod control;
 mod conversation;
 mod delegation;
@@ -21,7 +23,7 @@ mod withdrawals;
 mod worktrees;
 use crate::access::{from_role_info, to_grant_info, to_holder_role};
 use crate::holder_client::{
-    grant_holder_access, query_status, revoke_holder_access, spawn_holder, to_domain_exit,
+    grant_holder_access, probe_with_timeout, revoke_holder_access, spawn_holder, to_domain_exit,
 };
 use crate::reconcile::reconcile_sessions;
 use crate::store::attempts::Process;
@@ -99,6 +101,8 @@ struct Registry {
 // Lock order when both are needed: registry, then store. Never keep a
 // store guard across a registry lookup (including temporaries in a match).
 struct Shared {
+    capacity_wake: std::sync::mpsc::SyncSender<()>,
+    capacity_refresh: Mutex<BTreeMap<String, std::time::Instant>>,
     key: Arc<poimen_local::ListenerKey>,
     cfg: Config,
     registry: Arc<Mutex<Registry>>,
@@ -124,7 +128,12 @@ struct Shared {
     threads_quota: u64,
     /// The agents that serve a conversation now, by its UID.
     conversations: Mutex<conversation::Live>,
+    /// Worktree roots reserved against new turns during a restore.
+    restoring: Mutex<BTreeSet<std::path::PathBuf>>,
+    /// Checkpoints being read; cleaning skips them (P64).
+    checkpoints_in_use: Mutex<std::collections::BTreeSet<String>>,
     /// The network helper, when the link is on: peer-access changes and `mesh` requests reach it.
+    client_host: Mutex<Option<clients::Link>>,
     netd: std::sync::OnceLock<Arc<crate::netd_client::Netd>>,
 }
 
@@ -219,12 +228,17 @@ fn serve_inner(
         plugins.pids.clone(),
     )?;
     let (patterns, wake) = std::sync::mpsc::sync_channel(1);
+    let (capacity_wake, capacity_events) = std::sync::mpsc::sync_channel(1);
     let shared = Arc::new(Shared {
+        capacity_wake,
+        capacity_refresh: Mutex::default(),
         patterns,
         plugins,
         key: Arc::clone(&owned.key),
         threads_quota: control::threads_quota(cfg.owner_uid),
         conversations: Mutex::default(),
+        restoring: Mutex::default(),
+        checkpoints_in_use: Mutex::default(),
         cfg,
         identity_ready: Condvar::new(),
         result_ready: Condvar::new(),
@@ -243,6 +257,7 @@ fn serve_inner(
         stops: Mutex::default(),
         creates: Mutex::default(),
         governor,
+        client_host: Mutex::default(),
         netd: std::sync::OnceLock::new(),
     });
 
@@ -250,8 +265,12 @@ fn serve_inner(
     patterns::start(Arc::downgrade(&shared), wake)?;
     plugins::start(Arc::downgrade(&shared))?;
     conversation::recover(&shared)?;
+    conversation::start_continuations(Arc::downgrade(&shared))?;
     // The network helper, stopped when this function returns however it returns.
     let _net = net.and_then(|mut settings| start_net(&shared, &mut settings));
+    delegation::context::start(Arc::downgrade(&shared))?;
+    let _clients = clients::start(&shared);
+    capacity_tasks::start(Arc::downgrade(&shared), capacity_events)?;
     let mut next_reap = std::time::Instant::now();
     while !shutdown.load(Ordering::SeqCst) {
         // Keep ownership of our child handles. Never wait for external holders
@@ -466,6 +485,7 @@ fn handle_client(shared: Arc<Shared>, mut conn: UnixStream, client_id: ClientId)
                     &extra_env,
                     Some(&agent),
                     scope.is_none(),
+                    None,
                 )
             }
             RequestBody::Create {
@@ -488,6 +508,7 @@ fn handle_client(shared: Arc<Shared>, mut conn: UnixStream, client_id: ClientId)
                 &extra_env,
                 None,
                 scope.is_none(),
+                None,
             ),
             RequestBody::List => handle_list(&shared, None, scope),
             RequestBody::ListAfter { cursor } => handle_list(&shared, Some(cursor), scope),
@@ -496,6 +517,9 @@ fn handle_client(shared: Arc<Shared>, mut conn: UnixStream, client_id: ClientId)
                 budget_mib,
             } => policy_probe(shared.governor.as_ref(), estimate_mib, budget_mib),
             RequestBody::Resources => shared.resources(),
+            RequestBody::CapacityTask { workspace, action } => {
+                capacity_tasks::handle(&shared, workspace, *action)
+            }
             RequestBody::ResolvePane { pane } => handle_resolve_pane(&shared, pane),
             RequestBody::Inspect { session } => handle_inspect(&shared, session),
             RequestBody::Attach { session } => handle_attach(&shared, session, client_id),
@@ -670,6 +694,7 @@ fn handle_create(
     extra_env: &BTreeMap<String, String>,
     scope: Option<&Scope>,
     trusted_role: bool,
+    requested_bytes: Option<u64>,
 ) -> ResponseBody {
     if let Some(scope) = scope
         && (poimen_config::validate_slug(&scope.policy.name).is_err()
@@ -780,10 +805,14 @@ fn handle_create(
         }
     }
 
-    let reservation = shared.roles.request(
+    let mut reservation = shared.roles.request(
         extra_env.get("POIMEN_ROLE").map(String::as_str),
         trusted_role,
     );
+    if let Some(bytes) = requested_bytes {
+        reservation.role = ResourceRole::Worker;
+        reservation.estimated_bytes = bytes;
+    }
     let launch = match capacity::reserve(
         shared,
         capacity::Caller::Client(requester),
@@ -900,7 +929,11 @@ fn start_reserved(
 }
 
 fn refresh_entry(registry: &Mutex<Registry>, id: SessionId) {
-    let (dir, holder, child_pid) = {
+    refresh_entry_with_timeout(registry, id, Duration::from_secs(5));
+}
+
+fn refresh_entry_with_timeout(registry: &Mutex<Registry>, id: SessionId, timeout: Duration) {
+    let (dir, holder, child_pid, attempt) = {
         let reg = lock(registry);
         let Some(entry) = reg.sessions.get(&id) else {
             return;
@@ -911,24 +944,28 @@ fn refresh_entry(registry: &Mutex<Registry>, id: SessionId) {
         let (Some(holder), Some(child)) = (entry.holder.clone(), entry.child_pid) else {
             return;
         };
-        (entry.dir.clone(), holder, child)
+        (entry.dir.clone(), holder, child, entry.attempt)
     };
     let event = if holder.gone() {
         crate::cleanup::may_retire(&dir, id, holder.pid, Some(child_pid))
             .then_some(Event::HolderLost)
     } else {
-        match query_status(&dir, id) {
-            Ok(st) if st.child_pid == child_pid => st
-                .exit
-                .filter(|_| !crate::cleanup::pending(&dir, id, holder.pid, child_pid))
-                .map(|e| Event::ProcessExited(to_domain_exit(e))),
+        match probe_with_timeout(&dir, id, timeout) {
+            Ok((meta, st))
+                if st.child_pid == child_pid && holder.verify(meta.holder_pid).is_ok() =>
+            {
+                st.exit
+                    .filter(|_| !crate::cleanup::pending(&dir, id, holder.pid, child_pid))
+                    .map(|e| Event::ProcessExited(to_domain_exit(e)))
+            }
             _ => None,
         }
     };
     if let Some(event) = event {
         let mut reg = lock(registry);
         if let Some(entry) = reg.sessions.get_mut(&id)
-            && entry.holder.as_ref().is_some_and(|p| p.pid == holder.pid)
+            && entry.attempt == attempt
+            && entry.holder.as_ref() == Some(&holder)
             && entry.child_pid == Some(child_pid)
             && !entry.session.state().is_final()
         {
@@ -2249,6 +2286,7 @@ fn allowed_for_pane(
             workspace.is_none_or(|w| w == pane.workspace())
                 && tab.is_none_or(|t| t.workspace() == pane.workspace())
         }
+        RequestBody::CapacityTask { workspace, action } => *workspace==pane.workspace() && matches!(**action, poimen_protocol::capacity::TaskAction::Show{..}),
         RequestBody::CreateTab { workspace } => *workspace == pane.workspace(),
         RequestBody::ResolvePane { pane: target } => target.workspace() == pane.workspace(),
         RequestBody::ListAgents { workspace } => workspace.is_none_or(|ws| ws == pane.workspace()),
