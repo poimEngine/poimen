@@ -1,0 +1,110 @@
+//! External installations have their own key and no path to mesh membership.
+use crate::{json_cli::CliError, pattern_control::call};
+use poimen_daemon::{
+    client_verifier, find_helper,
+    netd_client::{random_hex, state_dir},
+};
+use poimen_protocol::{
+    clients::{Manage, Right},
+    v2::Operation,
+};
+use std::{
+    fs,
+    io::{self, Write},
+    os::unix::{fs::OpenOptionsExt, process::CommandExt},
+    path::Path,
+    process::Command,
+};
+
+fn error(e: impl ToString) -> CliError {
+    CliError::Message(e.to_string())
+}
+
+fn helper(args: &[String]) -> Result<(), CliError> {
+    let key = state_dir().map_err(error)?.join("client.key");
+    let mut cmd = Command::new(find_helper().ok_or_else(|| error("poimen-net is required"))?);
+    match args {
+        [_] => {
+            cmd.arg("id").arg("--key").arg(key);
+        }
+        [op, host, addr, ..] => {
+            cmd.arg(format!("client-{op}"))
+                .arg(key)
+                .arg(host)
+                .arg(addr)
+                .arg(crate::user_mesh().relay_ca.unwrap_or_default())
+                .args(&args[3..]);
+        }
+        _ => unreachable!(),
+    }
+    Err(error(cmd.exec()))
+}
+
+pub fn run(runtime: &Path, args: &[String]) -> Result<(), CliError> {
+    let action = args.first().map(String::as_str);
+    let mut created = None;
+    let (workspace, command) = match (action, args) {
+        (Some("id"), [_]) | (Some("pair"), [_, _, _]) | (Some("watch"), [_, _, _, _]) => {
+            return helper(args);
+        }
+        (Some("list"), [_, ws]) => (ws, Manage::List),
+        (Some("revoke"), [_, ws, id]) => (
+            ws,
+            Manage::Revoke {
+                id: id.parse().map_err(error)?,
+            },
+        ),
+        (Some("invite"), [_, ws, endpoint, rights, flag, path]) if flag == "--out" => {
+            let rights = rights
+                .split(',')
+                .map(|s| {
+                    serde_json::from_value::<Right>(s.into())
+                        .map_err(|_| error("unknown client right"))
+                })
+                .collect::<Result<_, _>>()?;
+            let code = random_hex(32).map_err(error)?;
+            let mut file = fs::OpenOptions::new()
+                .create_new(true)
+                .write(true)
+                .mode(0o600)
+                .open(path)
+                .map_err(error)?;
+            if let Err(e) = writeln!(file, "{code}").and_then(|_| file.sync_all()) {
+                let _ = fs::remove_file(path);
+                return Err(error(e));
+            }
+            created = Some(path);
+            (
+                ws,
+                Manage::Invite {
+                    endpoint: endpoint.clone(),
+                    rights,
+                    verifier: client_verifier(&code),
+                },
+            )
+        }
+        _ => {
+            return Err(error(
+                "usage: poimen client id | pair HOST ADDRESS < FILE | watch HOST ADDRESS WORKSPACE | invite WORKSPACE ENDPOINT RIGHTS --out FILE | list WORKSPACE | revoke WORKSPACE UUID",
+            ));
+        }
+    };
+    let reply = call(
+        runtime,
+        Operation::ClientManage {
+            workspace: workspace.clone(),
+            command,
+        },
+    );
+    if reply.is_err()
+        && let Some(path) = created
+    {
+        let _ = fs::remove_file(path);
+    }
+    writeln!(
+        io::stdout().lock(),
+        "{}",
+        serde_json::to_string(&reply?).map_err(error)?
+    )
+    .map_err(error)
+}

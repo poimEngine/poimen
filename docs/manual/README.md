@@ -362,6 +362,33 @@ Pulsa `Ctrl-\` para entrar en `NAV` y luego `N`. Usa `Tab` o las flechas horizon
 
 **Run diagnostics** muestra los problemas de conexión y los pasos para resolverlos. **View permissions** consulta los permisos existentes. La pertenencia a la red por sí sola no concede acceso a los terminales.
 
+### Emparejar y revocar un cliente externo (P59, experimental)
+
+Un cliente tiene una identidad distinta de la de un equipo de la malla. Este primer flujo permite comprobar que el permiso de observación sigue vigente. La suscripción todavía no entrega mensajes ni permite enviar órdenes.
+
+1. En el host, añade `client_bind = "127.0.0.1:7654"` a `[mesh]` en tu configuración de usuario. Para conectar desde otra máquina, usa la IP de la interfaz del host que quieras exponer. El ajuste se aplica al arrancar el daemon con `poimen-net` disponible. Funciona con la malla desactivada. Un proyecto no puede habilitarlo.
+2. En la instalación cliente, ejecuta `poimen client id`. Comprueba esa huella por otro canal. En una terminal local del operador del host, fuera de los paneles de Poimen, usa un espacio existente y una ruta nueva en un directorio privado.
+
+```sh
+poimen client invite w1 HUELLA_CLIENTE observe --out "$HOME/invitacion-cliente"
+poimen client list w1
+```
+
+3. Comprueba por separado la huella `host` que devuelve el operador. Transfiere el archivo por un canal privado. Tiene modo `0600` y contiene un código de un uso válido durante 15 minutos. En el cliente, reemplaza `IP_DEL_HOST` por la dirección del host y ejecuta los comandos siguientes. Borra las copias del archivo tras el canje.
+
+```sh
+poimen client pair HUELLA_HOST IP_DEL_HOST:7654 < "$HOME/invitacion-cliente"
+poimen client watch HUELLA_HOST IP_DEL_HOST:7654 w1
+```
+
+También puedes indicar la URL HTTPS de un relay configurado en el host en lugar de la dirección UDP. Si restringe las conexiones, admite ambas identidades en el relay. El canje sigue siendo obligatorio.
+
+4. Al ver `observing`, deja la conexión abierta. Desde el host, busca el campo `id` con `poimen client list w1` y ejecuta `poimen client revoke w1 ID`. La conexión se corta y el host rechaza los intentos posteriores de esa identidad. Usa una instalación con otra clave si necesitas volver a dar acceso tras revocar.
+
+La concesión dura cinco minutos desde el canje. Al caducar puedes crear otra invitación. Cada instalación admite un espacio a la vez. El host admite hasta 64 registros vigentes por espacio y limita los canjes a cinco intentos por identidad y 64 en total por minuto. Para desactivar la escucha, retira `client_bind` y vuelve a arrancar el daemon.
+
+La invitación acepta una lista separada por comas. Los permisos son independientes y solo `observe` se usa en esta prueba. Los demás quedan registrados para operaciones posteriores (`converse`, `approve`, `terminal_read`, `terminal_write`, `git`, `files`, `admin`). Solo el operador local puede emitir invitaciones.
+
 ### Enlace entre equipos (`[mesh]`, experimental)
 
 El enlace con otros equipos (ADR-0017) está **apagado por defecto** y lo ejecuta un programa aparte, `poimen-net`, que va junto a `poimen` (o en el `PATH`). El binario `poimen` no contiene código de red, así que apagado no cuesta memoria. Si activas `[mesh]` y `poimen-net` no está, el daemon lo avisa en el arranque y sigue funcionando en local; `poimen mesh doctor` te lo dice. Si `poimen-net` se detiene, el daemon lo arranca de nuevo.
@@ -847,7 +874,7 @@ Si B indica `failed_before_start`, usa `remote-cancel` para cerrar el intento. S
 Poimen incluye de serie **4 proveedores**, **8 roles**, **21 patrones** (3 ordenados + 10 plantillas tipadas de Poimen A20 + 8 topologías y recetas de Shepherd) y **19 skills** integrados y configurables en TOML (`config.toml` / `.poimen/config.toml`) y Lua (`~/.config/poimen/init.lua`):
 
 - `simulator` viene dentro del binario. `claude`, `codex` y `gemini` (`agy`) usan programas externos. Consulta [cómo se entregan las instrucciones](agentes.md). Puedes declarar vendors propios en `[vendors.<nombre>]` **solo en ámbito de usuario** (el archivo de proyecto `.poimen/config.toml` rechaza `[vendors]` por seguridad).
-- `acp_mode` marca un vendor que habla ACP (Agent Client Protocol) en lugar de usar un terminal, y dice qué modo de permisos debe confirmar antes de recibir un mensaje. Se usa con `:chat` en la TUI o con `poimen thread` ([Conversar con un agente](hilos.md)); `poimen spawn` lo rechaza. Usa un nombre propio para no perder el `claude` o `codex` de terminal. `acp_modes` y el límite `permission_ceiling` de `[threads]` se explican en [Modos de permiso](hilos.md#modos-de-permiso).
+- `acp_mode` marca un vendor que habla ACP (Agent Client Protocol) en lugar de usar un terminal, y dice qué modo de permisos debe confirmar antes de recibir un mensaje. Se usa con `:chat` en la TUI o con `poimen thread` ([Conversar con un agente](hilos.md)); `poimen spawn` lo rechaza. Vienen de serie `claude-acp` (`claude-agent-acp`) y `codex-acp` (`codex-acp`); para otro agente usa un nombre propio y no pierdes el `claude` o `codex` de terminal. `acp_modes` y el límite `permission_ceiling` de `[threads]` se explican en [Modos de permiso](hilos.md#modos-de-permiso).
   - Cuando ese agente pide permiso, espera tu respuesta y sigue ocupando memoria. `thread_requests` enseña el comando o los cambios y `thread_answer` elige una de las opciones del agente o lo rechaza. Solo vale la primera respuesta y queda guardado quién decidió. «Permitir siempre» lo recuerda el agente y puede durar más que la conversación. El agente también puede hacer preguntas con un formulario; Poimen solo acepta valores que encajen en él y no guarda aparte lo que escribes.
   - Reiniciar o actualizar el daemon no detiene estos agentes: el turno continúa donde estaba y nada se envía dos veces. Los mensajes en cola esperan a que la reanudes. Un agente en reposo recuerda la conversación y sigue ocupando memoria hasta que la cierres con `thread_close`. Si la versión nueva no puede leer el estado de la anterior, el turno falla y su agente se detiene.
   - Si se pierde el proceso del agente, el turno falla y nada se reenvía. Una respuesta tuya que quizá no le llegó aparece como `unconfirmed` en `thread_requests`: comprueba qué hizo el agente antes de repetir el mensaje.
@@ -878,7 +905,7 @@ Consulta [Trabajo entre CLI y TUI](trabajo.md) para iniciar un objetivo, respond
 
 ### Conversar con un agente (`:chat` y `poimen thread`)
 
-Consulta [Conversar con un agente](hilos.md) para crear un hilo, enviar mensajes, responder permisos y gestionar la cola desde la TUI o con comandos JSON.
+Consulta [Conversar con un agente](hilos.md) para crear un hilo, enviar mensajes, responder permisos y gestionar la cola desde la TUI o con comandos JSON. Para [cambiar de proveedor](hilos.md#cambiar-de-proveedor-en-el-mismo-hilo), revisa y confirma el mensaje con `poimen thread handoff`.
 
 ### Biblioteca de agentes
 
@@ -1251,3 +1278,13 @@ La salida estándar contiene un informe JSON. `queue_ms` mide la espera, `worker
 | 2026-12-28 | Issue #462 (cambiar el tamaño de los panes divididos) | Cada división guarda su proporción. `Ctrl-b <`/`>`/`-`/`+` la cambian en pasos del 5 %, `Ctrl-b =` la iguala, `:resize` hace lo mismo desde la paleta y arrastrar el borde entre panes la fija con el ratón. Mínimo del 20 % por pane. No se conserva al volver a conectar. |
 | 2026-12-28 | Issue #341 (P68 · medir uso y límites por proveedor) | `poimen thread usage THREAD` devuelve en JSON los tokens, el contexto y el coste de cada turno tal como los informa el proveedor, con totales por vendor, cuenta y modelo. Lo que no se informa queda como desconocido. Nueva operación `thread_usage` y tabla `thread_usage` en `state.db`. |
 | 2026-12-28 | Issue #339 (P66 · reanudar y bifurcar hilos) | El siguiente mensaje de un hilo cuyo agente se cerró continúa la sesión del proveedor si el agente lo declara y confirma. `poimen thread fork THREAD [--turn UID] [--title] [--worktree]` crea una bifurcación que guarda su origen; copia la sesión si empieza al final y, si no, el agente recibe un resumen y el hilo avisa de que el contexto no es idéntico. Nueva operación `thread_fork`, campo `forked_from` y tipo de elemento `notice`. |
+| 2026-12-28 | Issue #464 (uso por proveedor en la TUI, primera parte) | En `:chat`, `U` muestra el consumo del hilo por proveedor, cuenta y modelo, con `unknown` para lo que no se informa y la antigüedad del dato. El aviso de límite y la opción de continuar llegan con P69 y P67. |
+| 2026-12-28 | Issue #342 (P69 · continuar tras un límite de uso) | Un límite de uso confirmado (Codex con `resetsAt`, Claude por el tipo de error) queda en `limit` del hilo. `poimen thread continue HILO [-- TEXTO]` programa una sola continuación a la hora de restablecimiento, solo si el proveedor la dio; enviar, interrumpir o cerrar la anula. Nueva operación `thread_continue`. |
+| 2026-12-28 | Issue #340 (P67 · cambio de proveedor) | `poimen thread handoff` permite revisar y editar el contexto que recibe otro perfil ACP en el mismo hilo. |
+| 2026-12-28 | Issue #335 (P61 · adjuntos) | `poimen thread send --attach` admite archivos e imágenes, reanuda cargas interrumpidas y avisa si el agente no puede recibirlos. |
+| 2026-12-28 | Issue #337 (P64 · checkpoint por turno) | En una carpeta con Git, cada turno guarda su estado al empezar y al terminar en `refs/poimen/checkpoints/` sin tocar rama, índice ni hooks. `poimen thread checkpoints HILO` y `poimen thread diff HILO TURNO`; una captura fallida se avisa en el turno y no lo cambia. Retención de 100 turnos y 30 días; borrar el hilo borra sus referencias. |
+| 2026-12-28 | `:chat` sin configuración | Proveedores ACP de serie `claude-acp` y `codex-acp`: aparecen en `:chat` en cuanto `claude-agent-acp` o `codex-acp` están en el `PATH`. Sin ninguno, `:chat` muestra cómo instalarlos en lugar de pedir `acp_mode` en `config.toml`. |
+| 2026-12-28 | Issue #338 (P65 · restauración) | `poimen thread restore` permite revisar, confirmar y deshacer la restauración de archivos de un turno. |
+| 2026-12-28 | Issue #333 (P59 · acceso de clientes, primera parte) | `poimen client` permite invitar, emparejar, listar y revocar instalaciones y comprobar el corte de una suscripción. |
+| 2026-12-28 | Issue #463 (diff por turno, restaurar y bifurcar desde `:chat`) | En `:chat`, `d` abre los cambios del turno del cursor con el estado de sus checkpoints. `r` y `R` restauran a antes o después del turno tras una vista previa que solo confirma `y`, y `u` deshace la última restauración. `f` bifurca desde ese turno y abre el hilo nuevo. Un turno sin checkpoint lo indica y no deja restaurar ese lado. |
+| 2026-12-28 | Issue #464 (límite de uso en la TUI, segunda parte) | En `:chat`, un hilo detenido por un límite aparece como `[limit]` y la cabecera lo dice. `L` muestra cuándo termina el límite; `c` autoriza que siga solo una vez a esa hora (P69) y `p` pasa a otro proveedor tras revisar y poder editar el texto que recibe (P67). Sin hora del proveedor no se programa nada. |

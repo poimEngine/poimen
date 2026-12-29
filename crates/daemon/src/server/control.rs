@@ -28,7 +28,7 @@ mod files;
 mod pulls;
 mod threads;
 use crate::git::Asked;
-pub(super) use threads::{level, limits, threads_quota};
+pub(super) use threads::{level, limits, threads_quota, user_config};
 
 type Key = (String, String, Uuid);
 #[derive(Default)]
@@ -129,7 +129,7 @@ fn map_read(err: watch::Error) -> &'static str {
 fn now() -> Outcome<u64> {
     monotonic_ms().map_err(|_| "internal")
 }
-fn check(deadline: u64) -> Outcome<()> {
+pub(super) fn check(deadline: u64) -> Outcome<()> {
     let left = deadline.saturating_sub(now()?);
     if left == 0 {
         return Err("deadline_expired");
@@ -647,6 +647,10 @@ impl Session<'_> {
         check(deadline)?;
         let shared = self.shared;
         match op {
+            Operation::ClientManage { workspace, command } => {
+                self.operator(&workspace)?;
+                super::clients::manage(shared, workspace, command)
+            }
             Operation::PatternStart {
                 request_id,
                 workspace,
@@ -1169,7 +1173,32 @@ impl Session<'_> {
                 self.thread_set_mode(deadline, thread, mode)
             }
             Operation::ThreadGet { thread } => self.thread_get(thread),
+            Operation::ThreadHandoff {
+                thread,
+                vendor,
+                submit,
+            } => self.thread_handoff(deadline, thread, &vendor, submit),
             Operation::ThreadUsage { thread } => self.thread_usage(thread),
+            Operation::ThreadCheckpoints { thread } => self.thread_checkpoints(thread),
+            Operation::ThreadRestore {
+                thread,
+                source,
+                edge,
+                path,
+                confirm,
+            } => self.thread_restore(
+                conn,
+                deadline,
+                thread,
+                source,
+                edge,
+                path.as_deref(),
+                confirm.as_deref(),
+            ),
+            Operation::ThreadDiff { thread, turn } => self.thread_diff(deadline, thread, turn),
+            Operation::ThreadContinue { thread, text } => {
+                self.thread_continue(thread, text.as_deref())
+            }
             Operation::ThreadFork {
                 thread,
                 request_id,
@@ -1194,7 +1223,35 @@ impl Session<'_> {
                 request_id,
                 vendor,
                 text,
-            } => self.thread_send(deadline, thread, request_id, vendor.as_deref(), &text),
+            } => self.thread_send(deadline, thread, request_id, vendor.as_deref(), &text, None),
+            Operation::ThreadSendAttached {
+                thread,
+                request_id,
+                vendor,
+                text,
+                attachments,
+            } => self.thread_send(
+                deadline,
+                thread,
+                request_id,
+                vendor.as_deref(),
+                &text,
+                Some(&attachments),
+            ),
+            Operation::AttachmentBegin {
+                uid,
+                message_uid,
+                size,
+                sha256,
+            } => self.attachment_begin(crate::AttachmentUpload {
+                uid,
+                message_uid,
+                size,
+                sha256,
+            }),
+            Operation::AttachmentAppend { uid, offset, data } => {
+                self.attachment_append(uid, offset, &data)
+            }
             Operation::ThreadQueue {
                 thread,
                 after,
@@ -1294,6 +1351,7 @@ fn reason(code: &str) -> &str {
         "invalid_text" => {
             "needs a title of one line up to 256 characters and a plain description up to 16 KiB"
         }
+        "clients_disabled" => "the client listener is disabled or not ready",
         "vendor_required" => "the first message of a conversation has to name its vendor",
         "unknown_vendor" => "no enabled vendor with this name in your configuration",
         "agent_not_found" => {
@@ -1349,6 +1407,7 @@ pub(super) fn serve(shared: &Arc<Shared>, conn: &mut UnixStream, lineage: &[u32]
         .filter(|m| {
             pane.is_none()
                 || !m.starts_with("thread_")
+                    && !m.starts_with("attachment_")
                     && !matches!(
                         *m,
                         "apply"
