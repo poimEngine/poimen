@@ -5023,10 +5023,8 @@ fn spawn_role_in_tui(
         Some(prepared.policy),
     ) {
         Ok((sid, _, _, pane_opt)) => {
-            if !plan.injects_instructions()
-                && note.is_none()
-                && let Some(prompt_text) = task
-                && !prompt_text.trim().is_empty()
+            if note.is_none()
+                && let Some(prompt_text) = prepared.first_prompt.as_deref()
                 && let Ok(mut h) = ActiveHolder::connect(runtime_dir, sid)
             {
                 thread::sleep(Duration::from_millis(60));
