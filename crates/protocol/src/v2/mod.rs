@@ -82,6 +82,7 @@ pub const CAPABILITIES: &[&str] = &[
     "thread_answer",
     "thread_access",
     "thread_set_mode",
+    "attention_read",
     "thread_handoff",
     "thread_context",
     "thread_usage",
@@ -612,6 +613,12 @@ pub enum Operation {
         request_id: Uuid,
         answer: RequestAnswer,
     },
+    /// Mark an `Attention` notice read for every client (P62). List and follow
+    /// them with `ListResources` and `Watch`, kind `Attention`.
+    AttentionRead {
+        workspace: String,
+        uid: Uuid,
+    },
 }
 
 impl Operation {
@@ -684,6 +691,7 @@ impl Operation {
             Self::ThreadContinue { .. } => "thread_continue",
             Self::ThreadAccess { .. } => "thread_access",
             Self::ThreadSetMode { .. } => "thread_set_mode",
+            Self::AttentionRead { .. } => "attention_read",
         }
     }
 }

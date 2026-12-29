@@ -32,7 +32,7 @@ Otherwise the result is the error `client_forbidden`. A revoked or expired grant
 
 | Right | Operations |
 | --- | --- |
-| `observe` | `thread_list`, `thread_get`, `thread_read`, `thread_usage`, `thread_checkpoints`, `thread_diff`, `thread_requests`, `thread_access`, `list_resources`, `get_resource`, `watch`, `cancel_watch` |
+| `observe` | `thread_list`, `thread_get`, `thread_read`, `thread_usage`, `thread_checkpoints`, `thread_diff`, `thread_requests`, `thread_access`, `list_resources`, `get_resource`, `watch`, `cancel_watch`, `attention_read` |
 | `converse` | `thread_fork`, `thread_send`, `thread_queue`, `thread_steer`, `thread_interrupt`, `thread_message_edit`, `thread_message_remove`, `thread_queue_clear`, `thread_queue_resume`, `thread_rename`, `thread_close`, `thread_continue`, `thread_handoff` |
 | `approve` | `thread_answer`, `thread_set_mode` |
 | `files` | `files_open`, `files_list`, `files_find`, `files_read`, `files_save`, `thread_restore` |

@@ -314,6 +314,69 @@
       }
     }
   },
+  "attention_read": {
+    "invalid_request": {
+      "deadline_ms": 800000,
+      "id": 68,
+      "operation": {
+        "method": "attention_read",
+        "principal": "untrusted",
+        "uid": "01990402-0000-7000-8000-000000000003",
+        "workspace": "w1"
+      }
+    },
+    "rejection": {
+      "id": 68,
+      "result": {
+        "code": "invalid_request",
+        "message": "invalid_request",
+        "type": "error"
+      }
+    },
+    "request": {
+      "deadline_ms": 800000,
+      "id": 68,
+      "operation": {
+        "method": "attention_read",
+        "uid": "01990402-0000-7000-8000-000000000003",
+        "workspace": "w1"
+      }
+    },
+    "response": {
+      "id": 68,
+      "result": {
+        "resource": {
+          "api_version": "v2",
+          "deletion_timestamp": null,
+          "finalizers": [
+            "poimen/execution"
+          ],
+          "generation": 1,
+          "kind": "Attention",
+          "name": "attention",
+          "owner_machine": "local",
+          "resource_version": 1,
+          "spec": {
+            "poimen_thread": "v1",
+            "reason": "permission",
+            "request": "01990402-0000-7000-8000-000000000016",
+            "target": "01990402-0000-7000-8000-000000000014",
+            "turn": "01990402-0000-7000-8000-000000000015"
+          },
+          "status": {
+            "conditions": [],
+            "observed_generation": 1,
+            "phase": "read",
+            "reason": "read",
+            "updated_at": 1800000000000
+          },
+          "uid": "01990402-0000-7000-8000-000000000003",
+          "workspace": "w1"
+        },
+        "type": "resource"
+      }
+    }
+  },
   "cancel": {
     "invalid_request": {
       "deadline_ms": 800000,

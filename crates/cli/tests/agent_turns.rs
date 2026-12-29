@@ -2612,3 +2612,103 @@ fn attachments_never_send_text_alone_to_an_agent_without_image_support() {
             .contains("forbidden")
     );
 }
+
+/// The notices of `w1`, as a client lists them, and the cursor to follow them.
+fn attention(d: &Daemon) -> (Vec<Resource>, String) {
+    let selector = Selector {
+        workspace: "w1".into(),
+        kind: Some("Attention".into()),
+        ..Default::default()
+    };
+    let list = Operation::ListResources {
+        selector,
+        continuation: None,
+    };
+    let Reply::Resources { page } = d.call(list) else {
+        panic!()
+    };
+    let Next::Watch(cursor) = page.next else {
+        panic!()
+    };
+    (page.items, cursor)
+}
+
+#[test]
+fn every_client_sees_one_notice_read_once_and_withdrawn_by_the_answer() {
+    let mut d = Daemon::start("attention");
+    let thread = d.thread();
+    d.send(thread, "quiet_after", "x");
+    let asked = d.asked(thread, 1).remove(0);
+    let (items, _) = attention(&d);
+    assert_eq!(items.len(), 1);
+    let notice = &items[0];
+    assert_eq!(notice.spec["reason"], "permission");
+    assert_eq!(notice.spec["request"], asked.request.to_string());
+    assert_eq!(notice.status.phase, "unread");
+    // A restart keeps it, and does not add another.
+    d.crash(Duration::from_millis(200));
+    d.asked(thread, 1);
+    let (items, cursor) = attention(&d);
+    assert_eq!(items.len(), 1);
+    // Another client follows the list while this one reads it.
+    let socket = d.root.join("run/daemon.sock");
+    let end = Instant::now() + Duration::from_secs(10);
+    let mut other = ControlClient::connect_until(&socket, end).unwrap();
+    let mut follow = |cursor: &mut String| loop {
+        let watch = Operation::Watch {
+            selector: Selector {
+                workspace: "w1".into(),
+                kind: Some("Attention".into()),
+                ..Default::default()
+            },
+            cursor: cursor.clone(),
+            watch_id: Uuid::now_v7(),
+            wait_ms: 2_000,
+        };
+        let end = Instant::now() + Duration::from_secs(10);
+        if let Reply::Watched { frame: Some(frame) } = other.call_until(watch, end).unwrap() {
+            *cursor = frame.cursor;
+            // A removal is told as "deleting" first, as for any resource.
+            let deleting = matches!(&frame.change,
+                Change::Modified { resource } if resource.deletion_timestamp.is_some());
+            if !deleting && !matches!(frame.change, Change::Heartbeat | Change::Bookmark) {
+                return frame.change;
+            }
+        }
+    };
+    let mut cursor = cursor;
+    let read = Operation::AttentionRead {
+        workspace: "w1".into(),
+        uid: items[0].uid,
+    };
+    let Reply::Resource { resource } = d.call(read) else {
+        panic!()
+    };
+    assert_eq!(resource.status.phase, "read");
+    match follow(&mut cursor) {
+        Change::Modified { resource } => assert_eq!(resource.status.phase, "read"),
+        other => panic!("{other:?}"),
+    }
+    // The answer withdraws it for everyone, and the end of the turn says so.
+    d.answer(&asked, Uuid::now_v7(), option("yes")).unwrap();
+    match follow(&mut cursor) {
+        Change::Deleted { uid, .. } => assert_eq!(uid, items[0].uid.to_string()),
+        other => panic!("{other:?}"),
+    }
+    d.step("go");
+    until("not ended", || d.endings(thread) == [Ending::Done]);
+    match follow(&mut cursor) {
+        Change::Added { resource } => assert_eq!(resource.spec["reason"], "done"),
+        other => panic!("{other:?}"),
+    }
+    // A client that comes back later lists only what still holds.
+    let (items, _) = attention(&d);
+    let reasons: Vec<_> = items.iter().map(|r| r.spec["reason"].clone()).collect();
+    assert_eq!(reasons, ["done"]);
+    // Someone else's workspace is not this one.
+    let wrong = d.try_call(Operation::AttentionRead {
+        workspace: "w2".into(),
+        uid: items[0].uid,
+    });
+    assert!(wrong.is_err());
+}

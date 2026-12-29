@@ -873,6 +873,21 @@ impl Session<'_> {
                 }
                 Ok(Reply::Resource { resource })
             }
+            Operation::AttentionRead { workspace, uid } => {
+                self.authorize(&workspace)?;
+                self.thread_operator()?;
+                let mut store = lock(&shared.store);
+                let found = store.resource(uid).map_err(|e| e.code())?;
+                if found.workspace != workspace || found.kind != crate::store::threads::ATTENTION {
+                    return Err("not_found");
+                }
+                let resource = store
+                    .read_attention(&self.machine, uid)
+                    .map_err(|e| e.code())?;
+                drop(store);
+                shared.control.signal();
+                Ok(Reply::Resource { resource })
+            }
             Operation::ListResources {
                 selector,
                 continuation,
@@ -1440,6 +1455,7 @@ pub(super) fn serve(shared: &Arc<Shared>, conn: &mut UnixStream, lineage: &[u32]
             pane.is_none()
                 || !m.starts_with("thread_")
                     && !m.starts_with("attachment_")
+                    && !m.starts_with("attention_")
                     && !matches!(
                         *m,
                         "apply"

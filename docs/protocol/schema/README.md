@@ -73,6 +73,7 @@ Each request has a numeric correlation `id`, an absolute `deadline_ms` and an `o
 | `thread_answer` | Operator. Thread and `request` UID, UUIDv7 `request_id`, and `answer`: `{"kind":"option","id":…}`, `{"kind":"form","content":{…}}` or `{"kind":"reject"}`. | `thread_request` with the decision |
 | `thread_access` | Operator. Thread UID and, before the first message, optional `vendor`. | `thread_access` with the mode that applies, who limits it and the ones that can be chosen |
 | `thread_set_mode` | Operator. Thread UID and `mode`: `deny`, `ask`, `edit` or `full`. | `thread_access` |
+| `attention_read` | Operator. Workspace and the UID of an `Attention` resource. List and follow them with `list_resources` and `watch`, kind `Attention`: `spec.target` is the thread, `spec.reason` is `permission`, `question`, `done` or `failed`, and `spec.request` names a pending request. They carry no conversation text. A request's notice goes when it is answered or cancelled, and an ending's when the next turn starts or the thread is deleted. | `resource` with `status.phase` `read`, for every client |
 | `thread_close` | Operator. Thread UID. Answers once the stop begins. | `thread`. The process is gone when `agent` is false |
 
 ## External clients

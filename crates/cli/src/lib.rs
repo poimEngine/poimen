@@ -59,6 +59,8 @@ COMMANDS:
   control get <WORKSPACE> <UID>
   control watch <WORKSPACE> <CURSOR>
                                Read one resource or wait for one change (JSON)
+  control attention <WORKSPACE> | read <WORKSPACE> <UID>
+                               List threads that need you, or mark one notice read for every client
   policy [ESTIMATE_MIB BUDGET_MIB]
                                Probe the daemon's worker policy on an empty synthetic host (JSON)
   resources [--json]           Show memory use and reservations as admission counts them
