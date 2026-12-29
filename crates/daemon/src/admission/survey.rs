@@ -15,7 +15,7 @@ pub(crate) fn survey(
 ) -> (MachineMemory, Vec<SessionMemory>) {
     let mut found: Vec<(&Candidate, Result<Entry, Failure>, Option<Reading>)> = targets
         .iter()
-        .map(|target| (target, Entry::new(target), None))
+        .map(|target| (target, Entry::new(target).map_err(|e| e.reason), None))
         .collect();
     // Without workers nothing gets read, and every session says so.
     let _ = in_chunks(&mut found, |chunk| {
@@ -26,7 +26,7 @@ pub(crate) fn survey(
             };
             match observed {
                 Ok(seen) => *reading = Some(seen),
-                Err(why) => *entry = Err(why),
+                Err(why) => *entry = Err(why.reason),
             }
         }
     });
@@ -37,7 +37,7 @@ pub(crate) fn survey(
         .map(|(target, entry, reading)| {
             // The process may have been replaced while another one replied.
             let result = entry
-                .and_then(|e| e.verify())
+                .and_then(|e| e.verify().map_err(|e| e.reason))
                 .and_then(|()| reading.ok_or("sampler unavailable"));
             session(target, result)
         })

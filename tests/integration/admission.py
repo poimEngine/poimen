@@ -156,7 +156,9 @@ class Admission(unittest.TestCase):
         self.assertIn("s1 ", self.cli("start", *SLEEP))
 
     def test_reuse_expiry_and_near_limit(self):
-        self.launch(520)
+        # Three sessions reserve 512 MiB and the daemon and holders charge their
+        # own RSS to the budget. 576 leaves them 64 MiB, and a fourth (640) never fits.
+        self.launch(576)
         for _ in range(3):
             self.cli("start", *SLEEP)
         self.assertNotEqual(self.run_cli("start", "--", "/bin/echo", "private-arg").returncode, 0)

@@ -3,7 +3,7 @@ pub(crate) mod ssh;
 use crate::layout::ViewState;
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use poimen_config::{Mesh, mesh::MeshOption};
-use poimen_protocol::{RequestBody, ResponseBody};
+use poimen_protocol::{PendingJoinInfo, RequestBody, ResponseBody};
 use std::path::Path;
 use std::process::{Command, Stdio};
 use std::sync::mpsc::{self, Receiver};
@@ -308,7 +308,38 @@ pub enum Effect {
     Ssh,
 }
 
-pub(crate) fn request_index(state: &ViewState) -> Option<usize> {
+/// Shared by Hosts and `mesh pending`. Each line fits the 80-column modal.
+pub const PAIRING_SCOPE: &[&str] = &[
+    "Membership allows connections and shares member IDs, presence,",
+    "session counts and memory. No new grants. Existing grants still apply.",
+    "Check each host with poimen mesh grants ID. Use poimen mesh with",
+    "grant (reads), terminals (observe/write), ssh (SSH), quota (execution).",
+    "revoke ID clears local grants. Membership stays.",
+    "remove ID permanently bars this ID as peers receive the updated list.",
+];
+
+/// Track the selected request across refreshes, even when earlier rows disappear.
+pub fn replace_pending(state: &mut ViewState, pending: Vec<PendingJoinInfo>) {
+    if state.network.tab == Tab::Requests {
+        let selected = state.pending.get(state.overlay_selected);
+        let position = selected.and_then(|old| {
+            pending
+                .iter()
+                .position(|p| p.member == old.member && p.code == old.code)
+        });
+        if let Some(index) = position {
+            state.overlay_selected = index;
+        } else {
+            state.overlay_selected = state.overlay_selected.min(pending.len().saturating_sub(1));
+            if state.pending_confirm.take().is_some() {
+                state.network.note = "Request changed or expired. Review again.".into();
+            }
+        }
+    }
+    state.pending = pending;
+}
+
+fn request_index(state: &ViewState) -> Option<usize> {
     match state.network.tab {
         Tab::Hosts => Some(0),
         Tab::Requests => Some(state.overlay_selected),
@@ -427,12 +458,22 @@ pub fn key(state: &mut ViewState, key: KeyEvent) -> Effect {
     {
         match code {
             Char('a') | Enter if code != Enter || tab == self::Tab::Requests => {
-                state.pending_confirm = Some(p.code.clone());
+                let who = p.selector();
+                // The Hosts shortcut must show the same full review as Requests.
+                if tab == self::Tab::Hosts {
+                    select(state, self::Tab::Requests);
+                }
+                state.network.note.clear();
+                state.pending_confirm = Some(who);
                 return Effect::Handled;
             }
-            Char('d') => return Effect::Answer(p.code.clone(), false),
-            Char('y') if state.pending_confirm.as_ref() == Some(&p.code) => {
-                return Effect::Answer(p.code.clone(), true);
+            Char('d') => return Effect::Answer(p.selector(), false),
+            Char('y') if state.pending_confirm.is_some() => {
+                let who = p.selector();
+                if state.pending_confirm.take().as_ref() == Some(&who) {
+                    return Effect::Answer(who, true);
+                }
+                return Effect::Handled;
             }
             Char('n') | Esc if state.pending_confirm.take().is_some() => return Effect::Handled,
             _ => {}
@@ -496,8 +537,8 @@ pub(crate) enum Update {
     Done(String),
 }
 
-// The helper owns the identity. Keep the one-use invitation out of process arguments.
-fn pairing_code(invitation: &str) -> Option<String> {
+/// The helper owns the identity. Keep the one-use invitation out of helper arguments.
+pub fn pairing_code(invitation: &str) -> Option<String> {
     use std::io::Write;
     let mut child = Command::new(poimen_daemon::find_helper()?)
         .arg("code")

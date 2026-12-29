@@ -1047,3 +1047,290 @@ fn a_fork_keeps_its_origin_and_the_next_process_knows_how_to_begin() {
     );
     assert!(next.summary.unwrap().contains("answer one"));
 }
+
+#[test]
+fn a_failed_checkpoint_is_kept_and_told_in_the_turn_without_ending_it() {
+    use poimen_protocol::v2::threads::TurnCheckpoint;
+    let dir = Fixture::new();
+    let mut store = dir.open();
+    let (thread, _attempt) = working(&mut store, 13);
+    let turn = store.active_turn(thread).unwrap().unwrap();
+    let point = TurnCheckpoint {
+        turn,
+        edge: "start".into(),
+        state: "failed".into(),
+        refname: None,
+        commit: None,
+        detail: Some("Git failed".into()),
+        at_ms: 1,
+    };
+    store.record_checkpoint(thread, turn, &point).unwrap();
+    // Recording it again replaces it.
+    store.record_checkpoint(thread, turn, &point).unwrap();
+    assert_eq!(store.thread_checkpoints(thread).unwrap(), [point]);
+    store
+        .notice(&me(), thread, "checkpoint", "No checkpoint at the start")
+        .unwrap();
+    let events = all(&store, thread, 0);
+    assert!(events.iter().any(|e| matches!(
+        &e.change,
+        ThreadChange::ItemOpened {
+            kind: ItemKind::Notice,
+            ..
+        }
+    )));
+    assert_eq!(said(&events, "checkpoint"), "No checkpoint at the start");
+    // The turn goes on.
+    assert_eq!(store.active_turn(thread).unwrap(), Some(turn));
+}
+
+#[test]
+fn a_usage_limit_goes_on_once_only_with_a_time_and_the_operator() {
+    let dir = Fixture::new();
+    let mut store = dir.open();
+    let (thread, attempt) = working(&mut store, 21);
+    let turn = store.active_turn(thread).unwrap().unwrap();
+    let limit = |at| vec![AgentEvent::Limit { resets_at_ms: at }];
+    // Claude names the kind of error but not the time: never scheduled.
+    store
+        .apply_agent_frame(&me(), attempt, 1, limit(None), None)
+        .unwrap();
+    assert!(matches!(
+        store.schedule_after_limit(thread, "go on", 0),
+        Err(ThreadError::Invalid)
+    ));
+    // Told again with a time, for the same turn.
+    store
+        .apply_agent_frame(&me(), attempt, 2, limit(Some(5_000)), None)
+        .unwrap();
+    // A time that has already come is not a reason to wait.
+    assert!(matches!(
+        store.schedule_after_limit(thread, "go on", 6_000),
+        Err(ThreadError::Invalid)
+    ));
+    let scheduled = store.schedule_after_limit(thread, "go on", 1_000).unwrap();
+    assert_eq!(
+        (scheduled.state.as_str(), scheduled.message.as_deref()),
+        ("scheduled", Some("go on"))
+    );
+    // The same again is the same; another text is a conflict.
+    assert_eq!(
+        store.schedule_after_limit(thread, "go on", 1_000).unwrap(),
+        scheduled
+    );
+    assert!(matches!(
+        store.schedule_after_limit(thread, "other", 1_000),
+        Err(ThreadError::Conflict)
+    ));
+    // A second notice of that turn keeps it scheduled.
+    store
+        .apply_agent_frame(&me(), attempt, 3, limit(Some(5_000)), None)
+        .unwrap();
+    assert_eq!(
+        store.thread_limit(thread).unwrap().unwrap().state,
+        "scheduled"
+    );
+    assert!(store.due_continuations(4_999).unwrap().is_empty());
+    assert_eq!(store.due_continuations(5_000).unwrap().len(), 1);
+    assert!(store.continued_after_limit(thread, turn).unwrap());
+    assert!(
+        !store.continued_after_limit(thread, turn).unwrap(),
+        "it went on twice"
+    );
+    assert!(store.due_continuations(9_000).unwrap().is_empty());
+    finish(&mut store, attempt, 4, Ending::Failed);
+    assert!(store.thread(thread).unwrap().limit.is_none());
+
+    // A cancelled one never goes.
+    let (other, attempt) = working(&mut store, 22);
+    store
+        .apply_agent_frame(&me(), attempt, 1, limit(Some(5_000)), None)
+        .unwrap();
+    store.schedule_after_limit(other, "go on", 1_000).unwrap();
+    store.cancel_continuation(other).unwrap();
+    assert!(store.due_continuations(9_000).unwrap().is_empty());
+}
+
+/// Each process reports the running cost of its provider session.
+fn cost_after_reopening(first: Option<&str>, second: Option<&str>) -> String {
+    use poimen_domain::thread::Usage;
+    let dir = Fixture::new();
+    let mut store = dir.open();
+    let (thread, one) = working(&mut store, 1);
+    let report = |store: &mut Store, attempt, session: Option<&str>, amount: &str| {
+        let mut events = vec![];
+        if let Some(id) = session {
+            events.push(AgentEvent::ProviderSession(id.into()));
+        }
+        events.push(AgentEvent::Usage(Usage {
+            account: Some("team".into()),
+            model: Some("example".into()),
+            total_tokens: Some(12),
+            session_cost: Some(amount.into()),
+            currency: Some("USD".into()),
+            ..Usage::default()
+        }));
+        store
+            .apply_agent_frame(&me(), attempt, 1, events, None)
+            .unwrap();
+        finish(store, attempt, 2, Ending::Done);
+    };
+    report(&mut store, one, first, "0.1");
+    store.interrupt_thread(&me(), thread, vec![]).unwrap();
+    assert_eq!(store.continuation(thread).unwrap().resume.as_deref(), first);
+    let two = store
+        .open_thread_attempt(thread, SessionId::new(2), None)
+        .unwrap();
+    assert!(send(&mut store, thread, Uuid::now_v7(), "next").unwrap().1);
+    report(&mut store, two, second, "0.3");
+
+    drop(store);
+    let usage = dir.open().thread_usage(thread).unwrap();
+    assert_eq!(usage.turns.len(), 2);
+    assert_eq!(usage.totals.len(), 1);
+    let total = &usage.totals[0].usage;
+    assert_eq!(total.total_tokens, Some(24));
+    assert_eq!(total.currency.as_deref(), Some("USD"));
+    total.session_cost.clone().unwrap()
+}
+
+#[test]
+fn a_resumed_provider_session_counts_only_its_latest_cost() {
+    assert_eq!(cost_after_reopening(Some("same"), Some("same")), "0.3");
+}
+
+#[test]
+fn distinct_or_unnamed_provider_sessions_keep_separate_costs() {
+    assert_eq!(cost_after_reopening(Some("one"), Some("two")), "0.4");
+    assert_eq!(cost_after_reopening(None, None), "0.4");
+    assert_eq!(cost_after_reopening(Some("one"), None), "0.4");
+}
+
+/// The notices of a thread, as every client lists them: reason and phase.
+fn notices(dir: &Fixture, thread: Uuid) -> Vec<(String, String, String)> {
+    let db = dir.db();
+    let mut query = db
+        .prepare(
+            "SELECT uid,json_extract(spec,'$.reason'),phase FROM resources
+             WHERE kind='Attention' AND target=?1 ORDER BY rowid",
+        )
+        .unwrap();
+    query
+        .query_map([thread.to_string()], |r| {
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+        })
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap()
+}
+
+#[test]
+fn a_notice_is_raised_once_shared_and_withdrawn_when_resolved() {
+    let dir = Fixture::new();
+    let mut store = dir.open();
+    let (thread, attempt) = working(&mut store, 1);
+    let frame = vec![ask("a", "SECRET"), ask("b", "SECRET")];
+    store
+        .apply_agent_frame(&me(), attempt, 1, frame.clone(), None)
+        .unwrap();
+    let raised = notices(&dir, thread);
+    let reasons: Vec<_> = raised
+        .iter()
+        .map(|(_, r, p)| (r.as_str(), p.as_str()))
+        .collect();
+    assert_eq!(
+        reasons,
+        [("permission", "unread"), ("permission", "unread")]
+    );
+    // The same frame after a restart raises nothing new.
+    drop(store);
+    let mut store = dir.open();
+    let _ = store.apply_agent_frame(&me(), attempt, 1, frame, None);
+    assert_eq!(notices(&dir, thread), raised);
+    // Read once for every client. Reading again changes nothing.
+    let uid: Uuid = raised[0].0.parse().unwrap();
+    let read = store.read_attention(&me(), uid).unwrap();
+    assert_eq!(read.status.phase, "read");
+    let again = store.read_attention(&me(), uid).unwrap();
+    assert_eq!(again.resource_version, read.resource_version);
+    assert_eq!(notices(&dir, thread)[0].2, "read");
+    // The answer withdraws its notice, and it never comes back.
+    let requests = store.thread_requests(None, false, 0).unwrap().requests;
+    let state = |_: &_| Some("state".into());
+    let yes = RequestAnswer::Option { id: "yes".into() };
+    store
+        .answer_request(
+            &me(),
+            thread,
+            requests[0].request,
+            Uuid::now_v7(),
+            &yes,
+            "me",
+            state,
+        )
+        .unwrap();
+    assert_eq!(notices(&dir, thread), raised[1..]);
+    // The end of the turn cancels the other request and tells that it ended.
+    finish(&mut store, attempt, 2, Ending::Done);
+    let left: Vec<_> = notices(&dir, thread)
+        .into_iter()
+        .map(|(_, r, _)| r)
+        .collect();
+    assert_eq!(left, ["done"]);
+    let retired = |uid: &str| -> bool {
+        dir.db()
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM retired_resources WHERE uid=?1)",
+                [uid],
+                |r| r.get(0),
+            )
+            .unwrap()
+    };
+    assert!(raised.iter().all(|(uid, ..)| retired(uid)));
+    // No text of the conversation is in a notice.
+    let count: u32 = dir
+        .db()
+        .query_row(
+            "SELECT count(*) FROM resources WHERE kind='Attention' AND instr(document,'SECRET')>0",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(count, 0);
+    // A rebuilt projection has the same notices.
+    let before = notices(&dir, thread);
+    store.rebuild_projection().unwrap();
+    assert_eq!(notices(&dir, thread), before);
+    // A deleted thread takes its notices with it.
+    store.interrupt_thread(&me(), thread, vec![]).unwrap();
+    store.delete_thread(&me(), thread).unwrap();
+    assert!(notices(&dir, thread).is_empty());
+}
+
+#[test]
+fn a_failed_turn_is_noticed_and_a_cancelled_one_is_not() {
+    let dir = Fixture::new();
+    let mut store = dir.open();
+    let (failed, attempt) = working(&mut store, 1);
+    finish(&mut store, attempt, 1, Ending::Failed);
+    let reasons: Vec<_> = notices(&dir, failed)
+        .into_iter()
+        .map(|(_, r, _)| r)
+        .collect();
+    assert_eq!(reasons, ["failed"]);
+    let (cancelled, attempt) = working(&mut store, 2);
+    finish(&mut store, attempt, 1, Ending::Cancelled);
+    assert!(notices(&dir, cancelled).is_empty());
+}
+
+#[test]
+fn a_new_turn_withdraws_what_the_last_one_said() {
+    let dir = Fixture::new();
+    let mut store = dir.open();
+    let (thread, attempt) = working(&mut store, 1);
+    finish(&mut store, attempt, 1, Ending::Done);
+    assert_eq!(notices(&dir, thread).len(), 1);
+    let (_, started) = send(&mut store, thread, Uuid::now_v7(), "more").unwrap();
+    assert!(started);
+    assert!(notices(&dir, thread).is_empty());
+}
