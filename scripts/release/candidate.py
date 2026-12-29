@@ -11,7 +11,8 @@ import tempfile
 import tomllib
 
 BETA = re.compile(r"(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)-beta\.([1-9]\d*)", re.ASCII)
-TARGET = "x86_64-unknown-linux-gnu"
+# The musl archive is statically linked and runs on any x86-64 Linux.
+TARGETS = ("x86_64-unknown-linux-gnu", "x86_64-unknown-linux-musl")
 
 
 def beta_key(value):
@@ -39,7 +40,8 @@ def build(directory):
     if any(beta_key(tag[1:]) >= key for tag in tags):
         raise ValueError("The candidate must advance the published beta version")
     revision = output("git", "rev-parse", "HEAD")
-    subprocess.run(["cargo", "build", "--locked", "--release", "--target", TARGET,
+    targets = [arg for target in TARGETS for arg in ("--target", target)]
+    subprocess.run(["cargo", "build", "--locked", "--release", *targets,
                     "-p", "poimen-cli", "-p", "poimen-netd"], check=True)
     graph = json.loads(output("cargo", "metadata", "--locked", "--format-version", "1"))
     directory.mkdir()
@@ -50,16 +52,16 @@ def build(directory):
                 {"ref": n["id"], "dependsOn": sorted(set(n["dependencies"]))}
                 for n in graph["resolve"]["nodes"]]}
     (directory / "sbom.cdx.json").write_text(json.dumps(sbom, indent=2) + "\n")
-    archive = directory / f"poimen-{version}-{TARGET}.tar.gz"
-    with tarfile.open(archive, "w:gz") as tar:
-        for name in ("poimen", "poimen-net"):
-            tar.add(Path("target") / TARGET / "release" / name, arcname=name)
-        tar.add("LICENSE", arcname="LICENSE")
+    for target in TARGETS:
+        with tarfile.open(directory / archive_name(version, target), "w:gz") as tar:
+            for name in ("poimen", "poimen-net"):
+                tar.add(Path("target") / target / "release" / name, arcname=name)
+            tar.add("LICENSE", arcname="LICENSE")
     previous = max(tags, key=lambda tag: beta_key(tag[1:])) if tags else None
     (directory / "release-notes.md").write_text(output("git", "log", "--format=- %s (%h)",
         f"{previous}..HEAD" if previous else "HEAD") + "\n")
     files = {p.name: digest(p) for p in sorted(directory.iterdir())}
-    manifest = {"version": version, "revision": revision, "target": TARGET, "files": files}
+    manifest = {"version": version, "revision": revision, "targets": list(TARGETS), "files": files}
     (directory / "candidate.json").write_text(json.dumps(manifest, indent=2) + "\n")
     (directory / "SHA256SUMS").write_text("".join(f"{digest(p)}  {p.name}\n"
         for p in sorted(directory.iterdir())))
@@ -70,16 +72,28 @@ def verify(directory, revision):
     manifest = json.loads((directory / "candidate.json").read_text())
     version = manifest["version"]
     beta_key(version)
-    if manifest["revision"] != revision or manifest["target"] != TARGET:
-        raise ValueError("Wrong revision or target")
-    archive = f"poimen-{version}-{TARGET}.tar.gz"
-    if set(manifest["files"]) != {archive, "sbom.cdx.json", "release-notes.md"}:
+    if manifest["revision"] != revision or manifest["targets"] != list(TARGETS):
+        raise ValueError("Wrong revision or targets")
+    if set(manifest["files"]) != expected_files(version):
         raise ValueError("Unexpected release file set")
     for name, expected in manifest["files"].items():
         if digest(directory / name) != expected:
             raise ValueError(f"Digest mismatch for {name}")
+    for target in TARGETS:
+        verify_archive(directory / archive_name(version, target), version)
+
+
+def archive_name(version, target):
+    return f"poimen-{version}-{target}.tar.gz"
+
+
+def expected_files(version):
+    return {archive_name(version, t) for t in TARGETS} | {"sbom.cdx.json", "release-notes.md"}
+
+
+def verify_archive(archive, version):
     with tempfile.TemporaryDirectory() as tmp:
-        with tarfile.open(directory / archive) as tar:
+        with tarfile.open(archive) as tar:
             entries = tar.getmembers()
             if sorted(t.name for t in entries) != ["LICENSE", "poimen", "poimen-net"] or not all(t.isfile() for t in entries):
                 raise ValueError("Invalid archive contents")
