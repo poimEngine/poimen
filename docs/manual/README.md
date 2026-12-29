@@ -657,7 +657,7 @@ poimen stop s1
 
 1. Ejecuta `poimen start --request-id revision-42 -- /bin/sh` con el daemon activo. Conserva el ID que devuelve, por ejemplo `s1`.
 2. En `poimen tui` pulsa `Ctrl-\` para navegar. `T` abre Tasks. Comprueba el PID y la RAM, selecciona una fila y pulsa Enter para escribir en esa terminal. `Ctrl-b d` desconecta el cliente.
-3. Desde otra terminal, `poimen inspect s1` consulta el estado y `poimen attach s1` recupera la pantalla. `Ctrl-]` sale de la conexión CLI. Cuando una sesión termina sola, `poimen inspect` muestra `drain: complete`, `held_open` o `error` con los bytes leídos tras la salida: `complete` significa que llegó toda la salida; `held_open`, que el terminal siguió abierto tras 500 ms y puede faltar salida posterior. El dato vive en memoria del daemon y no sobrevive a un reinicio del daemon.
+3. Desde otra terminal, `poimen inspect s1` consulta el estado y `poimen attach s1` recupera la pantalla. `Ctrl-]` sale de la conexión CLI. Cuando una sesión termina sola, `poimen inspect` muestra `drain: complete`, `held_open` o `error` con los bytes leídos tras la salida: `complete` significa que llegó toda la salida; `held_open`, que el terminal siguió abierto tras 500 ms y puede faltar salida posterior. El daemon solo lo conoce si vio la salida mientras el holder seguía vivo (unos 2 s; con la TUI abierta o al consultar la sesión), y lo guarda en memoria: no sobrevive a un reinicio del daemon.
 4. Guarda los cambios antes de pulsar `x` en Tasks o ejecutar `poimen stop s1`. Si aparece `stop unconfirmed`, vuelve a consultar el estado antes de dar por terminado el proceso.
 
 ### Resolver un cierre incompleto

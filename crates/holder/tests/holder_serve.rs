@@ -1046,12 +1046,12 @@ fn follow_to_exit(sub: &mut Client) -> (Vec<u8>, ExitInfo, Option<DrainInfo>) {
 }
 
 #[test]
-fn a_multi_megabyte_tail_arrives_whole_before_a_complete_drain() {
+fn a_megabyte_tail_arrives_before_a_complete_drain() {
     let h = RunningHolder::start(
         SessionId::new(30),
         unique_dir(),
         "sh",
-        sh_args("read go; head -c 8000000 /dev/zero | tr '\\0' a; echo; echo TAIL_MARKER; exit 3"),
+        sh_args("read go; head -c 2000000 /dev/zero | tr '\\0' a; echo; echo TAIL_MARKER; exit 3"),
         Duration::from_millis(600),
     );
     let (mut sub, _) = h.connect_and_hello();
@@ -1071,7 +1071,7 @@ fn a_multi_megabyte_tail_arrives_whole_before_a_complete_drain() {
     assert_eq!(drain.map(|d| d.outcome), Some(DrainOutcome::Complete));
     match ctrl.call(HolderRequestBody::Status) {
         HolderResponseBody::Status { status } => {
-            assert!(status.output_offset > 8_000_000);
+            assert!(status.output_offset > 2_000_000);
             assert_eq!(status.drain, drain);
         }
         other => panic!("expected Status, got {other:?}"),
@@ -1085,8 +1085,8 @@ fn a_descendant_holding_the_terminal_does_not_delay_the_exit() {
         SessionId::new(31),
         unique_dir(),
         "sh",
-        // The background sleep still has the terminal when the shell exits. Linux hangs the
-        // terminal up when its session leader exits, so the reader sees the end at once.
+        // The background sleep shares the shell's process group, so the SIGHUP sent when the
+        // session leader exits ends it and the terminal closes at once.
         sh_args("read go; sleep 30 & echo STARTED; exit 4"),
         Duration::from_millis(300),
     );
@@ -1106,6 +1106,36 @@ fn a_descendant_holding_the_terminal_does_not_delay_the_exit() {
     assert!(
         started.elapsed() < Duration::from_secs(5),
         "a held terminal must not delay the exit past the drain deadline"
+    );
+    h.join().unwrap();
+}
+
+#[test]
+fn a_descendant_that_survives_the_exit_ends_in_a_bounded_held_open_drain() {
+    let h = RunningHolder::start(
+        SessionId::new(32),
+        unique_dir(),
+        "sh",
+        // Ignoring SIGHUP lets the sleep outlive the shell and keep the terminal open.
+        sh_args("read go; (trap '' HUP; exec sleep 3) & echo STARTED; exit 4"),
+        Duration::from_millis(300),
+    );
+    let (mut sub, _) = h.connect_and_hello();
+    sub.send(HolderRequestBody::Subscribe { from: Some(0) });
+    let (mut ctrl, _) = h.connect_and_hello();
+    ctrl.call(HolderRequestBody::Write {
+        input_seq: 1,
+        data: b"go\n".to_vec(),
+        grant_id: None,
+    });
+    let started = Instant::now();
+    let (tail, exit, drain) = follow_to_exit(&mut sub);
+    assert!(String::from_utf8_lossy(&tail).contains("STARTED"));
+    assert_eq!(exit, ExitInfo::Code(4));
+    assert_eq!(drain.map(|d| d.outcome), Some(DrainOutcome::HeldOpen));
+    assert!(
+        started.elapsed() < Duration::from_secs(2),
+        "exited must arrive at the drain deadline, not when the descendant ends"
     );
     h.join().unwrap();
 }

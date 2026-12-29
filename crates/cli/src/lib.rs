@@ -890,6 +890,7 @@ fn run_inspect(runtime_dir: &Path, id: SessionId) -> Result<(), String> {
                     poimen_protocol::holder::DrainOutcome::Complete => "complete",
                     poimen_protocol::holder::DrainOutcome::HeldOpen => "held_open",
                     poimen_protocol::holder::DrainOutcome::Error => "error",
+                    poimen_protocol::holder::DrainOutcome::Unknown => "unknown",
                 };
                 println!("drain: {outcome} ({} bytes after exit)", d.bytes_after_exit);
             }

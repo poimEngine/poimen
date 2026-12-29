@@ -56,7 +56,7 @@ The holder replaces `cleanup.json` atomically in its private session directory. 
 
 Responses echo the request `id`. Pushed `output` and `exited` messages use id `0`. `exited` is sent after the last `output`, and the holder keeps running briefly afterwards so the daemon can read the exit status.
 
-After a natural exit, `exited` and `status` may carry an optional `drain` (`outcome`, `bytes_after_exit`) saying how reading the terminal ended. `complete`: the terminal closed and every byte was read; on Linux this includes a descendant that still had the terminal, because the session leader's exit hangs it up. `held_open`: the terminal did not close within 500 ms, so later output may be missing. `error`: reading failed. An explicit stop reports no `drain`, and older holders omit it; readers must accept both.
+After a natural exit, `exited` and `status` may carry an optional `drain` (`outcome`, `bytes_after_exit`) saying how reading the terminal ended. `complete`: the terminal closed and every byte was read. The session leader's exit sends SIGHUP to the foreground process group, so descendants there usually end with it. `held_open`: the terminal did not close within 500 ms, usually because a descendant survived the exit (it ignores SIGHUP or runs in another process group), so later output may be missing. `error`: reading failed. Readers map an unknown outcome to `unknown`. An explicit stop reports no `drain`, and older holders omit it; readers must accept both.
 
 ## Output revisions
 

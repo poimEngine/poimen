@@ -261,11 +261,14 @@ pub struct DrainInfo {
 pub enum DrainOutcome {
     /// The terminal closed: every byte the session wrote was read.
     Complete,
-    /// Something still holds the terminal open (a descendant): reading stopped at the deadline
-    /// and later output may be missing.
+    /// The terminal did not close by the deadline, usually because a descendant survived the
+    /// exit and still holds it: later output may be missing.
     HeldOpen,
     /// Reading failed: output may be missing.
     Error,
+    /// An outcome this build does not know, from a newer holder.
+    #[serde(other)]
+    Unknown,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

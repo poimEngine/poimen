@@ -109,7 +109,7 @@ struct Shared {
     cleanup: Mutex<cleanup::Stop>,
     stop: AtomicBool,
     shutdown: AtomicBool,
-    /// Bytes read from the terminal so far, to count what arrives after the exit.
+    /// Bytes of session output read so far (not the stderr log), to count what arrives after the exit.
     read_bytes: AtomicU64,
 }
 
@@ -224,10 +224,7 @@ fn pump(
         let last = ended();
         match reader.read(&mut buf) {
             Ok(0) => return PumpEnd::Closed,
-            Ok(n) => {
-                shared.read_bytes.fetch_add(n as u64, Ordering::Relaxed);
-                sink(&buf[..n]);
-            }
+            Ok(n) => sink(&buf[..n]),
             Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
                 // No byte now, yet the terminal is open: a descendant may still hold it.
                 if last || shared.shutdown.load(Ordering::Acquire) {
@@ -381,7 +378,10 @@ fn serve_with_publisher(
             let ended = || lock(&s.state).exit.is_some();
             let end = match &s.frames {
                 Some(frames) => {
-                    let end = pump(&s, reader, &readable, ended, |data| frames.append(&s, data));
+                    let end = pump(&s, reader, &readable, ended, |data| {
+                        s.read_bytes.fetch_add(data.len() as u64, Ordering::Relaxed);
+                        frames.append(&s, data)
+                    });
                     frames.close();
                     end
                 }
@@ -391,6 +391,7 @@ fn serve_with_publisher(
                     &readable,
                     || false,
                     |data| {
+                        s.read_bytes.fetch_add(data.len() as u64, Ordering::Relaxed);
                         let mut state = lock(&s.state);
                         state.append(data);
                         state.output_revision += 1;
