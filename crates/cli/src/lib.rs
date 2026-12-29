@@ -2,6 +2,7 @@
 
 mod attach;
 mod client;
+mod clients;
 mod commands;
 mod issue;
 pub mod json_cli;
@@ -82,6 +83,8 @@ COMMANDS:
   skill <list|show|create|attach|global|disable|reset|explain>
                                Manage 3-tier agent skills (project > user > built-in)
   machine <list>               List local and configured private WireGuard machines
+  client id | pair HOST ADDRESS | watch HOST ADDRESS WORKSPACE
+  client invite WORKSPACE ENDPOINT RIGHTS --out FILE | list WORKSPACE | revoke WORKSPACE UUID
   mesh id                      Print this machine's peer id for the network link (needs poimen-net)
   mesh fleet [--json]          Show the other machines of the network: state, route, latency and load
   mesh enable [--relay URL]... [--port PORT] [--bind IP] [--advertise IP:PORT]... | disable   Switch the network link on or off in your configuration
@@ -305,6 +308,11 @@ where
             json_cli::run_agent(&runtime, &rest)
         }
         "catalog" => roles_cli::run_catalog(&rest, false),
+        "client" => {
+            let (runtime, rest) =
+                extract_runtime_dir(runtime_override, rest).map_err(CliError::Message)?;
+            clients::run(&runtime, &rest)
+        }
         "mesh" => {
             let (runtime, rest) =
                 extract_runtime_dir(runtime_override, rest).map_err(CliError::Message)?;
@@ -1341,16 +1349,20 @@ fn mesh_relay(runtime_dir: &Path, args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
-/// `poimen mesh doctor`: why two machines might not connect, in the order a person would check.
-fn mesh_doctor(runtime_dir: &Path) -> Result<(), String> {
-    let mesh = config_root(
+fn user_mesh() -> poimen_config::Mesh {
+    config_root(
         std::env::var_os("XDG_CONFIG_HOME").as_deref(),
         std::env::var_os("HOME").as_deref(),
     )
     .ok()
     .and_then(|root| load_config(&root, None, current_uid().ok()?).ok())
     .map(|r| r.config.mesh)
-    .unwrap_or_default();
+    .unwrap_or_default()
+}
+
+/// `poimen mesh doctor`: why two machines might not connect, in the order a person would check.
+fn mesh_doctor(runtime_dir: &Path) -> Result<(), String> {
+    let mesh = user_mesh();
     let daemon = DaemonClient::connect(runtime_dir).ok().map(|mut c| {
         let network = match c.call(RequestBody::MeshStatus) {
             Ok(ResponseBody::MeshNetwork { role, members, .. }) => Ok((role, members.len())),
