@@ -16,7 +16,7 @@ python3 -B scripts/baseline.py > "$informe"
 python3 -m json.tool "$informe"
 ```
 
-El programa comprueba primero los sockets Unix y el acceso a un PTY. Ejecuta `cargo test --workspace --locked`, compila `poimen` en release y obtiene la ruta de Cargo. Los diagnósticos van a stderr. El JSON contiene el commit, la marca `dirty`, la huella SHA-256 del ejecutable, el entorno, los resultados y lo pendiente. En CI se guarda en el resumen de la ejecución.
+El programa comprueba primero los sockets Unix y el acceso a un PTY. Ejecuta `cargo test --workspace --locked`, compila `poimen` en release y obtiene la ruta de Cargo. Los diagnósticos van a stderr. El JSON contiene el commit, la marca `dirty`, la huella SHA-256 del ejecutable, el entorno, los resultados y lo pendiente. En CI se guarda en el resumen de la ejecución. `--only tests` ejecuta solo los tests y `--only runtime`, solo la compilación en release y las mediciones. `--nextest` ejecuta los tests con `cargo-nextest`, que corre los binarios de test en paralelo, y después los doctests con `cargo test --doc`. CI usa los dos modos en jobs paralelos.
 
 | Salida | Lectura |
 | --- | --- |
