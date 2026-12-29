@@ -87,11 +87,12 @@ def write_frame(c, obj):
     c.sendall(struct.pack(">I", len(payload)) + payload)
 
 stop = False
+delayed = None
 while not stop:
     try:
         conn, _ = srv.accept()
     except socket.timeout:
-        if proc.poll() is not None:
+        if proc.poll() is not None and not os.path.exists(os.path.join(session_dir, "delay-refresh")):
             break
         continue
     with conn:
@@ -107,6 +108,14 @@ while not stop:
                 else:
                     write_frame(conn, {"id": rid, "type": "hello_ok", "version": 1, "child_pid": proc.pid})
             elif t == "status":
+                # Hold one background refresh open while a framed agent exits.
+                # The holder can still answer new connections until its frames drain.
+                if os.path.exists(os.path.join(session_dir, "delay-refresh")) and delayed is None:
+                    delayed = conn.dup()
+                    proc.terminate()
+                    proc.wait(timeout=5)
+                    open(os.path.join(session_dir, "ended"), "w").close()
+                    break
                 if os.path.exists(os.path.join(session_dir, "slow")):
                     import time
                     open(os.path.join(session_dir, "entered"), "w").close()
@@ -838,6 +847,62 @@ fn runtime_rejects_links_before_credentials_and_reconciliation() {
 }
 
 #[test]
+fn ended_child_does_not_wait_for_a_stalled_list_refresh() {
+    let root = unique_dir();
+    fs::create_dir(&root).unwrap();
+    let runtime = root.join("runtime");
+    let daemon = RunningDaemon::start(runtime.clone(), write_fake_holder(&root));
+    let mut c = daemon.connect();
+    c.hello();
+    let create = || RequestBody::Create {
+        program: "sleep".into(),
+        args: vec!["10".into()],
+        cwd: None,
+        workspace: None,
+        tab: None,
+        request_id: None,
+        extra_env: Default::default(),
+    };
+    let ResponseBody::Created { info } = c.call(create()) else {
+        panic!("expected first session")
+    };
+    let path = poimen_daemon::session_dir(&runtime, info.id);
+    fs::write(path.join("delay-refresh"), "").unwrap();
+    c.call(RequestBody::List);
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while !path.join("ended").exists() {
+        assert!(Instant::now() < deadline);
+        thread::sleep(Duration::from_millis(10));
+    }
+    // While recovery of an explicit stop is uncertain, even a verified exit
+    // cannot release the reservation. A malformed receipt fails closed.
+    let receipt = path.join("cleanup.json");
+    fs::write(&receipt, b"{").unwrap();
+    let blocked = c.call(create());
+    fs::remove_file(receipt).unwrap();
+    let next = c.call(create());
+    // Release the deliberately stalled connection even on a regression.
+    fs::remove_file(path.join("delay-refresh")).unwrap();
+    if let ResponseBody::Created { info } = &next {
+        c.call(RequestBody::Stop { session: info.id });
+    }
+    drop(c);
+    daemon.stop().unwrap();
+    fs::remove_dir_all(root).unwrap();
+    assert!(
+        matches!(
+            blocked,
+            ResponseBody::Error {
+                code: ErrorCode::ResourceCapacity,
+                ..
+            }
+        ),
+        "{blocked:?}"
+    );
+    assert!(matches!(next, ResponseBody::Created { .. }), "{next:?}");
+}
+
+#[test]
 fn silent_holder_neither_blocks_list_nor_ends_the_live_session() {
     let root = unique_dir();
     fs::create_dir(&root).unwrap();
@@ -975,7 +1040,7 @@ fn a_policy_can_admit_the_second_client_while_the_first_times_out() {
     first.hello();
     second.hello();
     let create = |id: &str| RequestBody::Create {
-        program: "/bin/sleep".into(),
+        program: "sleep".into(),
         args: vec!["3".into()],
         cwd: None,
         workspace: None,
@@ -1023,7 +1088,7 @@ fn incomplete_stop_survives_daemon_restart_and_reports_each_observation_once() {
     };
     let (d, mut c) = start();
     let session = match c.call(RequestBody::Create {
-        program: "/bin/sleep".into(),
+        program: "sleep".into(),
         args: vec!["30".into()],
         cwd: None,
         workspace: None,
@@ -1099,7 +1164,7 @@ fn lost_grant_and_withdrawal_are_reconciled_without_restarting() {
     let mut c = daemon.connect();
     c.hello();
     let create = |c: &mut Client| match c.call(RequestBody::Create {
-        program: "/bin/sleep".into(),
+        program: "sleep".into(),
         args: vec!["30".into()],
         cwd: None,
         workspace: None,

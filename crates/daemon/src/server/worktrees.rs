@@ -379,6 +379,7 @@ fn handle_run(
         &env,
         None,
         false,
+        None,
     );
     let session_id = match created {
         ResponseBody::Created { info } => info.id,
