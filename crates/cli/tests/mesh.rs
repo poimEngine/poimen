@@ -1379,7 +1379,7 @@ mod tunnel {
 fn single_use_and_live_revocation() {
     use serde_json::Value;
     use std::{
-        io::{BufRead, BufReader},
+        io::{BufRead, BufReader, Write},
         net::UdpSocket,
         sync::mpsc,
     };
@@ -1499,6 +1499,38 @@ fn single_use_and_live_revocation() {
             .spawn()
             .unwrap()
     };
+    // One v2 operation per call, checked against the grant's right and workspace.
+    let call = |operation: &str| {
+        let mut child = client()
+            .args(["call", &host, &addr, "w1"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(operation.as_bytes())
+            .unwrap();
+        let out = child.wait_with_output().unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        serde_json::from_slice::<Value>(&out.stdout).unwrap()
+    };
+    let listed = call(r#"{"method":"thread_list"}"#);
+    assert_ne!(listed["type"], "error", "{listed}");
+    for refused in [
+        r#"{"method":"thread_list","workspace":"w2"}"#,
+        r#"{"method":"client_manage","workspace":"w1","command":{"action":"list"}}"#,
+        r#"{"method":"git_status","workspace":"w1","worktree":"00000000-0000-0000-0000-000000000000"}"#,
+    ] {
+        assert_eq!(call(refused)["code"], "client_forbidden", "{refused}");
+    }
     let mut open = watch();
     let stdout = open.stdout.take().unwrap();
     let (tx, rx) = mpsc::channel();
@@ -1529,6 +1561,10 @@ fn single_use_and_live_revocation() {
         thread::sleep(Duration::from_millis(10));
     }
     assert!(!watch().wait().unwrap().success());
+    assert_eq!(
+        call(r#"{"method":"thread_list"}"#)["code"],
+        "client_forbidden"
+    );
     drop(daemon);
     fs::remove_dir_all(root).unwrap();
 }

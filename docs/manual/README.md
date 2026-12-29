@@ -364,7 +364,7 @@ Pulsa `Ctrl-\` para entrar en `NAV` y luego `N`. Usa `Tab` o las flechas horizon
 
 ### Emparejar y revocar un cliente externo (P59, experimental)
 
-Un cliente tiene una identidad distinta de la de un equipo de la malla. Este primer flujo permite comprobar que el permiso de observación sigue vigente. La suscripción todavía no entrega mensajes ni permite enviar órdenes.
+Un cliente tiene una identidad distinta de la de un equipo de la malla. La suscripción (`watch`) solo comprueba que el permiso sigue vigente y todavía no entrega mensajes. Las órdenes se envían con `poimen client call`.
 
 1. En el host, añade `client_bind = "127.0.0.1:7654"` a `[mesh]` en tu configuración de usuario. Para conectar desde otra máquina, usa la IP de la interfaz del host que quieras exponer. El ajuste se aplica al arrancar el daemon con `poimen-net` disponible. Funciona con la malla desactivada. Un proyecto no puede habilitarlo.
 2. En la instalación cliente, ejecuta `poimen client id`. Comprueba esa huella por otro canal. En una terminal local del operador del host, fuera de los paneles de Poimen, usa un espacio existente y una ruta nueva en un directorio privado.
@@ -385,9 +385,28 @@ También puedes indicar la URL HTTPS de un relay configurado en el host en lugar
 
 4. Al ver `observing`, deja la conexión abierta. Desde el host, busca el campo `id` con `poimen client list w1` y ejecuta `poimen client revoke w1 ID`. La conexión se corta y el host rechaza los intentos posteriores de esa identidad. Usa una instalación con otra clave si necesitas volver a dar acceso tras revocar.
 
-La concesión dura cinco minutos desde el canje. Al caducar puedes crear otra invitación. Cada instalación admite un espacio a la vez. El host admite hasta 64 registros vigentes por espacio y limita los canjes a cinco intentos por identidad y 64 en total por minuto. Para desactivar la escucha, retira `client_bind` y vuelve a arrancar el daemon.
+La concesión dura cinco minutos desde su último uso: cada orden o comprobación de la suscripción la renueva. Si caduca, crea otra invitación. Cada instalación admite un espacio a la vez. El host admite hasta 64 registros vigentes por espacio y limita los canjes a cinco intentos por identidad y 64 en total por minuto. Para desactivar la escucha, retira `client_bind` y vuelve a arrancar el daemon.
 
-La invitación acepta una lista separada por comas. Los permisos son independientes y solo `observe` se usa en esta prueba. Los demás quedan registrados para operaciones posteriores (`converse`, `approve`, `terminal_read`, `terminal_write`, `git`, `files`, `admin`). Solo el operador local puede emitir invitaciones.
+La invitación acepta una lista separada por comas, por ejemplo `observe,converse`. Solo el operador local puede emitir invitaciones; un cliente no puede invitar ni cambiar permisos, ni siquiera con `admin`.
+
+#### Enviar una orden desde un cliente (P60, experimental)
+
+`poimen client call HUELLA_HOST IP_DEL_HOST:7654 w1 < ORDEN.json` envía una operación del protocolo v2 y escribe la respuesta en JSON. El host comprueba en cada orden que la concesión sigue activa, que la operación es del espacio concedido (o de un hilo de ese espacio) y que el permiso la cubre. Si no, responde `client_forbidden`.
+
+```sh
+echo '{"method":"thread_list"}' | poimen client call HUELLA_HOST IP_DEL_HOST:7654 w1
+```
+
+| Permiso | Operaciones |
+|---|---|
+| `observe` | Leer hilos: `thread_list`, `thread_get`, `thread_read`, `thread_usage`, `thread_checkpoints`, `thread_diff`, `thread_requests`, `thread_access`. |
+| `converse` | Bifurcar, escribir, encolar, interrumpir, renombrar, cerrar, continuar y pasar a otro proveedor. Crear un hilo elige una carpeta del host y pide además `admin`. |
+| `approve` | Responder permisos y preguntas (`thread_answer`), cambiar el modo y elegir el modo de un hilo nuevo. |
+| `files` | `files_*` y `thread_restore`. |
+| `git` | `git_*`. |
+| `admin` | `thread_delete`. |
+
+Las suscripciones, los recursos, los patrones, las solicitudes de cambios, los adjuntos y los terminales todavía no están disponibles para clientes. Una instalación con otra versión del protocolo recibe la lista de versiones que acepta el host.
 
 ### Enlace entre equipos (`[mesh]`, experimental)
 
@@ -1288,3 +1307,4 @@ La salida estándar contiene un informe JSON. `queue_ms` mide la espera, `worker
 | 2026-12-28 | Issue #333 (P59 · acceso de clientes, primera parte) | `poimen client` permite invitar, emparejar, listar y revocar instalaciones y comprobar el corte de una suscripción. |
 | 2026-12-28 | Issue #463 (diff por turno, restaurar y bifurcar desde `:chat`) | En `:chat`, `d` abre los cambios del turno del cursor con el estado de sus checkpoints. `r` y `R` restauran a antes o después del turno tras una vista previa que solo confirma `y`, y `u` deshace la última restauración. `f` bifurca desde ese turno y abre el hilo nuevo. Un turno sin checkpoint lo indica y no deja restaurar ese lado. |
 | 2026-12-28 | Issue #464 (límite de uso en la TUI, segunda parte) | En `:chat`, un hilo detenido por un límite aparece como `[limit]` y la cabecera lo dice. `L` muestra cuándo termina el límite; `c` autoriza que siga solo una vez a esa hora (P69) y `p` pasa a otro proveedor tras revisar y poder editar el texto que recibe (P67). Sin hora del proveedor no se programa nada. |
+| 2026-12-29 | Issue #334 (P60 · órdenes de clientes, primera parte) | `poimen client call` envía una operación v2 comprobada contra el permiso y el espacio de la concesión. La concesión se renueva con cada uso. |
