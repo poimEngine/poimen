@@ -116,6 +116,18 @@ def turn():
     if scenario == "whoami":
         # Only the profile Poimen selected for this process, never a credential.
         say("profile:" + os.environ.get("CLAUDE_CONFIG_DIR", "none") + "|")
+    if scenario == "role_delivery":
+        payload = {
+            "role": os.environ.get("POIMEN_ROLE"),
+            "vendor": os.environ.get("POIMEN_VENDOR"),
+            "ceiling": os.environ.get("POIMEN_PERMISSION_CEILING"),
+            "read_only": os.environ.get("POIMEN_READ_ONLY"),
+            "skills_dir": os.environ.get("POIMEN_SKILLS_DIR"),
+            "argv": sys.argv[1:],
+            "prompt": prompt["params"]["prompt"],
+        }
+        say(json.dumps(payload, sort_keys=True) + "\n")
+        return "end_turn"
     if scenario == "exit_in_turn":
         say("half an ans")
         sys.exit(0)
@@ -342,7 +354,12 @@ while True:
     elif method == "session/new":
         result = {"sessionId": SESSION}
         if scenario != "no_modes":
-            names = ("auto", "ask", "plan", "write") if scenario in ("modes", "modes_slow") else ("auto", "ask")
+            if scenario == "role_delivery":
+                names = ("auto", "ask", "plan", "write", "full")
+            elif scenario in ("modes", "modes_slow"):
+                names = ("auto", "ask", "plan", "write")
+            else:
+                names = ("auto", "ask")
             modes = [{"id": m, "name": m} for m in names]
             result["modes"] = {"currentModeId": "auto", "availableModes": modes}
         if scenario == "signed_out":
