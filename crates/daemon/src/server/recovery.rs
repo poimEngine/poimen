@@ -76,6 +76,8 @@ fn reconcile(weak: &Weak<Shared>, id: SessionId, uid: Uuid) -> io::Result<()> {
         if entry.session.state().is_final() {
             lock(&shared.store).release(uid, None)?;
             let _ = shared.patterns.try_send(());
+            lock(&shared.store).capacity_released()?;
+            let _ = shared.capacity_wake.try_send(());
             entry.attempt = None;
             return Ok(());
         }
@@ -101,6 +103,8 @@ fn reconcile(weak: &Weak<Shared>, id: SessionId, uid: Uuid) -> io::Result<()> {
         if let Some(entry) = reg.sessions.get_mut(&id).filter(|e| e.attempt == Some(uid)) {
             lock(&shared.store).release(uid, None)?;
             let _ = shared.patterns.try_send(());
+            lock(&shared.store).capacity_released()?;
+            let _ = shared.capacity_wake.try_send(());
             let starting = entry.child_pid.is_none();
             let _ = entry.session.apply(if starting {
                 Event::StartFailed
