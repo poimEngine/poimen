@@ -15,12 +15,12 @@ pub enum AgentActivity {
     Working,
     /// Running and quiet (e.g. waiting at prompt).
     Idle,
+    /// Running, but there is no screen or wait to judge from: shown instead of a guess.
+    Unknown,
     /// Exited cleanly (code 0).
     Done,
     /// Exited with non-zero code, signal, or terminated.
     Exited,
-    /// Running, but there is no screen or wait to judge from: shown instead of a guess.
-    Unknown,
 }
 
 impl AgentActivity {

@@ -34,6 +34,10 @@ pub fn process_mark(comm: &str) -> Option<&'static str> {
     })
 }
 
+fn is_agent(mark: &str) -> bool {
+    matches!(mark, "Cl" | "Cx" | "Gm")
+}
+
 fn is_shell(comm: &str) -> bool {
     matches!(comm, "bash" | "zsh" | "fish" | "sh" | "dash" | "ksh" | "nu")
 }
@@ -55,7 +59,7 @@ pub fn foreground_mark(root: u32, table: &ProcTable) -> Option<&'static str> {
     for (&pid, (ppid, _)) in table {
         children.entry(*ppid).or_default().push(pid);
     }
-    let mut best: Option<(usize, u32, &'static str)> = None;
+    let mut best: Option<(bool, usize, u32, &'static str)> = None;
     let mut queue = vec![(root, 0usize)];
     let mut seen = 0;
     while let Some((pid, depth)) = queue.pop() {
@@ -63,17 +67,19 @@ pub fn foreground_mark(root: u32, table: &ProcTable) -> Option<&'static str> {
         if seen > 512 {
             break;
         }
+        // An agent outranks the tools beside it, so `claude` suspended with Ctrl+Z under a shell
+        // that then runs `vim` or `cargo` keeps the pane's identity.
         if let Some((_, comm)) = table.get(&pid)
             && let Some(mark) = process_mark(comm)
-            && best.is_none_or(|(d, p, _)| (depth, pid) > (d, p))
+            && best.is_none_or(|(a, d, p, _)| (is_agent(mark), depth, pid) > (a, d, p))
         {
-            best = Some((depth, pid, mark));
+            best = Some((is_agent(mark), depth, pid, mark));
         }
         for &c in children.get(&pid).into_iter().flatten() {
             queue.push((c, depth + 1));
         }
     }
-    if let Some((_, _, mark)) = best {
+    if let Some((_, _, _, mark)) = best {
         return Some(mark);
     }
     let (_, comm) = table.get(&root)?;
@@ -128,13 +134,17 @@ mod tests {
     }
 
     #[test]
-    fn a_suspended_agent_keeps_its_mark_under_the_shell() {
-        // Ctrl+Z stops the agent but leaves it in the shell's tree, so the pane keeps its identity.
-        let t = table(&[(10, 1, "zsh"), (11, 10, "claude")]);
-        assert_eq!(
-            foreground_mark(10, &t),
-            Some(process_mark("claude").unwrap())
-        );
+    fn a_suspended_agent_keeps_its_mark_while_the_shell_runs_other_tools() {
+        // Ctrl+Z leaves the agent in the shell's tree; what the shell runs next must not replace it.
+        let t = table(&[(10, 1, "zsh"), (11, 10, "claude"), (12, 10, "vim")]);
+        assert_eq!(foreground_mark(10, &t), Some("Cl"));
+        let t = table(&[
+            (10, 1, "zsh"),
+            (11, 10, "codex"),
+            (20, 10, "cargo"),
+            (21, 20, "rustc"),
+        ]);
+        assert_eq!(foreground_mark(10, &t), Some("Cx"));
     }
 
     #[test]

@@ -1582,10 +1582,15 @@ pub fn run_tui(runtime_dir: &Path, poimen_exe: &Path, ascii_only: bool) -> Resul
             tracker.prune(&live_ids);
             for s in &mut state.sessions {
                 let has_wait = pane_has_pending_wait(s.pane_id.as_deref(), &waits);
+                // A pane outside the active tab keeps its last screen, but it is frozen, not evidence.
+                let screen = holders
+                    .contains_key(&s.id)
+                    .then(|| state.screens.get(&s.id))
+                    .flatten();
                 let act = tracker.observe(
                     s.id,
                     &s.state,
-                    state.screens.get(&s.id),
+                    screen,
                     has_wait,
                     focused_id == Some(s.id),
                     now,
