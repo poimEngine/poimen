@@ -885,6 +885,15 @@ fn run_inspect(runtime_dir: &Path, id: SessionId) -> Result<(), String> {
                 println!("tab: {}", t.tab);
                 println!("pane: {}", t.pane);
             }
+            if let Some(d) = info.drain {
+                let outcome = match d.outcome {
+                    poimen_protocol::holder::DrainOutcome::Complete => "complete",
+                    poimen_protocol::holder::DrainOutcome::HeldOpen => "held_open",
+                    poimen_protocol::holder::DrainOutcome::Error => "error",
+                    poimen_protocol::holder::DrainOutcome::Unknown => "unknown",
+                };
+                println!("drain: {outcome} ({} bytes after exit)", d.bytes_after_exit);
+            }
             if matches!(info.state, StateInfo::Running | StateInfo::Stopping)
                 && let Ok((meta, status)) =
                     poimen_daemon::probe_holder(&session_dir(runtime_dir, info.id), info.id)

@@ -1068,6 +1068,7 @@ mod tests {
                         id: 0,
                         body: HolderResponseBody::Exited {
                             exit: poimen_protocol::ExitInfo::Code(0),
+                            drain: None,
                         },
                     },
                 );

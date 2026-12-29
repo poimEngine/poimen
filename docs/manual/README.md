@@ -659,7 +659,7 @@ poimen stop s1
 
 1. Ejecuta `poimen start --request-id revision-42 -- /bin/sh` con el daemon activo. Conserva el ID que devuelve, por ejemplo `s1`.
 2. En `poimen tui` pulsa `Ctrl-\` para navegar. `T` abre Tasks. Comprueba el PID y la RAM, selecciona una fila y pulsa Enter para escribir en esa terminal. `Ctrl-b d` desconecta el cliente.
-3. Desde otra terminal, `poimen inspect s1` consulta el estado y `poimen attach s1` recupera la pantalla. `Ctrl-]` sale de la conexión CLI.
+3. Desde otra terminal, `poimen inspect s1` consulta el estado y `poimen attach s1` recupera la pantalla. `Ctrl-]` sale de la conexión CLI. Cuando una sesión termina sola, `poimen inspect` muestra `drain: complete`, `held_open` o `error` con los bytes leídos tras la salida: `complete` significa que llegó toda la salida; `held_open`, que el terminal siguió abierto tras 500 ms y puede faltar salida posterior. El daemon solo lo conoce si vio la salida mientras el holder seguía vivo (unos 2 s; con la TUI abierta o al consultar la sesión), y lo guarda en memoria: no sobrevive a un reinicio del daemon.
 4. Guarda los cambios antes de pulsar `x` en Tasks o ejecutar `poimen stop s1`. Si aparece `stop unconfirmed`, vuelve a consultar el estado antes de dar por terminado el proceso.
 
 ### Resolver un cierre incompleto
@@ -1383,4 +1383,5 @@ La salida estándar contiene un informe JSON. `queue_ms` mide la espera, `worker
 | 2026-12-29 | Issue #80 (red privada en `mesh doctor`) | `poimen mesh doctor` lista las interfaces privadas para `[mesh] bind`, dice si no hay ninguna, falla si `bind` no es una IP del equipo y avisa si es pública. |
 | 2026-12-29 | Issue #548 (skills honestas) | `poimen-events` ya no enseña tópicos que los agentes no pueden usar: explica `send`, `inbox`, `ack` y esperas. Las skills `lang-*` detectadas solo van a roles de código. |
 | 2026-12-29 | Issue #560 (rol y skills para codex y gemini) | Al lanzar `codex`, `gemini` u otra CLI sin instrucciones de arranque, el primer mensaje indica dónde leer su rol, límites y skills, y después la tarea. Ver [Agentes](agentes.md). |
+| 2026-12-29 | Issue #30 (vaciado final del terminal) | `poimen inspect` muestra cómo terminó la lectura tras la salida (`drain: complete`, `held_open` o `error` y los bytes leídos después); el holder lo publica en `exited` y `status` como campo opcional. |
 | 2026-12-29 | Issue #550 (cuándo se aplica una skill) | Los comandos que cambian skills responden `"takes_effect": "next_start"`: un agente en marcha conserva la copia que recibió al arrancar. Ver [Catálogos locales](catalogos.md). |

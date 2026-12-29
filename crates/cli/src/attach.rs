@@ -258,7 +258,7 @@ pub fn run_attach(runtime_dir: &Path, session: SessionId) -> Result<(), String> 
                 }
             }
             Ok(HolderResponse {
-                body: HolderResponseBody::Exited { exit },
+                body: HolderResponseBody::Exited { exit, .. },
                 ..
             }) => {
                 exit_status = Some(exit);
