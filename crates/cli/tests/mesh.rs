@@ -1524,6 +1524,20 @@ fn single_use_and_live_revocation() {
     };
     let listed = call(r#"{"method":"thread_list"}"#);
     assert_ne!(listed["type"], "error", "{listed}");
+    // Resources are pulled with a cursor; another workspace's selector is refused.
+    let page = call(r#"{"method":"list_resources","selector":{"workspace":"w1"}}"#);
+    let cursor = page["page"]["next"]["watch"]
+        .as_str()
+        .unwrap_or_else(|| panic!("{page}"))
+        .to_owned();
+    let watched = call(&format!(
+        r#"{{"method":"watch","selector":{{"workspace":"w1"}},"cursor":"{cursor}","watch_id":"00000000-0000-0000-0000-000000000001","wait_ms":200}}"#
+    ));
+    assert_eq!(watched["type"], "watched", "{watched}");
+    assert_eq!(
+        call(r#"{"method":"list_resources","selector":{"workspace":"w2"}}"#)["code"],
+        "client_forbidden"
+    );
     for refused in [
         r#"{"method":"thread_list","workspace":"w2"}"#,
         r#"{"method":"client_manage","workspace":"w1","command":{"action":"list"}}"#,

@@ -88,7 +88,13 @@ fn needs(op: &Operation) -> Option<&'static [Right]> {
         | O::ThreadCheckpoints { .. }
         | O::ThreadDiff { .. }
         | O::ThreadRequests { .. }
-        | O::ThreadAccess { .. } => &[Observe],
+        | O::ThreadAccess { .. }
+        // Pull with a cursor: a slow client only falls behind, and an expired
+        // cursor tells it to list again.
+        | O::ListResources { .. }
+        | O::GetResource { .. }
+        | O::Watch { .. }
+        | O::CancelWatch { .. } => &[Observe],
         // A new thread picks any folder of the host, which only an admin may do.
         // Choosing its permission mode is also an approval.
         O::ThreadCreate { mode: Some(_), .. } => &[Converse, Approve, Admin],
@@ -126,7 +132,8 @@ fn needs(op: &Operation) -> Option<&'static [Right]> {
     })
 }
 
-/// Every allowed operation names the grant's workspace, or a thread in it.
+/// Every allowed operation names the grant's workspace, directly or in its
+/// selector, or a thread in it.
 /// A thread list without a workspace is narrowed to it.
 fn in_workspace(shared: &Shared, op: &mut Value, workspace: &str) -> bool {
     let Some(fields) = op.as_object_mut() else {
@@ -137,7 +144,10 @@ fn in_workspace(shared: &Shared, op: &mut Value, workspace: &str) -> bool {
     {
         fields.insert("workspace".into(), workspace.into());
     }
-    if let Some(named) = fields.get("workspace") {
+    if let Some(named) = fields
+        .get("workspace")
+        .or_else(|| fields.get("selector").and_then(|s| s.get("workspace")))
+    {
         return named.as_str() == Some(workspace);
     }
     let Some(thread) = fields
@@ -394,6 +404,12 @@ mod tests {
         assert_eq!(
             needs(&op(&format!(r#"{{"method":"thread_delete",{thread}}}"#))),
             Some(&[Right::Admin][..])
+        );
+        assert_eq!(
+            needs(&op(
+                r#"{"method":"watch","selector":{"workspace":"w1"},"cursor":"","watch_id":"00000000-0000-0000-0000-000000000000","wait_ms":0}"#
+            )),
+            Some(&[Right::Observe][..])
         );
         assert_eq!(
             needs(&op(
