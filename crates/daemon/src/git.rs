@@ -18,6 +18,7 @@ use std::sync::{Condvar, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 use uuid::Uuid;
 
+pub(crate) mod checkpoints;
 mod files;
 mod jobs;
 mod pulls;
@@ -540,6 +541,66 @@ fn prefix(root: &Path, path: &Path, max: usize) -> io::Result<(Vec<u8>, bool)> {
     let truncated = bytes.len() > max;
     bytes.truncate(max);
     Ok((bytes, truncated))
+}
+
+/// Fingerprint index and dirty paths locally. Only selected paths enter the
+/// manifest. Inode/ctime catches another edit to an already dirty file.
+impl Call<'_> {
+    pub(crate) fn context_base(
+        &self,
+        root: &Path,
+        selected: &[String],
+    ) -> Outcome<poimen_protocol::v2::context::Manifest> {
+        use poimen_protocol::v2::context::Manifest;
+        let mut m = Manifest {
+            commit: None,
+            worktree: None,
+            dirty: vec![],
+            entries: vec![],
+            deferred: vec![],
+        };
+        let Some((raw, false)) =
+            self.output(git(root).args(["rev-parse", "--show-toplevel"]), MAX_PATH)?
+        else {
+            if !selected.is_empty() {
+                return Err("git_failed");
+            }
+            return Ok(m);
+        };
+        let top = Path::new(OsStr::from_bytes(
+            raw.strip_suffix(b"\n").ok_or("git_failed")?,
+        ));
+        m.commit = self
+            .output(git(top).args(["rev-parse", "--verify", "HEAD"]), 128)?
+            .map(|(b, _)| String::from_utf8_lossy(&b).trim().to_string());
+        let status = self.status(top)?;
+        if status.truncated {
+            return Err("quota_exceeded");
+        }
+        let mut hash = Sha256::new();
+        hash.update(status.version);
+        for entry in status.entries {
+            hash.update(serde_json::to_vec(&entry).map_err(|_| "git_failed")?);
+            let path = top.join(relative(&entry.path)?);
+            if let Ok(meta) = path.symlink_metadata() {
+                for value in [
+                    meta.ino(),
+                    meta.len(),
+                    meta.ctime() as u64,
+                    meta.ctime_nsec() as u64,
+                ] {
+                    hash.update(value.to_be_bytes());
+                }
+            }
+            for file in selected {
+                if root.join(file) == path && !m.dirty.contains(file) {
+                    m.dirty.push(file.clone());
+                }
+            }
+        }
+        m.worktree = Some(format!("{:x}", hash.finalize()));
+        Ok(m)
+    }
 }
 
 #[cfg(test)]
