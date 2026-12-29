@@ -1077,6 +1077,9 @@ pub struct SessionInfo {
     /// When any client last looked at this session, in Unix milliseconds (#71).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub seen_at_ms: Option<u64>,
+    /// How the holder finished reading the terminal after the exit, when the daemon saw it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub drain: Option<crate::holder::DrainInfo>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
