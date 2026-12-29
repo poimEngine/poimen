@@ -2498,3 +2498,92 @@ pub(super) fn empty_wal(db: &Connection) -> io::Result<()> {
     }
     Ok(())
 }
+
+impl Store {
+    /// Project a verified receipt once. Both the marker and the notice commit
+    /// together, independently of the network acknowledgement. Never put
+    /// untrusted terminal bytes or a remote supplied filename in a notice.
+    pub(crate) fn context_notice(
+        &mut self,
+        owner: &MachineId,
+        s: &poimen_protocol::v2::context::Scope,
+        base: Option<&poimen_protocol::v2::context::Manifest>,
+        quota: u64,
+    ) -> Result<bool> {
+        let c = self.context(s.attempt).map_err(|_| ThreadError::Missing)?;
+        if c.scope != *s || c.state == "revoked" || c.result.is_some() {
+            return Ok(false);
+        }
+        let claim = self
+            .assignment_claim_record(s.assignment)
+            .map_err(|_| ThreadError::Missing)?
+            .ok_or(ThreadError::Missing)?;
+        let Some(fence) = claim.fence else {
+            return Ok(false);
+        };
+        let Some(receipt) = self
+            .result_receipt(s.attempt, fence)
+            .map_err(|_| ThreadError::Missing)?
+        else {
+            return Ok(false);
+        };
+        let record = self.thread(s.thread)?;
+        if record.resource.workspace != s.workspace
+            || record.resource.owner_machine != owner.as_str()
+            || receipt.destination != s.machine
+            || receipt.origin != s.origin
+            || receipt.assignment_uid != s.assignment
+            || claim.attempt_uid != Some(s.attempt)
+            || claim.destination != s.machine
+        {
+            return Err(ThreadError::Invalid);
+        }
+        let original = &c.manifest;
+        let changed = record.seq != s.revision
+            || base.is_none_or(|b| b.commit != original.commit || b.worktree != original.worktree);
+        let disposition = if changed {
+            "review required"
+        } else {
+            "base unchanged"
+        };
+        let text = format!(
+            "Remote result {} ({disposition})\nTask {} / attempt {} / fence {fence}\nMachine {} / profile {}\nSource turn {} / revision {} / current {}\nInput SHA-256 {}\nCommit {} / current {}\nWorktree {} / current {}\nVerified output {} SHA-256 {}. Reference only. Content withheld. No patch applied.",
+            receipt.result_uid,
+            s.assignment,
+            s.attempt,
+            s.machine,
+            s.provider,
+            s.turn,
+            s.revision,
+            record.seq,
+            s.manifest_sha256,
+            original.commit.as_deref().unwrap_or("none"),
+            base.and_then(|b| b.commit.as_deref()).unwrap_or("none"),
+            original.worktree.as_deref().unwrap_or("none"),
+            base.and_then(|b| b.worktree.as_deref()).unwrap_or("none"),
+            receipt.result_uid,
+            receipt.digest
+        );
+        let tx = self.thread_tx()?;
+        if usage(&tx)?.saturating_add(text.len() as u64 + 1024) > quota {
+            return Err(ThreadError::QuotaExceeded);
+        }
+        if tx.execute("UPDATE context_grants SET result=?2 WHERE attempt=?1 AND result IS NULL AND state!='revoked'",
+            params![s.attempt.to_string(),text])?!=1 {return Ok(false);}
+        let item = format!("remote-result:{}", receipt.result_uid);
+        // Keep the current turn cursor stable if another turn started. The
+        // source turn and its revision are explicitly identified in the note.
+        let last: String = tx.query_row(
+            "SELECT turn_uid FROM thread_events WHERE thread_uid=?1 ORDER BY seq DESC LIMIT 1",
+            [s.thread.to_string()],
+            |r| r.get(0),
+        )?;
+        let turn = last.parse().map_err(|_| ThreadError::Invalid)?;
+        open_item(&tx, s.thread, turn, item.clone(), ItemKind::Notice, None)?;
+        write_text(&tx, s.thread, turn, &item, &text)?;
+        close_item(&tx, s.thread, turn, item, Ending::Done)?;
+        touch(&tx, owner, s.thread)?;
+        tx.commit()?;
+        Ok(true)
+    }
+}

@@ -215,7 +215,7 @@ pub struct ViewState {
     pub fleet: FleetView,
     /// Machines waiting to join this network, oldest first (`poimen mesh pending`).
     pub pending: Vec<poimen_protocol::PendingJoinInfo>,
-    /// The code of the request the user is being asked to approve (`a`, then `y`).
+    /// Full ID@CODE under review. A row number or a comparison code alone can be reused.
     pub pending_confirm: Option<String>,
     pub network: crate::network::View,
     /// Local plugins for `OverlayMode::Plugins`.

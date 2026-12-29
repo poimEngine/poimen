@@ -5,6 +5,7 @@
 ---
 
 [Coordinar agentes con la CLI y MCP](coordinacion.md)
+[Elegir máquina y esperar capacidad](capacidad.md)
 
 ## 1. Qué es Poimen
 
@@ -486,26 +487,26 @@ poimen mesh create casa
 - A pasa a ser la **autoridad**: solo A puede invitar y retirar equipos. La lista de miembros va firmada por A y lleva una época que solo sube.
 - Comprobar: `poimen mesh members` muestra `network casa role authority epoch 1` y el id de A.
 
-**4. Meter a B en la red**
+**4. Revisar la identidad de B y decidir si puede entrar**
 
-*Si ya sabes el id de B* (`poimen mesh id` en B):
-```bash
-poimen mesh invite <id-de-B>          # en A: imprime una línea poimen-invite-1:...
-poimen mesh join poimen-invite-1:...  # en B, con esa línea; --wait 30 espera más
-```
-La línea sirve una vez, caduca a los 15 minutos y solo funciona con el id de B. Entrégala por un canal que controles tú. Entra sin aprobación.
+Elige **una** de las dos vías. En ambas, la invitación sirve una vez y caduca a los 15 minutos de emitirla. El id público se puede compartir. Guarda la clave privada en su equipo y entrega la invitación por un canal privado. Evita que la línea aparezca en el historial del shell, registros, capturas, grabaciones o tickets. En las instrucciones siguientes, usa una terminal privada sin grabación. También puedes enviar la línea por una tubería privada a `poimen mesh join -` en B para que el secreto quede fuera de los argumentos del proceso.
 
-*Si no conoces el id de B:*
-```bash
-poimen mesh pair                      # en A: imprime la línea
-poimen mesh join poimen-invite-1:...  # en B: muestra un código como 482-913 y espera
-poimen mesh pending                   # en A: lista las peticiones con su código
-poimen mesh approve 482-913           # en A, tras comparar el código con el de B
-```
-Compara el código de la pantalla de B con el que ve A, por otro canal (en voz alta, por mensaje). Si coincide, es la máquina que tienes delante. Si no, `poimen mesh deny 482-913`. En la TUI, el modal Hosts (`M`) también aprueba o deniega.
+Antes de invitar o aprobar, ten en cuenta que los miembros pueden conectarse e intercambian la lista de equipos, presencia, número de sesiones y memoria. Se conservan los permisos previos de cada id. El alta por sí sola no concede lecturas de recursos, terminales, SSH ni cuota de ejecución. Comprueba `poimen mesh grants <id-de-B>` en cada equipo que comparta recursos. En la TUI también puedes consultar **Network → View permissions**.
 
-- La invitación lleva las direcciones de A y sus relays, para que B sepa adónde llamar. Desde la versión con el PR #378 la dirección es la que otro equipo puede usar, no `127.0.0.1`. Con una versión anterior, `join` desde otra máquina agotaba el tiempo.
-- Comprobar en B: `poimen mesh members` muestra `role member epoch 2` y a los dos equipos.
+**Invitación dirigida, si ya conoces el id de B**
+
+1. En B, ejecuta `poimen mesh id`. En A, compara los 64 caracteres con B por una vía independiente. Haz lo mismo con el id público de A para identificar la autoridad.
+2. En A, usa **Network → Invite by ID** o `poimen mesh invite <id-de-B>`. **Emitir esta invitación autoriza a ese id a entrar** sin una segunda aprobación.
+3. En B, abre **Network → Join network** y pega la línea privada de A. El formulario oculta el texto. Otra máquina no puede usar la invitación dirigida a B.
+
+**Emparejamiento abierto, si aún no conoces el id de B**
+
+1. En A, elige **Network → Pair a machine** o ejecuta `poimen mesh pair`. Envía la línea a B en privado. En B, úsala en **Join network**. B calcula y muestra un código de seis cifras mientras espera.
+2. En A, abre **Hosts → Requests** o ejecuta `poimen mesh pending`. En otra terminal de B, consulta `poimen mesh id`. Compara **el id completo y el código** con B en persona o por una llamada independiente del canal de la invitación. Dos solicitudes pueden mostrar el mismo código o prefijo de id. Si algo difiere, cancela.
+3. En **Requests**, selecciona con `j/k`, revisa el id y los permisos y pulsa `Enter` o `a`. Confirma con `y` solo si todo coincide. `n` o `Esc` cancela sin decidir. Si la solicitud cambia o caduca, hay que volver a revisarla. `d` la rechaza y deja la invitación disponible hasta su uso o caducidad.
+4. En la CLI, copia el valor completo `ID@CÓDIGO` de la fila verificada y usa `poimen mesh approve ID@CÓDIGO` o `poimen mesh deny ID@CÓDIGO`. Aprobar consume la invitación e invalida las demás solicitudes hechas con ella.
+
+En ambos casos, comprueba en B con `poimen mesh members` que figuran `role member epoch 2`, los dos ids y el id esperado de A como autoridad. En A, verifica que el id admitido es el de B.
 
 **5. Ver que se hablan**
 ```bash
@@ -515,11 +516,13 @@ poimen mesh fleet             # en A o en B
 - Si no aparece: `poimen mesh doctor` revisa en orden el binario, la configuración, los relays, el daemon, la red y cada equipo, y dice qué comando ejecutar.
 
 **6. Dar permisos (en A)**
-Estar en la red solo deja **conectar**. Lo que B puede ver o escribir lo decides tú, por workspace:
+Cada equipo decide qué comparte. Las lecturas y los terminales se conceden por workspace. SSH y la cuota de ejecución se gestionan por equipo.
 ```bash
 poimen mesh grant <id-de-B> w1              # B puede leer recursos del workspace w1
 poimen mesh terminals <id-de-B> w1 observe  # B puede mirar los terminales de w1
 poimen mesh terminals <id-de-B> w1 write    # o mirar y escribir
+poimen mesh ssh <id-de-B> on                # opcional, permite el túnel al sshd de A
+poimen mesh quota <id-de-B> <MiB> <sesiones> # opcional, cuota de ejecución remota
 poimen mesh grants                          # qué puede cada equipo
 ```
 - Los cambios valen al instante, también con una conexión abierta: si quitas el permiso (`off`), el terminal de B se corta en menos de un segundo y dice por qué.
@@ -541,6 +544,10 @@ poimen mesh revoke <id-de-B>      # quita sus permisos; sigue en la red
 poimen mesh remove <id-de-B>      # solo A: baja definitiva (B necesita una clave nueva para volver)
 poimen mesh disable               # apaga el enlace en este equipo
 ```
+
+**Si B pierde su clave**, identifica su antiguo id en la lista de miembros de A. Retira las concesiones para ese id en cada equipo con `poimen mesh revoke <id-antiguo>` y quítalo también de las listas de acceso configuradas. En A ejecuta `poimen mesh remove <id-antiguo>`. La baja es permanente para ese id y se aplica en cada par cuando recibe la lista firmada. Para recuperar B usa una identidad nueva, verifica su id e invítala de nuevo.
+
+**Si A está apagada**, los miembros conservan la última lista firmada y pueden compartirla entre ellos. Las altas y bajas esperan a que vuelva A. Puedes retirar permisos locales de inmediato en cada equipo disponible. Si la clave de A se perdió definitivamente, crea una red nueva con otra autoridad y vuelve a verificar e invitar a los equipos. Consulta [recuperación de la autoridad](../protocol/membership.md#if-the-authority-disappears).
 
 **Si algo falla**
 
@@ -567,19 +574,9 @@ poimen mesh doctor                                     # qué falta, paso a paso
 
 ### Emparejar un equipo nuevo sin conocer su id (`poimen mesh pair`)
 
-```bash
-# En la autoridad
-poimen mesh pair            # imprime una línea poimen-invite-1:... que sirve una vez y 15 minutos
-# En el equipo nuevo, con esa línea (por un canal que controles)
-poimen mesh join poimen-invite-1:...     # muestra un código como 482-913 y espera la aprobación
-# En la autoridad, mientras tanto
-poimen mesh pending         # lista las peticiones con su código
-poimen mesh approve 482-913 # tras comprobar que es el mismo código que muestra el equipo nuevo
-poimen mesh deny 482-913    # o rechazarla; la línea sigue valiendo para la máquina correcta
-```
+Sigue el paso 4 de la guía de dos equipos. `mesh pending` muestra el id completo y el código en la misma línea. Usa el par `ID@CÓDIGO` para que la autoridad compruebe ambos datos en el momento de decidir. Por compatibilidad se acepta también solo el código o un prefijo de id inequívoco de al menos seis caracteres. Esas formas abreviadas comprueban únicamente el dato indicado.
 
-- La línea no es para una clave concreta: sirve a quien la tenga, por eso **nadie entra sin que una persona apruebe**. El código de seis cifras sale del secreto de la invitación, de la autoridad y de la clave del equipo que pide entrar: comparar el de la pantalla del equipo nuevo con el de `pending` por otro canal (en voz alta, por mensaje) demuestra que quien pide entrar es la máquina que tienes delante y no alguien que copió la línea; si no coincide, `deny`.
-- Se aprueba por el código o por el principio del id (al menos 6 caracteres, sin ambigüedad). Aprobar gasta la invitación: cualquier otra petición hecha con la misma línea se rechaza y avisa de que la usó otro equipo. Hasta 16 peticiones esperan a la vez; una sin atender caduca con la invitación.
+- Pueden esperar hasta 16 solicitudes. La edad mostrada mide el tiempo desde la petición. El plazo de 15 minutos comienza al emitir la invitación y no se renueva al pedir acceso.
 - Mientras hay una invitación abierta sin usar, la autoridad deja conectar a equipos que no están en la lista, solo para que pidan entrar (el resto de lo que hagan se rechaza como siempre). La puerta se cierra sola al gastar o caducar la invitación, y echa a los que seguían dentro después de decirles por qué.
 - `mesh invite <id>` sigue existiendo cuando ya conoces el id del otro equipo: entra sin aprobación porque la invitación es para esa clave.
 
@@ -596,7 +593,7 @@ poimen mesh create casa
 poimen mesh invite <id-del-otro-equipo>      # imprime una línea poimen-invite-1:...
 
 # En el otro equipo, con esa línea (entregada por un canal que controles tú)
-poimen mesh join poimen-invite-1:... [--wait 30]
+poimen mesh join - --wait 30                  # recibe la línea por una tubería privada
 
 poimen mesh members                           # red, rol, época y miembros
 poimen mesh remove <id>                       # solo la autoridad: baja definitiva
