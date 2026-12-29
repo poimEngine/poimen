@@ -341,21 +341,38 @@ pub(in crate::server) fn start(weak: Weak<Shared>) -> io::Result<()> {
             thread::sleep(Duration::from_secs(1));
         }
     })?;
-    thread::Builder::new().spawn(move || {
-        loop {
-            thread::sleep(Duration::from_secs(3));
-            let Some(shared) = weak.upgrade() else { break };
-            let pending = lock(&shared.store).pending_context().unwrap_or_default();
-            for s in pending {
-                let _ = collect(&shared, &s);
-            }
-            let leases = lock(&shared.store).live_leases().unwrap_or_default();
-            for s in leases {
-                if let Err("forbidden") = check_origin(&shared, &s, None) {
-                    let _ = revoke(&shared, &s.origin, &s);
+    if weak
+        .upgrade()
+        .is_none_or(|shared| shared.netd.get().is_none())
+    {
+        return Ok(());
+    }
+    // Separate bounded lanes for remote I/O. Neither a lost result reply
+    // nor an offline origin can occupy both slots for the same peer.
+    use storage::Poll;
+    for poll in [Poll::Result, Poll::Lease] {
+        for _ in 0..2 {
+            let weak = weak.clone();
+            thread::Builder::new().spawn(move || {
+                loop {
+                    thread::sleep(Duration::from_millis(500));
+                    let Some(shared) = weak.upgrade() else { break };
+                    let next = lock(&shared.store).next_context_poll(poll, now_epoch_ms());
+                    let Ok(Some(s)) = next else { continue };
+                    let ok = match poll {
+                        Poll::Result => collect(&shared, &s).is_ok(),
+                        Poll::Lease => match check_origin(&shared, &s, None) {
+                            Err("forbidden") => matches!(
+                                revoke(&shared, &s.origin, &s),
+                                DelegationReply::ContextDone
+                            ),
+                            other => other.is_ok(),
+                        },
+                    };
+                    let _ = lock(&shared.store).finish_context_poll(poll, &s, ok, now_epoch_ms());
                 }
-            }
+            })?;
         }
-    })?;
+    }
     Ok(())
 }

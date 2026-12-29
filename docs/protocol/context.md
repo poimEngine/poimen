@@ -40,3 +40,9 @@ the selection and replies. See the [operator example](../manual/hilos.md#delegar
    source receives no notice. Raw evidence never appears in context replies,
    resource events or the chat. The audit ring records identifiers, timestamps
    and decisions only.
+
+Lease checks and result polling run independently of local expiry. Each has
+two workers. A worker takes one due attempt at a time, ordered by deadline
+and attempt, with a single in-flight lookup per peer in each pool. A failed
+lookup delays that peer for 3 to 48 seconds. Restart drops outstanding socket
+reservations while retaining retry deadlines.

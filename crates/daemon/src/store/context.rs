@@ -56,6 +56,18 @@ CREATE TABLE IF NOT EXISTS context_refs (
  attempt TEXT REFERENCES context_leases(attempt) ON DELETE CASCADE,
  digest TEXT NOT NULL, PRIMARY KEY(attempt,digest)
 ) STRICT;
+CREATE TABLE IF NOT EXISTS context_polls (
+ kind TEXT NOT NULL, attempt TEXT NOT NULL, peer TEXT NOT NULL,
+ due INTEGER NOT NULL, failures INTEGER NOT NULL, blocked_until INTEGER NOT NULL,
+ PRIMARY KEY(kind,attempt)
+) STRICT;
+CREATE INDEX IF NOT EXISTS context_poll_peer ON context_polls(kind,peer,blocked_until);
+-- The exclusive writer has restarted. Drop only in-flight reservations.
+UPDATE context_polls SET blocked_until=0 WHERE blocked_until>due;
+CREATE TRIGGER IF NOT EXISTS drop_lease_poll AFTER DELETE ON context_leases
+BEGIN DELETE FROM context_polls WHERE kind='lease' AND attempt=OLD.attempt; END;
+CREATE TRIGGER IF NOT EXISTS drop_result_poll AFTER DELETE ON context_grants
+BEGIN DELETE FROM context_polls WHERE kind='result' AND attempt=OLD.attempt; END;
 CREATE TABLE IF NOT EXISTS context_blobs (
  digest TEXT PRIMARY KEY, bytes BLOB NOT NULL
 ) STRICT;
@@ -493,18 +505,8 @@ impl Store {
 }
 
 mod cache;
-
-impl Store {
-    // A durable queue derived from the assignment and receipt. Replaying the
-    // acknowledgement and projecting the chat entry are independent.
-    pub(crate) fn pending_context(&self) -> Outcome<Vec<Scope>> {
-        self.conn.prepare("SELECT g.scope FROM context_grants g JOIN assignment_claims a ON g.assignment=a.uid
-            LEFT JOIN result_receipts r ON r.attempt_uid=g.attempt AND r.fence=a.fence
-            WHERE a.phase='committed' OR (r.result_uid IS NOT NULL AND
-            (r.ack_confirmed=0 OR (g.result IS NULL AND g.state!='revoked')))").db()?
-            .query_map([],|r|r.get::<_,String>(0)).db()?.map(|s|serde_json::from_str(&s.db()?).db()).collect()
-    }
-}
+mod poll;
+pub(crate) use poll::Poll;
 
 #[cfg(test)]
 mod tests;

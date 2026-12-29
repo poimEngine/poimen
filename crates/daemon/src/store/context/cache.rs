@@ -262,14 +262,4 @@ impl Store {
         }
         Ok(())
     }
-
-    pub(crate) fn live_leases(&self) -> Outcome<Vec<Scope>> {
-        self.conn
-            .prepare("SELECT scope FROM context_leases WHERE revoked=0")
-            .db()?
-            .query_map([], |r| r.get::<_, String>(0))
-            .db()?
-            .map(|s| serde_json::from_str(&s.db()?).db())
-            .collect()
-    }
 }
