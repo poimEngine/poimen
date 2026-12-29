@@ -66,9 +66,9 @@ efectivos dependen del proceso y de los controles del proveedor.
 | --- | --- |
 | `simulator` | Carga la guía y presenta la tarea, los compañeros y las skills. |
 | `claude` | Usa la opción `--append-system-prompt-file` de la CLI `claude`. La guía incluye el protocolo integrado cuando está activo. La tarea queda en el archivo privado que se pide leer al iniciar. El proveedor puede consumir cuota. |
-| `generic` | Conserva los archivos para consulta y el pegado de tareas de las otras CLI. Un comando explícito o una shell de reserva recibe los archivos sin pegado automático. |
+| `generic` | Usado por `codex`, `gemini` y otras CLI. Su primer mensaje, pegado en el terminal, da la ruta de `INSTRUCTIONS.md` y `TASK.json` (rol, límites de permisos y skills) y después la tarea; sin tarea, le pide esperar instrucciones. `TASK.json` lleva el objetivo. Un comando explícito o una shell de reserva recibe los archivos sin pegado automático. |
 
-`--no-prompt-paste` omite el objetivo. La presencia de una guía en disco
+`--no-prompt-paste` no pega nada en el terminal. La presencia de una guía en disco
 no acredita que el modelo la haya leído. Comprueba el resultado en el panel.
 
 [Coordinar agentes](coordinacion.md) · [Contrato de los adaptadores](../providers/contract.md) · [Volver al manual](README.md)

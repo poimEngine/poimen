@@ -333,3 +333,55 @@ fn destination_requires_matching_permit_and_confirmed_stop() {
         );
     }
 }
+
+#[test]
+fn legacy_peer_rejects_context_before_commit_without_plain_retry() {
+    use poimen_protocol::v2::context::Scope as Grant;
+    let store = test_store();
+    let authority = MachineId::parse(A).unwrap();
+    let grant = Grant {
+        version: 1,
+        assignment: Uuid::now_v7(),
+        attempt: Uuid::now_v7(),
+        origin: A.into(),
+        machine: B.into(),
+        workspace: "w1".into(),
+        thread: Uuid::now_v7(),
+        turn: Uuid::now_v7(),
+        revision: 4,
+        provider: "claude".into(),
+        role: "tester".into(),
+        expires_ms: now_epoch_ms() + 10000,
+        manifest_sha256: "c".repeat(64),
+    };
+    let mut frames = 0;
+    let mut reply = vec![];
+    write_frame(
+        &mut reply,
+        &DelegationReply::Refused {
+            code: "malformed".into(),
+            message: "invalid delegation frame".into(),
+        },
+    )
+    .unwrap();
+    let wire = Wire {
+        input: io::Cursor::new(reply),
+        output: vec![],
+        on_frame: |mut data: &[u8]| {
+            frames += 1;
+            let frame = read_frame::<_, Value>(&mut data).unwrap();
+            assert_eq!(frame["type"], "context_launch");
+            assert!(frame.get("task").is_none());
+        },
+    };
+    let request = DelegationRequest::ContextLaunch {
+        scope: Box::new(grant),
+        fence: 1,
+        request_id: Uuid::now_v7(),
+        name: "test".into(),
+        permission_ceiling: "deny".into(),
+    };
+    let error = launch_remote(&store, &authority, B, 2, &request, Ok(wire)).unwrap_err();
+    assert!(error.message.starts_with("malformed:"));
+    assert_eq!(frames, 1);
+}

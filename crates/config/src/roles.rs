@@ -247,6 +247,47 @@ pub fn builtin_vendors() -> BTreeMap<String, VendorSpec> {
     ] {
         map.insert(v.name.clone(), v);
     }
+    // The ACP adapters that `:chat` and `poimen thread` talk to, with the modes
+    // that `tests/fixtures/real-agents/certify.py` checks.
+    for (name, command, default, modes) in [
+        (
+            "claude-acp",
+            "claude-agent-acp",
+            "default",
+            &[
+                (PermissionCeiling::Deny, "plan"),
+                (PermissionCeiling::Ask, "default"),
+                (PermissionCeiling::Edit, "acceptEdits"),
+                (PermissionCeiling::Full, "bypassPermissions"),
+            ][..],
+        ),
+        (
+            "codex-acp",
+            "codex-acp",
+            "read-only",
+            &[
+                (PermissionCeiling::Ask, "read-only"),
+                (PermissionCeiling::Edit, "workspace-write"),
+                (PermissionCeiling::Full, "agent-full-access"),
+            ][..],
+        ),
+    ] {
+        map.insert(
+            name.into(),
+            VendorSpec {
+                name: name.into(),
+                command: command.into(),
+                args: Vec::new(),
+                default_model: None,
+                model_flag: None,
+                skills_mode: VendorSkillsMode::Instructions,
+                acp_mode: Some(default.into()),
+                acp_modes: modes.iter().map(|(l, m)| (*l, m.to_string())).collect(),
+                disabled: false,
+                builtin: true,
+            },
+        );
+    }
     map
 }
 

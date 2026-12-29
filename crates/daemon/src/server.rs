@@ -1,10 +1,12 @@
 //! Local session v1 and resource v2 server for the per-user daemon.
 
 mod capacity;
+mod capacity_tasks;
 #[path = "mcp/mod.rs"]
 mod mcp;
 use crate::store::coordination::Scope;
 use poimen_protocol::coordination::{COORDINATION, EVIDENCE};
+mod clients;
 mod control;
 mod conversation;
 mod delegation;
@@ -21,7 +23,7 @@ mod withdrawals;
 mod worktrees;
 use crate::access::{from_role_info, to_grant_info, to_holder_role};
 use crate::holder_client::{
-    grant_holder_access, query_status, revoke_holder_access, spawn_holder, to_domain_exit,
+    grant_holder_access, probe_with_timeout, revoke_holder_access, spawn_holder, to_domain_exit,
 };
 use crate::reconcile::reconcile_sessions;
 use crate::store::attempts::Process;
@@ -76,6 +78,10 @@ pub(crate) struct SessionEntry {
     pub(crate) holder: Option<Process>,
     pub(crate) attempt: Option<Uuid>,
     pub(crate) topology: Option<SessionTopology>,
+    /// When a client last looked at it. Kept in memory: after a restart it is unseen again.
+    pub(crate) seen_at_ms: Option<u64>,
+    /// How the holder finished reading the terminal after the exit, as last reported.
+    pub(crate) drain: Option<poimen_protocol::holder::DrainInfo>,
 }
 
 impl SessionEntry {
@@ -86,6 +92,8 @@ impl SessionEntry {
             state: StateInfo::from(self.session.state()),
             attached_clients: self.session.attached().count() as u32,
             topology: self.topology.clone(),
+            seen_at_ms: self.seen_at_ms,
+            drain: self.drain,
         }
     }
 }
@@ -99,6 +107,8 @@ struct Registry {
 // Lock order when both are needed: registry, then store. Never keep a
 // store guard across a registry lookup (including temporaries in a match).
 struct Shared {
+    capacity_wake: std::sync::mpsc::SyncSender<()>,
+    capacity_refresh: Mutex<BTreeMap<String, std::time::Instant>>,
     key: Arc<poimen_local::ListenerKey>,
     cfg: Config,
     registry: Arc<Mutex<Registry>>,
@@ -124,8 +134,15 @@ struct Shared {
     threads_quota: u64,
     /// The agents that serve a conversation now, by its UID.
     conversations: Mutex<conversation::Live>,
+    /// Worktree roots reserved against new turns during a restore.
+    restoring: Mutex<BTreeSet<std::path::PathBuf>>,
+    /// Checkpoints being read; cleaning skips them (P64).
+    checkpoints_in_use: Mutex<std::collections::BTreeSet<String>>,
     /// The network helper, when the link is on: peer-access changes and `mesh` requests reach it.
+    client_host: Mutex<Option<clients::Link>>,
     netd: std::sync::OnceLock<Arc<crate::netd_client::Netd>>,
+    /// One host for every remote terminal, so peers and clients share one writer (#166).
+    terminals: std::sync::OnceLock<Arc<crate::terminal_host::Host<DaemonTerminals>>>,
 }
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -219,12 +236,17 @@ fn serve_inner(
         plugins.pids.clone(),
     )?;
     let (patterns, wake) = std::sync::mpsc::sync_channel(1);
+    let (capacity_wake, capacity_events) = std::sync::mpsc::sync_channel(1);
     let shared = Arc::new(Shared {
+        capacity_wake,
+        capacity_refresh: Mutex::default(),
         patterns,
         plugins,
         key: Arc::clone(&owned.key),
         threads_quota: control::threads_quota(cfg.owner_uid),
         conversations: Mutex::default(),
+        restoring: Mutex::default(),
+        checkpoints_in_use: Mutex::default(),
         cfg,
         identity_ready: Condvar::new(),
         result_ready: Condvar::new(),
@@ -243,15 +265,21 @@ fn serve_inner(
         stops: Mutex::default(),
         creates: Mutex::default(),
         governor,
+        client_host: Mutex::default(),
         netd: std::sync::OnceLock::new(),
+        terminals: std::sync::OnceLock::new(),
     });
 
     recovery::start(Arc::downgrade(&shared))?;
     patterns::start(Arc::downgrade(&shared), wake)?;
     plugins::start(Arc::downgrade(&shared))?;
     conversation::recover(&shared)?;
+    conversation::start_continuations(Arc::downgrade(&shared))?;
     // The network helper, stopped when this function returns however it returns.
     let _net = net.and_then(|mut settings| start_net(&shared, &mut settings));
+    delegation::context::start(Arc::downgrade(&shared))?;
+    let _clients = clients::start(&shared);
+    capacity_tasks::start(Arc::downgrade(&shared), capacity_events)?;
     let mut next_reap = std::time::Instant::now();
     while !shutdown.load(Ordering::SeqCst) {
         // Keep ownership of our child handles. Never wait for external holders
@@ -466,6 +494,7 @@ fn handle_client(shared: Arc<Shared>, mut conn: UnixStream, client_id: ClientId)
                     &extra_env,
                     Some(&agent),
                     scope.is_none(),
+                    None,
                 )
             }
             RequestBody::Create {
@@ -488,6 +517,7 @@ fn handle_client(shared: Arc<Shared>, mut conn: UnixStream, client_id: ClientId)
                 &extra_env,
                 None,
                 scope.is_none(),
+                None,
             ),
             RequestBody::List => handle_list(&shared, None, scope),
             RequestBody::ListAfter { cursor } => handle_list(&shared, Some(cursor), scope),
@@ -496,10 +526,14 @@ fn handle_client(shared: Arc<Shared>, mut conn: UnixStream, client_id: ClientId)
                 budget_mib,
             } => policy_probe(shared.governor.as_ref(), estimate_mib, budget_mib),
             RequestBody::Resources => shared.resources(),
+            RequestBody::CapacityTask { workspace, action } => {
+                capacity_tasks::handle(&shared, workspace, *action)
+            }
             RequestBody::ResolvePane { pane } => handle_resolve_pane(&shared, pane),
             RequestBody::Inspect { session } => handle_inspect(&shared, session),
             RequestBody::Attach { session } => handle_attach(&shared, session, client_id),
             RequestBody::Detach { session } => handle_detach(&shared, session, client_id),
+            RequestBody::MarkSeen { session } => handle_seen(&shared, session),
             RequestBody::Stop { session } => handle_stop(&shared, session),
             RequestBody::PeerGrant {
                 peer,
@@ -670,6 +704,7 @@ fn handle_create(
     extra_env: &BTreeMap<String, String>,
     scope: Option<&Scope>,
     trusted_role: bool,
+    requested_bytes: Option<u64>,
 ) -> ResponseBody {
     if let Some(scope) = scope
         && (poimen_config::validate_slug(&scope.policy.name).is_err()
@@ -780,10 +815,14 @@ fn handle_create(
         }
     }
 
-    let reservation = shared.roles.request(
+    let mut reservation = shared.roles.request(
         extra_env.get("POIMEN_ROLE").map(String::as_str),
         trusted_role,
     );
+    if let Some(bytes) = requested_bytes {
+        reservation.role = ResourceRole::Worker;
+        reservation.estimated_bytes = bytes;
+    }
     let launch = match capacity::reserve(
         shared,
         capacity::Caller::Client(requester),
@@ -900,7 +939,11 @@ fn start_reserved(
 }
 
 fn refresh_entry(registry: &Mutex<Registry>, id: SessionId) {
-    let (dir, holder, child_pid) = {
+    refresh_entry_with_timeout(registry, id, Duration::from_secs(5));
+}
+
+fn refresh_entry_with_timeout(registry: &Mutex<Registry>, id: SessionId, timeout: Duration) {
+    let (dir, holder, child_pid, attempt) = {
         let reg = lock(registry);
         let Some(entry) = reg.sessions.get(&id) else {
             return;
@@ -911,28 +954,33 @@ fn refresh_entry(registry: &Mutex<Registry>, id: SessionId) {
         let (Some(holder), Some(child)) = (entry.holder.clone(), entry.child_pid) else {
             return;
         };
-        (entry.dir.clone(), holder, child)
+        (entry.dir.clone(), holder, child, entry.attempt)
     };
     let event = if holder.gone() {
         crate::cleanup::may_retire(&dir, id, holder.pid, Some(child_pid))
-            .then_some(Event::HolderLost)
+            .then_some((Event::HolderLost, None))
     } else {
-        match query_status(&dir, id) {
-            Ok(st) if st.child_pid == child_pid => st
-                .exit
-                .filter(|_| !crate::cleanup::pending(&dir, id, holder.pid, child_pid))
-                .map(|e| Event::ProcessExited(to_domain_exit(e))),
+        match probe_with_timeout(&dir, id, timeout) {
+            Ok((meta, st))
+                if st.child_pid == child_pid && holder.verify(meta.holder_pid).is_ok() =>
+            {
+                st.exit
+                    .filter(|_| !crate::cleanup::pending(&dir, id, holder.pid, child_pid))
+                    .map(|e| (Event::ProcessExited(to_domain_exit(e)), st.drain))
+            }
             _ => None,
         }
     };
-    if let Some(event) = event {
+    if let Some((event, drain)) = event {
         let mut reg = lock(registry);
         if let Some(entry) = reg.sessions.get_mut(&id)
-            && entry.holder.as_ref().is_some_and(|p| p.pid == holder.pid)
+            && entry.attempt == attempt
+            && entry.holder.as_ref() == Some(&holder)
             && entry.child_pid == Some(child_pid)
             && !entry.session.state().is_final()
         {
             let _ = entry.session.apply(event);
+            entry.drain = drain;
         }
     }
 }
@@ -1187,6 +1235,20 @@ fn handle_detach(shared: &Shared, id: SessionId, client_id: ClientId) -> Respons
     ResponseBody::Detached
 }
 
+fn handle_seen(shared: &Shared, id: SessionId) -> ResponseBody {
+    let mut reg = lock(&shared.registry);
+    let Some(entry) = reg.sessions.get_mut(&id) else {
+        return err(ErrorCode::UnknownSession, format!("unknown session {id}"));
+    };
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_millis() as u64);
+    // The clock can go back; a later look must still count as later.
+    let at_ms = now.max(entry.seen_at_ms.map_or(0, |s| s + 1));
+    entry.seen_at_ms = Some(at_ms);
+    ResponseBody::Seen { at_ms }
+}
+
 fn handle_stop(shared: &Shared, id: SessionId) -> ResponseBody {
     refresh_entry(&shared.registry, id);
     let (dir, info, holder, child) = {
@@ -1438,6 +1500,21 @@ struct DaemonTerminals {
     shared: Weak<Shared>,
 }
 
+/// How an external client is named to the terminal host, apart from any peer and from the
+/// local `client:N` attachments.
+const CLIENT: &str = "external:";
+
+fn terminal_host(shared: &Arc<Shared>) -> Arc<crate::terminal_host::Host<DaemonTerminals>> {
+    shared
+        .terminals
+        .get_or_init(|| {
+            crate::terminal_host::Host::new(Arc::new(DaemonTerminals {
+                shared: Arc::downgrade(shared),
+            }))
+        })
+        .clone()
+}
+
 impl crate::terminal_host::Env for DaemonTerminals {
     fn access(
         &self,
@@ -1448,6 +1525,9 @@ impl crate::terminal_host::Env for DaemonTerminals {
             .shared
             .upgrade()
             .ok_or_else(|| io::Error::other("stopping"))?;
+        if let Some(endpoint) = peer.strip_prefix(CLIENT) {
+            return Ok(clients::terminal_access(&shared, endpoint, workspace));
+        }
         lock(&shared.store).peer_terminal_access(peer, workspace)
     }
 
@@ -1456,7 +1536,15 @@ impl crate::terminal_host::Env for DaemonTerminals {
             .shared
             .upgrade()
             .ok_or_else(|| io::Error::other("stopping"))?;
-        lock(&shared.store).peer_epoch()
+        let store = lock(&shared.store);
+        // Clients count too, and a lease that runs out moves nothing: look again every slot.
+        let slot = clients::now() / clients::RECHECK_MS;
+        Ok(store
+            .peer_epoch()?
+            .wrapping_mul(1_000_003)
+            .wrapping_add(store.client_epoch().map_err(io::Error::other)?)
+            .wrapping_mul(1_000_003)
+            .wrapping_add(slot))
     }
 
     fn running(&self) -> Vec<crate::terminal_host::Whereabouts> {
@@ -1499,12 +1587,12 @@ impl crate::terminal_host::Env for DaemonTerminals {
             .shared
             .upgrade()
             .ok_or_else(|| io::Error::other("stopping"))?;
-        match handle_grant_access(
-            &shared,
-            session,
-            &format!("peer:{peer}"),
-            AccessRoleInfo::Writer,
-        ) {
+        // A client's principal already says what it is.
+        let actor = match peer.starts_with(CLIENT) {
+            true => peer.to_owned(),
+            false => format!("peer:{peer}"),
+        };
+        match handle_grant_access(&shared, session, &actor, AccessRoleInfo::Writer) {
             ResponseBody::AccessGranted { grant } => Ok(grant.grant_id),
             ResponseBody::Error { message, .. } => Err(io::Error::other(message)),
             other => Err(io::Error::other(format!("unexpected: {other:?}"))),
@@ -1588,9 +1676,7 @@ fn open_terminal_door(
         return None;
     }
     let stop = Arc::new(AtomicBool::new(false));
-    let host = crate::terminal_host::Host::new(Arc::new(DaemonTerminals {
-        shared: Arc::downgrade(shared),
-    }));
+    let host = terminal_host(shared);
     let ssh = crate::ssh_host::Host::new(Arc::new(DaemonSsh {
         shared: Arc::downgrade(shared),
         port: ssh_port,
@@ -2249,6 +2335,7 @@ fn allowed_for_pane(
             workspace.is_none_or(|w| w == pane.workspace())
                 && tab.is_none_or(|t| t.workspace() == pane.workspace())
         }
+        RequestBody::CapacityTask { workspace, action } => *workspace==pane.workspace() && matches!(**action, poimen_protocol::capacity::TaskAction::Show{..}),
         RequestBody::CreateTab { workspace } => *workspace == pane.workspace(),
         RequestBody::ResolvePane { pane: target } => target.workspace() == pane.workspace(),
         RequestBody::ListAgents { workspace } => workspace.is_none_or(|ws| ws == pane.workspace()),
@@ -2333,7 +2420,9 @@ fn allowed_for_pane(
         | RequestBody::IssueMutate { .. }
         | RequestBody::SetLabel { .. }
         | RequestBody::CloseEmpty { .. }
-        | RequestBody::CreateWorkspace => false,
+        | RequestBody::CreateWorkspace
+        // Only the person at a client looks at a terminal; an agent cannot clear it for them.
+        | RequestBody::MarkSeen { .. } => false,
         // Handshake and authenticated coordination have separate checks.
         RequestBody::Hello { .. } | RequestBody::Coordinate { .. } => false,
         RequestBody::RegisterAgent {
