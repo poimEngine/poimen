@@ -15,7 +15,10 @@ pub fn addresses() -> Vec<(String, IpAddr)> {
         // SAFETY: `cur` is a node of the list returned above and is not freed yet.
         let entry = unsafe { &*cur };
         cur = entry.ifa_next;
-        if entry.ifa_addr.is_null() || entry.ifa_flags & libc::IFF_UP as libc::c_uint == 0 {
+        if entry.ifa_addr.is_null()
+            || entry.ifa_name.is_null()
+            || entry.ifa_flags & libc::IFF_UP as libc::c_uint == 0
+        {
             continue;
         }
         // SAFETY: ifa_addr points at a sockaddr whose family says which struct it is.

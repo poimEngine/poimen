@@ -179,17 +179,31 @@ pub fn diagnose(i: &Inputs<'_>) -> Vec<Check> {
     out
 }
 
-/// Where the link listens: `mesh.bind` must be an address of this machine, and a private one keeps
-/// the port off the public network. Reachability is never trust: machines still need approval.
-fn listen_check(bind: Option<&str>, interfaces: &[(String, IpAddr)]) -> Check {
-    // Container and VM bridges are private but local to this machine: no other machine is there.
-    let local_bridge = |name: &str| {
-        [
-            "docker", "br-", "veth", "virbr", "cni", "podman", "lxc", "vmnet",
+/// Container and VM bridges are private but local to this machine: no other machine is there.
+// ponytail: name heuristic; read /sys/class/net/<name>/bridge or the driver if it misleads.
+fn local_bridge(name: &str) -> bool {
+    let docker = name
+        .strip_prefix("br-")
+        .is_some_and(|id| id.len() == 12 && id.bytes().all(|b| b.is_ascii_hexdigit()));
+    docker
+        || [
+            "docker", "veth", "virbr", "cni", "podman", "lxc", "lxdbr", "incusbr", "vmnet",
+            "vboxnet", "cali", "flannel", "kube-", "bridge",
         ]
         .iter()
         .any(|p| name.starts_with(p))
-    };
+}
+
+fn link_local(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => v4.is_link_local(),
+        IpAddr::V6(v6) => (v6.segments()[0] & 0xffc0) == 0xfe80,
+    }
+}
+
+/// Where the link listens: `mesh.bind` must be an address of this machine, and a private one keeps
+/// the port off the public network. Reachability is never trust: machines still need approval.
+fn listen_check(bind: Option<&str>, interfaces: &[(String, IpAddr)]) -> Check {
     let usable: Vec<&(String, IpAddr)> = interfaces
         .iter()
         .filter(|(name, ip)| interfaces::is_private(*ip) && !local_bridge(name))
@@ -199,6 +213,7 @@ fn listen_check(bind: Option<&str>, interfaces: &[(String, IpAddr)]) -> Check {
         .map(|(name, ip)| format!("{name} {ip}"))
         .collect();
     let mut names: Vec<&str> = usable.iter().map(|(name, _)| name.as_str()).collect();
+    names.sort_unstable();
     names.dedup();
     let choose = (!private.is_empty()).then(|| {
         format!(
@@ -227,17 +242,38 @@ fn listen_check(bind: Option<&str>, interfaces: &[(String, IpAddr)]) -> Check {
             choose.as_deref(),
         );
     };
+    let or_choose = |first: &str| match &choose {
+        Some(c) => format!("{first}; or {c}"),
+        None => first.to_owned(),
+    };
     match interfaces.iter().find(|(_, a)| *a == ip) {
         None => Check::new(
             Level::Fail,
             format!(
                 "mesh.bind {ip} is not an address of this machine: the link cannot listen there"
             ),
-            Some(
-                choose
-                    .as_deref()
-                    .unwrap_or("bring the interface up, or remove bind from [mesh]"),
+            Some(&or_choose(
+                "bring that interface up (for example wg-quick up wg0) and restart the daemon",
+            )),
+        ),
+        Some(_) if ip.is_loopback() => Check::new(
+            Level::Fail,
+            format!("mesh.bind {ip} is loopback: no other machine can reach it"),
+            Some(&or_choose("remove bind from [mesh]")),
+        ),
+        Some((name, _)) if link_local(ip) => Check::new(
+            Level::Fail,
+            format!(
+                "mesh.bind {ip} on {name} is link-local, which needs a scope and is not supported"
             ),
+            Some(&or_choose("remove bind from [mesh]")),
+        ),
+        Some((name, _)) if local_bridge(name) => Check::new(
+            Level::Warn,
+            format!(
+                "mesh.bind {ip} is on {name}, a bridge local to this machine: other machines cannot reach it"
+            ),
+            choose.as_deref(),
         ),
         Some((name, _)) if interfaces::is_private(ip) => Check::new(
             Level::Ok,
@@ -492,6 +528,32 @@ mod tests {
         let gone = listen_check(Some("10.9.0.1"), &lan);
         assert_eq!(gone.level, Level::Fail);
         assert_eq!(listen_check(Some("wg0"), &lan).level, Level::Fail);
+        // The absent case leads with bringing the interface up, not with moving off the VPN.
+        assert!(
+            gone.fix
+                .as_deref()
+                .is_some_and(|f| f.starts_with("bring that interface up"))
+        );
+        // Loopback, link-local and a container bridge are not networks to other machines.
+        let more = [
+            nic("lo", "127.0.0.1"),
+            nic("wlo1", "fe80::1"),
+            nic("docker0", "172.17.0.1"),
+            nic("br-lan", "192.168.8.1"),
+        ];
+        assert_eq!(listen_check(Some("127.0.0.1"), &more).level, Level::Fail);
+        assert_eq!(listen_check(Some("fe80::1"), &more).level, Level::Fail);
+        assert_eq!(listen_check(Some("172.17.0.1"), &more).level, Level::Warn);
+        // A real LAN bridge named br-lan is not mistaken for a Docker one.
+        assert_eq!(listen_check(Some("192.168.8.1"), &more).level, Level::Ok);
+        assert!(local_bridge("br-21c27f41f7f5") && !local_bridge("br-lan"));
+        // An interface with IPv4 and IPv6 is named once, wherever its entries fall.
+        let both = [
+            nic("wg0", "10.8.0.1"),
+            nic("wlo1", "192.168.1.5"),
+            nic("wg0", "fd00::1"),
+        ];
+        assert!(listen_check(None, &both).what.ends_with("found: wg0, wlo1"));
         // A Tailscale address counts as private.
         assert_eq!(
             listen_check(Some("100.101.1.2"), &[nic("tailscale0", "100.101.1.2")]).level,
