@@ -177,12 +177,25 @@ print('fixture-private-result')
     };
     let approve =
         |confirmation: &str| a.run(&["thread", "context", "approve", &chat, attempt, confirmation]);
-    assert!(!approve(&"0".repeat(64)).status.success());
+    // Only report the structured code. Never print the confirmation or protected payload.
+    let error_code = |output: &Output| {
+        serde_json::from_slice::<Value>(&output.stderr).unwrap_or_default()["error"]["code"].clone()
+    };
+    let rejected = approve(&"0".repeat(64));
+    assert!(!rejected.status.success());
+    assert_eq!(error_code(&rejected), "conflict");
     assert_eq!(status(&a)["context"]["transferred_bytes"], 0);
     assert!(!b.dir.join("run/context").join(attempt).exists());
     assert_eq!(b.starts(), 0);
     fs::write(a.dir.join("work/input"), "advanced").unwrap();
-    assert!(approve(plan["confirm"].as_str().unwrap()).status.success());
+    let confirmation = plan["confirm"].as_str().unwrap();
+    let approved = approve(confirmation);
+    assert!(
+        approved.status.success(),
+        "context approval failed ({}), code {}",
+        approved.status,
+        error_code(&approved)
+    );
     until(|| b.dir.join("verified").exists());
     assert_eq!(status(&a)["context"]["transferred_bytes"], 19);
     assert!(
@@ -192,7 +205,9 @@ print('fixture-private-result')
     );
 
     assert_eq!(status(&a)["context"]["transferred_bytes"], 19);
-    assert!(!approve(plan["confirm"].as_str().unwrap()).status.success());
+    let replay = approve(confirmation);
+    assert!(!replay.status.success());
+    assert_eq!(error_code(&replay), "conflict");
 
     // A separate plain job can wait and retry. Never reassign the pinned context.
     let id = Uuid::now_v7().to_string();
