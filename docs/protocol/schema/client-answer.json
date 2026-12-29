@@ -1,0 +1,3432 @@
+{
+  "$defs": {
+    "ArtifactChunk": {
+      "additionalProperties": false,
+      "properties": {
+        "artifact_uid": {
+          "format": "uuid",
+          "type": "string"
+        },
+        "data": {
+          "description": "Standard base64-encoded binary slice (at most [`ARTIFACT_CHUNK_BYTES`] decoded bytes).",
+          "type": "string"
+        },
+        "eof": {
+          "type": "boolean"
+        },
+        "next_offset": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "offset": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "path": {
+          "type": "string"
+        },
+        "total_size": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "artifact_uid",
+        "path",
+        "offset",
+        "total_size",
+        "data",
+        "eof"
+      ],
+      "type": "object"
+    },
+    "ArtifactEntry": {
+      "additionalProperties": false,
+      "properties": {
+        "path": {
+          "description": "Relative UTF-8 path inside the attempt root (never absolute, no `..`, no symlinks).",
+          "type": "string"
+        },
+        "sha256": {
+          "description": "Lowercase hex SHA-256 of the file's bytes.",
+          "type": "string"
+        },
+        "size": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "path",
+        "size",
+        "sha256"
+      ],
+      "type": "object"
+    },
+    "ArtifactKind": {
+      "enum": [
+        "input",
+        "output"
+      ],
+      "type": "string"
+    },
+    "ArtifactManifest": {
+      "additionalProperties": false,
+      "properties": {
+        "artifact_uid": {
+          "format": "uuid",
+          "type": "string"
+        },
+        "attempt_uid": {
+          "format": "uuid",
+          "type": "string"
+        },
+        "entries": {
+          "items": {
+            "$ref": "#/$defs/ArtifactEntry"
+          },
+          "type": "array"
+        },
+        "expires_at": {
+          "description": "Expiration timestamp in UTC milliseconds.",
+          "format": "int64",
+          "type": "integer"
+        },
+        "input_revision": {
+          "type": "string"
+        },
+        "kind": {
+          "$ref": "#/$defs/ArtifactKind"
+        },
+        "producer": {
+          "type": "string"
+        },
+        "run_uid": {
+          "format": "uuid",
+          "type": "string"
+        },
+        "sha256": {
+          "description": "Lowercase hex SHA-256 over the canonical sorted entry list (`path`, `size`, `sha256`).",
+          "type": "string"
+        },
+        "size": {
+          "description": "Sum of `entries[i].size`.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "target": {
+          "description": "Destination machine authorized to pull these entries.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "artifact_uid",
+        "producer",
+        "run_uid",
+        "attempt_uid",
+        "input_revision",
+        "size",
+        "sha256",
+        "kind",
+        "target",
+        "expires_at",
+        "entries"
+      ],
+      "type": "object"
+    },
+    "Ask": {
+      "description": "What the agent wants to know before it goes on.",
+      "oneOf": [
+        {
+          "description": "Whether it may use a tool.",
+          "properties": {
+            "detail": {
+              "description": "The command, the changes or the arguments of the tool.",
+              "type": "string"
+            },
+            "kind": {
+              "const": "permission",
+              "type": "string"
+            },
+            "omitted": {
+              "description": "Bytes of the detail that were not kept. A mark is in their place.",
+              "format": "uint64",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "options": {
+              "items": {
+                "$ref": "#/$defs/Choice"
+              },
+              "type": "array"
+            },
+            "title": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "title",
+            "detail",
+            "omitted",
+            "options"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "A form to fill in.",
+          "properties": {
+            "kind": {
+              "const": "question",
+              "type": "string"
+            },
+            "message": {
+              "type": "string"
+            },
+            "schema": {
+              "description": "The `requestedSchema` of the agent, as in ACP and MCP: an object with\ntext, numbers, yes or no, and one or several of a list."
+            }
+          },
+          "required": [
+            "kind",
+            "message",
+            "schema"
+          ],
+          "type": "object"
+        }
+      ]
+    },
+    "Change": {
+      "oneOf": [
+        {
+          "properties": {
+            "op": {
+              "const": "added",
+              "type": "string"
+            },
+            "resource": {
+              "$ref": "#/$defs/Resource"
+            }
+          },
+          "required": [
+            "op",
+            "resource"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "op": {
+              "const": "modified",
+              "type": "string"
+            },
+            "resource": {
+              "$ref": "#/$defs/Resource"
+            }
+          },
+          "required": [
+            "op",
+            "resource"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "op": {
+              "const": "deleted",
+              "type": "string"
+            },
+            "resource_version": {
+              "format": "uint64",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "uid": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "op",
+            "uid",
+            "resource_version"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "op": {
+              "const": "bookmark",
+              "type": "string"
+            }
+          },
+          "required": [
+            "op"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "op": {
+              "const": "heartbeat",
+              "type": "string"
+            }
+          },
+          "required": [
+            "op"
+          ],
+          "type": "object"
+        }
+      ]
+    },
+    "Choice": {
+      "description": "An option in the words of the agent.",
+      "properties": {
+        "id": {
+          "type": "string"
+        },
+        "kind": {
+          "$ref": "#/$defs/ChoiceKind"
+        },
+        "name": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "id",
+        "name",
+        "kind"
+      ],
+      "type": "object"
+    },
+    "ChoiceKind": {
+      "description": "What the agent means with an option. It never says what the option covers.",
+      "oneOf": [
+        {
+          "enum": [
+            "allow_once",
+            "reject_once",
+            "reject_always"
+          ],
+          "type": "string"
+        },
+        {
+          "const": "allow_always",
+          "description": "The agent remembers it, maybe after this conversation.",
+          "type": "string"
+        }
+      ]
+    },
+    "Condition": {
+      "properties": {
+        "last_transition_at": {
+          "format": "int64",
+          "type": "integer"
+        },
+        "reason": {
+          "type": "string"
+        },
+        "type": {
+          "type": "string"
+        },
+        "value": {
+          "$ref": "#/$defs/ConditionValue"
+        }
+      },
+      "required": [
+        "type",
+        "value",
+        "reason",
+        "last_transition_at"
+      ],
+      "type": "object"
+    },
+    "ConditionValue": {
+      "enum": [
+        "true",
+        "false",
+        "unknown"
+      ],
+      "type": "string"
+    },
+    "Ending": {
+      "enum": [
+        "done",
+        "failed",
+        "cancelled"
+      ],
+      "type": "string"
+    },
+    "FileContent": {
+      "properties": {
+        "binary": {
+          "description": "It has NUL bytes. `data` still carries them.",
+          "type": "boolean"
+        },
+        "data": {
+          "type": "string"
+        },
+        "next": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/GitPage"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "root": {
+          "format": "uuid",
+          "type": "string"
+        },
+        "size": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "truncated": {
+          "type": "boolean"
+        },
+        "version": {
+          "description": "SHA-256 of the whole file. Absent when it was cut.",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "root",
+        "size",
+        "binary",
+        "truncated",
+        "data"
+      ],
+      "type": "object"
+    },
+    "FileEntry": {
+      "properties": {
+        "ignored": {
+          "type": "boolean"
+        },
+        "kind": {
+          "$ref": "#/$defs/FileKind"
+        },
+        "name": {
+          "$ref": "#/$defs/GitPath",
+          "description": "The name inside the listed directory."
+        },
+        "size": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "name",
+        "kind",
+        "size",
+        "ignored"
+      ],
+      "type": "object"
+    },
+    "FileKind": {
+      "oneOf": [
+        {
+          "enum": [
+            "file",
+            "directory",
+            "other"
+          ],
+          "type": "string"
+        },
+        {
+          "const": "symlink",
+          "description": "Listed but never followed.",
+          "type": "string"
+        }
+      ]
+    },
+    "FileList": {
+      "properties": {
+        "entries": {
+          "items": {
+            "$ref": "#/$defs/FileEntry"
+          },
+          "type": "array"
+        },
+        "ignored_known": {
+          "description": "Git answered, so `ignored` can be trusted. False outside a repository.",
+          "type": "boolean"
+        },
+        "next": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/GitPage"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "root": {
+          "format": "uuid",
+          "type": "string"
+        },
+        "truncated": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "root",
+        "entries",
+        "ignored_known",
+        "truncated"
+      ],
+      "type": "object"
+    },
+    "FileMatches": {
+      "properties": {
+        "next": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/GitPage"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "paths": {
+          "description": "Relative to the root.",
+          "items": {
+            "$ref": "#/$defs/GitPath"
+          },
+          "type": "array"
+        },
+        "root": {
+          "format": "uuid",
+          "type": "string"
+        },
+        "truncated": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "root",
+        "paths",
+        "truncated"
+      ],
+      "type": "object"
+    },
+    "FileSaved": {
+      "properties": {
+        "next": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/GitPage"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Where the next part goes. Absent once the file is saved."
+        },
+        "root": {
+          "format": "uuid",
+          "type": "string"
+        },
+        "version": {
+          "description": "The version of the saved file. Absent while more parts are expected.",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "root"
+      ],
+      "type": "object"
+    },
+    "Frame": {
+      "properties": {
+        "change": {
+          "$ref": "#/$defs/Change"
+        },
+        "cursor": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "cursor",
+        "change"
+      ],
+      "type": "object"
+    },
+    "GitCommitPhase": {
+      "oneOf": [
+        {
+          "enum": [
+            "running",
+            "committed",
+            "cancelled"
+          ],
+          "type": "string"
+        },
+        {
+          "const": "failed",
+          "description": "Git or a hook refused. HEAD did not move.",
+          "type": "string"
+        },
+        {
+          "const": "unknown",
+          "description": "The commit was interrupted and may exist. Read HEAD before trying again.",
+          "type": "string"
+        }
+      ]
+    },
+    "GitCommitState": {
+      "properties": {
+        "commit": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "output": {
+          "description": "The end of what Git and its hooks wrote. Lost when the daemon restarts.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "phase": {
+          "$ref": "#/$defs/GitCommitPhase"
+        },
+        "request_id": {
+          "format": "uuid",
+          "type": "string"
+        }
+      },
+      "required": [
+        "request_id",
+        "phase"
+      ],
+      "type": "object"
+    },
+    "GitDiff": {
+      "properties": {
+        "binary": {
+          "description": "No text to show. `data` is empty.",
+          "type": "boolean"
+        },
+        "data": {
+          "description": "Base64. An untracked file is sent as its content.",
+          "type": "string"
+        },
+        "next": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/GitPage"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "truncated": {
+          "description": "The diff is longer than the requested limit.",
+          "type": "boolean"
+        },
+        "worktree": {
+          "format": "uuid",
+          "type": "string"
+        }
+      },
+      "required": [
+        "worktree",
+        "binary",
+        "truncated",
+        "data"
+      ],
+      "type": "object"
+    },
+    "GitEntry": {
+      "properties": {
+        "binary": {
+          "description": "Known for untracked files only. A tracked binary shows up in its diff.",
+          "type": "boolean"
+        },
+        "letter": {
+          "description": "`!` conflict, `U` untracked, otherwise Git's own letter.",
+          "maxLength": 1,
+          "minLength": 1,
+          "type": "string"
+        },
+        "path": {
+          "$ref": "#/$defs/GitPath"
+        },
+        "renamed_from": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/GitPath"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "section": {
+          "$ref": "#/$defs/GitSection"
+        }
+      },
+      "required": [
+        "path",
+        "section",
+        "letter",
+        "binary"
+      ],
+      "type": "object"
+    },
+    "GitPage": {
+      "additionalProperties": false,
+      "description": "Continue a snapshot held by this connection.",
+      "properties": {
+        "offset": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "snapshot": {
+          "format": "uuid",
+          "type": "string"
+        }
+      },
+      "required": [
+        "snapshot",
+        "offset"
+      ],
+      "type": "object"
+    },
+    "GitPath": {
+      "description": "A Unix path in standard base64. Git does not require UTF-8 names.",
+      "type": "string"
+    },
+    "GitSection": {
+      "enum": [
+        "conflicts",
+        "staged",
+        "unstaged",
+        "untracked"
+      ],
+      "type": "string"
+    },
+    "GitStatus": {
+      "properties": {
+        "branch": {
+          "type": "string"
+        },
+        "detached": {
+          "type": "boolean"
+        },
+        "entries": {
+          "items": {
+            "$ref": "#/$defs/GitEntry"
+          },
+          "type": "array"
+        },
+        "next": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/GitPage"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "truncated": {
+          "description": "The worktree has more changes than the daemon reports.",
+          "type": "boolean"
+        },
+        "version": {
+          "description": "Digest of HEAD and the index, read before the status itself.",
+          "type": "string"
+        },
+        "worktree": {
+          "format": "uuid",
+          "type": "string"
+        }
+      },
+      "required": [
+        "worktree",
+        "branch",
+        "detached",
+        "version",
+        "truncated",
+        "entries"
+      ],
+      "type": "object"
+    },
+    "GitWorktree": {
+      "properties": {
+        "path": {
+          "$ref": "#/$defs/GitPath"
+        },
+        "repository": {
+          "type": "string"
+        },
+        "worktree": {
+          "format": "uuid",
+          "type": "string"
+        }
+      },
+      "required": [
+        "worktree",
+        "repository",
+        "path"
+      ],
+      "type": "object"
+    },
+    "Grant": {
+      "properties": {
+        "endpoint": {
+          "type": "string"
+        },
+        "expires_ms": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "host": {
+          "type": "string"
+        },
+        "id": {
+          "format": "uuid",
+          "type": "string"
+        },
+        "rights": {
+          "items": {
+            "$ref": "#/$defs/Right"
+          },
+          "type": "array"
+        },
+        "state": {
+          "$ref": "#/$defs/State"
+        },
+        "version": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "workspace": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "host",
+        "id",
+        "endpoint",
+        "workspace",
+        "rights",
+        "state",
+        "version",
+        "expires_ms"
+      ],
+      "type": "object"
+    },
+    "HandoffPlan": {
+      "properties": {
+        "confirm": {
+          "type": "string"
+        },
+        "context": {
+          "type": "string"
+        },
+        "from": {
+          "type": "string"
+        },
+        "mode": {
+          "type": "string"
+        },
+        "thread": {
+          "format": "uuid",
+          "type": "string"
+        },
+        "vendor": {
+          "type": "string"
+        },
+        "warning": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "thread",
+        "from",
+        "vendor",
+        "mode",
+        "context",
+        "warning",
+        "confirm"
+      ],
+      "type": "object"
+    },
+    "ItemKind": {
+      "oneOf": [
+        {
+          "enum": [
+            "user_message",
+            "agent_message",
+            "tool_call",
+            "tool_result",
+            "plan",
+            "request",
+            "error"
+          ],
+          "type": "string"
+        },
+        {
+          "const": "reasoning_summary",
+          "description": "The summary the provider publishes, never the private reasoning.",
+          "type": "string"
+        },
+        {
+          "const": "notice",
+          "description": "Written by Poimen, not by the agent: for example that it could not go on\nwith its earlier session and got a summary instead.",
+          "type": "string"
+        }
+      ]
+    },
+    "Next": {
+      "oneOf": [
+        {
+          "additionalProperties": false,
+          "properties": {
+            "continue": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "continue"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "watch": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "watch"
+          ],
+          "type": "object"
+        }
+      ]
+    },
+    "Page": {
+      "description": "A continuation is only valid on the current reader. Only the last page\nsupplies a resumable cursor.",
+      "properties": {
+        "items": {
+          "items": {
+            "$ref": "#/$defs/Resource"
+          },
+          "type": "array"
+        },
+        "next": {
+          "$ref": "#/$defs/Next"
+        }
+      },
+      "required": [
+        "items",
+        "next"
+      ],
+      "type": "object"
+    },
+    "PermissionMode": {
+      "description": "How much an agent can do without asking, from less to more. The agent\napplies it to its own tools. It does not isolate the file system.",
+      "oneOf": [
+        {
+          "const": "deny",
+          "description": "Read and plan only.",
+          "type": "string"
+        },
+        {
+          "const": "ask",
+          "description": "Ask before each action.",
+          "type": "string"
+        },
+        {
+          "const": "edit",
+          "description": "Edit files, and ask before the rest.",
+          "type": "string"
+        },
+        {
+          "const": "full",
+          "description": "Everything without asking.",
+          "type": "string"
+        }
+      ]
+    },
+    "PullCommit": {
+      "properties": {
+        "commit": {
+          "type": "string"
+        },
+        "subject": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "commit",
+        "subject"
+      ],
+      "type": "object"
+    },
+    "PullDraft": {
+      "description": "What publishing this branch would send. Nothing has been sent yet.",
+      "properties": {
+        "base": {
+          "type": "string"
+        },
+        "branch": {
+          "type": "string"
+        },
+        "commits": {
+          "description": "Newest first, against the base as this clone last fetched it.",
+          "items": {
+            "$ref": "#/$defs/PullCommit"
+          },
+          "type": "array"
+        },
+        "commits_total": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "description": {
+          "type": "string"
+        },
+        "existing": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/RepoLink"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "The open pull request of this branch."
+        },
+        "head": {
+          "type": "string"
+        },
+        "host": {
+          "type": "string"
+        },
+        "links": {
+          "items": {
+            "$ref": "#/$defs/RepoLink"
+          },
+          "type": "array"
+        },
+        "proposed_by": {
+          "description": "The panel whose agent proposed the text, or `operator`.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "remote": {
+          "type": "string"
+        },
+        "repository": {
+          "description": "`owner/name`.",
+          "type": "string"
+        },
+        "title": {
+          "type": "string"
+        },
+        "uncommitted": {
+          "description": "The worktree has changes that no commit includes.",
+          "type": "boolean"
+        },
+        "version": {
+          "description": "Digest of everything below, except `proposed_by`, `uncommitted` and\n`links`.",
+          "type": "string"
+        },
+        "worktree": {
+          "format": "uuid",
+          "type": "string"
+        }
+      },
+      "required": [
+        "worktree",
+        "version",
+        "remote",
+        "host",
+        "repository",
+        "branch",
+        "base",
+        "head",
+        "commits",
+        "commits_total",
+        "title",
+        "description",
+        "uncommitted",
+        "links"
+      ],
+      "type": "object"
+    },
+    "PullPublication": {
+      "properties": {
+        "created": {
+          "description": "This request opened it. Otherwise its text was left as it was.",
+          "type": "boolean"
+        },
+        "link": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/RepoLink"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "output": {
+          "description": "The end of what Git, its hooks or the provider said. Lost when the\ndaemon restarts.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "phase": {
+          "$ref": "#/$defs/PullPublicationPhase"
+        },
+        "request_id": {
+          "format": "uuid",
+          "type": "string"
+        }
+      },
+      "required": [
+        "request_id",
+        "phase",
+        "created"
+      ],
+      "type": "object"
+    },
+    "PullPublicationPhase": {
+      "oneOf": [
+        {
+          "enum": [
+            "running"
+          ],
+          "type": "string"
+        },
+        {
+          "const": "published",
+          "description": "The branch is pushed and `link` is its open pull request.",
+          "type": "string"
+        },
+        {
+          "const": "failed",
+          "description": "Refused. The branch may already be pushed.",
+          "type": "string"
+        },
+        {
+          "const": "cancelled",
+          "description": "Stopped before asking for the pull request. The branch may be pushed.",
+          "type": "string"
+        },
+        {
+          "const": "unknown",
+          "description": "The pull request may exist. Prepare again to find out.",
+          "type": "string"
+        }
+      ]
+    },
+    "Question": {
+      "properties": {
+        "answer": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "attempt_uid": {
+          "format": "uuid",
+          "type": "string"
+        },
+        "node": {
+          "type": "string"
+        },
+        "phase": {
+          "type": "string"
+        },
+        "run_uid": {
+          "format": "uuid",
+          "type": "string"
+        },
+        "text": {
+          "type": "string"
+        },
+        "uid": {
+          "format": "uuid",
+          "type": "string"
+        },
+        "workspace": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "uid",
+        "workspace",
+        "run_uid",
+        "attempt_uid",
+        "node",
+        "phase",
+        "text"
+      ],
+      "type": "object"
+    },
+    "QueuedMessage": {
+      "properties": {
+        "message": {
+          "format": "uuid",
+          "type": "string"
+        },
+        "place": {
+          "description": "The daemon gives each message of a thread the next place. It never changes.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "text": {
+          "type": "string"
+        },
+        "version": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "message",
+        "place",
+        "version",
+        "text"
+      ],
+      "type": "object"
+    },
+    "Reply": {
+      "oneOf": [
+        {
+          "properties": {
+            "entries": {
+              "items": {
+                "$ref": "#/$defs/Grant"
+              },
+              "type": "array"
+            },
+            "host": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "type": {
+              "const": "clients",
+              "type": "string"
+            },
+            "workspace": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "workspace",
+            "entries"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "page": {
+              "$ref": "#/$defs/Page"
+            },
+            "type": {
+              "const": "resources",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "page"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "resource": {
+              "$ref": "#/$defs/Resource"
+            },
+            "type": {
+              "const": "resource",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "resource"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "frame": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/Frame"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "type": {
+              "const": "watched",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "found": {
+              "type": "boolean"
+            },
+            "type": {
+              "const": "watch_cancelled",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "found"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "generation": {
+              "format": "uint64",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "resource_version": {
+              "format": "uint64",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "type": {
+              "const": "committed",
+              "type": "string"
+            },
+            "uid": {
+              "format": "uuid",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "uid",
+            "resource_version",
+            "generation"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "attempt_uid": {
+              "format": "uuid",
+              "type": "string"
+            },
+            "sha256": {
+              "type": "string"
+            },
+            "type": {
+              "const": "pattern_submitted",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "attempt_uid",
+            "sha256"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "attempt_uid": {
+              "format": "uuid",
+              "type": "string"
+            },
+            "format": {
+              "type": "string"
+            },
+            "input_revision": {
+              "type": "string"
+            },
+            "node": {
+              "type": "string"
+            },
+            "payload": {
+              "type": "string"
+            },
+            "run_uid": {
+              "format": "uuid",
+              "type": "string"
+            },
+            "sha256": {
+              "type": "string"
+            },
+            "type": {
+              "const": "pattern_value",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "run_uid",
+            "node",
+            "attempt_uid",
+            "input_revision",
+            "format",
+            "payload",
+            "sha256"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "question": {
+              "$ref": "#/$defs/Question"
+            },
+            "type": {
+              "const": "question",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "question"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "machine": {
+              "type": "string"
+            },
+            "pane": {
+              "type": "string"
+            },
+            "session": {
+              "type": "string"
+            },
+            "tab": {
+              "type": "string"
+            },
+            "type": {
+              "const": "panel",
+              "type": "string"
+            },
+            "workspace": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "pane",
+            "session",
+            "tab",
+            "workspace",
+            "machine"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "type": {
+              "const": "git_worktrees",
+              "type": "string"
+            },
+            "worktrees": {
+              "items": {
+                "$ref": "#/$defs/GitWorktree"
+              },
+              "type": "array"
+            }
+          },
+          "required": [
+            "type",
+            "worktrees"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "status": {
+              "$ref": "#/$defs/GitStatus"
+            },
+            "type": {
+              "const": "git_status",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "status"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "diff": {
+              "$ref": "#/$defs/GitDiff"
+            },
+            "type": {
+              "const": "git_diff",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "diff"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "The version after a stage or unstage.",
+          "properties": {
+            "type": {
+              "const": "git_changed",
+              "type": "string"
+            },
+            "version": {
+              "type": "string"
+            },
+            "worktree": {
+              "format": "uuid",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "worktree",
+            "version"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "commit": {
+              "$ref": "#/$defs/GitCommitState"
+            },
+            "type": {
+              "const": "git_commit",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "commit"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "root": {
+              "format": "uuid",
+              "type": "string"
+            },
+            "type": {
+              "const": "files_root",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "root"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "files": {
+              "$ref": "#/$defs/FileList"
+            },
+            "type": {
+              "const": "files_list",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "files"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "matches": {
+              "$ref": "#/$defs/FileMatches"
+            },
+            "type": {
+              "const": "files_found",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "matches"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "content": {
+              "$ref": "#/$defs/FileContent"
+            },
+            "type": {
+              "const": "files_content",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "content"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "saved": {
+              "$ref": "#/$defs/FileSaved"
+            },
+            "type": {
+              "const": "files_saved",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "saved"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "manifest": {
+              "$ref": "#/$defs/ArtifactManifest"
+            },
+            "type": {
+              "const": "artifact_manifest",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "manifest"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "chunk": {
+              "$ref": "#/$defs/ArtifactChunk"
+            },
+            "type": {
+              "const": "artifact_chunk",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "chunk"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "draft": {
+              "$ref": "#/$defs/PullDraft"
+            },
+            "type": {
+              "const": "pull_draft",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "draft"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "type": {
+              "const": "pull_proposed",
+              "type": "string"
+            },
+            "worktree": {
+              "format": "uuid",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "worktree"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "links": {
+              "items": {
+                "$ref": "#/$defs/RepoLink"
+              },
+              "type": "array"
+            },
+            "type": {
+              "const": "pull_links",
+              "type": "string"
+            },
+            "worktree": {
+              "format": "uuid",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "worktree",
+            "links"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "publication": {
+              "$ref": "#/$defs/PullPublication"
+            },
+            "type": {
+              "const": "pull_publication",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "publication"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "thread": {
+              "$ref": "#/$defs/ThreadInfo"
+            },
+            "type": {
+              "const": "thread",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "thread"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "page": {
+              "$ref": "#/$defs/ThreadPage"
+            },
+            "type": {
+              "const": "threads",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "page"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "page": {
+              "$ref": "#/$defs/ThreadEvents"
+            },
+            "type": {
+              "const": "thread_events",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "page"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "thread": {
+              "format": "uuid",
+              "type": "string"
+            },
+            "type": {
+              "const": "thread_deleted",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "thread"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "confirmed": {
+              "format": "uint64",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "type": {
+              "const": "attachment_offset",
+              "type": "string"
+            },
+            "uid": {
+              "format": "uuid",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "uid",
+            "confirmed"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "message": {
+              "$ref": "#/$defs/SentMessage"
+            },
+            "type": {
+              "const": "thread_message",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "message"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "queue": {
+              "$ref": "#/$defs/ThreadQueue"
+            },
+            "type": {
+              "const": "thread_queue",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "queue"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "handoff": {
+              "$ref": "#/$defs/HandoffPlan"
+            },
+            "type": {
+              "const": "thread_handoff",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "handoff"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "type": {
+              "const": "thread_usage",
+              "type": "string"
+            },
+            "usage": {
+              "$ref": "#/$defs/ThreadUsage"
+            }
+          },
+          "required": [
+            "type",
+            "usage"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "checkpoints": {
+              "$ref": "#/$defs/ThreadCheckpoints"
+            },
+            "type": {
+              "const": "thread_checkpoints",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "checkpoints"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "restore": {
+              "$ref": "#/$defs/RestorePlan"
+            },
+            "type": {
+              "const": "thread_restore",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "restore"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "diff": {
+              "$ref": "#/$defs/TurnDiff"
+            },
+            "type": {
+              "const": "thread_diff",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "diff"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "page": {
+              "$ref": "#/$defs/ThreadRequests"
+            },
+            "type": {
+              "const": "thread_requests",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "page"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "request": {
+              "$ref": "#/$defs/ThreadRequest"
+            },
+            "type": {
+              "const": "thread_request",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "request"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "access": {
+              "$ref": "#/$defs/ThreadAccess"
+            },
+            "type": {
+              "const": "thread_access",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "access"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "code": {
+              "type": "string"
+            },
+            "decision": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/RequestDecision"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "The answer that came before this one."
+            },
+            "message": {
+              "type": "string"
+            },
+            "type": {
+              "const": "error",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "code",
+            "message"
+          ],
+          "type": "object"
+        }
+      ]
+    },
+    "RepoLink": {
+      "description": "A pull request or an issue, whatever provider hosts it.",
+      "properties": {
+        "host": {
+          "type": "string"
+        },
+        "kind": {
+          "$ref": "#/$defs/RepoLinkKind"
+        },
+        "number": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "provider": {
+          "$ref": "#/$defs/RepoProvider"
+        },
+        "repository": {
+          "description": "`owner/name`.",
+          "type": "string"
+        },
+        "url": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "provider",
+        "host",
+        "repository",
+        "kind",
+        "number",
+        "url"
+      ],
+      "type": "object"
+    },
+    "RepoLinkKind": {
+      "enum": [
+        "pull_request",
+        "issue"
+      ],
+      "type": "string"
+    },
+    "RepoProvider": {
+      "enum": [
+        "github"
+      ],
+      "type": "string"
+    },
+    "RequestDecision": {
+      "description": "Who decided and what. It never holds the words of the request.",
+      "properties": {
+        "accepted": {
+          "default": false,
+          "description": "Whether it was allowed or answered.",
+          "type": "boolean"
+        },
+        "at_ms": {
+          "format": "int64",
+          "type": "integer"
+        },
+        "by": {
+          "type": "string"
+        },
+        "option": {
+          "description": "The option that the agent got. Questions have none, nor a rejection when\nthe agent has no option for that.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "request_id": {
+          "description": "The one of the answer.",
+          "format": "uuid",
+          "type": "string"
+        }
+      },
+      "required": [
+        "request_id",
+        "by",
+        "at_ms"
+      ],
+      "type": "object"
+    },
+    "Resource": {
+      "properties": {
+        "api_version": {
+          "type": "string"
+        },
+        "deletion_timestamp": {
+          "format": "int64",
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "finalizers": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array",
+          "uniqueItems": true
+        },
+        "generation": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "kind": {
+          "type": "string"
+        },
+        "name": {
+          "type": "string"
+        },
+        "owner_machine": {
+          "type": "string"
+        },
+        "resource_version": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "spec": {
+          "additionalProperties": true,
+          "type": "object"
+        },
+        "status": {
+          "$ref": "#/$defs/Status"
+        },
+        "uid": {
+          "format": "uuid",
+          "type": "string"
+        },
+        "workspace": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "api_version",
+        "kind",
+        "uid",
+        "owner_machine",
+        "workspace",
+        "name",
+        "spec",
+        "status",
+        "generation",
+        "resource_version",
+        "finalizers"
+      ],
+      "type": "object"
+    },
+    "RestoreEdge": {
+      "description": "Start or end of a completed turn, or the backup of a previous restore.",
+      "enum": [
+        "start",
+        "end",
+        "undo"
+      ],
+      "type": "string"
+    },
+    "RestorePlan": {
+      "properties": {
+        "backup": {
+          "format": "uuid",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "confirm": {
+          "description": "Repeat the same operation with this token to confirm the exact preview.",
+          "type": "string"
+        },
+        "edge": {
+          "$ref": "#/$defs/RestoreEdge"
+        },
+        "remove": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "skipped": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "source": {
+          "format": "uuid",
+          "type": "string"
+        },
+        "staged": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "thread": {
+          "format": "uuid",
+          "type": "string"
+        },
+        "warning": {
+          "type": "string"
+        },
+        "write": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "thread",
+        "source",
+        "edge",
+        "write",
+        "remove",
+        "staged",
+        "skipped",
+        "warning",
+        "confirm"
+      ],
+      "type": "object"
+    },
+    "Right": {
+      "enum": [
+        "observe",
+        "converse",
+        "approve",
+        "terminal_read",
+        "terminal_write",
+        "git",
+        "files",
+        "admin"
+      ],
+      "type": "string"
+    },
+    "SentMessage": {
+      "description": "Where a message is now.",
+      "properties": {
+        "ahead": {
+          "description": "How many messages of the queue go before it.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "message": {
+          "description": "Its `request_id`, and the UID of its turn once it starts.",
+          "format": "uuid",
+          "type": "string"
+        },
+        "state": {
+          "description": "`queued`, `removed`, or the phase of its turn: `working`,\n`cancel_pending`, `done`, `failed` or `cancelled`. A correction is\n`delivering`, `delivered`, `failed` or `cancelled`.",
+          "type": "string"
+        },
+        "thread": {
+          "format": "uuid",
+          "type": "string"
+        },
+        "version": {
+          "description": "Changes with each edit. Pass it to edit the message.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "thread",
+        "message",
+        "state",
+        "version",
+        "ahead"
+      ],
+      "type": "object"
+    },
+    "State": {
+      "enum": [
+        "pending",
+        "active",
+        "expired",
+        "revoked"
+      ],
+      "type": "string"
+    },
+    "Status": {
+      "properties": {
+        "conditions": {
+          "items": {
+            "$ref": "#/$defs/Condition"
+          },
+          "type": "array"
+        },
+        "observed_generation": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "phase": {
+          "type": "string"
+        },
+        "reason": {
+          "type": "string"
+        },
+        "updated_at": {
+          "format": "int64",
+          "type": "integer"
+        }
+      },
+      "required": [
+        "phase",
+        "observed_generation",
+        "conditions",
+        "reason",
+        "updated_at"
+      ],
+      "type": "object"
+    },
+    "ThreadAccess": {
+      "description": "What the agent of a thread may do from its next turn on.",
+      "properties": {
+        "applies": {
+          "description": "When a change applies. It is always `next_turn`.",
+          "type": "string"
+        },
+        "available": {
+          "description": "The modes that the vendor has under the ceiling.",
+          "items": {
+            "$ref": "#/$defs/PermissionMode"
+          },
+          "type": "array"
+        },
+        "ceiling": {
+          "$ref": "#/$defs/PermissionMode",
+          "description": "No mode goes over it."
+        },
+        "chosen": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/PermissionMode"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "The mode that the user chose."
+        },
+        "current": {
+          "description": "The mode of the open agent, as it calls it. It keeps it until the turn\nin progress ends.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "limited_by": {
+          "description": "Who sets the ceiling: `machine`, `role`, or `none` if it is `full`.",
+          "type": "string"
+        },
+        "mode": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/PermissionMode"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "The mode of the next turn. Without it, and without a `problem`, nobody\nsaid how much `native` allows."
+        },
+        "native": {
+          "description": "The same one as the agent calls it.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "problem": {
+          "description": "Why no message can be sent now, as an error code.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "role": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "thread": {
+          "format": "uuid",
+          "type": "string"
+        },
+        "vendor": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "thread",
+        "ceiling",
+        "limited_by",
+        "available",
+        "applies"
+      ],
+      "type": "object"
+    },
+    "ThreadChange": {
+      "description": "`item` is unique in its turn. A result has the item of its call in `of`, and\nso does a request about a tool.",
+      "oneOf": [
+        {
+          "properties": {
+            "op": {
+              "const": "turn_started",
+              "type": "string"
+            }
+          },
+          "required": [
+            "op"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "item": {
+              "type": "string"
+            },
+            "kind": {
+              "$ref": "#/$defs/ItemKind"
+            },
+            "of": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "op": {
+              "const": "item_opened",
+              "type": "string"
+            }
+          },
+          "required": [
+            "op",
+            "item",
+            "kind"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "More text for an open item. It never replaces the text before it.",
+          "properties": {
+            "item": {
+              "type": "string"
+            },
+            "op": {
+              "const": "item_text",
+              "type": "string"
+            },
+            "text": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "op",
+            "item",
+            "text"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "Bytes of a tool result that were not kept, at this place in its text.",
+          "properties": {
+            "bytes": {
+              "format": "uint64",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "item": {
+              "type": "string"
+            },
+            "op": {
+              "const": "item_omitted",
+              "type": "string"
+            }
+          },
+          "required": [
+            "op",
+            "item",
+            "bytes"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "ending": {
+              "$ref": "#/$defs/Ending"
+            },
+            "item": {
+              "type": "string"
+            },
+            "op": {
+              "const": "item_closed",
+              "type": "string"
+            }
+          },
+          "required": [
+            "op",
+            "item",
+            "ending"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "The turn's open items end with it.",
+          "properties": {
+            "ending": {
+              "$ref": "#/$defs/Ending"
+            },
+            "op": {
+              "const": "turn_ended",
+              "type": "string"
+            }
+          },
+          "required": [
+            "op",
+            "ending"
+          ],
+          "type": "object"
+        }
+      ]
+    },
+    "ThreadCheckpoints": {
+      "properties": {
+        "backups": {
+          "description": "Recovery points, newest first, including interrupted restores.",
+          "items": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "checkpoints": {
+          "description": "The last ones, oldest first.",
+          "items": {
+            "$ref": "#/$defs/TurnCheckpoint"
+          },
+          "type": "array"
+        },
+        "omitted": {
+          "default": 0,
+          "description": "Older ones left out of this reply.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "thread": {
+          "format": "uuid",
+          "type": "string"
+        }
+      },
+      "required": [
+        "thread",
+        "checkpoints"
+      ],
+      "type": "object"
+    },
+    "ThreadEvent": {
+      "properties": {
+        "change": {
+          "$ref": "#/$defs/ThreadChange"
+        },
+        "seq": {
+          "description": "Starts at 1 in every thread, without gaps. It is the read cursor.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "turn": {
+          "format": "uuid",
+          "type": "string"
+        }
+      },
+      "required": [
+        "seq",
+        "turn",
+        "change"
+      ],
+      "type": "object"
+    },
+    "ThreadEvents": {
+      "properties": {
+        "events": {
+          "items": {
+            "$ref": "#/$defs/ThreadEvent"
+          },
+          "type": "array"
+        },
+        "last": {
+          "description": "The number of the thread's last event. While the last one of `events`\nis lower, there is more to read now.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "thread": {
+          "format": "uuid",
+          "type": "string"
+        }
+      },
+      "required": [
+        "thread",
+        "last",
+        "events"
+      ],
+      "type": "object"
+    },
+    "ThreadFork": {
+      "properties": {
+        "thread": {
+          "format": "uuid",
+          "type": "string"
+        },
+        "turn": {
+          "description": "The last turn it copies. Absent: all of them.",
+          "format": "uuid",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "thread"
+      ],
+      "type": "object"
+    },
+    "ThreadInfo": {
+      "properties": {
+        "agent": {
+          "default": false,
+          "description": "An agent process is open. The thread cannot be deleted until it closes.",
+          "type": "boolean"
+        },
+        "bytes": {
+          "description": "What it takes from the quota.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "created_at_ms": {
+          "format": "int64",
+          "type": "integer"
+        },
+        "cwd": {
+          "$ref": "#/$defs/GitPath"
+        },
+        "forked_from": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ThreadFork"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "The thread it was forked from (P66)."
+        },
+        "last": {
+          "description": "The number of its last event.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "limit": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ThreadLimit"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Its last usage limit, while it waits or is scheduled (P69)."
+        },
+        "mode": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/PermissionMode"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "The mode that the user chose. `thread_access` tells the one that applies."
+        },
+        "paused": {
+          "default": false,
+          "description": "They wait until someone resumes the queue.",
+          "type": "boolean"
+        },
+        "phase": {
+          "description": "`idle`, `working` or `cancel_pending`.",
+          "type": "string"
+        },
+        "queued": {
+          "default": 0,
+          "description": "Messages that wait for their turn.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "reason": {
+          "description": "Why it is in that phase: how its last turn ended, for example.",
+          "type": "string"
+        },
+        "requests": {
+          "default": 0,
+          "description": "Requests of the agent that wait for an answer.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "role": {
+          "description": "The role that limits it.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "steering": {
+          "default": false,
+          "description": "The open agent takes corrections during a turn.",
+          "type": "boolean"
+        },
+        "thread": {
+          "format": "uuid",
+          "type": "string"
+        },
+        "title": {
+          "description": "Empty until someone names it.",
+          "type": "string"
+        },
+        "vendor": {
+          "description": "Who answers. The first message chooses it.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "workspace": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "thread",
+        "workspace",
+        "title",
+        "cwd",
+        "created_at_ms",
+        "phase",
+        "reason",
+        "last",
+        "bytes"
+      ],
+      "type": "object"
+    },
+    "ThreadLimit": {
+      "description": "The last usage limit of a thread (P69).",
+      "properties": {
+        "message": {
+          "description": "What is sent when it goes on.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "resets_at_ms": {
+          "description": "When the limit ends, if the provider said so as a time.",
+          "format": "int64",
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "seen_at_ms": {
+          "format": "int64",
+          "type": "integer"
+        },
+        "state": {
+          "description": "`waiting` (for the operator), `scheduled`, `done` or `cancelled`.",
+          "type": "string"
+        },
+        "turn": {
+          "description": "The turn that the provider refused.",
+          "format": "uuid",
+          "type": "string"
+        }
+      },
+      "required": [
+        "turn",
+        "seen_at_ms",
+        "state"
+      ],
+      "type": "object"
+    },
+    "ThreadPage": {
+      "properties": {
+        "next": {
+          "description": "Pass it as `before` to get older ones.",
+          "format": "uuid",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "storage": {
+          "$ref": "#/$defs/ThreadStorage"
+        },
+        "threads": {
+          "description": "Newest first.",
+          "items": {
+            "$ref": "#/$defs/ThreadInfo"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "threads",
+        "storage"
+      ],
+      "type": "object"
+    },
+    "ThreadQueue": {
+      "properties": {
+        "messages": {
+          "description": "In the order in which they will be sent.",
+          "items": {
+            "$ref": "#/$defs/QueuedMessage"
+          },
+          "type": "array"
+        },
+        "next": {
+          "description": "There are more: pass it as `after`.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "paused": {
+          "type": "boolean"
+        },
+        "thread": {
+          "format": "uuid",
+          "type": "string"
+        },
+        "version": {
+          "description": "Changes whenever the queue does.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "thread",
+        "version",
+        "paused",
+        "messages"
+      ],
+      "type": "object"
+    },
+    "ThreadRequest": {
+      "description": "Something that the agent needs from the user before it goes on.",
+      "properties": {
+        "ask": {
+          "$ref": "#/$defs/Ask"
+        },
+        "asked_at_ms": {
+          "format": "int64",
+          "type": "integer"
+        },
+        "decision": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/RequestDecision"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "item": {
+          "description": "Where it is in the events of its turn.",
+          "type": "string"
+        },
+        "place": {
+          "description": "The order in which this machine got its requests. It never changes.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "request": {
+          "format": "uuid",
+          "type": "string"
+        },
+        "state": {
+          "description": "`pending`, `answered`, `cancelled` or `unconfirmed`: answered, but the\nagent was lost and nothing says that it got the answer.",
+          "type": "string"
+        },
+        "thread": {
+          "format": "uuid",
+          "type": "string"
+        },
+        "turn": {
+          "format": "uuid",
+          "type": "string"
+        }
+      },
+      "required": [
+        "thread",
+        "request",
+        "place",
+        "turn",
+        "item",
+        "asked_at_ms",
+        "state",
+        "ask"
+      ],
+      "type": "object"
+    },
+    "ThreadRequests": {
+      "properties": {
+        "next": {
+          "description": "There are more: pass it as `after`.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "requests": {
+          "description": "Oldest first.",
+          "items": {
+            "$ref": "#/$defs/ThreadRequest"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "requests"
+      ],
+      "type": "object"
+    },
+    "ThreadStorage": {
+      "description": "What all the conversations of this user take together.",
+      "properties": {
+        "nearly_full": {
+          "description": "80 % or more. At 100 % no turn starts until something is deleted.",
+          "type": "boolean"
+        },
+        "quota": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "used": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "used",
+        "quota",
+        "nearly_full"
+      ],
+      "type": "object"
+    },
+    "ThreadUsage": {
+      "properties": {
+        "omitted": {
+          "default": 0,
+          "description": "Older turns left out of `turns`. The totals count them.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "thread": {
+          "format": "uuid",
+          "type": "string"
+        },
+        "totals": {
+          "items": {
+            "$ref": "#/$defs/UsageTotal"
+          },
+          "type": "array"
+        },
+        "turns": {
+          "description": "The last turns with usage, oldest first.",
+          "items": {
+            "$ref": "#/$defs/TurnUsage"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "thread",
+        "turns",
+        "totals"
+      ],
+      "type": "object"
+    },
+    "TurnCheckpoint": {
+      "description": "The checkpoint of the start or the end of a turn (P64, ADR-0022).",
+      "properties": {
+        "at_ms": {
+          "format": "int64",
+          "type": "integer"
+        },
+        "commit": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "detail": {
+          "description": "Why it failed or was skipped, or the files it left out.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "edge": {
+          "description": "`start` or `end`.",
+          "type": "string"
+        },
+        "refname": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "state": {
+          "description": "`saved`, `failed`, `skipped` (the repository is over its limit) or\n`none` (the folder is not in Git).",
+          "type": "string"
+        },
+        "turn": {
+          "format": "uuid",
+          "type": "string"
+        }
+      },
+      "required": [
+        "turn",
+        "edge",
+        "state",
+        "at_ms"
+      ],
+      "type": "object"
+    },
+    "TurnDiff": {
+      "description": "What changed in the folder during a turn: between its two checkpoints.\nWho changed it is not known; other programs may have written too.",
+      "properties": {
+        "cut": {
+          "default": false,
+          "description": "The patch was longer and was cut.",
+          "type": "boolean"
+        },
+        "patch": {
+          "type": "string"
+        },
+        "stat": {
+          "type": "string"
+        },
+        "thread": {
+          "format": "uuid",
+          "type": "string"
+        },
+        "turn": {
+          "format": "uuid",
+          "type": "string"
+        }
+      },
+      "required": [
+        "thread",
+        "turn",
+        "stat",
+        "patch"
+      ],
+      "type": "object"
+    },
+    "TurnUsage": {
+      "description": "What one turn cost, as its provider reported it (P68).",
+      "properties": {
+        "account": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "cached_read_tokens": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "cached_write_tokens": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "context_size": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "context_used": {
+          "description": "Tokens in the context window after the turn, and its size.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "currency": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "input_tokens": {
+          "description": "Tokens of this turn.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "model": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "output_tokens": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "session_cost": {
+          "description": "What the whole provider session has cost so far, as a decimal text.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "thought_tokens": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "total_tokens": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "turn": {
+          "format": "uuid",
+          "type": "string"
+        },
+        "vendor": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "turn"
+      ],
+      "type": "object"
+    },
+    "UsageTotal": {
+      "description": "The turns of one vendor, account and model together. A token count is\nabsent when any of those turns did not report it. The context window is\nnever added up. `session_cost` adds the last cost of every provider\nsession, and is absent when they used more than one currency.",
+      "properties": {
+        "account": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "cached_read_tokens": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "cached_write_tokens": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "context_size": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "context_used": {
+          "description": "Tokens in the context window after the turn, and its size.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "currency": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "input_tokens": {
+          "description": "Tokens of this turn.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "model": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "output_tokens": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "session_cost": {
+          "description": "What the whole provider session has cost so far, as a decimal text.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "thought_tokens": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "total_tokens": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "turns": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "vendor": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "turns"
+      ],
+      "type": "object"
+    }
+  },
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "oneOf": [
+    {
+      "additionalProperties": false,
+      "properties": {
+        "grant": {
+          "$ref": "#/$defs/Grant"
+        },
+        "status": {
+          "const": "granted",
+          "type": "string"
+        }
+      },
+      "required": [
+        "status",
+        "grant"
+      ],
+      "type": "object"
+    },
+    {
+      "additionalProperties": false,
+      "properties": {
+        "status": {
+          "const": "denied",
+          "type": "string"
+        }
+      },
+      "required": [
+        "status"
+      ],
+      "type": "object"
+    },
+    {
+      "additionalProperties": false,
+      "properties": {
+        "status": {
+          "const": "limited",
+          "type": "string"
+        }
+      },
+      "required": [
+        "status"
+      ],
+      "type": "object"
+    },
+    {
+      "additionalProperties": false,
+      "description": "The v2 reply, or its error, for a call.",
+      "properties": {
+        "result": {
+          "$ref": "#/$defs/Reply"
+        },
+        "status": {
+          "const": "result",
+          "type": "string"
+        }
+      },
+      "required": [
+        "status",
+        "result"
+      ],
+      "type": "object"
+    },
+    {
+      "additionalProperties": false,
+      "description": "The request was not understood: the host lists what it speaks.",
+      "properties": {
+        "status": {
+          "const": "unsupported",
+          "type": "string"
+        },
+        "versions": {
+          "items": {
+            "format": "uint32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "status",
+        "versions"
+      ],
+      "type": "object"
+    }
+  ],
+  "title": "Answer"
+}

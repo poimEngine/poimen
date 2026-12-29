@@ -408,7 +408,7 @@ echo '{"method":"thread_list"}' | poimen client call HUELLA_HOST IP_DEL_HOST:765
 
 Para seguir los cambios, el cliente lista los recursos y pasa a `watch` el cursor de `next.watch`. Cada `watch` espera como mucho `wait_ms` y devuelve un cambio con su cursor siguiente, o ninguno. `thread_read` y `thread_requests` funcionan igual con `after` y `wait_ms`. El daemon no guarda una cola por cliente: uno lento solo se queda atrás. Si su cursor ya no existe, recibe `cursor_expired` y vuelve a listar. Al cerrarse la conexión, termina cualquier espera pendiente.
 
-Los patrones, las solicitudes de cambios, los adjuntos y los terminales todavía no están disponibles para clientes. Una instalación con otra versión del protocolo recibe la lista de versiones que acepta el host.
+Los patrones, las solicitudes de cambios, los adjuntos y los terminales todavía no están disponibles para clientes. El contrato completo, sus esquemas y su coste medido están en [Clientes externos](../protocol/clients.md). Una conexión que pasa 30 segundos sin órdenes se cierra. Una instalación con otra versión del protocolo recibe la lista de versiones que acepta el host.
 
 ### Enlace entre equipos (`[mesh]`, experimental)
 
@@ -1311,3 +1311,4 @@ La salida estándar contiene un informe JSON. `queue_ms` mide la espera, `worker
 | 2026-12-28 | Issue #464 (límite de uso en la TUI, segunda parte) | En `:chat`, un hilo detenido por un límite aparece como `[limit]` y la cabecera lo dice. `L` muestra cuándo termina el límite; `c` autoriza que siga solo una vez a esa hora (P69) y `p` pasa a otro proveedor tras revisar y poder editar el texto que recibe (P67). Sin hora del proveedor no se programa nada. |
 | 2026-12-29 | Issue #334 (P60 · órdenes de clientes, primera parte) | `poimen client call` envía una operación v2 comprobada contra el permiso y el espacio de la concesión. La concesión se renueva con cada uso. |
 | 2026-12-29 | Issue #334 (P60 · seguimiento con cursor para clientes) | Con `observe`, un cliente lista recursos y sigue sus cambios con `watch` y un cursor; si el cursor caduca, vuelve a listar. |
+| 2026-12-29 | Issue #334 (P60 · contrato y coste del acceso de clientes) | Esquemas `client-request.json` y `client-answer.json`, contrato en `docs/protocol/clients.md` y medida con `scripts/measure-clients.py`. Cada `poimen client call` cierra su conexión al terminar, y el host cierra la conexión que pasa 30 segundos sin órdenes. |

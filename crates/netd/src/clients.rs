@@ -26,6 +26,8 @@ const WAIT: Duration = Duration::from_secs(8);
 const MAX: usize = MAX_FRAME_LEN;
 /// A client asks for at most this long; the daemon caps it again.
 const CALL_MS: u64 = 60_000;
+/// How long an access connection may wait between calls.
+const IDLE: Duration = Duration::from_secs(30);
 
 fn builder(key: &str, ca: &str, urls: &[String]) -> io::Result<iroh::endpoint::Builder> {
     let roots = if ca.is_empty() {
@@ -175,11 +177,9 @@ async fn serve(
     let pair = conn.alpn() == PAIR;
     let mut first = true;
     loop {
-        let (mut send, mut recv) = if first {
-            timeout(WAIT, conn.accept_bi()).await.ok()?.ok()?
-        } else {
-            conn.accept_bi().await.ok()?
-        };
+        // A quiet connection gives its slot back.
+        let idle = if first { WAIT } else { IDLE };
+        let (mut send, mut recv) = timeout(idle, conn.accept_bi()).await.ok()?.ok()?;
         let bytes = timeout(WAIT, recv.read_to_end(MAX)).await.ok()?.ok()?;
         let Ok(request) = serde_json::from_slice::<Request>(&bytes) else {
             let versions = VERSIONS.to_vec();
@@ -314,6 +314,20 @@ pub async fn connect(args: &[String], mode: Mode<'_>) -> Result<(), String> {
         .await
         .map_err(|_| "connection timeout")?
         .map_err(|_| lost)?;
+    let result = exchange(&conn, request, call, pairing).await;
+    // Say goodbye: otherwise the host keeps the connection until it times out.
+    conn.close(0u32.into(), b"done");
+    endpoint.close().await;
+    result
+}
+
+async fn exchange(
+    conn: &Connection,
+    request: Request,
+    call: bool,
+    pairing: bool,
+) -> Result<(), String> {
+    let lost = "client connection closed";
     let (mut send, mut recv) = conn.open_bi().await.map_err(|_| lost)?;
     send.write_all(&serde_json::to_vec(&request).map_err(|_| lost)?)
         .await

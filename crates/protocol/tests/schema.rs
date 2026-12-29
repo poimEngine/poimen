@@ -1174,6 +1174,14 @@ fn check(name: &str, value: Value) {
 fn public_schemas_and_examples_follow_rust_types() {
     check("request.json", json!(schemars::schema_for!(Request)));
     check("response.json", json!(schemars::schema_for!(Response)));
+    check(
+        "client-request.json",
+        json!(schemars::schema_for!(poimen_protocol::clients::Request)),
+    );
+    check(
+        "client-answer.json",
+        json!(schemars::schema_for!(poimen_protocol::clients::Answer)),
+    );
     let mut cases = serde_json::Map::new();
     for (i, (operation, result)) in examples().into_iter().enumerate() {
         let method = operation.capability();
