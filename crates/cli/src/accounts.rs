@@ -13,7 +13,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-const USAGE: &str = "usage: poimen account add PROVIDER ALIAS [--profile DIR] [--access subscription|api_key|unknown] [--default] | list | check [ALIAS|ID] | quota [ALIAS|ID] [--provider PROVIDER] [--refresh] | default ALIAS [--workspace W] | rename ALIAS NEW | unlink ALIAS|ID [--yes] | login ALIAS";
+const USAGE: &str = "usage: poimen account add PROVIDER ALIAS [--profile DIR] [--access subscription|api_key|unknown] [--default] | list | check [ALIAS|ID] | quota [ALIAS|ID] [--provider PROVIDER] [--refresh] | history [clear] [ALIAS|ID] [--provider PROVIDER] [--range 1h|24h|day|week|7d|month|plan_window] [--group-by hour|day] [--tz-offset-mins N] | default ALIAS [--workspace W] | rename ALIAS NEW | unlink ALIAS|ID [--yes] | login ALIAS";
 const PROBE_TIMEOUT: Duration = Duration::from_secs(20);
 
 fn usage() -> CliError {
@@ -117,6 +117,68 @@ pub fn run(runtime_dir: &Path, args: &[String]) -> Result<(), CliError> {
             .account_quota_until(provider, account, refresh, deadline)
             .map_err(crate::json_cli::control_error)?;
         print(&json!({ "ok": true, "accounts": accounts }));
+        return Ok(());
+    }
+    if sub == "history" {
+        use poimen_protocol::v2::history::{HistoryGranularity, HistoryRange};
+        let deadline = Instant::now() + Duration::from_secs(25);
+        let socket = poimen_daemon::socket_path(runtime_dir);
+        if args.first().map(String::as_str) == Some("clear") {
+            args.remove(0);
+            let account = match args.as_slice() {
+                [] => None,
+                [sel] => Some(sel.clone()),
+                _ => return Err(usage()),
+            };
+            let mut client = poimen_sdk::ControlClient::connect_until(&socket, deadline)
+                .map_err(crate::json_cli::control_error)?;
+            let deleted = client
+                .clear_quota_history_until(account, deadline)
+                .map_err(crate::json_cli::control_error)?;
+            print(&json!({ "ok": true, "deleted": deleted }));
+            return Ok(());
+        }
+        let provider = option(&mut args, "--provider")?;
+        let range = match option(&mut args, "--range")? {
+            Some(s) => HistoryRange::parse(&s).ok_or_else(usage)?,
+            None => HistoryRange::Last24Hours,
+        };
+        let group_by = match option(&mut args, "--group-by")? {
+            Some(s) => HistoryGranularity::parse(&s).ok_or_else(usage)?,
+            None => match range {
+                HistoryRange::LastHour | HistoryRange::Last24Hours | HistoryRange::Day => {
+                    HistoryGranularity::Hour
+                }
+                _ => HistoryGranularity::Day,
+            },
+        };
+        let tz_offset_mins = match option(&mut args, "--tz-offset-mins")? {
+            Some(s) => s.parse::<i32>().map_err(|_| usage())?,
+            None => 0,
+        };
+        let as_of_ms = match option(&mut args, "--as-of-ms")? {
+            Some(s) => Some(s.parse::<i64>().map_err(|_| usage())?),
+            None => None,
+        };
+        let account = match args.as_slice() {
+            [] => None,
+            [sel] => Some(sel.clone()),
+            _ => return Err(usage()),
+        };
+        let mut client = poimen_sdk::ControlClient::connect_until(&socket, deadline)
+            .map_err(crate::json_cli::control_error)?;
+        let history = client
+            .account_usage_history_until(
+                provider,
+                account,
+                range,
+                group_by,
+                tz_offset_mins,
+                as_of_ms,
+                deadline,
+            )
+            .map_err(crate::json_cli::control_error)?;
+        print(&json!({ "ok": true, "history": history }));
         return Ok(());
     }
     let root = root()?;
