@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """P01: exercise only an isolated release build and report measurements as JSON."""
 
+import argparse
 import errno
 import hashlib
 import json
@@ -48,12 +49,35 @@ def build():
     raise RuntimeError("cargo returned no poimen executable")
 
 
-def test_workspace(report):
-    result = sp.run(["cargo", "test", "--workspace", "--locked"], stdout=sp.PIPE, text=True)
-    print(result.stdout, file=sys.stderr)
-    totals = re.findall(r"test result: ok\. (\d+) passed; (\d+) failed; (\d+) ignored;", result.stdout)
-    passed = sum(int(t[0]) for t in totals)
-    ignored = sum(int(t[2]) for t in totals)
+def libtest_totals(output):
+    totals = re.findall(r"test result: ok\. (\d+) passed; (\d+) failed; (\d+) ignored;", output)
+    return sum(int(t[0]) for t in totals), sum(int(t[2]) for t in totals)
+
+
+def nextest_totals(output):
+    # Without filters, every test that nextest skips is an ignored one.
+    summary = re.search(r"\d+ tests? run: (\d+) passed(?:.*?(\d+) skipped)?",
+                        re.sub(r"\x1b\[[0-9;]*m", "", output))
+    return (int(summary[1]), int(summary[2] or 0)) if summary else (0, 0)
+
+
+def test_workspace(report, nextest=False):
+    if nextest:
+        # Runs the test binaries in parallel. nextest does not run doctests, so cargo test does.
+        result = sp.run(["cargo", "nextest", "run", "--workspace", "--locked", "--no-fail-fast"],
+                        stdout=sp.PIPE, stderr=sp.STDOUT, text=True)
+        print(result.stdout, file=sys.stderr)
+        passed, ignored = nextest_totals(result.stdout)
+        if not result.returncode:
+            doc = sp.run(["cargo", "test", "--workspace", "--locked", "--doc"], stdout=sp.PIPE, text=True)
+            print(doc.stdout, file=sys.stderr)
+            doc_passed, doc_ignored = libtest_totals(doc.stdout)
+            passed, ignored = passed + doc_passed, ignored + doc_ignored
+            result = doc
+    else:
+        result = sp.run(["cargo", "test", "--workspace", "--locked"], stdout=sp.PIPE, text=True)
+        print(result.stdout, file=sys.stderr)
+        passed, ignored = libtest_totals(result.stdout)
     report["workspace"] = {"passed": passed, "ignored": ignored, "exit": result.returncode}
     result.check_returncode()
     if not passed or ignored:
@@ -219,7 +243,7 @@ def sample(binary, root, row):
         until(stopped, "live processes after stop")
 
 
-def run(report, root):
+def run(report, root, only=None, nextest=False):
     report["stage"] = "socket_pty"
     if sys.platform != "linux" or platform.machine() != "x86_64" or platform.libc_ver()[0] != "glibc":
         report.update(status="unsupported_target")
@@ -232,8 +256,12 @@ def run(report, root):
 
     cpu = Path("/proc/cpuinfo").read_text().splitlines()
     report["cpu"] = next((s.split(":", 1)[1].strip() for s in cpu if s.startswith("model name")), None)
-    report["stage"] = "workspace"
-    test_workspace(report)
+    if only != "runtime":
+        report["stage"] = "workspace"
+        test_workspace(report, nextest)
+        if only == "tests":
+            report.update(stage="complete", status="passed")
+            return 0
     report["stage"] = "release"
     binary = build()
     report["sha256"] = hashlib.sha256(binary.read_bytes()).hexdigest()
@@ -255,7 +283,12 @@ def run(report, root):
 
 
 def main():
-    report = {"schema": 1, "status": "failed", "stage": "metadata", "runs": [],
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--only", choices=["tests", "runtime"],
+                        help="run only the workspace tests, or only the release build and runtime samples")
+    parser.add_argument("--nextest", action="store_true", help="run the workspace tests with cargo-nextest")
+    args = parser.parse_args()
+    report = {"only": args.only, "schema": 1, "status": "failed", "stage": "metadata", "runs": [],
               "platform": platform.platform(), "arch": platform.machine(), "cpus": os.cpu_count(),
               "python": platform.python_version(), "sessions": SESSIONS,
               "not_run": ["macOS arm64", "Linux musl", "v2 compatibility", "mesh", "host reboot", "holder loss"]}
@@ -264,7 +297,7 @@ def main():
                       dirty=bool(checked("git", "status", "--porcelain")),
                       rustc=checked("rustc", "-vV"), cargo=checked("cargo", "-V"))
         with tempfile.TemporaryDirectory(dir="/tmp", prefix="p01-") as directory:
-            return run(report, Path(directory))
+            return run(report, Path(directory), args.only, args.nextest)
     except Exception as error:
         report["error"] = str(error)
         return 1

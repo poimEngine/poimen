@@ -1,6 +1,6 @@
 //! Hosts overview and full, independently navigable network lists.
 use super::*;
-use crate::network::{Screen, TABS, Tab, ssh};
+use crate::network::{PAIRING_SCOPE, Screen, TABS, Tab, ssh};
 use crossterm::event::KeyCode;
 
 pub(super) fn draw(
@@ -115,7 +115,7 @@ pub(super) fn draw(
                     }
                     if let Some(first) = state.pending.first() {
                         lines.push(Line::styled(
-                            " WAITING TO JOIN - compare the code on both screens",
+                            " WAITING TO JOIN - verify ID and code independently",
                             accent,
                         ));
                         lines.push(Line::from(format!(
@@ -124,7 +124,10 @@ pub(super) fn draw(
                             truncate_id(&first.member),
                             first.age_secs
                         )));
-                        lines.push(Line::styled(answer_hint(state, 0), bold));
+                        lines.push(Line::styled(
+                            " a review first | d deny first | Requests to select another",
+                            bold,
+                        ));
                     }
                     lines.push(Line::default());
                     let sidebar = if state.remote_tree.hidden {
@@ -221,7 +224,7 @@ pub(super) fn draw(
                     {
                         note = match item {
                             crate::network::Item::Pair => {
-                                "Compare the code on both screens before you approve.".into()
+                                "Verify the ID and code independently before you approve.".into()
                             }
                             crate::network::Item::Invite => {
                                 "The invited ID can join without a second approval.".into()
@@ -240,19 +243,12 @@ pub(super) fn draw(
                 }
                 Tab::Requests => {
                     lines.push(Line::styled(
-                        " WAITING TO JOIN - compare the code on both screens",
+                        " WAITING TO JOIN - verify ID and code via an independent channel",
                         accent,
                     ));
-                    if state.pending.is_empty() {
-                        lines.push(Line::from(
-                            " No requests. Use Network > Pair a machine to invite one.",
-                        ));
-                    } else {
-                        for (i, _, p) in visible_rows(
-                            &state.pending,
-                            row,
-                            bottom.saturating_sub(lines.len()) as u16,
-                        ) {
+                    if let Some(request) = state.pending.get(row) {
+                        let room = bottom.saturating_sub(lines.len() + PAIRING_SCOPE.len() + 2);
+                        for (i, _, p) in visible_rows(&state.pending, row, room as u16) {
                             list_row(
                                 &mut lines,
                                 i,
@@ -265,17 +261,36 @@ pub(super) fn draw(
                                 HitAction::NetworkRow(i),
                             );
                         }
-                        if state.pending_confirm.is_some() || view.note.is_empty() {
-                            note = answer_hint(state, row);
-                        }
-                        hint = format!(
-                            "Tab section | j/k {}/{} | Enter review | Esc close",
-                            row + 1,
-                            state.pending.len()
+                        lines.push(Line::styled(format!(" ID  {}", request.member), bold));
+                        lines.push(Line::styled(
+                            format!(
+                                " Code {}  |  Approval spends this one-use invitation.",
+                                request.code
+                            ),
+                            accent,
+                        ));
+                        lines.extend(
+                            PAIRING_SCOPE
+                                .iter()
+                                .map(|line| Line::from(format!(" {line}"))),
                         );
-                        if state.pending_confirm.is_some() {
+                        if state.pending_confirm.as_ref() == Some(&request.selector()) {
+                            note = format!("Approve {} for the ID above?", request.code);
                             hint = "y approve | n cancel | Esc back".into();
+                        } else {
+                            hint = format!(
+                                "Tab section | j/k {}/{} | Enter review | d deny | Esc close",
+                                row + 1,
+                                state.pending.len()
+                            );
+                            if note.is_empty() {
+                                note = "Press a or Enter to review before approving.".into();
+                            }
                         }
+                    } else {
+                        lines.push(Line::from(
+                            " No requests. Use Network > Pair a machine to invite one.",
+                        ));
                     }
                 }
                 Tab::Ssh => {
@@ -393,6 +408,13 @@ pub(super) fn draw(
                     .collect()
             };
             lines.push(Line::styled(format!(" > {text}_"), selected));
+            if *item == crate::network::Item::Invite {
+                lines.extend(
+                    PAIRING_SCOPE
+                        .iter()
+                        .map(|line| Line::from(format!(" {line}"))),
+                );
+            }
             hint = "Enter submit | Ctrl-u clear | Esc cancel".into();
         }
         Screen::Switch(on) => {
@@ -482,18 +504,6 @@ pub(super) fn draw(
     }
     lines.push(Line::styled(format!(" {hint}"), accent));
     frame.render_widget(Paragraph::new(lines), area);
-}
-
-fn answer_hint(state: &ViewState, row: usize) -> String {
-    if let Some(code) = &state.pending_confirm
-        && state.pending.get(row).is_some_and(|p| p.code == *code)
-    {
-        format!(" Approve {code}? y = yes, n = no")
-    } else if state.network.tab == Tab::Hosts {
-        " a approve first | d deny first | Requests to select another".into()
-    } else {
-        " a approve selected | d deny selected".into()
-    }
 }
 
 fn wrap(text: &str, width: usize) -> Vec<String> {

@@ -54,6 +54,15 @@ fn examples() -> Vec<(Operation, Reply)> {
     };
     vec![
         (
+            Operation::ThreadRestore { thread: uid(20), source: uid(21), edge: threads::RestoreEdge::Start, path: None, confirm: None },
+            Reply::ThreadRestore { restore: threads::RestorePlan {
+                thread: uid(20), source: uid(21), edge: threads::RestoreEdge::Start,
+                write: vec!["src/parser.rs".into()], remove: vec![], staged: vec![], skipped: vec![],
+                warning: "Files only. The conversation stays at its current turn. Use thread fork to branch from an earlier turn.".into(),
+                confirm: "a".repeat(64), backup: None,
+            }},
+        ),
+        (
             Operation::ListResources {
                 selector: selector.clone(),
                 continuation: None,
@@ -735,6 +744,74 @@ fn examples() -> Vec<(Operation, Reply)> {
             },
         ),
         (
+            Operation::ThreadCheckpoints { thread: uid(20) },
+            Reply::ThreadCheckpoints {
+                checkpoints: threads::ThreadCheckpoints {
+                    thread: uid(20),
+                    backups: vec![],
+                    checkpoints: vec![
+                        threads::TurnCheckpoint {
+                            turn: uid(21),
+                            edge: "start".into(),
+                            state: "saved".into(),
+                            refname: Some(format!(
+                                "refs/poimen/checkpoints/{}/{}-start",
+                                uid(20),
+                                uid(21)
+                            )),
+                            commit: Some("4b825dc642cb6eb9a060e54bf8d69288fbee4904".into()),
+                            detail: None,
+                            at_ms: 1_766_880_000_000,
+                        },
+                        threads::TurnCheckpoint {
+                            turn: uid(21),
+                            edge: "end".into(),
+                            state: "failed".into(),
+                            refname: None,
+                            commit: None,
+                            detail: Some("Git failed (exit Some(128))".into()),
+                            at_ms: 1_766_880_060_000,
+                        },
+                    ],
+                    omitted: 0,
+                },
+            },
+        ),
+        (
+            Operation::ThreadDiff {
+                thread: uid(20),
+                turn: uid(21),
+            },
+            Reply::ThreadDiff {
+                diff: threads::TurnDiff {
+                    thread: uid(20),
+                    turn: uid(21),
+                    stat: " src/parser.rs | 2 +-\n 1 file changed, 1 insertion(+), 1 deletion(-)"
+                        .into(),
+                    patch: "diff --git a/src/parser.rs b/src/parser.rs\n-old\n+new\n".into(),
+                    cut: false,
+                },
+            },
+        ),
+        (
+            Operation::ThreadContinue {
+                thread: uid(20),
+                text: Some("The limit has ended. Go on.".into()),
+            },
+            Reply::Thread {
+                thread: threads::ThreadInfo {
+                    limit: Some(threads::ThreadLimit {
+                        turn: uid(21),
+                        resets_at_ms: Some(1_798_452_767_000),
+                        seen_at_ms: 1_798_449_167_000,
+                        state: "scheduled".into(),
+                        message: Some("The limit has ended. Go on.".into()),
+                    }),
+                    ..thread("Fix the parser", 4)
+                },
+            },
+        ),
+        (
             Operation::ThreadUsage { thread: uid(20) },
             Reply::ThreadUsage {
                 usage: threads::ThreadUsage {
@@ -804,6 +881,74 @@ fn examples() -> Vec<(Operation, Reply)> {
                 thread: thread("Parser", 4),
             },
         ),
+        (
+            Operation::AttachmentBegin {
+                uid: uid(40),
+                message_uid: uid(22),
+                size: 3,
+                sha256: [
+                    186, 120, 22, 191, 143, 1, 207, 234, 65, 65, 64, 222, 93, 174, 34, 35, 176, 3,
+                    97, 163, 150, 23, 122, 156, 180, 16, 255, 97, 242, 0, 21, 173,
+                ],
+            },
+            Reply::AttachmentOffset {
+                uid: uid(40),
+                confirmed: 0,
+            },
+        ),
+        (
+            Operation::AttachmentAppend {
+                uid: uid(40),
+                offset: 0,
+                data: "YWJj".into(),
+            },
+            Reply::AttachmentOffset {
+                uid: uid(40),
+                confirmed: 3,
+            },
+        ),
+        (
+            Operation::ThreadSendAttached {
+                thread: uid(20),
+                request_id: uid(22),
+                vendor: Some("claude-acp".into()),
+                text: "Read this".into(),
+                attachments: vec![uid(40)],
+            },
+            Reply::ThreadMessage {
+                message: message("queued", 1, 1),
+            },
+        ),
+        (
+            Operation::ThreadHandoff {
+                thread: uid(20),
+                vendor: "review".into(),
+                submit: None,
+            },
+            Reply::ThreadHandoff {
+                handoff: threads::HandoffPlan {
+                    thread: uid(20),
+                    from: "claude-acp".into(),
+                    vendor: "review".into(),
+                    mode: "plan".into(),
+                    context: "Review the parser.".into(),
+                    warning: "New session. Send only the edited text.".into(),
+                    confirm: "a".repeat(64),
+                },
+            },
+        ),
+        (
+            Operation::ClientManage { workspace: "w1".into(), command: poimen_protocol::clients::Manage::List },
+            Reply::Clients { workspace: "w1".into(), host: None, entries: vec![] },
+        ),
+        (
+            Operation::ThreadContext {thread:uid(20), command:v2::context::Command::Status {attempt:uid(30)}},
+            Reply::ThreadContext {context:Box::new(v2::context::Context {
+                scope:v2::context::Scope { version:1, assignment:uid(29), attempt:uid(30), origin:"a".repeat(64), machine:"b".repeat(64), workspace:"w1".into(),thread:uid(20),turn:uid(21), revision:4,provider:"claude".into(),role:"tester".into(),expires_ms:1800000000000,manifest_sha256:"e".repeat(64) },
+                manifest:v2::context::Manifest {commit:None,worktree:None,dirty:vec![],entries:vec![artifacts::ArtifactEntry{path:"objective".into(),size:5,sha256:"f".repeat(64)}],deferred:vec![]},
+                state:"approved".into(),confirm:None,transferred_bytes:5,result:None
+            })},
+        ),
     ]
 }
 
@@ -827,6 +972,7 @@ fn thread(title: &str, last: u64) -> threads::ThreadInfo {
         role: Some("reviewer".into()),
         mode: Some(threads::PermissionMode::Ask),
         forked_from: None,
+        limit: None,
     }
 }
 
@@ -1039,7 +1185,7 @@ fn public_schemas_and_examples_follow_rust_types() {
     let mut cases = serde_json::Map::new();
     for (i, (operation, result)) in examples().into_iter().enumerate() {
         let method = operation.capability();
-        let id = i as u64 + 2;
+        let id = i as u64 + 1;
         let request = json!(Request {
             id,
             deadline_ms: 800_000,
