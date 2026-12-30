@@ -125,8 +125,9 @@ class TerminalContractTest(unittest.TestCase):
     BINARY: str = ""
 
     def setUp(self) -> None:
-        base_tmp = "/tmp" if Path("/tmp").is_dir() else None
-        self.tmp = Path(tempfile.mkdtemp(prefix="p-tc36-", dir=base_tmp))
+        base_tmp = Path("/private/tmp") if Path("/private/tmp").is_dir() else Path("/tmp")
+        dir_arg = str(base_tmp.resolve()) if base_tmp.is_dir() else None
+        self.tmp = Path(tempfile.mkdtemp(prefix="p-tc36-", dir=dir_arg)).resolve()
         self.env = clean_env(self.tmp)
         self.runtime = self.tmp / "run"
         self.daemon: sp.Popen | None = None
