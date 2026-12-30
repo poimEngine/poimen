@@ -55,7 +55,7 @@ pub(super) fn start(shared: &Shared, conn: &UnixStream, action: Action) -> Outco
     {
         return Err(invalid("invalid cwd or workspace"));
     }
-    if goal.trim().is_empty()
+    if (goal.trim().is_empty() && task_uid.is_none())
         || goal.len() > 8192
         || pattern_name.len() > 128
         || command_override
@@ -66,10 +66,6 @@ pub(super) fn start(shared: &Shared, conn: &UnixStream, action: Action) -> Outco
             "invalid pattern name, command or goal (1..8192 bytes)",
         ));
     }
-    let task = task_uid
-        .map(|s| Uuid::parse_str(&s))
-        .transpose()
-        .map_err(invalid)?;
     let mut flow = Flow::from_json(flow_json.as_bytes()).map_err(invalid)?;
     if !flow.is_event_driven() {
         return Err(invalid("expected an event-driven flow"));
@@ -159,10 +155,24 @@ pub(super) fn start(shared: &Shared, conn: &UnixStream, action: Action) -> Outco
         .collect();
     let json = serde_json::to_string(&flow).map_err(invalid)?;
     let db = lock(&shared.store);
+    let (task, goal) = if let Some(key) = task_uid {
+        let (uid, default_goal) = db.task_goal(&ws, &key).map_err(invalid)?;
+        let effective_goal = if goal.trim().is_empty() {
+            default_goal
+        } else {
+            goal
+        };
+        (Some(uid), effective_goal)
+    } else {
+        (None, goal)
+    };
     let run = db
         .event_transaction(|| {
-            let run =
-                db.create_event_run(id, &ws, &pattern_name, &json, &goal, &cwd, task, now())?;
+            let ts = now();
+            let run = db.create_event_run(id, &ws, &pattern_name, &json, &goal, &cwd, task, ts)?;
+            if let Some(uid) = task {
+                db.sync_task_from_event_run(uid, State::Starting, None, ts)?;
+            }
             for t in &flow.topics {
                 db.create_scoped_bus_topic(
                     &t.name,

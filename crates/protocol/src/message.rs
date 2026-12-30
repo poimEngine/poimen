@@ -105,6 +105,11 @@ pub struct Request {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum RequestBody {
+    Backlog {
+        #[serde(with = "workspace_id")]
+        workspace: WorkspaceId,
+        action: Box<crate::coordination::TaskAction>,
+    },
     CapacityTask {
         #[serde(with = "workspace_id")]
         workspace: WorkspaceId,
@@ -530,6 +535,9 @@ pub struct Response {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum ResponseBody {
+    Backlog {
+        data: serde_json::Value,
+    },
     CapacityTask {
         task: Box<crate::capacity::CapacityTask>,
     },

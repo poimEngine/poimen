@@ -190,8 +190,11 @@ pub(super) fn agent(
             })
             .collect();
         let persona = agent.persona.as_deref().unwrap_or(&agent.role);
+        let task = run
+            .task_uid
+            .and_then(|uid| db.task_by_uid(&run.workspace, uid).ok().flatten());
         return Ok(
-            json!({"run_uid":id,"task_uid":run.task_uid,"goal":run.goal,"pattern":run.pattern_name,
+            json!({"run_uid":id,"task_uid":run.task_uid,"task":task,"goal":run.goal,"pattern":run.pattern_name,
             "state":run.state,"persona":persona,"agent":agent,"coordinator":flow.coordinator,"topics":flow.topics,"nodes":topology}),
         );
     }

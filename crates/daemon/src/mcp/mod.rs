@@ -351,6 +351,68 @@ fn execute(
             super::event_runs::agent(shared, pane, attempt, action)
                 .map_err(|(code, msg)| CoordErr::with_msg(code, msg))
         }
+        TaskList {
+            state,
+            include_archived,
+        } => {
+            let ws = pane.workspace().to_string();
+            lock(&shared.store)
+                .list_tasks(&ws, state.as_deref(), include_archived.unwrap_or(false))
+                .map_err(|e| CoordErr::with_msg(ErrorCode::InvalidRequest, e.to_string()))
+        }
+        TaskShow { task_id } => {
+            let ws = pane.workspace().to_string();
+            lock(&shared.store)
+                .show_task(&ws, &task_id)
+                .map_err(|e| CoordErr::with_msg(ErrorCode::InvalidRequest, e.to_string()))
+        }
+        TaskUpdate {
+            task_id,
+            check_criteria,
+            uncheck_criteria,
+            add_subtasks,
+            toggle_subtasks,
+            state,
+            reason,
+            link_pr,
+        } => {
+            if scope.policy.read_only || scope.policy.permission_ceiling == "deny" {
+                return Err(CoordErr::with_msg(
+                    ErrorCode::PermissionDenied,
+                    "read-only or deny-ceiling role cannot update tasks",
+                ));
+            }
+            if state
+                .as_deref()
+                .is_some_and(|s| s.trim().eq_ignore_ascii_case("archived"))
+            {
+                return Err(CoordErr::with_msg(
+                    ErrorCode::PermissionDenied,
+                    "only operators may archive tasks",
+                ));
+            }
+            let ws = pane.workspace().to_string();
+            let prs: Vec<String> = link_pr.into_iter().collect();
+            lock(&shared.store)
+                .update_task(
+                    &ws,
+                    &task_id,
+                    None,
+                    None,
+                    None,
+                    check_criteria.as_deref().unwrap_or(&[]),
+                    uncheck_criteria.as_deref().unwrap_or(&[]),
+                    add_subtasks.as_deref().unwrap_or(&[]),
+                    toggle_subtasks.as_deref().unwrap_or(&[]),
+                    &[],
+                    state,
+                    reason,
+                    &[],
+                    &prs,
+                    false,
+                )
+                .map_err(|e| CoordErr::with_msg(ErrorCode::InvalidRequest, e.to_string()))
+        }
         RunChecks {
             command,
             cwd,

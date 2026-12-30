@@ -739,7 +739,7 @@ fn run_pattern_launch(
                 confirm = true;
                 i += 1;
             }
-            "--task-id" => {
+            "--task" | "--task-id" => {
                 task_uid = Some(
                     args.get(i + 1)
                         .ok_or_else(|| usage("missing task id"))?

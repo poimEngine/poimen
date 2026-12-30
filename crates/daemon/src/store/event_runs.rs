@@ -333,6 +333,9 @@ impl Store {
                 ],
             )
             .map_err(db_err)?;
+        if let Some(task_uid) = self.get_event_run(run_uid)?.and_then(|r| r.task_uid) {
+            self.sync_task_from_event_run(task_uid, state, reason, now_ms)?;
+        }
         Ok(())
     }
 

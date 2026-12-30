@@ -144,6 +144,31 @@ poimen pattern stop <RUN_UID>
   - `poimen_report_done` (`report-done --summary TEXT`): cierra el run como `done` (solo el coordinador).
 - **Concurrencia y confirmación:** los agentes en reposo que pertenecen a runs terminados (`done`, `failed`, `stopped`) siguen contabilizando memoria pero no consumen plazas de `session.max_concurrent`. Lanzar un patrón exige `--confirm` explícito e informa si se supera la cuota de concurrencia o la memoria disponible.
 
+## Tareas pendientes del espacio (`poimen task`)
+
+Lista persistente en SQLite por espacio de trabajo, independiente de los runs y distinta del monitor de procesos/validaciones `:tasks` de la TUI:
+
+```bash
+poimen task new "Añadir endpoint de sesiones" \
+  --spec "Validar tokens y cubrir casos de expiración" \
+  --criteria "Pruebas unitarias en verde" \
+  --criteria "Documentación actualizada" \
+  --subtask "Crear controlador" \
+  --subtask "Escribir pruebas"
+poimen task list
+poimen task show 1
+poimen task edit 1 --check-criterion 1 --toggle-subtask 1 --link-pr https://github.com/org/repo/pull/42
+poimen task import https://github.com/org/repo/issues/12
+poimen task archive 1
+poimen task restore 1
+poimen task delete 1
+```
+
+- **Estados:** `new`, `in_run`, `blocked`, `done`, `cancelled` y `archived`.
+- **Importación segura de issues:** `poimen task import <ISSUE_URL>` limpia secuencias de control/bidi, extrae casillas Markdown (`- [ ]` / `- [x]`) y PRs enlazados, marca `untrusted_source = true` y envuelve el texto como dato externo no confiable al entregarlo a los agentes.
+- **Ejecutar con un patrón:** `poimen pattern run <PATRÓN> --task <ID> --confirm` enlaza el run con la tarea (`state = in_run`), entrega su especificación y criterios a los agentes (incluidos en `poimen_task_context`), cierra la tarea como `done` al completarse el run o la marca `blocked` con el motivo si el run queda `stalled`.
+- **Herramientas MCP / `agent coord` según rol:** `poimen_task_list` (`task-list`) y `poimen_task_show` (`task-show`) permiten lectura dentro del mismo espacio; `poimen_task_update` (`task-update`) permite marcar criterios, subtareas, enlazar PRs y actualizar estado solo a roles con escritura (`permission_ceiling != deny` y `read_only = false`) sin permitir archivar ni borrar.
+
 ## Usar un cliente MCP
 
 Configura el cliente que corre dentro del panel del agente para iniciar un
