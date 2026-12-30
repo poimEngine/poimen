@@ -1,5 +1,87 @@
 {
   "$defs": {
+    "AccountQuotaReport": {
+      "additionalProperties": false,
+      "description": "Quota snapshot for a single registered provider account. Accounts are never summed together.",
+      "properties": {
+        "account_id": {
+          "type": "string"
+        },
+        "age_secs": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "alias": {
+          "type": "string"
+        },
+        "credits": {
+          "items": {
+            "$ref": "#/$defs/CreditBalance"
+          },
+          "type": "array"
+        },
+        "identity_fingerprint": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "limits": {
+          "items": {
+            "$ref": "#/$defs/QuotaLimit"
+          },
+          "type": "array"
+        },
+        "observed_at_ms": {
+          "format": "int64",
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "provider": {
+          "type": "string"
+        },
+        "retry_after_secs": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "spend": {
+          "items": {
+            "$ref": "#/$defs/SpendPeriod"
+          },
+          "type": "array"
+        },
+        "stale": {
+          "default": false,
+          "type": "boolean"
+        },
+        "stale_reason": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "status": {
+          "$ref": "#/$defs/QuotaStatus"
+        }
+      },
+      "required": [
+        "account_id",
+        "alias",
+        "provider",
+        "status"
+      ],
+      "type": "object"
+    },
     "ArtifactChunk": {
       "additionalProperties": false,
       "properties": {
@@ -391,6 +473,53 @@
         "manifest",
         "state",
         "transferred_bytes"
+      ],
+      "type": "object"
+    },
+    "CreditBalance": {
+      "additionalProperties": false,
+      "description": "Prepaid or plan credit balance, kept separate from subscription quota percentages.",
+      "properties": {
+        "id": {
+          "type": "string"
+        },
+        "observed_at_ms": {
+          "format": "int64",
+          "type": "integer"
+        },
+        "remaining": {
+          "format": "double",
+          "type": [
+            "number",
+            "null"
+          ]
+        },
+        "resets_at_ms": {
+          "format": "int64",
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "source": {
+          "type": "string"
+        },
+        "total": {
+          "format": "double",
+          "type": [
+            "number",
+            "null"
+          ]
+        },
+        "unit": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "id",
+        "source",
+        "observed_at_ms",
+        "unit"
       ],
       "type": "object"
     },
@@ -985,6 +1114,53 @@
       ],
       "type": "object"
     },
+    "MeasurementState": {
+      "oneOf": [
+        {
+          "additionalProperties": false,
+          "properties": {
+            "kind": {
+              "const": "known",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "kind": {
+              "const": "unknown",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "kind": {
+              "const": "invalid",
+              "type": "string"
+            },
+            "reason": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "reason"
+          ],
+          "type": "object"
+        }
+      ]
+    },
     "Next": {
       "oneOf": [
         {
@@ -1305,6 +1481,183 @@
         "place",
         "version",
         "text"
+      ],
+      "type": "object"
+    },
+    "QuotaLimit": {
+      "additionalProperties": false,
+      "description": "One subscription/plan limit. A limit shared across multiple models is recorded\nonce with `models` listing the covered models rather than duplicated.",
+      "properties": {
+        "age_secs": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "exhausted": {
+          "default": false,
+          "type": "boolean"
+        },
+        "id": {
+          "type": "string"
+        },
+        "measurement": {
+          "$ref": "#/$defs/QuotaMeasurement"
+        },
+        "model_group": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "models": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "observed_at_ms": {
+          "format": "int64",
+          "type": "integer"
+        },
+        "source": {
+          "type": "string"
+        },
+        "unit": {
+          "$ref": "#/$defs/QuotaUnit"
+        },
+        "window": {
+          "$ref": "#/$defs/QuotaWindow"
+        }
+      },
+      "required": [
+        "id",
+        "source",
+        "observed_at_ms",
+        "age_secs",
+        "window",
+        "unit",
+        "measurement"
+      ],
+      "type": "object"
+    },
+    "QuotaMeasurement": {
+      "additionalProperties": false,
+      "description": "Consumed and remaining quota measurement preserving exact `0%`, unknown, and invalid values.",
+      "properties": {
+        "remaining": {
+          "format": "double",
+          "type": [
+            "number",
+            "null"
+          ]
+        },
+        "remaining_pct": {
+          "format": "double",
+          "type": [
+            "number",
+            "null"
+          ]
+        },
+        "state": {
+          "$ref": "#/$defs/MeasurementState"
+        },
+        "total": {
+          "format": "double",
+          "type": [
+            "number",
+            "null"
+          ]
+        },
+        "used": {
+          "format": "double",
+          "type": [
+            "number",
+            "null"
+          ]
+        },
+        "used_pct": {
+          "format": "double",
+          "type": [
+            "number",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "state"
+      ],
+      "type": "object"
+    },
+    "QuotaStatus": {
+      "enum": [
+        "ok",
+        "partial",
+        "exhausted",
+        "no_data",
+        "stale",
+        "unavailable",
+        "unsupported"
+      ],
+      "type": "string"
+    },
+    "QuotaUnit": {
+      "enum": [
+        "percent",
+        "requests",
+        "tokens",
+        "credits",
+        "currency",
+        "messages",
+        "unknown"
+      ],
+      "type": "string"
+    },
+    "QuotaWindow": {
+      "additionalProperties": false,
+      "description": "Time window declared by the provider. Never inferred from limit ordering.",
+      "properties": {
+        "duration_secs": {
+          "description": "Duration in seconds when declared by the provider (e.g. 3600 = 1h, 18000 = 5h,\n604800 = 7d, 2592000 = 30d). `None` when unknown.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "ends_at_ms": {
+          "format": "int64",
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "kind": {
+          "$ref": "#/$defs/WindowKind"
+        },
+        "label": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "resets_at_ms": {
+          "format": "int64",
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "starts_at_ms": {
+          "format": "int64",
+          "type": [
+            "integer",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "kind"
       ],
       "type": "object"
     },
@@ -2090,6 +2443,25 @@
         },
         {
           "properties": {
+            "accounts": {
+              "items": {
+                "$ref": "#/$defs/AccountQuotaReport"
+              },
+              "type": "array"
+            },
+            "type": {
+              "const": "account_quota",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "accounts"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
             "code": {
               "type": "string"
             },
@@ -2463,6 +2835,64 @@
         "state",
         "version",
         "ahead"
+      ],
+      "type": "object"
+    },
+    "SpendPeriod": {
+      "additionalProperties": false,
+      "description": "Monetary spend per currency and period, separate from subscription quota, credits,\nturn tokens, context window, and host system memory.",
+      "properties": {
+        "currency": {
+          "type": "string"
+        },
+        "ends_at_ms": {
+          "format": "int64",
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "id": {
+          "type": "string"
+        },
+        "limit": {
+          "format": "double",
+          "type": [
+            "number",
+            "null"
+          ]
+        },
+        "observed_at_ms": {
+          "format": "int64",
+          "type": "integer"
+        },
+        "period": {
+          "type": "string"
+        },
+        "source": {
+          "type": "string"
+        },
+        "spent": {
+          "format": "double",
+          "type": [
+            "number",
+            "null"
+          ]
+        },
+        "starts_at_ms": {
+          "format": "int64",
+          "type": [
+            "integer",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "id",
+        "source",
+        "observed_at_ms",
+        "currency",
+        "period"
       ],
       "type": "object"
     },
@@ -3549,6 +3979,14 @@
         "turns"
       ],
       "type": "object"
+    },
+    "WindowKind": {
+      "enum": [
+        "rolling",
+        "fixed",
+        "unknown"
+      ],
+      "type": "string"
     }
   },
   "$schema": "https://json-schema.org/draft/2020-12/schema",
