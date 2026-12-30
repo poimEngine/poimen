@@ -60,6 +60,12 @@ En la paleta usa `:spawn coder --skill debug --no-skill write-tests Investigar l
 
 Cada agente recibe una copia privada de sus skills al arrancar. Crear, editar, adjuntar, desactivar o restaurar una skill no cambia la copia de un agente que ya está en marcha: se aplica la próxima vez que arranque. Por eso los comandos `skill` y `role add-skill` responden con `"takes_effect": "next_start"`.
 
+En la TUI, `R` (`:roles`) y `S` (`:skills`) abren el estudio interactivo de **Roles, Skills y Lanzamiento (`1:Roles` / `2:Skills` / `3:Spawn`)**:
+- Todo selector de rol (Roles, Spawn y el formulario de agentes del Estudio de Patrones) incluye **`+ nuevo rol…`**; al guardar regresa automáticamente con el nuevo rol seleccionado.
+- El editor de roles muestra vendor/modelo entre los configurados (marcando los instalados en `PATH`), `fallback`, `must_differ_from`, `worktree`, techo de permisos, edición del `prompt` en `$EDITOR` (`Ctrl-e`), casillas de skills (`c`) y el impacto previo (agentes vivos y patrones que usan ese rol). Guardar en `--project` sigue impidiendo definir vendors o subir permisos.
+- El editor de skills permite crear desde plantilla con front matter YAML validado (`n`), editar `SKILL.md` en `$EDITOR` (`e`), ver la precedencia ganadora y niveles sombreados, alternar `global` (`g`) o `disabled` (`d`), asignar a roles con casillas (`a`) y restaurar una incluida (`r`).
+- La pestaña **Spawn (`3`)** marca las skills heredadas del rol y permite activar/desactivar skills solo para ese lanzamiento concreto. Al guardar un rol o una skill se listan los agentes vivos afectados recordando que el cambio surte efecto en `next_start`.
+
 ## Plantillas incluidas
 
 - **10 patrones reales por eventos (Flow v2):** `@orchestrator-worker`, `@hierarchical`, `@blackboard`, `@market`, `@reflection-loop`, `@tdd`, `@agentcoder`, `@mutation-testing`, `@planner-workers-reviewer` y `@self-debug`. Cada uno define `kind`, guía (`summary`, `when_to_use`, `example`), `persona` por agente, tópicos con `max_messages` en todos los bucles y grupos de consumo para sus réplicas. Se ejecutan con `poimen pattern run <PATRÓN> "<OBJETIVO>" --confirm` y se controlan con `poimen pattern runs|status|pause|resume|stop`.

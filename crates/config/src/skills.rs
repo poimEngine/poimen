@@ -615,6 +615,36 @@ pub fn create_skill_file(
     Ok(skill_path)
 }
 
+/// Validate YAML front matter and save `<base_skills_dir>/<name>/SKILL.md` (`0700`/`0600`).
+pub fn save_skill_markdown(
+    base_skills_dir: &Path,
+    name: &str,
+    raw_markdown: &str,
+    overwrite: bool,
+) -> io::Result<PathBuf> {
+    validate_slug(name).map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
+    if name == "_global" {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "reserved skill name '_global'",
+        ));
+    }
+    if raw_markdown.len() as u64 > MAX_SKILL_BYTES {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "skill exceeds 64 KiB",
+        ));
+    }
+    let skill_dir = base_skills_dir.join(name);
+    check_root(base_skills_dir)?;
+    check_directory(&skill_dir)?;
+    let skill_path = skill_dir.join("SKILL.md");
+    parse_skill_md(name, raw_markdown, &skill_path)
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
+    write_private(&skill_path, raw_markdown.as_bytes(), overwrite)?;
+    Ok(skill_path)
+}
+
 /// Remove a user/project skill folder on disk (restoring a built-in if one exists).
 pub fn reset_or_delete_skill_dir(skills_dir: &Path, name: &str) -> io::Result<bool> {
     validate_slug(name).map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;

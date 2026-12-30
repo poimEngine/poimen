@@ -38,7 +38,8 @@ pub use roles::{
     PermissionCeiling, ResolvedVendor, RoleResourceTier, RoleSpec, VendorSkillsMode, VendorSpec,
     builtin_roles, builtin_vendors, delete_role_in_toml, export_role_toml, is_command_on_path,
     mutate_role_skill_in_toml, parse_imported_roles_toml, resolve_vendor_for_role,
-    resolve_vendor_for_role_with_capabilities, upsert_role_in_toml, validate_roles_and_vendors,
+    resolve_vendor_for_role_with_capabilities, upsert_project_roles, upsert_role_in_toml,
+    validate_roles_and_vendors,
 };
 pub use schema::{
     Agents, BorderStyle, Config, ConfigError, KeymapConfig, Mesh, RgbColor, SCHEMA_VERSION,
@@ -48,7 +49,7 @@ pub use skills::{
     SkillDoc, SkillTier, SkillsConfig, builtin_skills, create_skill_file,
     detect_repo_language_skills, effective_skills_for_role, load_skill_catalog,
     mutate_skills_list_in_toml, parse_skill_md, project_skills_dir, reset_or_delete_skill_dir,
-    user_skills_dir, validate_slug, write_session_skills_bundle,
+    save_skill_markdown, user_skills_dir, validate_slug, write_session_skills_bundle,
 };
 pub use worktree::{
     DEFAULT_WORKTREE_TIMEOUT_SECS, MAX_WORKTREE_SCRIPT_ARGS, MAX_WORKTREE_TIMEOUT_SECS,
