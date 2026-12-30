@@ -118,7 +118,8 @@ COMMANDS:
   thread steer THREAD [-- TEXT...] | stop THREAD | queue <list|edit|remove|clear|resume> THREAD
   thread requests [THREAD] | answer THREAD REQUEST (--option ID | --form JSON|- | --reject)
                                Talk with an agent whose vendor has `acp_mode` (JSON)
-  pattern <list|show|plan|run> Inspect flows, preview typed plans, or launch classic patterns
+  pattern <list|show|new|duplicate|validate|delete|plan|run>
+                               Manage, validate, preview or launch patterns (project > user > built-in)
   pattern start FILE|@NAME --workspace W --revision REV [--request-id UUIDv7] -- GOAL...
   pattern <status|cancel|resume> W RUN
   pattern output W RUN NODE    Read a verified node result
@@ -367,8 +368,17 @@ where
                 })?;
             thread::run(&runtime, &rest)
         }
-        "pattern" if rest.first().is_some_and(|s| s == "plan") => {
-            roles_cli::plan_pattern(&rest[1..])
+        "pattern"
+            if matches!(
+                rest.first().map(String::as_str),
+                Some("plan" | "list" | "show" | "new" | "duplicate" | "validate" | "delete")
+            ) =>
+        {
+            if rest[0] == "plan" {
+                roles_cli::plan_pattern(&rest[1..])
+            } else {
+                roles_cli::run_pattern(Path::new(""), &rest)
+            }
         }
         "pattern" => {
             let (runtime, rest) =

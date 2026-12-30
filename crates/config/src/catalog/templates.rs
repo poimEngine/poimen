@@ -29,23 +29,24 @@ fn build() -> BTreeMap<&'static str, Flow> {
                    steps: &[(&str, &str, &[&str])]| {
         let mut flow = Flow {
             version: VERSION,
+            kind: None,
             coordinator: "plan".into(),
             description: Some(description.into()),
+            summary: None,
+            when_to_use: None,
+            example: None,
             max_attempts: Some(max_attempts),
             timeout_secs: Some(timeout_secs),
+            topics: Vec::new(),
             nodes: Vec::new(),
             edges: Vec::new(),
         };
         for &(id, role, deps) in std::iter::once(&("plan", "brain", &[][..])).chain(steps) {
             let mut node = Node {
-                id: id.into(),
-                role: role.into(),
-                inputs: Vec::new(),
-                output: "json".into(),
-                position: None,
                 max_attempts: Some(max_attempts),
                 timeout_secs: Some(timeout_secs),
                 max_permission_ceiling: Some(default_ceiling_for_role(role).into()),
+                ..Node::simple(id, role, "json")
             };
             for &from in deps {
                 node.inputs.push(Input {

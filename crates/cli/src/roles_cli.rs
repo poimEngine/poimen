@@ -216,56 +216,421 @@ pub fn plan_pattern(args: &[String]) -> Result<(), CliError> {
 pub fn run_pattern(runtime_dir: &Path, args: &[String]) -> Result<(), CliError> {
     let Some(sub) = args.first().map(String::as_str) else {
         return Err(usage(
-            "usage: poimen pattern <list|show|plan|run> [NAME] [TASK...]",
+            "usage: poimen pattern <list|show|new|duplicate|validate|delete|plan|run> ...",
         ));
     };
     let env = load_env()?;
     match sub {
-        "list" => {
-            let list: Vec<Value> = env
-                .config
-                .patterns
-                .values()
-                .map(|p| {
-                    json!({
-                        "name": p.name,
-                        "description": p.description,
-                        "roles": p.steps.iter().map(|s| s.role.as_str()).collect::<Vec<_>>(),
-                        "builtin": p.builtin,
-                    })
-                })
-                .collect();
-            print_json(&json!({ "ok": true, "patterns": list }));
-            Ok(())
-        }
-        "show" => {
-            let name = args
-                .get(1)
-                .ok_or_else(|| usage("usage: poimen pattern show <NAME>"))?;
-            let Some(p) = env.config.patterns.get(name) else {
-                return Err(runtime_err(
-                    "unknown_pattern",
-                    format!("unknown pattern {name:?}"),
-                ));
-            };
-            print_json(&json!({
-                "ok": true,
-                "pattern": {
-                    "name": p.name,
-                    "description": p.description,
-                    "builtin": p.builtin,
-                    "steps": p.steps.iter().map(|s| json!({
-                        "role": s.role,
-                        "task_hint": s.task_hint,
-                    })).collect::<Vec<_>>(),
-                    "ascii_tree": render_pattern_ascii_tree(p),
-                }
-            }));
-            Ok(())
-        }
+        "list" => run_pattern_list(&env),
+        "show" => run_pattern_show(&env, &args[1..]),
+        "new" => run_pattern_new(&env, &args[1..]),
+        "duplicate" => run_pattern_duplicate(&env, &args[1..]),
+        "validate" => run_pattern_validate(&env, &args[1..]),
+        "delete" => run_pattern_delete(&env, &args[1..]),
         "run" => run_pattern_launch(runtime_dir, &env, &args[1..]),
         other => Err(usage(format!("unknown pattern subcommand {other:?}"))),
     }
+}
+
+fn render_flow_ascii(name: &str, flow: &poimen_domain::flow::Flow) -> Vec<String> {
+    let mut lines = vec![format!(
+        "Pattern @{name} (v{} {} · coordinator: {})",
+        flow.version,
+        flow.effective_kind().as_str(),
+        flow.coordinator
+    )];
+    if !flow.topics.is_empty() {
+        lines.push("  Topics:".into());
+        for t in &flow.topics {
+            let cap = t
+                .max_messages
+                .map(|m| format!(" max={m}"))
+                .unwrap_or_default();
+            lines.push(format!("    [{}] partitions={}{cap}", t.name, t.partitions));
+        }
+    }
+    lines.push("  Nodes:".into());
+    for n in &flow.nodes {
+        let mut flags = Vec::new();
+        if n.start {
+            flags.push("start".to_string());
+        }
+        if n.effective_replicas() > 1 {
+            flags.push(format!(
+                "x{} @{}",
+                n.effective_replicas(),
+                n.effective_consumer_group()
+            ));
+        }
+        if let Some(v) = &n.vendor {
+            flags.push(format!("vendor={v}"));
+        }
+        if let Some(m) = &n.model {
+            flags.push(format!("model={m}"));
+        }
+        let meta = if flags.is_empty() {
+            String::new()
+        } else {
+            format!(" [{}]", flags.join(" "))
+        };
+        let mut io = Vec::new();
+        if !n.consumes.is_empty() {
+            io.push(format!("in:{}", n.consumes.join(",")));
+        }
+        if !n.publishes.is_empty() {
+            io.push(format!("out:{}", n.publishes.join(",")));
+        }
+        let io_str = if io.is_empty() {
+            String::new()
+        } else {
+            format!(" ({})", io.join(" | "))
+        };
+        lines.push(format!("    {} ({}){meta}{io_str}", n.id, n.role));
+    }
+    if !flow.edges.is_empty() {
+        lines.push("  Edges:".into());
+        for e in &flow.edges {
+            lines.push(format!("    {} -> {}.{}", e.from, e.to, e.input));
+        }
+    }
+    lines
+}
+
+fn run_pattern_list(env: &LoadedEnv) -> Result<(), CliError> {
+    let ordered: Vec<Value> = env
+        .config
+        .patterns
+        .values()
+        .map(|p| {
+            json!({
+                "name": p.name,
+                "description": p.description,
+                "roles": p.steps.iter().map(|s| s.role.as_str()).collect::<Vec<_>>(),
+                "builtin": p.builtin,
+            })
+        })
+        .collect();
+    let resolved = poimen_config::patterns::resolve_all_patterns(&env.config_root, &env.cwd)
+        .map_err(|e| runtime_err("pattern_catalog_error", e))?;
+    let flows: Vec<Value> = resolved
+        .into_iter()
+        .map(|r| {
+            json!({
+                "name": r.name,
+                "reference": format!("@{}", r.name),
+                "tier": r.tier.as_str(),
+                "layers": r.layers.iter().map(|t| t.as_str()).collect::<Vec<_>>(),
+                "path": r.path.map(|p| p.display().to_string()),
+                "version": r.flow.version,
+                "kind": r.flow.effective_kind().as_str(),
+                "coordinator": r.flow.coordinator,
+                "description": r.flow.description,
+                "summary": r.flow.summary,
+                "when_to_use": r.flow.when_to_use,
+                "example": r.flow.example,
+                "nodes_count": r.flow.nodes.len(),
+                "topics_count": r.flow.topics.len(),
+                "builtin": r.tier == poimen_config::patterns::PatternTier::Builtin,
+            })
+        })
+        .collect();
+    print_json(&json!({ "ok": true, "patterns": ordered, "flows": flows }));
+    Ok(())
+}
+
+fn run_pattern_show(env: &LoadedEnv, args: &[String]) -> Result<(), CliError> {
+    let name = args
+        .first()
+        .ok_or_else(|| usage("usage: poimen pattern show <NAME|@NAME|FILE>"))?;
+
+    // Preserve classic ordered patterns when queried by bare name unless overridden by a typed flow.
+    if !name.starts_with('@')
+        && !name.contains('/')
+        && !name.ends_with(".toml")
+        && !name.ends_with(".json")
+        && let Some(p) = env.config.patterns.get(name)
+        && poimen_config::patterns::resolve_pattern(&env.config_root, &env.cwd, name).is_err()
+    {
+        print_json(&json!({
+            "ok": true,
+            "pattern": {
+                "name": p.name,
+                "description": p.description,
+                "builtin": p.builtin,
+                "steps": p.steps.iter().map(|s| json!({
+                    "role": s.role,
+                    "task_hint": s.task_hint,
+                })).collect::<Vec<_>>(),
+                "ascii_tree": render_pattern_ascii_tree(p),
+            }
+        }));
+        return Ok(());
+    }
+
+    let resolved = poimen_config::patterns::resolve_pattern(&env.config_root, &env.cwd, name)
+        .map_err(|e| runtime_err("unknown_pattern", e))?;
+    let diagnostics =
+        poimen_config::patterns::validate_flow_with_config(&resolved.flow, &env.config);
+    let ascii = render_flow_ascii(&resolved.name, &resolved.flow);
+    print_json(&json!({
+        "ok": true,
+        "pattern": {
+            "name": resolved.name,
+            "reference": format!("@{}", resolved.name),
+            "tier": resolved.tier.as_str(),
+            "layers": resolved.layers.iter().map(|t| t.as_str()).collect::<Vec<_>>(),
+            "path": resolved.path.map(|p| p.display().to_string()),
+            "version": resolved.flow.version,
+            "kind": resolved.flow.effective_kind().as_str(),
+            "flow": resolved.flow,
+            "diagnostics": diagnostics,
+            "ascii_tree": ascii,
+        }
+    }));
+    Ok(())
+}
+
+fn require_explicit_scope(
+    project: bool,
+    user: bool,
+    cmd_usage: &str,
+) -> Result<poimen_config::patterns::PatternScope, CliError> {
+    match (project, user) {
+        (true, false) => Ok(poimen_config::patterns::PatternScope::Project),
+        (false, true) => Ok(poimen_config::patterns::PatternScope::User),
+        (true, true) => Err(usage("specify only one of --project or --user")),
+        (false, false) => Err(usage(format!(
+            "explicit scope required (--project or --user): {cmd_usage}"
+        ))),
+    }
+}
+
+fn run_pattern_new(env: &LoadedEnv, args: &[String]) -> Result<(), CliError> {
+    const CMD_USAGE: &str = "usage: poimen pattern new <NAME> (--project | --user) [--kind <dag|orchestrator-worker|hierarchical|blackboard|market>] [--from <REF>] [--description <TEXT>] [--force]";
+    let Some(name) = args.first().filter(|a| !a.starts_with('-')) else {
+        return Err(usage(CMD_USAGE));
+    };
+    validate_slug(name).map_err(usage)?;
+
+    let mut project = false;
+    let mut user = false;
+    let mut force = false;
+    let mut kind = poimen_domain::flow::FlowKind::OrchestratorWorker;
+    let mut kind_set = false;
+    let mut from_ref: Option<String> = None;
+    let mut description: Option<String> = None;
+
+    let mut i = 1;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--project" => {
+                project = true;
+                i += 1;
+            }
+            "--user" => {
+                user = true;
+                i += 1;
+            }
+            "--force" => {
+                force = true;
+                i += 1;
+            }
+            "--kind" => {
+                let raw = args
+                    .get(i + 1)
+                    .ok_or_else(|| usage("--kind requires a value"))?;
+                kind = poimen_domain::flow::FlowKind::parse_str(raw).ok_or_else(|| {
+                    usage(format!(
+                        "invalid --kind {raw:?}; expected dag|orchestrator-worker|hierarchical|blackboard|market"
+                    ))
+                })?;
+                kind_set = true;
+                i += 2;
+            }
+            "--from" => {
+                let raw = args
+                    .get(i + 1)
+                    .ok_or_else(|| usage("--from requires a pattern name or file"))?;
+                from_ref = Some(raw.clone());
+                i += 2;
+            }
+            "--description" => {
+                let raw = args
+                    .get(i + 1)
+                    .ok_or_else(|| usage("--description requires text"))?;
+                description = Some(raw.clone());
+                i += 2;
+            }
+            other => return Err(usage(format!("unknown option {other:?}; {CMD_USAGE}"))),
+        }
+    }
+
+    let scope = require_explicit_scope(project, user, CMD_USAGE)?;
+    let flow = if let Some(source) = from_ref.as_deref() {
+        let mut f = poimen_config::patterns::resolve_pattern(&env.config_root, &env.cwd, source)
+            .map_err(|e| runtime_err("unknown_pattern", e))?
+            .flow;
+        if kind_set {
+            f.version = poimen_domain::flow::VERSION_V2;
+            f.kind = Some(kind);
+        }
+        if let Some(desc) = description {
+            f.description = Some(desc);
+        }
+        f
+    } else {
+        poimen_config::patterns::starter_flow_for_kind(kind, description)
+    };
+
+    if let Some(err) = poimen_config::patterns::validate_flow_with_config(&flow, &env.config)
+        .into_iter()
+        .find(poimen_domain::flow::Diagnostic::is_error)
+    {
+        return Err(runtime_err("invalid_pattern", err.message));
+    }
+    let path = poimen_config::patterns::save_pattern(
+        &env.config_root,
+        &env.cwd,
+        scope,
+        name,
+        &flow,
+        force,
+    )
+    .map_err(|e| runtime_err("pattern_save_failed", e))?;
+    // Ensure deterministic output metadata.
+    flow.validate()
+        .map_err(|e| runtime_err("invalid_pattern", e))?;
+    print_json(&json!({
+        "ok": true,
+        "name": name,
+        "reference": format!("@{name}"),
+        "scope": scope.as_str(),
+        "path": path.display().to_string(),
+        "version": flow.version,
+        "kind": flow.effective_kind().as_str(),
+    }));
+    Ok(())
+}
+
+fn run_pattern_duplicate(env: &LoadedEnv, args: &[String]) -> Result<(), CliError> {
+    const CMD_USAGE: &str =
+        "usage: poimen pattern duplicate <SOURCE> <NEW_NAME> (--project | --user) [--force]";
+    if args.len() < 2 || args[0].starts_with('-') || args[1].starts_with('-') {
+        return Err(usage(CMD_USAGE));
+    }
+    let source = &args[0];
+    let target = &args[1];
+    validate_slug(target).map_err(usage)?;
+
+    let mut project = false;
+    let mut user = false;
+    let mut force = false;
+    for flag in &args[2..] {
+        match flag.as_str() {
+            "--project" => project = true,
+            "--user" => user = true,
+            "--force" => force = true,
+            other => return Err(usage(format!("unknown option {other:?}; {CMD_USAGE}"))),
+        }
+    }
+    let scope = require_explicit_scope(project, user, CMD_USAGE)?;
+    let resolved = poimen_config::patterns::resolve_pattern(&env.config_root, &env.cwd, source)
+        .map_err(|e| runtime_err("unknown_pattern", e))?;
+    let path = poimen_config::patterns::save_pattern(
+        &env.config_root,
+        &env.cwd,
+        scope,
+        target,
+        &resolved.flow,
+        force,
+    )
+    .map_err(|e| runtime_err("pattern_save_failed", e))?;
+    print_json(&json!({
+        "ok": true,
+        "source": resolved.name,
+        "source_tier": resolved.tier.as_str(),
+        "name": target,
+        "reference": format!("@{target}"),
+        "scope": scope.as_str(),
+        "path": path.display().to_string(),
+        "version": resolved.flow.version,
+        "kind": resolved.flow.effective_kind().as_str(),
+    }));
+    Ok(())
+}
+
+fn run_pattern_validate(env: &LoadedEnv, args: &[String]) -> Result<(), CliError> {
+    const CMD_USAGE: &str = "usage: poimen pattern validate <NAME|@NAME|FILE> [--strict]";
+    let Some(reference) = args.first().filter(|a| !a.starts_with('-')) else {
+        return Err(usage(CMD_USAGE));
+    };
+    let mut strict = false;
+    for flag in &args[1..] {
+        match flag.as_str() {
+            "--strict" => strict = true,
+            other => return Err(usage(format!("unknown option {other:?}; {CMD_USAGE}"))),
+        }
+    }
+    let (meta, flow) =
+        poimen_config::patterns::resolve_pattern_unchecked(&env.config_root, &env.cwd, reference)
+            .map_err(|e| runtime_err("invalid_flow", e))?;
+    let diagnostics = poimen_config::patterns::validate_flow_with_config(&flow, &env.config);
+    let error_count = diagnostics.iter().filter(|d| d.is_error()).count();
+    let warning_count = diagnostics.len() - error_count;
+    let valid = error_count == 0 && (!strict || warning_count == 0);
+    print_json(&json!({
+        "ok": valid,
+        "valid": valid,
+        "name": meta.name,
+        "tier": meta.tier.map(|t| t.as_str()),
+        "layers": meta.layers.iter().map(|t| t.as_str()).collect::<Vec<_>>(),
+        "path": meta.path.map(|p| p.display().to_string()),
+        "version": flow.version,
+        "kind": flow.effective_kind().as_str(),
+        "error_count": error_count,
+        "warning_count": warning_count,
+        "diagnostics": diagnostics,
+    }));
+    if valid {
+        Ok(())
+    } else {
+        Err(runtime_err(
+            "invalid_pattern",
+            format!(
+                "pattern '{}' failed validation with {error_count} error(s) and {warning_count} warning(s)",
+                meta.name
+            ),
+        ))
+    }
+}
+
+fn run_pattern_delete(env: &LoadedEnv, args: &[String]) -> Result<(), CliError> {
+    const CMD_USAGE: &str = "usage: poimen pattern delete <NAME> (--project | --user)";
+    let Some(name) = args.first().filter(|a| !a.starts_with('-')) else {
+        return Err(usage(CMD_USAGE));
+    };
+    let clean_name = name.strip_prefix('@').unwrap_or(name);
+    validate_slug(clean_name).map_err(usage)?;
+    let mut project = false;
+    let mut user = false;
+    for flag in &args[1..] {
+        match flag.as_str() {
+            "--project" => project = true,
+            "--user" => user = true,
+            other => return Err(usage(format!("unknown option {other:?}; {CMD_USAGE}"))),
+        }
+    }
+    let scope = require_explicit_scope(project, user, CMD_USAGE)?;
+    let path =
+        poimen_config::patterns::delete_pattern(&env.config_root, &env.cwd, scope, clean_name)
+            .map_err(|e| runtime_err("pattern_delete_failed", e))?;
+    print_json(&json!({
+        "ok": true,
+        "deleted": clean_name,
+        "scope": scope.as_str(),
+        "path": path.display().to_string(),
+    }));
+    Ok(())
 }
 
 fn run_pattern_launch(

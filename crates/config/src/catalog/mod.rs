@@ -19,7 +19,7 @@ use std::io::{self, Write};
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 
-pub use flows::load_reference;
+pub use flows::{load_reference, load_reference_at};
 pub use templates::starters as builtin_typed_templates;
 
 pub const USAGE: &str = "catalog list [role|skill|pattern] | show KIND NAME | export KIND NAME FILE | import role FILE | import skill|pattern NAME FILE | copy KIND SOURCE NAME | assign PATTERN NODE ROLE [--user|--project]";

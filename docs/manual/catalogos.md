@@ -35,7 +35,9 @@ poimen catalog export pattern pruebas pruebas.json
 | Importar una skill | `:catalog import skill diagnostico SKILL.md` |
 | Importar un flujo | `:catalog import pattern pruebas pruebas.json --project` |
 
-Las exportaciones crean archivos nuevos privados. Revisa los prompts y cuerpos de skills antes de compartirlos. El [formato de flujo v1](../formats/flow.schema.json) solo transporta la estructura, con referencias a roles locales. Se comprueban los puertos, los ciclos, los roles y los formatos de entrega. Una plantilla no puede definir comandos de proveedor ni conceder permisos. Las copias de roles limitan el techo a `edit`, desactivan la delegación y retiran la prioridad `lead`. La importación de roles valida el lote completo antes de sustituir las entradas indicadas en el TOML.
+Las exportaciones crean archivos nuevos privados. Revisa los prompts y cuerpos de skills antes de compartirlos. El [formato de flujo v1/v2](../formats/flow.schema.json) solo transporta la estructura, personas (tratadas como datos), tópicos y referencias a roles locales. Se comprueban los puertos, los ciclos, los roles, los proveedores/modelos dentro de los límites del rol y las reglas de topología. Una plantilla no puede definir comandos de proveedor ni conceder permisos. Las copias de roles limitan el techo a `edit`, desactivan la delegación y retiran la prioridad `lead`. La importación de roles valida el lote completo antes de sustituir las entradas indicadas en el TOML.
+
+Para crear, duplicar, validar o borrar patrones directamente desde la CLI con guardado explícito en `--project` o `--user`, usa `poimen pattern new|duplicate|validate|delete` (ver [Flujos de agentes v1 y v2](../formats/flow.md)). CLI, TUI, `pattern plan` y `pattern start` comparten la misma precedencia `proyecto > usuario > incluido`.
 
 El ámbito por defecto es `--user`. Los roles se combinan campo a campo en orden de prioridad de proyecto, Lua del usuario, TOML del usuario e integrados. Para skills y flujos gana el primer documento disponible en proyecto, usuario e integrados. Los globales están protegidos frente al proyecto.
 
