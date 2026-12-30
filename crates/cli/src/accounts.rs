@@ -13,7 +13,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-const USAGE: &str = "usage: poimen account add PROVIDER ALIAS [--profile DIR] [--access subscription|api_key|unknown] [--default] | list | check [ALIAS|ID] | quota [ALIAS|ID] [--provider PROVIDER] [--refresh] | default ALIAS [--workspace W] | authorize ALIAS --peer PEER [--revoke] | rename ALIAS NEW | unlink ALIAS|ID [--yes] | login ALIAS";
+const USAGE: &str = "usage: poimen account add PROVIDER ALIAS [--profile DIR] [--access subscription|api_key|unknown] [--default] | list | check [ALIAS|ID] | quota [ALIAS|ID] [--provider PROVIDER] [--refresh] | claude-statusline <install|remove> ALIAS [--yes] | default ALIAS [--workspace W] | authorize ALIAS --peer PEER [--revoke] | rename ALIAS NEW | unlink ALIAS|ID [--yes] | login ALIAS";
 const PROBE_TIMEOUT: Duration = Duration::from_secs(20);
 
 fn usage() -> CliError {
@@ -284,6 +284,55 @@ pub fn run(runtime_dir: &Path, args: &[String]) -> Result<(), CliError> {
                 })
                 .collect();
             print(&json!({ "ok": true, "accounts": results }));
+        }
+        "claude-statusline" => {
+            let yes = flag(&mut args, "--yes");
+            let [action, sel] = <[String; 2]>::try_from(args).map_err(|_| usage())?;
+            let a = selected(&mut accounts, &sel)?.clone();
+            if a.provider != "claude" {
+                return Err(fail(
+                    "account_provider_mismatch",
+                    "claude-statusline applies only to claude accounts",
+                ));
+            }
+            let Some(profile_dir) = a.profile.as_deref() else {
+                return Err(fail(
+                    "profile_required",
+                    "configure an explicit --profile directory before installing a statusline bridge",
+                ));
+            };
+            match action.as_str() {
+                "install" => {
+                    if !yes {
+                        return Err(fail(
+                            "confirmation_required",
+                            format!(
+                                "installing the Claude Code statusLine bridge updates {}/settings.json (backing up any existing statusLine) and stores only structured rate_limits/cost fields. Repeat with --yes",
+                                profile_dir.display()
+                            ),
+                        ));
+                    }
+                    let bridge =
+                        poimen_daemon::install_claude_statusline_bridge(profile_dir).map_err(io)?;
+                    print(&json!({
+                        "ok": true,
+                        "account": a.id,
+                        "action": "installed",
+                        "bridge": bridge,
+                    }));
+                }
+                "remove" => {
+                    let removed =
+                        poimen_daemon::remove_claude_statusline_bridge(profile_dir).map_err(io)?;
+                    print(&json!({
+                        "ok": true,
+                        "account": a.id,
+                        "action": "removed",
+                        "changed": removed,
+                    }));
+                }
+                _ => return Err(usage()),
+            }
         }
         "login" => {
             let [sel] = <[String; 1]>::try_from(args).map_err(|_| usage())?;

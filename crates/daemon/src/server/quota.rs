@@ -392,6 +392,34 @@ fn run_single_probe(
     cmd: &str,
     env_binding: Option<(&'static str, &Path)>,
 ) -> ProbeOutcome {
+    if acct.provider == "claude" {
+        match super::claude_quota::try_probe_claude(
+            acct,
+            cmd,
+            env_binding.map(|(_, p)| p).or(acct.profile.as_deref()),
+        ) {
+            super::claude_quota::ClaudeProbeOutcome::Report(report) => {
+                return ProbeOutcome::Ok {
+                    report,
+                    ttl_ms: Some(DEFAULT_TTL_MS),
+                    retry_after_secs: None,
+                };
+            }
+            super::claude_quota::ClaudeProbeOutcome::GenericQuotaJson(v) => {
+                return parse_provider_quota(acct, &v, now_ms());
+            }
+            super::claude_quota::ClaudeProbeOutcome::Failed {
+                reason,
+                retry_after_secs,
+            } => {
+                return ProbeOutcome::Failed {
+                    reason,
+                    retry_after_secs,
+                };
+            }
+            super::claude_quota::ClaudeProbeOutcome::Fallback => {}
+        }
+    }
     let mut child_cmd = Command::new(cmd);
     child_cmd
         .args(["usage", "--json"])
