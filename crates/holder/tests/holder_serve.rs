@@ -698,15 +698,17 @@ fn child_exit_sends_exited_after_all_output_and_lingers_for_status() {
         HolderResponseBody::Done
     );
 
-    let exit = loop {
+    let (exit, drain) = loop {
         let msg = sub.recv();
         assert_eq!(msg.id, 0);
         match msg.body {
             HolderResponseBody::Output { data, .. } => all.extend_from_slice(&data),
-            HolderResponseBody::Exited { exit } => break exit,
+            HolderResponseBody::Exited { exit, drain } => break (exit, drain),
             other => panic!("expected Output or Exited, got {other:?}"),
         }
     };
+    // The shell closed the terminal when it exited: the drain is complete.
+    assert_eq!(drain.map(|d| d.outcome), Some(DrainOutcome::Complete));
     let text = String::from_utf8_lossy(&all);
     assert!(
         text.contains("LINE_ONE") && text.contains("FINAL_LINE"),
@@ -717,7 +719,10 @@ fn child_exit_sends_exited_after_all_output_and_lingers_for_status() {
     // During linger, status reports the exit code, write fails with InvalidState,
     // and a late subscriber gets Snapshot then Exited.
     match ctrl.call(HolderRequestBody::Status) {
-        HolderResponseBody::Status { status } => assert_eq!(status.exit, Some(ExitInfo::Code(7))),
+        HolderResponseBody::Status { status } => {
+            assert_eq!(status.exit, Some(ExitInfo::Code(7)));
+            assert_eq!(status.drain, drain);
+        }
         other => panic!("expected Status, got {other:?}"),
     }
     match ctrl.call(HolderRequestBody::Write {
@@ -738,7 +743,8 @@ fn child_exit_sends_exited_after_all_output_and_lingers_for_status() {
     assert_eq!(
         exited.body,
         HolderResponseBody::Exited {
-            exit: ExitInfo::Code(7)
+            exit: ExitInfo::Code(7),
+            drain,
         }
     );
 
@@ -771,7 +777,7 @@ fn child_killed_by_signal_reports_exact_signal_number() {
         assert_eq!(msg.id, 0);
         match msg.body {
             HolderResponseBody::Output { data, .. } => all.extend_from_slice(&data),
-            HolderResponseBody::Exited { exit } => break exit,
+            HolderResponseBody::Exited { exit, .. } => break exit,
             other => panic!("expected Output or Exited, got {other:?}"),
         }
     };
@@ -1020,4 +1026,117 @@ fn screen_at_and_find_history_read_the_scrollback() {
             ..
         }
     ));
+}
+
+/// Follow a subscription to its `exited`, keeping the last bytes of output.
+fn follow_to_exit(sub: &mut Client) -> (Vec<u8>, ExitInfo, Option<DrainInfo>) {
+    let mut tail = Vec::new();
+    loop {
+        let msg = sub.recv();
+        match msg.body {
+            HolderResponseBody::Snapshot { data, .. } | HolderResponseBody::Output { data, .. } => {
+                tail.extend_from_slice(&data);
+                let keep = tail.len().saturating_sub(4096);
+                tail.drain(..keep);
+            }
+            HolderResponseBody::Exited { exit, drain } => return (tail, exit, drain),
+            other => panic!("expected output or exited, got {other:?}"),
+        }
+    }
+}
+
+#[test]
+fn a_megabyte_tail_arrives_before_a_complete_drain() {
+    let h = RunningHolder::start(
+        SessionId::new(30),
+        unique_dir(),
+        "sh",
+        sh_args("read go; head -c 2000000 /dev/zero | tr '\\0' a; echo; echo TAIL_MARKER; exit 3"),
+        Duration::from_millis(600),
+    );
+    let (mut sub, _) = h.connect_and_hello();
+    sub.send(HolderRequestBody::Subscribe { from: Some(0) });
+    let (mut ctrl, _) = h.connect_and_hello();
+    ctrl.call(HolderRequestBody::Write {
+        input_seq: 1,
+        data: b"go\n".to_vec(),
+        grant_id: None,
+    });
+    let (tail, exit, drain) = follow_to_exit(&mut sub);
+    assert!(
+        String::from_utf8_lossy(&tail).contains("TAIL_MARKER"),
+        "the final marker arrives before exited"
+    );
+    assert_eq!(exit, ExitInfo::Code(3));
+    assert_eq!(drain.map(|d| d.outcome), Some(DrainOutcome::Complete));
+    match ctrl.call(HolderRequestBody::Status) {
+        HolderResponseBody::Status { status } => {
+            assert!(status.output_offset > 2_000_000);
+            assert_eq!(status.drain, drain);
+        }
+        other => panic!("expected Status, got {other:?}"),
+    }
+    h.join().unwrap();
+}
+
+#[test]
+fn a_descendant_holding_the_terminal_does_not_delay_the_exit() {
+    let h = RunningHolder::start(
+        SessionId::new(31),
+        unique_dir(),
+        "sh",
+        // The background sleep shares the shell's process group, so the SIGHUP sent when the
+        // session leader exits ends it and the terminal closes at once.
+        sh_args("read go; sleep 30 & echo STARTED; exit 4"),
+        Duration::from_millis(300),
+    );
+    let (mut sub, _) = h.connect_and_hello();
+    sub.send(HolderRequestBody::Subscribe { from: Some(0) });
+    let (mut ctrl, _) = h.connect_and_hello();
+    ctrl.call(HolderRequestBody::Write {
+        input_seq: 1,
+        data: b"go\n".to_vec(),
+        grant_id: None,
+    });
+    let started = Instant::now();
+    let (tail, exit, drain) = follow_to_exit(&mut sub);
+    assert!(String::from_utf8_lossy(&tail).contains("STARTED"));
+    assert_eq!(exit, ExitInfo::Code(4));
+    assert_eq!(drain.map(|d| d.outcome), Some(DrainOutcome::Complete));
+    assert!(
+        started.elapsed() < Duration::from_secs(5),
+        "a held terminal must not delay the exit past the drain deadline"
+    );
+    h.join().unwrap();
+}
+
+#[test]
+fn a_descendant_that_survives_the_exit_ends_in_a_bounded_held_open_drain() {
+    let h = RunningHolder::start(
+        SessionId::new(32),
+        unique_dir(),
+        "sh",
+        // Ignoring SIGHUP before backgrounding ensures the child inherits SIG_IGN
+        // atomically across fork/exec and outlives the shell without racing exit.
+        sh_args("read go; trap '' HUP; sleep 3 & echo STARTED; exit 4"),
+        Duration::from_millis(300),
+    );
+    let (mut sub, _) = h.connect_and_hello();
+    sub.send(HolderRequestBody::Subscribe { from: Some(0) });
+    let (mut ctrl, _) = h.connect_and_hello();
+    ctrl.call(HolderRequestBody::Write {
+        input_seq: 1,
+        data: b"go\n".to_vec(),
+        grant_id: None,
+    });
+    let started = Instant::now();
+    let (tail, exit, drain) = follow_to_exit(&mut sub);
+    assert!(String::from_utf8_lossy(&tail).contains("STARTED"));
+    assert_eq!(exit, ExitInfo::Code(4));
+    assert_eq!(drain.map(|d| d.outcome), Some(DrainOutcome::HeldOpen));
+    assert!(
+        started.elapsed() < Duration::from_secs(2),
+        "exited must arrive at the drain deadline, not when the descendant ends"
+    );
+    h.join().unwrap();
 }

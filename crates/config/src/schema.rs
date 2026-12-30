@@ -56,6 +56,8 @@ pub struct Config {
 /// Link to other machines (ADR-0017). Off by default; user scope only.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Mesh {
+    /// Separate listener for external clients. Never inferred from mesh.enabled.
+    pub client_bind: Option<String>,
     pub enabled: bool,
     /// Relay URLs (`https://...`). Empty means no relay: only direct addresses work.
     pub relays: Vec<String>,
@@ -156,6 +158,8 @@ pub struct TuiConfig {
     /// Enable clickable mouse support in the TUI (panes, sidebar sessions, action buttons, and
     /// forwarding to inner apps that request mouse reporting).
     pub mouse: bool,
+    /// Send a terminal notification (OSC 9) when an agent you are not looking at starts waiting.
+    pub attention_notify: bool,
 }
 
 impl Default for TuiConfig {
@@ -168,6 +172,7 @@ impl Default for TuiConfig {
             show_top_bar: true,
             show_footer: true,
             mouse: true,
+            attention_notify: true,
         }
     }
 }
@@ -513,6 +518,7 @@ pub(crate) mod raw {
     #[derive(Deserialize, Default)]
     #[serde(deny_unknown_fields)]
     pub struct RawMesh {
+        pub client_bind: Option<String>,
         pub enabled: Option<bool>,
         pub relays: Option<Vec<String>>,
         pub allowed: Option<Vec<String>>,
@@ -557,6 +563,7 @@ pub(crate) mod raw {
         pub show_top_bar: Option<bool>,
         pub show_footer: Option<bool>,
         pub mouse: Option<bool>,
+        pub attention_notify: Option<bool>,
     }
 
     #[derive(Deserialize, Default)]
@@ -750,6 +757,7 @@ ascii_only = false
 show_top_bar = true
 show_footer = true
 mouse = true               # clickable panes, sidebar sessions, and action buttons
+attention_notify = true    # terminal notification when an agent you are not looking at waits
 
 [theme]
 preset = "dark"            # "dark" | "light" | "ansi"
@@ -799,6 +807,7 @@ pub(crate) struct PartialTui {
     pub show_top_bar: Option<bool>,
     pub show_footer: Option<bool>,
     pub mouse: Option<bool>,
+    pub attention_notify: Option<bool>,
 }
 
 impl PartialTui {
@@ -810,6 +819,7 @@ impl PartialTui {
             || self.show_top_bar.is_some()
             || self.show_footer.is_some()
             || self.mouse.is_some()
+            || self.attention_notify.is_some()
     }
 }
 
@@ -954,6 +964,7 @@ pub(crate) struct Partial {
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct PartialMesh {
+    pub client_bind: Option<String>,
     pub enabled: Option<bool>,
     pub relays: Option<Vec<String>>,
     pub allowed: Option<Vec<String>>,
@@ -967,6 +978,7 @@ pub(crate) struct PartialMesh {
 impl PartialMesh {
     pub(crate) fn is_set(&self) -> bool {
         self.enabled.is_some()
+            || self.client_bind.is_some()
             || self.relays.is_some()
             || self.allowed.is_some()
             || self.ssh_port.is_some()
@@ -1179,6 +1191,7 @@ impl Partial {
             show_top_bar: root.tui.show_top_bar,
             show_footer: root.tui.show_footer,
             mouse: root.tui.mouse,
+            attention_notify: root.tui.attention_notify,
         };
 
         let preset = match root.theme.preset {
@@ -1332,6 +1345,16 @@ impl Partial {
                 "must be a port from 1 to 65535".to_string(),
             ));
         }
+        if let Some(addr) = &root.mesh.client_bind
+            && !addr
+                .parse::<std::net::SocketAddr>()
+                .is_ok_and(|a| a.port() != 0)
+        {
+            return Err(err(
+                Some("mesh.client_bind"),
+                "expected IP:PORT with nonzero port".into(),
+            ));
+        }
         if root.mesh.port == Some(0) {
             return Err(err(
                 Some("mesh.port"),
@@ -1385,6 +1408,7 @@ impl Partial {
             ));
         }
         let mesh = PartialMesh {
+            client_bind: root.mesh.client_bind,
             enabled: root.mesh.enabled,
             ssh_port: root.mesh.ssh_port,
             relay_ca: root.mesh.relay_ca,
@@ -1618,6 +1642,9 @@ impl Partial {
         if other.tui.show_top_bar.is_some() {
             self.tui.show_top_bar = other.tui.show_top_bar;
         }
+        if other.tui.attention_notify.is_some() {
+            self.tui.attention_notify = other.tui.attention_notify;
+        }
         if other.tui.show_footer.is_some() {
             self.tui.show_footer = other.tui.show_footer;
         }
@@ -1770,6 +1797,9 @@ impl Partial {
         }
         for (k, v) in other.patterns {
             self.patterns.insert(k, v);
+        }
+        if other.mesh.client_bind.is_some() {
+            self.mesh.client_bind = other.mesh.client_bind;
         }
         if other.mesh.enabled.is_some() {
             self.mesh.enabled = other.mesh.enabled;
@@ -1961,6 +1991,10 @@ impl Partial {
                 show_top_bar: self.tui.show_top_bar.unwrap_or(base.tui.show_top_bar),
                 show_footer: self.tui.show_footer.unwrap_or(base.tui.show_footer),
                 mouse: self.tui.mouse.unwrap_or(base.tui.mouse),
+                attention_notify: self
+                    .tui
+                    .attention_notify
+                    .unwrap_or(base.tui.attention_notify),
             },
             theme: ThemeConfig {
                 preset: self.theme.preset.unwrap_or(base.theme.preset),
@@ -2006,6 +2040,7 @@ impl Partial {
             machines: base.machines,
             patterns: base.patterns,
             mesh: Mesh {
+                client_bind: self.mesh.client_bind.or(base.mesh.client_bind),
                 enabled: self.mesh.enabled.unwrap_or(base.mesh.enabled),
                 relays: self.mesh.relays.unwrap_or(base.mesh.relays),
                 allowed: self.mesh.allowed.unwrap_or(base.mesh.allowed),

@@ -63,7 +63,7 @@ fn cycles_unsupported_versions_oversized_and_executable_fields_are_refused() {
         input: "back".into(),
     });
     assert!(a.validate().unwrap_err().contains("cycle"));
-    a.version = 2;
+    a.version = 99;
     assert!(a.validate().unwrap_err().contains("version"));
     assert!(Flow::from_json(&vec![0; MAX_DOCUMENT_BYTES + 1]).is_err());
     let mut v: serde_json::Value = serde_json::from_slice(REVIEW).unwrap();
@@ -79,35 +79,22 @@ fn cycles_unsupported_versions_oversized_and_executable_fields_are_refused() {
 fn disconnected_islands_and_excessive_node_counts_are_rejected() {
     use poimen_domain::flow::{MAX_NODES, Node};
     let mut a = review();
-    a.nodes.push(Node {
-        id: "island".into(),
-        role: "reviewer".into(),
-        inputs: vec![],
-        output: "text".into(),
-        position: None,
-        max_attempts: None,
-        timeout_secs: None,
-        max_permission_ceiling: None,
-    });
+    a.nodes.push(Node::simple("island", "reviewer", "text"));
     assert!(a.validate().unwrap_err().contains("disconnected"));
 
     let mut huge = Flow {
         version: 1,
+        kind: None,
         coordinator: "n0".into(),
         description: None,
+        summary: None,
+        when_to_use: None,
+        example: None,
         max_attempts: None,
         timeout_secs: None,
+        topics: vec![],
         nodes: (0..=MAX_NODES)
-            .map(|i| Node {
-                id: format!("n{i}"),
-                role: "coder".into(),
-                inputs: vec![],
-                output: "text".into(),
-                position: None,
-                max_attempts: None,
-                timeout_secs: None,
-                max_permission_ceiling: None,
-            })
+            .map(|i| Node::simple(format!("n{i}"), "coder", "text"))
             .collect(),
         edges: vec![],
     };
@@ -162,5 +149,298 @@ fn bounded_attempts_timeouts_and_permission_ceilings_are_validated() {
         bad.validate()
             .unwrap_err()
             .contains("max_permission_ceiling")
+    );
+}
+
+#[test]
+fn flow_v2_fields_round_trip_and_v1_rejects_v2_only_fields() {
+    use poimen_domain::flow::{
+        DiagnosticSeverity, FlowKind, MAX_PERSONA_BYTES, MAX_REPLICAS, Node, TopicSpec, VERSION_V2,
+    };
+
+    // V1 documents remain accepted unchanged, while v2 fields on v1 are rejected with field paths.
+    let mut v1 = review();
+    v1.kind = Some(FlowKind::Blackboard);
+    v1.nodes[0].persona = Some("Not allowed on v1".into());
+    v1.nodes[1].replicas = Some(2);
+    let v1_diags = v1.diagnostics();
+    assert!(v1_diags.iter().any(|d| d.is_error() && d.path == "kind"));
+    assert!(
+        v1_diags
+            .iter()
+            .any(|d| d.is_error() && d.path == "nodes[0].persona")
+    );
+    assert!(
+        v1_diags
+            .iter()
+            .any(|d| d.is_error() && d.path == "nodes[1].replicas")
+    );
+
+    // Build a full v2 orchestrator-worker flow with 16 KiB persona, replicas, consumer group, vendor/model, guide, topics.
+    let mut orch = Node::simple("orchestrator", "brain", "json");
+    orch.start = true;
+    orch.persona = Some("a".repeat(MAX_PERSONA_BYTES));
+    orch.publishes = vec!["work".into()];
+    orch.consumes = vec!["results".into()];
+
+    let mut worker = Node::simple("worker", "coder", "text");
+    worker.replicas = Some(4);
+    worker.consumer_group = Some("coders".into());
+    worker.vendor = Some("codex".into());
+    worker.model = Some("o4-mini".into());
+    worker.consumes = vec!["work".into()];
+    worker.publishes = vec!["results".into()];
+
+    let flow = Flow {
+        version: VERSION_V2,
+        kind: Some(FlowKind::OrchestratorWorker),
+        coordinator: "orchestrator".into(),
+        description: Some("Parallel worker pool".into()),
+        summary: Some("Fan-out tasks to coders".into()),
+        when_to_use: Some("When subtasks are independent".into()),
+        example: Some("Migrate four crates in parallel".into()),
+        max_attempts: Some(3),
+        timeout_secs: Some(600),
+        topics: vec![
+            TopicSpec {
+                name: "work".into(),
+                partitions: 4,
+                max_messages: Some(32),
+                description: Some("Tasks".into()),
+            },
+            TopicSpec {
+                name: "results".into(),
+                partitions: 1,
+                max_messages: Some(32),
+                description: Some("Completed reports".into()),
+            },
+        ],
+        nodes: vec![orch, worker],
+        edges: vec![],
+    };
+
+    let diags = flow.diagnostics();
+    assert!(diags.is_empty(), "unexpected diagnostics: {diags:?}");
+    let encoded = flow.to_json().unwrap();
+    let decoded = Flow::from_json(&encoded).unwrap();
+    assert_eq!(decoded, flow);
+    assert_eq!(decoded.nodes[1].effective_replicas(), 4);
+    assert_eq!(decoded.nodes[1].effective_consumer_group(), "coders");
+    assert_eq!(decoded.nodes[0].effective_consumer_group(), "orchestrator");
+
+    // Multi-diagnostic collection reports ALL errors & warnings in one pass with exact field paths.
+    let mut broken = flow.clone();
+    broken.nodes[0].persona = Some("x".repeat(MAX_PERSONA_BYTES + 1));
+    broken.nodes[1].replicas = Some(MAX_REPLICAS + 1);
+    broken.nodes[1].model = Some("--inject-flag".into());
+    broken.nodes[1].publishes.push("ghost".into());
+    broken.topics[0].partitions = 0;
+    broken.topics[1].max_messages = None; // cyclic topic without max_messages -> warning
+    let all = broken.diagnostics();
+    assert!(
+        all.iter()
+            .any(|d| d.severity == DiagnosticSeverity::Error && d.path == "nodes[0].persona")
+    );
+    assert!(
+        all.iter()
+            .any(|d| d.severity == DiagnosticSeverity::Error && d.path == "nodes[1].replicas")
+    );
+    assert!(
+        all.iter()
+            .any(|d| d.severity == DiagnosticSeverity::Error && d.path == "nodes[1].model")
+    );
+    assert!(
+        all.iter()
+            .any(|d| d.severity == DiagnosticSeverity::Error && d.path == "nodes[1].publishes[1]")
+    );
+    assert!(
+        all.iter()
+            .any(|d| d.severity == DiagnosticSeverity::Error && d.path == "topics[0].partitions")
+    );
+    assert!(all.iter().any(|d| {
+        d.severity == DiagnosticSeverity::Warning
+            && d.path == "topics[1].max_messages"
+            && d.code == "unbounded_topic_loop"
+    }));
+}
+
+#[test]
+fn flow_v2_topology_rules_validate_all_five_kinds() {
+    use poimen_domain::flow::{FlowKind, Node, TopicSpec, VERSION_V2};
+
+    // Under-partitioned replicas produce a warning on nodes[1].replicas.
+    let mut ow = Flow {
+        version: VERSION_V2,
+        kind: Some(FlowKind::OrchestratorWorker),
+        coordinator: "orch".into(),
+        description: None,
+        summary: Some("s".into()),
+        when_to_use: Some("w".into()),
+        example: None,
+        max_attempts: None,
+        timeout_secs: None,
+        topics: vec![TopicSpec {
+            name: "work".into(),
+            partitions: 1,
+            max_messages: Some(10),
+            description: None,
+        }],
+        nodes: vec![
+            Node {
+                start: true,
+                publishes: vec!["work".into()],
+                ..Node::simple("orch", "brain", "json")
+            },
+            Node {
+                replicas: Some(3),
+                consumes: vec!["work".into()],
+                ..Node::simple("worker", "coder", "text")
+            },
+        ],
+        edges: vec![],
+    };
+    let diags = ow.diagnostics();
+    assert!(!diags.iter().any(|d| d.is_error()), "{diags:?}");
+    assert!(diags.iter().any(|d| d.code == "under_partitioned_topic"));
+
+    // Removing `start = true` fails orchestrator-worker topology rule.
+    ow.nodes[0].start = false;
+    assert!(
+        ow.diagnostics()
+            .iter()
+            .any(|d| d.is_error() && d.code == "topology_requires_start")
+    );
+
+    // Hierarchical without 2-tier topic chain is rejected.
+    let bad_hier = Flow {
+        version: VERSION_V2,
+        kind: Some(FlowKind::Hierarchical),
+        coordinator: "dir".into(),
+        description: None,
+        summary: Some("s".into()),
+        when_to_use: Some("w".into()),
+        example: None,
+        max_attempts: None,
+        timeout_secs: None,
+        topics: vec![
+            TopicSpec {
+                name: "t1".into(),
+                partitions: 1,
+                max_messages: Some(10),
+                description: None,
+            },
+            TopicSpec {
+                name: "t2".into(),
+                partitions: 1,
+                max_messages: Some(10),
+                description: None,
+            },
+        ],
+        nodes: vec![
+            Node {
+                start: true,
+                publishes: vec!["t1".into()],
+                ..Node::simple("dir", "brain", "json")
+            },
+            Node {
+                consumes: vec!["t1".into()],
+                ..Node::simple("w1", "coder", "text")
+            },
+            Node {
+                consumes: vec!["t1".into()],
+                ..Node::simple("w2", "tester", "text")
+            },
+        ],
+        edges: vec![],
+    };
+    assert!(
+        bad_hier
+            .diagnostics()
+            .iter()
+            .any(|d| d.is_error() && d.code == "hierarchical_missing_depth")
+    );
+
+    // Blackboard with only 1 publisher is rejected.
+    let bad_bb = Flow {
+        version: VERSION_V2,
+        kind: Some(FlowKind::Blackboard),
+        coordinator: "lead".into(),
+        description: None,
+        summary: Some("s".into()),
+        when_to_use: Some("w".into()),
+        example: None,
+        max_attempts: None,
+        timeout_secs: None,
+        topics: vec![TopicSpec {
+            name: "board".into(),
+            partitions: 1,
+            max_messages: Some(10),
+            description: None,
+        }],
+        nodes: vec![
+            Node {
+                start: true,
+                publishes: vec!["board".into()],
+                ..Node::simple("lead", "architect", "json")
+            },
+            Node {
+                consumes: vec!["board".into()],
+                ..Node::simple("reader", "researcher", "text")
+            },
+        ],
+        edges: vec![],
+    };
+    assert!(
+        bad_bb
+            .diagnostics()
+            .iter()
+            .any(|d| d.is_error() && d.code == "blackboard_requires_shared_topic")
+    );
+
+    // Market with < 3 instances is rejected.
+    let bad_mkt = Flow {
+        version: VERSION_V2,
+        kind: Some(FlowKind::Market),
+        coordinator: "maker".into(),
+        description: None,
+        summary: Some("s".into()),
+        when_to_use: Some("w".into()),
+        example: None,
+        max_attempts: None,
+        timeout_secs: None,
+        topics: vec![
+            TopicSpec {
+                name: "rfp".into(),
+                partitions: 1,
+                max_messages: Some(5),
+                description: None,
+            },
+            TopicSpec {
+                name: "bids".into(),
+                partitions: 1,
+                max_messages: Some(5),
+                description: None,
+            },
+        ],
+        nodes: vec![
+            Node {
+                start: true,
+                publishes: vec!["rfp".into()],
+                consumes: vec!["bids".into()],
+                ..Node::simple("maker", "reviewer", "json")
+            },
+            Node {
+                consumes: vec!["rfp".into()],
+                publishes: vec!["bids".into()],
+                ..Node::simple("only-bidder", "architect", "text")
+            },
+        ],
+        edges: vec![],
+    };
+    assert!(
+        bad_mkt
+            .diagnostics()
+            .iter()
+            .any(|d| d.is_error() && d.code == "market_requires_bidders")
     );
 }

@@ -499,3 +499,133 @@ fn a_failed_spawn_leaves_no_worktree_or_branch_behind() {
     );
     fs::remove_dir_all(&root).unwrap();
 }
+
+/// Vendors without `Instructions` (codex, gemini) learn where their role and skills are (#560).
+#[test]
+fn terminal_vendors_without_instructions_are_told_where_their_role_and_skills_are() {
+    let root = temp_dir("generic-delivery");
+    let runtime = root.join("run");
+    let xdg = root.join("xdg");
+    let fake = root.join("bin");
+    let repo = root.join("repo");
+    for dir in [&runtime, &xdg, &fake, &repo] {
+        fs::create_dir_all(dir).unwrap();
+    }
+    // Record every byte pasted into the terminal, without waiting for a newline.
+    let typed = root.join("typed.txt");
+    let script = format!(
+        "#!/bin/sh\nstty -icanon -echo\nexec cat > '{}'\n",
+        typed.display()
+    );
+    let agy = fake.join("agy");
+    fs::write(&agy, script).unwrap();
+    fs::set_permissions(&agy, fs::Permissions::from_mode(0o700)).unwrap();
+    let path = format!("{}:/usr/bin:/bin", fake.display());
+    let _daemon = start_daemon(&runtime, &path);
+
+    // Admission can lag a moment behind the agent just stopped.
+    let spawn = |args: &[&str]| -> Value {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            let out = run_poimen(&runtime, &xdg, &repo, &path, args);
+            let stderr = String::from_utf8_lossy(&out.stderr).to_string();
+            if out.status.code() == Some(0) {
+                return parse_json(&out);
+            }
+            assert!(
+                stderr.contains("resource_capacity") && Instant::now() < deadline,
+                "{stderr}"
+            );
+            thread::sleep(Duration::from_millis(200));
+        }
+    };
+
+    let wait_for = |needle: &str| -> String {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let text = fs::read_to_string(&typed).unwrap_or_default();
+            if text.contains(needle) {
+                return text;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "never typed {needle:?}: {text:?}"
+            );
+            thread::sleep(Duration::from_millis(30));
+        }
+    };
+
+    let agent = spawn(&[
+        "spawn",
+        "reviewer",
+        "Review the parser",
+        "--vendor",
+        "gemini",
+    ]);
+    assert_eq!(agent["prompt_sent"], true);
+    let dir = PathBuf::from(agent["skills_dir"].as_str().unwrap());
+    let text = wait_for("Review the parser");
+    assert!(text.contains("role reviewer"), "{text}");
+    assert!(
+        text.contains(&format!("{}/INSTRUCTIONS.md", dir.display())),
+        "{text}"
+    );
+    assert!(
+        text.contains(&format!("{}/TASK.json", dir.display())),
+        "{text}"
+    );
+    let brief: Value =
+        serde_json::from_str(&fs::read_to_string(dir.join("TASK.json")).unwrap()).unwrap();
+    assert_eq!(brief["objective"], "Review the parser");
+    assert!(!repo.join("INSTRUCTIONS.md").exists());
+    assert!(
+        run_poimen(
+            &runtime,
+            &xdg,
+            &repo,
+            &path,
+            &["stop", agent["session"].as_str().unwrap()]
+        )
+        .status
+        .success()
+    );
+
+    // Without a task the role still arrives, and the agent is asked to wait.
+    fs::remove_file(&typed).unwrap();
+    let agent = spawn(&["spawn", "reviewer", "--vendor", "gemini"]);
+    let text = wait_for("wait for instructions");
+    assert!(text.contains("INSTRUCTIONS.md"), "{text}");
+
+    // --no-prompt-paste still types nothing.
+    assert!(
+        run_poimen(
+            &runtime,
+            &xdg,
+            &repo,
+            &path,
+            &["stop", agent["session"].as_str().unwrap()]
+        )
+        .status
+        .success()
+    );
+    fs::remove_file(&typed).unwrap();
+    let agent = spawn(&[
+        "spawn",
+        "reviewer",
+        "Quiet",
+        "--vendor",
+        "gemini",
+        "--no-prompt-paste",
+    ]);
+    assert_eq!(agent["prompt_sent"], false);
+    thread::sleep(Duration::from_millis(400));
+    assert_eq!(fs::read_to_string(&typed).unwrap_or_default(), "");
+    let _ = run_poimen(
+        &runtime,
+        &xdg,
+        &repo,
+        &path,
+        &["stop", agent["session"].as_str().unwrap()],
+    );
+    fs::remove_dir_all(&root).unwrap();
+}

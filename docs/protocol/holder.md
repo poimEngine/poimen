@@ -41,7 +41,7 @@ The local transport checks Unix peer credentials and `holder.auth`. The private 
 | Request | Reply | Effect |
 | --- | --- | --- |
 | `hello` | `hello_ok` or `error` | Version and session check |
-| `status` | `status` | pid, size, bytes of output so far, last accepted input, exit |
+| `status` | `status` | pid, size, bytes of output so far, last accepted input, exit, drain |
 | `write` | `done` or `duplicate` | Queue input for the child in arrival order |
 | `resize` | `done` | Terminal size through the master side; the child gets `SIGWINCH` |
 | `terminate` | `done` or `error` | Confirm the child exit and the end of all observed session processes |
@@ -55,6 +55,8 @@ The explicit stop and the normal PTY reaper are serialized. During a partial sto
 The holder replaces `cleanup.json` atomically in its private session directory. This local record carries the session, holder and child identities, observation revision, capability, reaped and surviving PIDs, optional measured memory delta, note and exit. It grants no authority to target processes. The daemon forwards each new observation from its stop request to the governor. An unavailable delta credits zero bytes and is marked in the note. Unchanged retries do not increment the counters. The policy counters are process-local and are not replayed after a daemon crash. Older v1 holders still return `done` without a receipt and supply no cleanup metrics.
 
 Responses echo the request `id`. Pushed `output` and `exited` messages use id `0`. `exited` is sent after the last `output`, and the holder keeps running briefly afterwards so the daemon can read the exit status.
+
+After a natural exit, `exited` and `status` may carry an optional `drain` (`outcome`, `bytes_after_exit`) saying how reading the terminal ended. `complete`: the terminal closed and every byte was read. The session leader's exit sends SIGHUP to the foreground process group, so descendants there usually end with it. `held_open`: the terminal did not close within 500 ms, usually because a descendant survived the exit (it ignores SIGHUP or runs in another process group), so later output may be missing. `error`: reading failed. Readers map an unknown outcome to `unknown`. An explicit stop reports no `drain`, and older holders omit it; readers must accept both.
 
 ## Output revisions
 

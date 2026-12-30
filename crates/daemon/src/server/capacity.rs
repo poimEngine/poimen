@@ -16,7 +16,7 @@ use std::time::{Duration, Instant};
 use uuid::Uuid;
 
 impl Registry {
-    fn admission_targets(&self) -> Vec<crate::admission::Candidate> {
+    pub(super) fn admission_targets(&self) -> Vec<crate::admission::Candidate> {
         self.sessions
             .iter()
             .filter(|(_, e)| !e.session.state().is_final())
@@ -206,6 +206,21 @@ pub(super) fn reserve(
             let mut cache = std::mem::take(&mut permit.cache);
             drop(permit);
             let measurement = cache.measure(&reservation, &targets, deadline);
+            // A framed holder can outlive its child until the last output is
+            // acknowledged. The background List sweep may itself be waiting on
+            // IPC. Reconcile only the failed session outside all locks, then let
+            // the registry comparison below invalidate this sample and retry.
+            if let Err(error) = &measurement
+                && let Some(id) = error.refresh
+                && let Some(left) = deadline.checked_duration_since(Instant::now())
+                && !left.is_zero()
+            {
+                super::refresh_entry_with_timeout(
+                    &shared.registry,
+                    id,
+                    left.min(crate::admission::MAX_AGE),
+                );
+            }
             permit = lock(&shared.admission);
             // The original durable ticket can expire before a resumed
             // client's local deadline. Do not overwrite another head's cache.
@@ -250,8 +265,14 @@ pub(super) fn reserve(
                         report.reason = "awaiting selection";
                         shared.advanced.notify_all();
                     } else {
-                        let (floor, decision) =
-                            batch.decide(&reservation, shared.governor.as_ref());
+                        let exempt = lock(&shared.store)
+                            .terminal_event_run_sessions()
+                            .unwrap_or_default();
+                        let (floor, decision) = batch.decide_with_exempt(
+                            &reservation,
+                            shared.governor.as_ref(),
+                            &exempt,
+                        );
                         report.reason = floor.unwrap_or("policy");
                         match decision {
                             AdmissionDecision::Allow if selected && floor.is_none() => {
@@ -282,7 +303,7 @@ pub(super) fn reserve(
                     report.age = Some(batch.oldest.elapsed());
                     report.reused = batch.reused;
                 }
-                Err(detail) => report.reason = detail,
+                Err(detail) => report.reason = detail.reason,
             }
             if report.reason != "policy" {
                 reason = format!("queued: resource_capacity ({})", report.reason);
@@ -370,6 +391,8 @@ pub(super) fn reserve(
                 holder: None,
                 attempt: Some(uid),
                 topology: Some(session_topo),
+                seen_at_ms: None,
+                drain: None,
             },
         );
         (id, dir, ctx)

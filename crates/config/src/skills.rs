@@ -249,21 +249,20 @@ Verify you are running inside a managed Poimen pane before issuing control comma
         ),
         (
             "poimen-events",
-            "Use when collaborating via partitioned topics, partition keys, consumer groups, fenced lease acks, and read-only historical replay in Poimen multi-agent patterns.",
-            "# Event-Driven Collaboration in Poimen\n\n\
-Poimen supports decoupled, event-driven multi-agent collaboration over durable partitioned topics (P24a) alongside typed managed patterns.\n\n\
-## Topics, Keys, Consumer Groups, and Leases\n\
-1. **Topics:** Publish domain events to named topics (`orders`, `results`, `blackboard`, `ask`, `bid`, `transaction`) rather than hard-coding peer panes.\n\
-2. **Partition Keys (`subtask_key`):** Provide a stable key (e.g. `task_id`, `module`) when per-entity ordering matters. Identical keys route deterministically via FNV-1a to the same partition; unkeyed events rotate round-robin across partitions.\n\
-3. **Consumer Groups & Fenced Leases:** Worker pools join a consumer group. Each partition lease carries a monotonically increasing `lease_generation`; if a consumer exits or is replaced, the new owner gets a higher generation and stale acks from the previous consumer are rejected.\n\
-4. **Idempotent Delivery & Acks:** Deduplicate published events by `message_uid` and confirm offsets only after processing finishes (at-least-once delivery).\n\
-5. **Read-Only Replay:** Replay historical messages from an earlier offset to audit or debug without mutating any group's active committed offset.\n\n\
-## Multi-Agent Event Topologies (Shepherd & Poimen)\n\
-- **Orchestrator-Worker (`@orchestrator-worker` / `@coordinator-workers`):** Central orchestrator fans out tasks to parallel workers and aggregates results.\n\
-- **Hierarchical (`@hierarchical` / `@hierarchy`):** Director delegates to managers, managers dispatch specialists, and outcomes roll back up.\n\
-- **Blackboard (`@blackboard`):** Multiple specialists post hypotheses, constraints, and synthesis on a shared board.\n\
-- **Market / Proposal Selection (`@market` / `@proposal-selection`):** Requesters publish asks, rival solvers submit bids, and a selector chooses the winner to execute.\n\
-- **Specialized Recipes:** `@agentcoder`, `@reflection-loop`, `@tdd`, `@planner-workers-reviewer`, `@self-debug`, `@mutation-testing`, `@module-coverage`, `@memory-debugging`.",
+            "Use when collaborating over Poimen's partitioned topic bus, consumer groups, fenced lease acks, and read-only replay.",
+            "# Event-Driven Topic Bus in Poimen\n\n\
+Poimen provides a durable SQLite-backed partitioned topic bus alongside direct peer messaging.\n\n\
+## Core Concepts\n\
+1. **Topics & Run Isolation:** Publish domain events to named topics (`orders`, `results`, `board`, `ask`, `bid`, `transaction`). Topics belonging to a pattern run are isolated by `run_uid` so concurrent runs never share messages, offsets, leases, or limits.\n\
+2. **Partitions & Ordering:** Pass `--key` / `key` so related items always land on the same partition in strict offset order. Without a key, Poimen distributes across partitions via persistent round-robin.\n\
+3. **Consumer Groups & Fenced Leases:** Join a shared group (`poimen_topic_subscribe` / `poimen agent coord topic-subscribe`). Omit `group` on subsequent calls to inherit your existing group on that topic. Each partition lease carries a `lease_generation`; pass it when acknowledging (`poimen_topic_ack`) so stale acks after reassignment are rejected.\n\
+4. **Hard Message Caps:** Topics may set `max_messages`. Once reached, `publish` is rejected with an explicit limit error: stop publishing and report what remains unresolved.\n\
+5. **Idle Wake Notices:** Publishing notifies idle subscribers holding a lease on that partition; non-MCP agents receive a sanitized excerpt directly in their terminal.\n\n\
+## Commands & MCP Tools\n\
+- **MCP (preferred inside agents):** `poimen_topic_list`, `poimen_topic_create`, `poimen_topic_publish`, `poimen_topic_subscribe`, `poimen_topic_poll`, `poimen_topic_ack`, `poimen_topic_replay`, `poimen_topic_groups`.\n\
+- **Agent CLI (`poimen agent coord`):** `topic-list`, `topic-create`, `topic-publish`, `topic-subscribe`, `topic-poll`, `topic-ack`, `topic-replay`, `topic-groups`.\n\
+- **Operator CLI:** `poimen topic list|create|publish|subscribe|tail|replay|groups`.\n\n\
+Always acknowledge an offset only after finishing processing, and use `replay` for read-only inspection without advancing any consumer group's offset.",
         ),
     ];
 
@@ -543,6 +542,7 @@ pub fn explain_skills(
         add(name, "role");
     }
     if skills_cfg.auto_detect_language
+        && writes_code(role)
         && let Some(dir) = repo_dir
     {
         for name in detect_repo_language_skills(dir) {
@@ -550,6 +550,16 @@ pub fn explain_skills(
         }
     }
     selected
+}
+
+/// Language skills only help roles that write, test, review or debug code.
+fn writes_code(role: &RoleSpec) -> bool {
+    role.skills.iter().any(|name| {
+        matches!(
+            name.as_str(),
+            "implement-task" | "write-tests" | "code-review" | "debug"
+        ) || name.starts_with("lang-")
+    })
 }
 
 /// Create `<base_skills_dir>/<name>/SKILL.md` with private `0700`/`0600` permissions.
@@ -602,6 +612,36 @@ pub fn create_skill_file(
     }
     parse_skill_md(name, &rendered, &skill_path).map_err(io::Error::other)?;
     write_private(&skill_path, rendered.as_bytes(), false)?;
+    Ok(skill_path)
+}
+
+/// Validate YAML front matter and save `<base_skills_dir>/<name>/SKILL.md` (`0700`/`0600`).
+pub fn save_skill_markdown(
+    base_skills_dir: &Path,
+    name: &str,
+    raw_markdown: &str,
+    overwrite: bool,
+) -> io::Result<PathBuf> {
+    validate_slug(name).map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
+    if name == "_global" {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "reserved skill name '_global'",
+        ));
+    }
+    if raw_markdown.len() as u64 > MAX_SKILL_BYTES {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "skill exceeds 64 KiB",
+        ));
+    }
+    let skill_dir = base_skills_dir.join(name);
+    check_root(base_skills_dir)?;
+    check_directory(&skill_dir)?;
+    let skill_path = skill_dir.join("SKILL.md");
+    parse_skill_md(name, raw_markdown, &skill_path)
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
+    write_private(&skill_path, raw_markdown.as_bytes(), overwrite)?;
     Ok(skill_path)
 }
 
