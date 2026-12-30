@@ -8,6 +8,7 @@ mod mcp;
 use crate::store::coordination::Scope;
 use poimen_protocol::coordination::{COORDINATION, EVIDENCE};
 mod clients;
+mod codex_quota;
 mod control;
 mod conversation;
 mod delegation;
