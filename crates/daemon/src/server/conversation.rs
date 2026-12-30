@@ -118,6 +118,13 @@ const READ_WAIT: Duration = Duration::from_secs(30);
 
 pub(super) type Live = BTreeMap<Uuid, Arc<Mutex<Talk>>>;
 
+struct AcpRole {
+    config: poimen_config::Config,
+    role: String,
+    vendor: String,
+    ceiling: poimen_config::PermissionCeiling,
+}
+
 struct Agent {
     program: String,
     args: Vec<String>,
@@ -126,8 +133,10 @@ struct Agent {
     allowed: Vec<String>,
     /// The id of the account it runs with (#474).
     account: Option<String>,
-    /// Only for this process: the variable that selects the account profile.
+    /// Only for this process: account profile and, when a role is set, `$POIMEN_*` (#549).
     env: BTreeMap<String, String>,
+    /// Deferred until a process actually starts so read-only checks create no files.
+    role: Option<AcpRole>,
 }
 
 /// Locked after `Shared::conversations` and before the store.
@@ -146,6 +155,8 @@ pub(super) struct Talk {
     /// Goes before the first message if the agent could not go on with its
     /// earlier session (P66).
     summary: Option<String>,
+    /// Points a new ACP session at its private role and skills bundle (#549).
+    role_note: Option<String>,
 }
 
 /// What a new daemon needs to go on with the agent. Lines are saved here before
@@ -159,6 +170,8 @@ struct Connection {
     lines: Vec<String>,
     #[serde(default)]
     summary: Option<String>,
+    #[serde(default)]
+    role_note: Option<String>,
 }
 
 impl Talk {
@@ -174,6 +187,7 @@ impl Talk {
             input_seq: self.input_seq,
             lines: self.lines.iter().chain(lines).cloned().collect(),
             summary: self.summary.clone(),
+            role_note: self.role_note.clone(),
         };
         serde_json::to_string(&connection).ok()
     }
@@ -187,8 +201,9 @@ impl Talk {
             if let Some(summary) = self.summary.as_ref().filter(|_| !self.acp.continued()) {
                 message = format!("{summary}\n\n{message}");
             }
+            let role_note = self.role_note.as_deref().filter(|_| !self.acp.continued());
             let line = lock(&shared.store)
-                .turn_prompt(thread, &message, &mut self.acp)
+                .turn_prompt(thread, &message, role_note, &mut self.acp)
                 .map_err(|error| {
                     let why = error
                         .get_ref()
@@ -197,6 +212,7 @@ impl Talk {
                     failure(&format!("Message not sent: {why}."))
                 })?;
             self.summary = None;
+            self.role_note = None;
             self.lines.push(line);
         }
         Ok(())
@@ -241,13 +257,25 @@ fn agent(shared: &Shared, thread: &ThreadRecord, vendor: &str) -> Result<Agent, 
     {
         env.insert(var.to_owned(), dir.display().to_string());
     }
+    let allowed = allowed.map(|(_, mode)| mode.clone()).collect();
+    let program = vendor.command.clone();
+    let args = vendor.args.clone();
+    let vendor_name = vendor.name.clone();
+    let mode = mode.into();
+    let role = thread.role.as_ref().map(|role| AcpRole {
+        config: limits.config,
+        role: role.clone(),
+        vendor: vendor_name,
+        ceiling: limits.ceiling,
+    });
     Ok(Agent {
-        allowed: allowed.map(|(_, mode)| mode.clone()).collect(),
-        program: vendor.command.clone(),
-        args: vendor.args.clone(),
-        mode: mode.into(),
+        allowed,
+        program,
+        args,
+        mode,
         account: account.map(|a| a.id),
         env,
+        role,
     })
 }
 
@@ -525,7 +553,7 @@ fn run(
     }
     let cwd = lock(&shared.store).thread(thread).map(|t| t.cwd);
     let cwd = cwd.ok().and_then(|c| c.to_str().map(str::to_owned));
-    let (agent, cwd) = match (agent, cwd) {
+    let (mut agent, cwd) = match (agent, cwd) {
         (Ok(agent), Some(cwd)) => (agent, cwd),
         (Err(_), _) => {
             drop(live);
@@ -537,6 +565,37 @@ fn run(
             return close(shared, thread, None, failure(NOT_STARTED));
         }
     };
+    let mut role_note = None;
+    let mut bundle_dir = None;
+    if let Some(spec) = agent.role.as_ref()
+        && let Some(role) = spec.config.roles.get(&spec.role)
+    {
+        let config_root = poimen_config::config_root(
+            std::env::var_os("XDG_CONFIG_HOME").as_deref(),
+            std::env::var_os("HOME").as_deref(),
+        )
+        .ok();
+        match crate::adapters::prepare_acp(
+            &spec.config,
+            role,
+            &spec.vendor,
+            spec.ceiling,
+            &shared.cfg.runtime_dir,
+            config_root.as_deref(),
+            std::path::Path::new(&cwd),
+            thread,
+        ) {
+            Ok(delivery) => {
+                agent.env.extend(delivery.env);
+                role_note = Some(delivery.role_note);
+                bundle_dir = Some(delivery.directory);
+            }
+            Err(_) => {
+                drop(live);
+                return close(shared, thread, None, failure(NOT_STARTED));
+            }
+        }
+    }
     // A thread goes on with its own provider session, or a fork with the one it
     // copies. Without that capability the agent reads a summary.
     let continuation = lock(&shared.store).continuation(thread).unwrap_or_default();
@@ -559,12 +618,16 @@ fn run(
         message: Some(message),
         closing: false,
         summary: continuation.summary,
+        role_note,
     }));
     live.insert(thread, talk.clone());
     drop(live);
     let weak = Arc::downgrade(shared);
     let work = move || converse(&weak, thread, &cwd, &agent, &talk);
     if thread::Builder::new().spawn(work).is_err() {
+        if let Some(dir) = bundle_dir {
+            let _ = std::fs::remove_dir_all(dir);
+        }
         close(shared, thread, None, failure(NOT_STARTED));
     }
 }
@@ -1002,6 +1065,7 @@ fn resume(shared: &Arc<Shared>, thread: Uuid, session: SessionId) -> bool {
         message,
         closing: false,
         summary: connection.summary,
+        role_note: connection.role_note,
     }));
     // An answer can come before the agent is reached.
     lock(&shared.conversations).insert(thread, talk.clone());
