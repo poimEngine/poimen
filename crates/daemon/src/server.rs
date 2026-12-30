@@ -18,6 +18,7 @@ mod patterns;
 mod plugins;
 mod pr_feedback;
 mod pressure;
+mod quota;
 use page::Page;
 use poimen_protocol::PageCursor;
 mod recovery;
@@ -120,6 +121,7 @@ struct Shared {
     result_ready: Condvar,
     delegating: Mutex<BTreeMap<String, Weak<Mutex<()>>>>,
     control: control::Hub,
+    quota: quota::QuotaCache,
     git: Arc<crate::git::Service>,
     patterns: std::sync::mpsc::SyncSender<()>,
     plugins: plugins::Supervisor,
@@ -255,6 +257,7 @@ fn serve_inner(
         result_ready: Condvar::new(),
         delegating: Mutex::default(),
         control: control::Hub::default(),
+        quota: quota::QuotaCache::default(),
         git: Default::default(),
         registry,
         refresh,

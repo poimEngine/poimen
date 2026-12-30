@@ -5,7 +5,7 @@ use poimen_domain::resource::{Spec, Status};
 use poimen_protocol::{
     v2::{
         self, Node, Operation, Plan, Reply, Request, Resource, Response, Selector, Uuid, artifacts,
-        files, git, pulls, threads,
+        files, git, pulls, quota, threads,
     },
     watch::{Change, Frame, Next, Page},
 };
@@ -974,6 +974,104 @@ fn examples() -> Vec<(Operation, Reply)> {
                 },
             },
         ),
+        (
+            Operation::AccountQuota {
+                provider: Some("claude".into()),
+                account: None,
+                refresh: false,
+            },
+            Reply::AccountQuota {
+                accounts: vec![
+                    quota::AccountQuotaReport {
+                        account_id: "acct-work".into(),
+                        alias: "work".into(),
+                        provider: "claude".into(),
+                        identity_fingerprint: Some("fp-work".into()),
+                        status: quota::QuotaStatus::Ok,
+                        observed_at_ms: Some(1_800_000_000_000),
+                        age_secs: Some(12),
+                        stale: false,
+                        stale_reason: None,
+                        retry_after_secs: None,
+                        limits: vec![
+                            quota::QuotaLimit {
+                                id: "5h".into(),
+                                source: "provider_cli".into(),
+                                observed_at_ms: 1_800_000_000_000,
+                                age_secs: 12,
+                                model_group: Some("all".into()),
+                                models: vec!["sonnet".into(), "opus".into()],
+                                window: quota::QuotaWindow {
+                                    kind: quota::WindowKind::Rolling,
+                                    duration_secs: Some(18_000),
+                                    label: Some("5h".into()),
+                                    starts_at_ms: Some(1_799_982_000_000),
+                                    ends_at_ms: Some(1_800_000_000_000),
+                                    resets_at_ms: Some(1_800_006_000_000),
+                                },
+                                unit: quota::QuotaUnit::Percent,
+                                measurement: quota::QuotaMeasurement::from_ratio(32.0, 100.0),
+                                exhausted: false,
+                            },
+                            quota::QuotaLimit {
+                                id: "7d".into(),
+                                source: "provider_cli".into(),
+                                observed_at_ms: 1_800_000_000_000,
+                                age_secs: 12,
+                                model_group: None,
+                                models: vec![],
+                                window: quota::QuotaWindow {
+                                    kind: quota::WindowKind::Fixed,
+                                    duration_secs: Some(604_800),
+                                    label: Some("weekly".into()),
+                                    starts_at_ms: None,
+                                    ends_at_ms: None,
+                                    resets_at_ms: Some(1_800_259_200_000),
+                                },
+                                unit: quota::QuotaUnit::Percent,
+                                measurement: quota::QuotaMeasurement::from_percent(0.0),
+                                exhausted: false,
+                            },
+                        ],
+                        credits: vec![quota::CreditBalance {
+                            id: "prepaid".into(),
+                            source: "provider_cli".into(),
+                            observed_at_ms: 1_800_000_000_000,
+                            unit: "credits".into(),
+                            remaining: Some(450.0),
+                            total: Some(500.0),
+                            resets_at_ms: None,
+                        }],
+                        spend: vec![quota::SpendPeriod {
+                            id: "monthly_usd".into(),
+                            source: "provider_cli".into(),
+                            observed_at_ms: 1_800_000_000_000,
+                            currency: "USD".into(),
+                            period: "monthly".into(),
+                            spent: Some(12.5),
+                            limit: Some(100.0),
+                            starts_at_ms: Some(1_798_761_600_000),
+                            ends_at_ms: Some(1_801_440_000_000),
+                        }],
+                    },
+                    quota::AccountQuotaReport {
+                        account_id: "acct-empty".into(),
+                        alias: "empty".into(),
+                        provider: "claude".into(),
+                        identity_fingerprint: None,
+                        status: quota::QuotaStatus::NoData,
+                        observed_at_ms: None,
+                        age_secs: None,
+                        stale: false,
+                        stale_reason: None,
+                        retry_after_secs: None,
+                        limits: vec![],
+                        credits: vec![],
+                        spend: vec![],
+                    },
+                ],
+            },
+        ),
     ]
 }
 
@@ -1255,4 +1353,124 @@ fn public_schemas_and_examples_follow_rust_types() {
     assert_eq!(cases.len(), v2::CAPABILITIES.len());
     assert!(v2::CAPABILITIES.iter().all(|m| cases.contains_key(*m)));
     check("examples.json", Value::Object(cases));
+}
+
+#[test]
+fn account_quota_compatibility_scenarios_roundtrip() {
+    let scenarios = vec![
+        quota::AccountQuotaReport {
+            account_id: "no-data".into(),
+            alias: "fresh".into(),
+            provider: "claude".into(),
+            identity_fingerprint: None,
+            status: quota::QuotaStatus::NoData,
+            observed_at_ms: None,
+            age_secs: None,
+            stale: false,
+            stale_reason: None,
+            retry_after_secs: None,
+            limits: vec![],
+            credits: vec![],
+            spend: vec![],
+        },
+        quota::AccountQuotaReport {
+            account_id: "exhausted".into(),
+            alias: "busy".into(),
+            provider: "claude".into(),
+            identity_fingerprint: Some("fp-busy".into()),
+            status: quota::QuotaStatus::Exhausted,
+            observed_at_ms: Some(1_800_000_000_000),
+            age_secs: Some(3),
+            stale: false,
+            stale_reason: None,
+            retry_after_secs: Some(300),
+            limits: vec![
+                quota::QuotaLimit {
+                    id: "5h".into(),
+                    source: "provider_cli".into(),
+                    observed_at_ms: 1_800_000_000_000,
+                    age_secs: 3,
+                    model_group: None,
+                    models: vec!["sonnet".into()],
+                    window: quota::QuotaWindow {
+                        kind: quota::WindowKind::Rolling,
+                        duration_secs: Some(18_000),
+                        label: Some("5h".into()),
+                        starts_at_ms: None,
+                        ends_at_ms: None,
+                        resets_at_ms: Some(1_800_003_600_000),
+                    },
+                    unit: quota::QuotaUnit::Percent,
+                    measurement: quota::QuotaMeasurement::from_percent(100.0),
+                    exhausted: true,
+                },
+                quota::QuotaLimit {
+                    id: "unknown_window".into(),
+                    source: "provider_cli".into(),
+                    observed_at_ms: 1_800_000_000_000,
+                    age_secs: 3,
+                    model_group: None,
+                    models: vec![],
+                    window: quota::QuotaWindow {
+                        kind: quota::WindowKind::Unknown,
+                        duration_secs: None,
+                        label: None,
+                        starts_at_ms: None,
+                        ends_at_ms: None,
+                        resets_at_ms: Some(1_800_086_400_000),
+                    },
+                    unit: quota::QuotaUnit::Unknown,
+                    measurement: quota::QuotaMeasurement::unknown(),
+                    exhausted: false,
+                },
+            ],
+            credits: vec![],
+            spend: vec![],
+        },
+        quota::AccountQuotaReport {
+            account_id: "partial-stale".into(),
+            alias: "team".into(),
+            provider: "codex".into(),
+            identity_fingerprint: Some("fp-team".into()),
+            status: quota::QuotaStatus::Partial,
+            observed_at_ms: Some(1_799_999_900_000),
+            age_secs: Some(100),
+            stale: true,
+            stale_reason: Some("rate limited".into()),
+            retry_after_secs: Some(60),
+            limits: vec![quota::QuotaLimit {
+                id: "bad".into(),
+                source: "provider_cli".into(),
+                observed_at_ms: 1_799_999_900_000,
+                age_secs: 100,
+                model_group: None,
+                models: vec![],
+                window: quota::QuotaWindow {
+                    kind: quota::WindowKind::Fixed,
+                    duration_secs: Some(3600),
+                    label: Some("1h".into()),
+                    starts_at_ms: None,
+                    ends_at_ms: None,
+                    resets_at_ms: None,
+                },
+                unit: quota::QuotaUnit::Requests,
+                measurement: quota::QuotaMeasurement::from_ratio(10.0, 0.0),
+                exhausted: false,
+            }],
+            credits: vec![],
+            spend: vec![],
+        },
+    ];
+    let reply = Response {
+        id: 99,
+        result: Reply::AccountQuota {
+            accounts: scenarios.clone(),
+        },
+    };
+    let encoded = serde_json::to_string(&reply).unwrap();
+    let decoded: Response = serde_json::from_str(&encoded).unwrap();
+    let Reply::AccountQuota { accounts } = decoded.result else {
+        panic!("expected AccountQuota reply");
+    };
+    assert_eq!(accounts, scenarios);
 }
