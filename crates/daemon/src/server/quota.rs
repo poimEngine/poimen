@@ -392,6 +392,19 @@ fn run_single_probe(
     cmd: &str,
     env_binding: Option<(&'static str, &Path)>,
 ) -> ProbeOutcome {
+    if acct.provider == "codex"
+        && let Some(rep) = super::codex_quota::try_probe_codex(
+            acct,
+            cmd,
+            env_binding.map(|(_, p)| p).or(acct.profile.as_deref()),
+        )
+    {
+        return ProbeOutcome::Ok {
+            report: Box::new(rep),
+            ttl_ms: Some(DEFAULT_TTL_MS),
+            retry_after_secs: None,
+        };
+    }
     if super::antigravity_quota::is_antigravity_vendor(&acct.provider, cmd) {
         let rep = super::antigravity_quota::probe_antigravity(
             acct,
