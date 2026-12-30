@@ -565,6 +565,81 @@ impl TerminalGuard {
             self.mouse_enabled = enabled;
         }
     }
+
+    /// Suspend the TUI cleanly, open `$VISUAL`/`$EDITOR`/`vi` on a private `0600` temp file,
+    /// read back the edited text, and restore the TUI terminal state (#556, #557).
+    fn edit_in_external_editor(&mut self, initial: &str, suffix: &str) -> Result<String, String> {
+        use std::os::unix::fs::OpenOptionsExt;
+        let tmp_dir = std::env::temp_dir();
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let path = tmp_dir.join(format!(
+            "poimen-edit-{}-{nanos}-{suffix}",
+            std::process::id()
+        ));
+        {
+            let mut f = std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .open(&path)
+                .map_err(|e| format!("create editor temp file: {e}"))?;
+            use std::io::Write;
+            f.write_all(initial.as_bytes())
+                .map_err(|e| format!("write editor temp file: {e}"))?;
+        }
+        let editor = std::env::var("VISUAL")
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| {
+                std::env::var("EDITOR")
+                    .ok()
+                    .filter(|s| !s.trim().is_empty())
+            })
+            .unwrap_or_else(|| "vi".into());
+        let parts: Vec<&str> = editor.split_whitespace().collect();
+        let (prog, args) = parts
+            .split_first()
+            .map(|(p, a)| (*p, a))
+            .unwrap_or(("vi", &[]));
+
+        let had_paste = self.paste;
+        let had_mouse = self.mouse_enabled;
+        self.set_paste(false);
+        if had_mouse {
+            let _ = execute!(self.terminal.backend_mut(), DisableMouseCapture);
+        }
+        let _ = disable_raw_mode();
+        let _ = execute!(self.terminal.backend_mut(), LeaveAlternateScreen);
+        let _ = self.terminal.show_cursor();
+
+        let status = std::process::Command::new(prog)
+            .args(args)
+            .arg(&path)
+            .status();
+
+        let _ = enable_raw_mode();
+        let _ = execute!(self.terminal.backend_mut(), EnterAlternateScreen);
+        if had_mouse {
+            let _ = execute!(self.terminal.backend_mut(), EnableMouseCapture);
+        }
+        if had_paste {
+            self.set_paste(true);
+        }
+        let _ = self.terminal.clear();
+
+        let result = match status {
+            Ok(s) if s.success() => {
+                std::fs::read_to_string(&path).map_err(|e| format!("read edited file: {e}"))
+            }
+            Ok(s) => Err(format!("editor exited with status {s}")),
+            Err(e) => Err(format!("failed to launch {prog}: {e}")),
+        };
+        let _ = std::fs::remove_file(&path);
+        result
+    }
 }
 
 impl Drop for TerminalGuard {
@@ -1446,6 +1521,7 @@ pub fn run_tui(runtime_dir: &Path, poimen_exe: &Path, ascii_only: bool) -> Resul
     let mut guard = TerminalGuard::enter(initial_cfg.tui.mouse)?;
 
     let mut work: Option<crate::work::Console> = None;
+    let mut patterns_studio: Option<crate::patterns_studio::PatternsStudio> = None;
     // It stays when it is closed, with the messages that were not sent.
     let mut chat: Option<crate::chat::Chat> = None;
     let mut want_chat: Option<Option<String>> = None;
@@ -1908,24 +1984,29 @@ pub fn run_tui(runtime_dir: &Path, poimen_exe: &Path, ascii_only: bool) -> Resul
                         crate::chat::draw(f, chat, ascii, crate::layout::accent(&state));
                     }
                     None => {
-                        layout_metrics = render_with_layout(f, &state);
-                        if let Some(menu) = &actions {
-                            menu.render(f, &state, &mut layout_metrics);
-                        } else if let Some(prompt) = &closing {
-                            if daemon.close_empty {
-                                prompt.render(f, &state, &mut layout_metrics);
-                            } else {
-                                dialog::unavailable(f, &state, &mut layout_metrics);
+                        if let Some(studio) = patterns_studio.as_mut() {
+                            let ascii = state.effective_ascii();
+                            studio.render(f, f.area(), ascii);
+                        } else {
+                            layout_metrics = render_with_layout(f, &state);
+                            if let Some(menu) = &actions {
+                                menu.render(f, &state, &mut layout_metrics);
+                            } else if let Some(prompt) = &closing {
+                                if daemon.close_empty {
+                                    prompt.render(f, &state, &mut layout_metrics);
+                                } else {
+                                    dialog::unavailable(f, &state, &mut layout_metrics);
+                                }
+                            } else if let Some(target) = router.rename_target() {
+                                dialog::rename(
+                                    f,
+                                    &state,
+                                    &mut layout_metrics,
+                                    target,
+                                    &router.command_input,
+                                    rename_error.as_deref(),
+                                );
                             }
-                        } else if let Some(target) = router.rename_target() {
-                            dialog::rename(
-                                f,
-                                &state,
-                                &mut layout_metrics,
-                                target,
-                                &router.command_input,
-                                rename_error.as_deref(),
-                            );
                         }
                     }
                 })
@@ -2146,6 +2227,116 @@ pub fn run_tui(runtime_dir: &Path, poimen_exe: &Path, ascii_only: bool) -> Resul
                 }
                 Event::Key(key) => {
                     if key.kind == KeyEventKind::Release {
+                        None
+                    } else if let Some(studio) = patterns_studio.as_mut() {
+                        needs_draw = true;
+                        match studio.handle_key(key) {
+                            crate::patterns_studio::StudioEffect::Stay => {}
+                            crate::patterns_studio::StudioEffect::Close => {
+                                patterns_studio = None;
+                                state.overlay = OverlayMode::None;
+                                router.focus = FocusMode::Pty;
+                            }
+                            crate::patterns_studio::StudioEffect::OpenEditor {
+                                initial,
+                                suffix,
+                            } => match guard.edit_in_external_editor(&initial, suffix) {
+                                Ok(edited) => studio.apply_editor_result(edited),
+                                Err(e) => studio.notice = e,
+                            },
+                            crate::patterns_studio::StudioEffect::PatternsChanged => {
+                                if let Some(root) = cfg_root.as_deref() {
+                                    project_cfg = detect_project_config();
+                                    reload_config_quiet(
+                                        &mut state,
+                                        &mut current_cfg,
+                                        &mut router,
+                                        &mut guard,
+                                        root,
+                                        project_cfg.as_deref(),
+                                        euid,
+                                    );
+                                }
+                            }
+                            crate::patterns_studio::StudioEffect::RunEventPattern {
+                                pattern_name,
+                                flow,
+                                goal,
+                                task_uid,
+                            } => {
+                                if let Some(ws) = state.active_workspace {
+                                    let cwd = std::env::current_dir()
+                                        .map(|p| p.display().to_string())
+                                        .unwrap_or_else(|_| ".".into());
+                                    match serde_json::to_string(&flow) {
+                                        Ok(flow_json) => {
+                                            let req = RequestBody::EventRun {
+                                                action: poimen_protocol::coordination::EventRunAction::Start {
+                                                    workspace: ws,
+                                                    pattern_name: pattern_name.clone(),
+                                                    flow_json,
+                                                    goal,
+                                                    cwd,
+                                                    confirm: true,
+                                                    no_worktree: false,
+                                                    command_override: None,
+                                                    task_uid,
+                                                },
+                                            };
+                                            match daemon.call(req) {
+                                                Ok(ResponseBody::EventRun { data }) => {
+                                                    let uid =
+                                                        data["run_uid"].as_str().unwrap_or("?");
+                                                    state.status_message = Some(format!(
+                                                        "Started pattern '{pattern_name}' (run {uid})"
+                                                    ));
+                                                    patterns_studio = None;
+                                                    state.overlay = OverlayMode::None;
+                                                    router.focus = FocusMode::Pty;
+                                                }
+                                                Ok(ResponseBody::Error { message, .. }) => {
+                                                    studio.notice = message;
+                                                }
+                                                Ok(_) => {
+                                                    studio.notice =
+                                                        "Unexpected daemon response".into();
+                                                }
+                                                Err(e) => studio.notice = e,
+                                            }
+                                        }
+                                        Err(e) => studio.notice = e.to_string(),
+                                    }
+                                } else {
+                                    studio.notice = "Select a workspace first".into();
+                                }
+                            }
+                            crate::patterns_studio::StudioEffect::RunClassicPattern {
+                                name,
+                                goal,
+                            } => {
+                                let active_cfg = current_cfg
+                                    .as_ref()
+                                    .map(|c| c.get().config.clone())
+                                    .unwrap_or_default();
+                                patterns_studio = None;
+                                state.overlay = OverlayMode::None;
+                                run_pattern_in_tui(
+                                    &mut daemon,
+                                    &runtime_dir,
+                                    &mut state,
+                                    &mut tab_layouts,
+                                    &mut router,
+                                    &active_cfg,
+                                    cfg_root.as_deref(),
+                                    &name,
+                                    (!goal.is_empty()).then_some(goal.as_str()),
+                                );
+                            }
+                            crate::patterns_studio::StudioEffect::RequestNewRole => {
+                                studio.notice =
+                                    "Press R (Roles) or :role new to create a new role".into();
+                            }
+                        }
                         None
                     } else if state.overlay == OverlayMode::Work {
                         needs_draw = true;
@@ -3869,13 +4060,56 @@ pub fn run_tui(runtime_dir: &Path, poimen_exe: &Path, ascii_only: bool) -> Resul
                     }
                     Action::OpenChat => want_chat = Some(None),
                     Action::OpenPatternsOverlay => {
-                        if state.overlay == OverlayMode::Patterns {
+                        if patterns_studio.is_some() || state.overlay == OverlayMode::Patterns {
+                            patterns_studio = None;
                             state.overlay = OverlayMode::None;
                         } else {
-                            state.pattern_rows =
-                                load_tui_pattern_rows(cfg_root.as_deref(), &active_cfg);
-                            state.overlay_selected = 0;
-                            state.overlay = OverlayMode::Patterns;
+                            let root = cfg_root.clone().unwrap_or_else(|| PathBuf::from("."));
+                            let cwd =
+                                std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+                            match crate::patterns_studio::PatternsStudio::open(
+                                &root,
+                                &cwd,
+                                &active_cfg,
+                            ) {
+                                Ok(mut studio) => {
+                                    if let Some(ws) = state.active_workspace
+                                        && let Ok(ResponseBody::Backlog { data }) =
+                                            daemon.call(RequestBody::Backlog {
+                                                workspace: ws,
+                                                action: Box::new(
+                                                    poimen_protocol::coordination::TaskAction::List {
+                                                        state: None,
+                                                        include_archived: false,
+                                                    },
+                                                ),
+                                            })
+                                        && let Some(arr) = data["tasks"].as_array()
+                                    {
+                                        let tasks = arr
+                                            .iter()
+                                            .filter_map(|t| {
+                                                Some(crate::patterns_studio::BacklogTaskChoice {
+                                                    id: t["id"].as_u64()?,
+                                                    uid: t["uid"].as_str()?.to_owned(),
+                                                    title: t["title"].as_str()?.to_owned(),
+                                                    state: t["state"].as_str()?.to_owned(),
+                                                })
+                                            })
+                                            .collect();
+                                        studio.set_backlog_tasks(tasks);
+                                    }
+                                    patterns_studio = Some(studio);
+                                    state.overlay = OverlayMode::Patterns;
+                                }
+                                Err(e) => {
+                                    state.pattern_rows =
+                                        load_tui_pattern_rows(cfg_root.as_deref(), &active_cfg);
+                                    state.overlay_selected = 0;
+                                    state.overlay = OverlayMode::Patterns;
+                                    state.status_message = Some(e);
+                                }
+                            }
                         }
                     }
                     Action::EnterHistory
