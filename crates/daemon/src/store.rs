@@ -52,6 +52,7 @@ pub mod peers;
 pub(crate) mod plugins;
 pub(crate) mod pr_feedback;
 pub(crate) mod pulls;
+pub(crate) mod quota_history;
 pub(crate) mod schedules;
 pub(crate) mod threads;
 pub(crate) mod worktrees;
@@ -231,6 +232,7 @@ impl Store {
         partitions::migrate(conn)?;
         conn.execute_batch(event_runs::SCHEMA).map_err(db_err)?;
         conn.execute_batch(backlog::SCHEMA).map_err(db_err)?;
+        quota_history::init_schema(conn).map_err(db_err)?;
         conn.execute_batch(pulls::SCHEMA).map_err(db_err)?;
         conn.execute_batch(plugins::SCHEMA).map_err(db_err)?;
         conn.execute_batch(pr_feedback::SCHEMA).map_err(db_err)?;

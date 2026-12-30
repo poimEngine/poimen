@@ -5,7 +5,9 @@ pub mod artifacts;
 pub mod context;
 pub mod files;
 pub mod git;
+pub mod history;
 pub mod pulls;
+pub mod quota;
 pub mod threads;
 use artifacts::{ArtifactChunk, ArtifactManifest};
 use files::{FileContent, FileList, FileMatches, FileSaved};
@@ -86,6 +88,9 @@ pub const CAPABILITIES: &[&str] = &[
     "thread_handoff",
     "thread_context",
     "thread_usage",
+    "account_quota",
+    "account_usage_history",
+    "account_quota_history_clear",
     "thread_fork",
     "thread_checkpoints",
     "thread_diff",
@@ -623,6 +628,36 @@ pub enum Operation {
         workspace: String,
         uid: Uuid,
     },
+    /// Query plan quota percentages, windows, resets, credits and spend per account (#475).
+    /// Works even when an account has no threads; separate from `thread_usage`.
+    AccountQuota {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        provider: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        account: Option<String>,
+        /// Request an on-demand refresh (deduplicated across concurrent clients).
+        #[serde(default)]
+        refresh: bool,
+    },
+    /// Query historical account quota samples and local Poimen activity by hour/day/week/month (#476).
+    AccountUsageHistory {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        provider: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        account: Option<String>,
+        range: history::HistoryRange,
+        group_by: history::HistoryGranularity,
+        #[serde(default)]
+        tz_offset_mins: i32,
+        /// Optional reference clock timestamp in epoch ms (defaults to daemon wall clock).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        as_of_ms: Option<i64>,
+    },
+    /// Delete locally stored dated quota samples (for one account or all accounts) (#476).
+    AccountQuotaHistoryClear {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        account: Option<String>,
+    },
 }
 
 impl Operation {
@@ -696,6 +731,9 @@ impl Operation {
             Self::ThreadAccess { .. } => "thread_access",
             Self::ThreadSetMode { .. } => "thread_set_mode",
             Self::AttentionRead { .. } => "attention_read",
+            Self::AccountQuota { .. } => "account_quota",
+            Self::AccountUsageHistory { .. } => "account_usage_history",
+            Self::AccountQuotaHistoryClear { .. } => "account_quota_history_clear",
         }
     }
 }
@@ -855,6 +893,15 @@ pub enum Reply {
     },
     ThreadAccess {
         access: Box<ThreadAccess>,
+    },
+    AccountQuota {
+        accounts: Vec<quota::AccountQuotaReport>,
+    },
+    AccountUsageHistory {
+        history: Box<history::AccountUsageHistoryReport>,
+    },
+    AccountQuotaHistoryCleared {
+        deleted: u64,
     },
     Error {
         code: String,

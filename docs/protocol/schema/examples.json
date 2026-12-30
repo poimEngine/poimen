@@ -1,4 +1,277 @@
 {
+  "account_quota": {
+    "invalid_request": {
+      "deadline_ms": 800000,
+      "id": 69,
+      "operation": {
+        "method": "account_quota",
+        "principal": "untrusted",
+        "provider": "claude",
+        "refresh": false
+      }
+    },
+    "rejection": {
+      "id": 69,
+      "result": {
+        "code": "invalid_request",
+        "message": "invalid_request",
+        "type": "error"
+      }
+    },
+    "request": {
+      "deadline_ms": 800000,
+      "id": 69,
+      "operation": {
+        "method": "account_quota",
+        "provider": "claude",
+        "refresh": false
+      }
+    },
+    "response": {
+      "id": 69,
+      "result": {
+        "accounts": [
+          {
+            "account_id": "acct-work",
+            "age_secs": 12,
+            "alias": "work",
+            "credits": [
+              {
+                "id": "prepaid",
+                "observed_at_ms": 1800000000000,
+                "remaining": 450.0,
+                "source": "provider_cli",
+                "total": 500.0,
+                "unit": "credits"
+              }
+            ],
+            "identity_fingerprint": "fp-work",
+            "limits": [
+              {
+                "age_secs": 12,
+                "exhausted": false,
+                "id": "5h",
+                "measurement": {
+                  "remaining": 68.0,
+                  "remaining_pct": 68.0,
+                  "state": {
+                    "kind": "known"
+                  },
+                  "total": 100.0,
+                  "used": 32.0,
+                  "used_pct": 32.0
+                },
+                "model_group": "all",
+                "models": [
+                  "sonnet",
+                  "opus"
+                ],
+                "observed_at_ms": 1800000000000,
+                "source": "provider_cli",
+                "unit": "percent",
+                "window": {
+                  "duration_secs": 18000,
+                  "ends_at_ms": 1800000000000,
+                  "kind": "rolling",
+                  "label": "5h",
+                  "resets_at_ms": 1800006000000,
+                  "starts_at_ms": 1799982000000
+                }
+              },
+              {
+                "age_secs": 12,
+                "exhausted": false,
+                "id": "7d",
+                "measurement": {
+                  "remaining_pct": 100.0,
+                  "state": {
+                    "kind": "known"
+                  },
+                  "used_pct": 0.0
+                },
+                "observed_at_ms": 1800000000000,
+                "source": "provider_cli",
+                "unit": "percent",
+                "window": {
+                  "duration_secs": 604800,
+                  "kind": "fixed",
+                  "label": "weekly",
+                  "resets_at_ms": 1800259200000
+                }
+              }
+            ],
+            "observed_at_ms": 1800000000000,
+            "provider": "claude",
+            "spend": [
+              {
+                "currency": "USD",
+                "ends_at_ms": 1801440000000,
+                "id": "monthly_usd",
+                "limit": 100.0,
+                "observed_at_ms": 1800000000000,
+                "period": "monthly",
+                "source": "provider_cli",
+                "spent": 12.5,
+                "starts_at_ms": 1798761600000
+              }
+            ],
+            "stale": false,
+            "status": "ok"
+          },
+          {
+            "account_id": "acct-empty",
+            "alias": "empty",
+            "provider": "claude",
+            "stale": false,
+            "status": "no_data"
+          }
+        ],
+        "type": "account_quota"
+      }
+    }
+  },
+  "account_quota_history_clear": {
+    "invalid_request": {
+      "deadline_ms": 800000,
+      "id": 71,
+      "operation": {
+        "account": "work",
+        "method": "account_quota_history_clear",
+        "principal": "untrusted"
+      }
+    },
+    "rejection": {
+      "id": 71,
+      "result": {
+        "code": "invalid_request",
+        "message": "invalid_request",
+        "type": "error"
+      }
+    },
+    "request": {
+      "deadline_ms": 800000,
+      "id": 71,
+      "operation": {
+        "account": "work",
+        "method": "account_quota_history_clear"
+      }
+    },
+    "response": {
+      "id": 71,
+      "result": {
+        "deleted": 4,
+        "type": "account_quota_history_cleared"
+      }
+    }
+  },
+  "account_usage_history": {
+    "invalid_request": {
+      "deadline_ms": 800000,
+      "id": 70,
+      "operation": {
+        "account": "work",
+        "as_of_ms": 1800000000000,
+        "group_by": "hour",
+        "method": "account_usage_history",
+        "principal": "untrusted",
+        "provider": "claude",
+        "range": "day",
+        "tz_offset_mins": 60
+      }
+    },
+    "rejection": {
+      "id": 70,
+      "result": {
+        "code": "invalid_request",
+        "message": "invalid_request",
+        "type": "error"
+      }
+    },
+    "request": {
+      "deadline_ms": 800000,
+      "id": 70,
+      "operation": {
+        "account": "work",
+        "as_of_ms": 1800000000000,
+        "group_by": "hour",
+        "method": "account_usage_history",
+        "provider": "claude",
+        "range": "day",
+        "tz_offset_mins": 60
+      }
+    },
+    "response": {
+      "id": 70,
+      "result": {
+        "history": {
+          "accounts": [
+            {
+              "account_id": "acct-work",
+              "alias": "work",
+              "buckets": [
+                {
+                  "end_ms": 1800000000000,
+                  "has_local_activity": true,
+                  "has_quota_sample": true,
+                  "label": "2027-01-15 09:00",
+                  "local_activity": [
+                    {
+                      "cost": "0.3",
+                      "currency": "USD",
+                      "input_tokens": 1200,
+                      "model": "sonnet",
+                      "origin": "observed_by_poimen",
+                      "output_tokens": 400,
+                      "session_cost_basis": "provider_session",
+                      "total_tokens": 1600,
+                      "turns": 3
+                    }
+                  ],
+                  "missing_data": false,
+                  "quota_closing": [
+                    {
+                      "exhausted": false,
+                      "limit_id": "5h",
+                      "models": [
+                        "sonnet"
+                      ],
+                      "observed_at_ms": 1799999900000,
+                      "plan_changed_in_bucket": false,
+                      "remaining_pct": 40.0,
+                      "reset_in_bucket": false,
+                      "resets_at_ms": 1800014400000,
+                      "source": "provider_cli",
+                      "used_pct": 60.0,
+                      "window_duration_secs": 18000,
+                      "window_kind": "rolling",
+                      "window_label": "5h"
+                    }
+                  ],
+                  "start_ms": 1799996400000
+                }
+              ],
+              "coverage": {
+                "buckets_with_local_activity": 1,
+                "buckets_with_quota_samples": 2,
+                "complete": true,
+                "missing_buckets": 0,
+                "total_buckets": 2
+              },
+              "provider": "claude"
+            }
+          ],
+          "end_ms": 1800054000000,
+          "group_by": "hour",
+          "range": "day",
+          "range_kind": "calendar_day",
+          "start_ms": 1799967600000,
+          "timezone_label": "UTC+01:00",
+          "tz_offset_mins": 60
+        },
+        "type": "account_usage_history"
+      }
+    }
+  },
   "apply": {
     "invalid_request": {
       "deadline_ms": 800000,

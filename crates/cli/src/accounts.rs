@@ -2,8 +2,8 @@
 //! Only references are stored; status comes from the provider's own CLI.
 use crate::json_cli::CliError;
 use poimen_config::accounts::{
-    Access, Account, accounts_file, check_profile, find, load_accounts, parse_utc, prefer_in,
-    profile_env, save_accounts, set_default,
+    Access, Account, accounts_file, authorize_peer, check_profile, find, load_accounts, parse_utc,
+    prefer_in, profile_env, revoke_peer, save_accounts, set_default,
 };
 use poimen_config::{config_root, load as load_config};
 use serde_json::{Value, json};
@@ -13,7 +13,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-const USAGE: &str = "usage: poimen account add PROVIDER ALIAS [--profile DIR] [--access subscription|api_key|unknown] [--default] | list | check [ALIAS|ID] | default ALIAS [--workspace W] | rename ALIAS NEW | unlink ALIAS|ID [--yes] | login ALIAS";
+const USAGE: &str = "usage: poimen account add PROVIDER ALIAS [--profile DIR] [--access subscription|api_key|unknown] [--default] | list | check [ALIAS|ID] | quota [ALIAS|ID] [--provider PROVIDER] [--refresh] | history [clear] [ALIAS|ID] [--provider PROVIDER] [--range 1h|24h|day|week|7d|month|plan_window] [--group-by hour|day] [--tz-offset-mins N] | claude-statusline <install|remove> ALIAS [--yes] | default ALIAS [--workspace W] | authorize ALIAS --peer PEER [--revoke] | rename ALIAS NEW | unlink ALIAS|ID [--yes] | login ALIAS";
 const PROBE_TIMEOUT: Duration = Duration::from_secs(20);
 
 fn usage() -> CliError {
@@ -74,6 +74,7 @@ fn describe(a: &Account) -> Value {
         "default": a.default,
         "unlinked": !a.active(),
         "workspaces": a.workspaces,
+        "authorized_peers": a.authorized_peers,
     })
 }
 
@@ -95,12 +96,92 @@ fn option(args: &mut Vec<String>, name: &str) -> Result<Option<String>, CliError
     Ok(Some(value))
 }
 
-pub fn run(args: &[String]) -> Result<(), CliError> {
+pub fn run(runtime_dir: &Path, args: &[String]) -> Result<(), CliError> {
     let mut args = args.to_vec();
     if args.is_empty() {
         return Err(usage());
     }
     let sub = args.remove(0);
+    if sub == "quota" {
+        let provider = option(&mut args, "--provider")?;
+        let refresh = flag(&mut args, "--refresh");
+        let account = match args.as_slice() {
+            [] => None,
+            [sel] => Some(sel.clone()),
+            _ => return Err(usage()),
+        };
+        let deadline = Instant::now() + Duration::from_secs(25);
+        let socket = poimen_daemon::socket_path(runtime_dir);
+        let mut client = poimen_sdk::ControlClient::connect_until(&socket, deadline)
+            .map_err(crate::json_cli::control_error)?;
+        let accounts = client
+            .account_quota_until(provider, account, refresh, deadline)
+            .map_err(crate::json_cli::control_error)?;
+        print(&json!({ "ok": true, "accounts": accounts }));
+        return Ok(());
+    }
+    if sub == "history" {
+        use poimen_protocol::v2::history::{HistoryGranularity, HistoryRange};
+        let deadline = Instant::now() + Duration::from_secs(25);
+        let socket = poimen_daemon::socket_path(runtime_dir);
+        if args.first().map(String::as_str) == Some("clear") {
+            args.remove(0);
+            let account = match args.as_slice() {
+                [] => None,
+                [sel] => Some(sel.clone()),
+                _ => return Err(usage()),
+            };
+            let mut client = poimen_sdk::ControlClient::connect_until(&socket, deadline)
+                .map_err(crate::json_cli::control_error)?;
+            let deleted = client
+                .clear_quota_history_until(account, deadline)
+                .map_err(crate::json_cli::control_error)?;
+            print(&json!({ "ok": true, "deleted": deleted }));
+            return Ok(());
+        }
+        let provider = option(&mut args, "--provider")?;
+        let range = match option(&mut args, "--range")? {
+            Some(s) => HistoryRange::parse(&s).ok_or_else(usage)?,
+            None => HistoryRange::Last24Hours,
+        };
+        let group_by = match option(&mut args, "--group-by")? {
+            Some(s) => HistoryGranularity::parse(&s).ok_or_else(usage)?,
+            None => match range {
+                HistoryRange::LastHour | HistoryRange::Last24Hours | HistoryRange::Day => {
+                    HistoryGranularity::Hour
+                }
+                _ => HistoryGranularity::Day,
+            },
+        };
+        let tz_offset_mins = match option(&mut args, "--tz-offset-mins")? {
+            Some(s) => s.parse::<i32>().map_err(|_| usage())?,
+            None => 0,
+        };
+        let as_of_ms = match option(&mut args, "--as-of-ms")? {
+            Some(s) => Some(s.parse::<i64>().map_err(|_| usage())?),
+            None => None,
+        };
+        let account = match args.as_slice() {
+            [] => None,
+            [sel] => Some(sel.clone()),
+            _ => return Err(usage()),
+        };
+        let mut client = poimen_sdk::ControlClient::connect_until(&socket, deadline)
+            .map_err(crate::json_cli::control_error)?;
+        let history = client
+            .account_usage_history_until(
+                provider,
+                account,
+                range,
+                group_by,
+                tz_offset_mins,
+                as_of_ms,
+                deadline,
+            )
+            .map_err(crate::json_cli::control_error)?;
+        print(&json!({ "ok": true, "history": history }));
+        return Ok(());
+    }
     let root = root()?;
     let path = accounts_file(&root);
     let io = |e: std::io::Error| fail("accounts_error", e.to_string());
@@ -142,6 +223,7 @@ pub fn run(args: &[String]) -> Result<(), CliError> {
                 default: false,
                 unlinked_ms: None,
                 workspaces: Vec::new(),
+                authorized_peers: Vec::new(),
             });
             if first || make_default {
                 set_default(&mut accounts, &id).map_err(io)?;
@@ -162,6 +244,30 @@ pub fn run(args: &[String]) -> Result<(), CliError> {
             }
             save(&path, &accounts)?;
             print(&json!({ "ok": true, "default": id, "workspace": workspace }));
+        }
+        "authorize" => {
+            let peer = option(&mut args, "--peer")?.ok_or_else(usage)?;
+            let revoke = flag(&mut args, "--revoke");
+            let [sel] = <[String; 1]>::try_from(args).map_err(|_| usage())?;
+            let id = selected(&mut accounts, &sel)?.id.clone();
+            let peer_norm = peer.trim().to_ascii_lowercase();
+            let revoked = if revoke {
+                revoke_peer(&mut accounts, &id, &peer_norm)
+                    .map_err(|e| fail("invalid_peer", e.to_string()))?
+            } else {
+                authorize_peer(&mut accounts, &id, &peer_norm)
+                    .map_err(|e| fail("invalid_peer", e.to_string()))?;
+                false
+            };
+            save(&path, &accounts)?;
+            let out = accounts.iter().find(|a| a.id == id).map(describe);
+            print(&json!({
+                "ok": true,
+                "account": out,
+                "peer": peer_norm,
+                "authorized": !revoke,
+                "revoked": revoked,
+            }));
         }
         "rename" => {
             let [sel, new] = <[String; 2]>::try_from(args).map_err(|_| usage())?;
@@ -240,6 +346,55 @@ pub fn run(args: &[String]) -> Result<(), CliError> {
                 })
                 .collect();
             print(&json!({ "ok": true, "accounts": results }));
+        }
+        "claude-statusline" => {
+            let yes = flag(&mut args, "--yes");
+            let [action, sel] = <[String; 2]>::try_from(args).map_err(|_| usage())?;
+            let a = selected(&mut accounts, &sel)?.clone();
+            if a.provider != "claude" {
+                return Err(fail(
+                    "account_provider_mismatch",
+                    "claude-statusline applies only to claude accounts",
+                ));
+            }
+            let Some(profile_dir) = a.profile.as_deref() else {
+                return Err(fail(
+                    "profile_required",
+                    "configure an explicit --profile directory before installing a statusline bridge",
+                ));
+            };
+            match action.as_str() {
+                "install" => {
+                    if !yes {
+                        return Err(fail(
+                            "confirmation_required",
+                            format!(
+                                "installing the Claude Code statusLine bridge updates {}/settings.json (backing up any existing statusLine) and stores only structured rate_limits/cost fields. Repeat with --yes",
+                                profile_dir.display()
+                            ),
+                        ));
+                    }
+                    let bridge =
+                        poimen_daemon::install_claude_statusline_bridge(profile_dir).map_err(io)?;
+                    print(&json!({
+                        "ok": true,
+                        "account": a.id,
+                        "action": "installed",
+                        "bridge": bridge,
+                    }));
+                }
+                "remove" => {
+                    let removed =
+                        poimen_daemon::remove_claude_statusline_bridge(profile_dir).map_err(io)?;
+                    print(&json!({
+                        "ok": true,
+                        "account": a.id,
+                        "action": "removed",
+                        "changed": removed,
+                    }));
+                }
+                _ => return Err(usage()),
+            }
         }
         "login" => {
             let [sel] = <[String; 1]>::try_from(args).map_err(|_| usage())?;

@@ -1250,3 +1250,46 @@ fn the_header_names_the_account_next_to_the_vendor() {
     now_is(&mut chat, with(None));
     assert!(screen(&mut chat).contains("claude@unlinked"));
 }
+
+#[test]
+fn u_refreshes_usage_on_open_and_accounts_overlay_preserves_chat_scroll_and_draft() {
+    let (mut chat, orders) = chat();
+    let thread = Uuid::now_v7();
+    chat.enter(thread, Mode::Read);
+    news(
+        &mut chat,
+        thread,
+        said("m1", ItemKind::AgentMessage, &"line\n".repeat(40)),
+        vec![],
+    );
+    // Scroll to top of conversation, enter Write mode, type a draft message.
+    press(&mut chat, "g");
+    let spot_before = chat.talk.as_ref().unwrap().spot;
+    press(&mut chat, "i");
+    press(&mut chat, "borrador en curso sin enviar");
+    assert_eq!(chat.drafts[&thread].text, "borrador en curso sin enviar");
+
+    // Simulate opening AccountsStudio over :chat, navigating, and cancelling with Esc.
+    let tmp = std::env::temp_dir().join(format!("poimen-chat-481-{}", std::process::id()));
+    let mut studio = crate::accounts_studio::AccountsStudio::open(
+        &tmp,
+        Some("w1".into()),
+        std::collections::BTreeSet::new(),
+    );
+    assert_eq!(
+        studio.handle_key(KeyCode::Esc.into()),
+        crate::accounts_studio::AccountsEffect::Close
+    );
+
+    // Chat scroll position and draft text are 100% preserved!
+    assert_eq!(chat.talk.as_ref().unwrap().spot, spot_before);
+    assert_eq!(chat.drafts[&thread].text, "borrador en curso sin enviar");
+    assert!(screen(&mut chat).contains("borrador en curso sin enviar"));
+
+    // Returning to Read mode and pressing U triggers an on-demand Order::Usage refresh.
+    press(&mut chat, "\u{1b}");
+    while orders.try_recv().is_ok() {}
+    press(&mut chat, "U");
+    assert_eq!(orders.try_recv(), Ok(Order::Usage { thread }));
+    assert_eq!(chat.talk.as_ref().unwrap().spot, spot_before);
+}

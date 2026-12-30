@@ -361,7 +361,11 @@ where
                 extract_runtime_dir(runtime_override, rest).map_err(CliError::Message)?;
             issue::run(&runtime, &rest).map_err(CliError::Message)
         }
-        "account" => accounts::run(&rest),
+        "account" => {
+            let (runtime, rest) =
+                extract_runtime_dir(runtime_override, rest).map_err(CliError::Message)?;
+            accounts::run(&runtime, &rest)
+        }
         "vendor" => roles_cli::run_vendor(&rest),
         "role" => roles_cli::run_role(&rest),
         "skill" => roles_cli::run_skill(&rest),

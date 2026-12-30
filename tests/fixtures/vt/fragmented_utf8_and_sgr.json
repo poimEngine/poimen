@@ -1,0 +1,39 @@
+{
+  "version": 1,
+  "description": "Deterministic VT and UTF-8 fragmentation fixtures (#36)",
+  "cases": [
+    {
+      "name": "multibyte_utf8_spanish_cjk_emoji",
+      "rows": 8,
+      "cols": 48,
+      "payload_utf8": "Árbol ñandú pingüino — 日本語テスト 🚀✨\r\nCafé naïve résumé 100% €£¥\r\nTAIL_UTF8_OK",
+      "expected_lines": [
+        "Árbol ñandú pingüino — 日本語テスト 🚀✨",
+        "Café naïve résumé 100% €£¥",
+        "TAIL_UTF8_OK"
+      ]
+    },
+    {
+      "name": "csi_sgr_cursor_and_osc_title",
+      "rows": 8,
+      "cols": 48,
+      "payload_utf8": "\u001b]0;poimen-fixture-title\u0007\u001b[1;38;2;255;128;0mHEAD\u001b[0m\u001b[2;5HROW2_COL5\u001b[3;1H\u001b[4;7mEND_VT_OK\u001b[0m",
+      "expected_lines": [
+        "HEAD",
+        "    ROW2_COL5",
+        "END_VT_OK"
+      ]
+    },
+    {
+      "name": "alt_screen_enter_draw_and_leave_restores_primary",
+      "rows": 6,
+      "cols": 40,
+      "payload_utf8": "PRIMARY_LINE_1\r\nPRIMARY_LINE_2\u001b[?1049h\u001b[2J\u001b[HALT_SCREEN_TEMP\u001b[?1049l\r\nPRIMARY_RESTORED_OK",
+      "expected_lines": [
+        "PRIMARY_LINE_1",
+        "PRIMARY_LINE_2",
+        "PRIMARY_RESTORED_OK"
+      ]
+    }
+  ]
+}

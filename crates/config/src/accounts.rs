@@ -49,6 +49,11 @@ pub struct Account {
     /// Workspaces where the user prefers it over the provider default (#474).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub workspaces: Vec<String>,
+    /// Remote mesh peer IDs explicitly authorized on this machine to use this
+    /// account for delegated work (#474). Empty by default: no remote peer may
+    /// use a local account without explicit authorization on this machine.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub authorized_peers: Vec<String>,
 }
 
 impl Account {
@@ -166,8 +171,24 @@ pub fn validate(accounts: &[Account]) -> io::Result<()> {
                 )));
             }
         }
+        for peer in &a.authorized_peers {
+            if !valid_peer_id(peer) {
+                return Err(invalid(format!(
+                    "invalid authorized peer id {peer:?} on account {:?}",
+                    a.alias
+                )));
+            }
+        }
     }
     Ok(())
+}
+
+fn valid_peer_id(peer: &str) -> bool {
+    !peer.is_empty()
+        && peer.len() <= 128
+        && peer
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
 }
 
 /// Resolve a profile directory: it must exist, belong to the user and be closed
@@ -247,6 +268,88 @@ pub fn resolve(
     pick(&all, provider, wanted, workspace).map(|a| a.cloned())
 }
 
+/// Explicitly authorize `peer` on this machine to use active account `id` (#474).
+pub fn authorize_peer(accounts: &mut [Account], id: &str, peer: &str) -> io::Result<()> {
+    let peer = peer.trim().to_ascii_lowercase();
+    if !valid_peer_id(&peer) {
+        return Err(invalid("invalid peer id"));
+    }
+    let acct = accounts
+        .iter_mut()
+        .find(|a| a.id == id && a.active())
+        .ok_or_else(|| invalid("only an active account can authorize a peer"))?;
+    if !acct
+        .authorized_peers
+        .iter()
+        .any(|p| p.eq_ignore_ascii_case(&peer))
+    {
+        acct.authorized_peers.push(peer);
+    }
+    Ok(())
+}
+
+/// Revoke `peer`'s authorization on account `id` (#474). Returns whether it was present.
+pub fn revoke_peer(accounts: &mut [Account], id: &str, peer: &str) -> io::Result<bool> {
+    let peer = peer.trim().to_ascii_lowercase();
+    let acct = accounts
+        .iter_mut()
+        .find(|a| a.id == id)
+        .ok_or_else(|| invalid("account not found"))?;
+    let before = acct.authorized_peers.len();
+    acct.authorized_peers
+        .retain(|p| !p.eq_ignore_ascii_case(&peer));
+    Ok(acct.authorized_peers.len() != before)
+}
+
+/// Pick an account on this machine for a remote delegation request from `peer` (#474).
+///
+/// - If no active account is registered for `provider`, returns `Ok(None)` (legacy behavior).
+/// - If accounts exist for `provider`, ONLY accounts whose `authorized_peers` explicitly
+///   include `peer` may be used. Otherwise returns `Err("account_remote_unauthorized")`.
+/// - When multiple accounts are authorized for `peer`, selects the provider's default among
+///   them, or returns `Err("account_required")` if ambiguous.
+pub fn pick_for_peer<'a>(
+    accounts: &'a [Account],
+    provider: &str,
+    peer: &str,
+) -> Result<Option<&'a Account>, &'static str> {
+    let mine: Vec<&Account> = accounts
+        .iter()
+        .filter(|a| a.active() && a.provider == provider)
+        .collect();
+    if mine.is_empty() {
+        return Ok(None);
+    }
+    let authorized: Vec<&Account> = mine
+        .into_iter()
+        .filter(|a| {
+            a.authorized_peers
+                .iter()
+                .any(|p| p.eq_ignore_ascii_case(peer))
+        })
+        .collect();
+    match authorized.as_slice() {
+        [] => Err("account_remote_unauthorized"),
+        [one] => Ok(Some(*one)),
+        many => many
+            .iter()
+            .copied()
+            .find(|a| a.default)
+            .map(Some)
+            .ok_or("account_required"),
+    }
+}
+
+/// Load the user's accounts and resolve an explicitly authorized account for remote `peer`.
+pub fn resolve_for_peer(
+    root: &Path,
+    provider: &str,
+    peer: &str,
+) -> Result<Option<Account>, &'static str> {
+    let all = load_accounts(&accounts_file(root)).map_err(|_| "accounts_unreadable")?;
+    pick_for_peer(&all, provider, peer).map(|a| a.cloned())
+}
+
 /// Make `id` the account preferred in `workspace` among its provider's.
 pub fn prefer_in(accounts: &mut [Account], id: &str, workspace: &str) -> io::Result<()> {
     let provider = accounts
@@ -322,6 +425,7 @@ mod tests {
             default: false,
             unlinked_ms: None,
             workspaces: Vec::new(),
+            authorized_peers: Vec::new(),
         }
     }
 
@@ -442,5 +546,50 @@ mod tests {
         assert_eq!(parse_utc("2026-12-29T00:00:00Z"), Some(1_798_502_400));
         assert_eq!(parse_utc("2026-13-01T00:00:00Z"), None);
         assert_eq!(parse_utc("yesterday"), None);
+    }
+
+    #[test]
+    fn remote_peer_requires_explicit_machine_authorization() {
+        let mut all = vec![
+            Account {
+                default: true,
+                ..acct("1", "a", "/a")
+            },
+            acct("2", "b", "/b"),
+        ];
+        // No accounts registered for another provider -> None.
+        assert_eq!(pick_for_peer(&all, "codex", "peer-a"), Ok(None));
+        // Accounts exist for claude, none authorized for peer-a -> refused.
+        assert_eq!(
+            pick_for_peer(&all, "claude", "peer-a"),
+            Err("account_remote_unauthorized")
+        );
+        // Authorizing account 2 for peer-a selects it even though 1 is default.
+        authorize_peer(&mut all, "2", "Peer-A").unwrap();
+        assert_eq!(
+            pick_for_peer(&all, "claude", "peer-a").unwrap().unwrap().id,
+            "2"
+        );
+        assert_eq!(
+            pick_for_peer(&all, "claude", "peer-b"),
+            Err("account_remote_unauthorized")
+        );
+        // Authorizing both falls back to default (1) among authorized accounts.
+        authorize_peer(&mut all, "1", "peer-a").unwrap();
+        assert_eq!(
+            pick_for_peer(&all, "claude", "peer-a").unwrap().unwrap().id,
+            "1"
+        );
+        // Revoking peer-a from 1 leaves only 2; revoking from 2 blocks again.
+        assert!(revoke_peer(&mut all, "1", "peer-a").unwrap());
+        assert_eq!(
+            pick_for_peer(&all, "claude", "peer-a").unwrap().unwrap().id,
+            "2"
+        );
+        assert!(revoke_peer(&mut all, "2", "peer-a").unwrap());
+        assert_eq!(
+            pick_for_peer(&all, "claude", "peer-a"),
+            Err("account_remote_unauthorized")
+        );
     }
 }

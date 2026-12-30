@@ -56,6 +56,9 @@ impl Link {
                 }
                 let (read, result) = match reply {
                     Ok(Reply::ThreadAccess { access }) => (Some(Update::Access(access)), Ok(())),
+                    Ok(Reply::ThreadUsage { usage }) => {
+                        (Some(Update::Usage(Box::new(usage))), Ok(()))
+                    }
                     Ok(Reply::ThreadCheckpoints { checkpoints }) => {
                         (Some(Update::Checkpoints(Box::new(checkpoints))), Ok(()))
                     }
@@ -222,6 +225,7 @@ fn events(
         }
     };
     let mut wait_ms = 0;
+    let mut usage_fetched = false;
     loop {
         let read = Operation::ThreadRead {
             thread,
@@ -259,11 +263,23 @@ fn events(
                 _ => return Err(ControlError::InvalidReply),
             };
         }
-        // ponytail: read with every page; only after a turn ends if it ever costs something.
-        let usage = match client.call_until(Operation::ThreadUsage { thread }, soon()) {
-            Ok(Reply::ThreadUsage { usage }) => Some(Box::new(usage)),
-            // An older daemon does not know it: the chat goes on without it.
-            _ => None,
+        // Refresh thread usage only on initial open or when a turn finishes,
+        // never re-reading full history on every plain event page (#481).
+        let turn_ended = page.events.iter().any(|e| {
+            matches!(
+                e.change,
+                poimen_domain::thread::ThreadChange::TurnEnded { .. }
+            )
+        });
+        let usage = if !usage_fetched || turn_ended {
+            usage_fetched = true;
+            match client.call_until(Operation::ThreadUsage { thread }, soon()) {
+                Ok(Reply::ThreadUsage { usage }) => Some(Box::new(usage)),
+                // An older daemon does not know it: the chat goes on without it.
+                _ => None,
+            }
+        } else {
+            None
         };
         let cut = place.is_none() && after > 0;
         after = page.events.last().map_or(after, |e| e.seq);

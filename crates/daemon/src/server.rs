@@ -7,7 +7,14 @@ mod checks;
 mod mcp;
 use crate::store::coordination::Scope;
 use poimen_protocol::coordination::{COORDINATION, EVIDENCE};
+mod antigravity_quota;
+mod claude_quota;
 mod clients;
+pub use claude_quota::{
+    install_statusline_bridge as install_claude_statusline_bridge,
+    remove_statusline_bridge as remove_claude_statusline_bridge,
+};
+mod codex_quota;
 mod control;
 mod conversation;
 mod delegation;
@@ -18,6 +25,7 @@ mod patterns;
 mod plugins;
 mod pr_feedback;
 mod pressure;
+mod quota;
 use page::Page;
 use poimen_protocol::PageCursor;
 mod recovery;
@@ -120,6 +128,7 @@ struct Shared {
     result_ready: Condvar,
     delegating: Mutex<BTreeMap<String, Weak<Mutex<()>>>>,
     control: control::Hub,
+    quota: quota::QuotaCache,
     git: Arc<crate::git::Service>,
     patterns: std::sync::mpsc::SyncSender<()>,
     plugins: plugins::Supervisor,
@@ -255,6 +264,7 @@ fn serve_inner(
         result_ready: Condvar::new(),
         delegating: Mutex::default(),
         control: control::Hub::default(),
+        quota: quota::QuotaCache::default(),
         git: Default::default(),
         registry,
         refresh,
