@@ -116,6 +116,12 @@ def turn():
     if scenario == "whoami":
         # Only the profile Poimen selected for this process, never a credential.
         say("profile:" + os.environ.get("CLAUDE_CONFIG_DIR", "none") + "|")
+    if scenario == "whoami_steps":
+        text = prompt["params"]["prompt"][0]["text"].rpartition("\n\n")[2]
+        say("profile:" + os.environ.get("CLAUDE_CONFIG_DIR", "none") + f"|<{text}>")
+        while not os.path.exists(text):
+            time.sleep(0.01)
+        return "end_turn"
     if scenario == "role_delivery":
         payload = {
             "role": os.environ.get("POIMEN_ROLE"),
