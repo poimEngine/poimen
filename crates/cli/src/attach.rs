@@ -64,7 +64,7 @@ impl Drop for RawModeGuard {
     }
 }
 
-fn current_tty_size() -> Option<(u16, u16)> {
+pub(crate) fn current_tty_size() -> Option<(u16, u16)> {
     if !io::stdin().is_terminal() {
         return None;
     }
@@ -258,7 +258,7 @@ pub fn run_attach(runtime_dir: &Path, session: SessionId) -> Result<(), String> 
                 }
             }
             Ok(HolderResponse {
-                body: HolderResponseBody::Exited { exit },
+                body: HolderResponseBody::Exited { exit, .. },
                 ..
             }) => {
                 exit_status = Some(exit);
@@ -343,7 +343,7 @@ pub fn run_remote_terminal(
     write: bool,
 ) -> Result<(), String> {
     use poimen_daemon::terminal_client::Remote;
-    use poimen_protocol::terminal::{CloseReason, FromHost, Mode};
+    use poimen_protocol::terminal::Mode;
     let mut daemon = DaemonClient::connect(runtime_dir)?;
     let (door, ticket) = match daemon.call(RequestBody::TerminalTicket {
         peer: peer.to_owned(),
@@ -354,16 +354,27 @@ pub fn run_remote_terminal(
     };
     let (rows, cols) = current_tty_size().unwrap_or((24, 80));
     let mode = if write { Mode::Write } else { Mode::Observe };
-    let (remote, opened, mut reader) = Remote::connect(&door, &ticket, target, mode, cols, rows)?;
+    let (remote, opened, reader) = Remote::connect(&door, &ticket, target, mode, cols, rows)?;
+    follow_remote(remote, opened, reader, target, &peer[..12.min(peer.len())])
+}
+
+/// Show a terminal opened on another machine until it ends or Ctrl-] leaves it.
+pub fn follow_remote(
+    remote: poimen_daemon::terminal_client::Remote,
+    opened: poimen_daemon::terminal_client::Opened,
+    mut reader: std::os::unix::net::UnixStream,
+    target: &str,
+    on: &str,
+) -> Result<(), String> {
+    use poimen_protocol::terminal::{CloseReason, FromHost, Mode};
     if io::stderr().is_terminal() {
         eprintln!(
-            "{} {target} on {} (press Ctrl-] to leave)",
+            "{} {target} on {on} (press Ctrl-] to leave)",
             if opened.mode == Mode::Write {
                 "attached to"
             } else {
                 "watching"
             },
-            &peer[..12.min(peer.len())]
         );
     }
     let _raw = RawModeGuard::enter_if_tty();

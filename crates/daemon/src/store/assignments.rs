@@ -1218,6 +1218,29 @@ impl Store {
         Ok(rec)
     }
 
+    /// Limit quota accounting to live attempts. Do not scan completed launch history.
+    pub(crate) fn active_remote_attempts(
+        &self,
+        origin: &str,
+        now: i64,
+    ) -> io::Result<Vec<RemoteAttempt>> {
+        let mut stmt=self.conn.prepare(
+            "SELECT a.attempt_uid,a.origin,a.assignment_uid,a.fence,a.commit_request_id,a.holder_uid,a.phase
+            FROM remote_attempts a LEFT JOIN remote_reservations r USING(attempt_uid)
+            WHERE a.origin=?1 AND a.phase NOT IN ('finished','failed_before_start')
+            AND (a.phase!='claiming' OR r.expires_at_ms IS NULL OR r.expires_at_ms>=?2)
+            LIMIT 1025").map_err(db_err)?;
+        let attempts = stmt
+            .query_map(params![origin, now], row_to_remote_attempt)
+            .map_err(db_err)?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(db_err)?;
+        if attempts.len() > super::peers::MAX_PEER_QUOTA_SESSIONS as usize {
+            return Err(io::Error::other("live reservations exceed peer limit"));
+        }
+        Ok(attempts)
+    }
+
     /// Destination B: list all preserved remote attempts owned by `origin` (survives both A and B
     /// restarts so A can reconcile against B without launching duplicates).
     pub fn remote_attempts_for_origin(&self, origin: &str) -> io::Result<Vec<RemoteAttempt>> {

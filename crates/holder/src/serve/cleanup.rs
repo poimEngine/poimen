@@ -119,7 +119,8 @@ pub(super) fn terminate(shared: &Shared) -> HolderResponseBody {
     }
     match stop.confirm(&shared.dir) {
         Ok(exit) => {
-            record_exit(shared, exit);
+            // An explicit stop kills the session; there is no natural end of output to report.
+            record_exit(shared, exit, None);
             HolderResponseBody::Done
         }
         Err(e) => super::error(poimen_protocol::ErrorCode::Internal, e.to_string()),

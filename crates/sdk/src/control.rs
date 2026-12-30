@@ -2,6 +2,7 @@
 //! session v1, where only existing reads can be performed.
 use crate::{PoimenClient, SdkError};
 use poimen_local::deadline::monotonic_ms;
+pub use poimen_protocol::v2::context;
 pub use poimen_protocol::v2::threads::RequestDecision;
 pub use poimen_protocol::v2::{Dependency, Node, Operation, Plan, Reply, Resource, Selector, Uuid};
 use poimen_protocol::v2::{MAX_DEADLINE_MS, Request, Response, VERSIONS};
@@ -72,6 +73,47 @@ impl ControlClient {
 
     pub fn supports(&self, method: &str) -> bool {
         self.0.supports(method)
+    }
+
+    /// Repeating the same message, position and bytes resumes from the daemon's
+    /// last confirmed block, including after a lost final acknowledgement.
+    pub fn upload_attachment_until(
+        &mut self,
+        message_uid: Uuid,
+        position: u32,
+        bytes: &[u8],
+        deadline: Instant,
+    ) -> Result<Uuid, ControlError> {
+        use poimen_protocol::v2::artifacts::{ARTIFACT_CHUNK_BYTES, ArtifactChunk};
+        use sha2::{Digest, Sha256};
+        let sha256: [u8; 32] = Sha256::digest(bytes).into();
+        let key = Sha256::new()
+            .chain_update(b"poimen:attachment:v1")
+            .chain_update(message_uid.as_bytes())
+            .chain_update(position.to_be_bytes())
+            .chain_update(sha256)
+            .finalize();
+        let uid = Uuid::from_slice(&key[..16]).map_err(|_| ControlError::InvalidReply)?;
+        let begin = Operation::AttachmentBegin {
+            uid,
+            message_uid,
+            size: bytes.len() as u64,
+            sha256,
+        };
+        let Reply::AttachmentOffset { confirmed, .. } = self.call_until(begin, deadline)? else {
+            return Err(ControlError::InvalidReply);
+        };
+        let mut offset = confirmed;
+        for block in bytes[confirmed as usize..].chunks(ARTIFACT_CHUNK_BYTES) {
+            let append = Operation::AttachmentAppend {
+                uid,
+                offset,
+                data: ArtifactChunk::encode(block),
+            };
+            self.call_until(append, deadline)?;
+            offset += block.len() as u64;
+        }
+        Ok(uid)
     }
 
     /// Keep a single absolute deadline across handshake, pages and retries.
@@ -147,12 +189,34 @@ impl ControlClient {
 
 fn matches_request(op: &Operation, reply: &Reply) -> bool {
     match (op, reply) {
+        (
+            Operation::ClientManage { workspace, command },
+            Reply::Clients {
+                workspace: returned,
+                entries,
+                ..
+            },
+        ) => {
+            use poimen_protocol::clients::Manage;
+            workspace == returned
+                && entries.iter().all(|e| &e.workspace == workspace)
+                && match command {
+                    Manage::List => true,
+                    Manage::Invite {
+                        endpoint, rights, ..
+                    } => {
+                        matches!(entries.as_slice(), [g] if &g.endpoint == endpoint && &g.rights == rights)
+                    }
+                    Manage::Revoke { id } => matches!(entries.as_slice(), [g] if &g.id == id),
+                }
+        }
         (Operation::ListResources { selector, .. }, Reply::Resources { page }) => {
             page.items.iter().all(|r| selector.matches(r))
         }
-        (Operation::GetResource { workspace, uid }, Reply::Resource { resource }) => {
-            resource.uid == *uid && resource.workspace == *workspace
-        }
+        (
+            Operation::GetResource { workspace, uid } | Operation::AttentionRead { workspace, uid },
+            Reply::Resource { resource },
+        ) => resource.uid == *uid && resource.workspace == *workspace,
         (Operation::Watch { selector, .. }, Reply::Watched { frame }) => {
             match frame.as_ref().map(|f| &f.change) {
                 Some(Change::Added { resource } | Change::Modified { resource }) => {
@@ -294,8 +358,67 @@ fn matches_request(op: &Operation, reply: &Reply) -> bool {
                     .all(|(e, seq)| e.seq == seq)
         }
         (Operation::ThreadDelete { thread }, Reply::ThreadDeleted { thread: id }) => thread == id,
+        (
+            Operation::ThreadHandoff {
+                thread,
+                vendor,
+                submit: None,
+            },
+            Reply::ThreadHandoff { handoff },
+        ) => *thread == handoff.thread && *vendor == handoff.vendor,
+        (
+            Operation::ThreadHandoff {
+                thread,
+                submit: Some(submit),
+                ..
+            },
+            Reply::ThreadMessage { message },
+        ) => *thread == message.thread && submit.request_id == message.message,
+        (Operation::ThreadContext { thread, command }, Reply::ThreadContext { context }) => {
+            use context::Command::*;
+            *thread == context.scope.thread
+                && match command {
+                    Preview { selection } => {
+                        selection.turn == context.scope.turn
+                            && selection.machine == context.scope.machine
+                            && selection.provider == context.scope.provider
+                            && selection.role == context.scope.role
+                    }
+                    Status { attempt }
+                    | Approve { attempt, .. }
+                    | Fetch { attempt, .. }
+                    | Revoke { attempt } => *attempt == context.scope.attempt,
+                }
+        }
         (Operation::ThreadUsage { thread }, Reply::ThreadUsage { usage }) => {
             *thread == usage.thread
+        }
+        (Operation::ThreadCheckpoints { thread }, Reply::ThreadCheckpoints { checkpoints }) => {
+            *thread == checkpoints.thread
+        }
+        (
+            Operation::ThreadRestore {
+                thread,
+                source,
+                edge,
+                confirm,
+                ..
+            },
+            Reply::ThreadRestore { restore },
+        ) => {
+            *thread == restore.thread
+                && *source == restore.source
+                && *edge == restore.edge
+                && confirm
+                    .as_ref()
+                    .is_none_or(|token| *token == restore.confirm)
+                && confirm.is_some() == restore.backup.is_some()
+        }
+        (Operation::ThreadDiff { thread, turn }, Reply::ThreadDiff { diff }) => {
+            *thread == diff.thread && *turn == diff.turn
+        }
+        (Operation::ThreadContinue { thread, .. }, Reply::Thread { thread: info }) => {
+            *thread == info.thread
         }
         (
             Operation::ThreadFork {
@@ -310,7 +433,31 @@ fn matches_request(op: &Operation, reply: &Reply) -> bool {
                     .is_some_and(|f| f.thread == *thread)
         }
         (
+            Operation::AttachmentBegin { uid, size, .. },
+            Reply::AttachmentOffset { uid: id, confirmed },
+        ) => {
+            uid == id
+                && confirmed <= size
+                && (confirmed == size
+                    || confirmed.is_multiple_of(
+                        poimen_protocol::v2::artifacts::ARTIFACT_CHUNK_BYTES as u64,
+                    ))
+        }
+        (
+            Operation::AttachmentAppend { uid, offset, data },
+            Reply::AttachmentOffset { uid: id, confirmed },
+        ) => {
+            uid == id
+                && poimen_protocol::v2::artifacts::ArtifactChunk::decode(data)
+                    .is_some_and(|block| offset.checked_add(block.len() as u64) == Some(*confirmed))
+        }
+        (
             Operation::ThreadSend {
+                thread,
+                request_id: uid,
+                ..
+            }
+            | Operation::ThreadSendAttached {
                 thread,
                 request_id: uid,
                 ..
