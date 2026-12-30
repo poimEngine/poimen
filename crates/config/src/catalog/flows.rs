@@ -1,29 +1,31 @@
 use super::{Catalog, Proposal, check_root, error, precedence, templates::starters};
 use crate::{patterns, validate_slug};
-use poimen_domain::{
-    bus::Requirement,
-    flow::{Flow, MAX_DOCUMENT_BYTES},
-};
+use poimen_domain::flow::{Diagnostic, Flow, MAX_DOCUMENT_BYTES};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
-/// A bare @slug is a local reference. Explicit paths such as ./@team.toml
-/// and files ending in .json or .toml retain their original semantics.
-pub fn load_reference(file: &str) -> Result<Flow, String> {
-    if let Some(name) = file.strip_prefix('@').filter(|s| validate_slug(s).is_ok()) {
-        let root = crate::config_root(
-            std::env::var_os("XDG_CONFIG_HOME").as_deref(),
-            std::env::var_os("HOME").as_deref(),
-        )
-        .map_err(error)?;
-        let cwd = std::env::current_dir().map_err(error)?;
-        let catalog = Catalog::open(&root, &cwd, false)?;
-        let (graph, _) = catalog.flow(name)?;
-        catalog.describe(&graph)?;
-        Ok(graph)
-    } else {
-        patterns::load(Path::new(file))
+/// Resolve a typed pattern reference (`@slug`, bare `slug`, or explicit `.toml`/`.json` path)
+/// using the single `project > user > built-in` resolution shared by CLI, TUI, `plan`, and `start`.
+pub fn load_reference_at(root: &Path, cwd: &Path, file: &str) -> Result<Flow, String> {
+    let resolved = patterns::resolve_pattern(root, cwd, file)?;
+    if resolved.layers.is_empty() {
+        // Direct file path: validate syntax/domain now (caller runs config validation).
+        return Ok(resolved.flow);
     }
+    let catalog = Catalog::open(root, cwd, false)?;
+    catalog.describe(&resolved.flow)?;
+    Ok(resolved.flow)
+}
+
+/// Resolve a typed pattern reference relative to the current user config root and working directory.
+pub fn load_reference(file: &str) -> Result<Flow, String> {
+    let root = crate::config_root(
+        std::env::var_os("XDG_CONFIG_HOME").as_deref(),
+        std::env::var_os("HOME").as_deref(),
+    )
+    .map_err(error)?;
+    let cwd = std::env::current_dir().map_err(error)?;
+    load_reference_at(&root, &cwd, file)
 }
 
 impl Catalog<'_> {
@@ -35,36 +37,16 @@ impl Catalog<'_> {
     }
 
     fn layers(&self, name: &str) -> Result<Vec<&'static str>, String> {
-        validate_slug(name)?;
-        let mut layers = Vec::new();
-        for (tier, dir) in self.pattern_dirs() {
-            if check_root(&dir).map_err(error)? {
-                match std::fs::symlink_metadata(dir.join(format!("{name}.toml"))) {
-                    Ok(m) if m.is_file() => layers.push(tier),
-                    Ok(_) => return Err(format!("expected regular pattern {name}")),
-                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => (),
-                    Err(e) => return Err(error(e)),
-                }
-            }
-        }
-        if starters().contains_key(name) {
-            layers.push("built-in");
-        }
-        Ok(layers)
+        Ok(patterns::pattern_layers(self.root, self.cwd, name)?
+            .into_iter()
+            .map(|(tier, _)| tier.as_str())
+            .collect())
     }
 
     pub(super) fn flow(&self, name: &str) -> Result<(Flow, Vec<&'static str>), String> {
-        let layers = self.layers(name)?;
-        for (tier, dir) in self.pattern_dirs() {
-            if layers.first() == Some(&tier) {
-                return Ok((patterns::load(&dir.join(format!("{name}.toml")))?, layers));
-            }
-        }
-        let flow = starters()
-            .get(name)
-            .cloned()
-            .ok_or_else(|| format!("unknown typed pattern @{name}"))?;
-        Ok((flow, layers))
+        let resolved = patterns::resolve_pattern(self.root, self.cwd, &format!("@{name}"))?;
+        let layers = resolved.layers.into_iter().map(|t| t.as_str()).collect();
+        Ok((resolved.flow, layers))
     }
 
     pub(super) fn pattern_list(&self) -> Result<Vec<String>, String> {
@@ -74,13 +56,20 @@ impl Catalog<'_> {
             if check_root(&dir).map_err(error)? {
                 for file in std::fs::read_dir(dir).map_err(error)? {
                     let path = file.map_err(error)?.path();
-                    if path.extension().is_some_and(|ext| ext == "toml")
-                        && let Some(n) = path.file_stem().and_then(|n| n.to_str())
+                    if matches!(
+                        path.extension().and_then(|ext| ext.to_str()),
+                        Some("toml" | "json")
+                    ) && let Some(n) = path.file_stem().and_then(|n| n.to_str())
                     {
                         if validate_slug(n).is_ok() {
                             names.insert(n.to_string());
                         } else {
-                            invalid.push(n.to_string());
+                            invalid.push(
+                                path.file_name()
+                                    .and_then(|s| s.to_str())
+                                    .unwrap_or(n)
+                                    .to_string(),
+                            );
                         }
                     }
                 }
@@ -98,16 +87,37 @@ impl Catalog<'_> {
         invalid.sort();
         invalid.dedup();
         for n in invalid {
-            lines.push(format!("! ignored non-slug pattern file {n}.toml"));
+            lines.push(format!("! ignored non-slug pattern file {n}"));
         }
         Ok(lines)
     }
 
     pub(super) fn describe(&self, graph: &Flow) -> Result<Vec<String>, String> {
-        graph.validate()?;
-        let mut lines = vec![format!("Coordinator  {}", graph.coordinator)];
+        let diags = patterns::validate_flow_with_config(graph, &self.cfg);
+        if let Some(first_err) = diags.into_iter().find(Diagnostic::is_error) {
+            return Err(first_err.message);
+        }
+        let mut lines = vec![format!(
+            "Coordinator  {} (v{} {})",
+            graph.coordinator,
+            graph.version,
+            graph.effective_kind().as_str()
+        )];
         if let Some(desc) = &graph.description {
             lines.push(format!("Description  {desc}"));
+        }
+        if let Some(summary) = &graph.summary {
+            lines.push(format!("Summary  {summary}"));
+        }
+        for topic in &graph.topics {
+            let cap = topic
+                .max_messages
+                .map(|m| format!(" max={m}"))
+                .unwrap_or_default();
+            lines.push(format!(
+                "Topic  {} (partitions={}{cap})",
+                topic.name, topic.partitions
+            ));
         }
         let sources: BTreeMap<_, _> = graph
             .edges
@@ -116,28 +126,30 @@ impl Catalog<'_> {
             .collect();
         for node in &graph.nodes {
             let role = self.role(&node.role)?;
-            if let Some(declared) = node.max_permission_ceiling.as_deref()
-                && let Some(ceiling) = crate::PermissionCeiling::parse_str(declared)
-                && role.ceiling() > ceiling
-            {
-                return Err(format!(
-                    "node '{}' assigns role '{}' ({}) exceeding max_permission_ceiling '{}'",
-                    node.id,
-                    role.name,
-                    role.ceiling().as_str(),
-                    ceiling.as_str()
+            let mut tags = Vec::new();
+            if node.start {
+                tags.push("start".to_string());
+            }
+            if node.effective_replicas() > 1 {
+                tags.push(format!(
+                    "replicas={} group={}",
+                    node.effective_replicas(),
+                    node.effective_consumer_group()
                 ));
             }
-            if !(Requirement {
-                format: &node.output,
-                input_revision: "preview",
-            })
-            .valid()
-            {
-                return Err(format!("unsupported evidence format {}", node.output));
+            if let Some(v) = &node.vendor {
+                tags.push(format!("vendor={v}"));
             }
+            if let Some(m) = &node.model {
+                tags.push(format!("model={m}"));
+            }
+            let suffix = if tags.is_empty() {
+                String::new()
+            } else {
+                format!(" {{{}}}", tags.join(" "))
+            };
             lines.push(format!(
-                "{}  {} ({}) -> {} [attempts<={} timeout<={}s]",
+                "{}  {} ({}) -> {} [attempts<={} timeout<={}s]{suffix}",
                 node.id,
                 role.name,
                 role.permission_ceiling.as_str(),
@@ -152,6 +164,12 @@ impl Catalog<'_> {
                     input.format,
                     sources[&(&node.id, &input.name)]
                 ));
+            }
+            if !node.consumes.is_empty() {
+                lines.push(format!("  consumes: {}", node.consumes.join(", ")));
+            }
+            if !node.publishes.is_empty() {
+                lines.push(format!("  publishes: {}", node.publishes.join(", ")));
             }
         }
         Ok(lines)
