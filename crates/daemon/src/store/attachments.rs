@@ -141,6 +141,7 @@ impl Store {
         &self,
         thread: Uuid,
         text: &str,
+        note: Option<&str>,
         acp: &mut Acp,
     ) -> io::Result<String> {
         let message = self
@@ -165,9 +166,19 @@ impl Store {
         while let Some(row) = rows.next().map_err(db_err)? {
             let digest: String = row.get(0).map_err(db_err)?;
             if !digest.starts_with("attached:") {
-                return acp
-                    .prompt(text)
-                    .ok_or_else(|| io::Error::other("agent not ready"));
+                return match note {
+                    Some(note) => acp
+                        .prompt_with_note_and_attachments(
+                            text,
+                            Some(note),
+                            &[],
+                            MAX_INPUT_FRAME_BYTES,
+                        )
+                        .map_err(io::Error::other),
+                    None => acp
+                        .prompt(text)
+                        .ok_or_else(|| io::Error::other("agent not ready")),
+                };
             }
             let uid: String = row.get(1).map_err(db_err)?;
             ids.push(uid.parse().map_err(io::Error::other)?);
@@ -175,7 +186,7 @@ impl Store {
             actor = Some(ActorId::parse(&principal).map_err(io::Error::other)?);
         }
         let actor = actor.ok_or_else(|| io::Error::other("message unavailable"))?;
-        self.attachment_prompt(&actor, message, &ids, text, acp)
+        self.attachment_prompt_with_note(&actor, message, &ids, text, note, acp)
     }
 
     /// Prepare a single bounded ACP request. On failure the caller can warn
@@ -188,8 +199,20 @@ impl Store {
         text: &str,
         acp: &mut Acp,
     ) -> io::Result<String> {
+        self.attachment_prompt_with_note(actor, message, ids, text, None, acp)
+    }
+
+    fn attachment_prompt_with_note(
+        &self,
+        actor: &ActorId,
+        message: Uuid,
+        ids: &[Uuid],
+        text: &str,
+        note: Option<&str>,
+        acp: &mut Acp,
+    ) -> io::Result<String> {
         let files = self.prompt_files(actor, message, ids)?;
-        acp.prompt_with_attachments(text, &files, MAX_INPUT_FRAME_BYTES)
+        acp.prompt_with_note_and_attachments(text, note, &files, MAX_INPUT_FRAME_BYTES)
             .map_err(io::Error::other)
     }
 

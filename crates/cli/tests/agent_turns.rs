@@ -2716,3 +2716,125 @@ fn every_client_sees_one_notice_read_once_and_withdrawn_by_the_answer() {
     });
     assert!(wrong.is_err());
 }
+
+#[test]
+fn acp_threads_receive_private_role_and_skills_bundle_respecting_ceiling() {
+    let d = Daemon::start("role-delivery");
+    let modes = "acp_mode = \"ask\"\nacp_modes = { deny = \"plan\", ask = \"ask\", edit = \"write\", full = \"full\" }";
+    d.configure(&format!(
+        "[vendors.role_delivery]\ncommand = {AGENT:?}\nargs = [\"role_delivery\"]\n{modes}\n"
+    ));
+
+    let read_turns = |d: &Daemon, thread: Uuid| -> Vec<Value> {
+        d.text(thread, ItemKind::AgentMessage)
+            .lines()
+            .filter(|l| !l.trim().is_empty())
+            .map(|l| serde_json::from_str(l).expect("valid role_delivery json"))
+            .collect()
+    };
+
+    // 1) Read-only role (`reviewer`): receives private 0700/0600 bundle, deny/RO env, and role note once.
+    let cwd_before: Vec<_> = fs::read_dir(&d.root)
+        .unwrap()
+        .map(|e| e.unwrap().file_name())
+        .collect();
+    let reader = d.thread_with(Some("reviewer"), None).unwrap();
+    assert_eq!(d.send(reader, "role_delivery", "first"), "working");
+    until("first turn done", || d.endings(reader).len() == 1);
+    assert_eq!(d.send(reader, "role_delivery", "second"), "working");
+    until("second turn done", || d.endings(reader).len() == 2);
+
+    let turns = read_turns(&d, reader);
+    assert_eq!(turns.len(), 2);
+    assert_eq!(turns[0]["role"], "reviewer");
+    assert_eq!(turns[0]["vendor"], "role_delivery");
+    assert_eq!(turns[0]["ceiling"], "deny");
+    assert_eq!(turns[0]["read_only"], "1");
+    assert_eq!(turns[0]["argv"], serde_json::json!(["role_delivery"]));
+
+    let skills_dir = PathBuf::from(turns[0]["skills_dir"].as_str().unwrap());
+    assert!(skills_dir.starts_with(d.root.join("run/skills")));
+    assert_eq!(
+        fs::metadata(&skills_dir).unwrap().permissions().mode() & 0o777,
+        0o700
+    );
+    for file in ["INSTRUCTIONS.md", "TASK.json", "delivery.json", "INDEX.md"] {
+        let p = skills_dir.join(file);
+        assert!(p.is_file(), "missing {file}");
+        assert_eq!(
+            fs::metadata(&p).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+    }
+    let guide = fs::read_to_string(skills_dir.join("INSTRUCTIONS.md")).unwrap();
+    assert!(guide.contains("Permission ceiling deny. Read only true."));
+    let task_json: Value =
+        serde_json::from_slice(&fs::read(skills_dir.join("TASK.json")).unwrap()).unwrap();
+    assert!(
+        task_json["role_prompt"]
+            .as_str()
+            .is_some_and(|s| !s.is_empty())
+    );
+    let delivery: Value =
+        serde_json::from_slice(&fs::read(skills_dir.join("delivery.json")).unwrap()).unwrap();
+    assert_eq!(delivery["adapter"], "acp");
+    assert_eq!(delivery["role"], "reviewer");
+    let skill_names: Vec<&str> = delivery["skills"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|s| s["name"].as_str())
+        .collect();
+    assert!(skill_names.contains(&"code-review"), "{skill_names:?}");
+    assert!(skill_names.contains(&"poimen-comms"), "{skill_names:?}");
+
+    // First turn carries user message at index 0 and role note at index 1; second turn does not repeat it.
+    let p0 = turns[0]["prompt"].as_array().unwrap();
+    assert_eq!(p0.len(), 2);
+    assert_eq!(p0[0]["text"], "first");
+    let note = p0[1]["text"].as_str().unwrap();
+    assert!(
+        note.contains("INSTRUCTIONS.md") && note.contains("TASK.json"),
+        "{note}"
+    );
+    let p1 = turns[1]["prompt"].as_array().unwrap();
+    assert_eq!(p1.len(), 1);
+    assert_eq!(p1[0]["text"], "second");
+
+    // Nothing was written into the thread's working directory.
+    let cwd_after: Vec<_> = fs::read_dir(&d.root)
+        .unwrap()
+        .map(|e| e.unwrap().file_name())
+        .collect();
+    assert_eq!(cwd_before, cwd_after);
+
+    // 2) Project tightening lowers coder from `edit` to `ask`, reflected in bundle and env.
+    let project = d.root.join(".poimen");
+    fs::create_dir(&project).unwrap();
+    fs::write(
+        project.join("config.toml"),
+        "schema_version = 1\n[roles.coder]\npermission_ceiling = \"ask\"\n",
+    )
+    .unwrap();
+    let coder = d
+        .thread_with(Some("coder"), Some(PermissionMode::Ask))
+        .unwrap();
+    assert_eq!(d.send(coder, "role_delivery", "patch"), "working");
+    until("coder turn done", || d.endings(coder).len() == 1);
+    let coder_turns = read_turns(&d, coder);
+    assert_eq!(coder_turns[0]["role"], "coder");
+    assert_eq!(coder_turns[0]["ceiling"], "ask");
+    assert_eq!(coder_turns[0]["read_only"], "0");
+    let coder_dir = PathBuf::from(coder_turns[0]["skills_dir"].as_str().unwrap());
+    let coder_guide = fs::read_to_string(coder_dir.join("INSTRUCTIONS.md")).unwrap();
+    assert!(coder_guide.contains("Permission ceiling ask. Read only false."));
+    fs::remove_dir_all(&project).unwrap();
+
+    // 3) Roleless thread receives no skills dir and no extra note block.
+    let plain = d.thread();
+    assert_eq!(d.send(plain, "role_delivery", "hi"), "working");
+    until("plain turn done", || d.endings(plain).len() == 1);
+    let plain_turns = read_turns(&d, plain);
+    assert!(plain_turns[0]["skills_dir"].is_null());
+    assert_eq!(plain_turns[0]["prompt"].as_array().unwrap().len(), 1);
+}
