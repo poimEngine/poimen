@@ -1111,14 +1111,25 @@ fn a_descendant_holding_the_terminal_does_not_delay_the_exit() {
 }
 
 #[test]
-fn a_descendant_that_survives_the_exit_ends_in_a_bounded_held_open_drain() {
+fn drain_reports_the_terminal_state_while_a_descendant_remains_alive() {
     let h = RunningHolder::start(
         SessionId::new(32),
         unique_dir(),
-        "sh",
-        // Ignoring SIGHUP before backgrounding ensures the child inherits SIG_IGN
-        // atomically across fork/exec and outlives the shell without racing exit.
-        sh_args("read go; trap '' HUP; sleep 3 & echo STARTED; exit 4"),
+        "python3",
+        vec![
+            "-c".into(),
+            r#"import os, signal, time
+input()
+signal.signal(signal.SIGHUP, signal.SIG_IGN)
+pid = os.fork()
+if pid == 0:
+    time.sleep(4)
+    os._exit(0)
+print(f"STARTED:{pid}", flush=True)
+os._exit(4)
+"#
+            .into(),
+        ],
         Duration::from_millis(300),
     );
     let (mut sub, _) = h.connect_and_hello();
@@ -1131,9 +1142,25 @@ fn a_descendant_that_survives_the_exit_ends_in_a_bounded_held_open_drain() {
     });
     let started = Instant::now();
     let (tail, exit, drain) = follow_to_exit(&mut sub);
-    assert!(String::from_utf8_lossy(&tail).contains("STARTED"));
+    let output = String::from_utf8_lossy(&tail);
+    let survivor: u32 = output
+        .lines()
+        .find_map(|s| s.trim().strip_prefix("STARTED:"))
+        .expect("descendant PID in the final output")
+        .parse()
+        .unwrap();
+    assert!(
+        proc_alive(survivor),
+        "descendant exited before the drain report"
+    );
     assert_eq!(exit, ExitInfo::Code(4));
-    assert_eq!(drain.map(|d| d.outcome), Some(DrainOutcome::HeldOpen));
+    // Darwin revokes the controlling terminal when its session leader exits.
+    let expected = if cfg!(target_os = "macos") {
+        DrainOutcome::Complete
+    } else {
+        DrainOutcome::HeldOpen
+    };
+    assert_eq!(drain.map(|d| d.outcome), Some(expected));
     assert!(
         started.elapsed() < Duration::from_secs(2),
         "exited must arrive at the drain deadline, not when the descendant ends"

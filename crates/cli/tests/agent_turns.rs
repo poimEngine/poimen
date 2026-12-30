@@ -333,12 +333,20 @@ impl Daemon {
         role: Option<&str>,
         mode: Option<PermissionMode>,
     ) -> Result<Uuid, String> {
+        self.thread_in(&self.root, role, mode)
+    }
+    fn thread_in(
+        &self,
+        cwd: &Path,
+        role: Option<&str>,
+        mode: Option<PermissionMode>,
+    ) -> Result<Uuid, String> {
         let request_id = Uuid::now_v7();
         self.try_call(Operation::ThreadCreate {
             workspace: "w1".into(),
             request_id,
             title: "talk".into(),
-            cwd: GitPath::new(self.root.as_os_str().as_encoded_bytes()),
+            cwd: GitPath::new(cwd.as_os_str().as_encoded_bytes()),
             role: role.map(str::to_owned),
             mode,
             account: None,
@@ -2734,11 +2742,11 @@ fn acp_threads_receive_private_role_and_skills_bundle_respecting_ceiling() {
     };
 
     // 1) Read-only role (`reviewer`): receives private 0700/0600 bundle, deny/RO env, and role note once.
-    let cwd_before: Vec<_> = fs::read_dir(&d.root)
-        .unwrap()
-        .map(|e| e.unwrap().file_name())
-        .collect();
-    let reader = d.thread_with(Some("reviewer"), None).unwrap();
+    let reader_workspace = d.root.join("reader-workspace");
+    fs::create_dir(&reader_workspace).unwrap();
+    let reader = d
+        .thread_in(&reader_workspace, Some("reviewer"), None)
+        .unwrap();
     assert_eq!(d.send(reader, "role_delivery", "first"), "working");
     until("first turn done", || d.endings(reader).len() == 1);
     assert_eq!(d.send(reader, "role_delivery", "second"), "working");
@@ -2802,11 +2810,7 @@ fn acp_threads_receive_private_role_and_skills_bundle_respecting_ceiling() {
     assert_eq!(p1[0]["text"], "second");
 
     // Nothing was written into the thread's working directory.
-    let cwd_after: Vec<_> = fs::read_dir(&d.root)
-        .unwrap()
-        .map(|e| e.unwrap().file_name())
-        .collect();
-    assert_eq!(cwd_before, cwd_after);
+    assert!(fs::read_dir(&reader_workspace).unwrap().next().is_none());
 
     // 2) Project tightening lowers coder from `edit` to `ask`, reflected in bundle and env.
     let project = d.root.join(".poimen");
