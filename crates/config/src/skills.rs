@@ -249,17 +249,20 @@ Verify you are running inside a managed Poimen pane before issuing control comma
         ),
         (
             "poimen-events",
-            "Use when coordinating with other agents through events in a Poimen multi-agent pattern.",
-            "# Event-Style Collaboration in Poimen\n\n\
-Poimen agents coordinate through the durable agent bus. Treat each message as an event: say what happened, not what the peer must type.\n\n\
-## What you can use today\n\
-1. **Discover peers:** `poimen agent whoami` and `poimen agent list`.\n\
-2. **Publish an event:** `poimen agent send --to <agent|pane> --kind <brief|update|deliverable|question> \"<payload>\"`; omit `--to` to broadcast to your workspace.\n\
-3. **Consume events:** `poimen agent inbox --current --unread`.\n\
-4. **Acknowledge only after processing:** `poimen agent ack <MSG_ID> --current`. Delivery is at least once, so make handling idempotent.\n\
-5. **Wait on a peer:** `poimen agent register-wait --await <agent|pane> --reason \"...\"`, then `resolve-wait` or `cancel-wait`.\n\n\
-## Not available yet\n\
-Named topics, partitions, consumer groups and replay are not exposed to agents yet. Do not run or invent `poimen topic` commands or topic tools. If a pattern names topics such as `orders` or `board`, prefix the payload with that name instead (for example `board: tests ready on branch x`).",
+            "Use when collaborating over Poimen's partitioned topic bus, consumer groups, fenced lease acks, and read-only replay.",
+            "# Event-Driven Topic Bus in Poimen\n\n\
+Poimen provides a durable SQLite-backed partitioned topic bus alongside direct peer messaging.\n\n\
+## Core Concepts\n\
+1. **Topics & Run Isolation:** Publish domain events to named topics (`orders`, `results`, `board`, `ask`, `bid`, `transaction`). Topics belonging to a pattern run are isolated by `run_uid` so concurrent runs never share messages, offsets, leases, or limits.\n\
+2. **Partitions & Ordering:** Pass `--key` / `key` so related items always land on the same partition in strict offset order. Without a key, Poimen distributes across partitions via persistent round-robin.\n\
+3. **Consumer Groups & Fenced Leases:** Join a shared group (`poimen_topic_subscribe` / `poimen agent coord topic-subscribe`). Omit `group` on subsequent calls to inherit your existing group on that topic. Each partition lease carries a `lease_generation`; pass it when acknowledging (`poimen_topic_ack`) so stale acks after reassignment are rejected.\n\
+4. **Hard Message Caps:** Topics may set `max_messages`. Once reached, `publish` is rejected with an explicit limit error: stop publishing and report what remains unresolved.\n\
+5. **Idle Wake Notices:** Publishing notifies idle subscribers holding a lease on that partition; non-MCP agents receive a sanitized excerpt directly in their terminal.\n\n\
+## Commands & MCP Tools\n\
+- **MCP (preferred inside agents):** `poimen_topic_list`, `poimen_topic_create`, `poimen_topic_publish`, `poimen_topic_subscribe`, `poimen_topic_poll`, `poimen_topic_ack`, `poimen_topic_replay`, `poimen_topic_groups`.\n\
+- **Agent CLI (`poimen agent coord`):** `topic-list`, `topic-create`, `topic-publish`, `topic-subscribe`, `topic-poll`, `topic-ack`, `topic-replay`, `topic-groups`.\n\
+- **Operator CLI:** `poimen topic list|create|publish|subscribe|tail|replay|groups`.\n\n\
+Always acknowledge an offset only after finishing processing, and use `replay` for read-only inspection without advancing any consumer group's offset.",
         ),
     ];
 

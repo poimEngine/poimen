@@ -15,6 +15,7 @@ mod pr;
 pub mod roles_cli;
 mod ssh;
 mod thread;
+mod topic;
 mod tunnel;
 mod validation;
 mod work;
@@ -77,6 +78,8 @@ COMMANDS:
                                Scriptable JSON pane commands (0 ok, 1 runtime, 2 usage)
   mcp [--schema]               Run local coordination tools on stdio inside an agent\n  agent coord <OP> [OPTIONS]   Operate as the authenticated agent (JSON)\n  agent <whoami|start|list|prompt|wait|read|send|inbox|ack|register-wait|resolve-wait|cancel-wait|waits>
                                Scriptable JSON agent control and inter-agent bus commands
+  topic <list|create|publish|subscribe|tail|replay|groups>
+                               Partitioned topic bus, consumer groups, lag and replay (JSON)
   catalog list [role|skill|pattern] | show KIND NAME | export KIND NAME FILE
   catalog import role FILE | import skill|pattern NAME FILE | copy KIND SOURCE NAME
   catalog assign PATTERN NODE ROLE
@@ -314,6 +317,14 @@ where
                     message: m,
                 })?;
             json_cli::run_agent(&runtime, &rest)
+        }
+        "topic" => {
+            let (runtime, rest) =
+                extract_runtime_dir(runtime_override, rest).map_err(|m| CliError::Usage {
+                    json: true,
+                    message: m,
+                })?;
+            topic::run(&runtime, &rest)
         }
         "catalog" => roles_cli::run_catalog(&rest, false),
         "client" => {

@@ -40,7 +40,7 @@ fn usage(msg: impl Into<String>) -> CliError {
     }
 }
 
-fn runtime_err(code: impl Into<String>, msg: impl Into<String>) -> CliError {
+pub(crate) fn runtime_err(code: impl Into<String>, msg: impl Into<String>) -> CliError {
     CliError::JsonRuntime {
         code: code.into(),
         message: msg.into(),

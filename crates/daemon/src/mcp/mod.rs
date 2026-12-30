@@ -336,6 +336,17 @@ fn execute(
             assignment_uid,
             reason,
         } => remote_cancel(shared, pane, assignment_uid, reason),
+        action @ (TopicList { .. }
+        | TopicCreate { .. }
+        | TopicPublish { .. }
+        | TopicSubscribe { .. }
+        | TopicPoll { .. }
+        | TopicAck { .. }
+        | TopicReplay { .. }
+        | TopicGroups { .. }) => {
+            super::topics::handle_agent(shared, pane, attempt, &scope.policy.name, action)
+                .map_err(|(code, msg)| CoordErr::with_msg(code, msg))
+        }
     }
 }
 
