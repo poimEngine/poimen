@@ -108,6 +108,19 @@ poimen topic list --workspace w1
 - **Aviso a suscriptores:** publicar avisa a los suscriptores vivos con lease en esa partición (los agentes sin MCP reciben el resumen sanitizado directamente en su terminal; nunca se inyecta texto en un diálogo de aprobación).
 - **Herramientas para agentes (MCP y `poimen agent coord`):** `poimen_topic_list`, `poimen_topic_create`, `poimen_topic_publish`, `poimen_topic_subscribe`, `poimen_topic_poll`, `poimen_topic_ack`, `poimen_topic_replay` y `poimen_topic_groups` (en CLI: `poimen agent coord topic-list`, `topic-publish`, `topic-poll`, `topic-ack`, etc.). `replay` y `tail` son de solo lectura y no mueven el offset de ningún grupo.
 
+## Ejecutar comprobaciones reales (`run_checks`)
+
+Construido sobre el supervisor y los límites compartidos de `poimen validate` (cola por usuario, `POIMEN_VALIDATION_WORKERS`, límite de tiempo y limpieza de árbol de procesos):
+
+```bash
+poimen run-checks --timeout-ms 60000 --max-output-bytes 16384 -- cargo test --locked
+poimen agent coord run-checks -- cargo test -p poimen-domain
+```
+
+- Devuelve JSON con `"status": "PASSED"` únicamente si el código de salida es `0`; cualquier otro código o vencimiento del plazo devuelve `"status": "FAILED"` sin inferir el resultado a partir del texto impreso.
+- Captura `stdout` y `stderr` reales recortados al final (`truncated: true` si se supera `--max-output-bytes`) para conservar el diagnóstico real sin consumir memoria sin límite.
+- Vía MCP (`poimen_run_checks`) o `poimen agent coord run-checks`, los roles con `permission_ceiling = "deny"` son rechazados (`permission_denied`) y `--cwd` no puede salir de la raíz del worktree del agente.
+
 ## Usar un cliente MCP
 
 Configura el cliente que corre dentro del panel del agente para iniciar un

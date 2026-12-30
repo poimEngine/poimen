@@ -62,4 +62,8 @@ Cada agente recibe una copia privada de sus skills al arrancar. Crear, editar, a
 
 ## Plantillas incluidas
 
-`pattern run` conserva `feature-flow`, `bugfix-fast` y `audit-hardening`. Para `pattern plan` y `pattern start` usa `@` seguido de `coordinator-workers`, `hierarchy`, `blackboard`, `proposal-selection`, `iterative-review`, `tests-first`, `independent-tests`, `mutation-testing`, `module-coverage` o `memory-debugging`. Son grafos de tareas. Las pruebas, mediciones y revisiones corresponden a los agentes y herramientas elegidos.
+- **10 patrones reales por eventos (Flow v2):** `@orchestrator-worker`, `@hierarchical`, `@blackboard`, `@market`, `@reflection-loop`, `@tdd`, `@agentcoder`, `@mutation-testing`, `@planner-workers-reviewer` y `@self-debug`. Cada uno define `kind`, guía (`summary`, `when_to_use`, `example`), `persona` por agente, tópicos con `max_messages` en todos los bucles y grupos de consumo para sus réplicas.
+- **10 plantillas DAG estáticas (Flow v1):** `@coordinator-workers`, `@hierarchy`, `@blackboard-dag`, `@proposal-selection`, `@iterative-review`, `@tests-first`, `@independent-tests`, `@mutation-testing-dag`, `@module-coverage` y `@memory-debugging`, conservadas con nombres honestos para ejecuciones DAG deterministas.
+- **Patrones ordenados clásicos:** `pattern run` conserva `feature-flow`, `bugfix-fast` y `audit-hardening`.
+
+Las pruebas, mediciones y revisiones corresponden a los agentes y herramientas elegidos; para comprobar comandos reales con código de salida y salida recortada, usa `poimen run-checks` o la herramienta MCP `poimen_run_checks`.

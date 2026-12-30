@@ -56,6 +56,8 @@ COMMANDS:
   validate --input FILE [--timeout-ms N] [--exclusive] [--strict|--adaptive|
            --workers N --max-concurrent N] -- CMD [ARGS...]
                                Run a finite job under shared per-user limits (JSON)
+  run-checks [--cwd DIR] [--timeout-ms MS] [--max-output-bytes N] [--input FILE]...
+           -- CMD [ARGS...]    Run verification checks over `validate`: PASSED/FAILED by exit code with trimmed output
   control capabilities        Show the negotiated resource protocol and allowed methods
   control list <WORKSPACE>      Print resource pages, one JSON object per line
   control get <WORKSPACE> <UID>
@@ -215,6 +217,7 @@ where
             Ok(())
         }
         "validate" => validation::launch(&rest),
+        "run-checks" => validation::launch_checks(&rest),
         "holder" => run_holder(&rest, governor.as_ref()).map_err(CliError::Message),
         "plugin-host" => poimen_daemon::plugins::run_host().map_err(CliError::Message),
         "tui" => {

@@ -326,6 +326,16 @@ pub enum Coordination {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         run_uid: Option<String>,
     },
+    /// Run a verification command under Poimen's validation limits; returns PASSED or FAILED strictly by exit code with trimmed real output.
+    RunChecks {
+        command: Vec<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        cwd: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        timeout_ms: Option<u32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        max_output_bytes: Option<u32>,
+    },
 }
 
 impl Coordination {

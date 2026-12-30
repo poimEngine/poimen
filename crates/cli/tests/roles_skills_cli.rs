@@ -303,8 +303,8 @@ fn skills_and_typed_patterns_share_explicit_review_without_a_daemon() {
         preview["lines"].to_string()
     };
     let list = ok(&["catalog", "list"]);
-    // 3 ordered built-ins + 10 Poimen A20 templates + 8 Shepherd topologies/recipes = 21.
-    assert_eq!(list["lines"].as_array().unwrap().len(), 21);
+    // 3 ordered built-ins + 10 v1 DAG templates + 10 real Flow v2 patterns = 23.
+    assert_eq!(list["lines"].as_array().unwrap().len(), 23);
     for line in list["lines"].as_array().unwrap() {
         if let Some(name) = line.as_str().unwrap().strip_prefix('@') {
             let name = name.split_whitespace().next().unwrap();
