@@ -1,0 +1,44 @@
+#!/usr/bin/env python3
+"""Display-independent runner for the terminal POC contract suite (#36).
+
+Runs both the Rust VT fixture fragmentation replay (`poimen-vt --test fixtures`)
+and the end-to-end PTY/holder/daemon contract (`poimen-cli --test terminal_contract`)
+with DISPLAY/WAYLAND_DISPLAY unset so runs never depend on a graphical display.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import subprocess as sp
+import sys
+import time
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[2]
+
+
+def main() -> int:
+    env = dict(os.environ)
+    env.pop("DISPLAY", None)
+    env.pop("WAYLAND_DISPLAY", None)
+    t0 = time.monotonic()
+    steps = [
+        ("vt_fixtures", ["cargo", "test", "--locked", "-p", "poimen-vt", "--test", "fixtures"]),
+        ("terminal_contract", ["cargo", "test", "--locked", "-p", "poimen-cli", "--test", "terminal_contract"]),
+    ]
+    results = []
+    for name, cmd in steps:
+        s0 = time.monotonic()
+        proc = sp.run(cmd, cwd=ROOT, env=env)
+        elapsed_ms = round((time.monotonic() - s0) * 1000, 1)
+        results.append({"step": name, "ok": proc.returncode == 0, "elapsed_ms": elapsed_ms})
+        if proc.returncode != 0:
+            print(json.dumps({"ok": False, "steps": results, "total_ms": round((time.monotonic() - t0) * 1000, 1)}))
+            return proc.returncode
+    print(json.dumps({"ok": True, "steps": results, "total_ms": round((time.monotonic() - t0) * 1000, 1)}))
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
