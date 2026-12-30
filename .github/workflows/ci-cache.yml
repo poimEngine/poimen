@@ -1,10 +1,12 @@
 name: CI cache
 
-# Builds on main what ci.yml compiles, so pull requests restore warm Rust caches.
+# Builds on staging, the default branch, what ci.yml compiles. Caches saved on the default
+# branch are visible to every branch and pull request, so staging pushes and pull requests
+# into main or staging restore warm Rust caches.
 # Keys must match ci.yml: same shared-key, and the same job-level CARGO_* environment.
 on:
   push:
-    branches: [main]
+    branches: [staging]
   workflow_dispatch:
 
 permissions:

@@ -15,6 +15,7 @@ use std::io;
 use std::path::Path;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+pub(crate) mod context;
 pub(crate) mod coordination;
 mod location;
 pub use location::state_db_path;
@@ -33,11 +34,14 @@ pub(crate) mod assignments;
 pub(crate) mod attachments;
 pub(crate) mod attempts;
 pub(crate) mod autonomy;
+pub(crate) mod capacity;
 mod effects;
 pub(crate) mod evidence;
 pub(crate) mod issue_threads;
 pub(crate) mod results;
 pub use effects::{Receipt, ResourceCommand};
+pub(crate) mod clients;
+pub(crate) mod event_runs;
 mod journal;
 pub(crate) mod ledger;
 mod lifecycle;
@@ -216,17 +220,22 @@ impl Store {
             }
         }
         conn.execute_batch(peers::SCHEMA).map_err(db_err)?;
+        conn.execute_batch(clients::SCHEMA).map_err(db_err)?;
         conn.execute_batch(assignments::SCHEMA).map_err(db_err)?;
+        conn.execute_batch(capacity::SCHEMA).map_err(db_err)?;
         conn.execute_batch(autonomy::SCHEMA).map_err(db_err)?;
         conn.execute_batch(results::SCHEMA).map_err(db_err)?;
         conn.execute_batch(ledger::SCHEMA).map_err(db_err)?;
         conn.execute_batch(partitions::SCHEMA).map_err(db_err)?;
+        partitions::migrate(conn)?;
+        conn.execute_batch(event_runs::SCHEMA).map_err(db_err)?;
         conn.execute_batch(pulls::SCHEMA).map_err(db_err)?;
         conn.execute_batch(plugins::SCHEMA).map_err(db_err)?;
         conn.execute_batch(pr_feedback::SCHEMA).map_err(db_err)?;
         conn.execute_batch(issue_threads::SCHEMA).map_err(db_err)?;
         conn.execute_batch(schedules::SCHEMA).map_err(db_err)?;
         conn.execute_batch(threads::SCHEMA).map_err(db_err)?;
+        conn.execute_batch(context::SCHEMA).map_err(db_err)?;
         conn.execute_batch(attachments::SCHEMA).map_err(db_err)?;
         attachments::expire(conn)?;
         conn.execute_batch(worktrees::SCHEMA).map_err(db_err)?;

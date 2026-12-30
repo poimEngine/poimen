@@ -59,6 +59,18 @@ impl Remote {
             },
         )
         .map_err(|e| format!("cannot start the terminal: {e:?}"))?;
+        Self::open(stream, target, mode, cols, rows)
+    }
+
+    /// Open `target` on a stream that already leads to the other side, such as an external
+    /// client's connection (P60).
+    pub fn open(
+        mut stream: UnixStream,
+        target: &str,
+        mode: Mode,
+        cols: u16,
+        rows: u16,
+    ) -> Result<(Self, Opened, UnixStream), String> {
         write_frame(
             &mut stream,
             &ToHost::Open {
@@ -104,6 +116,12 @@ impl Remote {
             },
         )
         .map_err(ask)?;
+        Self::list_on(stream)
+    }
+
+    /// Ask on a stream that already leads to the other side.
+    pub fn list_on(mut stream: UnixStream) -> Result<Vec<Listed>, String> {
+        let ask = |e: poimen_protocol::FrameError| format!("cannot ask that machine: {e:?}");
         write_frame(&mut stream, &ToHost::List {}).map_err(ask)?;
         let _ = stream.set_read_timeout(Some(OPEN_TIMEOUT));
         match read_frame::<_, FromHost>(&mut stream) {

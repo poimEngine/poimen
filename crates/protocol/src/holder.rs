@@ -238,11 +238,37 @@ pub enum HolderResponseBody {
     /// The child ended. Sent after all of its output.
     Exited {
         exit: ExitInfo,
+        /// How reading the terminal ended after the exit. Absent from older holders.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        drain: Option<DrainInfo>,
     },
     Error {
         code: ErrorCode,
         message: String,
     },
+}
+
+/// How the holder finished reading the terminal once the child had exited (#30).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DrainInfo {
+    pub outcome: DrainOutcome,
+    /// Bytes read after the exit was seen.
+    pub bytes_after_exit: u64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DrainOutcome {
+    /// The terminal closed: every byte the session wrote was read.
+    Complete,
+    /// The terminal did not close by the deadline, usually because a descendant survived the
+    /// exit and still holds it: later output may be missing.
+    HeldOpen,
+    /// Reading failed: output may be missing.
+    Error,
+    /// An outcome this build does not know, from a newer holder.
+    #[serde(other)]
+    Unknown,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -309,6 +335,9 @@ pub struct HolderStatus {
     /// Highest `input_seq` accepted into the PTY queue so far (0 when none).
     pub last_input_seq: u64,
     pub exit: Option<ExitInfo>,
+    /// How reading ended after the exit; with `exit`, from holders that report it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub drain: Option<DrainInfo>,
     /// Resident set size summed across live attributable processes in this session.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rss_bytes: Option<u64>,

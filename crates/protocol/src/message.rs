@@ -105,8 +105,19 @@ pub struct Request {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum RequestBody {
+    CapacityTask {
+        #[serde(with = "workspace_id")]
+        workspace: WorkspaceId,
+        action: Box<crate::capacity::TaskAction>,
+    },
     Coordinate {
         action: crate::coordination::Coordination,
+    },
+    Topic {
+        action: crate::coordination::TopicAction,
+    },
+    EventRun {
+        action: crate::coordination::EventRunAction,
     },
     CreateAgent {
         policy: Box<crate::coordination::AgentPolicy>,
@@ -166,6 +177,11 @@ pub enum RequestBody {
         session: SessionId,
     },
     Detach {
+        #[serde(with = "session_id")]
+        session: SessionId,
+    },
+    /// The user looked at this session: every client stops counting it as unseen (#71).
+    MarkSeen {
         #[serde(with = "session_id")]
         session: SessionId,
     },
@@ -252,11 +268,11 @@ pub enum RequestBody {
     MeshPair,
     /// Requests to join that wait for a person. Authority only.
     MeshPending,
-    /// Approve a request to join, by the pairing code or by the start of the machine's id.
+    /// Approve a request to join, by full ID@CODE, code or unambiguous ID prefix.
     MeshApprove {
         who: String,
     },
-    /// Refuse a request to join, by the pairing code or by the start of the machine's id.
+    /// Refuse a request to join, by full ID@CODE, code or unambiguous ID prefix.
     MeshDeny {
         who: String,
     },
@@ -514,7 +530,16 @@ pub struct Response {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum ResponseBody {
+    CapacityTask {
+        task: Box<crate::capacity::CapacityTask>,
+    },
     Coordination {
+        data: serde_json::Value,
+    },
+    Topic {
+        data: serde_json::Value,
+    },
+    EventRun {
         data: serde_json::Value,
     },
     HelloOk {
@@ -546,6 +571,10 @@ pub enum ResponseBody {
         info: SessionInfo,
     },
     Detached,
+    /// When the session was marked seen, in Unix milliseconds.
+    Seen {
+        at_ms: u64,
+    },
     /// The stop request was accepted; the session ends when its process does.
     Stopping {
         info: SessionInfo,
@@ -893,6 +922,13 @@ pub struct PendingJoinInfo {
     pub age_secs: u64,
 }
 
+impl PendingJoinInfo {
+    /// Bind a local approval or denial to both values the operator compared.
+    pub fn selector(&self) -> String {
+        format!("{}@{}", self.member, self.code)
+    }
+}
+
 /// One machine of the network as this machine sees it. `state` is `online`, `unknown` (no signal
 /// for 75 s) or `offline` (300 s). The load figures are the last valid sample and `age_secs` says how
 /// old it is; a machine never heard from has none.
@@ -1044,6 +1080,12 @@ pub struct SessionInfo {
     pub attached_clients: u32,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub topology: Option<SessionTopology>,
+    /// When any client last looked at this session, in Unix milliseconds (#71).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub seen_at_ms: Option<u64>,
+    /// How the holder finished reading the terminal after the exit, when the daemon saw it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub drain: Option<crate::holder::DrainInfo>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

@@ -348,6 +348,380 @@
         "type": "object"
       },
       "name": "poimen_cancel"
+    },
+    {
+      "description": "List partitioned topics visible in this workspace or run.",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "run_uid": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [],
+        "type": "object"
+      },
+      "name": "poimen_topic_list"
+    },
+    {
+      "description": "Create a partitioned topic in this workspace or run with an optional max_messages cap.",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "max_messages": {
+            "format": "uint32",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "partitions": {
+            "default": 1,
+            "format": "uint32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "run_uid": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "topic": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "topic"
+        ],
+        "type": "object"
+      },
+      "name": "poimen_topic_create"
+    },
+    {
+      "description": "Publish a message to a topic partition (keyed or persistent round-robin) and wake idle subscribers.",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "key": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "message_uid": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "payload": {
+            "type": "string"
+          },
+          "run_uid": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "topic": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "topic",
+          "payload"
+        ],
+        "type": "object"
+      },
+      "name": "poimen_topic_publish"
+    },
+    {
+      "description": "Join a consumer group on a topic (inherits existing group if omitted) and receive assigned partitions.",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "group": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "run_uid": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "topic": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "topic"
+        ],
+        "type": "object"
+      },
+      "name": "poimen_topic_subscribe"
+    },
+    {
+      "description": "Poll uncommitted messages from this agent's leased partitions on a topic.",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "group": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "lease_generation": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "limit": {
+            "format": "uint32",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "partition": {
+            "format": "uint32",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "run_uid": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "topic": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "topic"
+        ],
+        "type": "object"
+      },
+      "name": "poimen_topic_poll"
+    },
+    {
+      "description": "Acknowledge a processed partition offset fenced by this agent's active lease generation.",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "group": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "lease_generation": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "offset": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "partition": {
+            "format": "uint32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "run_uid": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "topic": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "topic",
+          "partition",
+          "offset"
+        ],
+        "type": "object"
+      },
+      "name": "poimen_topic_ack"
+    },
+    {
+      "description": "Read-only historical replay from a topic starting at from_offset without changing group offsets.",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "from_offset": {
+            "default": 0,
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "limit": {
+            "format": "uint32",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "partition": {
+            "format": "uint32",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "run_uid": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "topic": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "topic"
+        ],
+        "type": "object"
+      },
+      "name": "poimen_topic_replay"
+    },
+    {
+      "description": "Inspect consumer groups, partition leases, and lag for a topic.",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "run_uid": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "topic": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "topic"
+        ],
+        "type": "object"
+      },
+      "name": "poimen_topic_groups"
+    },
+    {
+      "description": "Run a verification command under Poimen's validation limits; returns PASSED or FAILED strictly by exit code with trimmed real output.",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "command": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "cwd": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "max_output_bytes": {
+            "format": "uint32",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "timeout_ms": {
+            "format": "uint32",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "command"
+        ],
+        "type": "object"
+      },
+      "name": "poimen_run_checks"
+    },
+    {
+      "description": "Explicitly declare that this agent is blocked; transitions its event pattern run to `stalled` with this reason.",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "details": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "reason": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "reason"
+        ],
+        "type": "object"
+      },
+      "name": "poimen_report_blocked"
+    },
+    {
+      "description": "Return this agent's active pattern task context: goal, topology, topics, consumer group, and persona.",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {},
+        "required": [],
+        "type": "object"
+      },
+      "name": "poimen_task_context"
+    },
+    {
+      "description": "Finish the event run after verifying the goal. Only the coordinator may report completion.",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "summary": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "summary"
+        ],
+        "type": "object"
+      },
+      "name": "poimen_report_done"
     }
   ]
 }

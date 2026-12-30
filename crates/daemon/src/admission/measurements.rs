@@ -12,6 +12,32 @@ pub(crate) const MAX_AGE: Duration = Duration::from_millis(100);
 const MARGIN: u64 = 64 << 20;
 pub(super) type Failure = &'static str;
 
+/// A missing process is a reason to ask the holder about this session, never
+/// evidence that the reservation can be discarded.
+#[derive(Debug)]
+pub(crate) struct MeasureError {
+    pub reason: Failure,
+    pub refresh: Option<SessionId>,
+}
+
+impl MeasureError {
+    fn identity(id: SessionId, reason: Failure) -> Self {
+        Self {
+            reason,
+            refresh: Some(id),
+        }
+    }
+}
+
+impl From<Failure> for MeasureError {
+    fn from(reason: Failure) -> Self {
+        Self {
+            reason,
+            refresh: None,
+        }
+    }
+}
+
 #[derive(Default)]
 pub(crate) struct Cache(BTreeMap<SessionId, Entry>);
 
@@ -53,16 +79,47 @@ impl Batch {
         self.host.budget = self.host.budget.map(|b| b.saturating_sub(used));
     }
 
+    #[cfg(test)]
     pub(crate) fn decide(
         &self,
         req: &AdmissionRequest,
         governor: &dyn ResourceGovernor,
     ) -> (Option<&'static str>, AdmissionDecision) {
+        self.decide_with_exempt(req, governor, &std::collections::BTreeSet::new())
+    }
+
+    /// Evaluate memory floor across every live session, while excluding idle sessions
+    /// of terminal event pattern runs from `max_concurrent` slot counting (still charging
+    /// their committed memory against the host budget passed to the governor).
+    pub(crate) fn decide_with_exempt(
+        &self,
+        req: &AdmissionRequest,
+        governor: &dyn ResourceGovernor,
+        exempt_concurrency: &std::collections::BTreeSet<SessionId>,
+    ) -> (Option<&'static str>, AdmissionDecision) {
         if let Some(host) = self.host.snapshot() {
-            return (
-                req.capacity_error(&host, &self.sessions),
-                governor.admit(req, &host, &self.sessions),
-            );
+            let floor = req.capacity_error(&host, &self.sessions);
+            if exempt_concurrency.is_empty()
+                || !self
+                    .sessions
+                    .iter()
+                    .any(|s| exempt_concurrency.contains(&s.session))
+            {
+                return (floor, governor.admit(req, &host, &self.sessions));
+            }
+            let mut active = Vec::with_capacity(self.sessions.len());
+            let mut exempt_bytes = 0u64;
+            for s in &self.sessions {
+                if exempt_concurrency.contains(&s.session) {
+                    exempt_bytes = exempt_bytes
+                        .saturating_add(s.committed_bytes().unwrap_or(s.reservation_bytes));
+                } else {
+                    active.push(s.clone());
+                }
+            }
+            let mut adjusted = host;
+            adjusted.budget_bytes = adjusted.budget_bytes.saturating_sub(exempt_bytes);
+            return (floor, governor.admit(req, &adjusted, &active));
         }
         // Never start a second session from incomplete telemetry. This also
         // covers reservations whose children have not appeared yet.
@@ -87,29 +144,36 @@ impl Batch {
 }
 
 impl Entry {
-    pub(super) fn new(target: &Candidate) -> Result<Self, Failure> {
+    pub(super) fn new(target: &Candidate) -> Result<Self, MeasureError> {
         target.holder.as_ref().ok_or("missing holder")?;
         Ok(Self {
             child_birth: poimen_local::process_birth(target.child.ok_or("missing child")?)
-                .map_err(|_| "child identity changed")?,
+                .map_err(|_| MeasureError::identity(target.id, "child identity changed"))?,
             target: target.clone(),
             observation: None,
         })
     }
 
-    pub(super) fn verify(&self) -> Result<(), Failure> {
+    pub(super) fn verify(&self) -> Result<(), MeasureError> {
         let holder = self.target.holder.as_ref().ok_or("missing holder")?;
         holder
             .verify(holder.pid)
-            .map_err(|_| "holder identity changed")?;
+            .map_err(|_| MeasureError::identity(self.target.id, "holder identity changed"))?;
         let child = self.target.child.ok_or("missing child")?;
         if poimen_local::process_birth(child).ok().as_ref() != Some(&self.child_birth) {
-            return Err("child identity changed");
+            return Err(MeasureError::identity(
+                self.target.id,
+                "child identity changed",
+            ));
         }
         Ok(())
     }
 
-    pub(super) fn observe(&mut self, fresh: bool, deadline: Instant) -> Result<Reading, Failure> {
+    pub(super) fn observe(
+        &mut self,
+        fresh: bool,
+        deadline: Instant,
+    ) -> Result<Reading, MeasureError> {
         if let Err(reason) = self.verify() {
             self.observation = None;
             return Err(reason);
@@ -125,22 +189,24 @@ impl Entry {
         let at = Instant::now();
         let timeout = MAX_AGE.min(deadline.saturating_duration_since(at));
         if timeout.is_zero() {
-            return Err("deadline");
+            return Err("deadline".into());
         }
         let (meta, status) =
             probe_with_timeout(&t.dir, t.id, timeout).map_err(|_| "holder unavailable")?;
         if Some(meta.holder_pid) != t.holder.as_ref().map(|p| p.pid)
             || Some(status.child_pid) != t.child
-            || status.exit.is_some()
         {
-            return Err("holder identity changed");
+            return Err("holder identity changed".into());
+        }
+        if status.exit.is_some() {
+            return Err(MeasureError::identity(t.id, "child exited"));
         }
         if status
             .history
             .as_ref()
             .is_some_and(|h| h.last_error.is_some())
         {
-            return Err("history recovery pending");
+            return Err("history recovery pending".into());
         }
         let mut obs =
             SessionResourceSnapshot::from_holder_status(t.id, t.reservation.role, true, 0, &status);
@@ -157,7 +223,7 @@ fn readings(
     entries: &mut [&mut Entry],
     fresh: bool,
     deadline: Instant,
-) -> Result<Vec<Reading>, Failure> {
+) -> Result<Vec<Reading>, MeasureError> {
     let chunks = in_chunks(entries, |chunk| {
         chunk
             .iter_mut()
@@ -206,7 +272,7 @@ impl Cache {
         req: &AdmissionRequest,
         candidates: &[Candidate],
         deadline: Instant,
-    ) -> Result<Batch, Failure> {
+    ) -> Result<Batch, MeasureError> {
         self.0
             .retain(|id, _| candidates.binary_search_by_key(id, |c| c.id).is_ok());
         let first = self.collect(candidates, false, deadline)?;
@@ -221,7 +287,7 @@ impl Cache {
         candidates: &[Candidate],
         fresh: bool,
         deadline: Instant,
-    ) -> Result<Batch, Failure> {
+    ) -> Result<Batch, MeasureError> {
         let mut oldest = Instant::now();
         let mut reused = 0;
         let mut pending = 0u64;
@@ -231,7 +297,7 @@ impl Cache {
             let reserved = target.reservation.estimated_bytes;
             if target.state == State::Starting && target.child.is_none() {
                 if target.holder.is_some() || self.0.contains_key(&target.id) {
-                    return Err("unconfirmed start");
+                    return Err("unconfirmed start".into());
                 }
                 // A launch with no confirmed child still owns its full reservation.
                 pending = pending.saturating_add(reserved);
@@ -262,7 +328,7 @@ impl Cache {
                 || entry.target.child != target.child
                 || entry.target.attempt != target.attempt
             {
-                return Err("holder identity changed");
+                return Err("holder identity changed".into());
             }
             if &entry.target != target {
                 entry.target = target.clone();
@@ -388,7 +454,7 @@ mod tests {
         assert!(hit);
         entry.observation.as_mut().unwrap().0 = at - MAX_AGE;
         assert_eq!(
-            entry.observe(false, deadline).unwrap_err(),
+            entry.observe(false, deadline).unwrap_err().reason,
             "holder unavailable"
         );
         assert!(entry.observation.is_none());
@@ -396,14 +462,14 @@ mod tests {
         let mut entry = sample();
         entry.child_birth = "earlier child".into();
         assert_eq!(
-            entry.observe(false, deadline).unwrap_err(),
+            entry.observe(false, deadline).unwrap_err().reason,
             "child identity changed"
         );
         assert!(entry.observation.is_none());
         let mut entry = sample();
         entry.target.holder.as_mut().unwrap().birth = "earlier holder".into();
         assert_eq!(
-            entry.observe(false, deadline).unwrap_err(),
+            entry.observe(false, deadline).unwrap_err().reason,
             "holder identity changed"
         );
     }
@@ -418,12 +484,18 @@ mod tests {
         let deadline = Instant::now() + Duration::from_secs(2);
         assert!(matches!(
             cache.measure(&req, &[target.clone()], deadline),
-            Err("memory unknown")
+            Err(MeasureError {
+                reason: "memory unknown",
+                ..
+            })
         ));
         target.holder.as_mut().unwrap().pid += 1;
         assert!(matches!(
             cache.measure(&req, &[target], deadline),
-            Err("holder identity changed")
+            Err(MeasureError {
+                reason: "holder identity changed",
+                ..
+            })
         ));
     }
 
@@ -500,13 +572,45 @@ mod tests {
         target.child = None;
         assert!(matches!(
             cache.measure(&req, &[target.clone()], deadline),
-            Err("unconfirmed start")
+            Err(MeasureError {
+                reason: "unconfirmed start",
+                ..
+            })
         ));
         target.holder = None;
         let batch = cache.measure(&req, &[target], deadline).unwrap();
         assert_eq!(
             batch.sessions[0].committed_bytes(),
             Some(req.estimated_bytes)
+        );
+    }
+
+    #[test]
+    fn exempt_terminal_event_sessions_do_not_count_toward_concurrency_but_keep_memory_budget() {
+        let req = estimate(ResourceRole::Active);
+        let governor = poimen_sdk::CommunityGovernor { max_concurrent: 1 };
+        let idle = sample().observation.unwrap().1;
+        let idle_id = idle.session;
+        let batch = Batch {
+            host: host::Reading {
+                total: Some(2048 << 20),
+                available: Some(1024 << 20),
+                budget: Some(1024 << 20),
+                incomplete: false,
+                limited: false,
+            },
+            sessions: vec![idle],
+            oldest: Instant::now(),
+            reused: 0,
+        };
+        assert!(matches!(
+            batch.decide(&req, &governor).1,
+            AdmissionDecision::Queue { .. }
+        ));
+        let exempt = std::collections::BTreeSet::from([idle_id]);
+        assert_eq!(
+            batch.decide_with_exempt(&req, &governor, &exempt),
+            (None, AdmissionDecision::Allow)
         );
     }
 }
