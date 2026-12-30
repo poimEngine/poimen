@@ -45,12 +45,6 @@ pub(super) fn start(shared: &Shared, conn: &UnixStream, action: Action) -> Outco
     else {
         unreachable!()
     };
-    if !confirm {
-        return Err((
-            ErrorCode::PermissionDenied,
-            "review the pattern and pass --confirm".into(),
-        ));
-    }
     let dir = Path::new(&cwd);
     if !dir.is_dir()
         || dir.canonicalize().as_deref().ok() != Some(dir)
@@ -99,6 +93,59 @@ pub(super) fn start(shared: &Shared, conn: &UnixStream, action: Action) -> Outco
         return Err(invalid(format!("{}: {}", d.path, d.message)));
     }
     let slots = expand(&mut flow)?;
+    let required_agents = slots.len();
+    let estimated_bytes: u64 = slots
+        .iter()
+        .map(|&(i, _)| {
+            shared
+                .roles
+                .request(Some(&flow.nodes[i].role), true)
+                .estimated_bytes
+        })
+        .fold(0u64, u64::saturating_add);
+    let exempt = lock(&shared.store)
+        .terminal_event_run_sessions()
+        .unwrap_or_default();
+    let active_sessions = lock(&shared.registry)
+        .sessions
+        .iter()
+        .filter(|(id, e)| !e.session.state().is_final() && !exempt.contains(id))
+        .count();
+    let max_concurrent = config.session.max_concurrent as usize;
+    let exceeds_quota = active_sessions.saturating_add(required_agents) > max_concurrent;
+    let host = crate::admission::host::measure();
+    let exceeds_memory = host
+        .is_some_and(|h| estimated_bytes > h.available_bytes || estimated_bytes > h.budget_bytes);
+    if !confirm {
+        let mut reasons = Vec::new();
+        if exceeds_quota {
+            reasons.push(format!(
+                "quota ({active_sessions} active + {required_agents} needed > max_concurrent {max_concurrent})"
+            ));
+        }
+        if let Some(h) = host
+            && exceeds_memory
+        {
+            reasons.push(format!(
+                "memory (~{} MiB needed, {} MiB available, {} MiB budget)",
+                estimated_bytes >> 20,
+                h.available_bytes >> 20,
+                h.budget_bytes >> 20
+            ));
+        }
+        let detail = if reasons.is_empty() {
+            format!(
+                "explicit confirmation required (--confirm): pattern {pattern_name} will launch {required_agents} agents (~{} MiB); review with pattern show and pass --confirm",
+                estimated_bytes >> 20
+            )
+        } else {
+            format!(
+                "explicit confirmation required (--confirm): exceeds {}",
+                reasons.join(" and ")
+            )
+        };
+        return Err((ErrorCode::PermissionDenied, detail));
+    }
     let id = Uuid::now_v7();
     let ws = workspace.to_string();
     let suffix = format!("{:012x}", id.as_u128() & 0xffffffffffff);
@@ -274,7 +321,7 @@ impl Launch<'_> {
                 resolved.model.as_deref(),
                 program,
                 args,
-                Some(&self.run.goal),
+                n.start.then_some(self.run.goal.as_str()),
             )
             .map_err(|e| {
                 cleanup();
@@ -297,11 +344,16 @@ impl Launch<'_> {
             cwd,
             depth: 0,
         };
+        use sha2::Digest;
+        let digest = format!(
+            "{:x}",
+            sha2::Sha256::digest(format!("event-pattern:{}:{name}", self.run.run_uid).as_bytes())
+        );
         let reservation = capacity::reserve(
             shared,
             capacity::Caller::Client(self.conn),
             None,
-            "event-pattern",
+            &digest,
             shared.roles.request(Some(&role.name), true),
             Some(self.workspace),
             None,

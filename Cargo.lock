@@ -2794,7 +2794,6 @@ dependencies = [
  "poimen-domain",
  "poimen-local",
  "poimen-protocol",
- "serde_json",
  "sha2 0.10.9",
 ]
 

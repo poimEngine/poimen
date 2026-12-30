@@ -121,6 +121,29 @@ poimen agent coord run-checks -- cargo test -p poimen-domain
 - Captura `stdout` y `stderr` reales recortados al final (`truncated: true` si se supera `--max-output-bytes`) para conservar el diagnóstico real sin consumir memoria sin límite.
 - Vía MCP (`poimen_run_checks`) o `poimen agent coord run-checks`, los roles con `permission_ceiling = "deny"` son rechazados (`permission_denied`) y `--cwd` no puede salir de la raíz del worktree del agente.
 
+## Ejecutar patrones por eventos (Flow v2)
+
+Los patrones Flow v2 por eventos (`kind` en `orchestrator-worker`, `hierarchical`, `blackboard` o `market`) coordinan varios agentes mediante tópicos persistentes aislados por ejecución (`run_uid`):
+
+```bash
+poimen pattern run @orchestrator-worker "Añadir pruebas de integración" --confirm
+poimen pattern runs
+poimen pattern status <RUN_UID>
+poimen pattern pause <RUN_UID>
+poimen pattern resume <RUN_UID>
+poimen pattern stop <RUN_UID>
+```
+
+- **Prompt en modo patrón:** la `persona` declarada en cada nodo sustituye el guion por defecto del rol; el rol local sigue aportando proveedor, modelo, permisos, worktree y skills (incluyendo `poimen-events`).
+- **Iniciadores vs. suscriptores:** solo los nodos con `start = true` reciben el objetivo como tarea inicial en `TASK.json`; el resto arranca esperando mensajes en sus tópicos suscritos y consulta el objetivo como contexto.
+- **Réplicas y particiones:** las réplicas de un nodo comparten `consumer_group` y el daemon ajusta automáticamente las particiones de cada tópico al tamaño máximo de sus grupos consumidores antes de arrancar los iniciadores.
+- **Estados del run:** `running`, `paused`, `done` (por `report_done` del coordinador o quiescencia verificada), `degraded`, `failed`, `stalled` (con motivo explícito o límite `max_messages` alcanzado) y `stopped`.
+- **Herramientas para agentes (MCP y `poimen agent coord`):**
+  - `poimen_task_context` (`task-context`): devuelve el objetivo, la topología (nodos y tópicos), el coordinador y la persona del agente.
+  - `poimen_report_blocked` (`report-blocked --reason TEXT [--details TEXT]`): declara bloqueo explícito y mueve el run a `stalled` con ese motivo.
+  - `poimen_report_done` (`report-done --summary TEXT`): cierra el run como `done` (solo el coordinador).
+- **Concurrencia y confirmación:** los agentes en reposo que pertenecen a runs terminados (`done`, `failed`, `stopped`) siguen contabilizando memoria pero no consumen plazas de `session.max_concurrent`. Lanzar un patrón exige `--confirm` explícito e informa si se supera la cuota de concurrencia o la memoria disponible.
+
 ## Usar un cliente MCP
 
 Configura el cliente que corre dentro del panel del agente para iniciar un

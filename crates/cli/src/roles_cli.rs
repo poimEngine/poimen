@@ -691,12 +691,21 @@ fn send_event(
     client: &mut crate::client::DaemonClient,
     action: EventRunAction,
 ) -> Result<(), CliError> {
-    let data = client
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(120);
+    let reply = client
         .0
-        .event_run(action)
+        .call_until(RequestBody::EventRun { action }, deadline)
         .map_err(|e| runtime_err("event_run", e.to_string()))?;
-    print_json(&data);
-    Ok(())
+    match reply {
+        ResponseBody::EventRun { data } => {
+            print_json(&data);
+            Ok(())
+        }
+        ResponseBody::Error { code, message } => {
+            Err(runtime_err(format!("{code:?}").to_lowercase(), message))
+        }
+        _ => Err(runtime_err("event_run", "unexpected daemon response")),
+    }
 }
 
 fn run_pattern_launch(
@@ -793,11 +802,6 @@ fn run_pattern_launch(
     if let Ok(ref pattern) = resolved
         && pattern.flow.is_event_driven()
     {
-        if !confirm {
-            return Err(usage(
-                "review with pattern show and pass --confirm to launch agents",
-            ));
-        }
         if shell_fallback || no_prompt_paste {
             return Err(usage("event patterns require role delivery"));
         }

@@ -392,6 +392,34 @@ impl Store {
         rows.map(|row| row.map_err(db_err)?.parse().map_err(io::Error::other))
             .collect()
     }
+
+    /// Sessions belonging to terminal event pattern runs (`done`, `failed`, `stopped`).
+    /// Idle agents from finished runs still count toward memory accounting, but do not
+    /// consume active `max_concurrent` slots (#554).
+    pub(crate) fn terminal_event_run_sessions(
+        &self,
+    ) -> io::Result<std::collections::BTreeSet<poimen_domain::session::SessionId>> {
+        let mut stmt = self
+            .conn
+            .prepare(
+                "SELECT a.session_id
+                 FROM event_pattern_agents a
+                 JOIN event_pattern_runs r ON r.run_uid = a.run_uid
+                 WHERE r.state IN ('done', 'failed', 'stopped')",
+            )
+            .map_err(db_err)?;
+        let rows = stmt
+            .query_map([], |row| row.get::<_, String>(0))
+            .map_err(db_err)?;
+        let mut ids = std::collections::BTreeSet::new();
+        for row in rows {
+            let raw = row.map_err(db_err)?;
+            if let Ok(id) = raw.parse() {
+                ids.insert(id);
+            }
+        }
+        Ok(ids)
+    }
 }
 
 #[cfg(test)]

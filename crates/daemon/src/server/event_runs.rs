@@ -181,11 +181,18 @@ pub(super) fn agent(
     let run = db.get_event_run(id).map_err(internal)?.ok_or_else(denied)?;
     let flow = Flow::from_json(run.flow_json.as_bytes()).map_err(internal)?;
     if matches!(action, Coordination::TaskContext {}) {
-        let topology:Vec<_>=flow.nodes.iter().map(|n|json!({"id":n.id,"role":n.role,"start":n.start,
-            "replicas":n.effective_replicas(),"group":n.effective_consumer_group(),"consumes":n.consumes,"publishes":n.publishes})).collect();
+        let topology: Vec<_> = flow
+            .nodes
+            .iter()
+            .map(|n| {
+                json!({"id":n.id,"role":n.role,"start":n.start,
+                    "replicas":n.effective_replicas(),"group":n.effective_consumer_group(),"consumes":n.consumes,"publishes":n.publishes})
+            })
+            .collect();
+        let persona = agent.persona.as_deref().unwrap_or(&agent.role);
         return Ok(
             json!({"run_uid":id,"task_uid":run.task_uid,"goal":run.goal,"pattern":run.pattern_name,
-            "state":run.state,"agent":agent,"coordinator":flow.coordinator,"topics":flow.topics,"nodes":topology}),
+            "state":run.state,"persona":persona,"agent":agent,"coordinator":flow.coordinator,"topics":flow.topics,"nodes":topology}),
         );
     }
     if run.state.suppresses_wake() {
