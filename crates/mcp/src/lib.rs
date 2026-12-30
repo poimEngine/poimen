@@ -177,7 +177,7 @@ mod tests {
     #[test]
     fn tools_have_a_closed_input_schema_and_no_identity_selector() {
         let tools = tools();
-        assert_eq!(tools.len(), 17);
+        assert_eq!(tools.len(), 32);
         for tool in tools {
             assert_eq!(tool.input_schema["additionalProperties"], false);
             for field in ["op", "workspace", "from", "pane", "program", "can_spawn"] {
@@ -208,9 +208,14 @@ mod tests {
 
 #[test]
 fn published_tool_contract_is_current() {
-    let contract: serde_json::Value = serde_json::from_str(include_str!(
-        "../../../docs/protocol/coordination-tools.json"
-    ))
-    .unwrap();
-    assert_eq!(schema(), contract);
+    let path = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../docs/protocol/coordination-tools.json");
+    let current = schema();
+    if std::env::var("POIMEN_UPDATE_SCHEMA").as_deref() == Ok("1") {
+        let bytes = serde_json::to_string_pretty(&current).unwrap() + "\n";
+        std::fs::write(&path, bytes).unwrap();
+    }
+    let contract: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+    assert_eq!(current, contract);
 }

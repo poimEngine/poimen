@@ -9,7 +9,7 @@ use std::time::Instant;
 const MAX_ACTIVE: usize = 4;
 const MAX_DEPTH: u8 = 3;
 
-struct CoordErr {
+pub(super) struct CoordErr {
     code: ErrorCode,
     message: String,
 }
@@ -336,6 +336,98 @@ fn execute(
             assignment_uid,
             reason,
         } => remote_cancel(shared, pane, assignment_uid, reason),
+        action @ (TopicList { .. }
+        | TopicCreate { .. }
+        | TopicPublish { .. }
+        | TopicSubscribe { .. }
+        | TopicPoll { .. }
+        | TopicAck { .. }
+        | TopicReplay { .. }
+        | TopicGroups { .. }) => {
+            super::topics::handle_agent(shared, pane, attempt, &scope.policy.name, action)
+                .map_err(|(code, msg)| CoordErr::with_msg(code, msg))
+        }
+        action @ (TaskContext {} | ReportBlocked { .. } | ReportDone { .. }) => {
+            super::event_runs::agent(shared, pane, attempt, action)
+                .map_err(|(code, msg)| CoordErr::with_msg(code, msg))
+        }
+        TaskList {
+            state,
+            include_archived,
+        } => {
+            let ws = pane.workspace().to_string();
+            lock(&shared.store)
+                .list_tasks(&ws, state.as_deref(), include_archived.unwrap_or(false))
+                .map_err(|e| CoordErr::with_msg(ErrorCode::InvalidRequest, e.to_string()))
+        }
+        TaskShow { task_id } => {
+            let ws = pane.workspace().to_string();
+            lock(&shared.store)
+                .show_task(&ws, &task_id)
+                .map_err(|e| CoordErr::with_msg(ErrorCode::InvalidRequest, e.to_string()))
+        }
+        TaskUpdate {
+            task_id,
+            check_criteria,
+            uncheck_criteria,
+            add_subtasks,
+            toggle_subtasks,
+            state,
+            reason,
+            link_pr,
+        } => {
+            if scope.policy.read_only || scope.policy.permission_ceiling == "deny" {
+                return Err(CoordErr::with_msg(
+                    ErrorCode::PermissionDenied,
+                    "read-only or deny-ceiling role cannot update tasks",
+                ));
+            }
+            if state
+                .as_deref()
+                .is_some_and(|s| s.trim().eq_ignore_ascii_case("archived"))
+            {
+                return Err(CoordErr::with_msg(
+                    ErrorCode::PermissionDenied,
+                    "only operators may archive tasks",
+                ));
+            }
+            let ws = pane.workspace().to_string();
+            let prs: Vec<String> = link_pr.into_iter().collect();
+            lock(&shared.store)
+                .update_task(
+                    &ws,
+                    &task_id,
+                    None,
+                    None,
+                    None,
+                    check_criteria.as_deref().unwrap_or(&[]),
+                    uncheck_criteria.as_deref().unwrap_or(&[]),
+                    add_subtasks.as_deref().unwrap_or(&[]),
+                    toggle_subtasks.as_deref().unwrap_or(&[]),
+                    &[],
+                    state,
+                    reason,
+                    &[],
+                    &prs,
+                    false,
+                )
+                .map_err(|e| CoordErr::with_msg(ErrorCode::InvalidRequest, e.to_string()))
+        }
+        RunChecks {
+            command,
+            cwd,
+            timeout_ms,
+            max_output_bytes,
+        } => super::checks::handle_agent(
+            shared,
+            pane,
+            &scope,
+            command,
+            cwd,
+            timeout_ms,
+            max_output_bytes,
+        )
+        .map_err(|(code, msg)| CoordErr::with_msg(code, msg)),
     }
 }
 
@@ -513,6 +605,7 @@ fn delegate(
         &prepared.env,
         Some(&scope),
         true, // the role comes from the daemon's own configuration
+        None,
     ) {
         ResponseBody::Created { info } => Ok(
             json!({"name":name,"role":role.name,"session":info.id.to_string(),
@@ -707,17 +800,38 @@ fn launch_remote(
 ) -> Result<Value> {
     use crate::store::assignments::{CancelAssignment, CommitStart};
     use poimen_protocol::delegation::{DelegationReply, DelegationRequest, LaunchId, StartPermit};
-    let &DelegationRequest::Launch {
-        assignment_uid,
-        attempt_uid,
-        fence,
-        request_id,
-        ref name,
-        ref role,
-        ..
-    } = request
-    else {
-        return Err(ErrorCode::InvalidRequest.into());
+    let (assignment_uid, attempt_uid, fence, request_id, name, role) = match request {
+        DelegationRequest::Launch {
+            assignment_uid,
+            attempt_uid,
+            fence,
+            request_id,
+            name,
+            role,
+            ..
+        } => (
+            *assignment_uid,
+            *attempt_uid,
+            *fence,
+            *request_id,
+            name,
+            role,
+        ),
+        DelegationRequest::ContextLaunch {
+            scope,
+            fence,
+            request_id,
+            name,
+            ..
+        } => (
+            scope.assignment,
+            scope.attempt,
+            *fence,
+            *request_id,
+            name,
+            &scope.role,
+        ),
+        _ => return Err(ErrorCode::InvalidRequest.into()),
     };
     let launch = LaunchId {
         assignment_uid,
@@ -751,26 +865,30 @@ fn launch_remote(
                 ));
             }
         }
-        lock(store)
-            .commit_assignment_start(
-                target,
-                request_id,
-                authority,
-                CommitStart {
-                    uid: assignment_uid,
-                    requester_peer: target.to_owned(),
-                    expected_version,
-                    attempt_uid,
-                    fence,
-                    now_ms: now_epoch_ms(),
-                },
+        let mut db = lock(store);
+        if let DelegationRequest::ContextLaunch { scope, .. } = request {
+            db.authorized_context(target, scope)
+                .map_err(|_| ErrorCode::PermissionDenied)?;
+        }
+        db.commit_assignment_start(
+            target,
+            request_id,
+            authority,
+            CommitStart {
+                uid: assignment_uid,
+                requester_peer: target.to_owned(),
+                expected_version,
+                attempt_uid,
+                fence,
+                now_ms: now_epoch_ms(),
+            },
+        )
+        .map_err(|e| {
+            CoordErr::with_msg(
+                ErrorCode::InvalidState,
+                format!("commit_start failed: {e:?}"),
             )
-            .map_err(|e| {
-                CoordErr::with_msg(
-                    ErrorCode::InvalidState,
-                    format!("commit_start failed: {e:?}"),
-                )
-            })?;
+        })?;
         Ok(stream)
     };
     let mut stream = prepare().inspect_err(|_| {
@@ -816,14 +934,21 @@ fn launch_remote(
 }
 
 fn remote_status(shared: &Shared, pane: PaneId, assignment_uid_str: String) -> Result<Value> {
-    use crate::store::results::{AcceptRemoteResult, sha256_hex};
-    use poimen_protocol::delegation::{DelegationReply, DelegationRequest};
-
     let assignment_uid: uuid::Uuid = assignment_uid_str.parse().map_err(|_| {
         CoordErr::with_msg(ErrorCode::InvalidRequest, "invalid assignment_uid UUID")
     })?;
+    remote_status_workspace(shared, &pane.workspace().to_string(), assignment_uid)
+}
+
+pub(super) fn remote_status_workspace(
+    shared: &Shared,
+    workspace: &str,
+    assignment_uid: Uuid,
+) -> Result<Value> {
+    use crate::store::results::{AcceptRemoteResult, sha256_hex};
+    use poimen_protocol::delegation::{DelegationReply, DelegationRequest};
     let authority_a = origin_machine_id(shared);
-    let rec = {
+    let (rec, protected) = {
         let store = lock(&shared.store);
         let rec = store
             .assignment_claim_record(assignment_uid)
@@ -834,10 +959,15 @@ fn remote_status(shared: &Shared, pane: PaneId, assignment_uid_str: String) -> R
         let doc = store
             .resource(assignment_uid)
             .map_err(|e| CoordErr::with_msg(ErrorCode::Internal, format!("read failed: {e:?}")))?;
-        if doc.workspace != pane.workspace().to_string() {
+        if doc.workspace != workspace {
             return Err(ErrorCode::PermissionDenied.into());
         }
-        rec
+        let protected = doc
+            .spec
+            .get("input_revision")
+            .and_then(Value::as_str)
+            .is_some_and(|s| s.starts_with("context-v1:"));
+        (rec, protected)
     };
     let (Some(attempt_uid), Some(fence)) = (rec.attempt_uid, rec.fence) else {
         return Ok(json!({
@@ -957,7 +1087,7 @@ fn remote_status(shared: &Shared, pane: PaneId, assignment_uid_str: String) -> R
                 "session": session_id,
                 "result_uid": result_uid.to_string(),
                 "sha256": expected_sha,
-                "payload": payload_text,
+                "payload": (!protected).then_some(payload_text),
                 "ack_confirmed": ack_ok,
             }))
         }
@@ -989,6 +1119,15 @@ fn remote_cancel(
     assignment_uid_str: String,
     reason: Option<String>,
 ) -> Result<Value> {
+    assignment_cancel(shared, pane.workspace(), assignment_uid_str, reason)
+}
+
+pub(super) fn assignment_cancel(
+    shared: &Shared,
+    workspace: WorkspaceId,
+    assignment_uid_str: String,
+    reason: Option<String>,
+) -> Result<Value> {
     use crate::store::assignments::{AckAssignmentStop, AssignmentPhase, CancelAssignment};
     use poimen_protocol::delegation::{DelegationReply, DelegationRequest};
 
@@ -1009,7 +1148,7 @@ fn remote_cancel(
         let doc = store
             .resource(assignment_uid)
             .map_err(|e| CoordErr::with_msg(ErrorCode::Internal, format!("read failed: {e:?}")))?;
-        if doc.workspace != pane.workspace().to_string() {
+        if doc.workspace != workspace.to_string() {
             return Err(ErrorCode::PermissionDenied.into());
         }
         (rec, doc.resource_version)
@@ -1117,6 +1256,100 @@ fn remote_cancel(
             "unexpected cancel reply from peer",
         )),
     }
+}
+
+pub(super) fn context_status(
+    shared: &Shared,
+    s: &poimen_protocol::v2::context::Scope,
+) -> std::result::Result<(), &'static str> {
+    remote_status_workspace(shared, &s.workspace, s.assignment)
+        .map(|_| ())
+        .map_err(|_| "context_status_unavailable")
+}
+
+pub(super) fn context_launch(
+    shared: &Shared,
+    s: &poimen_protocol::v2::context::Scope,
+    confirm: &str,
+    ceiling: &str,
+) -> std::result::Result<(), (&'static str, String)> {
+    use crate::store::assignments::{AssignmentOffer, ClaimAssignment, DEFAULT_CLAIM_TTL_MS};
+    use poimen_protocol::delegation::{DEFAULT_REMOTE_MEMORY_MIB, DelegationRequest};
+    let authority = origin_machine_id(shared);
+    let failure = |code: &'static str| (code, code.to_string());
+    if authority.as_str() != s.origin
+        || resolve_online_peer(shared, &s.machine).ok().as_ref() != Some(&s.machine)
+    {
+        return Err(failure("peer_offline"));
+    }
+    let name = format!("context-{}", s.attempt);
+    let claimed = {
+        let mut store = lock(&shared.store);
+        store.approve_context(s, confirm).map_err(failure)?;
+        store
+            .offer_assignment(
+                "thread-context",
+                Uuid::now_v7(),
+                &authority,
+                AssignmentOffer {
+                    uid: s.assignment,
+                    workspace: s.workspace.clone(),
+                    name: name.clone(),
+                    run_uid: Uuid::now_v7(),
+                    node_uid: Uuid::now_v7(),
+                    target: s.machine.clone(),
+                    memory_bytes: DEFAULT_REMOTE_MEMORY_MIB << 20,
+                    cpu_millis: 1000,
+                    input_revision: Some(format!("context-v1:{}", s.manifest_sha256)),
+                },
+            )
+            .map_err(|e| failure(e.code()))?;
+        store
+            .claim_assignment(
+                &s.machine,
+                Uuid::now_v7(),
+                &authority,
+                ClaimAssignment {
+                    uid: s.assignment,
+                    requester_peer: s.machine.clone(),
+                    expected_version: 1,
+                    attempt_uid: s.attempt,
+                    claim_ttl_ms: DEFAULT_CLAIM_TTL_MS,
+                    now_ms: now_epoch_ms(),
+                },
+            )
+            .map_err(|e| failure(e.code()))?
+    };
+    let request = DelegationRequest::ContextLaunch {
+        scope: Box::new(s.clone()),
+        fence: claimed.fence,
+        request_id: Uuid::now_v7(),
+        name,
+        permission_ceiling: ceiling.into(),
+    };
+    launch_remote(
+        &shared.store,
+        &authority,
+        &s.machine,
+        claimed.resource_version,
+        &request,
+        delegation::open_peer(shared, &s.machine),
+    )
+    .map(|_| ())
+    .map_err(|e| {
+        let code = match e.code {
+            ErrorCode::AmbiguousRecovery => "ambiguous_recovery",
+            ErrorCode::ResourceCapacity => "resource_capacity",
+            ErrorCode::PermissionDenied => "forbidden",
+            _ if e.message.starts_with("malformed:")
+                || e.message.starts_with("context_incompatible:") =>
+            {
+                "context_incompatible"
+            }
+            _ => "context_launch_failed",
+        };
+        (code, e.message)
+    })
 }
 
 #[cfg(test)]

@@ -19,7 +19,7 @@ use std::io::{self, Read};
 use std::os::fd::AsFd;
 use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc;
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::thread;
@@ -53,6 +53,7 @@ struct State {
     ring_start: u64,
     screen: VtScreen,
     exit: Option<ExitInfo>,
+    drain: Option<DrainInfo>,
     subscribers: Vec<Arc<Mailbox>>,
 }
 
@@ -108,7 +109,12 @@ struct Shared {
     cleanup: Mutex<cleanup::Stop>,
     stop: AtomicBool,
     shutdown: AtomicBool,
+    /// Bytes of session output read so far (not the stderr log), to count what arrives after the exit.
+    read_bytes: AtomicU64,
 }
+
+/// How long the holder waits for the terminal to close after the child exits.
+const DRAIN_DEADLINE: Duration = Duration::from_millis(500);
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
@@ -121,17 +127,18 @@ fn exit_info(e: crate::pty::ExitInfo) -> ExitInfo {
     }
 }
 
-fn record_exit(shared: &Shared, exit: ExitInfo) {
+fn record_exit(shared: &Shared, exit: ExitInfo, drain: Option<DrainInfo>) {
     let mut st = lock(&shared.state);
     if st.exit.is_some() {
         return;
     }
     st.exit = Some(exit);
+    st.drain = drain;
     st.output_revision += 1;
     shared.output_changed.notify_all();
     shared.input.close();
     for subscriber in &st.subscribers {
-        subscriber.exit(exit);
+        subscriber.exit(exit, drain);
     }
 }
 
@@ -196,31 +203,56 @@ pub fn serve_frames(cfg: Config, journal: &std::path::Path) -> io::Result<()> {
 }
 
 /// Read until the end, a shutdown or, once `ended`, until nothing is left.
+/// Why a reader stopped: the terminal closed, someone still holds it open, or reading failed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PumpEnd {
+    Closed,
+    HeldOpen,
+    Failed,
+}
+
 fn pump(
     shared: &Shared,
     mut reader: impl Read,
     readiness: &Readiness,
     ended: impl Fn() -> bool,
     mut sink: impl FnMut(&[u8]),
-) {
+) -> PumpEnd {
     let mut buf = [0u8; 8192];
     loop {
         // Look first: output written just before the exit is then still read.
         let last = ended();
         match reader.read(&mut buf) {
-            Ok(0) => break,
+            Ok(0) => return PumpEnd::Closed,
             Ok(n) => sink(&buf[..n]),
             Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
-                if last
-                    || shared.shutdown.load(Ordering::Acquire)
-                    || readiness.wait(libc::POLLIN).is_err()
-                {
-                    break;
+                // No byte now, yet the terminal is open: a descendant may still hold it.
+                if last || shared.shutdown.load(Ordering::Acquire) {
+                    return PumpEnd::HeldOpen;
+                }
+                if readiness.wait(libc::POLLIN).is_err() {
+                    return PumpEnd::Failed;
                 }
             }
             Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
-            Err(_) => break,
+            // Linux reports a PTY whose last writer closed as EIO: that is the end of output.
+            Err(e) if e.raw_os_error() == Some(libc::EIO) => return PumpEnd::Closed,
+            Err(_) => return PumpEnd::Failed,
         }
+    }
+}
+
+/// The drain outcome once the child has exited: the reader's own end, or held open when it did
+/// not end within the deadline.
+fn drain_info(end: Result<PumpEnd, mpsc::RecvTimeoutError>, bytes_after_exit: u64) -> DrainInfo {
+    let outcome = match end {
+        Ok(PumpEnd::Closed) => DrainOutcome::Complete,
+        Ok(PumpEnd::HeldOpen) | Err(mpsc::RecvTimeoutError::Timeout) => DrainOutcome::HeldOpen,
+        Ok(PumpEnd::Failed) | Err(mpsc::RecvTimeoutError::Disconnected) => DrainOutcome::Error,
+    };
+    DrainInfo {
+        outcome,
+        bytes_after_exit,
     }
 }
 
@@ -308,6 +340,7 @@ fn serve_with_publisher(
             ring_start: 0,
             screen: VtScreen::new(cfg.size.rows, cfg.size.cols, DEFAULT_SCROLLBACK_LINES),
             exit: None,
+            drain: None,
             subscribers: Vec::new(),
         }),
         pty: Mutex::new(pty),
@@ -320,6 +353,7 @@ fn serve_with_publisher(
         cleanup: Mutex::default(),
         stop: AtomicBool::new(false),
         shutdown: AtomicBool::new(false),
+        read_bytes: AtomicU64::new(0),
     });
 
     // Until the listener is serving, this function owns rollback of the
@@ -337,15 +371,19 @@ fn serve_with_publisher(
     };
     let writer = input::start(shared.clone(), input, writable).map_err(abort)?;
     // Drain the PTY into the ring no matter who is listening, so a slow client never blocks the child.
-    let (eof_tx, eof_rx) = mpsc::channel::<()>();
+    let (eof_tx, eof_rx) = mpsc::channel::<PumpEnd>();
     let s = shared.clone();
     thread::Builder::new()
         .spawn(move || {
             let ended = || lock(&s.state).exit.is_some();
-            match &s.frames {
+            let end = match &s.frames {
                 Some(frames) => {
-                    pump(&s, reader, &readable, ended, |data| frames.append(&s, data));
+                    let end = pump(&s, reader, &readable, ended, |data| {
+                        s.read_bytes.fetch_add(data.len() as u64, Ordering::Relaxed);
+                        frames.append(&s, data)
+                    });
                     frames.close();
+                    end
                 }
                 None => pump(
                     &s,
@@ -353,14 +391,15 @@ fn serve_with_publisher(
                     &readable,
                     || false,
                     |data| {
+                        s.read_bytes.fetch_add(data.len() as u64, Ordering::Relaxed);
                         let mut state = lock(&s.state);
                         state.append(data);
                         state.output_revision += 1;
                         s.output_changed.notify_all();
                     },
                 ),
-            }
-            let _ = eof_tx.send(());
+            };
+            let _ = eof_tx.send(end);
         })
         .map_err(abort)?;
 
@@ -370,7 +409,7 @@ fn serve_with_publisher(
         thread::Builder::new()
             .spawn(move || {
                 let ended = || lock(&s.state).exit.is_some();
-                pump(&s, stderr, &readiness, ended, |data| {
+                let _ = pump(&s, stderr, &readiness, ended, |data| {
                     lock(&s.state).keep(data)
                 });
             })
@@ -416,8 +455,10 @@ fn serve_with_publisher(
             let status = lock(&shared.pty).try_wait()?;
             if let Some(e) = status {
                 // Give the reader a moment to reach EOF; a descendant holding the PTY open must not hang us.
-                let _ = eof_rx.recv_timeout(Duration::from_millis(500));
-                record_exit(&shared, exit_info(e));
+                let seen = shared.read_bytes.load(Ordering::Relaxed);
+                let end = eof_rx.recv_timeout(DRAIN_DEADLINE);
+                let after = shared.read_bytes.load(Ordering::Relaxed) - seen;
+                record_exit(&shared, exit_info(e), Some(drain_info(end, after)));
                 ended_at = Some(Instant::now());
             }
         } else if shared.frames.as_ref().is_some_and(|f| !f.drained()) {
@@ -856,12 +897,13 @@ fn status(shared: &Shared) -> HolderResponseBody {
         Err(_) if shared.frames.is_some() => Size { rows: 0, cols: 0 },
         Err(e) => return error(ErrorCode::Internal, e.to_string()),
     };
-    let (output_offset, last_input_seq, exit, scrollback_bytes, history) = {
+    let (output_offset, last_input_seq, exit, drain, scrollback_bytes, history) = {
         let st = lock(&shared.state);
         (
             st.next_offset(),
             shared.input.last_seq(),
             st.exit,
+            st.drain,
             st.screen
                 .estimated_scrollback_bytes()
                 .saturating_add(st.ring.len() as u64),
@@ -879,6 +921,7 @@ fn status(shared: &Shared) -> HolderResponseBody {
             output_offset,
             last_input_seq,
             exit,
+            drain,
             rss_bytes: tel.rss_bytes,
             cgroup_memory_bytes: tel.cgroup_memory_bytes,
             scrollback_bytes: Some(tel.scrollback_bytes),
@@ -924,4 +967,18 @@ fn metadata_collision_after_spawn_reaps_the_child_and_preserves_the_new_file() {
     assert_eq!(fs::read(&path).unwrap(), b"other");
     fs::remove_file(path).unwrap();
     fs::remove_dir(dir).unwrap();
+}
+
+#[cfg(test)]
+#[test]
+fn the_drain_outcome_follows_how_the_reader_ended() {
+    use mpsc::RecvTimeoutError::{Disconnected, Timeout};
+    let outcome = |end| drain_info(end, 7).outcome;
+    assert_eq!(outcome(Ok(PumpEnd::Closed)), DrainOutcome::Complete);
+    assert_eq!(outcome(Ok(PumpEnd::HeldOpen)), DrainOutcome::HeldOpen);
+    // No end before the deadline: something still holds the terminal.
+    assert_eq!(outcome(Err(Timeout)), DrainOutcome::HeldOpen);
+    assert_eq!(outcome(Ok(PumpEnd::Failed)), DrainOutcome::Error);
+    assert_eq!(outcome(Err(Disconnected)), DrainOutcome::Error);
+    assert_eq!(drain_info(Ok(PumpEnd::Closed), 7).bytes_after_exit, 7);
 }
