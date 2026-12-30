@@ -1,0 +1,11 @@
+{
+  "drain": {
+    "bytes_after_exit": 4096,
+    "outcome": "held_open"
+  },
+  "exit": {
+    "code": 3
+  },
+  "id": 0,
+  "type": "exited"
+}

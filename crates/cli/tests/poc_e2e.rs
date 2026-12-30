@@ -437,3 +437,31 @@ fn interactive_tui_splits_zooms_and_keeps_both_sessions_alive_on_detach() {
         .status();
     let _ = fs::remove_dir_all(&runtime);
 }
+
+#[test]
+fn a_session_that_ends_on_its_own_reports_how_its_output_drained() {
+    let runtime = unique_dir();
+    let mut daemon = start_daemon(&runtime);
+    let started = poimen(
+        &runtime,
+        &["start", "--", "sh", "-c", "echo DONE_MARKER; exit 5"],
+    );
+    assert!(
+        started.status.success(),
+        "{}",
+        String::from_utf8_lossy(&started.stderr)
+    );
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let text = loop {
+        let out = poimen(&runtime, &["inspect", "s1"]);
+        let text = String::from_utf8_lossy(&out.stdout).into_owned();
+        if text.contains("drain:") || Instant::now() > deadline {
+            break text;
+        }
+        thread::sleep(Duration::from_millis(50));
+    };
+    assert!(text.contains("drain: complete"), "inspect: {text}");
+    let _ = daemon.kill();
+    let _ = daemon.wait();
+    let _ = fs::remove_dir_all(&runtime);
+}

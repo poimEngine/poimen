@@ -1,0 +1,49 @@
+name: Classify pull requests
+on:
+  workflow_run:
+    workflows: [Beta Gitflow]
+    types: [completed]
+  workflow_dispatch:
+  schedule:
+    - cron: '23 4 * * *'
+permissions:
+  pull-requests: write
+concurrency:
+  group: reconcile-pr-labels
+  cancel-in-progress: false
+jobs:
+  labels:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Reconcile type and target labels on open pull requests
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: python
+        run: |
+          import json
+          import os
+          import subprocess
+          from urllib.parse import quote
+
+          path = "repos/" + os.environ["GITHUB_REPOSITORY"]
+          prefixes = {"✨ Feature: ":"type: feature","🐛 Fix: ":"type: fix","🧪 Test: ":"type: test","⚙️ CI: ":"type: ci","📚 Docs: ":"type: docs","🔧 Maintenance: ":"type: maintenance","🚀 Release: ":"type: release","🚑 Hotfix: ":"type: hotfix"}
+          targets = {"target: main", "target: staging"}
+          managed = set(prefixes.values()) | targets
+
+          def api(*args):
+              return subprocess.check_output(["gh", "api", *args], text=True)
+
+          pages = json.loads(api("--paginate", "--slurp", path + "/pulls?state=open&per_page=100"))
+          for page in pages:
+              for pr in page:
+                  wanted = {label for prefix, label in prefixes.items() if pr["title"].startswith(prefix)}
+                  wanted |= targets & {"target: " + pr["base"]["ref"]}
+                  current = {item["name"] for item in pr["labels"]}
+                  endpoint = f"{path}/issues/{pr['number']}/labels"
+                  missing = sorted(wanted - current)
+                  if missing:
+                      subprocess.run(["gh", "api", endpoint, "--method", "POST", "--input", "-", "--silent"],
+                                     input=json.dumps({"labels": missing}), text=True, check=True)
+                  for name in sorted((managed & current) - wanted):
+                      api(endpoint + "/" + quote(name, safe=""), "--method", "DELETE")

@@ -13,12 +13,22 @@ pub const MAX_POLICY_DURATION_SECS: u64 = 7 * 24 * 3600;
 /// Maximum concurrent automated tasks allowed by one policy.
 pub const MAX_POLICY_CONCURRENT: u32 = 64;
 
+/// Opt in by setting both thresholds in a user autonomy policy.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct PressurePolicy {
+    pub high_percent: u8,
+    pub recovery_percent: u8,
+}
+
 /// Raw TOML representation under `[autonomy.<name>]` in user `config.toml`.
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct RawAutonomyPolicy {
     #[serde(default)]
     pub enabled: bool,
+    #[serde(default)]
+    pub pressure: Option<PressurePolicy>,
     #[serde(default)]
     pub allowed_hosts: Vec<String>,
     #[serde(default)]
@@ -47,6 +57,8 @@ pub struct AutonomyPolicy {
     pub name: String,
     /// Off by default; disabling halts all new automated assignments immediately.
     pub enabled: bool,
+    #[serde(default)]
+    pub pressure: Option<PressurePolicy>,
     /// Allowed target host IDs or prefixes (empty permits only local execution, never remote).
     pub allowed_hosts: Vec<String>,
     /// Explicitly allowed provider names (empty blocks all automated launches; never substitutes).
@@ -79,6 +91,14 @@ impl AutonomyPolicy {
                 format!("must be in 1..={MAX_POLICY_CONCURRENT}"),
             ));
         }
+        if let Some(p) = raw.pressure
+            && (p.high_percent > 100 || p.recovery_percent >= p.high_percent)
+        {
+            return Err((
+                format!("autonomy.{name}.pressure"),
+                "require recovery_percent < high_percent <= 100".into(),
+            ));
+        }
         let mut allowed_hosts = Vec::with_capacity(raw.allowed_hosts.len());
         for h in raw.allowed_hosts {
             let trimmed = h.trim().to_ascii_lowercase();
@@ -105,6 +125,7 @@ impl AutonomyPolicy {
         Ok(Self {
             name,
             enabled: raw.enabled,
+            pressure: raw.pressure,
             allowed_hosts,
             allowed_providers,
             max_transfer_bytes: raw.max_transfer_bytes,
