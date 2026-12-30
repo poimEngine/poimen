@@ -1523,6 +1523,7 @@ pub fn run_tui(runtime_dir: &Path, poimen_exe: &Path, ascii_only: bool) -> Resul
     let mut work: Option<crate::work::Console> = None;
     let mut patterns_studio: Option<crate::patterns_studio::PatternsStudio> = None;
     let mut roles_skills_studio: Option<crate::roles_skills_studio::RolesSkillsStudio> = None;
+    let mut ops_studio: Option<crate::ops_studio::OpsStudio> = None;
     // It stays when it is closed, with the messages that were not sent.
     let mut chat: Option<crate::chat::Chat> = None;
     let mut want_chat: Option<Option<String>> = None;
@@ -1988,6 +1989,9 @@ pub fn run_tui(runtime_dir: &Path, poimen_exe: &Path, ascii_only: bool) -> Resul
                         if let Some(rs_studio) = roles_skills_studio.as_ref() {
                             let ascii = state.effective_ascii();
                             rs_studio.render(f, f.area(), ascii);
+                        } else if let Some(ops) = ops_studio.as_ref() {
+                            let ascii = state.effective_ascii();
+                            ops.render(f, f.area(), ascii);
                         } else if let Some(studio) = patterns_studio.as_mut() {
                             let ascii = state.effective_ascii();
                             studio.render(f, f.area(), ascii);
@@ -2238,7 +2242,7 @@ pub fn run_tui(runtime_dir: &Path, poimen_exe: &Path, ascii_only: bool) -> Resul
                             crate::roles_skills_studio::RolesSkillsEffect::Stay => {}
                             crate::roles_skills_studio::RolesSkillsEffect::Close => {
                                 roles_skills_studio = None;
-                                if patterns_studio.is_none() {
+                                if patterns_studio.is_none() && ops_studio.is_none() {
                                     state.overlay = OverlayMode::None;
                                     router.focus = FocusMode::Pty;
                                 }
@@ -2306,6 +2310,8 @@ pub fn run_tui(runtime_dir: &Path, poimen_exe: &Path, ascii_only: bool) -> Resul
                                     p_studio.apply_created_role(role_name.clone(), &fresh_cfg);
                                     p_studio.notice =
                                         format!("Selected newly created role '{role_name}'");
+                                } else if let Some(ops) = ops_studio.as_mut() {
+                                    ops.apply_created_role(role_name, &fresh_cfg);
                                 } else {
                                     state.overlay = OverlayMode::None;
                                     router.focus = FocusMode::Pty;
@@ -2334,6 +2340,125 @@ pub fn run_tui(runtime_dir: &Path, poimen_exe: &Path, ascii_only: bool) -> Resul
                                     skill_overrides,
                                     (!task.is_empty()).then_some(task.as_str()),
                                 );
+                            }
+                        }
+                        None
+                    } else if let Some(ops) = ops_studio.as_mut() {
+                        needs_draw = true;
+                        match ops.handle_key(key) {
+                            crate::ops_studio::OpsEffect::Stay => {}
+                            crate::ops_studio::OpsEffect::Close => {
+                                ops_studio = None;
+                                state.overlay = OverlayMode::None;
+                                router.focus = FocusMode::Pty;
+                            }
+                            crate::ops_studio::OpsEffect::Refresh => {
+                                refresh_ops_studio(ops, &mut daemon);
+                            }
+                            crate::ops_studio::OpsEffect::DaemonRequest(req) => {
+                                match daemon.call(*req) {
+                                    Ok(ResponseBody::Error { message, .. }) => {
+                                        ops.notice = message;
+                                    }
+                                    Ok(_) => {
+                                        ops.notice = "Updated".into();
+                                        refresh_ops_studio(ops, &mut daemon);
+                                    }
+                                    Err(e) => ops.notice = e,
+                                }
+                            }
+                            crate::ops_studio::OpsEffect::RunPatternForTask {
+                                pattern_name,
+                                flow,
+                                task_uid,
+                                goal,
+                            } => {
+                                let cwd = std::env::current_dir()
+                                    .map(|p| p.display().to_string())
+                                    .unwrap_or_else(|_| ".".into());
+                                match serde_json::to_string(&flow) {
+                                    Ok(flow_json) => {
+                                        let req = RequestBody::EventRun {
+                                            action: poimen_protocol::coordination::EventRunAction::Start {
+                                                workspace: ops.workspace,
+                                                pattern_name: pattern_name.clone(),
+                                                flow_json,
+                                                goal,
+                                                cwd,
+                                                confirm: true,
+                                                no_worktree: false,
+                                                command_override: None,
+                                                task_uid: Some(task_uid),
+                                            },
+                                        };
+                                        match daemon.call(req) {
+                                            Ok(ResponseBody::EventRun { data }) => {
+                                                let uid = data["run_uid"].as_str().unwrap_or("?");
+                                                ops.notice =
+                                                    format!("Started {pattern_name} ({uid})");
+                                                ops.tab = crate::ops_studio::OpsTab::Runs;
+                                                refresh_ops_studio(ops, &mut daemon);
+                                            }
+                                            Ok(ResponseBody::Error { message, .. }) => {
+                                                ops.notice = message;
+                                            }
+                                            Ok(_) => ops.notice = "Unexpected daemon reply".into(),
+                                            Err(e) => ops.notice = e,
+                                        }
+                                    }
+                                    Err(e) => ops.notice = e.to_string(),
+                                }
+                            }
+                            crate::ops_studio::OpsEffect::RunAgentForTask { role, task_prompt } => {
+                                let fresh_cfg = current_cfg
+                                    .as_ref()
+                                    .map(|c| c.get().config.clone())
+                                    .unwrap_or_default();
+                                ops_studio = None;
+                                state.overlay = OverlayMode::None;
+                                spawn_role_in_tui(
+                                    &mut daemon,
+                                    &runtime_dir,
+                                    &mut state,
+                                    &mut tab_layouts,
+                                    &mut router,
+                                    &fresh_cfg,
+                                    cfg_root.as_deref(),
+                                    &role,
+                                    BTreeMap::new(),
+                                    Some(&task_prompt),
+                                );
+                            }
+                            crate::ops_studio::OpsEffect::RequestNewRole => {
+                                let root = cfg_root.clone().unwrap_or_else(|| PathBuf::from("."));
+                                let cwd =
+                                    std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+                                let active_cfg = current_cfg
+                                    .as_ref()
+                                    .map(|c| c.get().config.clone())
+                                    .unwrap_or_default();
+                                let live: Vec<_> = state
+                                    .sessions
+                                    .iter()
+                                    .filter_map(|s| {
+                                        Some(crate::roles_skills_studio::LiveAgentRef {
+                                            name: s
+                                                .agent_name
+                                                .clone()
+                                                .unwrap_or_else(|| s.id.to_string()),
+                                            role: s.agent_role.clone()?,
+                                        })
+                                    })
+                                    .collect();
+                                match crate::roles_skills_studio::RolesSkillsStudio::open_new_role_modal(
+                                    &root,
+                                    &cwd,
+                                    &active_cfg,
+                                    live,
+                                ) {
+                                    Ok(modal) => roles_skills_studio = Some(modal),
+                                    Err(e) => ops.notice = e,
+                                }
                             }
                         }
                         None
@@ -3467,6 +3592,9 @@ pub fn run_tui(runtime_dir: &Path, poimen_exe: &Path, ascii_only: bool) -> Resul
                             Action::None
                         }
                         Ok(PaletteCommand::OpenPatternsOverlay) => Action::OpenPatternsOverlay,
+                        Ok(PaletteCommand::OpenBacklogOverlay) => Action::OpenBacklogOverlay,
+                        Ok(PaletteCommand::OpenRunsOverlay) => Action::OpenRunsOverlay,
+                        Ok(PaletteCommand::OpenEventsOverlay) => Action::OpenEventsOverlay,
                         Ok(PaletteCommand::RunPattern { name, task }) => {
                             run_pattern_in_tui(
                                 &mut daemon,
@@ -4294,6 +4422,35 @@ pub fn run_tui(runtime_dir: &Path, poimen_exe: &Path, ascii_only: bool) -> Resul
                         state.overlay = OverlayMode::Plugins;
                     }
                     Action::OpenChat => want_chat = Some(None),
+                    ops_action @ (Action::OpenBacklogOverlay
+                    | Action::OpenRunsOverlay
+                    | Action::OpenEventsOverlay) => {
+                        let tab = match ops_action {
+                            Action::OpenRunsOverlay => crate::ops_studio::OpsTab::Runs,
+                            Action::OpenEventsOverlay => crate::ops_studio::OpsTab::Events,
+                            _ => crate::ops_studio::OpsTab::Tasks,
+                        };
+                        if ops_studio.as_ref().is_some_and(|o| o.tab == tab) {
+                            ops_studio = None;
+                            state.overlay = OverlayMode::None;
+                        } else if let Some(ws) = state.active_workspace {
+                            let root = cfg_root.clone().unwrap_or_else(|| PathBuf::from("."));
+                            let cwd =
+                                std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+                            let mut studio = crate::ops_studio::OpsStudio::open(
+                                tab,
+                                ws,
+                                &root,
+                                &cwd,
+                                &active_cfg,
+                            );
+                            refresh_ops_studio(&mut studio, &mut daemon);
+                            ops_studio = Some(studio);
+                            state.overlay = OverlayMode::Patterns;
+                        } else {
+                            state.status_message = Some("no active workspace".into());
+                        }
+                    }
                     Action::OpenPatternsOverlay => {
                         if patterns_studio.is_some() || state.overlay == OverlayMode::Patterns {
                             patterns_studio = None;
@@ -5401,6 +5558,123 @@ fn toggle_skill_global_in_tui(
             });
         }
         Err(e) => state.status_message = Some(format!("failed to toggle skill: {e}")),
+    }
+}
+
+fn refresh_ops_studio(ops: &mut crate::ops_studio::OpsStudio, daemon: &mut DaemonConn) {
+    let ws = ops.workspace;
+    match ops.tab {
+        crate::ops_studio::OpsTab::Tasks => {
+            if let Ok(ResponseBody::Backlog { data }) = daemon.call(RequestBody::Backlog {
+                workspace: ws,
+                action: Box::new(poimen_protocol::coordination::TaskAction::List {
+                    state: None,
+                    include_archived: ops.show_archived,
+                }),
+            }) {
+                let rows = data["tasks"].as_array().cloned().unwrap_or_default();
+                let idx = ops.selected_task.min(rows.len().saturating_sub(1));
+                let detail = rows
+                    .get(idx)
+                    .and_then(|r| {
+                        let id = r["id"].to_string();
+                        match daemon.call(RequestBody::Backlog {
+                            workspace: ws,
+                            action: Box::new(poimen_protocol::coordination::TaskAction::Show {
+                                id,
+                            }),
+                        }) {
+                            Ok(ResponseBody::Backlog { data }) => Some(data),
+                            _ => None,
+                        }
+                    })
+                    .unwrap_or(serde_json::Value::Null);
+                ops.set_tasks(rows, detail);
+            }
+        }
+        crate::ops_studio::OpsTab::Runs => {
+            if let Ok(ResponseBody::EventRun { data }) = daemon.call(RequestBody::EventRun {
+                action: poimen_protocol::coordination::EventRunAction::List {
+                    workspace: Some(ws),
+                },
+            }) {
+                let rows = data["runs"].as_array().cloned().unwrap_or_default();
+                let idx = ops.selected_run.min(rows.len().saturating_sub(1));
+                let detail = rows
+                    .get(idx)
+                    .and_then(|r| r["run_uid"].as_str())
+                    .and_then(|uid| {
+                        match daemon.call(RequestBody::EventRun {
+                            action: poimen_protocol::coordination::EventRunAction::Status {
+                                workspace: ws,
+                                run_uid: uid.to_owned(),
+                            },
+                        }) {
+                            Ok(ResponseBody::EventRun { data }) => Some(data),
+                            _ => None,
+                        }
+                    })
+                    .unwrap_or(serde_json::Value::Null);
+                ops.set_runs(rows, detail);
+            }
+        }
+        crate::ops_studio::OpsTab::Events => {
+            if let Ok(ResponseBody::Topic { data }) = daemon.call(RequestBody::Topic {
+                action: poimen_protocol::coordination::TopicAction::List {
+                    workspace: Some(ws),
+                    run_uid: ops.events_run_filter.clone(),
+                },
+            }) {
+                let rows = data["topics"].as_array().cloned().unwrap_or_default();
+                ops.topics = rows.clone();
+                let (messages, groups) = ops
+                    .current_topic()
+                    .and_then(|t| {
+                        let topic = t["topic"].as_str()?.to_owned();
+                        let run_uid = t["run_uid"].as_str().map(str::to_owned);
+                        let msg_action = match ops.replay_from_offset {
+                            Some(from_offset) => {
+                                poimen_protocol::coordination::TopicAction::Replay {
+                                    workspace: ws,
+                                    topic: topic.clone(),
+                                    run_uid: run_uid.clone(),
+                                    partition: None,
+                                    from_offset,
+                                    limit: Some(25),
+                                }
+                            }
+                            None => poimen_protocol::coordination::TopicAction::Tail {
+                                workspace: ws,
+                                topic: topic.clone(),
+                                run_uid: run_uid.clone(),
+                                partition: None,
+                                limit: Some(25),
+                            },
+                        };
+                        let msgs = match daemon.call(RequestBody::Topic { action: msg_action }) {
+                            Ok(ResponseBody::Topic { data }) => {
+                                data["messages"].as_array().cloned().unwrap_or_default()
+                            }
+                            _ => Vec::new(),
+                        };
+                        let grps = match daemon.call(RequestBody::Topic {
+                            action: poimen_protocol::coordination::TopicAction::Groups {
+                                workspace: ws,
+                                topic,
+                                run_uid,
+                            },
+                        }) {
+                            Ok(ResponseBody::Topic { data }) => {
+                                data["groups"].as_array().cloned().unwrap_or_default()
+                            }
+                            _ => Vec::new(),
+                        };
+                        Some((msgs, grps))
+                    })
+                    .unwrap_or_default();
+                ops.set_events(rows, messages, groups);
+            }
+        }
     }
 }
 
