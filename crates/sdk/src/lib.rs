@@ -4,6 +4,7 @@
 //! Local clients use `poimen-local` to authenticate the Unix socket. The SDK has no private, GUI or PTY dependencies.
 
 pub use poimen_local::history;
+pub mod capacity;
 pub mod client;
 pub mod control;
 pub mod files;

@@ -215,7 +215,7 @@ pub struct ViewState {
     pub fleet: FleetView,
     /// Machines waiting to join this network, oldest first (`poimen mesh pending`).
     pub pending: Vec<poimen_protocol::PendingJoinInfo>,
-    /// The code of the request the user is being asked to approve (`a`, then `y`).
+    /// Full ID@CODE under review. A row number or a comparison code alone can be reused.
     pub pending_confirm: Option<String>,
     pub network: crate::network::View,
     /// Local plugins for `OverlayMode::Plugins`.
@@ -1480,7 +1480,9 @@ fn activity_style(activity: AgentActivity, ascii: bool, palette: &Palette) -> St
             .fg(palette.accent_pty)
             .add_modifier(Modifier::BOLD),
         AgentActivity::Done => Style::default().fg(palette.accent_nav),
-        AgentActivity::Idle | AgentActivity::Exited => Style::default().fg(palette.border_inactive),
+        AgentActivity::Idle | AgentActivity::Exited | AgentActivity::Unknown => {
+            Style::default().fg(palette.border_inactive)
+        }
     }
 }
 

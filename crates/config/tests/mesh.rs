@@ -292,3 +292,17 @@ advertise = ["203.0.113.10:7845", "[fd00::1]:7845"]
     assert_eq!(std::fs::read_to_string(&path).unwrap(), before);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn client_listener_requires_a_user_address_independent_of_mesh() {
+    let config = "schema_version = 1\n[mesh]\nclient_bind = \"127.0.0.1:7654\"\n";
+    assert!(Config::default().mesh.client_bind.is_none());
+    assert!(resolve(None, Some((config, "project.toml"))).is_err());
+    let resolved = resolve(Some((config, "user.toml")), None).unwrap();
+    assert_eq!(
+        resolved.config.mesh.client_bind.as_deref(),
+        Some("127.0.0.1:7654")
+    );
+    assert!(!resolved.config.mesh.enabled);
+    assert!(resolve(Some((&config.replace("7654", "0"), "user.toml")), None).is_err());
+}
