@@ -83,7 +83,8 @@ fn screen(chat: &mut Chat) -> String {
 }
 fn screen_at(chat: &mut Chat, width: u16, height: u16) -> String {
     let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
-    let draw = |f: &mut ratatui::Frame<'_>| draw(f, chat, true, ratatui::style::Color::Blue);
+    let draw =
+        |f: &mut ratatui::Frame<'_>| draw(f, f.area(), chat, true, ratatui::style::Color::Blue);
     terminal.draw(draw).unwrap();
     let cells = terminal
         .backend()
@@ -541,7 +542,7 @@ fn what_waits_is_changed_and_only_the_message_that_was_asked_is_removed() {
         panic!()
     };
     assert!(new != *id && text == "mine");
-    chat.talk.as_mut().unwrap().sending = None;
+    chat.sending.remove(&thread);
     chat.talk.as_mut().unwrap().info.as_mut().unwrap().phase = "idle".into();
     press(&mut chat, "late");
     control(&mut chat, 't');
@@ -1292,4 +1293,243 @@ fn u_refreshes_usage_on_open_and_accounts_overlay_preserves_chat_scroll_and_draf
     press(&mut chat, "U");
     assert_eq!(orders.try_recv(), Ok(Order::Usage { thread }));
     assert_eq!(chat.talk.as_ref().unwrap().spot, spot_before);
+}
+
+#[test]
+fn tab_changes_only_the_presentation_even_with_a_request_and_a_draft() {
+    let (mut chat, orders) = chat();
+    let (thread, first, second) = two_turns(&mut chat);
+    let request = permission(thread, "review me");
+    news(&mut chat, second, vec![], vec![request.clone()]);
+    assert!(screen_at(&mut chat, 80, 23).contains("[Terminal]  Chat"));
+    press(&mut chat, "ihello");
+    chat.paste("\nworld");
+    let at = chat.drafts[&thread].at;
+    press(&mut chat, "\t");
+    let shown = screen_at(&mut chat, 80, 23);
+    assert!(
+        shown.contains("Terminal  [Chat]") && shown.contains("| two"),
+        "{shown}"
+    );
+    assert!(shown.contains("Esc, then a to answer"));
+    assert_eq!(chat.talk.as_ref().unwrap().focused(), Some(second));
+    press(&mut chat, "\u{1b}gG\t");
+    assert_eq!(chat.talk.as_ref().unwrap().focused(), Some(first));
+    assert_eq!(chat.drafts[&thread].text, "hello\nworld");
+    assert_eq!(chat.drafts[&thread].at, at);
+    assert_eq!(
+        chat.talk.as_ref().unwrap().requests[0].request,
+        request.request
+    );
+    press(&mut chat, "a\t");
+    assert_eq!(
+        chat.talk.as_ref().unwrap().presentation,
+        Presentation::Terminal
+    );
+    assert!(matches!(
+        chat.talk.as_ref().unwrap().mode,
+        Mode::Answer { .. }
+    ));
+    assert!(orders.try_recv().is_err());
+}
+
+#[test]
+fn searching_and_pasting_are_local_until_a_turn_is_chosen() {
+    let (mut chat, orders) = chat();
+    let (_, first, second) = two_turns(&mut chat);
+    chat.key(KeyCode::F(1).into());
+    chat.paste("find turn");
+    press(&mut chat, "\r");
+    assert!(screen(&mut chat).contains("Find in loaded turns"));
+    chat.paste("TWO");
+    assert!(!screen(&mut chat).contains("  one "));
+    news(
+        &mut chat,
+        Uuid::now_v7(),
+        said("c", ItemKind::UserMessage, "two again"),
+        vec![],
+    );
+    press(&mut chat, "\r");
+    assert_eq!(chat.talk.as_ref().unwrap().focused(), Some(second));
+    press(&mut chat, "/one\u{1b}");
+    assert_eq!(chat.talk.as_ref().unwrap().focused(), Some(second));
+    press(&mut chat, "/one\r");
+    assert_eq!(chat.talk.as_ref().unwrap().focused(), Some(first));
+    press(&mut chat, "/nothing\r");
+    assert!(screen(&mut chat).contains("No matches"));
+    assert_eq!(control(&mut chat, 'c'), After::Stay);
+    assert!(orders.try_recv().is_err());
+}
+
+#[test]
+fn a_thread_action_is_filtered_and_close_needs_explicit_confirmation() {
+    let (mut chat, orders) = chat();
+    let (thread, _, _) = two_turns(&mut chat);
+    press(&mut chat, ":rename\r");
+    chat.paste("Tests");
+    press(&mut chat, "\r");
+    assert_eq!(
+        orders.try_recv().unwrap(),
+        Order::Rename {
+            thread,
+            title: "Tests".into()
+        }
+    );
+    press(&mut chat, ":close\r\r");
+    assert!(screen(&mut chat).contains("Close the agent?"));
+    chat.paste("y");
+    press(&mut chat, "\u{1b}");
+    assert!(orders.try_recv().is_err());
+    press(&mut chat, "Xy");
+    assert_eq!(orders.try_recv().unwrap(), Order::Close { thread });
+}
+
+#[test]
+fn attachments_are_reviewed_and_retry_the_identical_snapshot_in_order() {
+    let (mut chat, orders) = chat();
+    let (thread, _, _) = two_turns(&mut chat);
+    let root = std::env::temp_dir().join(format!("poimen-tui-{thread}"));
+    std::fs::create_dir_all(root.join("docs")).unwrap();
+    let path = root.join("docs/report.txt");
+    std::fs::write(&path, "first").unwrap();
+    std::fs::write(root.join("next"), "second").unwrap();
+    chat.talk.as_mut().unwrap().info.as_mut().unwrap().cwd =
+        GitPath::new(root.as_os_str().as_bytes());
+    press(&mut chat, "iread");
+    control(&mut chat, 'o');
+    press(&mut chat, "docs\rreport\r");
+    assert!(screen(&mut chat).contains("1 attached"));
+    std::fs::write(&path, "edited after selection").unwrap();
+    control(&mut chat, 'o');
+    press(&mut chat, "next\r");
+    control(&mut chat, 't');
+    assert!(chat.note.contains("Corrections cannot"));
+    press(&mut chat, "\t\r");
+    let shown = screen(&mut chat);
+    assert!(
+        shown.contains("docs/report.txt") && shown.contains("6 B  next"),
+        "{shown}"
+    );
+    chat.paste("y");
+    press(&mut chat, "\r\u{1b}\r");
+    assert!(orders.try_recv().is_err());
+    press(&mut chat, "y");
+    let order = orders.try_recv().unwrap();
+    let ids = vec![Uuid::now_v7(), Uuid::now_v7()];
+    let op = order
+        .clone()
+        .operation(|_, files| {
+            assert_eq!(&*files[0].bytes, b"first");
+            assert_eq!(&*files[1].bytes, b"second");
+            Ok(ids.clone())
+        })
+        .unwrap();
+    assert!(
+        matches!(op,Operation::ThreadSendAttached { attachments, text, .. } if attachments == ids && text == "read")
+    );
+    chat.answered(order.clone(), Err("transport".into()));
+    press(&mut chat, "\ry");
+    assert_eq!(orders.try_recv().unwrap(), order);
+    chat.answered(order.clone(), Err("missing capability".into()));
+    control(&mut chat, 'o');
+    press(&mut chat, "\r\u{1b}\ry");
+    let Order::Send { id, files, .. } = orders.try_recv().unwrap() else {
+        panic!()
+    };
+    assert_eq!(files.len(), 1);
+    assert!(matches!(order,Order::Send{id: previous, ..} if previous != id));
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn file_browser_rejects_empty_large_and_outside_files() {
+    let thread = Uuid::now_v7();
+    let root = std::env::temp_dir().join(format!("poimen-tui-{thread}"));
+    std::fs::create_dir_all(&root).unwrap();
+    std::fs::write(root.join("empty"), "").unwrap();
+    std::fs::write(root.join("large"), vec![0; 512 * 1024 + 1]).unwrap();
+    std::os::unix::fs::symlink("/etc/hosts", root.join("link")).unwrap();
+    let mut info = info(thread);
+    info.cwd = GitPath::new(root.as_os_str().as_bytes());
+    let mut browser = files::Browser::new(&info).unwrap();
+    assert!(browser.visit("../").is_err());
+    let mut files = vec![];
+    for path in ["empty", "large", "link", "/etc/hosts", "../"] {
+        assert!(browser.add(path, &mut files).is_err(), "{path}");
+    }
+    assert!(files.is_empty());
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn copy_and_reply_use_the_selected_item_and_never_send_it() {
+    let (mut chat, orders) = chat();
+    let (thread, _, _) = two_turns(&mut chat);
+    press(&mut chat, ":copy");
+    assert_eq!(chat.key(KeyCode::Enter.into()), After::Copy("one".into()));
+    press(&mut chat, "iold draft\u{1b}\t/two\rR");
+    assert_eq!(chat.drafts[&thread].text, "old draft\n> two\n");
+    assert_eq!(chat.talk.as_ref().unwrap().mode, Mode::Write);
+    assert!(orders.try_recv().is_err());
+}
+
+#[test]
+fn turn_search_reveals_a_match_inside_a_folded_result() {
+    let (mut chat, orders) = chat();
+    two_turns(&mut chat);
+    news(
+        &mut chat,
+        Uuid::now_v7(),
+        said("result", ItemKind::ToolResult, "first\nrésumé text"),
+        vec![],
+    );
+    press(&mut chat, "/resume\r");
+    assert!(screen(&mut chat).contains("résumé text"));
+    assert!(orders.try_recv().is_err());
+}
+
+#[test]
+fn actions_in_the_composer_dont_consume_shortcuts_in_the_draft() {
+    let (mut chat, orders) = chat();
+    let (thread, _, _) = two_turns(&mut chat);
+    press(&mut chat, "i:?/yX");
+    chat.key(KeyCode::F(1).into());
+    let shown = screen_at(&mut chat, 80, 23);
+    assert!(
+        shown.contains("Thread actions") && shown.contains("Close the agent..."),
+        "{shown}"
+    );
+    press(&mut chat, "change view\r");
+    assert_eq!(chat.talk.as_ref().unwrap().presentation, Presentation::Chat);
+    assert_eq!(chat.talk.as_ref().unwrap().mode, Mode::Write);
+    assert_eq!(chat.drafts[&thread].text, ":?/yX");
+    assert!(orders.try_recv().is_err());
+}
+
+#[test]
+fn mentions_only_complete_on_selection_and_delete_removes_files_from_the_draft() {
+    let (mut chat, orders) = chat();
+    let (thread, _, _) = two_turns(&mut chat);
+    let root = std::env::temp_dir().join(format!("poimen-tui-{thread}"));
+    std::fs::create_dir_all(root.join("docs")).unwrap();
+    let path = root.join("docs/report.txt");
+    std::fs::write(&path, "content").unwrap();
+    chat.talk.as_mut().unwrap().info.as_mut().unwrap().cwd =
+        GitPath::new(root.as_os_str().as_bytes());
+    press(&mut chat, "iRead ");
+    chat.paste("@docs/rep");
+    assert!(!chat.files.contains_key(&thread));
+    control(&mut chat, 'o');
+    assert!(screen(&mut chat).contains("> rep_"));
+    press(&mut chat, "\u{1b}");
+    assert_eq!(chat.drafts[&thread].text, "Read @docs/rep");
+    control(&mut chat, 'o');
+    press(&mut chat, "\r!\r");
+    assert_eq!(chat.drafts[&thread].text, "Read @docs/report.txt!");
+    assert_eq!(chat.files[&thread].len(), 1);
+    chat.key(KeyCode::Delete.into());
+    assert!(!chat.files.contains_key(&thread));
+    assert!(orders.try_recv().is_err());
+    assert!(path.exists());
+    std::fs::remove_dir_all(root).unwrap();
 }
