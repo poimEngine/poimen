@@ -49,6 +49,26 @@ fn render_text(studio: &mut PatternsStudio, width: u16, height: u16, ascii: bool
     out
 }
 
+fn assert_target(screen: &str, expected: &Path) {
+    let mut rows = screen.lines();
+    let label = rows
+        .find(|row| row.contains("│Target:"))
+        .expect("target field");
+    let (left, field) = label.split_once("│Target:").unwrap();
+    let start = left.chars().count() + 1;
+    let first = field.split_once('│').unwrap().0;
+    let width = "Target:".len() + first.chars().count();
+    let mut path = first.trim().to_owned();
+    for row in rows {
+        let field: String = row.chars().skip(start).take(width).collect();
+        if field.starts_with("Tab/Arrows:") {
+            break;
+        }
+        path.push_str(field.trim_end());
+    }
+    assert_eq!(Path::new(&path), expected, "{screen}");
+}
+
 #[test]
 fn patterns_studio_80x24_and_140x40_unicode_ascii_editing_validation_and_run() {
     let nanos = SystemTime::now()
@@ -153,9 +173,9 @@ fn patterns_studio_80x24_and_140x40_unicode_ascii_editing_validation_and_run() {
     studio.handle_key(key(KeyCode::Tab));
     type_text(&mut studio, "my-team");
     let form_preview = render_text(&mut studio, 140, 40, false);
-    assert!(
-        form_preview.contains(".poimen/patterns/my-team.toml"),
-        "expected exact destination path in New form:\n{form_preview}"
+    assert_target(
+        &form_preview,
+        &project.join(".poimen/patterns/my-team.toml"),
     );
     let eff = studio.handle_key(key(KeyCode::Enter));
     assert!(matches!(eff, StudioEffect::PatternsChanged));
@@ -252,9 +272,9 @@ fn patterns_studio_80x24_and_140x40_unicode_ascii_editing_validation_and_run() {
     assert!(studio.diagnostics.iter().all(|d| !d.is_error()));
     studio.handle_key(key(KeyCode::Char('w')));
     let save_preview = render_text(&mut studio, 140, 40, false);
-    assert!(
-        save_preview.contains(".poimen/patterns/my-team.toml"),
-        "{save_preview}"
+    assert_target(
+        &save_preview,
+        &project.join(".poimen/patterns/my-team.toml"),
     );
     let eff = studio.handle_key(key(KeyCode::Enter));
     assert!(matches!(eff, StudioEffect::PatternsChanged));
@@ -263,9 +283,9 @@ fn patterns_studio_80x24_and_140x40_unicode_ascii_editing_validation_and_run() {
     studio.handle_key(key(KeyCode::Char('y')));
     studio.handle_key(key(KeyCode::Right)); // Scope -> user
     let dup_preview = render_text(&mut studio, 140, 40, false);
-    assert!(
-        dup_preview.contains("patterns/my-team-copy.toml"),
-        "expected user path preview:\n{dup_preview}"
+    assert_target(
+        &dup_preview,
+        &cfg_root.join("poimen/patterns/my-team-copy.toml"),
     );
     let eff = studio.handle_key(key(KeyCode::Enter));
     assert!(matches!(eff, StudioEffect::PatternsChanged));
