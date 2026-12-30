@@ -157,10 +157,27 @@
           ]
         },
         "edges": {
+          "default": [],
           "items": {
             "$ref": "#/$defs/Edge"
           },
           "type": "array"
+        },
+        "example": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "kind": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/FlowKind"
+            },
+            {
+              "type": "null"
+            }
+          ]
         },
         "max_attempts": {
           "format": "uint32",
@@ -176,6 +193,12 @@
           },
           "type": "array"
         },
+        "summary": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "timeout_secs": {
           "format": "uint64",
           "minimum": 0,
@@ -184,19 +207,40 @@
             "null"
           ]
         },
+        "topics": {
+          "items": {
+            "$ref": "#/$defs/TopicSpec"
+          },
+          "type": "array"
+        },
         "version": {
           "format": "uint32",
           "minimum": 0,
           "type": "integer"
+        },
+        "when_to_use": {
+          "type": [
+            "string",
+            "null"
+          ]
         }
       },
       "required": [
         "version",
         "coordinator",
-        "nodes",
-        "edges"
+        "nodes"
       ],
       "type": "object"
+    },
+    "FlowKind": {
+      "enum": [
+        "dag",
+        "orchestrator-worker",
+        "hierarchical",
+        "blackboard",
+        "market"
+      ],
+      "type": "string"
     },
     "GitPage": {
       "additionalProperties": false,
@@ -356,6 +400,20 @@
     "Node2": {
       "additionalProperties": false,
       "properties": {
+        "consumer_group": {
+          "description": "Optional consumer group name for replicated/subscribed nodes (defaults to `node.id`).",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "consumes": {
+          "description": "Declared topic names this node consumes from (v2).",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
         "id": {
           "type": "string"
         },
@@ -379,8 +437,23 @@
             "null"
           ]
         },
+        "model": {
+          "description": "Optional model hint within the role's allowed limits.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "output": {
+          "default": "text",
           "type": "string"
+        },
+        "persona": {
+          "description": "Optional per-node persona instructions (up to 16 KiB). Always treated as untrusted data;\nnever grants permissions, commands, or elevated ceilings.",
+          "type": [
+            "string",
+            "null"
+          ]
         },
         "position": {
           "anyOf": [
@@ -392,8 +465,28 @@
             }
           ]
         },
+        "publishes": {
+          "description": "Declared topic names this node publishes to (v2).",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "replicas": {
+          "description": "Optional replica count (1..=32) sharing a consumer group when running in v2.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
         "role": {
           "type": "string"
+        },
+        "start": {
+          "description": "Marks entry nodes that launch immediately when a v2 event-driven flow starts.",
+          "type": "boolean"
         },
         "timeout_secs": {
           "format": "uint64",
@@ -402,12 +495,18 @@
             "integer",
             "null"
           ]
+        },
+        "vendor": {
+          "description": "Optional vendor override within the role's allowed capabilities and limits.",
+          "type": [
+            "string",
+            "null"
+          ]
         }
       },
       "required": [
         "id",
-        "role",
-        "output"
+        "role"
       ],
       "type": "object"
     },
@@ -2806,6 +2905,38 @@
       },
       "required": [
         "workspace"
+      ],
+      "type": "object"
+    },
+    "TopicSpec": {
+      "additionalProperties": false,
+      "properties": {
+        "description": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "max_messages": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "name": {
+          "type": "string"
+        },
+        "partitions": {
+          "default": 1,
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "name"
       ],
       "type": "object"
     }

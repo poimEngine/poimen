@@ -2255,7 +2255,7 @@ pub fn run_tui(runtime_dir: &Path, poimen_exe: &Path, ascii_only: bool) -> Resul
                             KeyCode::Char('N') => Some(Action::OpenNetwork),
                             KeyCode::Char('P') => {
                                 state.pattern_rows =
-                                    active_cfg.patterns.values().cloned().collect();
+                                    load_tui_pattern_rows(cfg_root.as_deref(), &active_cfg);
                                 state.overlay = OverlayMode::Patterns;
                                 state.overlay_selected = 0;
                                 None
@@ -3872,7 +3872,8 @@ pub fn run_tui(runtime_dir: &Path, poimen_exe: &Path, ascii_only: bool) -> Resul
                         if state.overlay == OverlayMode::Patterns {
                             state.overlay = OverlayMode::None;
                         } else {
-                            state.pattern_rows = active_cfg.patterns.values().cloned().collect();
+                            state.pattern_rows =
+                                load_tui_pattern_rows(cfg_root.as_deref(), &active_cfg);
                             state.overlay_selected = 0;
                             state.overlay = OverlayMode::Patterns;
                         }
@@ -4544,6 +4545,63 @@ fn set_label(
     }
 }
 
+fn resolved_flow_to_pattern_spec(
+    resolved: &poimen_config::patterns::ResolvedPattern,
+) -> poimen_config::PatternSpec {
+    let summary = resolved
+        .flow
+        .summary
+        .as_deref()
+        .or(resolved.flow.description.as_deref())
+        .unwrap_or("Typed multi-agent flow");
+    let description = format!(
+        "[{} · v{} {}] {}",
+        resolved.tier.as_str(),
+        resolved.flow.version,
+        resolved.flow.effective_kind().as_str(),
+        summary
+    );
+    let steps = resolved
+        .flow
+        .nodes
+        .iter()
+        .map(|n| poimen_config::PatternStep {
+            role: n.role.clone(),
+            task_hint: Some(if n.effective_replicas() > 1 {
+                format!("{} (x{})", n.id, n.effective_replicas())
+            } else {
+                n.id.clone()
+            }),
+        })
+        .collect();
+    poimen_config::PatternSpec {
+        name: format!("@{}", resolved.name),
+        description,
+        steps,
+        builtin: resolved.tier == poimen_config::patterns::PatternTier::Builtin,
+    }
+}
+
+/// Shared pattern listing for the TUI using the single `project > user > built-in` resolver.
+fn load_tui_pattern_rows(
+    cfg_root: Option<&Path>,
+    active_cfg: &Config,
+) -> Vec<poimen_config::PatternSpec> {
+    let mut rows: Vec<poimen_config::PatternSpec> = Vec::new();
+    let cwd = std::env::current_dir().ok();
+    if let (Some(root), Some(cwd)) = (cfg_root, cwd.as_deref())
+        && let Ok(resolved) = poimen_config::patterns::resolve_all_patterns(root, cwd)
+    {
+        for item in &resolved {
+            rows.push(resolved_flow_to_pattern_spec(item));
+        }
+    }
+    for p in active_cfg.patterns.values() {
+        rows.push(p.clone());
+    }
+    rows
+}
+
 #[allow(clippy::too_many_arguments)]
 fn run_pattern_in_tui(
     daemon: &mut DaemonConn,
@@ -4556,7 +4614,16 @@ fn run_pattern_in_tui(
     pattern_name: &str,
     task: Option<&str>,
 ) {
-    let Some(pattern) = cfg.patterns.get(pattern_name) else {
+    let resolved_owned = cfg_root
+        .and_then(|root| {
+            let cwd = std::env::current_dir().ok()?;
+            poimen_config::patterns::resolve_pattern(root, &cwd, pattern_name).ok()
+        })
+        .map(|r| resolved_flow_to_pattern_spec(&r));
+    let Some(pattern) = resolved_owned
+        .as_ref()
+        .or_else(|| cfg.patterns.get(pattern_name))
+    else {
         state.status_message = Some(format!(
             "unknown pattern {pattern_name:?} (press P for patterns)"
         ));
