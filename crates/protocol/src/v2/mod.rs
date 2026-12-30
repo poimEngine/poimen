@@ -5,6 +5,7 @@ pub mod artifacts;
 pub mod context;
 pub mod files;
 pub mod git;
+pub mod history;
 pub mod pulls;
 pub mod quota;
 pub mod threads;
@@ -88,6 +89,8 @@ pub const CAPABILITIES: &[&str] = &[
     "thread_context",
     "thread_usage",
     "account_quota",
+    "account_usage_history",
+    "account_quota_history_clear",
     "thread_fork",
     "thread_checkpoints",
     "thread_diff",
@@ -636,6 +639,25 @@ pub enum Operation {
         #[serde(default)]
         refresh: bool,
     },
+    /// Query historical account quota samples and local Poimen activity by hour/day/week/month (#476).
+    AccountUsageHistory {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        provider: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        account: Option<String>,
+        range: history::HistoryRange,
+        group_by: history::HistoryGranularity,
+        #[serde(default)]
+        tz_offset_mins: i32,
+        /// Optional reference clock timestamp in epoch ms (defaults to daemon wall clock).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        as_of_ms: Option<i64>,
+    },
+    /// Delete locally stored dated quota samples (for one account or all accounts) (#476).
+    AccountQuotaHistoryClear {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        account: Option<String>,
+    },
 }
 
 impl Operation {
@@ -710,6 +732,8 @@ impl Operation {
             Self::ThreadSetMode { .. } => "thread_set_mode",
             Self::AttentionRead { .. } => "attention_read",
             Self::AccountQuota { .. } => "account_quota",
+            Self::AccountUsageHistory { .. } => "account_usage_history",
+            Self::AccountQuotaHistoryClear { .. } => "account_quota_history_clear",
         }
     }
 }
@@ -872,6 +896,12 @@ pub enum Reply {
     },
     AccountQuota {
         accounts: Vec<quota::AccountQuotaReport>,
+    },
+    AccountUsageHistory {
+        history: Box<history::AccountUsageHistoryReport>,
+    },
+    AccountQuotaHistoryCleared {
+        deleted: u64,
     },
     Error {
         code: String,

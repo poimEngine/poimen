@@ -903,7 +903,95 @@ impl Session<'_> {
                     account.as_deref(),
                     refresh,
                 )?;
+                let store = lock(&shared.store);
+                for rep in &accounts {
+                    if !rep.stale && rep.observed_at_ms.is_some() {
+                        let _ = store.record_quota_sample(rep);
+                    }
+                }
                 Ok(Reply::AccountQuota { accounts })
+            }
+            Operation::AccountUsageHistory {
+                provider,
+                account,
+                range,
+                group_by,
+                tz_offset_mins,
+                as_of_ms,
+            } => {
+                self.thread_operator()?;
+                let root = poimen_config::config_root(
+                    std::env::var_os("XDG_CONFIG_HOME").as_deref(),
+                    std::env::var_os("HOME").as_deref(),
+                )
+                .map_err(|_| "config_root_error")?;
+                let all = poimen_config::accounts::load_accounts(
+                    &poimen_config::accounts::accounts_file(&root),
+                )
+                .map_err(|_| "accounts_unreadable")?;
+                let selected: Vec<poimen_config::accounts::Account> =
+                    if let Some(sel) = account.as_deref() {
+                        let found = all
+                            .iter()
+                            .find(|a| a.active() && a.alias == sel)
+                            .or_else(|| all.iter().find(|a| a.id == sel))
+                            .ok_or("account_not_found")?;
+                        if let Some(p) = provider.as_deref()
+                            && found.provider != p
+                        {
+                            return Err("account_provider_mismatch");
+                        }
+                        vec![found.clone()]
+                    } else {
+                        all.into_iter()
+                            .filter(|a| {
+                                a.active() && provider.as_deref().is_none_or(|p| a.provider == p)
+                            })
+                            .collect()
+                    };
+                let now_ms = as_of_ms.unwrap_or_else(|| {
+                    std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .map_or(0, |d| d.as_millis() as i64)
+                });
+                let history = crate::store::quota_history::build_history_report(
+                    &lock(&shared.store),
+                    &selected,
+                    range,
+                    group_by,
+                    tz_offset_mins,
+                    now_ms,
+                )
+                .map_err(|_| "storage_error")?;
+                Ok(Reply::AccountUsageHistory {
+                    history: Box::new(history),
+                })
+            }
+            Operation::AccountQuotaHistoryClear { account } => {
+                self.thread_operator()?;
+                let resolved_id = if let Some(sel) = account.as_deref() {
+                    let root = poimen_config::config_root(
+                        std::env::var_os("XDG_CONFIG_HOME").as_deref(),
+                        std::env::var_os("HOME").as_deref(),
+                    )
+                    .map_err(|_| "config_root_error")?;
+                    let all = poimen_config::accounts::load_accounts(
+                        &poimen_config::accounts::accounts_file(&root),
+                    )
+                    .map_err(|_| "accounts_unreadable")?;
+                    let found = all
+                        .iter()
+                        .find(|a| a.active() && a.alias == sel)
+                        .or_else(|| all.iter().find(|a| a.id == sel))
+                        .ok_or("account_not_found")?;
+                    Some(found.id.clone())
+                } else {
+                    None
+                };
+                let deleted = lock(&shared.store)
+                    .clear_quota_samples(resolved_id.as_deref())
+                    .map_err(|_| "storage_error")?;
+                Ok(Reply::AccountQuotaHistoryCleared { deleted })
             }
             Operation::ListResources {
                 selector,
