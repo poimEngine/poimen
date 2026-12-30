@@ -471,6 +471,37 @@ fn handle_client(shared: Arc<Shared>, mut conn: UnixStream, client_id: ClientId)
             },
             _ if !greeted => err(ErrorCode::HandshakeRequired, "send hello first"),
             RequestBody::Coordinate { action } => mcp::handle(&shared, &conn, &lineage, action),
+            RequestBody::Backlog { workspace, action } => {
+                if !lock(&shared.registry)
+                    .topology
+                    .workspaces()
+                    .contains_key(&workspace)
+                {
+                    err(ErrorCode::InvalidRequest, "unknown workspace")
+                } else {
+                    let ws = workspace.to_string();
+                    let result = match *action {
+                        poimen_protocol::coordination::TaskAction::Import { issue_url } => {
+                            crate::git::fetch_issue_via_gh(&issue_url)
+                                .map_err(io::Error::other)
+                                .and_then(|(issue, linked_prs)| {
+                                    lock(&shared.store).import_github_issue(
+                                        &ws,
+                                        &issue.title,
+                                        &issue.body,
+                                        &issue.url,
+                                        linked_prs,
+                                    )
+                                })
+                        }
+                        other => lock(&shared.store).backlog(&ws, other),
+                    };
+                    match result {
+                        Ok(data) => ResponseBody::Backlog { data },
+                        Err(e) => err(ErrorCode::InvalidRequest, e.to_string()),
+                    }
+                }
+            }
             RequestBody::EventRun { action } => event_runs::handle(&shared, &conn, action),
             RequestBody::Topic { action } => topics::handle_operator(&shared, scope, action),
             RequestBody::CreateAgent {
@@ -2437,7 +2468,7 @@ fn allowed_for_pane(
         | RequestBody::MarkSeen { .. } => false,
         // Handshake and authenticated coordination have separate checks.
         RequestBody::Hello { .. } | RequestBody::Coordinate { .. } => false,
-        RequestBody::EventRun { .. } => false,
+        RequestBody::Backlog { .. } | RequestBody::EventRun { .. } => false,
         RequestBody::Topic { action } => match action.workspace() {
             Some(ws) => ws == pane.workspace(),
             None => true,

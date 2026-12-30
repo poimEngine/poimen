@@ -2,6 +2,7 @@
 
 mod accounts;
 mod attach;
+mod backlog;
 mod capacity;
 mod client;
 mod clients;
@@ -322,13 +323,17 @@ where
                 })?;
             json_cli::run_agent(&runtime, &rest)
         }
-        "topic" => {
+        "task" | "topic" => {
             let (runtime, rest) =
                 extract_runtime_dir(runtime_override, rest).map_err(|m| CliError::Usage {
                     json: true,
                     message: m,
                 })?;
-            topic::run(&runtime, &rest)
+            if cmd == "task" {
+                backlog::run(&runtime, &rest)
+            } else {
+                topic::run(&runtime, &rest)
+            }
         }
         "catalog" => roles_cli::run_catalog(&rest, false),
         "client" => {

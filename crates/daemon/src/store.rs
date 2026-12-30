@@ -34,6 +34,7 @@ pub(crate) mod assignments;
 pub(crate) mod attachments;
 pub(crate) mod attempts;
 pub(crate) mod autonomy;
+pub(crate) mod backlog;
 pub(crate) mod capacity;
 mod effects;
 pub(crate) mod evidence;
@@ -229,6 +230,7 @@ impl Store {
         conn.execute_batch(partitions::SCHEMA).map_err(db_err)?;
         partitions::migrate(conn)?;
         conn.execute_batch(event_runs::SCHEMA).map_err(db_err)?;
+        conn.execute_batch(backlog::SCHEMA).map_err(db_err)?;
         conn.execute_batch(pulls::SCHEMA).map_err(db_err)?;
         conn.execute_batch(plugins::SCHEMA).map_err(db_err)?;
         conn.execute_batch(pr_feedback::SCHEMA).map_err(db_err)?;
