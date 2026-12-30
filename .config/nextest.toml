@@ -1,0 +1,4 @@
+[profile.default]
+# The daemon queues a launch when its host measurements are older than 100 ms. More tests at once
+# than this saturate a large workstation and make full_e2e fail. GitHub runners have 4 vCPU.
+test-threads = 4

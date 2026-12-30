@@ -6,6 +6,8 @@ exclude = ["tests/fixtures/external-sdk"]
 [workspace.package]
 version = "0.0.0"
 edition = "2024"
+# Minimum supported Rust: the pinned toolchain in rust-toolchain.toml (docs/development/support.md).
+rust-version = "1.96"
 license = "LicenseRef-Pending"
 publish = false
 

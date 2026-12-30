@@ -254,6 +254,6 @@ fn each_read_only_watch_connection_uses_the_writer_timeout() {
     for _ in 0..2 {
         let reader = store.watch_reader(scope()).unwrap();
         assert_eq!(timeout(&reader.db), 2500);
-        assert!(reader.db.is_readonly(rusqlite::DatabaseName::Main).unwrap());
+        assert!(reader.db.is_readonly(rusqlite::MAIN_DB).unwrap());
     }
 }

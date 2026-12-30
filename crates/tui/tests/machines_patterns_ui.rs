@@ -400,24 +400,22 @@ fn renders_wireguard_machines_and_patterns_modals_at_80x24_and_140x40() {
             "WAITING TO JOIN",
             "ABCD-1234",
             "3e09b428403e",
-            "a approve first",
+            "a review first",
         ] {
             assert!(out_w.contains(line), "{line} missing:\n{out_w}");
         }
-        assert!(!out_w.contains("y = yes"), "asked before `a`:\n{out_w}");
-        state.pending_confirm = Some("ABCD-1234".into());
+        assert!(!out_w.contains("y approve"), "asked before `a`:\n{out_w}");
+        network::key(&mut state, KeyCode::Char('a').into());
         let (_, out_c) = render_metrics(&state, w, h);
         assert!(
-            out_c.contains("Approve ABCD-1234? y = yes, n = no"),
+            out_c.contains("Approve ABCD-1234 for the ID above?"),
             "{out_c}"
         );
-        // A confirmation for a request that is no longer first is not shown as a question.
-        state.pending_confirm = Some("OLD-0000".into());
-        let (_, out_o) = render_metrics(&state, w, h);
-        assert!(!out_o.contains("y = yes"), "{out_o}");
-        assert!(out_o.lines().all(|l| l.chars().count() <= w as usize));
+        assert!(out_c.contains("y approve") && out_c.contains("n cancel"));
+        network::key(&mut state, KeyCode::Esc.into());
+        assert!(state.pending_confirm.is_none());
         state.pending.clear();
-        state.pending_confirm = None;
+        state.network.tab = Tab::Hosts;
 
         state.overlay = OverlayMode::Patterns;
         let (mp, out_p) = render_metrics(&state, w, h);
@@ -648,7 +646,7 @@ fn long_lists_keep_join_codes_visible_and_actions_on_the_selected_machine() {
         "Peers 50",
         "WAITING TO JOIN",
         "ABC-0000",
-        "a approve first",
+        "a review first",
         "NETWORK (poimen mesh)",
         "direct",
         "60/60",
@@ -681,15 +679,103 @@ fn long_lists_keep_join_codes_visible_and_actions_on_the_selected_machine() {
     state.overlay_selected = 49;
     network::key(&mut state, KeyCode::Enter.into());
     let (_, screen) = render_metrics(&state, 80, 24);
-    assert!(screen.contains("Approve ABC-0049?"), "{screen}");
+    assert!(
+        screen.contains("Approve ABC-0049 for the ID above?"),
+        "{screen}"
+    );
     state.pending.swap(48, 49);
     assert!(!matches!(
         network::key(&mut state, KeyCode::Char('y').into()),
         Effect::Answer(_, _)
     ));
     network::key(&mut state, KeyCode::Char('a').into());
+    let expected = state.pending[49].selector();
     assert!(
-        matches!(network::key(&mut state,KeyCode::Char('y').into()),Effect::Answer(code,true) if code=="ABC-0048")
+        matches!(network::key(&mut state,KeyCode::Char('y').into()),Effect::Answer(who,true) if who == expected)
+    );
+}
+
+#[test]
+fn pairing_review_follows_the_full_id_and_code_or_cancels() {
+    use KeyCode::*;
+    use poimen_protocol::PendingJoinInfo;
+    let mut state = hosts();
+    state.network.tab = network::Tab::Requests;
+    let key = |s: &mut ViewState, code: KeyCode| network::key(s, code.into());
+    let first = PendingJoinInfo {
+        member: format!("{}1", "a".repeat(63)),
+        code: "123-456".into(),
+        age_secs: 12,
+    };
+    // Both the short ID and the entire comparison code collide.
+    let second = PendingJoinInfo {
+        member: format!("{}2", "a".repeat(63)),
+        ..first.clone()
+    };
+    network::replace_pending(&mut state, vec![first.clone(), second.clone()]);
+    state.overlay_selected = 1;
+    for cancel in [Char('n'), Esc] {
+        key(&mut state, Enter);
+        let (layout, screen) = render_metrics(&state, 80, 24);
+        for text in [
+            second.member.as_str(),
+            "123-456",
+            "independent channel",
+            "Membership",
+            "No new grants",
+            "Existing grants",
+            "grants ID",
+            "grant (reads)",
+            "terminals",
+            "ssh (SSH)",
+            "quota (execution)",
+            "revoke ID",
+            "remove ID",
+            "y approve",
+            "n cancel",
+        ] {
+            assert!(screen.contains(text), "missing {text}\n{screen}");
+        }
+        assert!(
+            layout
+                .regions
+                .iter()
+                .any(|region| region.action == HitAction::NetworkKey(Char('y')))
+        );
+        assert!(matches!(key(&mut state, cancel), Effect::Handled));
+        assert!(!matches!(key(&mut state, Char('y')), Effect::Answer(..)));
+    }
+    key(&mut state, Char('a'));
+    let mut older = second.clone();
+    older.age_secs += 1;
+    network::replace_pending(&mut state, vec![older.clone()]);
+    assert_eq!(state.overlay_selected, 0);
+    network::replace_pending(&mut state, vec![first.clone(), older]);
+    assert_eq!(state.overlay_selected, 1);
+    assert!(
+        matches!(key(&mut state, Char('y')), Effect::Answer(who, true) if who == second.selector())
+    );
+
+    // A disappeared request cannot transfer consent to another ID with the same code,
+    // or to the same machine asking under another invitation.
+    for replacement in [
+        vec![first],
+        vec![PendingJoinInfo {
+            code: "654-321".into(),
+            ..second.clone()
+        }],
+        vec![],
+    ] {
+        network::replace_pending(&mut state, vec![second.clone()]);
+        key(&mut state, Enter);
+        network::replace_pending(&mut state, replacement);
+        assert!(state.pending_confirm.is_none());
+        assert!(!render_metrics(&state, 80, 24).1.contains("y approve"));
+        network::replace_pending(&mut state, vec![second.clone()]);
+        assert!(!matches!(key(&mut state, Char('y')), Effect::Answer(..)));
+    }
+    assert!(
+        matches!(key(&mut state, Char('d')), Effect::Answer(who, false) if who == second.selector())
     );
 }
 
@@ -779,5 +865,85 @@ fn ssh_is_visible_and_reviews_direct_and_network_logins_before_connecting() {
             screen.contains(&"a".repeat(64)) && screen.contains("SSH over Poimen"),
             "{screen}"
         );
+    }
+}
+
+#[test]
+fn clients_are_listed_in_80_columns_and_revoked_after_confirmation() {
+    use KeyCode::*;
+    use poimen_protocol::clients::{Grant, Right, State};
+    let mut state = hosts();
+    let endpoint = format!("{}{}", "c".repeat(12), "d".repeat(52));
+    let grant = Grant {
+        host: "h".repeat(64),
+        id: poimen_protocol::v2::Uuid::now_v7(),
+        endpoint: endpoint.clone(),
+        workspace: "w1".into(),
+        rights: vec![Right::Observe, Right::TerminalRead],
+        state: State::Active,
+        version: 2,
+        expires_ms: u64::MAX,
+    };
+    state.network.clients = vec![grant.clone()];
+    state.network.tab = network::Tab::Clients;
+    state.overlay_selected = 0;
+    let (_, screen) = render_metrics(&state, 80, 24);
+    for text in [
+        "[Clients 1]",
+        "CLIENT",
+        "cccccccccccc",
+        "w1",
+        "active",
+        "observe,terminal_read",
+        "x revoke",
+    ] {
+        assert!(screen.contains(text), "missing {text}\n{screen}");
+    }
+    assert!(
+        !screen.contains(&endpoint),
+        "the list shows a short ID\n{screen}"
+    );
+    let key = |s: &mut ViewState, code: KeyCode| network::key(s, code.into());
+    // Nothing is revoked without a second, explicit answer.
+    for cancel in [Char('n'), Esc] {
+        assert!(matches!(key(&mut state, Char('x')), Effect::Handled));
+        let (_, screen) = render_metrics(&state, 80, 24);
+        for text in [
+            "Take this client's access back",
+            endpoint.as_str(),
+            "y revoke",
+            "n cancel",
+        ] {
+            assert!(screen.contains(text), "missing {text}\n{screen}");
+        }
+        assert!(matches!(key(&mut state, cancel), Effect::Handled));
+        assert!(!matches!(key(&mut state, Char('y')), Effect::Revoke(..)));
+    }
+    key(&mut state, Char('x'));
+    assert!(matches!(
+        key(&mut state, Char('y')),
+        Effect::Revoke(ws, id) if ws == "w1" && id == grant.id
+    ));
+    // An empty list says how to invite one.
+    key(&mut state, Char('n'));
+    state.network.clients.clear();
+    let (_, screen) = render_metrics(&state, 80, 24);
+    assert!(screen.contains("poimen client invite"), "{screen}");
+}
+
+#[test]
+fn every_network_tab_fits_in_80_columns() {
+    let state = hosts();
+    let (_, screen) = render_metrics(&state, 80, 24);
+    for tab in [
+        "[Hosts]",
+        "[Network]",
+        "[Peers",
+        "[Clients",
+        "[Requests",
+        "[Settings]",
+        "[SSH]",
+    ] {
+        assert!(screen.contains(tab), "missing {tab}\n{screen}");
     }
 }
