@@ -7,6 +7,7 @@ mod checks;
 mod mcp;
 use crate::store::coordination::Scope;
 use poimen_protocol::coordination::{COORDINATION, EVIDENCE};
+mod antigravity_quota;
 mod claude_quota;
 mod clients;
 pub use claude_quota::{

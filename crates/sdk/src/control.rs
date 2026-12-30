@@ -3,6 +3,7 @@
 use crate::{PoimenClient, SdkError};
 use poimen_local::deadline::monotonic_ms;
 pub use poimen_protocol::v2::context;
+pub use poimen_protocol::v2::history;
 pub use poimen_protocol::v2::quota;
 pub use poimen_protocol::v2::threads::RequestDecision;
 pub use poimen_protocol::v2::{Dependency, Node, Operation, Plan, Reply, Resource, Selector, Uuid};
@@ -137,6 +138,49 @@ impl ControlClient {
             return Err(ControlError::InvalidReply);
         };
         Ok(accounts)
+    }
+
+    /// Query historical account quota samples and local Poimen activity (#476).
+    #[allow(clippy::too_many_arguments)]
+    pub fn account_usage_history_until(
+        &mut self,
+        provider: Option<String>,
+        account: Option<String>,
+        range: history::HistoryRange,
+        group_by: history::HistoryGranularity,
+        tz_offset_mins: i32,
+        as_of_ms: Option<i64>,
+        deadline: Instant,
+    ) -> Result<history::AccountUsageHistoryReport, ControlError> {
+        let Reply::AccountUsageHistory { history } = self.call_until(
+            Operation::AccountUsageHistory {
+                provider,
+                account,
+                range,
+                group_by,
+                tz_offset_mins,
+                as_of_ms,
+            },
+            deadline,
+        )?
+        else {
+            return Err(ControlError::InvalidReply);
+        };
+        Ok(*history)
+    }
+
+    /// Delete locally persisted quota samples for one account (or all when `None`) (#476).
+    pub fn clear_quota_history_until(
+        &mut self,
+        account: Option<String>,
+        deadline: Instant,
+    ) -> Result<u64, ControlError> {
+        let Reply::AccountQuotaHistoryCleared { deleted } =
+            self.call_until(Operation::AccountQuotaHistoryClear { account }, deadline)?
+        else {
+            return Err(ControlError::InvalidReply);
+        };
+        Ok(deleted)
     }
 
     /// Keep a single absolute deadline across handshake, pages and retries.
@@ -532,6 +576,10 @@ fn matches_request(op: &Operation, reply: &Reply) -> bool {
             worktree == id
         }
         (Operation::AccountQuota { .. }, Reply::AccountQuota { .. }) => true,
+        (Operation::AccountUsageHistory { .. }, Reply::AccountUsageHistory { .. }) => true,
+        (Operation::AccountQuotaHistoryClear { .. }, Reply::AccountQuotaHistoryCleared { .. }) => {
+            true
+        }
         _ => false,
     }
 }
