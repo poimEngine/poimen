@@ -109,6 +109,10 @@ enum Order {
         thread: Uuid,
         text: Option<String>,
     },
+    /// Refresh usage for the open conversation on demand (#481).
+    Usage {
+        thread: Uuid,
+    },
     /// Without `submit` it only shows what the other provider would get (P67).
     Handoff {
         thread: Uuid,
@@ -200,6 +204,7 @@ impl Order {
             },
             Self::Close { thread } => Operation::ThreadClose { thread },
             Self::Continue { thread, text } => Operation::ThreadContinue { thread, text },
+            Self::Usage { thread } => Operation::ThreadUsage { thread },
             Self::Handoff {
                 thread,
                 vendor,
@@ -226,6 +231,7 @@ enum Update {
         usage: Option<Box<ThreadUsage>>,
     },
     Access(Box<ThreadAccess>),
+    Usage(Box<ThreadUsage>),
     Checkpoints(Box<ThreadCheckpoints>),
     Diff(Box<TurnDiff>),
     /// What a restore would change, or what it changed if it has a backup.
@@ -546,6 +552,11 @@ impl Chat {
                     talk.access = Some(*access);
                 }
             }
+            Update::Usage(usage) => {
+                if let Some(talk) = self.talk.as_mut().filter(|t| t.thread == usage.thread) {
+                    talk.usage = Some((*usage, std::time::Instant::now()));
+                }
+            }
             Update::Checkpoints(points) => {
                 if let Some(talk) = self.talk.as_mut().filter(|t| t.thread == points.thread) {
                     talk.checkpoints = Some(*points);
@@ -748,6 +759,7 @@ impl Chat {
                     self.note = format!("{} answers from now on", text::line(&vendor));
                 }
             },
+            (Order::Usage { .. }, _) => {}
             (Order::Access { .. }, Ok(())) => {}
             (Order::Access { thread, .. }, Err(why)) => {
                 if let Some(talk) = self.talk.as_mut().filter(|t| t.thread == thread) {
@@ -947,7 +959,11 @@ impl Chat {
                 }
             }
             KeyCode::Char('Q') => self.note = "Nothing waits in the queue".into(),
-            KeyCode::Char('U') => talk.mode = Mode::Usage { top: 0 },
+            KeyCode::Char('U') => {
+                talk.mode = Mode::Usage { top: 0 };
+                let thread = talk.thread;
+                self.order(Order::Usage { thread });
+            }
             KeyCode::Char('d') => match talk.focused() {
                 Some(turn) => {
                     talk.mode = Mode::Turn { turn, top: 0 };

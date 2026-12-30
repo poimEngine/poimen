@@ -1524,6 +1524,8 @@ pub fn run_tui(runtime_dir: &Path, poimen_exe: &Path, ascii_only: bool) -> Resul
     let mut patterns_studio: Option<crate::patterns_studio::PatternsStudio> = None;
     let mut roles_skills_studio: Option<crate::roles_skills_studio::RolesSkillsStudio> = None;
     let mut ops_studio: Option<crate::ops_studio::OpsStudio> = None;
+    let mut accounts_studio: Option<crate::accounts_studio::AccountsStudio> = None;
+    let (accounts_tx, accounts_rx) = mpsc::channel::<AccountsUpdate>();
     // It stays when it is closed, with the messages that were not sent.
     let mut chat: Option<crate::chat::Chat> = None;
     let mut want_chat: Option<Option<String>> = None;
@@ -1919,11 +1921,27 @@ pub fn run_tui(runtime_dir: &Path, poimen_exe: &Path, ascii_only: bool) -> Resul
                 }
             }
         }
+        if let Some(studio) = accounts_studio.as_mut() {
+            for upd in accounts_rx.try_iter() {
+                needs_draw = true;
+                match upd {
+                    AccountsUpdate::Quota(Ok(reports)) => studio.apply_quota_reports(reports),
+                    AccountsUpdate::Quota(Err(e)) => studio.apply_quota_error(e),
+                    AccountsUpdate::History(period, Ok(history)) => {
+                        studio.apply_history_report(period, history)
+                    }
+                    AccountsUpdate::History(_, Err(e)) => studio.apply_history_error(e),
+                }
+            }
+        } else {
+            for _ in accounts_rx.try_iter() {}
+        }
         guard.set_paste(
             actions.is_some()
                 || closing.is_some()
                 || router.editing_label()
                 || state.overlay == OverlayMode::Machines
+                || accounts_studio.is_some()
                 || chat.as_ref().is_some_and(|c| c.is_open()),
         );
         if let Some(job) = &network_job {
@@ -1980,41 +1998,37 @@ pub fn run_tui(runtime_dir: &Path, poimen_exe: &Path, ascii_only: bool) -> Resul
             let mut layout_metrics = LayoutMetrics::default();
             guard
                 .terminal
-                .draw(|f| match chat.as_mut().filter(|c| c.is_open()) {
-                    Some(chat) => {
-                        let ascii = state.effective_ascii();
+                .draw(|f| {
+                    let ascii = state.effective_ascii();
+                    if let Some(studio) = accounts_studio.as_mut() {
+                        studio.render(f, f.area(), ascii);
+                    } else if let Some(chat) = chat.as_mut().filter(|c| c.is_open()) {
                         crate::chat::draw(f, chat, ascii, crate::layout::accent(&state));
-                    }
-                    None => {
-                        if let Some(rs_studio) = roles_skills_studio.as_ref() {
-                            let ascii = state.effective_ascii();
-                            rs_studio.render(f, f.area(), ascii);
-                        } else if let Some(ops) = ops_studio.as_ref() {
-                            let ascii = state.effective_ascii();
-                            ops.render(f, f.area(), ascii);
-                        } else if let Some(studio) = patterns_studio.as_mut() {
-                            let ascii = state.effective_ascii();
-                            studio.render(f, f.area(), ascii);
-                        } else {
-                            layout_metrics = render_with_layout(f, &state);
-                            if let Some(menu) = &actions {
-                                menu.render(f, &state, &mut layout_metrics);
-                            } else if let Some(prompt) = &closing {
-                                if daemon.close_empty {
-                                    prompt.render(f, &state, &mut layout_metrics);
-                                } else {
-                                    dialog::unavailable(f, &state, &mut layout_metrics);
-                                }
-                            } else if let Some(target) = router.rename_target() {
-                                dialog::rename(
-                                    f,
-                                    &state,
-                                    &mut layout_metrics,
-                                    target,
-                                    &router.command_input,
-                                    rename_error.as_deref(),
-                                );
+                    } else if let Some(rs_studio) = roles_skills_studio.as_ref() {
+                        rs_studio.render(f, f.area(), ascii);
+                    } else if let Some(ops) = ops_studio.as_ref() {
+                        ops.render(f, f.area(), ascii);
+                    } else if let Some(studio) = patterns_studio.as_mut() {
+                        studio.render(f, f.area(), ascii);
+                    } else {
+                        layout_metrics = render_with_layout(f, &state);
+                        if let Some(menu) = &actions {
+                            menu.render(f, &state, &mut layout_metrics);
+                        } else if let Some(prompt) = &closing {
+                            if daemon.close_empty {
+                                prompt.render(f, &state, &mut layout_metrics);
+                            } else {
+                                dialog::unavailable(f, &state, &mut layout_metrics);
                             }
+                        } else if let Some(target) = router.rename_target() {
+                            dialog::rename(
+                                f,
+                                &state,
+                                &mut layout_metrics,
+                                target,
+                                &router.command_input,
+                                rename_error.as_deref(),
+                            );
                         }
                     }
                 })
@@ -2058,6 +2072,53 @@ pub fn run_tui(runtime_dir: &Path, poimen_exe: &Path, ascii_only: bool) -> Resul
                         }
                     }
                     needs_draw = true;
+                }
+                continue;
+            }
+            if let Some(studio) = accounts_studio.as_mut()
+                && !matches!(event, Event::Resize(..))
+            {
+                needs_draw = true;
+                match studio.handle_event(&event, state.tui.mouse) {
+                    crate::accounts_studio::AccountsEffect::Stay => {}
+                    crate::accounts_studio::AccountsEffect::Close => {
+                        accounts_studio = None;
+                        if chat.as_ref().is_none_or(|c| !c.is_open()) {
+                            state.overlay = OverlayMode::None;
+                            router.focus = FocusMode::Pty;
+                        }
+                    }
+                    crate::accounts_studio::AccountsEffect::RefreshQuota { account, refresh } => {
+                        spawn_accounts_quota_fetch(
+                            poimen_daemon::socket_path(&runtime_dir),
+                            account,
+                            refresh,
+                            accounts_tx.clone(),
+                        );
+                    }
+                    crate::accounts_studio::AccountsEffect::LoadHistory {
+                        account,
+                        range,
+                        granularity,
+                    } => {
+                        spawn_accounts_history_fetch(
+                            poimen_daemon::socket_path(&runtime_dir),
+                            account,
+                            studio.period,
+                            range,
+                            granularity,
+                            accounts_tx.clone(),
+                        );
+                    }
+                    crate::accounts_studio::AccountsEffect::AccountsChanged { message } => {
+                        state.status_message = Some(message);
+                        spawn_accounts_quota_fetch(
+                            poimen_daemon::socket_path(&runtime_dir),
+                            None,
+                            false,
+                            accounts_tx.clone(),
+                        );
+                    }
                 }
                 continue;
             }
@@ -3593,6 +3654,7 @@ pub fn run_tui(runtime_dir: &Path, poimen_exe: &Path, ascii_only: bool) -> Resul
                         }
                         Ok(PaletteCommand::OpenPatternsOverlay) => Action::OpenPatternsOverlay,
                         Ok(PaletteCommand::OpenBacklogOverlay) => Action::OpenBacklogOverlay,
+                        Ok(PaletteCommand::OpenAccountsOverlay) => Action::OpenAccountsOverlay,
                         Ok(PaletteCommand::OpenRunsOverlay) => Action::OpenRunsOverlay,
                         Ok(PaletteCommand::OpenEventsOverlay) => Action::OpenEventsOverlay,
                         Ok(PaletteCommand::RunPattern { name, task }) => {
@@ -4422,6 +4484,27 @@ pub fn run_tui(runtime_dir: &Path, poimen_exe: &Path, ascii_only: bool) -> Resul
                         state.overlay = OverlayMode::Plugins;
                     }
                     Action::OpenChat => want_chat = Some(None),
+                    Action::OpenAccountsOverlay => {
+                        if accounts_studio.is_some() {
+                            accounts_studio = None;
+                        } else {
+                            let root = cfg_root.clone().unwrap_or_else(|| PathBuf::from("."));
+                            let ws = state.active_workspace.map(|w| w.to_string());
+                            let studio = crate::accounts_studio::AccountsStudio::open(
+                                &root,
+                                ws,
+                                std::collections::BTreeSet::new(),
+                            );
+                            accounts_studio = Some(studio);
+                            spawn_accounts_quota_fetch(
+                                poimen_daemon::socket_path(&runtime_dir),
+                                None,
+                                false,
+                                accounts_tx.clone(),
+                            );
+                        }
+                        needs_draw = true;
+                    }
                     ops_action @ (Action::OpenBacklogOverlay
                     | Action::OpenRunsOverlay
                     | Action::OpenEventsOverlay) => {
@@ -5676,6 +5759,56 @@ fn refresh_ops_studio(ops: &mut crate::ops_studio::OpsStudio, daemon: &mut Daemo
             }
         }
     }
+}
+
+enum AccountsUpdate {
+    Quota(Result<Vec<poimen_protocol::v2::quota::AccountQuotaReport>, String>),
+    History(
+        crate::accounts_studio::HistoryPeriodTab,
+        Result<poimen_protocol::v2::history::AccountUsageHistoryReport, String>,
+    ),
+}
+
+fn spawn_accounts_quota_fetch(
+    socket: PathBuf,
+    account: Option<String>,
+    refresh: bool,
+    tx: mpsc::Sender<AccountsUpdate>,
+) {
+    std::thread::spawn(move || {
+        let deadline = Instant::now() + Duration::from_secs(12);
+        let res = poimen_sdk::ControlClient::connect_until(&socket, deadline)
+            .and_then(|mut c| c.account_quota_until(None, account, refresh, deadline))
+            .map_err(|e| e.to_string());
+        let _ = tx.send(AccountsUpdate::Quota(res));
+    });
+}
+
+fn spawn_accounts_history_fetch(
+    socket: PathBuf,
+    account: String,
+    period: crate::accounts_studio::HistoryPeriodTab,
+    range: poimen_protocol::v2::history::HistoryRange,
+    granularity: poimen_protocol::v2::history::HistoryGranularity,
+    tx: mpsc::Sender<AccountsUpdate>,
+) {
+    std::thread::spawn(move || {
+        let deadline = Instant::now() + Duration::from_secs(12);
+        let res = poimen_sdk::ControlClient::connect_until(&socket, deadline)
+            .and_then(|mut c| {
+                c.account_usage_history_until(
+                    None,
+                    Some(account),
+                    range,
+                    granularity,
+                    0,
+                    None,
+                    deadline,
+                )
+            })
+            .map_err(|e| e.to_string());
+        let _ = tx.send(AccountsUpdate::History(period, res));
+    });
 }
 
 #[allow(clippy::too_many_arguments)]
