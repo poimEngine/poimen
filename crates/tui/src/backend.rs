@@ -1522,6 +1522,7 @@ pub fn run_tui(runtime_dir: &Path, poimen_exe: &Path, ascii_only: bool) -> Resul
 
     let mut work: Option<crate::work::Console> = None;
     let mut patterns_studio: Option<crate::patterns_studio::PatternsStudio> = None;
+    let mut roles_skills_studio: Option<crate::roles_skills_studio::RolesSkillsStudio> = None;
     // It stays when it is closed, with the messages that were not sent.
     let mut chat: Option<crate::chat::Chat> = None;
     let mut want_chat: Option<Option<String>> = None;
@@ -1984,7 +1985,10 @@ pub fn run_tui(runtime_dir: &Path, poimen_exe: &Path, ascii_only: bool) -> Resul
                         crate::chat::draw(f, chat, ascii, crate::layout::accent(&state));
                     }
                     None => {
-                        if let Some(studio) = patterns_studio.as_mut() {
+                        if let Some(rs_studio) = roles_skills_studio.as_ref() {
+                            let ascii = state.effective_ascii();
+                            rs_studio.render(f, f.area(), ascii);
+                        } else if let Some(studio) = patterns_studio.as_mut() {
                             let ascii = state.effective_ascii();
                             studio.render(f, f.area(), ascii);
                         } else {
@@ -2228,6 +2232,111 @@ pub fn run_tui(runtime_dir: &Path, poimen_exe: &Path, ascii_only: bool) -> Resul
                 Event::Key(key) => {
                     if key.kind == KeyEventKind::Release {
                         None
+                    } else if let Some(rs_studio) = roles_skills_studio.as_mut() {
+                        needs_draw = true;
+                        match rs_studio.handle_key(key) {
+                            crate::roles_skills_studio::RolesSkillsEffect::Stay => {}
+                            crate::roles_skills_studio::RolesSkillsEffect::Close => {
+                                roles_skills_studio = None;
+                                if patterns_studio.is_none() {
+                                    state.overlay = OverlayMode::None;
+                                    router.focus = FocusMode::Pty;
+                                }
+                            }
+                            crate::roles_skills_studio::RolesSkillsEffect::OpenEditor {
+                                initial,
+                                suffix,
+                            } => match guard.edit_in_external_editor(&initial, suffix) {
+                                Ok(edited) => {
+                                    let next_eff = rs_studio.apply_editor_result(edited);
+                                    if matches!(
+                                        next_eff,
+                                        crate::roles_skills_studio::RolesSkillsEffect::ConfigChanged
+                                    ) && let Some(root) = cfg_root.as_deref()
+                                    {
+                                        project_cfg = detect_project_config();
+                                        reload_config_quiet(
+                                            &mut state,
+                                            &mut current_cfg,
+                                            &mut router,
+                                            &mut guard,
+                                            root,
+                                            project_cfg.as_deref(),
+                                            euid,
+                                        );
+                                    }
+                                }
+                                Err(e) => rs_studio.notice = e,
+                            },
+                            crate::roles_skills_studio::RolesSkillsEffect::ConfigChanged => {
+                                if let Some(root) = cfg_root.as_deref() {
+                                    project_cfg = detect_project_config();
+                                    reload_config_quiet(
+                                        &mut state,
+                                        &mut current_cfg,
+                                        &mut router,
+                                        &mut guard,
+                                        root,
+                                        project_cfg.as_deref(),
+                                        euid,
+                                    );
+                                }
+                            }
+                            crate::roles_skills_studio::RolesSkillsEffect::RoleCreatedReturn {
+                                role_name,
+                            } => {
+                                roles_skills_studio = None;
+                                if let Some(root) = cfg_root.as_deref() {
+                                    project_cfg = detect_project_config();
+                                    reload_config_quiet(
+                                        &mut state,
+                                        &mut current_cfg,
+                                        &mut router,
+                                        &mut guard,
+                                        root,
+                                        project_cfg.as_deref(),
+                                        euid,
+                                    );
+                                }
+                                let fresh_cfg = current_cfg
+                                    .as_ref()
+                                    .map(|c| c.get().config.clone())
+                                    .unwrap_or_default();
+                                if let Some(p_studio) = patterns_studio.as_mut() {
+                                    p_studio.apply_created_role(role_name.clone(), &fresh_cfg);
+                                    p_studio.notice =
+                                        format!("Selected newly created role '{role_name}'");
+                                } else {
+                                    state.overlay = OverlayMode::None;
+                                    router.focus = FocusMode::Pty;
+                                }
+                            }
+                            crate::roles_skills_studio::RolesSkillsEffect::SpawnAgent {
+                                role,
+                                skill_overrides,
+                                task,
+                            } => {
+                                let fresh_cfg = current_cfg
+                                    .as_ref()
+                                    .map(|c| c.get().config.clone())
+                                    .unwrap_or_default();
+                                roles_skills_studio = None;
+                                state.overlay = OverlayMode::None;
+                                spawn_role_in_tui(
+                                    &mut daemon,
+                                    &runtime_dir,
+                                    &mut state,
+                                    &mut tab_layouts,
+                                    &mut router,
+                                    &fresh_cfg,
+                                    cfg_root.as_deref(),
+                                    &role,
+                                    skill_overrides,
+                                    (!task.is_empty()).then_some(task.as_str()),
+                                );
+                            }
+                        }
+                        None
                     } else if let Some(studio) = patterns_studio.as_mut() {
                         needs_draw = true;
                         match studio.handle_key(key) {
@@ -2333,8 +2442,35 @@ pub fn run_tui(runtime_dir: &Path, poimen_exe: &Path, ascii_only: bool) -> Resul
                                 );
                             }
                             crate::patterns_studio::StudioEffect::RequestNewRole => {
-                                studio.notice =
-                                    "Press R (Roles) or :role new to create a new role".into();
+                                let root = cfg_root.clone().unwrap_or_else(|| PathBuf::from("."));
+                                let cwd =
+                                    std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+                                let active_cfg = current_cfg
+                                    .as_ref()
+                                    .map(|c| c.get().config.clone())
+                                    .unwrap_or_default();
+                                let live: Vec<_> = state
+                                    .sessions
+                                    .iter()
+                                    .filter_map(|s| {
+                                        Some(crate::roles_skills_studio::LiveAgentRef {
+                                            name: s
+                                                .agent_name
+                                                .clone()
+                                                .unwrap_or_else(|| s.id.to_string()),
+                                            role: s.agent_role.clone()?,
+                                        })
+                                    })
+                                    .collect();
+                                match crate::roles_skills_studio::RolesSkillsStudio::open_new_role_modal(
+                                    &root,
+                                    &cwd,
+                                    &active_cfg,
+                                    live,
+                                ) {
+                                    Ok(modal) => roles_skills_studio = Some(modal),
+                                    Err(e) => studio.notice = e,
+                                }
                             }
                         }
                         None
@@ -4000,22 +4136,100 @@ pub fn run_tui(runtime_dir: &Path, poimen_exe: &Path, ascii_only: bool) -> Resul
                         }
                     }
                     Action::OpenRolesOverlay => {
-                        refresh_roles_and_skills_rows(&mut state, &active_cfg, cfg_root.as_deref());
-                        state.overlay = if state.overlay == OverlayMode::Roles {
-                            OverlayMode::None
+                        if roles_skills_studio
+                            .as_ref()
+                            .is_some_and(|s| s.tab == crate::roles_skills_studio::StudioTab::Roles)
+                        {
+                            roles_skills_studio = None;
+                            state.overlay = OverlayMode::None;
                         } else {
-                            state.overlay_selected = 0;
-                            OverlayMode::Roles
-                        };
+                            let root = cfg_root.clone().unwrap_or_else(|| PathBuf::from("."));
+                            let cwd =
+                                std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+                            let live: Vec<_> = state
+                                .sessions
+                                .iter()
+                                .filter_map(|s| {
+                                    Some(crate::roles_skills_studio::LiveAgentRef {
+                                        name: s
+                                            .agent_name
+                                            .clone()
+                                            .unwrap_or_else(|| s.id.to_string()),
+                                        role: s.agent_role.clone()?,
+                                    })
+                                })
+                                .collect();
+                            match crate::roles_skills_studio::RolesSkillsStudio::open(
+                                crate::roles_skills_studio::StudioTab::Roles,
+                                &root,
+                                &cwd,
+                                &active_cfg,
+                                live,
+                            ) {
+                                Ok(studio) => {
+                                    roles_skills_studio = Some(studio);
+                                    state.overlay = OverlayMode::Roles;
+                                }
+                                Err(e) => {
+                                    refresh_roles_and_skills_rows(
+                                        &mut state,
+                                        &active_cfg,
+                                        cfg_root.as_deref(),
+                                    );
+                                    state.overlay_selected = 0;
+                                    state.overlay = OverlayMode::Roles;
+                                    state.status_message = Some(e);
+                                }
+                            }
+                        }
                     }
                     Action::OpenSkillsOverlay => {
-                        refresh_roles_and_skills_rows(&mut state, &active_cfg, cfg_root.as_deref());
-                        state.overlay = if state.overlay == OverlayMode::Skills {
-                            OverlayMode::None
+                        if roles_skills_studio
+                            .as_ref()
+                            .is_some_and(|s| s.tab == crate::roles_skills_studio::StudioTab::Skills)
+                        {
+                            roles_skills_studio = None;
+                            state.overlay = OverlayMode::None;
                         } else {
-                            state.overlay_selected = 0;
-                            OverlayMode::Skills
-                        };
+                            let root = cfg_root.clone().unwrap_or_else(|| PathBuf::from("."));
+                            let cwd =
+                                std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+                            let live: Vec<_> = state
+                                .sessions
+                                .iter()
+                                .filter_map(|s| {
+                                    Some(crate::roles_skills_studio::LiveAgentRef {
+                                        name: s
+                                            .agent_name
+                                            .clone()
+                                            .unwrap_or_else(|| s.id.to_string()),
+                                        role: s.agent_role.clone()?,
+                                    })
+                                })
+                                .collect();
+                            match crate::roles_skills_studio::RolesSkillsStudio::open(
+                                crate::roles_skills_studio::StudioTab::Skills,
+                                &root,
+                                &cwd,
+                                &active_cfg,
+                                live,
+                            ) {
+                                Ok(studio) => {
+                                    roles_skills_studio = Some(studio);
+                                    state.overlay = OverlayMode::Skills;
+                                }
+                                Err(e) => {
+                                    refresh_roles_and_skills_rows(
+                                        &mut state,
+                                        &active_cfg,
+                                        cfg_root.as_deref(),
+                                    );
+                                    state.overlay_selected = 0;
+                                    state.overlay = OverlayMode::Skills;
+                                    state.status_message = Some(e);
+                                }
+                            }
+                        }
                     }
                     Action::OpenChangesOverlay => {
                         if state.overlay == OverlayMode::Changes {
