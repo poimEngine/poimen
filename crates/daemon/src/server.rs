@@ -2,6 +2,7 @@
 
 mod capacity;
 mod capacity_tasks;
+mod checks;
 #[path = "mcp/mod.rs"]
 mod mcp;
 use crate::store::coordination::Scope;

@@ -633,6 +633,47 @@
         "type": "object"
       },
       "name": "poimen_topic_groups"
+    },
+    {
+      "description": "Run a verification command under Poimen's validation limits; returns PASSED or FAILED strictly by exit code with trimmed real output.",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "command": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "cwd": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "max_output_bytes": {
+            "format": "uint32",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "timeout_ms": {
+            "format": "uint32",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "command"
+        ],
+        "type": "object"
+      },
+      "name": "poimen_run_checks"
     }
   ]
 }

@@ -347,6 +347,21 @@ fn execute(
             super::topics::handle_agent(shared, pane, attempt, &scope.policy.name, action)
                 .map_err(|(code, msg)| CoordErr::with_msg(code, msg))
         }
+        RunChecks {
+            command,
+            cwd,
+            timeout_ms,
+            max_output_bytes,
+        } => super::checks::handle_agent(
+            shared,
+            pane,
+            &scope,
+            command,
+            cwd,
+            timeout_ms,
+            max_output_bytes,
+        )
+        .map_err(|(code, msg)| CoordErr::with_msg(code, msg)),
     }
 }
 
