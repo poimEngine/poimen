@@ -29,7 +29,7 @@ fn parse_ws(raw: &str) -> Result<WorkspaceId, CliError> {
         .map_err(|_| usage(format!("invalid workspace {raw:?}")))
 }
 
-fn resolve_workspace(
+pub(crate) fn resolve_workspace(
     client: &mut DaemonClient,
     explicit: Option<WorkspaceId>,
 ) -> Result<WorkspaceId, CliError> {

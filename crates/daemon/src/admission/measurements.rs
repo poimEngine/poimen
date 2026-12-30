@@ -79,16 +79,47 @@ impl Batch {
         self.host.budget = self.host.budget.map(|b| b.saturating_sub(used));
     }
 
+    #[cfg(test)]
     pub(crate) fn decide(
         &self,
         req: &AdmissionRequest,
         governor: &dyn ResourceGovernor,
     ) -> (Option<&'static str>, AdmissionDecision) {
+        self.decide_with_exempt(req, governor, &std::collections::BTreeSet::new())
+    }
+
+    /// Evaluate memory floor across every live session, while excluding idle sessions
+    /// of terminal event pattern runs from `max_concurrent` slot counting (still charging
+    /// their committed memory against the host budget passed to the governor).
+    pub(crate) fn decide_with_exempt(
+        &self,
+        req: &AdmissionRequest,
+        governor: &dyn ResourceGovernor,
+        exempt_concurrency: &std::collections::BTreeSet<SessionId>,
+    ) -> (Option<&'static str>, AdmissionDecision) {
         if let Some(host) = self.host.snapshot() {
-            return (
-                req.capacity_error(&host, &self.sessions),
-                governor.admit(req, &host, &self.sessions),
-            );
+            let floor = req.capacity_error(&host, &self.sessions);
+            if exempt_concurrency.is_empty()
+                || !self
+                    .sessions
+                    .iter()
+                    .any(|s| exempt_concurrency.contains(&s.session))
+            {
+                return (floor, governor.admit(req, &host, &self.sessions));
+            }
+            let mut active = Vec::with_capacity(self.sessions.len());
+            let mut exempt_bytes = 0u64;
+            for s in &self.sessions {
+                if exempt_concurrency.contains(&s.session) {
+                    exempt_bytes = exempt_bytes
+                        .saturating_add(s.committed_bytes().unwrap_or(s.reservation_bytes));
+                } else {
+                    active.push(s.clone());
+                }
+            }
+            let mut adjusted = host;
+            adjusted.budget_bytes = adjusted.budget_bytes.saturating_sub(exempt_bytes);
+            return (floor, governor.admit(req, &adjusted, &active));
         }
         // Never start a second session from incomplete telemetry. This also
         // covers reservations whose children have not appeared yet.
@@ -551,6 +582,35 @@ mod tests {
         assert_eq!(
             batch.sessions[0].committed_bytes(),
             Some(req.estimated_bytes)
+        );
+    }
+
+    #[test]
+    fn exempt_terminal_event_sessions_do_not_count_toward_concurrency_but_keep_memory_budget() {
+        let req = estimate(ResourceRole::Active);
+        let governor = poimen_sdk::CommunityGovernor { max_concurrent: 1 };
+        let idle = sample().observation.unwrap().1;
+        let idle_id = idle.session;
+        let batch = Batch {
+            host: host::Reading {
+                total: Some(2048 << 20),
+                available: Some(1024 << 20),
+                budget: Some(1024 << 20),
+                incomplete: false,
+                limited: false,
+            },
+            sessions: vec![idle],
+            oldest: Instant::now(),
+            reused: 0,
+        };
+        assert!(matches!(
+            batch.decide(&req, &governor).1,
+            AdmissionDecision::Queue { .. }
+        ));
+        let exempt = std::collections::BTreeSet::from([idle_id]);
+        assert_eq!(
+            batch.decide_with_exempt(&req, &governor, &exempt),
+            (None, AdmissionDecision::Allow)
         );
     }
 }

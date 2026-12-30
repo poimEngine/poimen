@@ -633,6 +633,210 @@
         "type": "object"
       },
       "name": "poimen_topic_groups"
+    },
+    {
+      "description": "Run a verification command under Poimen's validation limits; returns PASSED or FAILED strictly by exit code with trimmed real output.",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "command": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "cwd": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "max_output_bytes": {
+            "format": "uint32",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "timeout_ms": {
+            "format": "uint32",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "command"
+        ],
+        "type": "object"
+      },
+      "name": "poimen_run_checks"
+    },
+    {
+      "description": "Explicitly declare that this agent is blocked; transitions its event pattern run to `stalled` with this reason.",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "details": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "reason": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "reason"
+        ],
+        "type": "object"
+      },
+      "name": "poimen_report_blocked"
+    },
+    {
+      "description": "Return this agent's active pattern task context: goal, topology, topics, consumer group, and persona.",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {},
+        "required": [],
+        "type": "object"
+      },
+      "name": "poimen_task_context"
+    },
+    {
+      "description": "Finish the event run after verifying the goal. Only the coordinator may report completion.",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "summary": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "summary"
+        ],
+        "type": "object"
+      },
+      "name": "poimen_report_done"
+    },
+    {
+      "description": "List workspace backlog tasks (read-only).",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "include_archived": {
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
+          "state": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [],
+        "type": "object"
+      },
+      "name": "poimen_task_list"
+    },
+    {
+      "description": "Show full details of one workspace backlog task including criteria, subtasks, and links (read-only).",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "task_id": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "task_id"
+        ],
+        "type": "object"
+      },
+      "name": "poimen_task_show"
+    },
+    {
+      "description": "Update a workspace backlog task (criteria checkboxes, subtasks, PR link, or status). Requires a non-read-only role with ceiling above `deny`.",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "add_subtasks": {
+            "items": {
+              "type": "string"
+            },
+            "type": [
+              "array",
+              "null"
+            ]
+          },
+          "check_criteria": {
+            "items": {
+              "format": "uint32",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "type": [
+              "array",
+              "null"
+            ]
+          },
+          "link_pr": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "reason": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "state": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "task_id": {
+            "type": "string"
+          },
+          "toggle_subtasks": {
+            "items": {
+              "format": "uint32",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "type": [
+              "array",
+              "null"
+            ]
+          },
+          "uncheck_criteria": {
+            "items": {
+              "format": "uint32",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "type": [
+              "array",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "task_id"
+        ],
+        "type": "object"
+      },
+      "name": "poimen_task_update"
     }
   ]
 }

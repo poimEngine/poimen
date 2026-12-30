@@ -870,3 +870,8 @@ pub fn validate_generated_proposal(
     }
     Ok(())
 }
+
+/// Show the exact TOML representation stored on disk for a Flow pattern.
+pub fn preview_toml(flow: &Flow) -> Result<String, String> {
+    toml::to_string_pretty(flow).map_err(|e| e.to_string())
+}

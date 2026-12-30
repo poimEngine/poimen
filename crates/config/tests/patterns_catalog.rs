@@ -9,26 +9,28 @@ use std::path::Path;
 
 const POIMEN_ORDERED_TEMPLATES: &[&str] = &["feature-flow", "bugfix-fast", "audit-hardening"];
 
-const POIMEN_TYPED_TEMPLATES: &[&str] = &[
+const POIMEN_DAG_TEMPLATES: &[&str] = &[
     "coordinator-workers",
     "hierarchy",
-    "blackboard",
+    "blackboard-dag",
     "proposal-selection",
     "iterative-review",
     "tests-first",
     "independent-tests",
-    "mutation-testing",
+    "mutation-testing-dag",
     "module-coverage",
     "memory-debugging",
 ];
 
-const SHEPHERD_EXTRA_TEMPLATES: &[&str] = &[
+const SHEPHERD_REAL_V2_PATTERNS: &[&str] = &[
     "orchestrator-worker",
     "hierarchical",
+    "blackboard",
     "market",
     "reflection-loop",
     "tdd",
     "agentcoder",
+    "mutation-testing",
     "planner-workers-reviewer",
     "self-debug",
 ];
@@ -56,13 +58,13 @@ fn all_thirteen_a20_and_shepherd_templates_are_valid_and_bounded() {
     assert_eq!(
         ordered.len() + typed.len(),
         POIMEN_ORDERED_TEMPLATES.len()
-            + POIMEN_TYPED_TEMPLATES.len()
-            + SHEPHERD_EXTRA_TEMPLATES.len()
+            + POIMEN_DAG_TEMPLATES.len()
+            + SHEPHERD_REAL_V2_PATTERNS.len()
     );
 
-    for name in POIMEN_TYPED_TEMPLATES
+    for name in POIMEN_DAG_TEMPLATES
         .iter()
-        .chain(SHEPHERD_EXTRA_TEMPLATES.iter())
+        .chain(SHEPHERD_REAL_V2_PATTERNS.iter())
     {
         let flow = typed
             .get(name)
@@ -97,6 +99,69 @@ fn all_thirteen_a20_and_shepherd_templates_are_valid_and_bounded() {
         // JSON round-trip preserves exact structure and bounds.
         let bytes = flow.to_json().expect("serialize template");
         assert_eq!(patterns::parse_json(&bytes).unwrap(), *flow);
+    }
+
+    // All 10 real Shepherd patterns must be Flow v2 with zero errors AND zero warnings,
+    // per-agent personas, full guides, start node, and bounded max_messages on every topic.
+    for name in SHEPHERD_REAL_V2_PATTERNS {
+        let flow = typed.get(name).unwrap();
+        assert_eq!(flow.version, 2, "real pattern {name} must be Flow v2");
+        assert!(flow.kind.is_some(), "real pattern {name} must declare kind");
+        assert!(
+            flow.summary
+                .as_deref()
+                .is_some_and(|s| !s.trim().is_empty()),
+            "real pattern {name} must declare summary"
+        );
+        assert!(
+            flow.when_to_use
+                .as_deref()
+                .is_some_and(|s| !s.trim().is_empty()),
+            "real pattern {name} must declare when_to_use"
+        );
+        assert!(
+            flow.example
+                .as_deref()
+                .is_some_and(|s| !s.trim().is_empty()),
+            "real pattern {name} must declare example"
+        );
+        assert!(
+            !flow.topics.is_empty(),
+            "real pattern {name} must declare topics"
+        );
+        for t in &flow.topics {
+            assert!(
+                t.max_messages.is_some_and(|m| m >= 1),
+                "real pattern {name} topic '{}' must bound max_messages",
+                t.name
+            );
+        }
+        assert!(
+            flow.nodes.iter().any(|n| n.start),
+            "real pattern {name} must mark at least one start node"
+        );
+        for node in &flow.nodes {
+            assert!(
+                node.persona
+                    .as_deref()
+                    .is_some_and(|p| p.trim().len() >= 20),
+                "real pattern {name} node '{}' must have a persona",
+                node.id
+            );
+        }
+        let diags = patterns::validate_flow_with_config(flow, &cfg);
+        assert!(
+            diags.is_empty(),
+            "real pattern {name} must have zero diagnostics (errors or warnings), got: {diags:?}"
+        );
+    }
+
+    // All 10 legacy DAG templates remain v1 DAGs with honest names.
+    for name in POIMEN_DAG_TEMPLATES {
+        let flow = typed.get(name).unwrap();
+        assert_eq!(flow.version, 1, "DAG template {name} must stay v1");
+        assert!(flow.topics.is_empty());
+        assert!(!flow.edges.is_empty());
     }
 }
 

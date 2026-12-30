@@ -146,6 +146,69 @@ impl TopicAction {
     }
 }
 
+/// Operator/CLI actions over Flow v2 event-driven pattern runs (#554).
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
+pub enum EventRunAction {
+    Start {
+        #[serde(with = "workspace_id")]
+        workspace: WorkspaceId,
+        pattern_name: String,
+        flow_json: String,
+        goal: String,
+        cwd: String,
+        #[serde(default)]
+        confirm: bool,
+        #[serde(default)]
+        no_worktree: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        command_override: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        task_uid: Option<String>,
+    },
+    List {
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            with = "opt_workspace_id"
+        )]
+        workspace: Option<WorkspaceId>,
+    },
+    Status {
+        #[serde(with = "workspace_id")]
+        workspace: WorkspaceId,
+        run_uid: String,
+    },
+    Pause {
+        #[serde(with = "workspace_id")]
+        workspace: WorkspaceId,
+        run_uid: String,
+    },
+    Resume {
+        #[serde(with = "workspace_id")]
+        workspace: WorkspaceId,
+        run_uid: String,
+    },
+    Stop {
+        #[serde(with = "workspace_id")]
+        workspace: WorkspaceId,
+        run_uid: String,
+    },
+}
+
+impl EventRunAction {
+    pub fn workspace(&self) -> Option<WorkspaceId> {
+        match self {
+            Self::List { workspace } => *workspace,
+            Self::Start { workspace, .. }
+            | Self::Status { workspace, .. }
+            | Self::Pause { workspace, .. }
+            | Self::Resume { workspace, .. }
+            | Self::Stop { workspace, .. } => Some(*workspace),
+        }
+    }
+}
+
 /// Only an operator may supply an initial policy. Children receive the daemon's intersection.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -326,10 +389,123 @@ pub enum Coordination {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         run_uid: Option<String>,
     },
+    /// Run a verification command under Poimen's validation limits; returns PASSED or FAILED strictly by exit code with trimmed real output.
+    RunChecks {
+        command: Vec<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        cwd: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        timeout_ms: Option<u32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        max_output_bytes: Option<u32>,
+    },
+    /// Explicitly declare that this agent is blocked; transitions its event pattern run to `stalled` with this reason.
+    ReportBlocked {
+        reason: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        details: Option<String>,
+    },
+    /// Return this agent's active pattern task context: goal, topology, topics, consumer group, and persona.
+    TaskContext {},
+    /// Finish the event run after verifying the goal. Only the coordinator may report completion.
+    ReportDone { summary: String },
+    /// List workspace backlog tasks (read-only).
+    TaskList {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        state: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        include_archived: Option<bool>,
+    },
+    /// Show full details of one workspace backlog task including criteria, subtasks, and links (read-only).
+    TaskShow { task_id: String },
+    /// Update a workspace backlog task (criteria checkboxes, subtasks, PR link, or status). Requires a non-read-only role with ceiling above `deny`.
+    TaskUpdate {
+        task_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        check_criteria: Option<Vec<u32>>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        uncheck_criteria: Option<Vec<u32>>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        add_subtasks: Option<Vec<String>>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        toggle_subtasks: Option<Vec<u32>>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        state: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reason: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        link_pr: Option<String>,
+    },
 }
 
 impl Coordination {
     pub fn requires_evidence(&self) -> bool {
         matches!(self, Self::Submit { .. } | Self::Expect { .. })
     }
+}
+
+/// Operator/CLI/TUI actions over the persistent workspace backlog (#555).
+/// Independent from the `:tasks` process/validation monitor.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
+pub enum TaskAction {
+    List {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        state: Option<String>,
+        #[serde(default)]
+        include_archived: bool,
+    },
+    Show {
+        id: String,
+    },
+    Create {
+        title: String,
+        #[serde(default)]
+        spec: String,
+        #[serde(default)]
+        criteria: Vec<String>,
+        #[serde(default)]
+        subtasks: Vec<String>,
+        #[serde(default)]
+        thread_uids: Vec<String>,
+        #[serde(default)]
+        pr_links: Vec<String>,
+    },
+    Edit {
+        id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        title: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        spec: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        criteria: Option<Vec<String>>,
+        #[serde(default)]
+        check_criteria: Vec<u32>,
+        #[serde(default)]
+        uncheck_criteria: Vec<u32>,
+        #[serde(default)]
+        add_subtasks: Vec<String>,
+        #[serde(default)]
+        toggle_subtasks: Vec<u32>,
+        #[serde(default)]
+        remove_subtasks: Vec<u32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        state: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reason: Option<String>,
+        #[serde(default)]
+        link_threads: Vec<String>,
+        #[serde(default)]
+        link_prs: Vec<String>,
+    },
+    Archive {
+        id: String,
+        archived: bool,
+    },
+    Delete {
+        id: String,
+    },
+    Import {
+        issue_url: String,
+    },
 }

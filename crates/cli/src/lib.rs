@@ -2,6 +2,7 @@
 
 mod accounts;
 mod attach;
+mod backlog;
 mod capacity;
 mod client;
 mod clients;
@@ -56,6 +57,8 @@ COMMANDS:
   validate --input FILE [--timeout-ms N] [--exclusive] [--strict|--adaptive|
            --workers N --max-concurrent N] -- CMD [ARGS...]
                                Run a finite job under shared per-user limits (JSON)
+  run-checks [--cwd DIR] [--timeout-ms MS] [--max-output-bytes N] [--input FILE]...
+           -- CMD [ARGS...]    Run verification checks over `validate`: PASSED/FAILED by exit code with trimmed output
   control capabilities        Show the negotiated resource protocol and allowed methods
   control list <WORKSPACE>      Print resource pages, one JSON object per line
   control get <WORKSPACE> <UID>
@@ -215,6 +218,7 @@ where
             Ok(())
         }
         "validate" => validation::launch(&rest),
+        "run-checks" => validation::launch_checks(&rest),
         "holder" => run_holder(&rest, governor.as_ref()).map_err(CliError::Message),
         "plugin-host" => poimen_daemon::plugins::run_host().map_err(CliError::Message),
         "tui" => {
@@ -319,13 +323,17 @@ where
                 })?;
             json_cli::run_agent(&runtime, &rest)
         }
-        "topic" => {
+        "task" | "topic" => {
             let (runtime, rest) =
                 extract_runtime_dir(runtime_override, rest).map_err(|m| CliError::Usage {
                     json: true,
                     message: m,
                 })?;
-            topic::run(&runtime, &rest)
+            if cmd == "task" {
+                backlog::run(&runtime, &rest)
+            } else {
+                topic::run(&runtime, &rest)
+            }
         }
         "catalog" => roles_cli::run_catalog(&rest, false),
         "client" => {
@@ -399,8 +407,11 @@ where
                 })?;
             if matches!(
                 rest.first().map(String::as_str),
-                Some("start" | "status" | "output" | "submit" | "consult" | "resume" | "cancel")
-            ) {
+                Some("start" | "output" | "submit" | "consult" | "cancel")
+            ) || (matches!(rest.first().map(String::as_str), Some("status" | "resume"))
+                && rest.len() >= 3
+                && rest[2] != "--workspace")
+            {
                 pattern_control::run(&runtime, &rest)
             } else {
                 roles_cli::run_pattern(&runtime, &rest)

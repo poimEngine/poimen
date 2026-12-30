@@ -265,8 +265,14 @@ pub(super) fn reserve(
                         report.reason = "awaiting selection";
                         shared.advanced.notify_all();
                     } else {
-                        let (floor, decision) =
-                            batch.decide(&reservation, shared.governor.as_ref());
+                        let exempt = lock(&shared.store)
+                            .terminal_event_run_sessions()
+                            .unwrap_or_default();
+                        let (floor, decision) = batch.decide_with_exempt(
+                            &reservation,
+                            shared.governor.as_ref(),
+                            &exempt,
+                        );
                         report.reason = floor.unwrap_or("policy");
                         match decision {
                             AdmissionDecision::Allow if selected && floor.is_none() => {
