@@ -2635,6 +2635,37 @@
             "uid"
           ],
           "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "description": "Query plan quota percentages, windows, resets, credits and spend per account (#475).\nWorks even when an account has no threads; separate from `thread_usage`.",
+          "properties": {
+            "account": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "method": {
+              "const": "account_quota",
+              "type": "string"
+            },
+            "provider": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "refresh": {
+              "default": false,
+              "description": "Request an on-demand refresh (deduplicated across concurrent clients).",
+              "type": "boolean"
+            }
+          },
+          "required": [
+            "method"
+          ],
+          "type": "object"
         }
       ]
     },
