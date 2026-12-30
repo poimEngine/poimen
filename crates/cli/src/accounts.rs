@@ -13,7 +13,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-const USAGE: &str = "usage: poimen account add PROVIDER ALIAS [--profile DIR] [--access subscription|api_key|unknown] [--default] | list | check [ALIAS|ID] | default ALIAS [--workspace W] | rename ALIAS NEW | unlink ALIAS|ID [--yes] | login ALIAS";
+const USAGE: &str = "usage: poimen account add PROVIDER ALIAS [--profile DIR] [--access subscription|api_key|unknown] [--default] | list | check [ALIAS|ID] | quota [ALIAS|ID] [--provider PROVIDER] [--refresh] | default ALIAS [--workspace W] | rename ALIAS NEW | unlink ALIAS|ID [--yes] | login ALIAS";
 const PROBE_TIMEOUT: Duration = Duration::from_secs(20);
 
 fn usage() -> CliError {
@@ -95,12 +95,30 @@ fn option(args: &mut Vec<String>, name: &str) -> Result<Option<String>, CliError
     Ok(Some(value))
 }
 
-pub fn run(args: &[String]) -> Result<(), CliError> {
+pub fn run(runtime_dir: &Path, args: &[String]) -> Result<(), CliError> {
     let mut args = args.to_vec();
     if args.is_empty() {
         return Err(usage());
     }
     let sub = args.remove(0);
+    if sub == "quota" {
+        let provider = option(&mut args, "--provider")?;
+        let refresh = flag(&mut args, "--refresh");
+        let account = match args.as_slice() {
+            [] => None,
+            [sel] => Some(sel.clone()),
+            _ => return Err(usage()),
+        };
+        let deadline = Instant::now() + Duration::from_secs(25);
+        let socket = poimen_daemon::socket_path(runtime_dir);
+        let mut client = poimen_sdk::ControlClient::connect_until(&socket, deadline)
+            .map_err(crate::json_cli::control_error)?;
+        let accounts = client
+            .account_quota_until(provider, account, refresh, deadline)
+            .map_err(crate::json_cli::control_error)?;
+        print(&json!({ "ok": true, "accounts": accounts }));
+        return Ok(());
+    }
     let root = root()?;
     let path = accounts_file(&root);
     let io = |e: std::io::Error| fail("accounts_error", e.to_string());

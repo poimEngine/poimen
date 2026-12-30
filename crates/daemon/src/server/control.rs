@@ -891,6 +891,20 @@ impl Session<'_> {
                 shared.control.signal();
                 Ok(Reply::Resource { resource })
             }
+            Operation::AccountQuota {
+                provider,
+                account,
+                refresh,
+            } => {
+                self.thread_operator()?;
+                let accounts = shared.quota.query(
+                    shared.cfg.owner_uid,
+                    provider.as_deref(),
+                    account.as_deref(),
+                    refresh,
+                )?;
+                Ok(Reply::AccountQuota { accounts })
+            }
             Operation::ListResources {
                 selector,
                 continuation,

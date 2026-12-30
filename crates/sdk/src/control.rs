@@ -3,6 +3,7 @@
 use crate::{PoimenClient, SdkError};
 use poimen_local::deadline::monotonic_ms;
 pub use poimen_protocol::v2::context;
+pub use poimen_protocol::v2::quota;
 pub use poimen_protocol::v2::threads::RequestDecision;
 pub use poimen_protocol::v2::{Dependency, Node, Operation, Plan, Reply, Resource, Selector, Uuid};
 use poimen_protocol::v2::{MAX_DEADLINE_MS, Request, Response, VERSIONS};
@@ -114,6 +115,28 @@ impl ControlClient {
             offset += block.len() as u64;
         }
         Ok(uid)
+    }
+
+    /// Query plan quota percentages, windows and resets for registered accounts (#475).
+    pub fn account_quota_until(
+        &mut self,
+        provider: Option<String>,
+        account: Option<String>,
+        refresh: bool,
+        deadline: Instant,
+    ) -> Result<Vec<quota::AccountQuotaReport>, ControlError> {
+        let Reply::AccountQuota { accounts } = self.call_until(
+            Operation::AccountQuota {
+                provider,
+                account,
+                refresh,
+            },
+            deadline,
+        )?
+        else {
+            return Err(ControlError::InvalidReply);
+        };
+        Ok(accounts)
     }
 
     /// Keep a single absolute deadline across handshake, pages and retries.
@@ -508,6 +531,7 @@ fn matches_request(op: &Operation, reply: &Reply) -> bool {
         (Operation::PullLinks { worktree, .. }, Reply::PullLinks { worktree: id, .. }) => {
             worktree == id
         }
+        (Operation::AccountQuota { .. }, Reply::AccountQuota { .. }) => true,
         _ => false,
     }
 }
