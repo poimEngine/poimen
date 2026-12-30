@@ -392,6 +392,18 @@ fn run_single_probe(
     cmd: &str,
     env_binding: Option<(&'static str, &Path)>,
 ) -> ProbeOutcome {
+    if super::antigravity_quota::is_antigravity_vendor(&acct.provider, cmd) {
+        let rep = super::antigravity_quota::probe_antigravity(
+            acct,
+            cmd,
+            env_binding.map(|(_, p)| p).or(acct.profile.as_deref()),
+        );
+        return ProbeOutcome::Ok {
+            report: Box::new(rep),
+            ttl_ms: Some(DEFAULT_TTL_MS),
+            retry_after_secs: None,
+        };
+    }
     let mut child_cmd = Command::new(cmd);
     child_cmd
         .args(["usage", "--json"])
