@@ -2,9 +2,12 @@
 //! continue to use their existing negotiations and their own connections.
 use crate::watch::{Frame, Page};
 pub mod artifacts;
+pub mod context;
 pub mod files;
 pub mod git;
+pub mod history;
 pub mod pulls;
+pub mod quota;
 pub mod threads;
 use artifacts::{ArtifactChunk, ArtifactManifest};
 use files::{FileContent, FileList, FileMatches, FileSaved};
@@ -16,13 +19,15 @@ pub use poimen_domain::{
 use pulls::{PullDraft, PullPublication, RepoLink};
 use serde::{Deserialize, Serialize};
 use threads::{
-    PermissionMode, RequestAnswer, RequestDecision, SentMessage, ThreadAccess, ThreadEvents,
-    ThreadInfo, ThreadPage, ThreadQueue, ThreadRequest, ThreadRequests, ThreadUsage,
+    PermissionMode, RequestAnswer, RequestDecision, SentMessage, ThreadAccess, ThreadCheckpoints,
+    ThreadEvents, ThreadInfo, ThreadPage, ThreadQueue, ThreadRequest, ThreadRequests, ThreadUsage,
+    TurnDiff,
 };
 pub use uuid::Uuid;
 
 pub const VERSIONS: &[u32] = &[2, 1];
 pub const CAPABILITIES: &[&str] = &[
+    "client_manage",
     "list_resources",
     "get_resource",
     "watch",
@@ -64,6 +69,9 @@ pub const CAPABILITIES: &[&str] = &[
     "thread_rename",
     "thread_delete",
     "thread_send",
+    "attachment_begin",
+    "attachment_append",
+    "thread_send_attached",
     "thread_queue",
     "thread_message_edit",
     "thread_message_remove",
@@ -76,8 +84,18 @@ pub const CAPABILITIES: &[&str] = &[
     "thread_answer",
     "thread_access",
     "thread_set_mode",
+    "attention_read",
+    "thread_handoff",
+    "thread_context",
     "thread_usage",
+    "account_quota",
+    "account_usage_history",
+    "account_quota_history_clear",
     "thread_fork",
+    "thread_checkpoints",
+    "thread_diff",
+    "thread_restore",
+    "thread_continue",
     "artifact_manifest",
     "artifact_chunk",
 ];
@@ -113,6 +131,11 @@ pub struct Request {
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(tag = "method", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Operation {
+    /// Only the local operator can issue, inspect or withdraw client grants.
+    ClientManage {
+        workspace: String,
+        command: crate::clients::Manage,
+    },
     ListResources {
         selector: Selector,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -390,6 +413,10 @@ pub enum Operation {
         /// Without it, the `acp_mode` of the vendor.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         mode: Option<PermissionMode>,
+        /// An alias or id of a registered account (#474). Without it, the
+        /// first message uses the default account of its vendor.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        account: Option<String>,
     },
     /// A new thread `request_id` that goes on from `thread` up to `turn` (all of
     /// it without one). The agent copies its session when it can and the fork
@@ -404,6 +431,35 @@ pub enum Operation {
         title: String,
         #[serde(default)]
         worktree: bool,
+    },
+    /// The checkpoints of the turns of a thread (P64): saved, failed, skipped
+    /// or none (not in Git).
+    ThreadCheckpoints {
+        thread: Uuid,
+    },
+    /// Preview file changes or confirm the exact preview returned for this source.
+    ThreadRestore {
+        thread: Uuid,
+        source: Uuid,
+        edge: threads::RestoreEdge,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        path: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        confirm: Option<String>,
+    },
+    /// What changed in the folder of the thread during `turn`, between its two
+    /// checkpoints. It does not say who changed it.
+    ThreadDiff {
+        thread: Uuid,
+        turn: Uuid,
+    },
+    /// Allow the thread to go on once, with `text`, when its usage limit ends
+    /// (P69). Only a limit whose end the provider said, and that has not come.
+    /// Sending, interrupting or closing the thread cancels it.
+    ThreadContinue {
+        thread: Uuid,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        text: Option<String>,
     },
     /// What the agent of the thread may do, and why.
     ThreadAccess {
@@ -441,6 +497,28 @@ pub enum Operation {
     /// Remove the conversation and its text for good. After `busy`, repeat it.
     ThreadDelete {
         thread: Uuid,
+    },
+    /// Reserve a file for a specific message, or resume a matching upload.
+    AttachmentBegin {
+        uid: Uuid,
+        message_uid: Uuid,
+        size: u64,
+        sha256: [u8; 32],
+    },
+    /// A base64 block, at most ARTIFACT_CHUNK_BYTES before encoding.
+    AttachmentAppend {
+        uid: Uuid,
+        offset: u64,
+        data: String,
+    },
+    /// Require support for attachments. Never fall back to a text-only send.
+    ThreadSendAttached {
+        thread: Uuid,
+        request_id: Uuid,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        vendor: Option<String>,
+        text: String,
+        attachments: Vec<Uuid>,
     },
     /// Send a message to the agent, or leave it in the queue while there is a
     /// turn in progress. `request_id` is also the UID of its turn, so repeating
@@ -519,6 +597,18 @@ pub enum Operation {
         #[serde(default)]
         wait_ms: u32,
     },
+    /// Review the context for a new ACP profile or send only the edited text.
+    ThreadHandoff {
+        thread: Uuid,
+        vendor: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        submit: Option<threads::HandoffSubmit>,
+    },
+    /// Operator-only preview, approval and lifecycle of a pinned remote task.
+    ThreadContext {
+        thread: Uuid,
+        command: context::Command,
+    },
     /// Tokens, context window and cost of each turn, as the provider reported
     /// them, and their totals by vendor, account and model.
     ThreadUsage {
@@ -531,6 +621,42 @@ pub enum Operation {
         request: Uuid,
         request_id: Uuid,
         answer: RequestAnswer,
+    },
+    /// Mark an `Attention` notice read for every client (P62). List and follow
+    /// them with `ListResources` and `Watch`, kind `Attention`.
+    AttentionRead {
+        workspace: String,
+        uid: Uuid,
+    },
+    /// Query plan quota percentages, windows, resets, credits and spend per account (#475).
+    /// Works even when an account has no threads; separate from `thread_usage`.
+    AccountQuota {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        provider: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        account: Option<String>,
+        /// Request an on-demand refresh (deduplicated across concurrent clients).
+        #[serde(default)]
+        refresh: bool,
+    },
+    /// Query historical account quota samples and local Poimen activity by hour/day/week/month (#476).
+    AccountUsageHistory {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        provider: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        account: Option<String>,
+        range: history::HistoryRange,
+        group_by: history::HistoryGranularity,
+        #[serde(default)]
+        tz_offset_mins: i32,
+        /// Optional reference clock timestamp in epoch ms (defaults to daemon wall clock).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        as_of_ms: Option<i64>,
+    },
+    /// Delete locally stored dated quota samples (for one account or all accounts) (#476).
+    AccountQuotaHistoryClear {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        account: Option<String>,
     },
 }
 
@@ -580,6 +706,9 @@ impl Operation {
             Self::ThreadRename { .. } => "thread_rename",
             Self::ThreadDelete { .. } => "thread_delete",
             Self::ThreadSend { .. } => "thread_send",
+            Self::AttachmentBegin { .. } => "attachment_begin",
+            Self::AttachmentAppend { .. } => "attachment_append",
+            Self::ThreadSendAttached { .. } => "thread_send_attached",
             Self::ThreadQueue { .. } => "thread_queue",
             Self::ThreadMessageEdit { .. } => "thread_message_edit",
             Self::ThreadMessageRemove { .. } => "thread_message_remove",
@@ -590,10 +719,21 @@ impl Operation {
             Self::ThreadSteer { .. } => "thread_steer",
             Self::ThreadRequests { .. } => "thread_requests",
             Self::ThreadAnswer { .. } => "thread_answer",
+            Self::ClientManage { .. } => "client_manage",
+            Self::ThreadHandoff { .. } => "thread_handoff",
+            Self::ThreadContext { .. } => "thread_context",
             Self::ThreadUsage { .. } => "thread_usage",
             Self::ThreadFork { .. } => "thread_fork",
+            Self::ThreadCheckpoints { .. } => "thread_checkpoints",
+            Self::ThreadDiff { .. } => "thread_diff",
+            Self::ThreadRestore { .. } => "thread_restore",
+            Self::ThreadContinue { .. } => "thread_continue",
             Self::ThreadAccess { .. } => "thread_access",
             Self::ThreadSetMode { .. } => "thread_set_mode",
+            Self::AttentionRead { .. } => "attention_read",
+            Self::AccountQuota { .. } => "account_quota",
+            Self::AccountUsageHistory { .. } => "account_usage_history",
+            Self::AccountQuotaHistoryClear { .. } => "account_quota_history_clear",
         }
     }
 }
@@ -609,6 +749,11 @@ pub struct Response {
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum Reply {
+    Clients {
+        workspace: String,
+        host: Option<String>,
+        entries: Vec<crate::clients::Grant>,
+    },
     Resources {
         page: Page,
     },
@@ -712,14 +857,33 @@ pub enum Reply {
     ThreadDeleted {
         thread: Uuid,
     },
+    AttachmentOffset {
+        uid: Uuid,
+        confirmed: u64,
+    },
     ThreadMessage {
         message: SentMessage,
     },
     ThreadQueue {
         queue: ThreadQueue,
     },
+    ThreadHandoff {
+        handoff: threads::HandoffPlan,
+    },
+    ThreadContext {
+        context: Box<context::Context>,
+    },
     ThreadUsage {
         usage: ThreadUsage,
+    },
+    ThreadCheckpoints {
+        checkpoints: ThreadCheckpoints,
+    },
+    ThreadRestore {
+        restore: threads::RestorePlan,
+    },
+    ThreadDiff {
+        diff: TurnDiff,
     },
     ThreadRequests {
         page: ThreadRequests,
@@ -729,6 +893,15 @@ pub enum Reply {
     },
     ThreadAccess {
         access: Box<ThreadAccess>,
+    },
+    AccountQuota {
+        accounts: Vec<quota::AccountQuotaReport>,
+    },
+    AccountUsageHistory {
+        history: Box<history::AccountUsageHistoryReport>,
+    },
+    AccountQuotaHistoryCleared {
+        deleted: u64,
     },
     Error {
         code: String,

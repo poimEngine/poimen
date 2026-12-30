@@ -632,14 +632,33 @@ fn evaluate_candidate(
     })
 }
 
+/// A23 ordering shared by full snapshots and caller-scoped reports.
+pub fn rank_key(margin: u64, sessions: u32, id: &str) -> (std::cmp::Reverse<u64>, u32, &str) {
+    (std::cmp::Reverse(margin), sessions, id)
+}
+
 fn compare_scores(a: &CandidateScore, b: &CandidateScore) -> Ordering {
-    // 1. Higher margin first.
-    b.margin_bytes
-        .cmp(&a.margin_bytes)
-        // 2. Fewer active sessions second.
-        .then_with(|| a.active_sessions.cmp(&b.active_sessions))
-        // 3. Lexicographically smaller stable machine_id last.
-        .then_with(|| a.machine_id.cmp(&b.machine_id))
+    rank_key(a.margin_bytes, a.active_sessions, &a.machine_id).cmp(&rank_key(
+        b.margin_bytes,
+        b.active_sessions,
+        &b.machine_id,
+    ))
+}
+
+/// Compare exact ratios. Missing telemetry cannot clear the pressure latch.
+pub fn memory_pressure(
+    total: u64,
+    available: u64,
+    high: u8,
+    recovery: u8,
+    was_high: bool,
+) -> Option<bool> {
+    if total == 0 || available > total || high > 100 || recovery >= high {
+        return None;
+    }
+    let used = u128::from(total - available) * 100;
+    let total = u128::from(total);
+    Some(used >= total * u128::from(high) || (was_high && used > total * u128::from(recovery)))
 }
 
 /// Apply hard filters, score valid candidates, explain every exclusion, tie-break deterministically,

@@ -941,10 +941,7 @@ impl Network {
             let role = self.lock();
             if let Role::Authority(authority) = &*role {
                 match authority.request(token, member, now()) {
-                    Ok(()) => {
-                        drop(role);
-                        return self.hold_request(peer, token, member);
-                    }
+                    Ok(()) => return self.hold_request(authority, peer, token, member),
                     // Not an open invitation (or not a valid id): the ordinary path decides.
                     Err(JoinError::InvalidMember) => {}
                     Err(e) => {
@@ -1023,12 +1020,18 @@ impl Network {
 
     /// Keep a request to join until a person approves or denies it, and tell the machine so, with
     /// the code that person should compare. One request per machine; the newest replaces its own.
-    fn hold_request(&self, peer: &str, token: &str, member: &str) -> Vec<Frame> {
+    fn hold_request(
+        &self,
+        authority: &Authority,
+        peer: &str,
+        token: &str,
+        member: &str,
+    ) -> Vec<Frame> {
         let me = self.me.clone();
         let code = pairing_code(token, &me, member);
         {
-            let mut pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
-            pending.retain(|p| p.member != member && p.at.elapsed() < Duration::from_secs(15 * 60));
+            let mut pending = self.live_pending(authority);
+            pending.retain(|p| p.member != member);
             if pending.len() >= MAX_PENDING {
                 drop(pending);
                 return frame(
@@ -1080,19 +1083,31 @@ impl Network {
         Ok(invitation.encode())
     }
 
-    /// The requests waiting for a person, oldest first. Anything older than an invitation lasts is dropped.
-    pub fn pending(&self) -> Vec<PendingJoin> {
+    // A request may arrive seconds before the invitation expires. Check the authority's
+    // deadline, not the age of the row. Always take the role lock before the queue lock.
+    fn live_pending(&self, authority: &Authority) -> MutexGuard<'_, Vec<PendingJoin>> {
         let mut pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
-        pending.retain(|p| p.at.elapsed() < Duration::from_secs(15 * 60));
-        pending.clone()
+        let t = now();
+        pending.retain(|p| authority.request(&p.token, &p.member, t).is_ok());
+        pending
     }
 
-    fn pick(&self, who: &str) -> io::Result<PendingJoin> {
+    /// Requests still eligible for a decision, oldest first.
+    pub fn pending(&self) -> Vec<PendingJoin> {
+        match &*self.lock() {
+            Role::Authority(authority) => self.live_pending(authority).clone(),
+            _ => Vec::new(),
+        }
+    }
+
+    fn pick(pending: &[PendingJoin], who: &str) -> io::Result<PendingJoin> {
         let who = who.trim().to_ascii_lowercase();
-        let pending = self.pending();
         let found: Vec<&PendingJoin> = pending
             .iter()
-            .filter(|p| p.code == who || (who.len() >= 6 && p.member.starts_with(&who)))
+            .filter(|p| match who.split_once('@') {
+                Some((id, code)) => p.member == id && p.code == code,
+                None => p.code == who || (who.len() >= 6 && p.member.starts_with(&who)),
+            })
             .collect();
         match found.as_slice() {
             [one] => Ok((*one).clone()),
@@ -1107,28 +1122,27 @@ impl Network {
     pub fn approve(&self, who: &str) -> io::Result<Status> {
         self.ensure_no_conflict()?;
         let _door = self.door.lock().unwrap_or_else(|e| e.into_inner());
-        let request = self.pick(who)?;
-        let signed = {
+        // Keep the role locked from selection through consumption. A retry with a new
+        // invitation must not replace the reviewed request between these operations.
+        let (request, signed, others) = {
             let role = self.lock();
             let Role::Authority(authority) = &*role else {
                 return Err(other("only the authority approves"));
             };
+            let mut pending = self.live_pending(authority);
+            let request = Self::pick(&pending, who)?;
             let signed = authority
                 .join(&request.token, &request.member, now())
                 .map_err(|e| other(format!("{e:?}")))?;
             self.save(&role)?;
-            signed
-        };
-        // The invitation is spent, so every other request made with it is void, and says so.
-        let others: Vec<String> = {
-            let mut pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
-            let voided = pending
+            // The invitation is spent, so every other request made with it is void.
+            let voided: Vec<String> = pending
                 .iter()
                 .filter(|p| p.token == request.token && p.member != request.member)
                 .map(|p| p.member.clone())
                 .collect();
             pending.retain(|p| p.token != request.token);
-            voided
+            (request, signed, voided)
         };
         if let Some((net, _)) = self.link.get() {
             for member in &others {
@@ -1171,11 +1185,16 @@ impl Network {
     /// Turn a request down. The invitation stays valid for the machine that should have it.
     pub fn deny(&self, who: &str) -> io::Result<Status> {
         let _door = self.door.lock().unwrap_or_else(|e| e.into_inner());
-        let request = self.pick(who)?;
-        self.pending
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .retain(|p| p.member != request.member);
+        let request = {
+            let role = self.lock();
+            let Role::Authority(authority) = &*role else {
+                return Err(other("only the authority denies requests"));
+            };
+            let mut pending = self.live_pending(authority);
+            let request = Self::pick(&pending, who)?;
+            pending.retain(|p| p.member != request.member);
+            request
+        };
         if let Some((net, _)) = self.link.get()
             && let Ok(f) = frame(
                 &request.member,
@@ -2077,6 +2096,52 @@ mod tests {
         // The invitation is spent: Carol cannot use it again.
         let again = asks(&net, &token, &carol);
         assert!(matches!(again.as_slice(), [PeerMessage::Rejected { .. }]));
+    }
+
+    #[test]
+    fn pairing_binds_the_decision_to_both_id_and_code() {
+        let (net, _, token) = authority_pairing();
+        let (bob, carol) = (SecretKey::generate(), SecretKey::generate());
+        asks(&net, &token, &bob);
+        asks(&net, &token, &carol);
+        // Exercise a code collision without depending on random keys producing one.
+        let code = net.pending()[0].code.clone();
+        net.pending.lock().unwrap()[1].code = code.clone();
+        assert!(net.approve(&code).is_err());
+        assert!(net.deny(&format!("{}@{code}", &id(&bob)[..12])).is_err());
+        let reviewed = format!("{}@{code}", id(&bob));
+        net.deny(&reviewed).unwrap();
+        assert!(net.approve(&reviewed).is_err());
+        assert!(net.approve(&format!("{}@wrong", id(&carol))).is_err());
+        assert_eq!(net.status().epoch, 1);
+        let status = net.approve(&format!("{}@{code}", id(&carol))).unwrap();
+        assert!(status.members.contains(&id(&carol)));
+        assert!(!status.members.contains(&id(&bob)));
+    }
+
+    #[test]
+    fn pairing_expires_with_the_invitation_even_for_a_fresh_request() {
+        let (net, key, token) = authority_pairing();
+        let bob = SecretKey::generate();
+        asks(&net, &token, &bob);
+        let reviewed = format!("{}@{}", id(&bob), net.pending()[0].code);
+        // Advance the invitation to its deadline without sleeping or aging the row.
+        {
+            let mut role = net.lock();
+            let Role::Authority(authority) = &*role else {
+                unreachable!()
+            };
+            let mut state = authority.state();
+            state.invites[0].2 = now();
+            *role = Role::Authority(Authority::restore(key, state).unwrap());
+        }
+        assert!(net.approve(&reviewed).is_err());
+        assert!(net.pending().is_empty());
+        assert_eq!(net.status().epoch, 1);
+        assert!(matches!(
+            asks(&net, &token, &bob).as_slice(),
+            [PeerMessage::Rejected { .. }]
+        ));
     }
 
     #[test]

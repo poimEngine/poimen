@@ -56,7 +56,13 @@ fn current_uid(existing_path: &Path) -> u32 {
 #[test]
 fn builtins_ship_expected_vendors_roles_and_skills() {
     let vendors = builtin_vendors();
-    assert_eq!(vendors.len(), 4);
+    assert_eq!(vendors.len(), 6);
+    for chat in ["claude-acp", "codex-acp"] {
+        let v = &vendors[chat];
+        assert_eq!(v.adapter(), poimen_providers::Adapter::Acp);
+        // Every built-in default is a mode that one of its levels names.
+        assert!(v.acp_modes.values().any(|m| Some(m) == v.acp_mode.as_ref()));
+    }
     assert!(vendors.contains_key("claude"));
     assert!(vendors.contains_key("codex"));
     assert!(vendors.contains_key("gemini"));
@@ -345,6 +351,21 @@ fn three_tier_skill_catalog_precedence_global_disabled_and_language_detection() 
     assert!(eff.contains(&"code-review".to_string()));
     assert!(eff.contains(&"lang-rust".to_string()));
     assert!(!eff.contains(&"lang-ts".to_string()));
+
+    // Language skills go only to roles that touch code (#548).
+    let names = |role: &str| -> Vec<String> {
+        effective_skills_for_role(&roles[role], &catalog, &skills_cfg, Some(&repo_dir))
+            .into_iter()
+            .map(|s| s.name)
+            .collect()
+    };
+    assert!(names("coder").contains(&"lang-rust".to_string()));
+    for role in ["docs", "brain", "researcher", "architect"] {
+        assert!(
+            !names(role).contains(&"lang-rust".to_string()),
+            "{role} must not get language skills"
+        );
+    }
 
     // Materialize private session bundle (`0700` dir, `0600` files).
     let bundle_dir = root.join("session-skills");

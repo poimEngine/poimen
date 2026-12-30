@@ -47,6 +47,7 @@ const ENTRIES: &[Entry] = &[
     entry("Agents", "Manage skills", "skills", "agentes habilidades", "Review skills and toggle global availability."),
     entry("Agents", "Browse patterns", "patterns", "agentes patrones", "Inspect a team pattern before starting it."),
     entry("Agents", "Follow workflows", "work", "agentes flujos ejecuciones", "Inspect runs, review results and answer questions."),
+    entry("Accounts", "Accounts and usage", "accounts", "cuentas uso limites cuota claude codex antigravity gemini perfiles historial", "Manage provider accounts and inspect quota percentages, resets and history."),
     entry("Tools", "Git changes", "diff", "cambios archivos commit", "Review files, stage changes and create commits."),
     entry("Tools", "Tasks and memory", "tasks", "tareas memoria procesos ram", "Inspect running sessions and their memory usage."),
     entry("Tools", "Manage plugins", "plugins", "complementos extensiones", "Review, enable or reload local plugins."),

@@ -28,7 +28,7 @@ mod files;
 mod pulls;
 mod threads;
 use crate::git::Asked;
-pub(super) use threads::{level, limits, threads_quota};
+pub(super) use threads::{level, limits, threads_quota, user_config};
 
 type Key = (String, String, Uuid);
 #[derive(Default)]
@@ -129,7 +129,7 @@ fn map_read(err: watch::Error) -> &'static str {
 fn now() -> Outcome<u64> {
     monotonic_ms().map_err(|_| "internal")
 }
-fn check(deadline: u64) -> Outcome<()> {
+pub(super) fn check(deadline: u64) -> Outcome<()> {
     let left = deadline.saturating_sub(now()?);
     if left == 0 {
         return Err("deadline_expired");
@@ -148,6 +148,8 @@ struct Session<'a> {
     machine: MachineId,
     reader: Option<(Scope, watch::Reader)>,
     git: Option<Kept>,
+    /// A paired client: no local process to verify, its grant was checked instead.
+    client: bool,
 }
 
 /// One Git or files answer kept between pages. A new request replaces it.
@@ -173,7 +175,7 @@ impl Session<'_> {
             return Err("invalid_request");
         }
         if self.pane.is_some_and(|p| p.workspace() != id)
-            || peer_pane(self.shared, self.lineage) != Ok(self.pane)
+            || !self.client && peer_pane(self.shared, self.lineage) != Ok(self.pane)
         {
             return Err("forbidden");
         }
@@ -647,6 +649,10 @@ impl Session<'_> {
         check(deadline)?;
         let shared = self.shared;
         match op {
+            Operation::ClientManage { workspace, command } => {
+                self.operator(&workspace)?;
+                super::clients::manage(shared, workspace, command)
+            }
             Operation::PatternStart {
                 request_id,
                 workspace,
@@ -657,6 +663,9 @@ impl Session<'_> {
             } => {
                 if self.pane.is_some() {
                     return Err("forbidden");
+                }
+                if flow.is_event_driven() {
+                    return Err("invalid_graph");
                 }
                 self.authorize(&workspace)?;
                 let (profile, catalog) = super::patterns::catalog(shared, &cwd, &flow)?;
@@ -867,6 +876,123 @@ impl Session<'_> {
                 }
                 Ok(Reply::Resource { resource })
             }
+            Operation::AttentionRead { workspace, uid } => {
+                self.authorize(&workspace)?;
+                self.thread_operator()?;
+                let mut store = lock(&shared.store);
+                let found = store.resource(uid).map_err(|e| e.code())?;
+                if found.workspace != workspace || found.kind != crate::store::threads::ATTENTION {
+                    return Err("not_found");
+                }
+                let resource = store
+                    .read_attention(&self.machine, uid)
+                    .map_err(|e| e.code())?;
+                drop(store);
+                shared.control.signal();
+                Ok(Reply::Resource { resource })
+            }
+            Operation::AccountQuota {
+                provider,
+                account,
+                refresh,
+            } => {
+                self.thread_operator()?;
+                let accounts = shared.quota.query(
+                    shared.cfg.owner_uid,
+                    provider.as_deref(),
+                    account.as_deref(),
+                    refresh,
+                )?;
+                let store = lock(&shared.store);
+                for rep in &accounts {
+                    if !rep.stale && rep.observed_at_ms.is_some() {
+                        let _ = store.record_quota_sample(rep);
+                    }
+                }
+                Ok(Reply::AccountQuota { accounts })
+            }
+            Operation::AccountUsageHistory {
+                provider,
+                account,
+                range,
+                group_by,
+                tz_offset_mins,
+                as_of_ms,
+            } => {
+                self.thread_operator()?;
+                let root = poimen_config::config_root(
+                    std::env::var_os("XDG_CONFIG_HOME").as_deref(),
+                    std::env::var_os("HOME").as_deref(),
+                )
+                .map_err(|_| "config_root_error")?;
+                let all = poimen_config::accounts::load_accounts(
+                    &poimen_config::accounts::accounts_file(&root),
+                )
+                .map_err(|_| "accounts_unreadable")?;
+                let selected: Vec<poimen_config::accounts::Account> =
+                    if let Some(sel) = account.as_deref() {
+                        let found = all
+                            .iter()
+                            .find(|a| a.active() && a.alias == sel)
+                            .or_else(|| all.iter().find(|a| a.id == sel))
+                            .ok_or("account_not_found")?;
+                        if let Some(p) = provider.as_deref()
+                            && found.provider != p
+                        {
+                            return Err("account_provider_mismatch");
+                        }
+                        vec![found.clone()]
+                    } else {
+                        all.into_iter()
+                            .filter(|a| {
+                                a.active() && provider.as_deref().is_none_or(|p| a.provider == p)
+                            })
+                            .collect()
+                    };
+                let now_ms = as_of_ms.unwrap_or_else(|| {
+                    std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .map_or(0, |d| d.as_millis() as i64)
+                });
+                let history = crate::store::quota_history::build_history_report(
+                    &lock(&shared.store),
+                    &selected,
+                    range,
+                    group_by,
+                    tz_offset_mins,
+                    now_ms,
+                )
+                .map_err(|_| "storage_error")?;
+                Ok(Reply::AccountUsageHistory {
+                    history: Box::new(history),
+                })
+            }
+            Operation::AccountQuotaHistoryClear { account } => {
+                self.thread_operator()?;
+                let resolved_id = if let Some(sel) = account.as_deref() {
+                    let root = poimen_config::config_root(
+                        std::env::var_os("XDG_CONFIG_HOME").as_deref(),
+                        std::env::var_os("HOME").as_deref(),
+                    )
+                    .map_err(|_| "config_root_error")?;
+                    let all = poimen_config::accounts::load_accounts(
+                        &poimen_config::accounts::accounts_file(&root),
+                    )
+                    .map_err(|_| "accounts_unreadable")?;
+                    let found = all
+                        .iter()
+                        .find(|a| a.active() && a.alias == sel)
+                        .or_else(|| all.iter().find(|a| a.id == sel))
+                        .ok_or("account_not_found")?;
+                    Some(found.id.clone())
+                } else {
+                    None
+                };
+                let deleted = lock(&shared.store)
+                    .clear_quota_samples(resolved_id.as_deref())
+                    .map_err(|_| "storage_error")?;
+                Ok(Reply::AccountQuotaHistoryCleared { deleted })
+            }
             Operation::ListResources {
                 selector,
                 continuation,
@@ -889,12 +1015,11 @@ impl Session<'_> {
                 let until = Instant::now()
                     + Duration::from_millis((wait_ms as u64).min(deadline.saturating_sub(now()?)));
                 let key = (self.principal.clone(), selector.workspace.clone(), watch_id);
-                let lineage = self.lineage;
-                let pane = self.pane;
+                let (lineage, pane, client) = (self.lineage, self.pane, self.client);
                 let (scope, reader) = self.select(selector)?;
                 let seen = shared.control.wait(conn, key, until, || {
                     check(deadline)?;
-                    if peer_pane(shared, lineage) != Ok(pane) {
+                    if !client && peer_pane(shared, lineage) != Ok(pane) {
                         return Err("forbidden");
                     }
                     let frame = reader.watch(scope, &cursor).map_err(map_read)?;
@@ -1153,6 +1278,7 @@ impl Session<'_> {
                 cwd,
                 role,
                 mode,
+                account,
             } => self.thread_create(
                 deadline,
                 &workspace,
@@ -1161,6 +1287,7 @@ impl Session<'_> {
                 &cwd,
                 role.as_deref(),
                 mode,
+                account.as_deref(),
             ),
             Operation::ThreadAccess { thread, vendor } => {
                 self.thread_access(thread, vendor.as_deref())
@@ -1169,7 +1296,35 @@ impl Session<'_> {
                 self.thread_set_mode(deadline, thread, mode)
             }
             Operation::ThreadGet { thread } => self.thread_get(thread),
+            Operation::ThreadHandoff {
+                thread,
+                vendor,
+                submit,
+            } => self.thread_handoff(deadline, thread, &vendor, submit),
+            Operation::ThreadContext { thread, command } => {
+                self.thread_context(conn, deadline, thread, command)
+            }
             Operation::ThreadUsage { thread } => self.thread_usage(thread),
+            Operation::ThreadCheckpoints { thread } => self.thread_checkpoints(thread),
+            Operation::ThreadRestore {
+                thread,
+                source,
+                edge,
+                path,
+                confirm,
+            } => self.thread_restore(
+                conn,
+                deadline,
+                thread,
+                source,
+                edge,
+                path.as_deref(),
+                confirm.as_deref(),
+            ),
+            Operation::ThreadDiff { thread, turn } => self.thread_diff(deadline, thread, turn),
+            Operation::ThreadContinue { thread, text } => {
+                self.thread_continue(thread, text.as_deref())
+            }
             Operation::ThreadFork {
                 thread,
                 request_id,
@@ -1194,7 +1349,35 @@ impl Session<'_> {
                 request_id,
                 vendor,
                 text,
-            } => self.thread_send(deadline, thread, request_id, vendor.as_deref(), &text),
+            } => self.thread_send(deadline, thread, request_id, vendor.as_deref(), &text, None),
+            Operation::ThreadSendAttached {
+                thread,
+                request_id,
+                vendor,
+                text,
+                attachments,
+            } => self.thread_send(
+                deadline,
+                thread,
+                request_id,
+                vendor.as_deref(),
+                &text,
+                Some(&attachments),
+            ),
+            Operation::AttachmentBegin {
+                uid,
+                message_uid,
+                size,
+                sha256,
+            } => self.attachment_begin(crate::AttachmentUpload {
+                uid,
+                message_uid,
+                size,
+                sha256,
+            }),
+            Operation::AttachmentAppend { uid, offset, data } => {
+                self.attachment_append(uid, offset, &data)
+            }
             Operation::ThreadQueue {
                 thread,
                 after,
@@ -1257,7 +1440,33 @@ impl Session<'_> {
     }
 }
 
-fn error(code: &str) -> Reply {
+/// A paired client acts for the operator, and only after its grant was checked.
+pub(super) struct Client<'a>(Session<'a>);
+
+impl<'a> Client<'a> {
+    pub(super) fn new(shared: &'a Arc<Shared>) -> Self {
+        Client(Session {
+            shared,
+            lineage: &[],
+            pane: None,
+            principal: format!("uid:{}/operator", shared.cfg.owner_uid),
+            machine: lock(&shared.registry).topology.machine().clone(),
+            reader: None,
+            git: None,
+            client: true,
+        })
+    }
+
+    pub(super) fn call(&mut self, conn: &UnixStream, timeout_ms: u64, op: Operation) -> Reply {
+        let deadline = match now() {
+            Ok(now) => now.saturating_add(timeout_ms.clamp(1, v2::MAX_DEADLINE_MS)),
+            Err(code) => return error(code),
+        };
+        self.0.dispatch(conn, deadline, op).unwrap_or_else(error)
+    }
+}
+
+pub(super) fn error(code: &str) -> Reply {
     Reply::Error {
         code: code.into(),
         message: reason(code).into(),
@@ -1294,6 +1503,9 @@ fn reason(code: &str) -> &str {
         "invalid_text" => {
             "needs a title of one line up to 256 characters and a plain description up to 16 KiB"
         }
+        "clients_disabled" => "the client listener is disabled or not ready",
+        "client_busy" => "this connection already has a call running: wait for its answer",
+        "client_forbidden" => "this client's grant does not allow that operation in this workspace",
         "vendor_required" => "the first message of a conversation has to name its vendor",
         "unknown_vendor" => "no enabled vendor with this name in your configuration",
         "agent_not_found" => {
@@ -1349,6 +1561,8 @@ pub(super) fn serve(shared: &Arc<Shared>, conn: &mut UnixStream, lineage: &[u32]
         .filter(|m| {
             pane.is_none()
                 || !m.starts_with("thread_")
+                    && !m.starts_with("attachment_")
+                    && !m.starts_with("attention_")
                     && !matches!(
                         *m,
                         "apply"
@@ -1400,6 +1614,7 @@ pub(super) fn serve(shared: &Arc<Shared>, conn: &mut UnixStream, lineage: &[u32]
         machine: lock(&shared.registry).topology.machine().clone(),
         reader: None,
         git: None,
+        client: false,
     };
     loop {
         let incoming: Envelope = match read_frame(conn) {

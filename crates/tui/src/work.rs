@@ -45,7 +45,7 @@ enum Update {
 enum Mode {
     Browse,
     Compose(Uuid, String),
-    Confirm(Operation),
+    Confirm(Box<Operation>),
     Detail,
     Sending,
 }
@@ -325,14 +325,14 @@ impl Console {
                             .extend(wrapped(&format!("  {} <- {}", edge.input, edge.from)));
                     }
                 }
-                Mode::Confirm(Operation::PatternStart {
+                Mode::Confirm(Box::new(Operation::PatternStart {
                     request_id: Uuid::now_v7(),
                     workspace: workspace.clone(),
                     cwd,
                     flow,
                     input_revision: rev.clone(),
                     goal,
-                })
+                }))
             }
             _ => return Err("usage: :work [workspace] | :work submit FILE REV GOAL".into()),
         };
@@ -444,10 +444,12 @@ impl Console {
             return false;
         }
         if code == KeyCode::Esc {
-            if matches!(
-                self.mode,
-                Mode::Browse | Mode::Confirm(Operation::PatternStart { .. })
-            ) {
+            if matches!(&self.mode, Mode::Browse)
+                || matches!(
+                    &self.mode,
+                    Mode::Confirm(op) if matches!(op.as_ref(), Operation::PatternStart { .. })
+                )
+            {
                 return true;
             }
             self.mode = Mode::Browse;
@@ -499,11 +501,14 @@ impl Console {
             KeyCode::Char('k') | KeyCode::Up => *index = index.saturating_sub(1),
             KeyCode::Char('y') if matches!(self.mode, Mode::Confirm(_)) => {
                 if let Mode::Confirm(op) = std::mem::replace(&mut self.mode, Mode::Sending) {
-                    self.submit(view, op);
+                    self.submit(view, *op);
                 }
             }
             KeyCode::Char('n') if matches!(self.mode, Mode::Confirm(_)) => {
-                if matches!(self.mode, Mode::Confirm(Operation::PatternStart { .. })) {
+                if matches!(
+                    &self.mode,
+                    Mode::Confirm(op) if matches!(op.as_ref(), Operation::PatternStart { .. })
+                ) {
                     return true;
                 }
                 self.mode = Mode::Browse;
@@ -511,10 +516,12 @@ impl Console {
                 *index = 0;
             }
             KeyCode::Char('q') => {
-                if matches!(
-                    self.mode,
-                    Mode::Browse | Mode::Confirm(Operation::PatternStart { .. })
-                ) {
+                if matches!(&self.mode, Mode::Browse)
+                    || matches!(
+                        &self.mode,
+                        Mode::Confirm(op) if matches!(op.as_ref(), Operation::PatternStart { .. })
+                    )
+                {
                     return true;
                 }
                 self.mode = Mode::Browse;
@@ -567,7 +574,7 @@ impl Console {
                                 expected_version,
                             }
                         };
-                        self.mode = Mode::Confirm(op);
+                        self.mode = Mode::Confirm(Box::new(op));
                         view.title = "y confirm | Esc back".into();
                         view.prompt =
                             format!("{} {run_uid}?", if c == 'x' { "Cancel" } else { "Resume" });
@@ -641,12 +648,12 @@ mod tests {
         ));
         assert!(matches!(sending.mode, Mode::Sending));
 
-        let mut confirm = test_console(Mode::Confirm(Operation::Cancel {
+        let mut confirm = test_console(Mode::Confirm(Box::new(Operation::Cancel {
             workspace: "w1".into(),
             run_uid: Uuid::now_v7(),
             request_id: Uuid::now_v7(),
             expected_version: 1,
-        }));
+        })));
         assert!(!confirm.key(
             KeyEvent::new(KeyCode::Char('n'), KeyModifiers::NONE),
             &mut view,
