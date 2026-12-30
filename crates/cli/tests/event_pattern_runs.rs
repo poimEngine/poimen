@@ -12,7 +12,6 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
-use uuid::Uuid;
 
 const BIN: &str = env!("CARGO_BIN_EXE_poimen");
 
@@ -89,7 +88,8 @@ fn wait_json(path: &Path) -> Value {
 
 #[test]
 fn event_pattern_run_lifecycle_personas_starters_blocking_and_terminal_concurrency() {
-    let root = std::env::temp_dir().join(format!("poimen-event-runs-{}", Uuid::now_v7()));
+    let root = std::env::temp_dir().join(format!("evr-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&root);
     let runtime = root.join("run");
     let home = root.join("home");
     let config_home = root.join("config");
@@ -211,6 +211,22 @@ publishes = ["results"]
     let (c, ws) = poimen(&["workspace", "new"]);
     assert_eq!(c, 0, "{ws}");
     let ws_id = ws["workspace"].as_str().unwrap().to_owned();
+
+    // 0. `pattern plan` on an event-driven Flow v2 returns `compiled` and lists only starters in `ready`.
+    let mini_path = workdir.join(".poimen/patterns/mini-team.toml");
+    let (c, planned) = poimen(&[
+        "pattern",
+        "plan",
+        mini_path.to_str().unwrap(),
+        "--revision",
+        "rev-v2",
+        "--",
+        "Build login flow",
+    ]);
+    assert_eq!(c, 0, "{planned}");
+    assert_eq!(planned["preview"], true);
+    assert_eq!(planned["ready"], serde_json::json!(["lead"]));
+    assert_eq!(planned["compiled"]["frozen"]["flow"]["version"], 2);
 
     // 1. Launching without --confirm is rejected and explicitly flags quota when exceeding max_concurrent.
     let (c, err) = poimen(&[

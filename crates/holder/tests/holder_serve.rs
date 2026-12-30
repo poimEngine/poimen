@@ -1116,8 +1116,9 @@ fn a_descendant_that_survives_the_exit_ends_in_a_bounded_held_open_drain() {
         SessionId::new(32),
         unique_dir(),
         "sh",
-        // Ignoring SIGHUP lets the sleep outlive the shell and keep the terminal open.
-        sh_args("read go; (trap '' HUP; exec sleep 3) & echo STARTED; exit 4"),
+        // Ignoring SIGHUP before backgrounding ensures the child inherits SIG_IGN
+        // atomically across fork/exec and outlives the shell without racing exit.
+        sh_args("read go; trap '' HUP; sleep 3 & echo STARTED; exit 4"),
         Duration::from_millis(300),
     );
     let (mut sub, _) = h.connect_and_hello();

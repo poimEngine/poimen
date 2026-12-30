@@ -192,41 +192,35 @@ pub fn plan_pattern(args: &[String]) -> Result<(), CliError> {
     let flow =
         poimen_config::catalog::load_reference(path).map_err(|e| runtime_err("invalid_flow", e))?;
     let config = load_env()?.config;
-    if flow.is_event_driven() {
-        if let Some(d) = poimen_config::patterns::validate_flow_with_config(&flow, &config)
-            .into_iter()
-            .find(|d| d.is_error())
-        {
-            return Err(runtime_err("invalid_pattern", d.message));
-        }
-        let ready: Vec<_> = flow
-            .nodes
+    let starters: Option<Vec<String>> = flow.is_event_driven().then(|| {
+        flow.nodes
             .iter()
             .filter(|n| n.start)
-            .map(|n| &n.id)
-            .collect();
-        print_json(
-            &json!({"ok":true,"preview":true,"ready":ready,"flow":flow,"revision":revision,"goal":goal}),
-        );
-        return Ok(());
-    }
+            .map(|n| n.id.clone())
+            .collect()
+    });
     let compiled = poimen_daemon::controllers::patterns::CompiledPattern::compile(
         flow, &config, revision, &goal,
     )
     .map_err(|e| runtime_err("invalid_pattern", e))?;
-    let blocked: BTreeSet<_> = compiled
-        .plan()
-        .dependencies
-        .iter()
-        .map(|d| d.node_uid)
-        .collect();
-    let ready: Vec<_> = compiled
-        .plan()
-        .nodes
-        .iter()
-        .filter(|n| !blocked.contains(&n.uid))
-        .map(|n| n.name.as_str())
-        .collect();
+    let ready: Vec<&str> = match &starters {
+        Some(ids) => ids.iter().map(String::as_str).collect(),
+        None => {
+            let blocked: BTreeSet<_> = compiled
+                .plan()
+                .dependencies
+                .iter()
+                .map(|d| d.node_uid)
+                .collect();
+            compiled
+                .plan()
+                .nodes
+                .iter()
+                .filter(|n| !blocked.contains(&n.uid))
+                .map(|n| n.name.as_str())
+                .collect()
+        }
+    };
     print_json(&json!({"ok":true,"preview":true,"ready":ready,"compiled":compiled}));
     Ok(())
 }
