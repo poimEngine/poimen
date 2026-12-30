@@ -19,6 +19,7 @@ mod pressure;
 use page::Page;
 use poimen_protocol::PageCursor;
 mod recovery;
+mod topics;
 mod withdrawals;
 mod worktrees;
 use crate::access::{from_role_info, to_grant_info, to_holder_role};
@@ -467,6 +468,7 @@ fn handle_client(shared: Arc<Shared>, mut conn: UnixStream, client_id: ClientId)
             },
             _ if !greeted => err(ErrorCode::HandshakeRequired, "send hello first"),
             RequestBody::Coordinate { action } => mcp::handle(&shared, &conn, &lineage, action),
+            RequestBody::Topic { action } => topics::handle_operator(&shared, scope, action),
             RequestBody::CreateAgent {
                 policy,
                 program,
@@ -2425,6 +2427,10 @@ fn allowed_for_pane(
         | RequestBody::MarkSeen { .. } => false,
         // Handshake and authenticated coordination have separate checks.
         RequestBody::Hello { .. } | RequestBody::Coordinate { .. } => false,
+        RequestBody::Topic { action } => match action.workspace() {
+            Some(ws) => ws == pane.workspace(),
+            None => true,
+        },
         RequestBody::RegisterAgent {
             workspace,
             pane: claimed,

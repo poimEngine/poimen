@@ -217,8 +217,13 @@ fn shepherd_aligned_builtin_skills_are_wired_to_roles() {
     assert!(skills.contains_key("poimen-control"));
     assert!(skills.contains_key("poimen-events"));
     assert!(skills["poimen-control"].body.contains("POIMEN_ENV"));
-    assert!(skills["poimen-events"].body.contains("poimen agent send"));
-    assert!(!skills["poimen-events"].body.contains("lease_generation"));
+    assert!(skills["poimen-events"].body.contains("poimen topic"));
+    assert!(
+        skills["poimen-events"]
+            .body
+            .contains("poimen_topic_publish")
+    );
+    assert!(skills["poimen-events"].body.contains("lease_generation"));
     assert!(skills["code-review"].body.contains("Correctness"));
     assert!(
         skills["poimen-orchestrate"]

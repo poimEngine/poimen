@@ -113,6 +113,9 @@ pub enum RequestBody {
     Coordinate {
         action: crate::coordination::Coordination,
     },
+    Topic {
+        action: crate::coordination::TopicAction,
+    },
     CreateAgent {
         policy: Box<crate::coordination::AgentPolicy>,
         program: String,
@@ -528,6 +531,9 @@ pub enum ResponseBody {
         task: Box<crate::capacity::CapacityTask>,
     },
     Coordination {
+        data: serde_json::Value,
+    },
+    Topic {
         data: serde_json::Value,
     },
     HelloOk {

@@ -88,6 +88,26 @@ El permiso del rol, el límite de acciones y la modalidad de lectura se heredan
 con el criterio más restrictivo. Estos controles regulan las operaciones de
 Poimen. Cada programa continúa ejecutándose con los permisos de su cuenta del sistema.
 
+## Bus de tópicos particionados
+
+Para colaborar por eventos sin acoplar paneles entre sí, Poimen expone tópicos persistentes en SQLite con particiones, grupos de consumo, `lease_generation` y límite opcional `max_messages`.
+
+```bash
+poimen topic create orders --workspace w1 --partitions 4 --max-messages 20
+poimen topic subscribe orders --workspace w1 --consumer worker-1 --group worker-pool
+poimen topic publish orders --workspace w1 --key mod-auth "Escribir pruebas de login"
+poimen topic tail orders --workspace w1 --limit 10
+poimen topic replay orders --workspace w1 --partition 0 --from 1
+poimen topic groups orders --workspace w1
+poimen topic list --workspace w1
+```
+
+- **Aislamiento por ejecución:** pasa `--run UUID` (o `run_uid` en MCP) para aislar tópicos, offsets, grupos y `max_messages` dentro de un run; los agentes lanzados dentro de un flujo gestionado quedan fijados automáticamente a su `run_uid`.
+- **Reparto sin clave:** si omites `--key`, el reparto round-robin persiste su contador `rr_seq` en SQLite y continúa en orden aunque se reinicie el daemon.
+- **Límite duro (`--max-messages`):** al llegar al tope, `publish` se rechaza con un error explícito; los reintentos idempotentes con el mismo `--message-uid` siguen devolviendo `deduplicated: true`.
+- **Aviso a suscriptores:** publicar avisa a los suscriptores vivos con lease en esa partición (los agentes sin MCP reciben el resumen sanitizado directamente en su terminal; nunca se inyecta texto en un diálogo de aprobación).
+- **Herramientas para agentes (MCP y `poimen agent coord`):** `poimen_topic_list`, `poimen_topic_create`, `poimen_topic_publish`, `poimen_topic_subscribe`, `poimen_topic_poll`, `poimen_topic_ack`, `poimen_topic_replay` y `poimen_topic_groups` (en CLI: `poimen agent coord topic-list`, `topic-publish`, `topic-poll`, `topic-ack`, etc.). `replay` y `tail` son de solo lectura y no mueven el offset de ningún grupo.
+
 ## Usar un cliente MCP
 
 Configura el cliente que corre dentro del panel del agente para iniciar un
