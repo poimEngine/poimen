@@ -116,6 +116,9 @@ pub enum RequestBody {
     Topic {
         action: crate::coordination::TopicAction,
     },
+    EventRun {
+        action: crate::coordination::EventRunAction,
+    },
     CreateAgent {
         policy: Box<crate::coordination::AgentPolicy>,
         program: String,
@@ -534,6 +537,9 @@ pub enum ResponseBody {
         data: serde_json::Value,
     },
     Topic {
+        data: serde_json::Value,
+    },
+    EventRun {
         data: serde_json::Value,
     },
     HelloOk {

@@ -11,6 +11,7 @@ mod clients;
 mod control;
 mod conversation;
 mod delegation;
+mod event_runs;
 mod issue_threads;
 mod page;
 mod patterns;
@@ -272,6 +273,7 @@ fn serve_inner(
         terminals: std::sync::OnceLock::new(),
     });
 
+    event_runs::recover(&shared)?;
     recovery::start(Arc::downgrade(&shared))?;
     patterns::start(Arc::downgrade(&shared), wake)?;
     plugins::start(Arc::downgrade(&shared))?;
@@ -469,6 +471,7 @@ fn handle_client(shared: Arc<Shared>, mut conn: UnixStream, client_id: ClientId)
             },
             _ if !greeted => err(ErrorCode::HandshakeRequired, "send hello first"),
             RequestBody::Coordinate { action } => mcp::handle(&shared, &conn, &lineage, action),
+            RequestBody::EventRun { action } => event_runs::handle(&shared, &conn, action),
             RequestBody::Topic { action } => topics::handle_operator(&shared, scope, action),
             RequestBody::CreateAgent {
                 policy,
@@ -2229,6 +2232,12 @@ fn authorize_peer(
     let Some(pane) = peer_pane(shared, lineage)? else {
         return Ok(None);
     };
+    if matches!(request, RequestBody::Topic { .. })
+        && lock(&shared.store).is_agent(pane).unwrap_or(true)
+    {
+        // Authenticated agents use Coordinate, which pins identity and run membership.
+        return Err(());
+    }
     if (spawn || matches!(request, RequestBody::Stop { .. }))
         && lock(&shared.store).is_agent(pane).unwrap_or(true)
     {
@@ -2428,6 +2437,7 @@ fn allowed_for_pane(
         | RequestBody::MarkSeen { .. } => false,
         // Handshake and authenticated coordination have separate checks.
         RequestBody::Hello { .. } | RequestBody::Coordinate { .. } => false,
+        RequestBody::EventRun { .. } => false,
         RequestBody::Topic { action } => match action.workspace() {
             Some(ws) => ws == pane.workspace(),
             None => true,

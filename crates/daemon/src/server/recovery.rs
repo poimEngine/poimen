@@ -36,10 +36,10 @@ pub(super) fn start(weak: Weak<Shared>) -> std::io::Result<()> {
                     }
                 }
             }
-            drop(shared);
             // A natural exit must release its reservation even without List
             // calls. A live holder requires no status RPC for this sweep.
             if check_liveness {
+                let _ = super::event_runs::reconcile(&shared);
                 review = Instant::now() + Duration::from_secs(2);
                 for (uid, id, process) in running {
                     if process.gone() {
@@ -48,6 +48,7 @@ pub(super) fn start(weak: Weak<Shared>) -> std::io::Result<()> {
                     }
                 }
             }
+            drop(shared);
             while let Some(ticket) = queue.take(Instant::now()) {
                 let result = work
                     .get(&ticket.uid)

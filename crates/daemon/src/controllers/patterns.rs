@@ -82,6 +82,9 @@ impl CompiledPattern {
         revision: &str,
         goal: &str,
     ) -> Result<Self, String> {
+        if flow.is_event_driven() {
+            return Err("use pattern run --confirm for event flows".into());
+        }
         validate_request_id(revision).map_err(|_| "invalid input revision")?;
         // Task projection includes the goal twice, in its name and body.
         let goal_bytes = serde_json::to_vec(goal).map_err(|e| e.to_string())?.len();

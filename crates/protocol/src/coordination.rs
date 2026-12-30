@@ -146,6 +146,69 @@ impl TopicAction {
     }
 }
 
+/// Operator/CLI actions over Flow v2 event-driven pattern runs (#554).
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
+pub enum EventRunAction {
+    Start {
+        #[serde(with = "workspace_id")]
+        workspace: WorkspaceId,
+        pattern_name: String,
+        flow_json: String,
+        goal: String,
+        cwd: String,
+        #[serde(default)]
+        confirm: bool,
+        #[serde(default)]
+        no_worktree: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        command_override: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        task_uid: Option<String>,
+    },
+    List {
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            with = "opt_workspace_id"
+        )]
+        workspace: Option<WorkspaceId>,
+    },
+    Status {
+        #[serde(with = "workspace_id")]
+        workspace: WorkspaceId,
+        run_uid: String,
+    },
+    Pause {
+        #[serde(with = "workspace_id")]
+        workspace: WorkspaceId,
+        run_uid: String,
+    },
+    Resume {
+        #[serde(with = "workspace_id")]
+        workspace: WorkspaceId,
+        run_uid: String,
+    },
+    Stop {
+        #[serde(with = "workspace_id")]
+        workspace: WorkspaceId,
+        run_uid: String,
+    },
+}
+
+impl EventRunAction {
+    pub fn workspace(&self) -> Option<WorkspaceId> {
+        match self {
+            Self::List { workspace } => *workspace,
+            Self::Start { workspace, .. }
+            | Self::Status { workspace, .. }
+            | Self::Pause { workspace, .. }
+            | Self::Resume { workspace, .. }
+            | Self::Stop { workspace, .. } => Some(*workspace),
+        }
+    }
+}
+
 /// Only an operator may supply an initial policy. Children receive the daemon's intersection.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -336,6 +399,16 @@ pub enum Coordination {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         max_output_bytes: Option<u32>,
     },
+    /// Explicitly declare that this agent is blocked; transitions its event pattern run to `stalled` with this reason.
+    ReportBlocked {
+        reason: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        details: Option<String>,
+    },
+    /// Return this agent's active pattern task context: goal, topology, topics, consumer group, and persona.
+    TaskContext {},
+    /// Finish the event run after verifying the goal. Only the coordinator may report completion.
+    ReportDone { summary: String },
 }
 
 impl Coordination {

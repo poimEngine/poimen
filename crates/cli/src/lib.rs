@@ -402,8 +402,11 @@ where
                 })?;
             if matches!(
                 rest.first().map(String::as_str),
-                Some("start" | "status" | "output" | "submit" | "consult" | "resume" | "cancel")
-            ) {
+                Some("start" | "output" | "submit" | "consult" | "cancel")
+            ) || (matches!(rest.first().map(String::as_str), Some("status" | "resume"))
+                && rest.len() >= 3
+                && rest[2] != "--workspace")
+            {
                 pattern_control::run(&runtime, &rest)
             } else {
                 roles_cli::run_pattern(&runtime, &rest)

@@ -88,6 +88,30 @@ impl PoimenClient {
         self.negotiated_version
     }
 
+    pub fn event_run(
+        &mut self,
+        action: poimen_protocol::coordination::EventRunAction,
+    ) -> Result<serde_json::Value, SdkError> {
+        match self.call_until(
+            RequestBody::EventRun { action },
+            Instant::now() + Duration::from_secs(120),
+        )? {
+            ResponseBody::EventRun { data } => Ok(data),
+            ResponseBody::Error { code, message } => Err(SdkError::Daemon { code, message }),
+            _ => Err(SdkError::UnexpectedResponse("expected event_run".into())),
+        }
+    }
+    pub fn topic(
+        &mut self,
+        action: poimen_protocol::coordination::TopicAction,
+    ) -> Result<serde_json::Value, SdkError> {
+        match self.call(RequestBody::Topic { action })? {
+            ResponseBody::Topic { data } => Ok(data),
+            ResponseBody::Error { code, message } => Err(SdkError::Daemon { code, message }),
+            _ => Err(SdkError::UnexpectedResponse("expected topic".into())),
+        }
+    }
+
     pub fn call(&mut self, body: RequestBody) -> Result<ResponseBody, SdkError> {
         self.call_until(body, Instant::now() + Duration::from_secs(10))
     }

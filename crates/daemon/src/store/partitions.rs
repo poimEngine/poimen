@@ -567,7 +567,7 @@ impl Store {
         let storage_key = scoped_topic_key(run_uid, name)?;
         let rec = self
             .get_bus_topic(&storage_key)?
-            .filter(|r| r.workspace == workspace)
+            .filter(|r| r.workspace == workspace && r.run_uid == run_uid)
             .ok_or_else(|| PartitionError::NotFound(format!("unknown topic {name:?}")))?;
         Ok((storage_key, rec))
     }
@@ -609,6 +609,15 @@ impl Store {
     ) -> Result<PublishOutcome, PartitionError> {
         validate_topic_slug(sender).map_err(|e| PartitionError::InvalidInput(e.to_string()))?;
         let (storage_key, rec) = self.require_scoped_topic(name, workspace, run_uid)?;
+        if let Some(id) = run_uid
+            && self
+                .get_event_run(id)?
+                .is_some_and(|r| r.state.is_terminal())
+        {
+            return Err(PartitionError::InvalidInput(
+                "event run has finished".into(),
+            ));
+        }
         if rec.owner_only && rec.owner != sender {
             return Err(PartitionError::NotOwner {
                 expected: rec.owner,
@@ -640,18 +649,18 @@ impl Store {
         validate_payload(payload).map_err(|e| PartitionError::InvalidInput(e.to_string()))?;
 
         // Idempotent deduplication by message_uid (checked before max_messages cap).
-        if let Some(existing) = self
+        if let Some((key,existing)) = self
             .conn
             .query_row(
                 "SELECT topic, partition, offset, message_uid, subtask_key, payload, created_at_ms, sender
                  FROM bus_partition_messages WHERE message_uid = ?1",
                 [message_uid.to_string()],
-                parse_msg_row,
+                |r| Ok((r.get::<_,String>(0)?,parse_msg_row(r)?)),
             )
             .optional()
             .map_err(db_err)?
         {
-            if existing.topic != rec.topic {
+            if key != storage_key {
                 return Err(PartitionError::Conflict(
                     "message_uid already belongs to another topic".into(),
                 ));
@@ -672,10 +681,23 @@ impl Store {
                 )
                 .map_err(db_err)?;
             if total >= u64::from(limit) {
-                return Err(PartitionError::LimitReached {
+                let error = PartitionError::LimitReached {
                     topic: rec.topic.clone(),
                     limit,
-                });
+                };
+                if let Some(id) = rec.run_uid
+                    && self
+                        .get_event_run(id)?
+                        .is_some_and(|r| !r.state.suppresses_wake())
+                {
+                    self.set_event_run_state(
+                        id,
+                        super::event_runs::EventRunState::Stalled,
+                        Some(&error.to_string()),
+                        now_ms,
+                    )?;
+                }
+                return Err(error);
             }
         }
 
@@ -724,6 +746,14 @@ impl Store {
                     ],
                 )
                 .map_err(db_err)?;
+            if let Some(id) = rec.run_uid {
+                self.conn
+                    .execute(
+                        "UPDATE event_pattern_runs SET updated_at_ms=?2 WHERE run_uid=?1",
+                        params![id.to_string(), now_ms],
+                    )
+                    .map_err(db_err)?;
+            }
             Ok(next_offset)
         })();
         let next_offset = match write_res {

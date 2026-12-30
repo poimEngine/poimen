@@ -15,7 +15,7 @@ use poimen_config::{
 use poimen_daemon::adapters::maybe_create_git_worktree;
 use poimen_daemon::{current_uid, read_meta, session_dir};
 use poimen_domain::topology::WorkspaceId;
-use poimen_protocol::{MessageKindInfo, RequestBody, ResponseBody};
+use poimen_protocol::{MessageKindInfo, RequestBody, ResponseBody, coordination::EventRunAction};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
@@ -192,6 +192,24 @@ pub fn plan_pattern(args: &[String]) -> Result<(), CliError> {
     let flow =
         poimen_config::catalog::load_reference(path).map_err(|e| runtime_err("invalid_flow", e))?;
     let config = load_env()?.config;
+    if flow.is_event_driven() {
+        if let Some(d) = poimen_config::patterns::validate_flow_with_config(&flow, &config)
+            .into_iter()
+            .find(|d| d.is_error())
+        {
+            return Err(runtime_err("invalid_pattern", d.message));
+        }
+        let ready: Vec<_> = flow
+            .nodes
+            .iter()
+            .filter(|n| n.start)
+            .map(|n| &n.id)
+            .collect();
+        print_json(
+            &json!({"ok":true,"preview":true,"ready":ready,"flow":flow,"revision":revision,"goal":goal}),
+        );
+        return Ok(());
+    }
     let compiled = poimen_daemon::controllers::patterns::CompiledPattern::compile(
         flow, &config, revision, &goal,
     )
@@ -227,6 +245,9 @@ pub fn run_pattern(runtime_dir: &Path, args: &[String]) -> Result<(), CliError> 
         "duplicate" => run_pattern_duplicate(&env, &args[1..]),
         "validate" => run_pattern_validate(&env, &args[1..]),
         "delete" => run_pattern_delete(&env, &args[1..]),
+        "runs" | "pause" | "resume" | "status" | "stop" => {
+            event_control(runtime_dir, sub, &args[1..])
+        }
         "run" => run_pattern_launch(runtime_dir, &env, &args[1..]),
         other => Err(usage(format!("unknown pattern subcommand {other:?}"))),
     }
@@ -633,6 +654,51 @@ fn run_pattern_delete(env: &LoadedEnv, args: &[String]) -> Result<(), CliError> 
     Ok(())
 }
 
+fn event_control(runtime: &Path, op: &str, args: &[String]) -> Result<(), CliError> {
+    let mut client = connect_daemon(runtime)?;
+    let (uid, ws) = match args {
+        [] if op == "runs" => (None, None),
+        [flag, w] if op == "runs" && flag == "--workspace" => (None, Some(w)),
+        [id] => (Some(id), None),
+        [w, id] => (Some(id), Some(w)),
+        [id, flag, w] if flag == "--workspace" => (Some(id), Some(w)),
+        _ => {
+            return Err(usage(
+                "poimen pattern runs | status|pause|resume|stop RUN [--workspace W]",
+            ));
+        }
+    };
+    let ws = ws
+        .map(|s| s.parse().map_err(|_| usage("invalid workspace")))
+        .transpose()?;
+    let action = if op == "runs" && uid.is_none() {
+        EventRunAction::List { workspace: ws }
+    } else {
+        let workspace = crate::topic::resolve_workspace(&mut client, ws)?;
+        let run_uid = uid.ok_or_else(|| usage("missing run uid"))?.to_owned();
+        match op {
+            "pause" => EventRunAction::Pause { workspace, run_uid },
+            "resume" => EventRunAction::Resume { workspace, run_uid },
+            "stop" => EventRunAction::Stop { workspace, run_uid },
+            "status" => EventRunAction::Status { workspace, run_uid },
+            _ => return Err(usage("poimen pattern runs [--workspace W]")),
+        }
+    };
+    send_event(&mut client, action)
+}
+
+fn send_event(
+    client: &mut crate::client::DaemonClient,
+    action: EventRunAction,
+) -> Result<(), CliError> {
+    let data = client
+        .0
+        .event_run(action)
+        .map_err(|e| runtime_err("event_run", e.to_string()))?;
+    print_json(&data);
+    Ok(())
+}
+
 fn run_pattern_launch(
     runtime_dir: &Path,
     env: &LoadedEnv,
@@ -651,9 +717,27 @@ fn run_pattern_launch(
     let mut no_prompt_paste = false;
     let mut task_parts: Vec<String> = Vec::new();
 
+    let mut confirm = false;
+    let mut task_uid = None;
     let mut i = 1;
     while i < args.len() {
         match args[i].as_str() {
+            "--" => {
+                task_parts.extend_from_slice(&args[i + 1..]);
+                break;
+            }
+            "--confirm" | "--yes" => {
+                confirm = true;
+                i += 1;
+            }
+            "--task-id" => {
+                task_uid = Some(
+                    args.get(i + 1)
+                        .ok_or_else(|| usage("missing task id"))?
+                        .clone(),
+                );
+                i += 2;
+            }
             "--workspace" => {
                 let v = args
                     .get(i + 1)
@@ -705,7 +789,40 @@ fn run_pattern_launch(
         .map(|dir| load_env_at(Some(dir)))
         .transpose()?;
     let env = target_env.as_ref().unwrap_or(env);
+    let resolved = poimen_config::patterns::resolve_pattern(&env.config_root, &env.cwd, name);
+    if let Ok(ref pattern) = resolved
+        && pattern.flow.is_event_driven()
+    {
+        if !confirm {
+            return Err(usage(
+                "review with pattern show and pass --confirm to launch agents",
+            ));
+        }
+        if shell_fallback || no_prompt_paste {
+            return Err(usage("event patterns require role delivery"));
+        }
+        let mut client = connect_daemon(runtime_dir)?;
+        let workspace = crate::topic::resolve_workspace(&mut client, workspace_override)?;
+        let action = EventRunAction::Start {
+            workspace,
+            pattern_name: pattern.name.clone(),
+            flow_json: serde_json::to_string(&pattern.flow).map_err(|e| usage(e.to_string()))?,
+            goal: task_parts.join(" "),
+            cwd: env.cwd.display().to_string(),
+            confirm,
+            no_worktree,
+            command_override,
+            task_uid,
+        };
+        return send_event(&mut client, action);
+    }
+    if task_uid.is_some() {
+        return Err(usage("--task-id requires an event pattern"));
+    }
     let Some(pattern) = env.config.patterns.get(name) else {
+        if let Err(e) = resolved {
+            return Err(runtime_err("unknown_pattern", e));
+        }
         return Err(runtime_err(
             "unknown_pattern",
             format!("unknown pattern {name:?} (run `poimen pattern list`)"),
