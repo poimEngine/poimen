@@ -2,9 +2,15 @@
 name = "poimen-vt"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
 publish.workspace = true
 
 [dependencies]
 alacritty_terminal = "0.26.0"
 serde_json = "1.0.157"
+
+[[bench]]
+name = "vt_core"
+path = "../../benches/core/vt_parser.rs"
+harness = false
