@@ -156,3 +156,61 @@ fn send_op(thread: Uuid, vendor: &str) -> Operation {
         vendor: Some(vendor.into()),
     }
 }
+
+#[test]
+fn unlinking_account_blocks_queued_messages_instead_of_switching_to_new_default() {
+    let d = Daemon::start("accounts-queue");
+    d.configure(&format!(
+        "[vendors.claude]\ncommand = {AGENT:?}\nargs = [\"whoami_steps\"]\nacp_mode = \"ask\""
+    ));
+    let profile = |alias: &str| {
+        format!(
+            "profile:{}",
+            d.root.join(format!("profile-{alias}")).display()
+        )
+    };
+
+    accounts(&d, "a", None);
+    let ta = create(&d, Some("a")).unwrap();
+    assert_eq!(d.send(ta, "claude", "step1"), "working");
+    // Queue a second message while turn 1 is still running on account A.
+    assert_eq!(d.send(ta, "claude", "step2"), "queued");
+    assert_eq!(d.waiting(ta), vec!["step2"]);
+
+    // Switch default A -> B and unlink A before the queued message can start.
+    accounts(&d, "b", Some("a"));
+    d.step("step1");
+    until("turn 1 finishes", || d.endings(ta).len() == 1);
+    until("queue pauses for unlinked account", || d.queue(ta).paused);
+
+    let q = d.queue(ta);
+    assert!(q.paused);
+    assert!(d.info(ta).paused);
+    assert_eq!(d.waiting(ta), vec!["step2"]);
+    assert_eq!(d.endings(ta).len(), 1, "queued turn must not run on B");
+    assert_eq!(
+        d.message(send_op(ta, "claude")),
+        "account_unavailable",
+        "sending while A is unlinked must report account_unavailable"
+    );
+
+    // Reconnect A (keeping B as default), close the live agent so a fresh process
+    // is launched, resume the queue, and verify step2 runs with A (never B).
+    accounts(&d, "b", None);
+    d.call(Operation::ThreadClose { thread: ta });
+    until("old agent closed", || !d.info(ta).agent);
+    d.resume(ta);
+    d.step("step2");
+    until("queued turn completes on reconnected A", || {
+        d.endings(ta).len() == 2
+    });
+    let text = d.text(ta, ItemKind::AgentMessage);
+    assert!(
+        text.contains(&format!("{}|<step2>", profile("a"))),
+        "step2 must use reconnected account A, got: {text}"
+    );
+    assert!(
+        !text.contains(&profile("b")),
+        "thread must never switch to default account B, got: {text}"
+    );
+}

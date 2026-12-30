@@ -738,6 +738,7 @@ mod tests {
             default: true,
             unlinked_ms: None,
             workspaces: vec![],
+            authorized_peers: vec![],
         }
     }
 
