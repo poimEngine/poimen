@@ -15,7 +15,9 @@
 //!   widen permissions.
 
 use crate::patterns_studio::forms::{FormAction, FormField, NEW_ROLE_OPTION};
-use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
+use crossterm::event::{
+    KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
+};
 use poimen_config::patterns::resolve_all_patterns;
 use poimen_config::skills::explain_skills;
 use poimen_config::{
@@ -29,6 +31,7 @@ use ratatui::layout::{Constraint, Direction, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Clear, Paragraph, Wrap};
+use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
@@ -156,6 +159,8 @@ pub struct RolesSkillsStudio {
     pub spawn_task: String,
     dialog: Option<ActiveDialog>,
     editor_target: Option<EditorTarget>,
+    last_list_area: Cell<Rect>,
+    last_list_offset: Cell<usize>,
     pub notice: String,
 }
 
@@ -185,6 +190,8 @@ impl RolesSkillsStudio {
             spawn_task: String::new(),
             dialog: None,
             editor_target: None,
+            last_list_area: Cell::new(Rect::default()),
+            last_list_offset: Cell::new(0),
             notice: String::new(),
         };
         s.reload(config)?;
@@ -558,6 +565,96 @@ impl RolesSkillsStudio {
         }
     }
 
+    pub fn handle_mouse(&mut self, mouse: MouseEvent) -> RolesSkillsEffect {
+        if self.dialog.is_some() {
+            return RolesSkillsEffect::Stay;
+        }
+        match mouse.kind {
+            MouseEventKind::ScrollDown => match self.tab {
+                StudioTab::Roles => {
+                    if self.selected_role < self.roles.len() {
+                        self.selected_role += 1;
+                        self.scroll_y = 0;
+                    }
+                }
+                StudioTab::Skills => {
+                    if self.selected_skill + 1 < self.skills.len() {
+                        self.selected_skill += 1;
+                        self.scroll_y = 0;
+                    }
+                }
+                StudioTab::Spawn => {
+                    if self.spawn_skill_cursor + 1 < self.spawn_skills.len() {
+                        self.spawn_skill_cursor += 1;
+                    }
+                }
+            },
+            MouseEventKind::ScrollUp => match self.tab {
+                StudioTab::Roles => {
+                    self.selected_role = self.selected_role.saturating_sub(1);
+                    self.scroll_y = 0;
+                }
+                StudioTab::Skills => {
+                    self.selected_skill = self.selected_skill.saturating_sub(1);
+                    self.scroll_y = 0;
+                }
+                StudioTab::Spawn => {
+                    self.spawn_skill_cursor = self.spawn_skill_cursor.saturating_sub(1);
+                }
+            },
+            MouseEventKind::Down(MouseButton::Left) => {
+                let area = self.last_list_area.get();
+                if area.width > 0
+                    && area.height > 0
+                    && mouse.column >= area.x
+                    && mouse.column < area.x + area.width
+                    && mouse.row >= area.y
+                    && mouse.row < area.y + area.height
+                {
+                    let idx = self.last_list_offset.get() + (mouse.row - area.y) as usize;
+                    match self.tab {
+                        StudioTab::Skills if idx < self.skills.len() => {
+                            self.selected_skill = idx;
+                            self.scroll_y = 0;
+                            return self.toggle_selected_skill_global();
+                        }
+                        StudioTab::Roles if idx <= self.roles.len() => {
+                            self.selected_role = idx;
+                            self.scroll_y = 0;
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            _ => {}
+        }
+        RolesSkillsEffect::Stay
+    }
+
+    fn toggle_selected_skill_global(&mut self) -> RolesSkillsEffect {
+        if let Some(doc) = self.skills.get(self.selected_skill).cloned() {
+            let next_global = !doc.is_global;
+            match mutate_skills_list_in_toml(
+                &self.user_config_path(),
+                "global",
+                &doc.name,
+                next_global,
+            ) {
+                Ok(_) => {
+                    let live = self.live_agents_using_skill(&doc.name);
+                    let _ = self.reload_from_disk();
+                    self.notice = Self::next_start_notice(
+                        &format!("skill {:?} global={next_global}", doc.name),
+                        &live,
+                    );
+                    return RolesSkillsEffect::ConfigChanged;
+                }
+                Err(e) => self.notice = format!("Failed toggling global: {e}"),
+            }
+        }
+        RolesSkillsEffect::Stay
+    }
+
     pub fn handle_key(&mut self, key: KeyEvent) -> RolesSkillsEffect {
         if key.kind == KeyEventKind::Release {
             return RolesSkillsEffect::Stay;
@@ -679,28 +776,7 @@ impl RolesSkillsStudio {
                     };
                 }
             }
-            KeyCode::Char('g') => {
-                if let Some(doc) = self.skills.get(self.selected_skill).cloned() {
-                    let next_global = !doc.is_global;
-                    match mutate_skills_list_in_toml(
-                        &self.user_config_path(),
-                        "global",
-                        &doc.name,
-                        next_global,
-                    ) {
-                        Ok(_) => {
-                            let live = self.live_agents_using_skill(&doc.name);
-                            let _ = self.reload_from_disk();
-                            self.notice = Self::next_start_notice(
-                                &format!("skill '{}' global={next_global}", doc.name),
-                                &live,
-                            );
-                            return RolesSkillsEffect::ConfigChanged;
-                        }
-                        Err(e) => self.notice = format!("Failed toggling global: {e}"),
-                    }
-                }
-            }
+            KeyCode::Char('g') => return self.toggle_selected_skill_global(),
             KeyCode::Char('d') => {
                 if let Some(doc) = self.skills.get(self.selected_skill).cloned() {
                     let next_disabled = !doc.is_disabled;
@@ -1237,10 +1313,16 @@ impl RolesSkillsStudio {
             .constraints([Constraint::Length(left_w), Constraint::Min(25)])
             .split(area);
 
+        let role_total = self.roles.len() + 1;
         let left_block = Block::default()
             .borders(Borders::ALL)
             .border_set(box_border(ascii))
-            .title(" Roles ");
+            .title(format!(" Roles ({}) ", self.roles.len()))
+            .title_bottom(format!(
+                " j/k  {}/{} ",
+                (self.selected_role + 1).min(role_total),
+                role_total
+            ));
         let left_inner = left_block.inner(panes[0]);
         frame.render_widget(left_block, panes[0]);
 
@@ -1250,6 +1332,8 @@ impl RolesSkillsStudio {
         } else {
             0
         };
+        self.last_list_area.set(left_inner);
+        self.last_list_offset.set(offset);
         let mut rows: Vec<Line<'_>> = Vec::new();
         for idx in offset..(self.roles.len() + 1).min(offset + vis_h) {
             let is_sel = idx == self.selected_role;
@@ -1362,16 +1446,24 @@ impl RolesSkillsStudio {
     }
 
     fn render_skills_tab(&self, frame: &mut Frame<'_>, area: Rect, ascii: bool, sel_style: Style) {
-        let left_w = if area.width >= 100 { 32 } else { 24 };
+        let left_w = if area.width >= 100 { 32 } else { 26 };
         let panes = Layout::default()
             .direction(Direction::Horizontal)
             .constraints([Constraint::Length(left_w), Constraint::Min(25)])
             .split(area);
 
-        let left_block = Block::default()
+        let skill_total = self.skills.len();
+        let mut left_block = Block::default()
             .borders(Borders::ALL)
             .border_set(box_border(ascii))
-            .title(" Skills ");
+            .title(format!(" Skills ({skill_total}) "));
+        if skill_total > 0 {
+            left_block = left_block.title_bottom(format!(
+                " j/k  {}/{} ",
+                (self.selected_skill + 1).min(skill_total),
+                skill_total
+            ));
+        }
         let left_inner = left_block.inner(panes[0]);
         frame.render_widget(left_block, panes[0]);
 
@@ -1381,6 +1473,8 @@ impl RolesSkillsStudio {
         } else {
             0
         };
+        self.last_list_area.set(left_inner);
+        self.last_list_offset.set(offset);
         let mut rows = Vec::new();
         for (i, doc) in self.skills.iter().enumerate().skip(offset).take(vis_h) {
             let is_sel = i == self.selected_skill;
@@ -1395,7 +1489,12 @@ impl RolesSkillsStudio {
                 if doc.is_global { "G" } else { "" },
                 if doc.is_disabled { "!" } else { "" }
             );
-            let text = format!("{mark}{tag}{} {}", flags, doc.name);
+            let suffix = if flags.is_empty() {
+                String::new()
+            } else {
+                format!(" ({flags})")
+            };
+            let text = format!("{mark} {tag} {}{suffix}", doc.name);
             rows.push(Line::from(Span::styled(
                 text,
                 if is_sel { sel_style } else { Style::default() },
@@ -1455,6 +1554,8 @@ impl RolesSkillsStudio {
     }
 
     fn render_spawn_tab(&self, frame: &mut Frame<'_>, area: Rect, ascii: bool, sel_style: Style) {
+        self.last_list_area.set(Rect::default());
+        self.last_list_offset.set(0);
         let block = Block::default()
             .borders(Borders::ALL)
             .border_set(box_border(ascii))
