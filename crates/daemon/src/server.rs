@@ -9,6 +9,7 @@ use crate::store::coordination::Scope;
 use poimen_protocol::coordination::{COORDINATION, EVIDENCE};
 mod antigravity_quota;
 mod clients;
+mod codex_quota;
 mod control;
 mod conversation;
 mod delegation;
