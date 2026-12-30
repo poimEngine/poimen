@@ -2,8 +2,8 @@
 //! Only references are stored; status comes from the provider's own CLI.
 use crate::json_cli::CliError;
 use poimen_config::accounts::{
-    Access, Account, accounts_file, check_profile, find, load_accounts, parse_utc, prefer_in,
-    profile_env, save_accounts, set_default,
+    Access, Account, accounts_file, authorize_peer, check_profile, find, load_accounts, parse_utc,
+    prefer_in, profile_env, revoke_peer, save_accounts, set_default,
 };
 use poimen_config::{config_root, load as load_config};
 use serde_json::{Value, json};
@@ -13,7 +13,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-const USAGE: &str = "usage: poimen account add PROVIDER ALIAS [--profile DIR] [--access subscription|api_key|unknown] [--default] | list | check [ALIAS|ID] | default ALIAS [--workspace W] | rename ALIAS NEW | unlink ALIAS|ID [--yes] | login ALIAS";
+const USAGE: &str = "usage: poimen account add PROVIDER ALIAS [--profile DIR] [--access subscription|api_key|unknown] [--default] | list | check [ALIAS|ID] | default ALIAS [--workspace W] | authorize ALIAS --peer PEER [--revoke] | rename ALIAS NEW | unlink ALIAS|ID [--yes] | login ALIAS";
 const PROBE_TIMEOUT: Duration = Duration::from_secs(20);
 
 fn usage() -> CliError {
@@ -74,6 +74,7 @@ fn describe(a: &Account) -> Value {
         "default": a.default,
         "unlinked": !a.active(),
         "workspaces": a.workspaces,
+        "authorized_peers": a.authorized_peers,
     })
 }
 
@@ -142,6 +143,7 @@ pub fn run(args: &[String]) -> Result<(), CliError> {
                 default: false,
                 unlinked_ms: None,
                 workspaces: Vec::new(),
+                authorized_peers: Vec::new(),
             });
             if first || make_default {
                 set_default(&mut accounts, &id).map_err(io)?;
@@ -162,6 +164,30 @@ pub fn run(args: &[String]) -> Result<(), CliError> {
             }
             save(&path, &accounts)?;
             print(&json!({ "ok": true, "default": id, "workspace": workspace }));
+        }
+        "authorize" => {
+            let peer = option(&mut args, "--peer")?.ok_or_else(usage)?;
+            let revoke = flag(&mut args, "--revoke");
+            let [sel] = <[String; 1]>::try_from(args).map_err(|_| usage())?;
+            let id = selected(&mut accounts, &sel)?.id.clone();
+            let peer_norm = peer.trim().to_ascii_lowercase();
+            let revoked = if revoke {
+                revoke_peer(&mut accounts, &id, &peer_norm)
+                    .map_err(|e| fail("invalid_peer", e.to_string()))?
+            } else {
+                authorize_peer(&mut accounts, &id, &peer_norm)
+                    .map_err(|e| fail("invalid_peer", e.to_string()))?;
+                false
+            };
+            save(&path, &accounts)?;
+            let out = accounts.iter().find(|a| a.id == id).map(describe);
+            print(&json!({
+                "ok": true,
+                "account": out,
+                "peer": peer_norm,
+                "authorized": !revoke,
+                "revoked": revoked,
+            }));
         }
         "rename" => {
             let [sel, new] = <[String; 2]>::try_from(args).map_err(|_| usage())?;
