@@ -664,6 +664,9 @@ impl Session<'_> {
                 if self.pane.is_some() {
                     return Err("forbidden");
                 }
+                if flow.is_event_driven() {
+                    return Err("invalid_graph");
+                }
                 self.authorize(&workspace)?;
                 let (profile, catalog) = super::patterns::catalog(shared, &cwd, &flow)?;
                 let mut compiled = crate::controllers::patterns::CompiledPattern::compile(

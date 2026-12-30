@@ -347,6 +347,10 @@ fn execute(
             super::topics::handle_agent(shared, pane, attempt, &scope.policy.name, action)
                 .map_err(|(code, msg)| CoordErr::with_msg(code, msg))
         }
+        action @ (TaskContext {} | ReportBlocked { .. } | ReportDone { .. }) => {
+            super::event_runs::agent(shared, pane, attempt, action)
+                .map_err(|(code, msg)| CoordErr::with_msg(code, msg))
+        }
         RunChecks {
             command,
             cwd,

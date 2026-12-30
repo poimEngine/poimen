@@ -18,7 +18,7 @@ const MAX_LIMIT: usize = 500;
 const WAKE_TIMEOUT: Duration = Duration::from_millis(250);
 const NON_MCP_EXCERPT_CHARS: usize = 160;
 
-fn now_ms() -> i64 {
+pub(super) fn now_ms() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_millis() as i64)
@@ -96,6 +96,13 @@ fn wake_subscribers(
     let ws_str = workspace.to_string();
     let targets = {
         let store = lock(&shared.store);
+        if let Some(id) = run_uid
+            && store
+                .get_event_run(id)
+                .map_or(true, |r| r.is_some_and(|r| r.state.suppresses_wake()))
+        {
+            return Vec::new();
+        }
         let Ok(consumers) = PartitionController::subscribers_for_partition(
             &store, topic, &ws_str, run_uid, partition, sender,
         ) else {
@@ -107,6 +114,7 @@ fn wake_subscribers(
         let Ok(agents) = store.list_agents(Some(workspace)) else {
             return Vec::new();
         };
+        drop(store);
         let reg = lock(&shared.registry);
         consumers
             .into_iter()
@@ -347,10 +355,22 @@ fn resolve_agent_run(
     requested: Option<&str>,
 ) -> Result<Option<Uuid>, (ErrorCode, String)> {
     let parsed = parse_opt_uuid(requested, "run_uid")?;
-    let bound = lock(&shared.store)
-        .pattern_actor(pane, attempt)
-        .ok()
-        .map(|(run, _)| run);
+    let db = lock(&shared.store);
+    let internal = |e: std::io::Error| (ErrorCode::Internal, e.to_string());
+    let bound = db
+        .find_event_agent_by_pane(&pane.to_string(), attempt)
+        .map_err(internal)?
+        .map(|a| a.run_uid)
+        .or_else(|| db.pattern_actor(pane, attempt).ok().map(|(run, _)| run));
+    if bound.is_none()
+        && let Some(id) = parsed
+        && db.get_event_run(id).map_err(internal)?.is_some()
+    {
+        return Err((
+            ErrorCode::PermissionDenied,
+            "not a member of this run".into(),
+        ));
+    }
     match (bound, parsed) {
         (Some(own), Some(other)) if own != other => Err((
             ErrorCode::PermissionDenied,
@@ -371,11 +391,38 @@ pub(super) fn handle_agent(
 ) -> Result<Value, (ErrorCode, String)> {
     let ws = pane.workspace();
     let ws_str = ws.to_string();
+    if let Some(agent) = lock(&shared.store)
+        .find_event_agent_by_pane(&pane.to_string(), attempt)
+        .map_err(|e| (ErrorCode::Internal, e.to_string()))?
+    {
+        use Coordination::*;
+        let allowed = match &action {
+            TopicCreate { .. } => false,
+            TopicPublish { topic, .. } => agent.publishes.contains(topic),
+            TopicPoll { topic, group, .. }
+            | TopicSubscribe { topic, group, .. }
+            | TopicAck { topic, group, .. } => {
+                agent.consumes.contains(topic)
+                    && group.as_ref().is_none_or(|g| g == &agent.consumer_group)
+            }
+            TopicReplay { topic, .. } => {
+                agent.consumes.contains(topic) || agent.publishes.contains(topic)
+            }
+            _ => true,
+        };
+        if !allowed {
+            return Err((
+                ErrorCode::PermissionDenied,
+                "outside declared topics or group".into(),
+            ));
+        }
+    }
     match action {
         Coordination::TopicList { run_uid } => {
             let run = resolve_agent_run(shared, pane, attempt, run_uid.as_deref())?;
             let topics = PartitionController::list_topics(&lock(&shared.store), Some(&ws_str), run)
                 .map_err(map_err)?;
+            let topics: Vec<_> = topics.into_iter().filter(|t| t.run_uid == run).collect();
             Ok(json!({ "topics": topics }))
         }
         Coordination::TopicCreate {

@@ -27,6 +27,8 @@ const TABLES: &[&str] = &[
     "bus_partition_messages",
     "bus_group_leases",
     "bus_group_members",
+    "event_pattern_runs",
+    "event_pattern_agents",
     "autonomy_decisions",
     "managed_patterns",
     "pattern_outputs",
