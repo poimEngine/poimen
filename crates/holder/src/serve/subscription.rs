@@ -4,7 +4,7 @@ use super::{Shared, error, lock, reply};
 use crate::output::BoundedOutputQueue;
 use poimen_protocol::{
     ErrorCode, ExitInfo, FrameError,
-    holder::{HolderResponseBody as Response, MAX_CHUNK_BYTES},
+    holder::{DrainInfo, HolderResponseBody as Response, MAX_CHUNK_BYTES},
 };
 use std::net::Shutdown;
 use std::os::unix::net::UnixStream;
@@ -16,7 +16,7 @@ const MAX_SUBSCRIBERS: usize = 64;
 #[derive(Default)]
 struct Backlog {
     queue: BoundedOutputQueue,
-    exit: Option<ExitInfo>,
+    exit: Option<(ExitInfo, Option<DrainInfo>)>,
     cancelled: bool,
     lagged: bool,
 }
@@ -36,8 +36,8 @@ impl Mailbox {
         pending.lagged = !pending.queue.try_append(data);
         self.ready.notify_one();
     }
-    pub(super) fn exit(&self, exit: ExitInfo) {
-        lock(&self.backlog).exit = Some(exit);
+    pub(super) fn exit(&self, exit: ExitInfo, drain: Option<DrainInfo>) {
+        lock(&self.backlog).exit = Some((exit, drain));
         self.ready.notify_one();
     }
 
@@ -60,8 +60,8 @@ impl Mailbox {
                             data,
                         });
                     }
-                    if let Some(exit) = pending.exit {
-                        break Some(Response::Exited { exit });
+                    if let Some((exit, drain)) = pending.exit {
+                        break Some(Response::Exited { exit, drain });
                     }
                     pending = self.ready.wait(pending).unwrap_or_else(|e| e.into_inner());
                 }
@@ -115,7 +115,7 @@ impl<'a> Subscription<'a> {
             if state.exit.is_none() {
                 state.subscribers.push(mailbox.clone());
             }
-            (offset, data, state.exit)
+            (offset, data, state.exit.map(|e| (e, state.drain)))
         };
         let mut sub = Self {
             shared,
@@ -142,8 +142,8 @@ impl<'a> Subscription<'a> {
                 },
             )?;
         }
-        if let Some(exit) = exit {
-            reply(w, 0, Response::Exited { exit })?;
+        if let Some((exit, drain)) = exit {
+            reply(w, 0, Response::Exited { exit, drain })?;
             return Ok(None);
         }
         let inbox = sub.mailbox.clone();

@@ -167,6 +167,8 @@ mod tests {
                 holder: None,
                 attempt: None,
                 topology: None,
+                seen_at_ms: None,
+                drain: None,
             },
         )
     }

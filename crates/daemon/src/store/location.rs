@@ -4,7 +4,8 @@ use crate::topology_state::{
     PersistedTopology, default_machine_id, read_topology, save_persisted_topology,
 };
 use crate::transport::{current_uid, default_runtime_dir, ensure_owned_dir};
-use rusqlite::{Connection, DatabaseName, OpenFlags};
+use rusqlite::backup::Progress;
+use rusqlite::{Connection, MAIN_DB, OpenFlags};
 use std::fs::{self, File, OpenOptions};
 use std::io;
 use std::os::unix::ffi::OsStrExt;
@@ -219,7 +220,7 @@ fn migrate(legacy: &Path, dir: &Path, uid: u32) -> io::Result<()> {
     let staged = stage.join("state.db");
     private_file(&staged, uid)?;
     source
-        .backup(DatabaseName::Main, &staged, None)
+        .backup(MAIN_DB, &staged, None::<fn(Progress)>)
         .map_err(db_err)?;
     let copy = Connection::open(&staged).map_err(db_err)?;
     integrity(&copy)?;
@@ -252,7 +253,7 @@ fn migrate(legacy: &Path, dir: &Path, uid: u32) -> io::Result<()> {
     // Keep an independent, checkpointed recovery copy outside the volatile runtime.
     let backup = stage.join("before-v1.db");
     private_file(&backup, uid)?;
-    copy.backup(DatabaseName::Main, &backup, None)
+    copy.backup(MAIN_DB, &backup, None::<fn(Progress)>)
         .map_err(db_err)?;
     let saved = Connection::open(&backup).map_err(db_err)?;
     integrity(&saved)?;

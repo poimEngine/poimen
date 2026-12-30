@@ -2,8 +2,8 @@ use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use poimen_config::{KeymapConfig, ThemeConfig, TuiConfig};
 use poimen_domain::session::SessionId;
 use poimen_domain::topology::{TabId, WorkspaceId};
-use poimen_protocol::StateInfo;
 use poimen_protocol::holder::{ScreenColor, ScreenRow, ScreenRun, ScreenSnapshot};
+use poimen_protocol::{ExitInfo, StateInfo};
 use poimen_tui::activity::{ActivityTracker, AgentActivity, looks_blocked_prompt};
 use poimen_tui::commands::{PaletteCommand, parse_command};
 use poimen_tui::focus::{Action, FocusMode, InputRouter};
@@ -463,6 +463,68 @@ fn activity_tracker_detects_working_blocked_and_unseen_attention() {
     // Focusing the blocked session clears its unseen badge.
     tracker.mark_seen(s1);
     assert_eq!(tracker.unseen_count(), 0);
+}
+
+#[test]
+fn approval_never_reads_done_and_missing_evidence_reads_unknown() {
+    let mut tracker = ActivityTracker::default();
+    let t0 = Instant::now();
+    let ask = snap("Allow once  Allow always  Deny", 40);
+
+    // Running with nothing to look at: no guess.
+    let s1 = SessionId::new(1);
+    assert_eq!(
+        tracker.observe(s1, &StateInfo::Running, None, false, false, t0),
+        AgentActivity::Unknown
+    );
+    assert!(!AgentActivity::Unknown.needs_attention());
+    assert_eq!(tracker.unseen_count(), 0);
+    // A pending wait is evidence even without a screen.
+    assert_eq!(
+        tracker.observe(s1, &StateInfo::Running, None, true, false, t0),
+        AgentActivity::Blocked
+    );
+
+    // A live approval prompt is blocked, and a clean exit with it still on screen is not done.
+    let s2 = SessionId::new(2);
+    assert_eq!(
+        tracker.observe(s2, &StateInfo::Running, Some(&ask), false, false, t0),
+        AgentActivity::Blocked
+    );
+    let exited = StateInfo::Exited {
+        status: ExitInfo::Code(0),
+    };
+    assert_eq!(
+        tracker.observe(s2, &exited, Some(&ask), false, false, t0),
+        AgentActivity::Exited
+    );
+    assert_eq!(
+        tracker.observe(
+            s2,
+            &exited,
+            Some(&snap("all tests passed", 90)),
+            false,
+            false,
+            t0
+        ),
+        AgentActivity::Done
+    );
+
+    // An agent suspended with Ctrl+Z leaves the shell quiet: idle, never done.
+    let s3 = SessionId::new(3);
+    let suspended = snap("zsh: suspended  claude", 70);
+    tracker.observe(s3, &StateInfo::Running, Some(&suspended), false, false, t0);
+    assert_eq!(
+        tracker.observe(
+            s3,
+            &StateInfo::Running,
+            Some(&suspended),
+            false,
+            false,
+            t0 + Duration::from_secs(10),
+        ),
+        AgentActivity::Idle
+    );
 }
 
 #[test]
