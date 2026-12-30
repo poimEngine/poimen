@@ -11,6 +11,7 @@ pub mod layout;
 pub mod marks;
 pub mod mouse;
 pub mod network;
+pub mod ops_studio;
 pub mod patterns_studio;
 pub mod plugins;
 pub mod remote;
