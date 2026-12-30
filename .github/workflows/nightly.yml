@@ -1,0 +1,27 @@
+name: Staging lifecycle
+on:
+  schedule:
+    - cron: '29 3 * * *'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  baseline:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          ref: staging
+          persist-credentials: false
+      - run: |
+          mkdir -p evidence
+          git rev-parse HEAD > evidence/revision
+          uname -a > evidence/machine
+          rustc -Vv > evidence/toolchain
+          python3 -B scripts/baseline.py > evidence/baseline.json
+      - if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: staging-lifecycle-${{ github.run_id }}-${{ github.run_attempt }}
+          path: evidence/

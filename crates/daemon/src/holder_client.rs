@@ -548,3 +548,100 @@ pub(crate) fn reclaim_history(
         _ => Err(io::Error::other("unexpected history reply")),
     }
 }
+
+fn screen_looks_blocked(screen: &poimen_protocol::holder::ScreenSnapshot) -> bool {
+    let mut text = String::new();
+    for row in &screen.lines {
+        for run in &row.runs {
+            text.push_str(&run.text);
+        }
+        text.push('\n');
+    }
+    let lower = text.to_ascii_lowercase();
+    [
+        "do you want to proceed",
+        "approve this",
+        "allow this",
+        "waiting for approval",
+        "[y/n]",
+        "(y/n)",
+        "press y to approve",
+    ]
+    .iter()
+    .any(|needle| lower.contains(needle))
+}
+
+/// Best-effort terminal notification for a live subscriber session (#551).
+/// Skips delivery if the terminal appears to be waiting on an approval/confirmation dialog.
+pub(crate) fn nudge_holder_if_safe(
+    session_dir: &Path,
+    session: SessionId,
+    text: &str,
+    timeout: Duration,
+) -> io::Result<bool> {
+    let (mut stream, _) = hello_with_timeout(session_dir, session, timeout)?;
+    write_request(
+        &mut stream,
+        &HolderRequest {
+            id: 2,
+            body: HolderRequestBody::Screen,
+        },
+    )
+    .map_err(frame_to_io)?;
+    let screen = match read_frame::<_, HolderResponse>(&mut stream).map_err(frame_to_io)? {
+        HolderResponse {
+            id: 2,
+            body: HolderResponseBody::Screen { screen },
+        } => screen,
+        HolderResponse {
+            body: HolderResponseBody::Error { message, .. },
+            ..
+        } => return Err(io::Error::other(message)),
+        _ => return Err(io::Error::other("unexpected screen reply")),
+    };
+    if screen_looks_blocked(&screen) {
+        return Ok(false);
+    }
+    write_request(
+        &mut stream,
+        &HolderRequest {
+            id: 3,
+            body: HolderRequestBody::Status,
+        },
+    )
+    .map_err(frame_to_io)?;
+    let status = match read_frame::<_, HolderResponse>(&mut stream).map_err(frame_to_io)? {
+        HolderResponse {
+            id: 3,
+            body: HolderResponseBody::Status { status },
+        } => status,
+        HolderResponse {
+            body: HolderResponseBody::Error { message, .. },
+            ..
+        } => return Err(io::Error::other(message)),
+        _ => return Err(io::Error::other("unexpected status reply")),
+    };
+    write_request(
+        &mut stream,
+        &HolderRequest {
+            id: 4,
+            body: HolderRequestBody::Write {
+                input_seq: status.last_input_seq + 1,
+                data: poimen_local::bracketed_paste(text),
+                grant_id: None,
+            },
+        },
+    )
+    .map_err(frame_to_io)?;
+    match read_frame::<_, HolderResponse>(&mut stream).map_err(frame_to_io)? {
+        HolderResponse {
+            id: 4,
+            body: HolderResponseBody::Done | HolderResponseBody::Duplicate,
+        } => Ok(true),
+        HolderResponse {
+            body: HolderResponseBody::Error { message, .. },
+            ..
+        } => Err(io::Error::other(message)),
+        _ => Err(io::Error::other("unexpected write reply")),
+    }
+}

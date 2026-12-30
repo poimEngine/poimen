@@ -40,7 +40,7 @@ fn usage(msg: impl Into<String>) -> CliError {
     }
 }
 
-fn runtime_err(code: impl Into<String>, msg: impl Into<String>) -> CliError {
+pub(crate) fn runtime_err(code: impl Into<String>, msg: impl Into<String>) -> CliError {
     CliError::JsonRuntime {
         code: code.into(),
         message: msg.into(),
@@ -1293,6 +1293,7 @@ fn run_agent_start(runtime_dir: &Path, args: &[String]) -> Result<(), CliError> 
     let mut workspace: Option<WorkspaceId> = None;
     let mut tab: Option<TabId> = None;
     let mut provider: Option<String> = None;
+    let mut account_sel: Option<String> = None;
     let mut cwd: Option<String> = None;
     let mut cmd_slice: &[String] = &[];
     let mut i = 0;
@@ -1332,6 +1333,13 @@ fn run_agent_start(runtime_dir: &Path, args: &[String]) -> Result<(), CliError> 
                 provider = Some(v.clone());
                 i += 2;
             }
+            "--account" => {
+                let v = args
+                    .get(i + 1)
+                    .ok_or_else(|| usage("--account requires an account alias or id"))?;
+                account_sel = Some(v.clone());
+                i += 2;
+            }
             "--cwd" => {
                 let v = args
                     .get(i + 1)
@@ -1347,6 +1355,9 @@ fn run_agent_start(runtime_dir: &Path, args: &[String]) -> Result<(), CliError> 
         }
     }
     let name = name.ok_or_else(|| usage("agent start requires --name <NAME>"))?;
+    if account_sel.is_some() && provider.is_none() {
+        return Err(usage("--account requires --provider <PROVIDER>"));
+    }
     let (program, prog_args) = if let Some((first, rest)) = cmd_slice.split_first() {
         (first.clone(), rest.to_vec())
     } else {
@@ -1374,6 +1385,51 @@ fn run_agent_start(runtime_dir: &Path, args: &[String]) -> Result<(), CliError> 
         }
     }
 
+    let mut extra_env = std::collections::BTreeMap::new();
+    let mut account_id: Option<String> = None;
+    let mut account_out: Option<Value> = None;
+    if let Some(prov) = provider.as_deref() {
+        let cfg_root = poimen_config::config_root(
+            std::env::var_os("XDG_CONFIG_HOME").as_deref(),
+            std::env::var_os("HOME").as_deref(),
+        )
+        .map_err(|e| runtime_err("config_root_error", e.to_string()))?;
+        let ws_str = target_ws.map(|w| w.to_string());
+        let resolved = poimen_config::accounts::resolve(
+            &cfg_root,
+            prov,
+            account_sel.as_deref(),
+            ws_str.as_deref(),
+        )
+        .map_err(|code| {
+            let hint = match code {
+                "account_required" => format!(
+                    "several {prov} accounts and none is the default: pass --account or run poimen account default ALIAS"
+                ),
+                "account_provider_mismatch" => format!("that account is not a {prov} account"),
+                "account_unavailable" => "that account is unlinked".into(),
+                _ => "check poimen account list".into(),
+            };
+            runtime_err(code, hint)
+        })?;
+        if let Some(acct) = resolved {
+            match poimen_config::accounts::account_env(&acct) {
+                Ok(Some((var, dir))) => {
+                    extra_env.insert(var.to_string(), dir.display().to_string());
+                }
+                Ok(None) => {}
+                Err(code) => {
+                    return Err(runtime_err(
+                        code,
+                        format!("Poimen cannot select another {prov} profile"),
+                    ));
+                }
+            }
+            account_out = Some(json!({ "id": acct.id, "alias": acct.alias }));
+            account_id = Some(acct.id);
+        }
+    }
+
     let created = match client
         .call(RequestBody::CreateAgent {
             policy: Box::new(poimen_protocol::coordination::AgentPolicy {
@@ -1385,13 +1441,14 @@ fn run_agent_start(runtime_dir: &Path, args: &[String]) -> Result<(), CliError> 
                 can_spawn: false,
                 read_only: false,
                 permission_ceiling: "deny".into(),
+                account: account_id,
             }),
             program,
             args: prog_args,
             cwd,
             workspace: target_ws,
             tab,
-            extra_env: Default::default(),
+            extra_env,
         })
         .map_err(|e| runtime_err("daemon_error", e))?
     {
@@ -1414,7 +1471,7 @@ fn run_agent_start(runtime_dir: &Path, args: &[String]) -> Result<(), CliError> 
     print_json(
         &json!({"ok":true,"agent":{"name":name,"session":created.id.to_string(),
         "workspace":topo.workspace.to_string(),"tab":topo.tab.to_string(),"pane":topo.pane.to_string(),
-        "provider":provider,"child_pid":child_pid}}),
+        "provider":provider,"account":account_out,"child_pid":child_pid}}),
     );
     Ok(())
 }
@@ -2184,7 +2241,7 @@ pub fn run_control(runtime: &Path, args: &[String]) -> Result<(), CliError> {
     use std::io::Write;
     let help = || {
         usage(
-            "poimen control capabilities | list WORKSPACE | get WORKSPACE UID | watch WORKSPACE CURSOR",
+            "poimen control capabilities | list WORKSPACE | get WORKSPACE UID | watch WORKSPACE CURSOR\n  | attention WORKSPACE | read WORKSPACE UID",
         )
     };
     let workspace = |arg: &str| {
@@ -2192,19 +2249,25 @@ pub fn run_control(runtime: &Path, args: &[String]) -> Result<(), CliError> {
             .map(|id| id.to_string())
             .map_err(|_| help())
     };
+    let attention = args.first().is_some_and(|cmd| cmd == "attention");
     let selector = |arg: &str| -> Result<_, CliError> {
         Ok(Selector {
             workspace: workspace(arg)?,
+            kind: attention.then(|| "Attention".into()),
             ..Default::default()
         })
     };
     let op = match args {
         [cmd] if cmd == "capabilities" => None,
-        [cmd, w] if cmd == "list" => Some(Operation::ListResources {
+        [cmd, w] if cmd == "list" || cmd == "attention" => Some(Operation::ListResources {
             selector: selector(w)?,
             continuation: None,
         }),
         [cmd, w, uid] if cmd == "get" => Some(Operation::GetResource {
+            workspace: workspace(w)?,
+            uid: uid.parse().map_err(|_| help())?,
+        }),
+        [cmd, w, uid] if cmd == "read" => Some(Operation::AttentionRead {
             workspace: workspace(w)?,
             uid: uid.parse().map_err(|_| help())?,
         }),
