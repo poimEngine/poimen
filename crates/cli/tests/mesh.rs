@@ -543,7 +543,7 @@ mod network {
 
     #[test]
     fn a_new_machine_pairs_by_comparing_a_code_without_knowing_any_id() {
-        use std::io::{BufRead, BufReader};
+        use std::io::{BufRead, BufReader, Write};
         let (a, b) = (sandbox("pair-a"), sandbox("pair-b"));
         enable_mesh(&a);
         enable_mesh(&b);
@@ -557,7 +557,9 @@ mod network {
         };
         assert!(line.starts_with("poimen-invite-1:"));
 
-        // B uses the line; it prints the code it will compare and then waits for approval.
+        // Send the invitation over a private pipe, never in the process arguments.
+        let b_id = out(&run(&b, &["id"])).trim().to_string();
+        assert_eq!(b_id.len(), 64);
         let runtime = b.join("run");
         let mut joiner = cmd(&b)
             .args([
@@ -565,14 +567,16 @@ mod network {
                 &runtime.display().to_string(),
                 "mesh",
                 "join",
-                &line,
+                "-",
                 "--wait",
                 "60",
             ])
+            .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .spawn()
             .unwrap();
+        writeln!(joiner.stdin.take().unwrap(), "{line}").unwrap();
         let mut lines = BufReader::new(joiner.stdout.take().unwrap()).lines();
         let first = lines.next().unwrap().unwrap();
         let code = first
@@ -581,12 +585,30 @@ mod network {
             .unwrap_or_else(|| panic!("no code in {first:?}"))
             .to_string();
 
-        // A lists the request with the same code, and approves it by that code.
+        // A sees the exact selector and the effective scope before any membership change.
+        let selector = format!("{b_id}@{code}");
         let deadline = Instant::now() + Duration::from_secs(20);
         loop {
             let shown = out(&run(&a, &["pending"]));
             if shown.contains(&code) {
-                assert!(shown.contains("approve <code>"), "{shown}");
+                assert!(!shown.contains("poimen-invite-") && !shown.contains(&line));
+                assert!(shown.lines().all(|row| row.len() <= 80));
+                for detail in [
+                    selector.as_str(),
+                    "approve ID@CODE",
+                    "deny ID@CODE",
+                    "Membership",
+                    "No new grants",
+                    "grants ID",
+                    "grant (reads)",
+                    "terminals",
+                    "ssh (SSH)",
+                    "quota (execution)",
+                    "revoke ID",
+                    "remove ID",
+                ] {
+                    assert!(shown.contains(detail), "missing {detail}");
+                }
                 break;
             }
             assert!(
@@ -601,7 +623,12 @@ mod network {
         );
         // A person takes longer than the 10 s an ordinary request is given.
         thread::sleep(Duration::from_secs(11));
-        let approved = run(&a, &["approve", &code]);
+        assert!(
+            !run(&a, &["approve", &format!("{b_id}@wrong")])
+                .status
+                .success()
+        );
+        let approved = run(&a, &["approve", &selector]);
         assert!(approved.status.success(), "{}", err(&approved));
         let status = joiner.wait().unwrap();
         let rest: String = lines.map(|l| l.unwrap()).collect::<Vec<_>>().join("\n");
@@ -611,6 +638,8 @@ mod network {
             "{rest}"
         );
         assert!(out(&run(&a, &["pending"])).contains("no requests waiting"));
+        assert!(out(&run(&a, &["grants", &b_id])).contains("no peer grants"));
+        assert!(!run(&a, &["approve", &selector]).status.success());
         let _ = fs::remove_dir_all(&a);
         let _ = fs::remove_dir_all(&b);
     }
@@ -907,6 +936,9 @@ mod network {
         let line = out(&invite).trim().to_string();
         assert!(line.starts_with("poimen-invite-1:"));
         assert!(err(&invite).contains("works once"));
+        assert!(err(&invite).contains("without further approval"));
+        assert!(err(&invite).contains("No new grants"));
+        assert!(!err(&invite).contains("poimen-invite-"));
 
         let joined = run(&b, &["join", &line, "--wait", "20"]);
         assert!(joined.status.success(), "{}", err(&joined));
@@ -1373,4 +1405,392 @@ mod tunnel {
         assert!(folders(&root).is_empty());
         let _ = fs::remove_dir_all(&root);
     }
+}
+
+#[test]
+fn single_use_and_live_revocation() {
+    use serde_json::Value;
+    use std::{
+        io::{BufRead, BufReader, Write},
+        net::UdpSocket,
+        sync::mpsc,
+    };
+
+    let root = sandbox("clients");
+    let remote = root.join("remote");
+    let config = root.join("config/poimen");
+    fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(&config)
+        .unwrap();
+    let addr = UdpSocket::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .to_string();
+    let path = config.join("config.toml");
+    fs::write(
+        &path,
+        format!("schema_version = 1\n[mesh]\nclient_bind = \"{addr}\"\n"),
+    )
+    .unwrap();
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+    let operator = || {
+        let mut c = cmd(&root);
+        c.arg("--runtime-dir").arg(root.join("run"));
+        c
+    };
+    let daemon = Daemon(
+        operator()
+            .arg("daemon")
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap(),
+    );
+    let deadline = Instant::now() + Duration::from_secs(15);
+    while !root.join("run/daemon.sock").exists() {
+        assert!(Instant::now() < deadline);
+        thread::sleep(Duration::from_millis(20));
+    }
+    assert!(
+        operator()
+            .args(["workspace", "new"])
+            .output()
+            .unwrap()
+            .status
+            .success()
+    );
+    let host = loop {
+        let out = operator().args(["client", "list", "w1"]).output().unwrap();
+        assert!(out.status.success(), "listing clients failed");
+        let list: Value = serde_json::from_slice(&out.stdout).unwrap();
+        if let Some(host) = list["host"].as_str() {
+            break host.to_owned();
+        }
+        assert!(Instant::now() < deadline, "listener unavailable");
+        thread::sleep(Duration::from_millis(20));
+    };
+    let client = || {
+        let mut c = cmd(&remote);
+        c.arg("--runtime-dir").arg(remote.join("run")).arg("client");
+        c
+    };
+    let identity = client().arg("id").output().unwrap();
+    assert!(identity.status.success());
+    let key = String::from_utf8(identity.stdout).unwrap();
+    assert!(!root.join("state/poimen/mesh.key").exists());
+    let file = root.join("invitation");
+    let invite = || {
+        operator()
+            .args(["client", "invite", "w1", key.trim(), "observe", "--out"])
+            .arg(&file)
+            .output()
+            .unwrap()
+    };
+    let out = invite();
+    assert!(out.status.success());
+    let granted: Value = serde_json::from_slice(&out.stdout).unwrap();
+    let id = granted["entries"][0]["id"].as_str().unwrap();
+    assert_eq!(
+        fs::metadata(&file).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+    let code = fs::read_to_string(&file).unwrap();
+    assert_eq!(code.trim().len(), 64);
+    assert!(!invite().status.success());
+    let pair = || {
+        client()
+            .args(["pair", &host, &addr])
+            .stdin(fs::File::open(&file).unwrap())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap()
+    };
+    let a = pair();
+    let b = pair();
+    let results = [a.wait_with_output().unwrap(), b.wait_with_output().unwrap()];
+    fs::remove_file(file).unwrap();
+    for result in results.iter().chain([&out]) {
+        assert!(!String::from_utf8_lossy(&result.stdout).contains(code.trim()));
+        assert!(!String::from_utf8_lossy(&result.stderr).contains(code.trim()));
+    }
+    assert_eq!(results.iter().filter(|o| o.status.success()).count(), 1);
+    assert!(
+        results
+            .iter()
+            .any(|o| String::from_utf8_lossy(&o.stderr).contains("access denied"))
+    );
+    let watch = || {
+        client()
+            .args(["watch", &host, &addr, "w1"])
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap()
+    };
+    // One v2 operation per call, checked against the grant's right and workspace.
+    let call = |operation: &str| {
+        let mut child = client()
+            .args(["call", &host, &addr, "w1"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(operation.as_bytes())
+            .unwrap();
+        let out = child.wait_with_output().unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        serde_json::from_slice::<Value>(&out.stdout).unwrap()
+    };
+    let listed = call(r#"{"method":"thread_list"}"#);
+    assert_ne!(listed["type"], "error", "{listed}");
+    // Resources are pulled with a cursor; another workspace's selector is refused.
+    let page = call(r#"{"method":"list_resources","selector":{"workspace":"w1"}}"#);
+    let cursor = page["page"]["next"]["watch"]
+        .as_str()
+        .unwrap_or_else(|| panic!("{page}"))
+        .to_owned();
+    let watched = call(&format!(
+        r#"{{"method":"watch","selector":{{"workspace":"w1"}},"cursor":"{cursor}","watch_id":"00000000-0000-0000-0000-000000000001","wait_ms":200}}"#
+    ));
+    assert_eq!(watched["type"], "watched", "{watched}");
+    assert_eq!(
+        call(r#"{"method":"list_resources","selector":{"workspace":"w2"}}"#)["code"],
+        "client_forbidden"
+    );
+    for refused in [
+        r#"{"method":"thread_list","workspace":"w2"}"#,
+        r#"{"method":"client_manage","workspace":"w1","command":{"action":"list"}}"#,
+        r#"{"method":"git_status","workspace":"w1","worktree":"00000000-0000-0000-0000-000000000000"}"#,
+    ] {
+        assert_eq!(call(refused)["code"], "client_forbidden", "{refused}");
+    }
+    let mut open = watch();
+    let stdout = open.stdout.take().unwrap();
+    let (tx, rx) = mpsc::channel();
+    thread::spawn(move || {
+        tx.send(BufReader::new(stdout).lines().next().unwrap().unwrap())
+            .unwrap()
+    });
+    assert_eq!(
+        rx.recv_timeout(Duration::from_secs(12)).unwrap(),
+        "observing"
+    );
+    assert!(
+        operator()
+            .args(["client", "revoke", "w1", id])
+            .output()
+            .unwrap()
+            .status
+            .success()
+    );
+    // A kick must beat the three-second reauthorization interval.
+    let until = Instant::now() + Duration::from_secs(2);
+    while open.try_wait().unwrap().is_none() {
+        if Instant::now() >= until {
+            let _ = open.kill();
+            let _ = open.wait();
+            panic!("revocation did not interrupt the open stream");
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+    assert!(!watch().wait().unwrap().success());
+    assert_eq!(
+        call(r#"{"method":"thread_list"}"#)["code"],
+        "client_forbidden"
+    );
+    drop(daemon);
+    fs::remove_dir_all(root).unwrap();
+}
+
+/// A client's terminals: watching needs `terminal_read`, typing `terminal_write`, one writer at a
+/// time, and revoking the client ends what it has open (P60, #166).
+#[test]
+fn a_client_terminal_follows_its_rights_and_one_writer() {
+    use serde_json::Value;
+    use std::{
+        io::{BufRead, BufReader, Read, Write},
+        net::UdpSocket,
+        sync::mpsc,
+    };
+    let root = sandbox("client-terminals");
+    let config = root.join("config/poimen");
+    fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(&config)
+        .unwrap();
+    let addr = UdpSocket::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .to_string();
+    let path = config.join("config.toml");
+    fs::write(
+        &path,
+        format!("schema_version = 1\n[mesh]\nclient_bind = \"{addr}\"\n"),
+    )
+    .unwrap();
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+    let operator = || {
+        let mut c = cmd(&root);
+        c.arg("--runtime-dir").arg(root.join("run"));
+        c
+    };
+    let daemon = Daemon(
+        operator()
+            .arg("daemon")
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap(),
+    );
+    let deadline = Instant::now() + Duration::from_secs(15);
+    while !root.join("run/daemon.sock").exists() {
+        assert!(Instant::now() < deadline);
+        thread::sleep(Duration::from_millis(20));
+    }
+    let ok = |c: &mut Command| {
+        let out = c.output().unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        out.stdout
+    };
+    ok(operator().args(["workspace", "new"]));
+    ok(operator().args(["start", "--workspace", "w1", "--", "/bin/cat"]));
+    let host = loop {
+        let list: Value =
+            serde_json::from_slice(&ok(operator().args(["client", "list", "w1"]))).unwrap();
+        if let Some(host) = list["host"].as_str() {
+            break host.to_owned();
+        }
+        assert!(Instant::now() < deadline, "listener unavailable");
+        thread::sleep(Duration::from_millis(20));
+    };
+    // Each client is an installation of its own, paired with the rights given.
+    let client = |name: &str, rights: &str| {
+        let home = root.join(name);
+        let run = move || {
+            let mut c = cmd(&home);
+            c.arg("--runtime-dir").arg(home.join("run")).arg("client");
+            c
+        };
+        let key = String::from_utf8(ok(run().arg("id"))).unwrap();
+        let file = root.join(format!("{name}.code"));
+        let invited: Value = serde_json::from_slice(&ok(operator()
+            .args(["client", "invite", "w1", key.trim(), rights, "--out"])
+            .arg(&file)))
+        .unwrap();
+        ok(run()
+            .args(["pair", &host, &addr])
+            .stdin(fs::File::open(&file).unwrap()));
+        let id = invited["entries"][0]["id"].as_str().unwrap().to_owned();
+        (run, id)
+    };
+    let (watcher, watcher_id) = client("watcher", "terminal_read");
+    let (writer, _) = client("writer", "terminal_write");
+    let (other, _) = client("other", "observe");
+    // Only a terminal right lets a client see the terminals.
+    let listed = String::from_utf8(ok(watcher().args(["terminals", &host, &addr, "w1"]))).unwrap();
+    let line = listed.lines().next().unwrap_or_else(|| panic!("{listed}"));
+    let fields: Vec<_> = line.split('\t').collect();
+    let target = fields[0].to_owned();
+    assert_eq!(fields[4], "observe", "{line}");
+    let denied = other()
+        .args(["terminals", &host, &addr, "w1"])
+        .output()
+        .unwrap();
+    assert!(!denied.status.success());
+    assert!(String::from_utf8_lossy(&denied.stderr).contains("access denied"));
+    // A watcher cannot type.
+    let typed = watcher()
+        .args(["terminal", &host, &addr, "w1", &target, "--write"])
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    assert!(String::from_utf8_lossy(&typed.stderr).contains("only lets you watch"));
+    let open = |run: &dyn Fn() -> Command, write: bool| {
+        let mut c = run();
+        c.args(["terminal", &host, &addr, "w1", &target]);
+        if write {
+            c.arg("--write");
+        }
+        c.stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap()
+    };
+    // What one client types, the other sees.
+    let mut watching = open(&watcher, false);
+    let seen = watching.stdout.take().unwrap();
+    let (tx, rx) = mpsc::channel();
+    thread::spawn(move || {
+        for line in BufReader::new(seen).lines() {
+            let Ok(line) = line else { break };
+            let _ = tx.send(line);
+        }
+    });
+    let mut typing = open(&writer, true);
+    thread::sleep(Duration::from_millis(500));
+    // One writer at a time: a second one is told it may only watch.
+    let second = open(&writer, true).wait_with_output().unwrap();
+    assert!(
+        String::from_utf8_lossy(&second.stderr).contains("only lets you watch"),
+        "{}",
+        String::from_utf8_lossy(&second.stderr)
+    );
+    let until = Instant::now() + Duration::from_secs(10);
+    let input = typing.stdin.as_mut().unwrap();
+    loop {
+        input.write_all(b"client-ping\n").unwrap();
+        if rx
+            .recv_timeout(Duration::from_millis(500))
+            .is_ok_and(|l| l.contains("client-ping"))
+        {
+            break;
+        }
+        assert!(
+            Instant::now() < until,
+            "the watcher never saw what was typed"
+        );
+    }
+    // Revoking the watcher ends its terminal.
+    ok(operator().args(["client", "revoke", "w1", &watcher_id]));
+    let until = Instant::now() + Duration::from_secs(5);
+    while watching.try_wait().unwrap().is_none() {
+        assert!(
+            Instant::now() < until,
+            "revocation did not end the terminal"
+        );
+        thread::sleep(Duration::from_millis(20));
+    }
+    let mut why = String::new();
+    watching
+        .stderr
+        .take()
+        .unwrap()
+        .read_to_string(&mut why)
+        .unwrap();
+    assert!(!why.is_empty());
+    drop(typing.stdin.take());
+    let _ = typing.kill();
+    let _ = typing.wait();
+    drop(daemon);
+    fs::remove_dir_all(root).unwrap();
 }

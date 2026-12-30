@@ -32,9 +32,12 @@ impl Frozen {
     }
 
     fn new(mut flow: Flow) -> Result<Self, String> {
+        flow.topics.sort_by(|a, b| a.name.cmp(&b.name));
         flow.nodes.sort_by(|a, b| a.id.cmp(&b.id));
         for node in &mut flow.nodes {
             node.inputs.sort();
+            node.publishes.sort();
+            node.consumes.sort();
             node.position = None;
         }
         flow.edges.sort();
@@ -86,6 +89,12 @@ impl CompiledPattern {
             return Err("goal exceeds the local resource budget".into());
         }
         let frozen = Frozen::new(flow)?;
+        if let Some(err) = poimen_config::patterns::validate_flow_with_config(&frozen.flow, config)
+            .into_iter()
+            .find(poimen_domain::flow::Diagnostic::is_error)
+        {
+            return Err(err.message);
+        }
         let mut ids = BTreeMap::new();
         let mut nodes = Vec::new();
         for n in &frozen.flow.nodes {

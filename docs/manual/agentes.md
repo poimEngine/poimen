@@ -65,10 +65,11 @@ efectivos dependen del proceso y de los controles del proveedor.
 | Adaptador | Entrega |
 | --- | --- |
 | `simulator` | Carga la guía y presenta la tarea, los compañeros y las skills. |
-| `claude` | Usa la opción `--append-system-prompt-file` de la CLI `claude`. La guía incluye el protocolo integrado cuando está activo. La tarea queda en el archivo privado que se pide leer al iniciar. El proveedor puede consumir cuota. |
-| `generic` | Conserva los archivos para consulta y el pegado de tareas de las otras CLI. Un comando explícito o una shell de reserva recibe los archivos sin pegado automático. |
+| `claude` | Usa la opción `--append-system-prompt-file` de la CLI `claude`. La guía incluye el protocolo integrado cuando está activo y remite a `TASK.json` (resumen del rol y objetivo) incluso sin tarea inicial. El proveedor puede consumir cuota. |
+| `generic` | Usado por `codex`, `gemini` y otras CLI. Su primer mensaje, pegado en el terminal, da la ruta de `INSTRUCTIONS.md` y `TASK.json` (rol, límites de permisos y skills) y después la tarea; sin tarea, le pide esperar instrucciones. `TASK.json` lleva el objetivo. Un comando explícito o una shell de reserva recibe los archivos sin pegado automático. |
+| `acp` | Usado por hilos estructurados (`:chat`, `poimen thread`, `claude-acp`, `codex-acp`). Si el hilo tiene rol, al abrir el proceso recibe `$POIMEN_SKILLS_DIR` (`0700`) con `INSTRUCTIONS.md`, `TASK.json`, `delivery.json` y sus skills (`0600`), las variables `POIMEN_ROLE`, `POIMEN_PERMISSION_CEILING` y `POIMEN_READ_ONLY` ajustadas al techo efectivo, y un bloque adicional en el primer turno nuevo indicando dónde leerlos. Nunca escribe dentro del directorio de trabajo ni pasa texto largo por argumentos. |
 
-`--no-prompt-paste` omite el objetivo. La presencia de una guía en disco
+`--no-prompt-paste` no pega nada en el terminal. La presencia de una guía en disco
 no acredita que el modelo la haya leído. Comprueba el resultado en el panel.
 
 [Coordinar agentes](coordinacion.md) · [Contrato de los adaptadores](../providers/contract.md) · [Volver al manual](README.md)

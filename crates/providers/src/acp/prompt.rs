@@ -49,6 +49,18 @@ impl Acp {
         files: &[PromptFile],
         max_bytes: usize,
     ) -> Result<String, PromptError> {
+        self.prompt_with_note_and_attachments(message, None, files, max_bytes)
+    }
+
+    /// Like [`Self::prompt_with_attachments`], with an optional second text block
+    /// (for example the role and skills pointer on a new ACP session).
+    pub fn prompt_with_note_and_attachments(
+        &mut self,
+        message: &str,
+        note: Option<&str>,
+        files: &[PromptFile],
+        max_bytes: usize,
+    ) -> Result<String, PromptError> {
         if !self.ready() {
             return Err(PromptError::NotReady);
         }
@@ -56,6 +68,12 @@ impl Acp {
             .checked_sub(message.len())
             .ok_or(PromptError::TooLarge)?;
         let mut prompt = vec![json!({"type": "text", "text": message})];
+        if let Some(note) = note {
+            budget = budget
+                .checked_sub(note.len())
+                .ok_or(PromptError::TooLarge)?;
+            prompt.push(json!({"type": "text", "text": note}));
+        }
         for file in files {
             budget = budget
                 .checked_sub(file.data.len())
@@ -71,6 +89,7 @@ impl Acp {
         self.request = self.last;
         self.phase = Phase::Prompt { cancelled: false };
         self.turn = Turn::default();
+        self.limit_resets_ms = None;
         Ok(line)
     }
 }

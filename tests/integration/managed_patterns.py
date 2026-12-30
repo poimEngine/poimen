@@ -217,11 +217,11 @@ Path(os.environ['HOME'],'peer').write_text(json.loads(p.stderr)['error']['code']
         self.configure("simulator")
         templates = [
             ("@hierarchy", "verify", ["build"]),
-            ("@blackboard", "decision", ["board"]),
+            ("@blackboard-dag", "decision", ["board"]),
             ("@proposal-selection", "implement", ["select"]),
-            ("@market", "deliver", ["market-maker"]),
-            ("@agentcoder", "final-check", ["fix-round", "test-designer"]),
-            ("@self-debug", "regression-check", ["patch", "reproduce"]),
+            ("@tests-first", "verify", ["green", "red"]),
+            ("@independent-tests", "audit", ["run"]),
+            ("@mutation-testing-dag", "report", ["survivors"]),
         ]
         for idx, (template, terminal_node, expected_inputs) in enumerate(templates, start=1):
             rid = f"01990502-0000-7000-8000-0000000001{idx:02}"
@@ -235,6 +235,11 @@ Path(os.environ['HOME'],'peer').write_text(json.loads(p.stderr)['error']['code']
             out = self.cli("pattern", "output", "w1", rid, terminal_node)
             payload = json.loads(out["payload"])
             self.assertEqual(payload["inputs"], expected_inputs, (template, payload))
+        # Real Flow v2 event-driven patterns also plan cleanly.
+        for v2_pat in ("@orchestrator-worker", "@hierarchical", "@blackboard", "@market", "@agentcoder", "@self-debug"):
+            planned = self.cli("pattern", "plan", v2_pat, "--revision", "rev-v2", "--", f"Plan {v2_pat}")
+            self.assertTrue(planned["preview"])
+            self.assertEqual(planned["compiled"]["frozen"]["flow"]["version"], 2)
 
     def test_bounded_timeout_and_extra_permissions_are_enforced(self):
         extra = FLOW.parent / "extra-permissions.json"

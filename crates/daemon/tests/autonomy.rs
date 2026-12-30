@@ -37,6 +37,7 @@ fn sample_policy(enabled: bool) -> AutonomyPolicy {
     AutonomyPolicy {
         name: "auto-tests".into(),
         enabled,
+        pressure: None,
         allowed_hosts: vec!["local".into(), "peer-b".into()],
         allowed_providers: vec!["claude".into()],
         max_transfer_bytes: 1024 * 1024,
