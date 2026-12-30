@@ -27,6 +27,24 @@ class BaselineTests(unittest.TestCase):
                 b.test_workspace(report)
         self.assertEqual(report["workspace"], {"passed": 8, "ignored": 1, "exit": 0})
 
+    def test_nextest_skipped_is_incomplete(self):
+        output = "\x1b[1m     Summary\x1b[0m [  9.1s] \x1b[1m512\x1b[0m tests run: \x1b[1m512\x1b[0m passed, \x1b[1m2\x1b[0m skipped\n"
+        self.assertEqual(b.nextest_totals(output), (512, 2))
+        self.assertEqual(b.nextest_totals("     Summary [  9.1s] 3 tests run: 3 passed\n"), (3, 0))
+        report = {}
+        doc = subprocess.CompletedProcess([], 0, "test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured;")
+        with patch.object(b.sp, "run", side_effect=[subprocess.CompletedProcess([], 0, output), doc]):
+            with self.assertRaises(RuntimeError):
+                b.test_workspace(report, nextest=True)
+        self.assertEqual(report["workspace"], {"passed": 512, "ignored": 2, "exit": 0})
+
+    def test_tests_only_skips_the_release_build(self):
+        report = {}
+        with patch.object(b, "preflight"), patch.object(b, "test_workspace"), \
+                patch.object(b, "build", side_effect=AssertionError("built")):
+            self.assertEqual(b.run(report, None, only="tests"), 0)
+        self.assertEqual(report["status"], "passed")
+
     def test_broken_ps_cannot_prove_cleanup(self):
         with patch.object(b.sp, "run", return_value=subprocess.CompletedProcess([], 1, "", "error")):
             with self.assertRaises(RuntimeError):

@@ -143,3 +143,35 @@ fn out_of_budget_waits_for_authorization_and_unknown_mandatory_cost_never_starts
     assert!(!disabled.auto_launch_allowed);
     assert!(!disabled.provider_substituted);
 }
+
+#[test]
+fn pressure_is_opt_in_at_user_scope_and_requires_hysteresis() {
+    let policy = |high, low| {
+        format!(
+            "{USER_POLICY_TOML}\n[autonomy.nightly-ci.pressure]\nhigh_percent={high}\nrecovery_percent={low}\n"
+        )
+    };
+    assert!(
+        resolve(Some((USER_POLICY_TOML, "user")), None)
+            .unwrap()
+            .config
+            .autonomy["nightly-ci"]
+            .pressure
+            .is_none()
+    );
+    let text = policy(80, 70);
+    assert_eq!(
+        resolve(Some((&text, "user")), None)
+            .unwrap()
+            .config
+            .autonomy["nightly-ci"]
+            .pressure
+            .unwrap()
+            .high_percent,
+        80
+    );
+    assert!(resolve(None, Some((&text, "project"))).is_err());
+    for bad in [policy(80, 80), policy(80, 90), policy(101, 80)] {
+        assert!(resolve(Some((&bad, "user")), None).is_err());
+    }
+}

@@ -128,3 +128,28 @@ fn encoded_limit_is_exact_and_failure_does_not_consume_request() {
         Err(PromptError::NotReady)
     );
 }
+
+#[test]
+fn note_block_follows_user_text_and_respects_budget() {
+    let mut acp = session(json!({"embeddedContext":true}));
+    let line = acp
+        .prompt_with_note_and_attachments("hello", Some("role guide"), &[file(b"ctx")], 4096)
+        .unwrap();
+    let data: Value = serde_json::from_str(&line).unwrap();
+    assert_eq!(
+        data["params"]["prompt"][0],
+        json!({"type":"text","text":"hello"})
+    );
+    assert_eq!(
+        data["params"]["prompt"][1],
+        json!({"type":"text","text":"role guide"})
+    );
+    assert_eq!(data["params"]["prompt"][2]["type"], "resource");
+
+    let mut tight = session(json!({}));
+    assert_eq!(
+        tight.prompt_with_note_and_attachments("hello", Some("role guide"), &[], 10),
+        Err(PromptError::TooLarge)
+    );
+    assert!(tight.ready());
+}

@@ -356,6 +356,44 @@
       ],
       "type": "string"
     },
+    "Context": {
+      "additionalProperties": false,
+      "properties": {
+        "confirm": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "manifest": {
+          "$ref": "#/$defs/Manifest"
+        },
+        "result": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "scope": {
+          "$ref": "#/$defs/Scope"
+        },
+        "state": {
+          "type": "string"
+        },
+        "transferred_bytes": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "scope",
+        "manifest",
+        "state",
+        "transferred_bytes"
+      ],
+      "type": "object"
+    },
     "Ending": {
       "enum": [
         "done",
@@ -797,6 +835,89 @@
       ],
       "type": "object"
     },
+    "Grant": {
+      "properties": {
+        "endpoint": {
+          "type": "string"
+        },
+        "expires_ms": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "host": {
+          "type": "string"
+        },
+        "id": {
+          "format": "uuid",
+          "type": "string"
+        },
+        "rights": {
+          "items": {
+            "$ref": "#/$defs/Right"
+          },
+          "type": "array"
+        },
+        "state": {
+          "$ref": "#/$defs/State"
+        },
+        "version": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "workspace": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "host",
+        "id",
+        "endpoint",
+        "workspace",
+        "rights",
+        "state",
+        "version",
+        "expires_ms"
+      ],
+      "type": "object"
+    },
+    "HandoffPlan": {
+      "properties": {
+        "confirm": {
+          "type": "string"
+        },
+        "context": {
+          "type": "string"
+        },
+        "from": {
+          "type": "string"
+        },
+        "mode": {
+          "type": "string"
+        },
+        "thread": {
+          "format": "uuid",
+          "type": "string"
+        },
+        "vendor": {
+          "type": "string"
+        },
+        "warning": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "thread",
+        "from",
+        "vendor",
+        "mode",
+        "context",
+        "warning",
+        "confirm"
+      ],
+      "type": "object"
+    },
     "ItemKind": {
       "oneOf": [
         {
@@ -822,6 +943,47 @@
           "type": "string"
         }
       ]
+    },
+    "Manifest": {
+      "additionalProperties": false,
+      "properties": {
+        "commit": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "deferred": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "dirty": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "entries": {
+          "items": {
+            "$ref": "#/$defs/ArtifactEntry"
+          },
+          "type": "array"
+        },
+        "worktree": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "dirty",
+        "entries",
+        "deferred"
+      ],
+      "type": "object"
     },
     "Next": {
       "oneOf": [
@@ -1148,6 +1310,35 @@
     },
     "Reply": {
       "oneOf": [
+        {
+          "properties": {
+            "entries": {
+              "items": {
+                "$ref": "#/$defs/Grant"
+              },
+              "type": "array"
+            },
+            "host": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "type": {
+              "const": "clients",
+              "type": "string"
+            },
+            "workspace": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "workspace",
+            "entries"
+          ],
+          "type": "object"
+        },
         {
           "properties": {
             "page": {
@@ -1700,6 +1891,29 @@
         },
         {
           "properties": {
+            "confirmed": {
+              "format": "uint64",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "type": {
+              "const": "attachment_offset",
+              "type": "string"
+            },
+            "uid": {
+              "format": "uuid",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "uid",
+            "confirmed"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
             "message": {
               "$ref": "#/$defs/SentMessage"
             },
@@ -1732,6 +1946,38 @@
         },
         {
           "properties": {
+            "handoff": {
+              "$ref": "#/$defs/HandoffPlan"
+            },
+            "type": {
+              "const": "thread_handoff",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "handoff"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "context": {
+              "$ref": "#/$defs/Context"
+            },
+            "type": {
+              "const": "thread_context",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "context"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
             "type": {
               "const": "thread_usage",
               "type": "string"
@@ -1743,6 +1989,54 @@
           "required": [
             "type",
             "usage"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "checkpoints": {
+              "$ref": "#/$defs/ThreadCheckpoints"
+            },
+            "type": {
+              "const": "thread_checkpoints",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "checkpoints"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "restore": {
+              "$ref": "#/$defs/RestorePlan"
+            },
+            "type": {
+              "const": "thread_restore",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "restore"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "diff": {
+              "$ref": "#/$defs/TurnDiff"
+            },
+            "type": {
+              "const": "thread_diff",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "diff"
           ],
           "type": "object"
         },
@@ -1978,6 +2272,162 @@
       ],
       "type": "object"
     },
+    "RestoreEdge": {
+      "description": "Start or end of a completed turn, or the backup of a previous restore.",
+      "enum": [
+        "start",
+        "end",
+        "undo"
+      ],
+      "type": "string"
+    },
+    "RestorePlan": {
+      "properties": {
+        "backup": {
+          "format": "uuid",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "confirm": {
+          "description": "Repeat the same operation with this token to confirm the exact preview.",
+          "type": "string"
+        },
+        "edge": {
+          "$ref": "#/$defs/RestoreEdge"
+        },
+        "remove": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "skipped": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "source": {
+          "format": "uuid",
+          "type": "string"
+        },
+        "staged": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "thread": {
+          "format": "uuid",
+          "type": "string"
+        },
+        "warning": {
+          "type": "string"
+        },
+        "write": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "thread",
+        "source",
+        "edge",
+        "write",
+        "remove",
+        "staged",
+        "skipped",
+        "warning",
+        "confirm"
+      ],
+      "type": "object"
+    },
+    "Right": {
+      "enum": [
+        "observe",
+        "converse",
+        "approve",
+        "terminal_read",
+        "terminal_write",
+        "git",
+        "files",
+        "admin"
+      ],
+      "type": "string"
+    },
+    "Scope": {
+      "additionalProperties": false,
+      "properties": {
+        "assignment": {
+          "format": "uuid",
+          "type": "string"
+        },
+        "attempt": {
+          "format": "uuid",
+          "type": "string"
+        },
+        "expires_ms": {
+          "format": "int64",
+          "type": "integer"
+        },
+        "machine": {
+          "type": "string"
+        },
+        "manifest_sha256": {
+          "type": "string"
+        },
+        "origin": {
+          "type": "string"
+        },
+        "provider": {
+          "type": "string"
+        },
+        "revision": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "role": {
+          "type": "string"
+        },
+        "thread": {
+          "format": "uuid",
+          "type": "string"
+        },
+        "turn": {
+          "format": "uuid",
+          "type": "string"
+        },
+        "version": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "workspace": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "version",
+        "assignment",
+        "attempt",
+        "origin",
+        "machine",
+        "workspace",
+        "thread",
+        "turn",
+        "revision",
+        "provider",
+        "role",
+        "expires_ms",
+        "manifest_sha256"
+      ],
+      "type": "object"
+    },
     "SentMessage": {
       "description": "Where a message is now.",
       "properties": {
@@ -2016,6 +2466,15 @@
       ],
       "type": "object"
     },
+    "State": {
+      "enum": [
+        "pending",
+        "active",
+        "expired",
+        "revoked"
+      ],
+      "type": "string"
+    },
     "Status": {
       "properties": {
         "conditions": {
@@ -2052,6 +2511,17 @@
     "ThreadAccess": {
       "description": "What the agent of a thread may do from its next turn on.",
       "properties": {
+        "account": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ThreadAccount"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "The account the next agent would run with (#474)."
+        },
         "applies": {
           "description": "When a change applies. It is always `next_turn`.",
           "type": "string"
@@ -2137,6 +2607,30 @@
         "limited_by",
         "available",
         "applies"
+      ],
+      "type": "object"
+    },
+    "ThreadAccount": {
+      "description": "A registered account, by reference only: never a credential (#474).",
+      "properties": {
+        "alias": {
+          "description": "Absent once the account is unlinked.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "id": {
+          "description": "Stable, it survives a rename.",
+          "type": "string"
+        },
+        "provider": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "id",
+        "provider"
       ],
       "type": "object"
     },
@@ -2264,6 +2758,41 @@
         }
       ]
     },
+    "ThreadCheckpoints": {
+      "properties": {
+        "backups": {
+          "description": "Recovery points, newest first, including interrupted restores.",
+          "items": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "checkpoints": {
+          "description": "The last ones, oldest first.",
+          "items": {
+            "$ref": "#/$defs/TurnCheckpoint"
+          },
+          "type": "array"
+        },
+        "omitted": {
+          "default": 0,
+          "description": "Older ones left out of this reply.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "thread": {
+          "format": "uuid",
+          "type": "string"
+        }
+      },
+      "required": [
+        "thread",
+        "checkpoints"
+      ],
+      "type": "object"
+    },
     "ThreadEvent": {
       "properties": {
         "change": {
@@ -2335,6 +2864,17 @@
     },
     "ThreadInfo": {
       "properties": {
+        "account": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ThreadAccount"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "The account its agent runs with (#474). Absent when none is registered."
+        },
         "agent": {
           "default": false,
           "description": "An agent process is open. The thread cannot be deleted until it closes.",
@@ -2369,6 +2909,17 @@
           "format": "uint64",
           "minimum": 0,
           "type": "integer"
+        },
+        "limit": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ThreadLimit"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Its last usage limit, while it waits or is scheduled (P69)."
         },
         "mode": {
           "anyOf": [
@@ -2449,6 +3000,45 @@
         "reason",
         "last",
         "bytes"
+      ],
+      "type": "object"
+    },
+    "ThreadLimit": {
+      "description": "The last usage limit of a thread (P69).",
+      "properties": {
+        "message": {
+          "description": "What is sent when it goes on.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "resets_at_ms": {
+          "description": "When the limit ends, if the provider said so as a time.",
+          "format": "int64",
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "seen_at_ms": {
+          "format": "int64",
+          "type": "integer"
+        },
+        "state": {
+          "description": "`waiting` (for the operator), `scheduled`, `done` or `cancelled`.",
+          "type": "string"
+        },
+        "turn": {
+          "description": "The turn that the provider refused.",
+          "format": "uuid",
+          "type": "string"
+        }
+      },
+      "required": [
+        "turn",
+        "seen_at_ms",
+        "state"
       ],
       "type": "object"
     },
@@ -2658,6 +3248,84 @@
         "thread",
         "turns",
         "totals"
+      ],
+      "type": "object"
+    },
+    "TurnCheckpoint": {
+      "description": "The checkpoint of the start or the end of a turn (P64, ADR-0022).",
+      "properties": {
+        "at_ms": {
+          "format": "int64",
+          "type": "integer"
+        },
+        "commit": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "detail": {
+          "description": "Why it failed or was skipped, or the files it left out.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "edge": {
+          "description": "`start` or `end`.",
+          "type": "string"
+        },
+        "refname": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "state": {
+          "description": "`saved`, `failed`, `skipped` (the repository is over its limit) or\n`none` (the folder is not in Git).",
+          "type": "string"
+        },
+        "turn": {
+          "format": "uuid",
+          "type": "string"
+        }
+      },
+      "required": [
+        "turn",
+        "edge",
+        "state",
+        "at_ms"
+      ],
+      "type": "object"
+    },
+    "TurnDiff": {
+      "description": "What changed in the folder during a turn: between its two checkpoints.\nWho changed it is not known; other programs may have written too.",
+      "properties": {
+        "cut": {
+          "default": false,
+          "description": "The patch was longer and was cut.",
+          "type": "boolean"
+        },
+        "patch": {
+          "type": "string"
+        },
+        "stat": {
+          "type": "string"
+        },
+        "thread": {
+          "format": "uuid",
+          "type": "string"
+        },
+        "turn": {
+          "format": "uuid",
+          "type": "string"
+        }
+      },
+      "required": [
+        "thread",
+        "turn",
+        "stat",
+        "patch"
       ],
       "type": "object"
     },
