@@ -109,6 +109,25 @@ def approve():
 def turn():
     """Return the stop reason, or None after answering with an error."""
     global mode
+    if scenario in ("profile_a", "profile_b"):
+        account = {"active": True, "label": "account-" + scenario}
+        send(method="auth/status_update", params={"accounts": [account]})
+        update("usage_update", used=4, size=100, _meta={"_claude/model": "model-" + scenario})
+    if scenario == "whoami":
+        # Only the profile Poimen selected for this process, never a credential.
+        say("profile:" + os.environ.get("CLAUDE_CONFIG_DIR", "none") + "|")
+    if scenario == "role_delivery":
+        payload = {
+            "role": os.environ.get("POIMEN_ROLE"),
+            "vendor": os.environ.get("POIMEN_VENDOR"),
+            "ceiling": os.environ.get("POIMEN_PERMISSION_CEILING"),
+            "read_only": os.environ.get("POIMEN_READ_ONLY"),
+            "skills_dir": os.environ.get("POIMEN_SKILLS_DIR"),
+            "argv": sys.argv[1:],
+            "prompt": prompt["params"]["prompt"],
+        }
+        say(json.dumps(payload, sort_keys=True) + "\n")
+        return "end_turn"
     if scenario == "exit_in_turn":
         say("half an ans")
         sys.exit(0)
@@ -131,6 +150,10 @@ def turn():
         update("current_mode_update", currentModeId="auto")
     elif scenario == "too_large":
         say("x" * (9 * 1024 * 1024))
+    elif scenario == "writes":
+        # Changes the folder during its turn, like an agent that edits files.
+        with open("agent.txt", "a") as file:
+            file.write(prompt["params"]["prompt"][0]["text"] + "\n")
     elif scenario == "files":
         for method in ("fs/read_text_file", "terminal/create"):
             assert ask(method, path="/etc/passwd")["error"]["code"] == -32601
@@ -239,6 +262,17 @@ def turn():
         say(f"{text} in {mode}. ")
         wait_for(text)
         return "end_turn"
+    elif scenario == "attachments":
+        blocks = prompt["params"]["prompt"]
+        if blocks[0]["text"] == "hold":
+            say("holding")
+            wait_for("release")
+        else:
+            assert [b["type"] for b in blocks] == ["text", "resource", "image"]
+            assert blocks[1]["resource"]["text"] == "x" * 32769
+            assert blocks[2]["mimeType"] == "image/gif"
+            say("received both")
+        return "end_turn"
     elif scenario == "steps":
         # Goes on when the test creates a file with the name of the message,
         # without the summary that a new process can get in front of it.
@@ -298,6 +332,8 @@ while True:
         name = "@agentclientprotocol/codex-acp" if scenario == "old" else "fake"
         info = {"name": name, "version": "2.17.0"}
         capabilities = {}
+        if scenario == "attachments":
+            capabilities = {"promptCapabilities": {"image": True, "embeddedContext": True}}
         if scenario == "resumable":
             capabilities = {"sessionCapabilities": {"resume": {}, "fork": {}}}
         result = {"protocolVersion": version, "agentInfo": info, "agentCapabilities": capabilities, **meta}
@@ -318,7 +354,12 @@ while True:
     elif method == "session/new":
         result = {"sessionId": SESSION}
         if scenario != "no_modes":
-            names = ("auto", "ask", "plan", "write") if scenario in ("modes", "modes_slow") else ("auto", "ask")
+            if scenario == "role_delivery":
+                names = ("auto", "ask", "plan", "write", "full")
+            elif scenario in ("modes", "modes_slow"):
+                names = ("auto", "ask", "plan", "write")
+            else:
+                names = ("auto", "ask")
             modes = [{"id": m, "name": m} for m in names]
             result["modes"] = {"currentModeId": "auto", "availableModes": modes}
         if scenario == "signed_out":
@@ -334,6 +375,14 @@ while True:
             if scenario == "modes_slow" and mode != "ask":
                 wait_for(mode)
             send(id=prompt["id"], result={})
+    elif method == "session/prompt" and scenario == "limited" and not os.path.exists("limited-once"):
+        # Like Codex: a meter at its limit, then the refusal of the turn. Once
+        # per folder, also across processes.
+        open("limited-once", "w").close()
+        resets = time.strftime("%Y-%m-%dT%H:%M:%S.000Z", time.gmtime(time.time() + 3))
+        meter = {"meterId": "primary", "usedPercent": 100, "resetsAt": resets, "status": "exceeded"}
+        send(method="quota/status_update", params={"pools": [{"poolId": "fake", "meters": [meter]}]})
+        send(id=prompt["id"], error={"code": -32003, "message": "You've hit your usage limit."})
     elif method == "session/prompt":
         reason = turn()
         turns += 1

@@ -36,10 +36,10 @@ pub(super) fn start(weak: Weak<Shared>) -> std::io::Result<()> {
                     }
                 }
             }
-            drop(shared);
             // A natural exit must release its reservation even without List
             // calls. A live holder requires no status RPC for this sweep.
             if check_liveness {
+                let _ = super::event_runs::reconcile(&shared);
                 review = Instant::now() + Duration::from_secs(2);
                 for (uid, id, process) in running {
                     if process.gone() {
@@ -48,6 +48,7 @@ pub(super) fn start(weak: Weak<Shared>) -> std::io::Result<()> {
                     }
                 }
             }
+            drop(shared);
             while let Some(ticket) = queue.take(Instant::now()) {
                 let result = work
                     .get(&ticket.uid)
@@ -76,6 +77,8 @@ fn reconcile(weak: &Weak<Shared>, id: SessionId, uid: Uuid) -> io::Result<()> {
         if entry.session.state().is_final() {
             lock(&shared.store).release(uid, None)?;
             let _ = shared.patterns.try_send(());
+            lock(&shared.store).capacity_released()?;
+            let _ = shared.capacity_wake.try_send(());
             entry.attempt = None;
             return Ok(());
         }
@@ -101,6 +104,8 @@ fn reconcile(weak: &Weak<Shared>, id: SessionId, uid: Uuid) -> io::Result<()> {
         if let Some(entry) = reg.sessions.get_mut(&id).filter(|e| e.attempt == Some(uid)) {
             lock(&shared.store).release(uid, None)?;
             let _ = shared.patterns.try_send(());
+            lock(&shared.store).capacity_released()?;
+            let _ = shared.capacity_wake.try_send(());
             let starting = entry.child_pid.is_none();
             let _ = entry.session.apply(if starting {
                 Event::StartFailed
@@ -148,6 +153,7 @@ fn reconcile(weak: &Weak<Shared>, id: SessionId, uid: Uuid) -> io::Result<()> {
             let _ = entry
                 .session
                 .apply(Event::ProcessExited(to_domain_exit(exit)));
+            entry.drain = status.drain;
         }
         shared.identity_ready.notify_all();
     }
