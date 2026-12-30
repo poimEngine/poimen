@@ -8,7 +8,12 @@ mod mcp;
 use crate::store::coordination::Scope;
 use poimen_protocol::coordination::{COORDINATION, EVIDENCE};
 mod antigravity_quota;
+mod claude_quota;
 mod clients;
+pub use claude_quota::{
+    install_statusline_bridge as install_claude_statusline_bridge,
+    remove_statusline_bridge as remove_claude_statusline_bridge,
+};
 mod codex_quota;
 mod control;
 mod conversation;
