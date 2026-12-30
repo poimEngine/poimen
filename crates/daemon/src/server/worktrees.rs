@@ -297,9 +297,9 @@ fn read_holder_screen_tail(session_dir: &Path, session: SessionId) -> String {
     joined[start..].to_owned()
 }
 
-fn handle_run(
+pub(super) fn handle_run<'a>(
     shared: &Shared,
-    requester: &UnixStream,
+    requester: impl Into<super::capacity::Caller<'a>>,
     cwd: &str,
     worktree: &str,
     kind_raw: &str,

@@ -43,6 +43,7 @@ pub(crate) mod results;
 pub use effects::{Receipt, ResourceCommand};
 pub(crate) mod clients;
 pub(crate) mod event_runs;
+pub(crate) mod flow_tickets;
 mod journal;
 pub(crate) mod ledger;
 mod lifecycle;
@@ -231,6 +232,7 @@ impl Store {
         conn.execute_batch(partitions::SCHEMA).map_err(db_err)?;
         partitions::migrate(conn)?;
         conn.execute_batch(event_runs::SCHEMA).map_err(db_err)?;
+        conn.execute_batch(flow_tickets::SCHEMA).map_err(db_err)?;
         conn.execute_batch(backlog::SCHEMA).map_err(db_err)?;
         quota_history::init_schema(conn).map_err(db_err)?;
         conn.execute_batch(pulls::SCHEMA).map_err(db_err)?;

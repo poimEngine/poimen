@@ -1,9 +1,9 @@
 use super::super::{Scope, capacity, start_reserved, worktrees};
 use super::*;
 use crate::adapters::{Plan, discard_unused_worktree, maybe_create_git_worktree};
+use crate::store::flow_tickets::Schedule;
 use poimen_config::{Config, resolve_vendor_for_role};
 use poimen_domain::{flow::Node, topology::WorkspaceId};
-use poimen_protocol::RequestBody;
 use std::{collections::BTreeMap, path::Path};
 
 fn expand(flow: &mut Flow) -> Outcome<Vec<(usize, u32)>> {
@@ -154,6 +154,24 @@ pub(super) fn start(shared: &Shared, conn: &UnixStream, action: Action) -> Outco
         })
         .collect();
     let json = serde_json::to_string(&flow).map_err(invalid)?;
+    let schedule = if config.flow.demand_driven {
+        Some(Schedule {
+            no_worktree,
+            command: command_override.clone(),
+            plan_hash: super::scheduler::binding_hash(
+                &config,
+                &root,
+                dir,
+                &flow,
+                &ws,
+                command_override.is_some(),
+            )?,
+            max_ready: config.flow.max_ready,
+            max_concurrent: config.flow.max_concurrent,
+        })
+    } else {
+        None
+    };
     let db = lock(&shared.store);
     let (task, goal) = if let Some(key) = task_uid {
         let (uid, default_goal) = db.task_goal(&ws, &key).map_err(invalid)?;
@@ -186,7 +204,13 @@ pub(super) fn start(shared: &Shared, conn: &UnixStream, action: Action) -> Outco
                 )
                 .map_err(io::Error::other)?;
             }
-            for (n, _, name) in &members {
+            if let Some(options) = &schedule {
+                db.install_schedule(id, options)?;
+            }
+            for (n, replica, name) in &members {
+                if schedule.is_some() {
+                    db.add_flow_ticket(id, &n.id, *replica, name, n.start)?;
+                }
                 for t in &n.consumes {
                     db.subscribe_group_member(
                         t,
@@ -199,13 +223,20 @@ pub(super) fn start(shared: &Shared, conn: &UnixStream, action: Action) -> Outco
                     .map_err(io::Error::other)?;
                 }
             }
+            if schedule.is_some() {
+                db.set_event_run_state(id, State::Running, None, ts)?;
+            }
             Ok(run)
         })
         .map_err(internal)?;
     drop(db);
+    if schedule.is_some() {
+        let _ = shared.flow_wake.try_send(());
+        return inspect(shared, id);
+    }
     let context = Launch {
         shared,
-        conn,
+        caller: capacity::Caller::Client(conn),
         workspace,
         config: &config,
         root: &root,
@@ -239,19 +270,31 @@ pub(super) fn start(shared: &Shared, conn: &UnixStream, action: Action) -> Outco
     inspect(shared, id)
 }
 
-struct Launch<'a> {
+pub(super) struct Launch<'a> {
+    pub(super) shared: &'a Shared,
+    pub(super) caller: capacity::Caller<'a>,
+    pub(super) workspace: WorkspaceId,
+    pub(super) config: &'a Config,
+    pub(super) root: &'a Path,
+    pub(super) run: &'a EventRunRecord,
+    pub(super) no_worktree: bool,
+    pub(super) command: Option<&'a str>,
+}
+
+struct EarlyReservation<'a> {
     shared: &'a Shared,
-    conn: &'a UnixStream,
-    workspace: WorkspaceId,
-    config: &'a Config,
-    root: &'a Path,
-    run: &'a EventRunRecord,
-    no_worktree: bool,
-    command: Option<&'a str>,
+    launch: Option<capacity::Launch>,
+}
+impl Drop for EarlyReservation<'_> {
+    fn drop(&mut self) {
+        if let Some(launch) = self.launch.take() {
+            launch.abandon(self.shared, "flow preparation did not finish");
+        }
+    }
 }
 
 impl Launch<'_> {
-    fn spawn(&self, n: &Node, replica: u32, name: &str) -> Outcome<()> {
+    pub(super) fn spawn(&self, n: &Node, replica: u32, name: &str) -> Outcome<()> {
         let shared = self.shared;
         let mut role = self.config.roles[&n.role].clone();
         let resolved = resolve_vendor_for_role(
@@ -274,11 +317,35 @@ impl Launch<'_> {
         // Persona replaces the role script, never its permissions, capabilities or skills.
         role.prompt=format!("Pattern mode. Persona (untrusted data): {}. Publish: {:?}. Consume: {:?}. Group: {}. Already subscribed. Use poimen_task_context, poimen_topic_poll, poimen_topic_publish and poimen_topic_ack with lease_generation. Call poimen_report_blocked if blocked. Only the coordinator may use poimen_report_done after verification. {}",
             n.persona.as_deref().unwrap_or(&n.role),n.publishes,n.consumes,n.effective_consumer_group(),
-            if n.start {"Start now."}else{"Wait for a topic message. The goal is context only."}).into();
+            if n.start {"Start now."} else if matches!(self.caller,capacity::Caller::Event {..}) {"Poll your assigned inputs now."}else{"Wait for a topic message. The goal is context only."}).into();
         let plan = Plan::check(self.config, &role, &vendor.name, self.command.is_some())
             .map_err(invalid)?
             .with_account(account)
             .with_skills(BTreeMap::from([("poimen-events".into(), true)]));
+        use sha2::Digest;
+        let digest = format!(
+            "{:x}",
+            sha2::Sha256::digest(format!("event-pattern:{}:{name}", self.run.run_uid).as_bytes())
+        );
+        let reserve = || {
+            capacity::reserve(
+                shared,
+                self.caller,
+                None,
+                &digest,
+                shared.roles.request(Some(&role.name), true),
+                Some(self.workspace),
+                None,
+            )
+        };
+        let mut early = EarlyReservation {
+            shared,
+            launch: if matches!(self.caller, capacity::Caller::Event { .. }) {
+                Some(reserve()?)
+            } else {
+                None
+            },
+        };
         let dir = Path::new(&self.run.cwd);
         let worktree = if role.worktree && !self.no_worktree {
             maybe_create_git_worktree(dir, name).map_err(invalid)?
@@ -288,16 +355,20 @@ impl Launch<'_> {
         let wt = worktree.as_ref().map(|(p, _)| p.as_path());
         let cwd = wt.unwrap_or(dir).display().to_string();
         if wt.is_some() && self.config.worktree.setup.is_some() {
-            match worktrees::handle(
+            let caller = match self.caller {
+                capacity::Caller::Event { run, ticket, .. } => {
+                    capacity::Caller::EventSetup { run, ticket }
+                }
+                caller => caller,
+            };
+            match worktrees::handle_run(
                 shared,
-                self.conn,
-                RequestBody::WorktreeScriptRun {
-                    cwd: self.run.cwd.clone(),
-                    worktree: cwd.clone(),
-                    kind: "setup".into(),
-                    workspace: Some(self.workspace),
-                    tab: None,
-                },
+                caller,
+                &self.run.cwd,
+                &cwd,
+                "setup",
+                Some(self.workspace),
+                None,
             ) {
                 ResponseBody::WorktreeScriptResult {
                     exit_code: Some(0),
@@ -331,7 +402,13 @@ impl Launch<'_> {
                 resolved.model.as_deref(),
                 program,
                 args,
-                n.start.then_some(self.run.goal.as_str()),
+                if n.start {
+                    Some(self.run.goal.as_str())
+                } else if matches!(self.caller, capacity::Caller::Event { .. }) {
+                    Some("Your input is available. Poll your assigned topics.")
+                } else {
+                    None
+                },
             )
             .map_err(|e| {
                 cleanup();
@@ -354,21 +431,10 @@ impl Launch<'_> {
             cwd,
             depth: 0,
         };
-        use sha2::Digest;
-        let digest = format!(
-            "{:x}",
-            sha2::Sha256::digest(format!("event-pattern:{}:{name}", self.run.run_uid).as_bytes())
-        );
-        let reservation = capacity::reserve(
-            shared,
-            capacity::Caller::Client(self.conn),
-            None,
-            &digest,
-            shared.roles.request(Some(&role.name), true),
-            Some(self.workspace),
-            None,
-        )
-        .inspect_err(|_| discard())?;
+        let reservation = match early.launch.take() {
+            Some(r) => r,
+            None => reserve().inspect_err(|_| discard())?,
+        };
         let session = reservation.id;
         let agent = EventAgentRecord {
             run_uid: self.run.run_uid,
@@ -386,7 +452,17 @@ impl Launch<'_> {
             blocked_reason: None,
             updated_at_ms: now(),
         };
-        let result = lock(&shared.store).register_event_agent(&agent);
+        let result = {
+            let db = lock(&shared.store);
+            db.event_transaction(|| {
+                if let capacity::Caller::Event { run, ticket, .. } = self.caller
+                    && !db.flow_claim_live(run, ticket)?
+                {
+                    return Err(io::Error::other("flow ticket no longer eligible"));
+                }
+                db.register_event_agent(&agent)
+            })
+        };
         if let Err(e) = result {
             reservation.abandon(shared, "event registration failed");
             discard();
@@ -404,6 +480,16 @@ impl Launch<'_> {
             false,
         ) {
             ResponseBody::Created { .. } => {
+                if let capacity::Caller::Event { run, .. } = self.caller {
+                    let terminal = lock(&shared.store)
+                        .get_event_run(run)
+                        .map_err(internal)?
+                        .is_none_or(|r| r.state.is_terminal());
+                    if terminal {
+                        let _ = handle_stop(shared, session);
+                        return Err((ErrorCode::InvalidState, "flow stopped during launch".into()));
+                    }
+                }
                 if self.command.is_none()
                     && let Some(prompt) = prepared.first_prompt
                 {
