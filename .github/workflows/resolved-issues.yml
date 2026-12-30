@@ -1,0 +1,66 @@
+name: Resolved issues
+on:
+  pull_request:
+    branches: [staging, main]
+    types: [opened, reopened, synchronize, edited, ready_for_review]
+  push:
+    branches: [staging, main]
+
+permissions: {}
+
+jobs:
+  validate:
+    if: github.event_name == 'pull_request'
+    name: Resolved issue references
+    concurrency:
+      group: issue-validation-${{ github.event.number }}
+      cancel-in-progress: true
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      pull-requests: read
+      issues: read
+    steps:
+      - &policy
+        name: Run the base repository policy without checking out PR code
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          # Immutable Git blob of .github/policy/resolved_issues.py for bases
+          # predating rollout. Refresh with git hash-object when updating it.
+          BOOTSTRAP: 06712ee30fb5e7f1a85c0b4ddde04b5cda6ba117
+        run: |
+          set -euo pipefail
+          # On synchronize, event.before is a contributor revision.
+          case "$GITHUB_EVENT_NAME" in
+            pull_request) PRIOR=$(jq -er .pull_request.base.sha "$GITHUB_EVENT_PATH") ;;
+            push) PRIOR=$(jq -er .before "$GITHUB_EVENT_PATH") ;;
+            *) exit 1 ;;
+          esac
+          [[ "$PRIOR" =~ ^[0-9a-f]{40}$ ]]
+          # shellcheck disable=SC2016
+          query='query($owner:String!, $repo:String!, $file:String!) {
+            repository(owner:$owner,name:$repo) { object(expression:$file) { oid } }
+          }'
+          blob=$(gh api graphql -f query="$query" -f owner="$GITHUB_REPOSITORY_OWNER" \
+            -f repo="${GITHUB_REPOSITORY#*/}" -f file="$PRIOR:.github/policy/resolved_issues.py" \
+            --jq '.data.repository.object.oid // empty')
+          blob=${blob:-$BOOTSTRAP}
+          [[ "$blob" =~ ^[0-9a-f]{40}$ ]]
+          policy="$RUNNER_TEMP/resolved_issues.py"
+          gh api "repos/$GITHUB_REPOSITORY/git/blobs/$blob" --jq .content | base64 --decode > "$policy"
+          test "$(git hash-object "$policy")" = "$blob"
+          python3 -I -B "$policy"
+
+  complete:
+    if: github.event_name == 'push'
+    name: Complete issues from merged PR
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      pull-requests: read
+      issues: write
+    steps:
+      - *policy

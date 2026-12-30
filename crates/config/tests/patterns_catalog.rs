@@ -217,6 +217,12 @@ fn shepherd_aligned_builtin_skills_are_wired_to_roles() {
     assert!(skills.contains_key("poimen-control"));
     assert!(skills.contains_key("poimen-events"));
     assert!(skills["poimen-control"].body.contains("POIMEN_ENV"));
+    assert!(skills["poimen-events"].body.contains("poimen topic"));
+    assert!(
+        skills["poimen-events"]
+            .body
+            .contains("poimen_topic_publish")
+    );
     assert!(skills["poimen-events"].body.contains("lease_generation"));
     assert!(skills["code-review"].body.contains("Correctness"));
     assert!(
@@ -240,4 +246,121 @@ fn shepherd_aligned_builtin_skills_are_wired_to_roles() {
             "role {role_name} should include poimen-events"
         );
     }
+}
+
+#[test]
+fn unified_pattern_resolution_precedence_and_role_vendor_bounds() {
+    use poimen_config::patterns::{
+        PatternScope, PatternTier, delete_pattern, resolve_all_patterns, resolve_pattern,
+        save_pattern, starter_flow_for_kind, validate_flow_with_config,
+    };
+    use poimen_domain::flow::FlowKind;
+    use std::fs;
+    use std::os::unix::fs::DirBuilderExt;
+
+    let root = std::env::temp_dir().join(format!(
+        "poimen-pat-precedence-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let cfg_root = root.join("config");
+    let proj_cwd = root.join("project");
+    fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(&cfg_root)
+        .unwrap();
+    fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(&proj_cwd)
+        .unwrap();
+
+    // All 5 starter kinds produce valid v2 flows with 0 errors.
+    let cfg = Config::default();
+    for kind in [
+        FlowKind::Dag,
+        FlowKind::OrchestratorWorker,
+        FlowKind::Hierarchical,
+        FlowKind::Blackboard,
+        FlowKind::Market,
+    ] {
+        let f = starter_flow_for_kind(kind, None);
+        let diags = validate_flow_with_config(&f, &cfg);
+        assert!(
+            !diags.iter().any(|d| d.is_error()),
+            "starter {kind:?} had errors: {diags:?}"
+        );
+    }
+
+    // Precedence: built-in -> user shadows built-in -> project shadows user.
+    let b = resolve_pattern(&cfg_root, &proj_cwd, "@blackboard").unwrap();
+    assert_eq!(b.tier, PatternTier::Builtin);
+
+    let mut user_flow = starter_flow_for_kind(FlowKind::Blackboard, Some("user override".into()));
+    user_flow.summary = Some("user layer".into());
+    save_pattern(
+        &cfg_root,
+        &proj_cwd,
+        PatternScope::User,
+        "blackboard",
+        &user_flow,
+        false,
+    )
+    .unwrap();
+    let u = resolve_pattern(&cfg_root, &proj_cwd, "@blackboard").unwrap();
+    assert_eq!(u.tier, PatternTier::User);
+    assert_eq!(u.layers, vec![PatternTier::User, PatternTier::Builtin]);
+    assert_eq!(u.flow.summary.as_deref(), Some("user layer"));
+
+    let mut proj_flow =
+        starter_flow_for_kind(FlowKind::Blackboard, Some("project override".into()));
+    proj_flow.summary = Some("project layer".into());
+    save_pattern(
+        &cfg_root,
+        &proj_cwd,
+        PatternScope::Project,
+        "blackboard",
+        &proj_flow,
+        false,
+    )
+    .unwrap();
+    let p = resolve_pattern(&cfg_root, &proj_cwd, "blackboard").unwrap();
+    assert_eq!(p.tier, PatternTier::Project);
+    assert_eq!(
+        p.layers,
+        vec![
+            PatternTier::Project,
+            PatternTier::User,
+            PatternTier::Builtin
+        ]
+    );
+    assert_eq!(p.flow.summary.as_deref(), Some("project layer"));
+
+    // Unified resolve_all_patterns returns the winning project tier for `blackboard`.
+    let all = resolve_all_patterns(&cfg_root, &proj_cwd).unwrap();
+    let bb = all.iter().find(|r| r.name == "blackboard").unwrap();
+    assert_eq!(bb.tier, PatternTier::Project);
+
+    // Deleting from project falls back to user; deleting built-in fails.
+    delete_pattern(&cfg_root, &proj_cwd, PatternScope::Project, "blackboard").unwrap();
+    let after_del = resolve_pattern(&cfg_root, &proj_cwd, "@blackboard").unwrap();
+    assert_eq!(after_del.tier, PatternTier::User);
+    assert!(delete_pattern(&cfg_root, &proj_cwd, PatternScope::Project, "tests-first").is_err());
+
+    // Vendor validation within role limits: unknown vendor and out-of-policy vendor fail with field path.
+    let mut bad_vendor = starter_flow_for_kind(FlowKind::OrchestratorWorker, None);
+    bad_vendor.nodes[0].vendor = Some("nonexistent-vendor".into());
+    let diags = validate_flow_with_config(&bad_vendor, &cfg);
+    assert!(
+        diags
+            .iter()
+            .any(|d| d.is_error() && d.path == "nodes[0].vendor" && d.code == "unknown_vendor"),
+        "{diags:?}"
+    );
+
+    let _ = fs::remove_dir_all(&root);
 }

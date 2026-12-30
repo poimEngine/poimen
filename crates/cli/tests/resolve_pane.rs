@@ -24,6 +24,8 @@ fn entry(i: u64) -> SessionInfo {
             tab: "w1:t1".parse().unwrap(),
             pane: format!("w1:p{i}").parse().unwrap(),
         }),
+        seen_at_ms: None,
+        drain: None,
     }
 }
 
