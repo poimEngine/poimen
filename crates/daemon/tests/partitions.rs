@@ -295,3 +295,319 @@ fn changing_partition_in_one_group_does_not_alter_other_groups_or_round_robin_an
         before_msgs
     );
 }
+
+#[test]
+fn scoped_topics_isolate_runs_enforce_max_messages_and_persist_round_robin_across_reopen() {
+    let rt = TempRuntime::new("scoped-runs");
+    let run_a = Uuid::now_v7();
+    let run_b = Uuid::now_v7();
+
+    {
+        let store = Store::open(&rt.0).unwrap();
+        // Same logical topic name `board` across workspace, run_a, and run_b.
+        PartitionController::create_scoped_topic(
+            &store, "board", "w1", None, "operator", 3, None, false, 100,
+        )
+        .unwrap();
+        PartitionController::create_scoped_topic(
+            &store,
+            "board",
+            "w1",
+            Some(run_a),
+            "planner",
+            2,
+            Some(2),
+            false,
+            101,
+        )
+        .unwrap();
+        PartitionController::create_scoped_topic(
+            &store,
+            "board",
+            "w1",
+            Some(run_b),
+            "planner",
+            2,
+            Some(3),
+            false,
+            102,
+        )
+        .unwrap();
+
+        // Zero max_messages is rejected.
+        let bad = PartitionController::create_scoped_topic(
+            &store,
+            "zero",
+            "w1",
+            None,
+            "operator",
+            1,
+            Some(0),
+            false,
+            103,
+        );
+        assert!(matches!(bad, Err(PartitionError::InvalidInput(_))));
+
+        // Subscribe two workers to run_a's `board` in group `workers`; omitting group inherits it.
+        let s1 = PartitionController::subscribe(
+            &store,
+            "board",
+            "w1",
+            Some(run_a),
+            "w-1",
+            Some("workers"),
+            110,
+        )
+        .unwrap();
+        let s2 = PartitionController::subscribe(
+            &store,
+            "board",
+            "w1",
+            Some(run_a),
+            "w-2",
+            Some("workers"),
+            111,
+        )
+        .unwrap();
+        assert_eq!(s1.group, "workers");
+        assert_eq!(s2.members, vec!["w-1", "w-2"]);
+        let s1_again =
+            PartitionController::subscribe(&store, "board", "w1", Some(run_a), "w-1", None, 112)
+                .unwrap();
+        assert_eq!(s1_again.group, "workers");
+
+        // Publish 2 messages to run_a (reaches max_messages=2), retry idempotently, reject 3rd.
+        let m1_uid = Uuid::now_v7();
+        let m1 = PartitionController::publish_scoped(
+            &store,
+            "board",
+            "w1",
+            Some(run_a),
+            "planner",
+            m1_uid,
+            None,
+            "msg-a1",
+            120,
+        )
+        .unwrap();
+        let m2 = PartitionController::publish_scoped(
+            &store,
+            "board",
+            "w1",
+            Some(run_a),
+            "planner",
+            Uuid::now_v7(),
+            None,
+            "msg-a2",
+            121,
+        )
+        .unwrap();
+        assert_ne!(m1.message.partition, m2.message.partition);
+
+        // Idempotent retry succeeds even when limit is reached.
+        let dup = PartitionController::publish_scoped(
+            &store,
+            "board",
+            "w1",
+            Some(run_a),
+            "planner",
+            m1_uid,
+            None,
+            "msg-a1",
+            122,
+        )
+        .unwrap();
+        assert!(dup.deduplicated);
+
+        // 3rd distinct message hits max_messages cap with clear error.
+        let capped = PartitionController::publish_scoped(
+            &store,
+            "board",
+            "w1",
+            Some(run_a),
+            "planner",
+            Uuid::now_v7(),
+            None,
+            "msg-a3",
+            123,
+        )
+        .unwrap_err();
+        assert!(matches!(
+            capped,
+            PartitionError::LimitReached { limit: 2, .. }
+        ));
+        assert!(
+            capped
+                .to_string()
+                .contains("reached its limit of 2 messages")
+        );
+
+        // run_b is completely isolated and unaffected by run_a's limit or messages.
+        let mb1 = PartitionController::publish_scoped(
+            &store,
+            "board",
+            "w1",
+            Some(run_b),
+            "planner",
+            Uuid::now_v7(),
+            None,
+            "msg-b1",
+            124,
+        )
+        .unwrap();
+        assert_eq!(mb1.message.offset, 1);
+        assert_eq!(
+            PartitionController::tail(&store, "board", "w1", Some(run_b), None, 10)
+                .unwrap()
+                .len(),
+            1
+        );
+
+        // Workspace-level 3-partition unkeyed round-robin: publish 2 messages (p0, p1) before close.
+        let wp0 = PartitionController::publish_scoped(
+            &store,
+            "board",
+            "w1",
+            None,
+            "op",
+            Uuid::now_v7(),
+            None,
+            "ws-0",
+            130,
+        )
+        .unwrap();
+        let wp1 = PartitionController::publish_scoped(
+            &store,
+            "board",
+            "w1",
+            None,
+            "op",
+            Uuid::now_v7(),
+            None,
+            "ws-1",
+            131,
+        )
+        .unwrap();
+        assert_eq!((wp0.message.partition, wp1.message.partition), (0, 1));
+    }
+
+    // Reopen the SQLite store from disk: next unkeyed publish MUST continue at partition 2, then 0.
+    let mut reopened = Store::open(&rt.0).unwrap();
+    let wp2 = PartitionController::publish_scoped(
+        &reopened,
+        "board",
+        "w1",
+        None,
+        "op",
+        Uuid::now_v7(),
+        None,
+        "ws-2",
+        132,
+    )
+    .unwrap();
+    let wp3 = PartitionController::publish_scoped(
+        &reopened,
+        "board",
+        "w1",
+        None,
+        "op",
+        Uuid::now_v7(),
+        None,
+        "ws-3",
+        133,
+    )
+    .unwrap();
+    assert_eq!((wp2.message.partition, wp3.message.partition), (2, 0));
+
+    // Journal rebuild preserves bus_group_members and scoped topics cleanly.
+    reopened.rebuild_projection().unwrap();
+    let groups = PartitionController::groups(&reopened, "board", "w1", Some(run_a)).unwrap();
+    assert_eq!(groups.len(), 1);
+    assert_eq!(groups[0].group, "workers");
+    assert_eq!(groups[0].members, vec!["w-1", "w-2"]);
+    assert_eq!(groups[0].total_lag, 2);
+
+    // Atomic lease_generation fencing on BOTH poll and ack after a rebalance + reopen:
+    // w-3 joins `workers`, rebalancing partition 1 away from w-2 and bumping its lease_generation.
+    let before_p1 = groups[0]
+        .partitions
+        .iter()
+        .find(|l| l.partition == 1)
+        .unwrap()
+        .clone();
+    assert_eq!(before_p1.consumer, "w-2");
+    let stale_gen = before_p1.lease_generation;
+    assert_eq!(stale_gen, 2);
+
+    PartitionController::subscribe(
+        &reopened,
+        "board",
+        "w1",
+        Some(run_a),
+        "w-3",
+        Some("workers"),
+        140,
+    )
+    .unwrap();
+    // Reassign partition 1 explicitly by adding w-0 (sorts first in members -> rotates p0/p1 owners!).
+    PartitionController::subscribe(
+        &reopened,
+        "board",
+        "w1",
+        Some(run_a),
+        "w-0",
+        Some("workers"),
+        141,
+    )
+    .unwrap();
+
+    // Old worker w-2 trying to poll or ack with stale lease_generation MUST be rejected.
+    let stale_poll = PartitionController::poll_consumer(
+        &reopened,
+        "board",
+        "w1",
+        Some(run_a),
+        "w-2",
+        Some("workers"),
+        Some(1),
+        Some(stale_gen),
+        10,
+    );
+    assert!(matches!(
+        stale_poll,
+        Err(PartitionError::StaleLease {
+            got_generation,
+            ..
+        }) if got_generation == stale_gen
+    ));
+
+    let stale_ack = PartitionController::ack_consumer(
+        &reopened,
+        "board",
+        "w1",
+        Some(run_a),
+        "w-2",
+        Some("workers"),
+        1,
+        1,
+        Some(stale_gen),
+        142,
+    );
+    assert!(matches!(
+        stale_ack,
+        Err(PartitionError::StaleLease {
+            got_generation,
+            ..
+        }) if got_generation == stale_gen
+    ));
+
+    // Scoped replay on run_a returns messages without mutating offsets and never leaks run_b.
+    let replayed =
+        PartitionController::replay_scoped(&reopened, "board", "w1", Some(run_a), None, 1, 20)
+            .unwrap();
+    assert_eq!(replayed.len(), 2);
+    assert!(replayed.iter().all(|m| m.payload.starts_with("msg-a")));
+    let groups_after_replay =
+        PartitionController::groups(&reopened, "board", "w1", Some(run_a)).unwrap();
+    assert_eq!(groups_after_replay[0].total_lag, 2);
+}

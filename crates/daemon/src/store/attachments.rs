@@ -27,6 +27,18 @@ pub(super) const SCHEMA: &str = "
         pos INTEGER NOT NULL, data BLOB NOT NULL,
         PRIMARY KEY (uid, pos)
     ) STRICT, WITHOUT ROWID;
+    CREATE TABLE IF NOT EXISTS thread_attachments (
+        thread_uid TEXT NOT NULL REFERENCES threads(uid) ON DELETE CASCADE,
+        message_uid TEXT NOT NULL, position INTEGER NOT NULL,
+        uid TEXT NOT NULL REFERENCES pending_attachments(uid),
+        PRIMARY KEY(thread_uid, message_uid, position), UNIQUE(thread_uid, uid)
+    ) STRICT, WITHOUT ROWID;
+    CREATE INDEX IF NOT EXISTS attachment_refs ON thread_attachments(uid);
+    CREATE TRIGGER IF NOT EXISTS drop_last_attachment AFTER DELETE ON thread_attachments
+    BEGIN
+        DELETE FROM pending_attachments WHERE uid=OLD.uid
+            AND NOT EXISTS (SELECT 1 FROM thread_attachments WHERE uid=OLD.uid);
+    END;
 ";
 
 pub struct AttachmentUpload {
@@ -45,7 +57,8 @@ pub struct AttachmentLimits {
 
 pub(super) fn expire(db: &Connection) -> io::Result<()> {
     db.execute(
-        "DELETE FROM pending_attachments WHERE expires_ms <= ?1",
+        "DELETE FROM pending_attachments WHERE expires_ms <= ?1 AND NOT EXISTS
+         (SELECT 1 FROM thread_attachments a WHERE a.uid=pending_attachments.uid)",
         [now_ms()],
     )
     .map_err(db_err)?;
@@ -122,6 +135,60 @@ impl Store {
         Ok(0)
     }
 
+    /// Resolve the exact ordered list bound when the message entered the queue.
+    /// No client-provided identity or path is needed after a daemon restart.
+    pub(crate) fn turn_prompt(
+        &self,
+        thread: Uuid,
+        text: &str,
+        note: Option<&str>,
+        acp: &mut Acp,
+    ) -> io::Result<String> {
+        let message = self
+            .active_turn(thread)
+            .ok()
+            .flatten()
+            .ok_or_else(|| io::Error::other("no active turn"))?;
+        let mut query = self
+            .conn
+            .prepare(
+                "SELECT m.digest, a.uid, p.actor FROM thread_messages m
+             LEFT JOIN thread_attachments a ON a.thread_uid=m.thread_uid AND a.message_uid=m.uid
+             LEFT JOIN pending_attachments p ON p.uid=a.uid
+             WHERE m.thread_uid=?1 AND m.uid=?2 ORDER BY a.position",
+            )
+            .map_err(db_err)?;
+        let mut rows = query
+            .query(params![thread.to_string(), message.to_string()])
+            .map_err(db_err)?;
+        let mut ids = Vec::new();
+        let mut actor = None;
+        while let Some(row) = rows.next().map_err(db_err)? {
+            let digest: String = row.get(0).map_err(db_err)?;
+            if !digest.starts_with("attached:") {
+                return match note {
+                    Some(note) => acp
+                        .prompt_with_note_and_attachments(
+                            text,
+                            Some(note),
+                            &[],
+                            MAX_INPUT_FRAME_BYTES,
+                        )
+                        .map_err(io::Error::other),
+                    None => acp
+                        .prompt(text)
+                        .ok_or_else(|| io::Error::other("agent not ready")),
+                };
+            }
+            let uid: String = row.get(1).map_err(db_err)?;
+            ids.push(uid.parse().map_err(io::Error::other)?);
+            let principal: String = row.get(2).map_err(db_err)?;
+            actor = Some(ActorId::parse(&principal).map_err(io::Error::other)?);
+        }
+        let actor = actor.ok_or_else(|| io::Error::other("message unavailable"))?;
+        self.attachment_prompt_with_note(&actor, message, &ids, text, note, acp)
+    }
+
     /// Prepare a single bounded ACP request. On failure the caller can warn
     /// the operator and retry the same turn without sending a partial prompt.
     pub fn attachment_prompt(
@@ -132,8 +199,20 @@ impl Store {
         text: &str,
         acp: &mut Acp,
     ) -> io::Result<String> {
+        self.attachment_prompt_with_note(actor, message, ids, text, None, acp)
+    }
+
+    fn attachment_prompt_with_note(
+        &self,
+        actor: &ActorId,
+        message: Uuid,
+        ids: &[Uuid],
+        text: &str,
+        note: Option<&str>,
+        acp: &mut Acp,
+    ) -> io::Result<String> {
         let files = self.prompt_files(actor, message, ids)?;
-        acp.prompt_with_attachments(text, &files, MAX_INPUT_FRAME_BYTES)
+        acp.prompt_with_note_and_attachments(text, note, &files, MAX_INPUT_FRAME_BYTES)
             .map_err(io::Error::other)
     }
 
@@ -153,7 +232,9 @@ impl Store {
             .conn
             .prepare(
                 "SELECT size, digest FROM pending_attachments
-             WHERE uid=?1 AND actor=?2 AND message_uid=?3 AND expires_ms>?4 AND confirmed=size",
+             WHERE uid=?1 AND actor=?2 AND message_uid=?3 AND confirmed=size
+             AND (expires_ms>?4 OR EXISTS (SELECT 1 FROM thread_attachments a
+                 WHERE a.uid=pending_attachments.uid))",
             )
             .map_err(db_err)?;
         for &uid in ids {
@@ -239,7 +320,7 @@ impl Store {
     }
 }
 
-fn scan_blocks(
+pub(super) fn scan_blocks(
     db: &Connection,
     uid: &str,
     mut visit: impl FnMut(&[u8]) -> io::Result<()>,
