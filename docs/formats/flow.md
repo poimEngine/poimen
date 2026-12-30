@@ -1,6 +1,6 @@
-# Flujos de agentes v1
+# Flujos de agentes v1 y v2
 
-El [documento de ejemplo](../../tests/fixtures/flows/review.json) representa una tarea con dos ramas y una revisión. Un editor puede leerlo, mover nodos y guardar el resultado sin arrancar el daemon, una terminal o un proveedor. El [esquema JSON](flow.schema.json) describe la estructura. La [validación de dominio](../../crates/domain/src/flow.rs) comprueba además las relaciones.
+El [documento de ejemplo](../../tests/fixtures/flows/review.json) representa una tarea v1 con dos ramas y una revisión. Un editor puede leerlo, mover nodos y guardar el resultado sin arrancar el daemon, una terminal o un proveedor. El [esquema JSON](flow.schema.json) describe la estructura de **v1** y **v2**. La [validación de dominio](../../crates/domain/src/flow.rs) comprueba además las relaciones y devuelve todos los problemas con gravedad (`error`/`warning`) y ruta del campo.
 
 ```mermaid
 flowchart LR
@@ -10,21 +10,54 @@ flowchart LR
     checks -->|json| review
 ```
 
-También puedes usar un [patrón del catálogo](../manual/catalogos.md) con `pattern plan @tests-first` o `pattern start @tests-first`. La referencia se resuelve en el cliente y se envía el mismo documento v1.
+También puedes usar un [patrón del catálogo](../manual/catalogos.md) con `pattern plan @tests-first` o `pattern start @tests-first`. CLI, TUI, `pattern plan` y `pattern start` comparten una única resolución `proyecto > usuario > incluido` (`.poimen/patterns/`, `~/.config/poimen/patterns/` e integrados).
 
-## Contrato de intercambio
+## Contrato de intercambio (v1 y v2)
 
-JSON UTF-8 de hasta 1 MiB. La versión es el entero `1`. Se rechazan versiones y campos desconocidos. La biblioteca Rust ofrece `Flow::from_json` y `Flow::to_json`. Ambas operaciones validan el documento. Si se usa otro deserializador, llama a `Flow::validate` antes de compilar o guardar.
+JSON o TOML UTF-8 de hasta 1 MiB. Se admiten `version = 1` (DAG clásico, sin cambios) y `version = 2` (flujos por eventos y topologías multi-agente). Se rechazan versiones y campos desconocidos. Los campos exclusivos de v2 se rechazan en documentos con `version = 1`. La biblioteca Rust ofrece `Flow::from_json`, `Flow::to_json` y `Flow::diagnostics` (devuelve todos los avisos y errores con `severity`, `path`, `code` y `message`).
 
-| Campo | Significado |
-| --- | --- |
-| `coordinator` | ID de un nodo del flujo. La designación por sí sola no concede permisos. |
-| `nodes[].id` | Nombre único estable dentro del flujo, independiente del índice en la lista. |
-| `nodes[].role` | Nombre que se resolverá en el catálogo local. El flujo no puede definir comandos, credenciales ni permisos. |
-| `nodes[].output` | Formato de la salida de este nodo, por ejemplo `text`. |
-| `nodes[].inputs` | Lista opcional de entradas obligatorias de nombre único. Cada una tiene `name` y `format`. Un nodo sin entradas recibe el objetivo inicial. |
-| `nodes[].position` | Coordenadas lógicas opcionales `x` e `y`, enteros con signo de 32 bits. Se omite si no se ha colocado el nodo. Moverlo conserva su ID. |
-| `edges[]` | El productor `from` entrega su salida a la entrada `input` del consumidor `to`. El par de IDs identifica la dependencia. |
+| Campo | Versión | Significado |
+| --- | --- | --- |
+| `version` | v1/v2 | Entero `1` o `2`. |
+| `kind` | v2 | Topología del flujo: `dag`, `orchestrator-worker`, `hierarchical`, `blackboard` o `market`. |
+| `coordinator` | v1/v2 | ID de un nodo del flujo. La designación por sí sola no concede permisos. |
+| `description` | v1/v2 | Descripción breve opcional (1..=512 bytes). |
+| `summary` · `when_to_use` · `example` | v2 | Guía del patrón para la CLI y la TUI (hasta 512 / 1024 / 1024 bytes). |
+| `topics[]` | v2 | Tópicos del flujo: `name`, `partitions` (`1..=64`, por defecto 1), `max_messages` opcional (`1..=100000`) y `description`. |
+| `nodes[].id` | v1/v2 | Nombre único estable dentro del flujo, independiente del índice en la lista. |
+| `nodes[].role` | v1/v2 | Nombre que se resolverá en el catálogo local. El flujo no puede definir comandos, credenciales ni permisos. |
+| `nodes[].persona` | v2 | Guía textual del nodo (hasta 16 KiB). Se trata estrictamente como dato no confiable y jamás concede permisos. |
+| `nodes[].replicas` | v2 | Número de réplicas paralelas (`1..=32`) que comparten un grupo de consumo (`consumer_group`, por defecto `nodes[].id`). |
+| `nodes[].start` | v2 | Marca los nodos iniciadores (`true`) que arrancan al empezar un flujo por eventos. |
+| `nodes[].vendor` · `nodes[].model` | v2 | Preferencia opcional de proveedor/modelo dentro de las capacidades y límites del rol (nunca amplían permisos). |
+| `nodes[].publishes` · `nodes[].consumes` | v2 | Lista de tópicos declarados en `topics[]` que el nodo publica o consume. |
+| `nodes[].output` | v1/v2 | Formato de la salida de este nodo, por ejemplo `text` o `json` (por defecto `text` en v2). |
+| `nodes[].inputs` | v1/v2 | Lista opcional de entradas obligatorias de nombre único (`name`, `format`). |
+| `nodes[].position` | v1/v2 | Coordenadas lógicas opcionales `x` e `y`, enteros con signo de 32 bits. Mover el nodo conserva su ID. |
+| `edges[]` | v1/v2 | Dependencias DAG explícitas (`from` → `to.input`). |
+
+### Reglas por topología (`kind`, Flow v2)
+
+- `dag`: `edges` sin ciclos y todos los nodos alcanzables desde `coordinator` (por aristas o tópicos).
+- `orchestrator-worker`: al menos 1 tópico, al menos 1 nodo con `start = true`, `coordinator` publica en algún tópico y al menos 1 worker distinto lo consume.
+- `hierarchical`: al menos 3 nodos y 2 tópicos con una cadena de 2 saltos (`coordinator` → gestor intermedio → especialista) y al menos 1 nodo con `start = true`.
+- `blackboard`: al menos 1 tópico compartido con 2 o más publicadores y al menos 1 nodo con `start = true`.
+- `market`: al menos 2 tópicos (p. ej. `rfp`/`bids`), al menos 3 instancias (coordinador/evaluador + 2 o más postores) y al menos 1 nodo con `start = true`.
+- Avisos (`warning`): tópicos en bucle sin `max_messages`, nodos con `replicas > partitions`, tópicos huérfanos sin publicador o consumidor, y ausencia de `summary` o `when_to_use`.
+
+### Gestión con la CLI (`poimen pattern`)
+
+```sh
+poimen pattern new mi-equipo --kind orchestrator-worker --project
+poimen pattern duplicate @orchestrator-worker mi-copia --user
+poimen pattern validate @mi-equipo                # devuelve todos los errores y avisos con ruta de campo
+poimen pattern validate @mi-equipo --strict       # falla también ante avisos
+poimen pattern list                               # resolución proyecto > usuario > incluido
+poimen pattern show @mi-equipo
+poimen pattern delete mi-equipo --project         # borra solo el ámbito indicado, nunca los incluidos
+```
+
+`new`, `duplicate` y `delete` exigen ámbito explícito (`--project` o `--user`). Los documentos v1 existentes siguen funcionando sin ningún cambio.
 
 Los identificadores, roles y nombres de entrada distinguen mayúsculas y admiten de 1 a 64 letras ASCII, dígitos, guiones y guiones bajos. Los formatos admiten además `.`, `/` y `+` y hasta 128 caracteres. Se comparan literalmente.
 

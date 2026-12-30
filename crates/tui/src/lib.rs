@@ -2,6 +2,7 @@
 
 pub mod activity;
 mod backend;
+pub mod capacity;
 mod chat;
 pub mod commands;
 pub mod focus;
@@ -10,6 +11,7 @@ pub mod layout;
 pub mod marks;
 pub mod mouse;
 pub mod network;
+pub mod patterns_studio;
 pub mod plugins;
 pub mod remote;
 pub mod remote_tree;

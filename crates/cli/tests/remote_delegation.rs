@@ -429,3 +429,253 @@ fn remote_delegation_enforces_quotas_verifies_result_and_cancels_cleanly() {
         "agent in w2 must NOT be able to query w1's remote assignment"
     );
 }
+
+#[test]
+fn delegated_context_is_pinned_authorized_incremental_and_projected_once() {
+    use serde_json::{Value, json};
+    use std::io::Write;
+    let a = Sandbox::new("ca");
+    let b = Sandbox::new("cb");
+    let work = a.0.join("work");
+    fs::create_dir(&work).unwrap();
+    let git = |args: &[&str]| {
+        assert!(
+            Command::new("git")
+                .current_dir(&work)
+                .env_clear()
+                .env("PATH", std::env::var_os("PATH").unwrap())
+                .env("HOME", &a.0)
+                .args([
+                    "-c",
+                    "user.name=Fixture",
+                    "-c",
+                    "user.email=fixture@example.invalid"
+                ])
+                .args(args)
+                .output()
+                .unwrap()
+                .status
+                .success()
+        );
+    };
+    git(&["init", "-q"]);
+    fs::write(work.join("code"), "clean").unwrap();
+    git(&["add", "code"]);
+    git(&["commit", "-qm", "base"]);
+    fs::write(work.join("code"), "dirty").unwrap();
+    fs::write(work.join("later"), "more").unwrap();
+    let bind = || {
+        let port = std::net::UdpSocket::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port();
+        format!("bind = \"127.0.0.1\"\nport = {port}\nadvertise = [\"127.0.0.1:{port}\"]\n")
+    };
+    let agent = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../tests/fixtures/fake-agent/acp"
+    );
+    write_config(
+        &a.0,
+        &format!(
+            "{}[vendors.complete]\ncommand = {agent:?}\nargs = [\"complete\"]\nacp_mode = \"ask\"\n",
+            bind()
+        ),
+    );
+    let bin = b.0.join("bin");
+    fs::create_dir(&bin).unwrap();
+    let shim = bin.join("claude");
+    fs::write(&shim,r#"#!/bin/sh
+set -eu
+root=$(python3 -c 'import json,os;print(json.load(open(os.environ["POIMEN_SKILLS_DIR"]+"/TASK.json"))["objective"].split(" in ")[1].split(". Input")[0])')
+test "$(cat "$root/objective")" = check
+test "$(cat "$root/messages/3")" = selected
+test ! -e "$root/files/later"
+cat "$root/files/code" > "$HOME/next-seen"
+mv "$HOME/next-seen" "$HOME/seen"
+for i in $(seq 1 150); do
+    test -f "$HOME/release" && break
+    sleep .1
+done
+echo private-result
+"#).unwrap();
+    fs::set_permissions(&shim, fs::Permissions::from_mode(0o700)).unwrap();
+    let _da = start_daemon(&a.0, None);
+    write_config(
+        &b.0,
+        &format!("{}[roles.tester]\nvendor = \"claude\"\n", bind()),
+    );
+    let _db = start_daemon(&b.0, Some(&bin));
+    let id = |root: &Path| {
+        String::from_utf8(run(root, &["mesh", "id"]).stdout)
+            .unwrap()
+            .trim()
+            .to_owned()
+    };
+    let (origin, machine) = (id(&a.0), id(&b.0));
+    assert!(run(&a.0, &["mesh", "create", "ctxt"]).status.success());
+    let inv = run(&a.0, &["mesh", "invite", &machine]);
+    let token = String::from_utf8(inv.stdout).unwrap();
+    assert!(run(&b.0, &["mesh", "join", token.trim()]).status.success());
+    assert!(
+        run(&b.0, &["mesh", "quota", &origin, "1024", "3"])
+            .status
+            .success()
+    );
+    assert!(run(&a.0, &["workspace", "new"]).status.success());
+    let ok = |out: std::process::Output| -> Value {
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        serde_json::from_slice(&out.stdout).unwrap()
+    };
+    let call = |args: &[&str]| ok(run(&a.0, args));
+    let made = call(&["thread", "create", "w1", "--cwd", work.to_str().unwrap()]);
+    let t = made["thread"]["thread"].as_str().unwrap();
+    let turn = uuid::Uuid::now_v7().to_string();
+    call(&[
+        "thread",
+        "send",
+        t,
+        "--vendor",
+        "complete",
+        "--request-id",
+        &turn,
+        "--",
+        "selected",
+    ]);
+    let until = Instant::now() + Duration::from_secs(20);
+    loop {
+        let fleet = run(&a.0, &["mesh", "fleet", "--json"]);
+        if String::from_utf8_lossy(&fleet.stdout).contains("online")
+            && call(&["thread", "show", t])["thread"]["phase"] == "idle"
+        {
+            break;
+        }
+        assert!(Instant::now() < until, "mesh or chat not ready");
+        thread::sleep(Duration::from_millis(100));
+    }
+    let preview = |provider: &str| {
+        let mut child = cmd(&a.0)
+            .arg("--runtime-dir")
+            .arg(a.0.join("run"))
+            .args(["thread", "context", "preview", t])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let selection = json!({"turn":turn,"objective":"check","machine":machine,"provider":provider,"role":"tester",
+            "ttl_ms":120000,"messages":[3],"files":["code","later"],"deferred":["files/later"]});
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(selection.to_string().as_bytes())
+            .unwrap();
+        let plan = ok(child.wait_with_output().unwrap())["context"].clone();
+        assert!(
+            plan["manifest"]["dirty"]
+                .as_array()
+                .unwrap()
+                .contains(&json!("code"))
+        );
+        assert!(plan["manifest"]["commit"].is_string());
+        plan
+    };
+    // A role with an available default must not silently substitute for
+    // the approved profile. There must be no cache, content bytes or holder.
+    let denied = preview("absent-profile");
+    let failed = denied["scope"]["attempt"].as_str().unwrap();
+    assert!(
+        !run(
+            &a.0,
+            &[
+                "thread",
+                "context",
+                "approve",
+                t,
+                failed,
+                denied["confirm"].as_str().unwrap()
+            ]
+        )
+        .status
+        .success()
+    );
+    assert_eq!(
+        call(&["thread", "context", "status", t, failed])["context"]["transferred_bytes"],
+        0
+    );
+    assert!(!b.0.join("run/context").join(failed).exists());
+    assert!(!b.0.join("seen").exists());
+    let mut attempts = vec![];
+    for (expected, file) in [(18, "dirty"), (0, "dirty"), (7, "changed")] {
+        fs::write(work.join("code"), file).unwrap();
+        let plan = preview("claude");
+        let attempt = plan["scope"]["attempt"].as_str().unwrap();
+        fs::write(work.join("code"), "newer").unwrap();
+        let approved = call(&[
+            "thread",
+            "context",
+            "approve",
+            t,
+            attempt,
+            plan["confirm"].as_str().unwrap(),
+        ]);
+        assert_eq!(approved["context"]["transferred_bytes"], expected);
+        let seen = b.0.join("seen");
+        wait_for_file(&seen, "worker read approved files");
+        assert_eq!(fs::read_to_string(&seen).unwrap(), file);
+        fs::remove_file(&seen).unwrap();
+        assert!(
+            !run(
+                &a.0,
+                &["thread", "context", "fetch", t, attempt, "messages/77"]
+            )
+            .status
+            .success()
+        );
+        let extra = call(&["thread", "context", "fetch", t, attempt, "files/later"]);
+        assert_eq!(
+            extra["context"]["transferred_bytes"],
+            if expected == 18 { 22 } else { expected }
+        );
+        attempts.push(attempt.to_owned());
+    }
+    let revoked = &attempts[0];
+    call(&["thread", "context", "revoke", t, revoked]);
+    assert!(!b.0.join("run/context").join(revoked).exists());
+    assert!(
+        !run(
+            &a.0,
+            &["thread", "context", "fetch", t, revoked, "files/later"]
+        )
+        .status
+        .success()
+    );
+    fs::write(b.0.join("release"), "").unwrap();
+    for id in attempts.iter().skip(1).rev() {
+        let end = Instant::now() + Duration::from_secs(15);
+        loop {
+            let status = call(&["thread", "context", "status", t, id]);
+            if let Some(result) = status["context"]["result"].as_str() {
+                assert!(
+                    result.contains("review required")
+                        && result.contains(id)
+                        && result.contains("Content withheld")
+                );
+                break;
+            }
+            assert!(Instant::now() < end, "missing receipt");
+            thread::sleep(Duration::from_millis(100));
+        }
+        call(&["thread", "context", "status", t, id]);
+    }
+    let history = call(&["thread", "read", t]).to_string();
+    assert_eq!(history.matches("Remote result").count(), 2);
+    assert!(!history.contains("private-result"));
+    call(&["thread", "close", t]);
+}

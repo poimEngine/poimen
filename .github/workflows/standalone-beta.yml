@@ -1,0 +1,113 @@
+name: Standalone core beta
+on:
+  workflow_dispatch:
+    inputs:
+      revision:
+        description: Full reviewed commit on the release branch
+        type: string
+        required: true
+      publish:
+        description: Publish the tested standalone archive after environment approval
+        type: boolean
+        default: false
+permissions:
+  contents: read
+concurrency:
+  group: standalone-beta
+  cancel-in-progress: false
+jobs:
+  candidate:
+    runs-on: ubuntu-24.04
+    if: github.ref == 'refs/heads/main'
+    timeout-minutes: 60
+    outputs:
+      tag: ${{ steps.version.outputs.tag }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Check reviewed source
+        env:
+          REV: ${{ inputs.revision }}
+        run: |
+          [[ "$REV" =~ ^[0-9a-f]{40}$ ]]
+          git merge-base --is-ancestor "$REV" origin/staging || git merge-base --is-ancestor "$REV" origin/main
+          git checkout --detach "$REV"
+      - run: cargo test --workspace --locked
+      - name: Install the Linux release targets
+        run: |
+          rustup target add x86_64-unknown-linux-gnu x86_64-unknown-linux-musl
+          sudo apt-get update -qq && sudo apt-get install -y --no-install-recommends musl-tools
+      - run: python3 scripts/release/candidate.py build candidate
+      - id: version
+        run: echo "tag=v$(jq -r .version candidate/candidate.json)" >> "$GITHUB_OUTPUT"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: standalone-${{ inputs.revision }}
+          path: candidate/
+          if-no-files-found: error
+  clean-install:
+    needs: candidate
+    runs-on: ubuntu-24.04
+    container: ubuntu:24.04
+    steps:
+      - run: apt-get update -qq && apt-get install -y --no-install-recommends python3 ca-certificates git
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          name: standalone-${{ inputs.revision }}
+          path: candidate
+      - run: cd candidate && sha256sum --check SHA256SUMS
+      - env:
+          REV: ${{ inputs.revision }}
+        run: python3 scripts/release/candidate.py verify candidate --revision "$REV"
+  publish:
+    if: inputs.publish && github.ref == 'refs/heads/main'
+    needs: [candidate, clean-install]
+    environment: beta-release
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          name: standalone-${{ inputs.revision }}
+          path: candidate
+      - name: Verify promotion and archive checksums
+        env:
+          REV: ${{ inputs.revision }}
+        run: |
+          git merge-base --is-ancestor "$REV" origin/main
+          test "$(git rev-parse "$REV^{tree}")" = "$(git rev-parse 'origin/main^{tree}')"
+          (cd candidate && sha256sum --check SHA256SUMS)
+      - uses: actions/attest-build-provenance@977bb373ede98d70efdf65b84cb5f73e068dcc2a
+        with:
+          subject-path: candidate/*.tar.gz
+      - name: Publish approved bytes
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REV: ${{ inputs.revision }}
+          TAG: ${{ needs.candidate.outputs.tag }}
+        run: |
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            test "$(gh api "repos/$GITHUB_REPOSITORY/commits/$TAG" --jq .sha)" = "$REV"
+            test "$(gh release view "$TAG" --json isPrerelease,isDraft --jq '[.isPrerelease,.isDraft] | @csv')" = 'true,false'
+          else
+            if git show-ref --verify --quiet "refs/tags/$TAG"; then
+              test "$(git rev-list -1 "$TAG")" = "$REV"
+            fi
+            gh release create "$TAG" candidate/* --target "$REV" --prerelease --latest=false --notes-file candidate/release-notes.md
+          fi
+          download=$(mktemp -d)
+          gh release download "$TAG" --dir "$download"
+          diff -qr candidate "$download"
+          (cd "$download" && sha256sum --check SHA256SUMS)

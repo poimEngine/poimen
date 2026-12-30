@@ -402,27 +402,33 @@ fn other(e: impl std::fmt::Display) -> io::Error {
     io::Error::other(e.to_string())
 }
 
+/// Share only TLS roots and relay selection across separately keyed endpoints.
+pub fn endpoint_builder(relays: Vec<RelayUrl>, roots: &[Vec<u8>]) -> iroh::endpoint::Builder {
+    let mode = if relays.is_empty() {
+        RelayMode::Disabled
+    } else {
+        RelayMode::custom(relays)
+    };
+    let mut builder = Endpoint::builder(presets::Minimal);
+    if !roots.is_empty() {
+        builder = builder.ca_tls_config(
+            iroh::tls::CaTlsConfig::embedded().with_extra_roots(
+                roots
+                    .iter()
+                    .map(|der| rustls_pki_types::CertificateDer::from(der.clone())),
+            ),
+        );
+    }
+    builder.relay_mode(mode)
+}
+
 impl IrohTransport {
     /// Bind the endpoint. Must run inside the bridge runtime ([`crate::Net::start_with`]).
     pub async fn bind(cfg: IrohConfig) -> io::Result<Self> {
         let allowed: Allowed = Arc::new(RwLock::new(cfg.allowed));
         let strangers = Arc::new(std::sync::atomic::AtomicU64::new(0));
         let guests = Arc::new(Guests::default());
-        let mode = if cfg.relays.is_empty() {
-            RelayMode::Disabled
-        } else {
-            RelayMode::custom(cfg.relays.clone())
-        };
-        let mut builder = Endpoint::builder(presets::Minimal);
-        if !cfg.relay_roots.is_empty() {
-            builder = builder.ca_tls_config(
-                iroh::tls::CaTlsConfig::embedded().with_extra_roots(
-                    cfg.relay_roots
-                        .iter()
-                        .map(|der| rustls_pki_types::CertificateDer::from(der.clone())),
-                ),
-            );
-        }
+        let mut builder = endpoint_builder(cfg.relays.clone(), &cfg.relay_roots);
         if cfg.bind.is_some() || cfg.port.is_some() {
             let ip = cfg.bind.unwrap_or_else(|| [0, 0, 0, 0].into());
             let port = cfg.port.unwrap_or(0);
@@ -446,7 +452,6 @@ impl IrohTransport {
                 }
                 alpns
             })
-            .relay_mode(mode)
             .hooks(Gate(allowed.clone(), strangers.clone(), guests.clone()))
             .bind()
             .await
@@ -912,22 +917,47 @@ pub fn load_relay_roots(path: &Path) -> io::Result<Vec<Vec<u8>>> {
 }
 
 /// Read the secret key at `path`, or create it with mode 0600.
+///
+/// Several processes may ask at once (the daemon's helper and `poimen mesh id`). A new key is
+/// written to a private temporary file and published with a hard link, which never replaces an
+/// existing key and never shows a half-written one; whoever loses the race reads the winner's key.
 pub fn load_or_create_key(path: &Path) -> io::Result<SecretKey> {
-    if let Ok(raw) = std::fs::read(path) {
+    let read = || -> io::Result<SecretKey> {
+        let raw = std::fs::read(path)?;
         let bytes: [u8; 32] = raw
             .as_slice()
             .try_into()
             .map_err(|_| other("key file must hold 32 bytes"))?;
-        return Ok(SecretKey::from_bytes(&bytes));
+        Ok(SecretKey::from_bytes(&bytes))
+    };
+    match read() {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+        found => return found,
     }
     let key = SecretKey::generate();
-    let mut f = std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o600)
-        .open(path)?;
-    io::Write::write_all(&mut f, &key.to_bytes())?;
-    Ok(key)
+    let mut name = path.as_os_str().to_owned();
+    name.push(format!(
+        ".tmp-{}-{:x}",
+        std::process::id(),
+        u64::from_le_bytes(key.to_bytes()[..8].try_into().unwrap())
+    ));
+    let tmp = std::path::PathBuf::from(name);
+    let published = (|| {
+        let mut f = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&tmp)?;
+        io::Write::write_all(&mut f, &key.to_bytes())?;
+        f.sync_all()?;
+        std::fs::hard_link(&tmp, path)
+    })();
+    let _ = std::fs::remove_file(&tmp);
+    match published {
+        Ok(()) => Ok(key),
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => read(),
+        Err(e) => Err(e),
+    }
 }
 
 /// The address this machine would use to reach the internet, found by "connecting" a UDP socket
