@@ -168,6 +168,10 @@ poimen task delete 1
 - **Importación segura de issues:** `poimen task import <ISSUE_URL>` limpia secuencias de control/bidi, extrae casillas Markdown (`- [ ]` / `- [x]`) y PRs enlazados, marca `untrusted_source = true` y envuelve el texto como dato externo no confiable al entregarlo a los agentes.
 - **Ejecutar con un patrón:** `poimen pattern run <PATRÓN> --task <ID> --confirm` enlaza el run con la tarea (`state = in_run`), entrega su especificación y criterios a los agentes (incluidos en `poimen_task_context`), cierra la tarea como `done` al completarse el run o la marca `blocked` con el motivo si el run queda `stalled`.
 - **Herramientas MCP / `agent coord` según rol:** `poimen_task_list` (`task-list`) y `poimen_task_show` (`task-show`) permiten lectura dentro del mismo espacio; `poimen_task_update` (`task-update`) permite marcar criterios, subtareas, enlazar PRs y actualizar estado solo a roles con escritura (`permission_ceiling != deny` y `read_only = false`) sin permitir archivar ni borrar.
+- **Vistas en la TUI (`B` / `:backlog`, `U` / `:runs`, `E` / `:events`):** abren la consola operativa con pestañas `1:Tasks`, `2:Runs` y `3:Events` (independiente del monitor de procesos `:tasks`):
+  - **Tasks (`1` / `B`):** alterna lista y tablero Kanban (`b`), permite crear (`n`), editar (`e`), importar issue (`i`), archivar (`a`), ejecutar con un patrón viendo su diagrama en vivo (`p`) o lanzar un agente único con selector de rol (`s`, incluye `+ nuevo rol…`).
+  - **Runs (`2` / `U`):** muestra estado, motivo y el diagrama real del patrón con el estado de cada nodo en vivo; `p` (pausar), `r` (reanudar) y `x` (detener) piden confirmación explícita; `Enter`/`e` salta a los tópicos del run.
+  - **Events (`3` / `E`):** lista los tópicos del run, muestra mensajes en vivo y el retraso (`lag`) por grupo consumidor, permite filtrar (`/`), reproducir desde un offset (`R`) y publicar una nota (`n`/`s`).
 
 ## Usar un cliente MCP
 
