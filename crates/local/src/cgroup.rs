@@ -99,12 +99,25 @@ fn resolve(groups: &[u8], mounts: &[u8]) -> io::Result<Option<CgroupV2>> {
         if right.split(|b| *b == b' ').next() != Some(b"cgroup2") {
             continue;
         }
-        let mut fields = left.split(|b| *b == b' ').skip(3);
-        let root = decode(fields.next().unwrap_or_default())?;
+        let mut fields = left.split(|b| *b == b' ');
+        let id = fields.next().unwrap_or_default();
+        let raw_root = fields.nth(2).unwrap_or_default();
+        let raw_mount = fields.next().unwrap_or_default();
+        // The kernel reports the covered mount and its overmount at the same path.
+        if mounts.split(|b| *b == b'\n').any(|other| {
+            let mut child = other.split(|b| *b == b' ');
+            child.nth(1) == Some(id) && child.nth(2) == Some(raw_mount)
+        }) {
+            continue;
+        }
+        if raw_root == b"/.." || raw_root.starts_with(b"/../") {
+            continue;
+        }
+        let root = decode(raw_root)?;
         let Ok(relative) = member.strip_prefix(&root) else {
             continue;
         };
-        let mount = decode(fields.next().unwrap_or_default())?;
+        let mount = decode(raw_mount)?;
         let dir = mount.join(relative);
         // Prefer a complete view over a bind mount hiding tighter ancestors.
         if root == Path::new("/") {
@@ -160,6 +173,23 @@ mod tests {
             [Path::new("/run/unified")]
         );
         assert!(resolve(b"0::/missing", b"").is_err());
+    }
+
+    #[test]
+    fn resolves_only_the_visible_cgroup_mount_in_a_private_namespace() {
+        let covered = "1014 1012 0:22 /../../.. /sys/fs/cgroup rw - cgroup2 cgroup2 rw";
+        let visible = "1114 1014 0:22 / /sys/fs/cgroup rw - cgroup2 cgroup2 rw";
+        for mounts in [
+            format!("{covered}\n{visible}"),
+            format!("{visible}\n{covered}"),
+        ] {
+            let group = resolve(b"0::/worker", mounts.as_bytes()).unwrap().unwrap();
+            assert_eq!(group.directory(), Path::new("/sys/fs/cgroup/worker"));
+            assert!(resolve(b"0::/../worker", mounts.as_bytes()).is_err());
+        }
+        assert!(resolve(b"0::/", covered.as_bytes()).is_err());
+        let shadow = "1115 1114 0:27 / /sys/fs/cgroup rw - tmpfs tmpfs rw";
+        assert!(resolve(b"0::/", format!("{visible}\n{shadow}").as_bytes()).is_err());
     }
 
     #[test]
