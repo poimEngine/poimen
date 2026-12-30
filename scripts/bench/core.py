@@ -352,10 +352,18 @@ def run_lane_vt_parser(
     return data, {"vt_parser_ok": ok}
 
 
+def short_real_tmp_dir() -> str | None:
+    """Return a short, symlink-free temp directory (`/private/tmp` on macOS, `/tmp` on Linux)."""
+    for candidate in (Path("/private/tmp"), Path("/tmp")):
+        if candidate.is_dir():
+            return str(candidate.resolve())
+    return None
+
+
 def run_lane_pty_drain(
     binary: Path, lines: int, rows: int, cols: int, repeats: int
 ) -> tuple[dict[str, Any], dict[str, bool]]:
-    base_tmp = "/tmp" if Path("/tmp").is_dir() else None
+    base_tmp = short_real_tmp_dir()
     drain_samples: list[float] = []
     lifecycle_samples: list[float] = []
     all_drain_complete = True
@@ -477,8 +485,8 @@ def run_lane_pty_drain(
 def run_lane_vt_response_and_idle(
     binary: Path, rows: int, cols: int, probes: int, idle_secs: float
 ) -> tuple[dict[str, Any], dict[str, bool]]:
-    base_tmp = "/tmp" if Path("/tmp").is_dir() else None
-    tmp = Path(tempfile.mkdtemp(prefix="p-b37v-", dir=base_tmp))
+    base_tmp = short_real_tmp_dir()
+    tmp = Path(tempfile.mkdtemp(prefix="p-b37v-", dir=base_tmp)).resolve()
     first_probe_failures: list[str] = []
     failures: list[str] = []
     vt_reply_ms: list[float] = []
@@ -642,8 +650,8 @@ def attach_echo(client: sp.Popen[bytes], idx: int) -> float:
 def run_lane_mixed_cli(
     binary: Path, sessions_count: int, probes: int
 ) -> tuple[dict[str, Any], dict[str, bool]]:
-    base_tmp = "/tmp" if Path("/tmp").is_dir() else None
-    tmp = Path(tempfile.mkdtemp(prefix="p-b37m-", dir=base_tmp))
+    base_tmp = short_real_tmp_dir()
+    tmp = Path(tempfile.mkdtemp(prefix="p-b37m-", dir=base_tmp)).resolve()
     first_probe_failures: list[str] = []
     failures: list[str] = []
     echo_samples: list[float] = []
@@ -796,8 +804,8 @@ def run_lane_persistent_sdk(
     binary: Path, probes: int
 ) -> tuple[dict[str, Any], dict[str, bool]]:
     """Separate persistent lane: direct framed Unix sockets to daemon and holder (no CLI fork/exec)."""
-    base_tmp = "/tmp" if Path("/tmp").is_dir() else None
-    tmp = Path(tempfile.mkdtemp(prefix="p-b37s-", dir=base_tmp))
+    base_tmp = short_real_tmp_dir()
+    tmp = Path(tempfile.mkdtemp(prefix="p-b37s-", dir=base_tmp)).resolve()
     first_probe_failures: list[str] = []
     failures: list[str] = []
     rpc_samples: list[float] = []
