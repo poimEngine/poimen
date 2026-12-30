@@ -2786,6 +2786,27 @@ pub fn run_tui(runtime_dir: &Path, poimen_exe: &Path, ascii_only: bool) -> Resul
                     }
                 }
                 Event::Mouse(mouse) if state.tui.mouse => {
+                    if let Some(rs_studio) = roles_skills_studio.as_mut() {
+                        let eff = rs_studio.handle_mouse(mouse);
+                        if matches!(
+                            eff,
+                            crate::roles_skills_studio::RolesSkillsEffect::ConfigChanged
+                        ) && let Some(root) = cfg_root.as_deref()
+                        {
+                            project_cfg = detect_project_config();
+                            reload_config_quiet(
+                                &mut state,
+                                &mut current_cfg,
+                                &mut router,
+                                &mut guard,
+                                root,
+                                project_cfg.as_deref(),
+                                euid,
+                            );
+                        }
+                        needs_draw = true;
+                        continue;
+                    }
                     let col = mouse.column;
                     let row = mouse.row;
                     if state.overlay == OverlayMode::None
