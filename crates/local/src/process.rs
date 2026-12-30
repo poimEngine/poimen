@@ -341,6 +341,21 @@ mod system {
     }
 }
 
+/// Unprivileged allocatable bytes on the filesystem used for a task.
+pub fn filesystem_available(path: &std::path::Path) -> Option<u64> {
+    use std::os::unix::ffi::OsStrExt;
+    let path = std::ffi::CString::new(path.as_os_str().as_bytes()).ok()?;
+    let mut out = std::mem::MaybeUninit::<libc::statvfs>::uninit();
+    // SAFETY: the path is NUL-terminated and statvfs initializes out on success.
+    let stat = unsafe {
+        if libc::statvfs(path.as_ptr(), out.as_mut_ptr()) != 0 {
+            return None;
+        }
+        out.assume_init()
+    };
+    u64::try_from(u128::from(stat.f_bavail) * u128::from(stat.f_frsize)).ok()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -367,6 +367,7 @@ fn run_pattern_launch(
                 role_name: &step.role,
                 explicit_name: None,
                 vendor_override: None,
+                account: None,
                 model_override: None,
                 workspace_override: target_ws,
                 no_worktree,
@@ -749,6 +750,7 @@ fn run_role_skill_mut(args: &[String], add: bool) -> Result<(), CliError> {
         "role": role_name,
         "skills": skills,
         "path": target_toml.display().to_string(),
+        "takes_effect": TAKES_EFFECT,
     }));
     Ok(())
 }
@@ -895,6 +897,10 @@ pub fn run_catalog(args: &[String], legacy: bool) -> Result<(), CliError> {
     print_json(&value);
     Ok(())
 }
+
+/// Each agent gets a private copy of its skills when it starts, so a change
+/// never reaches an agent that is already running (#550).
+const TAKES_EFFECT: &str = "next_start";
 
 pub fn run_skill(args: &[String]) -> Result<(), CliError> {
     let Some(sub) = args.first().map(String::as_str) else {
@@ -1076,6 +1082,7 @@ fn run_skill_create(args: &[String]) -> Result<(), CliError> {
         "scope": if project_scope { "project" } else { "user" },
         "global": make_global,
         "attached_role": attached_to,
+        "takes_effect": TAKES_EFFECT,
     }));
     Ok(())
 }
@@ -1160,6 +1167,7 @@ fn run_skill_toggle_list(args: &[String], field: &str) -> Result<(), CliError> {
         "field": field,
         "items": list,
         "path": cfg_path.display().to_string(),
+        "takes_effect": TAKES_EFFECT,
     }));
     Ok(())
 }
@@ -1182,6 +1190,7 @@ fn run_skill_reset(args: &[String]) -> Result<(), CliError> {
         "skill": skill,
         "removed_override": removed,
         "scope": if project_scope { "project" } else { "user" },
+        "takes_effect": TAKES_EFFECT,
     }));
     Ok(())
 }
@@ -1222,13 +1231,14 @@ fn run_skill_explain(args: &[String]) -> Result<(), CliError> {
 pub fn run_spawn(runtime_dir: &Path, args: &[String]) -> Result<(), CliError> {
     let Some(role_name) = args.first().filter(|a| !a.starts_with('-')) else {
         return Err(usage(
-            "usage: poimen spawn <ROLE> [TASK...] [--name <ID>] [--vendor <V>] [--model <M>] [--workspace <W>] [--cwd <DIR>] [--no-worktree] [--shell-fallback] [--command <CMD>]",
+            "usage: poimen spawn <ROLE> [TASK...] [--name <ID>] [--vendor <V>] [--model <M>] [--workspace <W>] [--account <ALIAS|ID>] [--cwd <DIR>] [--no-worktree] [--shell-fallback] [--command <CMD>]",
         ));
     };
 
     let mut choices = BTreeMap::new();
     let mut explicit_name: Option<String> = None;
     let mut vendor_override: Option<String> = None;
+    let mut account: Option<String> = None;
     let mut model_override: Option<String> = None;
     let mut workspace_override: Option<WorkspaceId> = None;
     let mut cwd_override: Option<PathBuf> = None;
@@ -1262,6 +1272,13 @@ pub fn run_spawn(runtime_dir: &Path, args: &[String]) -> Result<(), CliError> {
                     .get(i + 1)
                     .ok_or_else(|| usage("--vendor requires a vendor name"))?;
                 vendor_override = Some(v.clone());
+                i += 2;
+            }
+            "--account" => {
+                let v = args
+                    .get(i + 1)
+                    .ok_or_else(|| usage("--account requires an account alias or id"))?;
+                account = Some(v.clone());
                 i += 2;
             }
             "--model" => {
@@ -1327,6 +1344,7 @@ pub fn run_spawn(runtime_dir: &Path, args: &[String]) -> Result<(), CliError> {
             choices,
             explicit_name: explicit_name.as_deref(),
             vendor_override: vendor_override.as_deref(),
+            account: account.as_deref(),
             model_override: model_override.as_deref(),
             workspace_override,
             no_worktree,
@@ -1345,6 +1363,8 @@ struct SpawnRoleOpts<'a> {
     role_name: &'a str,
     explicit_name: Option<&'a str>,
     vendor_override: Option<&'a str>,
+    /// An alias or id of a registered account (#474).
+    account: Option<&'a str>,
     model_override: Option<&'a str>,
     workspace_override: Option<WorkspaceId>,
     no_worktree: bool,
@@ -1578,6 +1598,29 @@ fn spawn_role_inner(
         }
     }
 
+    // Explicit, then the workspace preference, then the provider default.
+    let account = poimen_config::accounts::resolve(
+        &env.config_root,
+        &vendor_name,
+        opts.account,
+        Some(&target_ws.to_string()),
+    )
+    .map_err(|code| {
+        let hint = match code {
+            "account_required" => format!(
+                "several {vendor_name} accounts and none is the default: pass --account or run poimen account default ALIAS"
+            ),
+            "account_provider_mismatch" => format!("that account is not a {vendor_name} account"),
+            "account_unavailable" => "that account is unlinked".into(),
+            "account_unisolated" => format!("Poimen cannot select another {vendor_name} profile"),
+            _ => "check poimen account list".into(),
+        };
+        abandon(&worktree_path, &worktree_branch, runtime_err(code, hint))
+    })?;
+    let account_out = account
+        .as_ref()
+        .map(|a| json!({ "id": a.id, "alias": a.alias }));
+    let plan = plan.with_account(account);
     let prepared = plan
         .prepare(
             runtime_dir,
@@ -1673,14 +1716,13 @@ fn spawn_role_inner(
 
     let wt_str = worktree_path.as_ref().map(|p| p.display().to_string());
     let mut prompt_sent = prepared.task_delivered;
-    if !plan.injects_instructions()
+    if let Some(text) = prepared.first_prompt.as_deref()
         && !used_shell_fallback
         && opts.command_override.is_none()
-        && !opts.task.is_empty()
         && !opts.no_prompt_paste
     {
         thread::sleep(Duration::from_millis(80));
-        let payload = poimen_local::bracketed_paste(opts.task);
+        let payload = poimen_local::bracketed_paste(text);
         prompt_sent = holder_write(runtime_dir, created.id, payload).is_ok();
     }
 
@@ -1693,6 +1735,7 @@ fn spawn_role_inner(
         "agent": agent_name,
         "role": role.name,
         "vendor": vendor_name,
+        "account": account_out,
         "model": model,
         "resource_role": role.resource_role.as_str(),
         "permission_ceiling": role.permission_ceiling.as_str(),
