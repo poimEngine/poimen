@@ -146,7 +146,8 @@ impl PartitionController {
         )
     }
 
-    /// Poll uncommitted messages across a consumer's leased partitions (#551).
+    /// Poll uncommitted messages across a consumer's leased partitions (#551), optionally fenced
+    /// by `lease_generation` so a slow worker cannot read stale leases after rebalance/reopen.
     #[allow(clippy::too_many_arguments)]
     pub fn poll_consumer(
         store: &Store,
@@ -156,10 +157,18 @@ impl PartitionController {
         consumer: &str,
         group_name: Option<&str>,
         partition: Option<u32>,
+        lease_generation: Option<u64>,
         limit: usize,
     ) -> Result<Vec<PolledMessage>, PartitionError> {
         store.poll_consumer_messages(
-            name, workspace, run_uid, consumer, group_name, partition, limit,
+            name,
+            workspace,
+            run_uid,
+            consumer,
+            group_name,
+            partition,
+            lease_generation,
+            limit,
         )
     }
 

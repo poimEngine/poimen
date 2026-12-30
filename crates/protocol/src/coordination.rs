@@ -290,6 +290,8 @@ pub enum Coordination {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         partition: Option<u32>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
+        lease_generation: Option<u64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
         limit: Option<u32>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         run_uid: Option<String>,

@@ -682,42 +682,64 @@ impl Store {
         let clean_key = subtask_key.filter(|k| !k.is_empty());
         let partition = route_partition(clean_key, rec.partition_count, rec.rr_seq)
             .ok_or_else(|| PartitionError::InvalidInput("cannot route partition".into()))?;
-        if clean_key.is_none() {
-            self.conn
-                .execute(
-                    "UPDATE bus_topics SET rr_seq = rr_seq + 1 WHERE topic = ?1",
-                    [storage_key],
+
+        // Atomic savepoint ensures rr_seq and message insert succeed together or roll back cleanly.
+        self.conn
+            .execute_batch("SAVEPOINT poimen_topic_publish")
+            .map_err(db_err)?;
+        let write_res = (|| -> Result<u64, PartitionError> {
+            if clean_key.is_none() {
+                self.conn
+                    .execute(
+                        "UPDATE bus_topics SET rr_seq = rr_seq + 1 WHERE topic = ?1",
+                        [storage_key],
+                    )
+                    .map_err(db_err)?;
+            }
+
+            let next_offset: u64 = self
+                .conn
+                .query_row(
+                    "SELECT COALESCE(MAX(offset), 0) + 1 FROM bus_partition_messages
+                     WHERE topic = ?1 AND partition = ?2",
+                    params![storage_key, i64::from(partition)],
+                    |r| Ok(r.get::<_, i64>(0)? as u64),
                 )
                 .map_err(db_err)?;
-        }
 
-        let next_offset: u64 = self
-            .conn
-            .query_row(
-                "SELECT COALESCE(MAX(offset), 0) + 1 FROM bus_partition_messages
-                 WHERE topic = ?1 AND partition = ?2",
-                params![storage_key, i64::from(partition)],
-                |r| Ok(r.get::<_, i64>(0)? as u64),
-            )
-            .map_err(db_err)?;
-
-        self.conn
-            .execute(
-                "INSERT INTO bus_partition_messages
-                 (topic, partition, offset, message_uid, subtask_key, payload, created_at_ms, sender)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
-                params![
-                    storage_key,
-                    i64::from(partition),
-                    next_offset as i64,
-                    message_uid.to_string(),
-                    clean_key,
-                    payload,
-                    now_ms,
-                    sender,
-                ],
-            )
-            .map_err(db_err)?;
+            self.conn
+                .execute(
+                    "INSERT INTO bus_partition_messages
+                     (topic, partition, offset, message_uid, subtask_key, payload, created_at_ms, sender)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+                    params![
+                        storage_key,
+                        i64::from(partition),
+                        next_offset as i64,
+                        message_uid.to_string(),
+                        clean_key,
+                        payload,
+                        now_ms,
+                        sender,
+                    ],
+                )
+                .map_err(db_err)?;
+            Ok(next_offset)
+        })();
+        let next_offset = match write_res {
+            Ok(off) => {
+                self.conn
+                    .execute_batch("RELEASE SAVEPOINT poimen_topic_publish")
+                    .map_err(db_err)?;
+                off
+            }
+            Err(e) => {
+                let _ = self.conn.execute_batch(
+                    "ROLLBACK TO SAVEPOINT poimen_topic_publish; RELEASE SAVEPOINT poimen_topic_publish",
+                );
+                return Err(e);
+            }
+        };
 
         Ok(PublishOutcome {
             message: PartitionMessage {
@@ -975,6 +997,8 @@ impl Store {
     }
 
     /// Poll uncommitted messages across the partitions leased to `consumer` in `group` (#551).
+    /// When `expected_lease_generation` is provided, every matched lease is fenced atomically
+    /// against that generation (rejecting stale workers after a rebalance or reopen).
     #[allow(clippy::too_many_arguments)]
     pub fn poll_consumer_messages(
         &self,
@@ -984,6 +1008,7 @@ impl Store {
         consumer: &str,
         group_name: Option<&str>,
         partition: Option<u32>,
+        expected_lease_generation: Option<u64>,
         limit: usize,
     ) -> Result<Vec<PolledMessage>, PartitionError> {
         let (storage_key, rec) = self.require_scoped_topic(name, workspace, run_uid)?;
@@ -1003,6 +1028,14 @@ impl Store {
                 .ok_or_else(|| {
                     PartitionError::NotFound("no lease for (topic, group, partition)".into())
                 })?;
+            if let Some(expected_gen) = expected_lease_generation
+                && lease.lease_generation != expected_gen
+            {
+                return Err(PartitionError::StaleLease {
+                    expected_generation: lease.lease_generation,
+                    got_generation: expected_gen,
+                });
+            }
             if lease.consumer != consumer {
                 return Err(PartitionError::WrongConsumer {
                     expected_consumer: lease.consumer,
@@ -1020,10 +1053,28 @@ impl Store {
                      ORDER BY partition ASC",
                 )
                 .map_err(db_err)?;
-            stmt.query_map(params![storage_key, group, consumer], parse_lease_row)
+            let found = stmt
+                .query_map(params![storage_key, group, consumer], parse_lease_row)
                 .map_err(db_err)?
                 .collect::<Result<Vec<_>, _>>()
-                .map_err(db_err)?
+                .map_err(db_err)?;
+            if let Some(expected_gen) = expected_lease_generation {
+                if found.is_empty() {
+                    return Err(PartitionError::StaleLease {
+                        expected_generation: 0,
+                        got_generation: expected_gen,
+                    });
+                }
+                for lease in &found {
+                    if lease.lease_generation != expected_gen {
+                        return Err(PartitionError::StaleLease {
+                            expected_generation: lease.lease_generation,
+                            got_generation: expected_gen,
+                        });
+                    }
+                }
+            }
+            found
         };
 
         let mut out = Vec::new();
@@ -1110,11 +1161,13 @@ impl Store {
                     }
                 })?;
 
-        self.conn
+        let updated = self
+            .conn
             .execute(
                 "UPDATE bus_group_leases
                  SET committed_offset = ?4, updated_at_ms = ?5
-                 WHERE topic = ?1 AND group_name = ?2 AND partition = ?3 AND lease_generation = ?6",
+                 WHERE topic = ?1 AND group_name = ?2 AND partition = ?3
+                   AND lease_generation = ?6 AND consumer = ?7",
                 params![
                     topic,
                     group_name,
@@ -1122,9 +1175,17 @@ impl Store {
                     new_offset as i64,
                     now_ms,
                     lease_generation as i64,
+                    consumer,
                 ],
             )
             .map_err(db_err)?;
+        if updated == 0 {
+            let current = self.get_group_lease(topic, group_name, partition)?;
+            return Err(PartitionError::StaleLease {
+                expected_generation: current.map(|l| l.lease_generation).unwrap_or(0),
+                got_generation: lease_generation,
+            });
+        }
         lease.committed_offset = new_offset;
         lease.updated_at_ms = now_ms;
         Ok(lease)

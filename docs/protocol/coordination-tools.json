@@ -479,6 +479,14 @@
               "null"
             ]
           },
+          "lease_generation": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
           "limit": {
             "format": "uint32",
             "minimum": 0,

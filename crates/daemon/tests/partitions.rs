@@ -526,4 +526,88 @@ fn scoped_topics_isolate_runs_enforce_max_messages_and_persist_round_robin_acros
     assert_eq!(groups[0].group, "workers");
     assert_eq!(groups[0].members, vec!["w-1", "w-2"]);
     assert_eq!(groups[0].total_lag, 2);
+
+    // Atomic lease_generation fencing on BOTH poll and ack after a rebalance + reopen:
+    // w-3 joins `workers`, rebalancing partition 1 away from w-2 and bumping its lease_generation.
+    let before_p1 = groups[0]
+        .partitions
+        .iter()
+        .find(|l| l.partition == 1)
+        .unwrap()
+        .clone();
+    assert_eq!(before_p1.consumer, "w-2");
+    let stale_gen = before_p1.lease_generation;
+    assert_eq!(stale_gen, 2);
+
+    PartitionController::subscribe(
+        &reopened,
+        "board",
+        "w1",
+        Some(run_a),
+        "w-3",
+        Some("workers"),
+        140,
+    )
+    .unwrap();
+    // Reassign partition 1 explicitly by adding w-0 (sorts first in members -> rotates p0/p1 owners!).
+    PartitionController::subscribe(
+        &reopened,
+        "board",
+        "w1",
+        Some(run_a),
+        "w-0",
+        Some("workers"),
+        141,
+    )
+    .unwrap();
+
+    // Old worker w-2 trying to poll or ack with stale lease_generation MUST be rejected.
+    let stale_poll = PartitionController::poll_consumer(
+        &reopened,
+        "board",
+        "w1",
+        Some(run_a),
+        "w-2",
+        Some("workers"),
+        Some(1),
+        Some(stale_gen),
+        10,
+    );
+    assert!(matches!(
+        stale_poll,
+        Err(PartitionError::StaleLease {
+            got_generation,
+            ..
+        }) if got_generation == stale_gen
+    ));
+
+    let stale_ack = PartitionController::ack_consumer(
+        &reopened,
+        "board",
+        "w1",
+        Some(run_a),
+        "w-2",
+        Some("workers"),
+        1,
+        1,
+        Some(stale_gen),
+        142,
+    );
+    assert!(matches!(
+        stale_ack,
+        Err(PartitionError::StaleLease {
+            got_generation,
+            ..
+        }) if got_generation == stale_gen
+    ));
+
+    // Scoped replay on run_a returns messages without mutating offsets and never leaks run_b.
+    let replayed =
+        PartitionController::replay_scoped(&reopened, "board", "w1", Some(run_a), None, 1, 20)
+            .unwrap();
+    assert_eq!(replayed.len(), 2);
+    assert!(replayed.iter().all(|m| m.payload.starts_with("msg-a")));
+    let groups_after_replay =
+        PartitionController::groups(&reopened, "board", "w1", Some(run_a)).unwrap();
+    assert_eq!(groups_after_replay[0].total_lag, 2);
 }

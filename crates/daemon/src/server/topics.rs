@@ -125,7 +125,8 @@ fn wake_subscribers(
             .collect::<Vec<_>>()
     };
 
-    let mut woken = Vec::new();
+    let mut woken = Vec::with_capacity(targets.len());
+    let mut jobs = Vec::with_capacity(targets.len());
     let excerpt = sanitize_single_line(payload, NON_MCP_EXCERPT_CHARS);
     for (consumer, session, mcp) in targets {
         let notice = if mcp {
@@ -138,12 +139,19 @@ fn wake_subscribers(
             )
         };
         let dir = session_dir(&shared.cfg.runtime_dir, session);
-        if matches!(
-            nudge_holder_if_safe(&dir, session, &notice, WAKE_TIMEOUT),
-            Ok(true)
-        ) {
-            woken.push(consumer);
-        }
+        woken.push(consumer);
+        jobs.push((dir, session, notice));
+    }
+    // Decouple terminal/holder wakeup IPC from `publish` latency so slow or busy holders
+    // never block the topic bus writer.
+    if !jobs.is_empty() {
+        let _ = std::thread::Builder::new()
+            .name("poimen-topic-wake".into())
+            .spawn(move || {
+                for (dir, session, notice) in jobs {
+                    let _ = nudge_holder_if_safe(&dir, session, &notice, WAKE_TIMEOUT);
+                }
+            });
     }
     woken
 }
@@ -455,6 +463,7 @@ pub(super) fn handle_agent(
             topic,
             group,
             partition,
+            lease_generation,
             limit,
             run_uid,
         } => {
@@ -467,6 +476,7 @@ pub(super) fn handle_agent(
                 agent_name,
                 group.as_deref(),
                 partition,
+                lease_generation,
                 clamp_limit(limit),
             )
             .map_err(map_err)?;
