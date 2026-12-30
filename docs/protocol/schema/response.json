@@ -1,5 +1,42 @@
 {
   "$defs": {
+    "AccountHistory": {
+      "additionalProperties": false,
+      "properties": {
+        "account_id": {
+          "type": "string"
+        },
+        "alias": {
+          "type": "string"
+        },
+        "buckets": {
+          "items": {
+            "$ref": "#/$defs/HistoryBucket"
+          },
+          "type": "array"
+        },
+        "coverage": {
+          "$ref": "#/$defs/HistoryCoverage"
+        },
+        "local_totals": {
+          "items": {
+            "$ref": "#/$defs/LocalActivityGroup"
+          },
+          "type": "array"
+        },
+        "provider": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "account_id",
+        "alias",
+        "provider",
+        "coverage",
+        "buckets"
+      ],
+      "type": "object"
+    },
     "AccountQuotaReport": {
       "additionalProperties": false,
       "description": "Quota snapshot for a single registered provider account. Accounts are never summed together.",
@@ -79,6 +116,52 @@
         "alias",
         "provider",
         "status"
+      ],
+      "type": "object"
+    },
+    "AccountUsageHistoryReport": {
+      "additionalProperties": false,
+      "properties": {
+        "accounts": {
+          "items": {
+            "$ref": "#/$defs/AccountHistory"
+          },
+          "type": "array"
+        },
+        "end_ms": {
+          "format": "int64",
+          "type": "integer"
+        },
+        "group_by": {
+          "$ref": "#/$defs/HistoryGranularity"
+        },
+        "range": {
+          "$ref": "#/$defs/HistoryRange"
+        },
+        "range_kind": {
+          "type": "string"
+        },
+        "start_ms": {
+          "format": "int64",
+          "type": "integer"
+        },
+        "timezone_label": {
+          "type": "string"
+        },
+        "tz_offset_mins": {
+          "format": "int32",
+          "type": "integer"
+        }
+      },
+      "required": [
+        "range",
+        "range_kind",
+        "group_by",
+        "start_ms",
+        "end_ms",
+        "tz_offset_mins",
+        "timezone_label",
+        "accounts"
       ],
       "type": "object"
     },
@@ -1047,6 +1130,128 @@
       ],
       "type": "object"
     },
+    "HistoryBucket": {
+      "additionalProperties": false,
+      "properties": {
+        "end_ms": {
+          "format": "int64",
+          "type": "integer"
+        },
+        "has_local_activity": {
+          "type": "boolean"
+        },
+        "has_quota_sample": {
+          "type": "boolean"
+        },
+        "label": {
+          "type": "string"
+        },
+        "local_activity": {
+          "items": {
+            "$ref": "#/$defs/LocalActivityGroup"
+          },
+          "type": "array"
+        },
+        "missing_data": {
+          "description": "True when neither provider quota samples nor local activity were observed in this bucket.\nMissing buckets are never filled with synthetic zeroes.",
+          "type": "boolean"
+        },
+        "quota_closing": {
+          "items": {
+            "$ref": "#/$defs/QuotaClosingSample"
+          },
+          "type": "array"
+        },
+        "start_ms": {
+          "format": "int64",
+          "type": "integer"
+        }
+      },
+      "required": [
+        "start_ms",
+        "end_ms",
+        "label",
+        "has_quota_sample",
+        "has_local_activity",
+        "missing_data"
+      ],
+      "type": "object"
+    },
+    "HistoryCoverage": {
+      "additionalProperties": false,
+      "properties": {
+        "buckets_with_local_activity": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "buckets_with_quota_samples": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "complete": {
+          "type": "boolean"
+        },
+        "missing_buckets": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "notes": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "plan_changes_detected_ms": {
+          "items": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "type": "array"
+        },
+        "resets_detected_ms": {
+          "items": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "type": "array"
+        },
+        "total_buckets": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "total_buckets",
+        "buckets_with_quota_samples",
+        "buckets_with_local_activity",
+        "missing_buckets",
+        "complete"
+      ],
+      "type": "object"
+    },
+    "HistoryGranularity": {
+      "enum": [
+        "hour",
+        "day"
+      ],
+      "type": "string"
+    },
+    "HistoryRange": {
+      "enum": [
+        "last_hour",
+        "last24_hours",
+        "day",
+        "calendar_week",
+        "rolling7_days",
+        "month",
+        "plan_window"
+      ],
+      "type": "string"
+    },
     "ItemKind": {
       "oneOf": [
         {
@@ -1072,6 +1277,97 @@
           "type": "string"
         }
       ]
+    },
+    "LocalActivityGroup": {
+      "additionalProperties": false,
+      "description": "Locally observed Poimen activity for one `(model, currency)` group.",
+      "properties": {
+        "cached_read_tokens": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "cached_write_tokens": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "cost": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "currency": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "input_tokens": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "model": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "origin": {
+          "description": "Always `\"observed_by_poimen\"`.",
+          "type": "string"
+        },
+        "output_tokens": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "session_cost_basis": {
+          "description": "`\"provider_session\"` when every costed turn carried a provider session id,\n`\"process_attempt_fallback\"` when some costed turns lacked a session id\n(so cost deduplication was per process attempt), or `\"none\"` when no cost was reported.",
+          "type": "string"
+        },
+        "thought_tokens": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "total_tokens": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "turns": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "origin",
+        "turns",
+        "session_cost_basis"
+      ],
+      "type": "object"
     },
     "Manifest": {
       "additionalProperties": false,
@@ -1481,6 +1777,105 @@
         "place",
         "version",
         "text"
+      ],
+      "type": "object"
+    },
+    "QuotaClosingSample": {
+      "additionalProperties": false,
+      "description": "Closing provider quota reading observed in a bucket for a specific limit.",
+      "properties": {
+        "exhausted": {
+          "default": false,
+          "type": "boolean"
+        },
+        "interval_consumed_pct": {
+          "description": "Populated ONLY when the provider reports a direct limit matching the bucket interval\n(e.g. a 1h quota inside an hourly bucket) or a compatible fixed-denominator delta.\nNever computed by dividing a 5h window or subtracting rolling window readings.",
+          "format": "double",
+          "type": [
+            "number",
+            "null"
+          ]
+        },
+        "interval_pct_basis": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "limit_id": {
+          "type": "string"
+        },
+        "model_group": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "models": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "observed_at_ms": {
+          "format": "int64",
+          "type": "integer"
+        },
+        "plan_changed_in_bucket": {
+          "default": false,
+          "type": "boolean"
+        },
+        "remaining_pct": {
+          "format": "double",
+          "type": [
+            "number",
+            "null"
+          ]
+        },
+        "reset_in_bucket": {
+          "default": false,
+          "type": "boolean"
+        },
+        "resets_at_ms": {
+          "format": "int64",
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "source": {
+          "type": "string"
+        },
+        "used_pct": {
+          "format": "double",
+          "type": [
+            "number",
+            "null"
+          ]
+        },
+        "window_duration_secs": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "window_kind": {
+          "$ref": "#/$defs/WindowKind"
+        },
+        "window_label": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "limit_id",
+        "source",
+        "observed_at_ms",
+        "window_kind"
       ],
       "type": "object"
     },
@@ -2457,6 +2852,40 @@
           "required": [
             "type",
             "accounts"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "history": {
+              "$ref": "#/$defs/AccountUsageHistoryReport"
+            },
+            "type": {
+              "const": "account_usage_history",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "history"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "deleted": {
+              "format": "uint64",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "type": {
+              "const": "account_quota_history_cleared",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "deleted"
           ],
           "type": "object"
         },
