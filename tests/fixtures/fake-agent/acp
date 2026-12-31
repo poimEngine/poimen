@@ -344,7 +344,7 @@ while True:
         info = {"name": name, "version": "2.17.0"}
         capabilities = {}
         if scenario == "native_split":
-            capabilities = {"auth": {"status": {}}}
+            capabilities = {"auth": {"status": {}}, "sessionCapabilities": {"options": {}}}
             profile = os.environ["CLAUDE_CONFIG_DIR"]
             kind = "subscription" if os.path.exists(os.path.join(profile, "wrong-billing")) else "api_key"
             status = {"state": "authenticated", "accounts": [{"active": True, "_meta": {"claudeCode": {"kind": kind}}}]}
@@ -367,6 +367,9 @@ while True:
             SESSION = source
             origin = "resumed"
         send(id=prompt["id"], result=result)
+    elif method == "session/options" and scenario == "native_split":
+        model = "other" if os.path.exists(os.path.join(profile, "unknown-model")) else "fixture-model"
+        send(id=prompt["id"], result={"models": {"currentModelId": model, "availableModels": [{"modelId": model}]}})
     elif method == "auth/status" and scenario == "native_split":
         send(id=prompt["id"], result=status)
     elif method == "session/new":
@@ -379,7 +382,7 @@ while True:
         elif scenario == "native_split":
             send(method="auth/status_update", params=status)
             model = "other" if os.path.exists(os.path.join(profile, "unknown-model")) else "fixture-model"
-            result["models"] = {"availableModels": [{"modelId": model}]}
+            result["models"] = {"currentModelId": model, "availableModels": [{"modelId": model}]}
         if scenario != "no_modes":
             if scenario.startswith("native_"):
                 names = ("read-only", "default", "ask")
