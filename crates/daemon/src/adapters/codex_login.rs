@@ -141,16 +141,15 @@ impl CodexLogin {
     }
 
     fn stop(&mut self) {
-        if let Some(id) = self.login_id.take() {
-            if self
+        if let Some(id) = self.login_id.take()
+            && self
                 .rpc
                 .send(json!({"id":3,"method":"account/login/cancel","params":{"loginId":id}}))
                 .is_ok()
-            {
-                let _ = self
-                    .rpc
-                    .response(3, Instant::now() + Duration::from_millis(100), |_| {});
-            }
+        {
+            let _ = self
+                .rpc
+                .response(3, Instant::now() + Duration::from_millis(100), |_| {});
         }
         self.rpc.stop();
     }
