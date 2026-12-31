@@ -451,3 +451,16 @@ impl PaneLayout {
         out
     }
 }
+
+/// Geometry of the native conversations beside the existing shell layout. At small
+/// widths the focused pane gets the available cells; focus order stays the same.
+pub(crate) fn companion_rects(area: Rect, panes: usize, focused: usize) -> Vec<(usize, Rect)> {
+    if panes == 0 {
+        return Vec::new();
+    }
+    if usize::from(area.width) / panes < 48 {
+        return vec![(focused, area)];
+    }
+    let parts = Layout::horizontal(vec![Constraint::Fill(1); panes]).split(area);
+    parts.iter().copied().enumerate().collect()
+}

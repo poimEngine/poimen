@@ -5,7 +5,11 @@ pub mod artifacts;
 pub mod context;
 pub mod files;
 pub mod git;
+pub mod history;
+pub mod library;
+pub mod native;
 pub mod pulls;
+pub mod quota;
 pub mod threads;
 use artifacts::{ArtifactChunk, ArtifactManifest};
 use files::{FileContent, FileList, FileMatches, FileSaved};
@@ -26,6 +30,7 @@ pub use uuid::Uuid;
 pub const VERSIONS: &[u32] = &[2, 1];
 pub const CAPABILITIES: &[&str] = &[
     "client_manage",
+    library::CAPABILITY,
     "list_resources",
     "get_resource",
     "watch",
@@ -86,6 +91,11 @@ pub const CAPABILITIES: &[&str] = &[
     "thread_handoff",
     "thread_context",
     "thread_usage",
+    "native_accounts",
+    "native_models",
+    "account_quota",
+    "account_usage_history",
+    "account_quota_history_clear",
     "thread_fork",
     "thread_checkpoints",
     "thread_diff",
@@ -126,6 +136,11 @@ pub struct Request {
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(tag = "method", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Operation {
+    FlowLibrary {
+        workspace: String,
+        scope: library::Scope,
+        command: library::Command,
+    },
     /// Only the local operator can issue, inspect or withdraw client grants.
     ClientManage {
         workspace: String,
@@ -623,6 +638,42 @@ pub enum Operation {
         workspace: String,
         uid: Uuid,
     },
+    NativeAccounts {
+        account: Option<String>,
+    },
+    NativeModels {
+        account: String,
+    },
+    /// Query plan quota percentages, windows, resets, credits and spend per account (#475).
+    /// Works even when an account has no threads; separate from `thread_usage`.
+    AccountQuota {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        provider: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        account: Option<String>,
+        /// Request an on-demand refresh (deduplicated across concurrent clients).
+        #[serde(default)]
+        refresh: bool,
+    },
+    /// Query historical account quota samples and local Poimen activity by hour/day/week/month (#476).
+    AccountUsageHistory {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        provider: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        account: Option<String>,
+        range: history::HistoryRange,
+        group_by: history::HistoryGranularity,
+        #[serde(default)]
+        tz_offset_mins: i32,
+        /// Optional reference clock timestamp in epoch ms (defaults to daemon wall clock).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        as_of_ms: Option<i64>,
+    },
+    /// Delete locally stored dated quota samples (for one account or all accounts) (#476).
+    AccountQuotaHistoryClear {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        account: Option<String>,
+    },
 }
 
 impl Operation {
@@ -684,6 +735,7 @@ impl Operation {
             Self::ThreadSteer { .. } => "thread_steer",
             Self::ThreadRequests { .. } => "thread_requests",
             Self::ThreadAnswer { .. } => "thread_answer",
+            Self::FlowLibrary { .. } => library::CAPABILITY,
             Self::ClientManage { .. } => "client_manage",
             Self::ThreadHandoff { .. } => "thread_handoff",
             Self::ThreadContext { .. } => "thread_context",
@@ -696,6 +748,11 @@ impl Operation {
             Self::ThreadAccess { .. } => "thread_access",
             Self::ThreadSetMode { .. } => "thread_set_mode",
             Self::AttentionRead { .. } => "attention_read",
+            Self::NativeAccounts { .. } => "native_accounts",
+            Self::NativeModels { .. } => "native_models",
+            Self::AccountQuota { .. } => "account_quota",
+            Self::AccountUsageHistory { .. } => "account_usage_history",
+            Self::AccountQuotaHistoryClear { .. } => "account_quota_history_clear",
         }
     }
 }
@@ -711,6 +768,9 @@ pub struct Response {
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum Reply {
+    FlowLibrary {
+        result: library::Answer,
+    },
     Clients {
         workspace: String,
         host: Option<String>,
@@ -855,6 +915,22 @@ pub enum Reply {
     },
     ThreadAccess {
         access: Box<ThreadAccess>,
+    },
+    NativeAccounts {
+        accounts: Vec<native::NativeAccount>,
+    },
+    NativeModels {
+        account: String,
+        models: Vec<String>,
+    },
+    AccountQuota {
+        accounts: Vec<quota::AccountQuotaReport>,
+    },
+    AccountUsageHistory {
+        history: Box<history::AccountUsageHistoryReport>,
+    },
+    AccountQuotaHistoryCleared {
+        deleted: u64,
     },
     Error {
         code: String,

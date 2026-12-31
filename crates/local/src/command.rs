@@ -21,7 +21,24 @@ pub struct Finished {
 }
 
 /// Until `wait` succeeds the leader is unreaped, so its PID still names the group.
-struct Group(Option<Child>);
+pub struct Group(Option<Child>);
+
+impl Group {
+    /// The caller owns the two pipe ends. Dropping the guard also reaps any surviving group helpers.
+    pub fn open_stdio(
+        command: &mut Command,
+    ) -> io::Result<(Self, std::process::ChildStdin, std::process::ChildStdout)> {
+        let mut child = command
+            .process_group(0)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()?;
+        let input = child.stdin.take().expect("piped stdin");
+        let output = child.stdout.take().expect("piped stdout");
+        Ok((Self(Some(child)), input, output))
+    }
+}
 
 impl Drop for Group {
     fn drop(&mut self) {

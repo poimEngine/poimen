@@ -122,11 +122,14 @@ fn info(shared: &Shared, record: ThreadRecord) -> ThreadInfo {
 
 /// An account by reference, with its alias while it stays linked.
 fn account_ref(provider: String, id: String) -> threads::ThreadAccount {
-    let alias = conversation::accounts().ok().and_then(|all| {
-        all.into_iter()
-            .find(|a| a.id == id && a.active())
-            .map(|a| a.alias)
-    });
+    let found = conversation::accounts()
+        .ok()
+        .and_then(|all| all.into_iter().find(|a| a.id == id && a.active()));
+    let provider = found
+        .as_ref()
+        .map(|a| a.provider.clone())
+        .unwrap_or_else(|| poimen_config::accounts::chat_provider(&provider).to_owned());
+    let alias = found.map(|a| a.alias);
     threads::ThreadAccount {
         id,
         provider,
