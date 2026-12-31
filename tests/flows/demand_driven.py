@@ -188,7 +188,12 @@ consumes = ["work"]
         daemon.wait(timeout=10)
         daemon = boot()
         assert status()["state"] == "paused"
+        initial_settings = settings.read_text()
+        settings.write_text(initial_settings + "max_concurrent = 1\n")
         call("pattern", "resume", run, *scope)
+        queued = wait(status, lambda s: any(t.get("reason") == "flow concurrency ceiling reached" for t in s["tickets"]))
+        assert len(queued["agents"]) == 1
+        settings.write_text(initial_settings)
         active = wait(status, lambda s: sum(t["state"] == "started" for t in s["tickets"]) == 2)
         assert len(active["agents"]) == 2 and {t["attempt_uid"] for t in active["tickets"]} == stable, active
         stopped = call("pattern", "stop", run, *scope)

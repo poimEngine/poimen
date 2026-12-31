@@ -45,7 +45,10 @@ pub(super) fn binding_hash(
     )
     .map_err(invalid)?;
     let mut hash = Sha256::new();
-    hash.update(format!("flow-bindings-v1:{config:?}:{skills:?}"));
+    hash.update(format!(
+        "flow-bindings-v2:{:?}:{:?}:{:?}:{:?}:{skills:?}",
+        config.roles, config.vendors, config.threads.permission_ceiling, config.worktree
+    ));
     for n in &flow.nodes {
         let role = config
             .roles
@@ -164,6 +167,15 @@ fn spawn(shared: &Shared, t: &FlowTicket) -> Outcome<()> {
     )
     .map_err(invalid)?
     .config;
+    if !lock(&shared.store)
+        .tighten_flow_admission(t.run_uid, cfg.flow.max_ready, cfg.flow.max_concurrent)
+        .map_err(internal)?
+    {
+        return Err((
+            ErrorCode::ResourceCapacity,
+            "flow concurrency ceiling reached".into(),
+        ));
+    }
     let flow = Flow::from_json(run.flow_json.as_bytes()).map_err(invalid)?;
     if options.plan_hash
         != binding_hash(
