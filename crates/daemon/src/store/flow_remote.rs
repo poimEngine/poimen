@@ -78,6 +78,10 @@ impl Store {
         {
             let data: serde_json::Value = serde_json::from_str(&review).map_err(|_| "internal")?;
             let approved = data.get(&node.node).ok_or("forbidden")?;
+            // A deferred node has no reviewed local binding for the idle-host path.
+            if policy.is_some() && approved["placement"] == "awaiting_remote_approval" {
+                return Err("invalid_request");
+            }
             let reviewed = approved["ceiling"]
                 .as_str()
                 .and_then(poimen_config::PermissionCeiling::parse_str)

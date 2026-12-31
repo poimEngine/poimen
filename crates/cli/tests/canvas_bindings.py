@@ -227,12 +227,24 @@ def run(root):
         for role in ("brain", "coder", "tester", "reviewer"):
             vendor, model = ("claude", "Planning model") if role == "brain" else ("codex", "Coding model")
             graph = graph.replace(f'role = "{role}"', f'role = "{role}"\nvendor = "{vendor}"\nmodel = "{model}"\nrequires = {{}}')
+        # The v3 reviewer requires a deny mode on the offline native backend.
+        with config_file.open("a") as config:
+            config.write("""
+[vendors.codex-acp]
+command="codex"
+acp_mode="restrict"
+[vendors.codex-acp.acp_modes]
+deny="restrict"
+ask="read-only"
+edit="workspace-write"
+""")
         relational_file = root / "relational.toml"
         relational_file.write_text(graph)
         relation = cli(*library, "save", "relational-team", str(relational_file))
         import uuid
         preview = cli(*library, "start", relation["id"], relation["revision"], str(uuid.uuid4()),
                       str(project), "graph-1", "Review routes")
+        assert "nodes" in preview["plan"], preview["plan"].get("diagnostic")
         routes = preview["plan"]["nodes"]["coder"]["inputs"]
         assert any("lead (claude) -> coder (codex)" in row and "brief" in row and "task" in row and
                    "json:brief/v1" in row for row in routes), routes

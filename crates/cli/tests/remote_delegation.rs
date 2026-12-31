@@ -1268,6 +1268,13 @@ requires={billing="api_key",skills=["poimen-events"]}
     fs::write(b.0.join("single-node"), "").unwrap();
     fs::write(b.0.join("release"), "").unwrap();
     let authorized = preview("claude");
+    let conditional = approve(&authorized, &[ticket, "--when-busy", "prefer-local"]);
+    assert!(
+        !conditional.status.success()
+            && String::from_utf8_lossy(&conditional.stderr).contains("invalid_request"),
+        "remote-only tickets cannot fall back to local execution: {}",
+        String::from_utf8_lossy(&conditional.stderr)
+    );
     let end = Instant::now() + Duration::from_secs(15);
     loop {
         let outcome = approve(&authorized, &[ticket]);
