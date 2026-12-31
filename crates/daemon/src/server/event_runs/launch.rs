@@ -186,7 +186,7 @@ pub(in crate::server) fn start(
         };
         return Err((ErrorCode::PermissionDenied, detail));
     }
-    let id = Uuid::now_v7();
+    let id = origin.map(|o| o.request).unwrap_or_else(Uuid::now_v7);
     let ws = workspace.to_string();
     let suffix = format!("{:012x}", id.as_u128() & 0xffffffffffff);
     let members: Vec<_> = slots

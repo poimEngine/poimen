@@ -96,8 +96,13 @@ impl Session<'_> {
                 cwd,
                 input_revision,
                 goal,
+                task_uid,
+                binding_fingerprint,
             } => {
                 let flow = lock(&self.shared.store).library_flow(&scope, id, revision)?;
+                if binding_fingerprint.is_some() {
+                    return Err("binding_review_required");
+                }
                 if flow.version == poimen_domain::flow::VERSION_V3 {
                     use crate::store::flow_origins::FlowOrigin;
                     use poimen_protocol::coordination::EventRunAction;
@@ -119,6 +124,8 @@ impl Session<'_> {
                             revision,
                             &cwd,
                             &input_revision,
+                            &task_uid,
+                            &binding_fingerprint,
                             &goal,
                         ))
                         .map_err(|_| "invalid_request")?,
@@ -152,7 +159,7 @@ impl Session<'_> {
                             flow_json: serde_json::to_string(&flow).map_err(|_| "invalid_graph")?,
                             cwd,
                             goal,
-                            task_uid: None,
+                            task_uid,
                             command_override: None,
                             no_worktree: false,
                             confirm: true,
