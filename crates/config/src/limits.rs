@@ -131,6 +131,9 @@ impl HistoryRetention {
 pub fn explain_key<'a>(resolved: &'a Resolved, key: &str) -> Result<(String, &'a Source), String> {
     let c = &resolved.config;
     let src = |k: &str| resolved.sources.get(k).unwrap_or(&Source::Default);
+    if let Some(value) = c.flow.value(key) {
+        return Ok((value, src(key)));
+    }
     match key {
         "validation" | "validation.mode" | "validation.workers" | "validation.max_concurrent" => {
             use crate::ValidationMode::*;

@@ -6,6 +6,7 @@ pub mod context;
 pub mod files;
 pub mod git;
 pub mod history;
+pub mod library;
 pub mod native;
 pub mod pulls;
 pub mod quota;
@@ -29,6 +30,7 @@ pub use uuid::Uuid;
 pub const VERSIONS: &[u32] = &[2, 1];
 pub const CAPABILITIES: &[&str] = &[
     "client_manage",
+    library::CAPABILITY,
     "list_resources",
     "get_resource",
     "watch",
@@ -134,6 +136,11 @@ pub struct Request {
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(tag = "method", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Operation {
+    FlowLibrary {
+        workspace: String,
+        scope: library::Scope,
+        command: library::Command,
+    },
     /// Only the local operator can issue, inspect or withdraw client grants.
     ClientManage {
         workspace: String,
@@ -728,6 +735,7 @@ impl Operation {
             Self::ThreadSteer { .. } => "thread_steer",
             Self::ThreadRequests { .. } => "thread_requests",
             Self::ThreadAnswer { .. } => "thread_answer",
+            Self::FlowLibrary { .. } => library::CAPABILITY,
             Self::ClientManage { .. } => "client_manage",
             Self::ThreadHandoff { .. } => "thread_handoff",
             Self::ThreadContext { .. } => "thread_context",
@@ -760,6 +768,9 @@ pub struct Response {
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum Reply {
+    FlowLibrary {
+        result: library::Answer,
+    },
     Clients {
         workspace: String,
         host: Option<String>,

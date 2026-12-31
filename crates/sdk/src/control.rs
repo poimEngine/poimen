@@ -283,6 +283,9 @@ impl ControlClient {
 
 fn matches_request(op: &Operation, reply: &Reply) -> bool {
     match (op, reply) {
+        (Operation::FlowLibrary { command, .. }, Reply::FlowLibrary { result }) => {
+            crate::library::matches(command, result)
+        }
         (
             Operation::ClientManage { workspace, command },
             Reply::Clients {

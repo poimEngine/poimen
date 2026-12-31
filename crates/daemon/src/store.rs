@@ -45,6 +45,7 @@ pub(crate) mod clients;
 pub(crate) mod event_runs;
 mod journal;
 pub(crate) mod ledger;
+pub(crate) mod library;
 mod lifecycle;
 pub(crate) mod partitions;
 pub(crate) mod patterns;
@@ -205,6 +206,8 @@ impl Store {
              );",
         )
         .map_err(db_err)?;
+        conn.execute_batch(include_str!("store/library.sql"))
+            .map_err(db_err)?;
         conn.execute_batch(include_str!("store/resources.sql"))
             .map_err(db_err)?;
         // Idempotent schema migration for pre-existing state.db files.

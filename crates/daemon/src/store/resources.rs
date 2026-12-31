@@ -15,6 +15,8 @@ pub enum ResourceError {
     Rejected(Rejection),
     Database(rusqlite::Error),
     Document(serde_json::Error),
+    OutputQuota,
+    OutputFile(std::io::Error),
 }
 
 impl ResourceError {
@@ -30,6 +32,8 @@ impl ResourceError {
                 Fault::CleanupRequired => "cleanup_required",
             },
             Self::DeadlineExpired => "deadline_expired",
+            Self::OutputQuota => "quota_exceeded",
+            Self::OutputFile(_) => "storage_error",
             Self::Missing => "not_found",
             Self::IdempotencyConflict => "idempotency_conflict",
             Self::Rejected(Rejection::Conflict) => "conflict",

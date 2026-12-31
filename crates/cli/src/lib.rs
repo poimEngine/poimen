@@ -9,6 +9,7 @@ mod clients;
 mod commands;
 mod issue;
 pub mod json_cli;
+mod library;
 mod mesh_help;
 mod pattern_control;
 mod plugin;
@@ -128,6 +129,8 @@ COMMANDS:
                                Talk with an agent whose vendor has `acp_mode` (JSON)
   pattern <list|show|new|duplicate|validate|delete|plan|run>
                                Manage, validate, preview or launch patterns (project > user > built-in)
+  library WORKSPACE (--user | --project ROOT) ACTION
+                               Read, edit and restore immutable flow revisions
   pattern start FILE|@NAME --workspace W --revision REV [--request-id UUIDv7] -- GOAL...
   pattern <status|cancel|resume> W RUN
   pattern output W RUN NODE    Read a verified node result
@@ -393,6 +396,14 @@ where
                 })?;
             thread::run(&runtime, &rest)
         }
+        "library" => {
+            let (runtime, rest) =
+                extract_runtime_dir(runtime_override, rest).map_err(|message| CliError::Usage {
+                    json: true,
+                    message,
+                })?;
+            library::run(&runtime, &rest)
+        }
         "pattern"
             if matches!(
                 rest.first().map(String::as_str),
@@ -402,7 +413,8 @@ where
             if rest[0] == "plan" {
                 roles_cli::plan_pattern(&rest[1..])
             } else {
-                roles_cli::run_pattern(Path::new(""), &rest)
+                let runtime = resolve_runtime_dir(runtime_override, &[]).unwrap_or_default();
+                roles_cli::run_pattern(&runtime, &rest)
             }
         }
         "pattern" => {
@@ -1096,6 +1108,10 @@ fn run_config(args: &[String]) -> Result<(), String> {
             );
             println!("terminal.scrollback_lines: {}", c.terminal.scrollback_lines);
             println!("terminal.max_paste_bytes: {}", c.terminal.max_paste_bytes);
+            for key in poimen_config::FlowLimits::KEYS {
+                let (value, _) = explain_key(&resolved, key)?;
+                println!("{key}: {value}");
+            }
             println!("tui.sidebar_open: {}", c.tui.sidebar_open);
             println!(
                 "tui.sidebar_width: {}",

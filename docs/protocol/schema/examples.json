@@ -992,6 +992,65 @@
       }
     }
   },
+  "flow_library": {
+    "invalid_request": {
+      "deadline_ms": 800000,
+      "id": 72,
+      "operation": {
+        "command": {
+          "action": "list",
+          "cursor": null,
+          "deleted": false,
+          "limit": 8,
+          "query": ""
+        },
+        "method": "flow_library",
+        "principal": "untrusted",
+        "scope": {
+          "scope": "user"
+        },
+        "workspace": "w1"
+      }
+    },
+    "rejection": {
+      "id": 72,
+      "result": {
+        "code": "invalid_request",
+        "message": "invalid_request",
+        "type": "error"
+      }
+    },
+    "request": {
+      "deadline_ms": 800000,
+      "id": 72,
+      "operation": {
+        "command": {
+          "action": "list",
+          "cursor": null,
+          "deleted": false,
+          "limit": 8,
+          "query": ""
+        },
+        "method": "flow_library",
+        "scope": {
+          "scope": "user"
+        },
+        "workspace": "w1"
+      }
+    },
+    "response": {
+      "id": 72,
+      "result": {
+        "result": {
+          "entries": [],
+          "next": null,
+          "result": "page",
+          "snapshot": 0
+        },
+        "type": "flow_library"
+      }
+    }
+  },
   "get_resource": {
     "invalid_request": {
       "deadline_ms": 800000,
@@ -1461,7 +1520,7 @@
   "native_accounts": {
     "invalid_request": {
       "deadline_ms": 800000,
-      "id": 72,
+      "id": 73,
       "operation": {
         "account": "work",
         "method": "native_accounts",
@@ -1469,7 +1528,7 @@
       }
     },
     "rejection": {
-      "id": 72,
+      "id": 73,
       "result": {
         "code": "invalid_request",
         "message": "invalid_request",
@@ -1478,14 +1537,14 @@
     },
     "request": {
       "deadline_ms": 800000,
-      "id": 72,
+      "id": 73,
       "operation": {
         "account": "work",
         "method": "native_accounts"
       }
     },
     "response": {
-      "id": 72,
+      "id": 73,
       "result": {
         "accounts": [
           {
@@ -1507,7 +1566,7 @@
   "native_models": {
     "invalid_request": {
       "deadline_ms": 800000,
-      "id": 73,
+      "id": 74,
       "operation": {
         "account": "work",
         "method": "native_models",
@@ -1515,7 +1574,7 @@
       }
     },
     "rejection": {
-      "id": 73,
+      "id": 74,
       "result": {
         "code": "invalid_request",
         "message": "invalid_request",
@@ -1524,14 +1583,14 @@
     },
     "request": {
       "deadline_ms": 800000,
-      "id": 73,
+      "id": 74,
       "operation": {
         "account": "work",
         "method": "native_models"
       }
     },
     "response": {
-      "id": 73,
+      "id": 74,
       "result": {
         "account": "work",
         "models": [
