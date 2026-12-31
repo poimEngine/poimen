@@ -52,7 +52,8 @@ impl Session<'_> {
         let (name, dir) = location(&scope)?;
         let needs_limits = matches!(
             &cmd,
-            Command::List { cursor: None, .. }
+            Command::Start { .. }
+                | Command::List { cursor: None, .. }
                 | Command::Refresh
                 | Command::Save { .. }
                 | Command::Storage
@@ -82,6 +83,9 @@ impl Session<'_> {
         } else {
             None
         };
+        if let Some(config) = ceiling {
+            lock(&self.shared.store).library_configure(&name, config)?;
+        }
         let scope = name;
         let matches_scope = |p: &Pending| p.scope == scope && p.workspace == workspace;
         let result = match cmd {
@@ -153,9 +157,6 @@ impl Session<'_> {
             }
             cmd => {
                 let mut store = lock(&self.shared.store);
-                if let Some(config) = ceiling {
-                    store.library_configure(&scope, config)?;
-                }
                 match cmd {
                     Command::Storage => store.library_storage(&scope, false)?,
                     Command::Collect => store.library_storage(&scope, true)?,
