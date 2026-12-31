@@ -1,5 +1,6 @@
 //! Read the selected backend's model catalog without sending a prompt.
-use crate::local_rpc::LocalRpc;
+use super::local_rpc::LocalRpc;
+use poimen_providers::acp::claude_api_authenticated;
 use serde_json::{Value, json};
 use std::collections::BTreeSet;
 use std::path::Path;
@@ -123,6 +124,7 @@ pub fn claude(
     let m = rpc.response(1, deadline, |_| {})?;
     if m["result"]["protocolVersion"] != 1
         || !m["result"]["agentCapabilities"]["auth"]["status"].is_object()
+        || !m["result"]["agentCapabilities"]["sessionCapabilities"]["options"].is_object()
     {
         return Err(UNAVAILABLE);
     }
@@ -132,7 +134,7 @@ pub fn claude(
     if !claude_api_authenticated(&m["result"], cloud) {
         return Err("claude_api_auth_required");
     }
-    rpc.send(call(3, "session/new", json!({"cwd":cwd,"mcpServers":[]})))
+    rpc.send(call(3, "session/options", json!({"cwd":cwd})))
         .map_err(|_| UNAVAILABLE)?;
     let mut authenticated = true;
     let m = rpc.response(3, deadline, |m| {
@@ -170,23 +172,4 @@ pub fn claude(
         return Err(UNAVAILABLE);
     }
     Ok(models.into_iter().collect())
-}
-
-pub(crate) fn claude_api_authenticated(status: &Value, cloud: bool) -> bool {
-    status["state"] == "authenticated"
-        && status["accounts"].as_array().is_some_and(|accounts| {
-            let mut active = accounts.iter().filter(|a| a["active"] == true);
-            active.next().is_some_and(|a| {
-                let kind = a["_meta"]["claudeCode"]["kind"].as_str();
-                if cloud {
-                    kind == Some("external")
-                        && matches!(
-                            a["label"].as_str(),
-                            Some("AWS Bedrock" | "Google Vertex AI" | "Azure AI Foundry")
-                        )
-                } else {
-                    kind == Some("api_key")
-                }
-            }) && active.next().is_none()
-        })
 }

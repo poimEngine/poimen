@@ -139,12 +139,13 @@ fn restore_one_path_recovers_after_sigkill_before_ack() {
     fs::write(
         &shim,
         r#"#!/bin/sh
+real_git=$(PATH=/usr/bin:/bin:/run/current-system/sw/bin command -v git) || exit 127
 case " $* " in
-  *" apply "*" --check "*) exec /usr/bin/git "$@" ;;
-  *" apply "*) /usr/bin/git "$@" || exit 1
+  *" apply "*" --check "*) exec "$real_git" "$@" ;;
+  *" apply "*) "$real_git" "$@" || exit 1
       touch "$HOME/applied"
       sleep 3 ;;
-  *) exec /usr/bin/git "$@" ;;
+  *) exec "$real_git" "$@" ;;
 esac
 "#,
     )
@@ -152,7 +153,7 @@ esac
     fs::set_permissions(&shim, fs::Permissions::from_mode(0o700)).unwrap();
     d.child.kill().unwrap();
     d.child.wait().unwrap();
-    d.child = Daemon::spawn_with_path(&d.root, &format!("{}:/usr/bin:/bin", bin.display()));
+    d.child = Daemon::spawn_with_path(&d.root, &format!("{}:{TOOL_PATH}", bin.display()));
     let (tid, id) = (t.to_string(), turn.to_string());
     let args = ["thread", "restore", &tid, &id, "start", "--path", "a"];
     let preview = d.run(&args);

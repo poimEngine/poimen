@@ -214,3 +214,34 @@ fn unlinking_account_blocks_queued_messages_instead_of_switching_to_new_default(
         "thread must never switch to default account B, got: {text}"
     );
 }
+
+#[test]
+fn native_threads_retain_the_registry_owner_across_adapter_names() {
+    let d = Daemon::start("native-billing");
+    accounts(&d, "a", None);
+    let file = d.root.join(".config/poimen/accounts.toml");
+    let registry = fs::read_to_string(&file).unwrap().replacen(
+        "access = \"subscription\"",
+        "access = \"api_key\"",
+        1,
+    );
+    fs::write(file, registry).unwrap();
+    d.configure(&format!("[vendors.codex-acp]\ncommand = {AGENT:?}\nargs = [\"native_codex\"]\n[vendors.claude-api-acp]\ncommand = {AGENT:?}\nargs = [\"native_claude\"]"));
+    for (alias, backend, provider) in [
+        ("a", "claude-api-acp", "claude"),
+        ("c", "codex-acp", "codex"),
+    ] {
+        let thread = create(&d, Some(alias)).unwrap();
+        let expected = format!(
+            "profile:{}",
+            d.root.join(format!("profile-{alias}")).display()
+        );
+        assert_eq!(reply(&d, thread, backend), expected);
+        assert_eq!(d.info(thread).account.unwrap().provider, provider);
+    }
+    let rejected = create(&d, Some("b")).unwrap();
+    assert_eq!(
+        d.message(send_op(rejected, "claude-api-acp")),
+        "claude_api_account_required"
+    );
+}

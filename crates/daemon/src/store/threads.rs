@@ -111,6 +111,13 @@ pub(crate) const SCHEMA: &str = "
         first_seq INTEGER NOT NULL, previous_attempt TEXT,
         PRIMARY KEY(thread_uid,first_seq)
     ) STRICT;
+    CREATE TABLE IF NOT EXISTS flow_chat_limits (
+        thread_uid TEXT PRIMARY KEY REFERENCES threads(uid) ON DELETE CASCADE,
+        run_uid TEXT NOT NULL, model TEXT NOT NULL, max_turns INTEGER NOT NULL CHECK(max_turns>0),
+        stream_buffer_bytes INTEGER NOT NULL CHECK(stream_buffer_bytes>0),
+        admitted INTEGER NOT NULL DEFAULT 0 CHECK(admitted>=0 AND admitted<=max_turns)
+    ) STRICT;
+    CREATE INDEX IF NOT EXISTS live_agent_session ON thread_attempts(session_id) WHERE ended=0;
     CREATE TABLE IF NOT EXISTS thread_limits (
         thread_uid TEXT PRIMARY KEY REFERENCES threads(uid) ON DELETE CASCADE,
         turn_uid TEXT NOT NULL, resets_at_ms INTEGER, seen_at_ms INTEGER NOT NULL,
@@ -142,6 +149,7 @@ pub enum ThreadError {
     /// The first message of a thread chooses who answers.
     VendorRequired,
     QueueFull,
+    FlowTurnLimit,
     /// The user has to delete something. Nothing is deleted for them.
     QuotaExceeded,
     /// Frames are applied in order. `expected` is the next one.
@@ -172,6 +180,7 @@ impl ThreadError {
             Self::InvalidAnswer => "invalid_answer",
             Self::VendorRequired => "vendor_required",
             Self::QueueFull => "queue_full",
+            Self::FlowTurnLimit => "flow_turn_limit",
             Self::QuotaExceeded => "quota_exceeded",
             Self::Gap { .. } => "out_of_order",
             Self::Invalid => "invalid_request",
@@ -1240,6 +1249,70 @@ impl Store {
         Ok(())
     }
 
+    /// Attach the reviewed run's immutable budgets before accepting its first message.
+    pub fn bind_flow_chat(
+        &mut self,
+        thread: Uuid,
+        run: Uuid,
+        max_turns: u32,
+        stream_buffer_bytes: u64,
+        model: &str,
+    ) -> Result<()> {
+        if !poimen_domain::flow::model_id(model)
+            || !(1..=4096).contains(&max_turns)
+            || !(1024..=16 * 1024 * 1024).contains(&stream_buffer_bytes)
+        {
+            return Err(ThreadError::Invalid);
+        }
+        let tx = self.thread_tx()?;
+        read_kind(&tx, thread, "Thread")?;
+        let key = thread.to_string();
+        let existing: Option<(String,u32,u64,String)> = tx.query_row(
+            "SELECT run_uid,max_turns,stream_buffer_bytes,model FROM flow_chat_limits WHERE thread_uid=?1",
+            [&key], |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?))).optional()?;
+        if let Some(pin) = existing {
+            return if pin
+                == (
+                    run.to_string(),
+                    max_turns,
+                    stream_buffer_bytes,
+                    model.to_owned(),
+                ) {
+                Ok(())
+            } else {
+                Err(ThreadError::Conflict)
+            };
+        }
+        if tx.execute(
+            "INSERT INTO flow_chat_limits(thread_uid,run_uid,max_turns,stream_buffer_bytes,model)
+             SELECT ?1,?2,?3,?4,?5 WHERE NOT EXISTS(SELECT 1 FROM thread_messages WHERE thread_uid=?1)
+               AND NOT EXISTS(SELECT 1 FROM thread_attempts WHERE thread_uid=?1)",
+            params![key, run.to_string(), max_turns, stream_buffer_bytes, model],
+        )? != 1
+        {
+            return Err(ThreadError::Conflict);
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn flow_chat_model(&self, thread: Uuid) -> Result<Option<String>> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT model FROM flow_chat_limits WHERE thread_uid=?1",
+                [thread.to_string()],
+                |r| r.get(0),
+            )
+            .optional()?)
+    }
+
+    pub(crate) fn flow_chat_buffer(&self, session: SessionId) -> Result<Option<u64>> {
+        Ok(self.conn.query_row(
+            "SELECT stream_buffer_bytes FROM thread_attempts JOIN flow_chat_limits USING(thread_uid)
+             WHERE session_id=?1 AND ended=0", [session.to_string()], |r| r.get(0)).optional()?)
+    }
+
     /// Bytes that every thread takes together.
     pub fn threads_usage(&self) -> Result<u64> {
         usage(&self.conn)
@@ -1364,6 +1437,22 @@ impl Store {
                 false
             }
         };
+        let exhausted = tx
+            .query_row(
+                "SELECT admitted>=max_turns FROM flow_chat_limits WHERE thread_uid=?1",
+                [&key],
+                |r| r.get::<_, bool>(0),
+            )
+            .optional()?;
+        if exhausted == Some(true) {
+            return Err(ThreadError::FlowTurnLimit);
+        }
+        if exhausted.is_some() {
+            tx.execute(
+                "UPDATE flow_chat_limits SET admitted=admitted+1 WHERE thread_uid=?1",
+                [&key],
+            )?;
+        }
         let waiting = queued(&tx, thread)?;
         // The user stopped the older ones, not this one.
         let now = free && active_turn(&tx, thread)?.is_none() && (waiting == 0 || paused);

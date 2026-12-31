@@ -36,7 +36,9 @@ use poimen_daemon::{
 use poimen_domain::session::SessionId;
 use poimen_domain::topology::{MachineId, PaneContext, PaneId, TabId, WorkspaceId};
 use poimen_holder::pty::Size;
-use poimen_holder::{Config as HolderConfig, serve_frames, serve_with_history as serve_holder};
+use poimen_holder::{
+    Config as HolderConfig, serve_frames_with_budget, serve_with_history as serve_holder,
+};
 use poimen_protocol::{ExitInfo, RequestBody, ResponseBody, StateInfo};
 use poimen_sdk::{CommunityGovernor, ResourceGovernor};
 use std::path::{Path, PathBuf};
@@ -546,6 +548,7 @@ fn run_holder(args: &[String], governor: &dyn ResourceGovernor) -> Result<(), St
     let mut linger_ms: u64 = 2000;
     let mut env_stdin = false;
     let mut frames = false;
+    let mut frame_budget = None;
     let mut cmd_slice: &[String] = &[];
 
     let mut i = 0;
@@ -639,6 +642,15 @@ fn run_holder(args: &[String], governor: &dyn ResourceGovernor) -> Result<(), St
                 frames = true;
                 i += 1;
             }
+            "--frame-buffer-bytes" if frame_budget.is_none() => {
+                let bytes = args
+                    .get(i + 1)
+                    .and_then(|s| s.parse::<u64>().ok())
+                    .filter(|v| (1024..=16 * 1024 * 1024).contains(v))
+                    .ok_or("invalid frame buffer budget")?;
+                frame_budget = Some(bytes);
+                i += 2;
+            }
             "--env-stdin" if !env_stdin => {
                 env_stdin = true;
                 i += 1;
@@ -651,6 +663,9 @@ fn run_holder(args: &[String], governor: &dyn ResourceGovernor) -> Result<(), St
         }
     }
 
+    if frame_budget.is_some() && !frames {
+        return Err("frame buffer requires --frames".into());
+    }
     let extra_env = if env_stdin {
         poimen_protocol::read_frame(&mut std::io::stdin().lock())
             .map_err(|_| "invalid session environment frame".to_string())?
@@ -700,7 +715,7 @@ fn run_holder(args: &[String], governor: &dyn ResourceGovernor) -> Result<(), St
         let journal = state("frames").ok_or("holder --frames needs a session directory")?;
         poimen_daemon::current_uid()
             .and_then(|uid| poimen_daemon::ensure_owned_dir(&journal, uid))
-            .and_then(|()| serve_frames(config, &journal))
+            .and_then(|()| serve_frames_with_budget(config, &journal, frame_budget))
     } else {
         let history = state("history").and_then(|path| governor.history_store(&path, session));
         serve_holder(config, history)

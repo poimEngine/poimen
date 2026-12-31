@@ -10,4 +10,4 @@ pub mod process_scope;
 pub mod pty;
 mod serve;
 
-pub use serve::{Config, serve, serve_frames, serve_with_history};
+pub use serve::{Config, serve, serve_frames, serve_frames_with_budget, serve_with_history};

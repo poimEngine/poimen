@@ -17,11 +17,11 @@ use poimen_config::accounts::{
     Access, Account, accounts_file, check_profile, load_accounts, prefer_in, save_accounts,
     set_default,
 };
+use poimen_daemon::adapters::codex_login::{CodexLogin, LoginState};
 use poimen_protocol::v2::history::{
     AccountHistory, AccountUsageHistoryReport, HistoryGranularity, HistoryRange,
 };
 use poimen_protocol::v2::quota::{AccountQuotaReport, MeasurementState, QuotaLimit, QuotaStatus};
-use poimen_providers::codex_login::{CodexLogin, LoginState};
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
