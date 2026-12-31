@@ -906,7 +906,11 @@ fn start(
         capacity::Caller::Turn,
         None,
         &digest,
-        shared.roles.request(None, false),
+        shared.roles.request(None, false).for_workload(
+            shared.governor.as_ref(),
+            poimen_sdk::WorkloadClass::ToolWorker,
+            None,
+        ),
         Some(workspace),
         None,
     ) {
