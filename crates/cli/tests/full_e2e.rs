@@ -2495,3 +2495,62 @@ fn spawn_runs_each_agent_with_its_resolved_account() {
     drop(daemon);
     fs::remove_dir_all(root).unwrap();
 }
+
+#[test]
+fn library_cli_and_sdk_reopen_and_restore_exact_sources() {
+    let root = temp_dir("library");
+    let runtime = root.join("run");
+    let project = root.canonicalize().unwrap();
+    let project_str = project.to_str().unwrap();
+    let daemon = start_daemon(&runtime, "/usr/bin:/bin");
+    let cli = |args: &[&str]| {
+        let out = run_poimen(&runtime, &root, &root, "/usr/bin:/bin", args);
+        assert!(out.status.success(), "{args:?}: {out:?}");
+        String::from_utf8(out.stdout).unwrap()
+    };
+    cli(&["workspace", "new"]);
+    let action = |args: &[&str]| {
+        let mut cmd = vec!["library", "w1", "--project", project_str];
+        cmd.extend_from_slice(args);
+        cli(&cmd)
+    };
+    let json = |text: String| serde_json::from_str::<Value>(&text).unwrap();
+    let name = "review";
+    let path = root.join("flow.toml");
+    let source = format!(
+        "# {}\n{}",
+        "✓".repeat(3000),
+        include_str!("../../../tests/fixtures/flows/review.toml")
+    );
+    write_private(&path, &source);
+    let entry = json(action(&["save", name, path.to_str().unwrap()]));
+    let id = entry["id"].as_str().unwrap();
+    let rev = entry["revision"].as_str().unwrap();
+    assert_eq!(action(&["open", id, rev]), source);
+    let copy = json(action(&["duplicate", id, rev, "copy"]));
+    assert_ne!(copy["entry"]["id"], entry["id"]);
+    let page = json(action(&["list", "reviewer", "--limit", "1"]));
+    let cursor = &page["next"];
+    let next = json(action(&[
+        "list",
+        "reviewer",
+        "--limit",
+        "1",
+        "--cursor",
+        &cursor["snapshot"].to_string(),
+        cursor["after"].as_str().unwrap(),
+    ]));
+    assert_ne!(page["entries"][0]["id"], next["entries"][0]["id"]);
+    let deleted = json(action(&["delete", id, rev]));
+    assert!(!project.join(".poimen/patterns/review.toml").exists());
+    let restored = json(action(&[
+        "restore",
+        id,
+        deleted["entry"]["revision"].as_str().unwrap(),
+        rev,
+    ]));
+    assert_eq!(restored["entry"]["id"], id);
+    assert_eq!(action(&["open", id]), source);
+    drop(daemon);
+    fs::remove_dir_all(root).unwrap();
+}

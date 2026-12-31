@@ -1,4 +1,5 @@
 //! The SQLite head, immutable source and file projection intent change atomically.
+pub(super) mod outputs;
 use super::{Store, now_ms};
 use crate::controllers::patterns::result_hash;
 use poimen_protocol::v2::library::{Answer, CHUNK_BYTES, Cursor, Edit, Entry, Format, MAX_PAGE};
@@ -387,6 +388,52 @@ impl Store {
             .query_row(&sql, params![scope, name], row)
             .optional())
     }
+    pub(crate) fn library_revision_name(
+        &self,
+        scope: &str,
+        id: Uuid,
+        revision: Uuid,
+    ) -> Result<String> {
+        Ok(find(&self.conn, scope, id, Some(revision))?.name)
+    }
+
+    pub(crate) fn library_check_files(
+        &mut self,
+        scope: &str,
+        dir: &std::path::Path,
+        id: Option<Uuid>,
+        destination: Option<&str>,
+    ) -> Result<()> {
+        let head = id.map(|id| find(&self.conn, scope, id, None)).transpose()?;
+        let mut names = std::collections::BTreeSet::new();
+        if let Some(head) = &head {
+            names.insert(head.name.as_str());
+        }
+        if let Some(name) = destination {
+            names.insert(name);
+        }
+        for name in names {
+            poimen_config::validate_slug(name).map_err(|_| "invalid_request")?;
+            let mut files = Vec::new();
+            for format in [Format::Toml, Format::Json] {
+                let path = dir.join(format!("{name}.{}", format.extension()));
+                match poimen_config::patterns::read_library_source(&path) {
+                    Ok(source) => files.push((format, source)),
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(_) => return Err("projection_error"),
+                }
+            }
+            if files.len() > 1 {
+                return Err("name_conflict");
+            }
+            if let Some((format, source)) = files.pop() {
+                self.import_file(scope, name, format, &source)?;
+            } else if let Some(entry) = self.library_named(scope, name)? {
+                self.library_change(scope, entry.id, entry.revision, Change::Delete)?;
+            }
+        }
+        self.library_flush(scope, dir, false)
+    }
     fn import_file(&mut self, scope: &str, name: &str, format: Format, source: &str) -> Result<()> {
         let head = self.library_named(scope, name)?;
         if head.as_ref().is_some_and(|e| e.format != format) {
@@ -543,17 +590,28 @@ fn limits(c: &Connection, scope: &str) -> Result<(u32, u64)> {
             |r| Ok((r.get(0)?, r.get(1)?)),
         )
         .optional())?
-    .unwrap_or((30, 128 << 20)))
+    .unwrap_or_else(|| {
+        let f = poimen_config::FlowLimits::default();
+        (f.retention_days, f.artifact_quota_bytes)
+    }))
 }
 fn charged(c: &Connection, scope: &str) -> Result<u64> {
-    db(c.query_row("SELECT coalesce(sum(length),0) FROM flow_sources WHERE digest IN (SELECT digest FROM flow_revisions WHERE scope=?)",[scope],|r|r.get(0)))
+    db(c.query_row("SELECT (SELECT coalesce(sum(length),0) FROM flow_sources WHERE digest IN (SELECT digest FROM flow_revisions WHERE scope=?1)) + (SELECT coalesce(sum(length),0) FROM flow_output_blobs WHERE scope=?1)",[scope],|r|r.get(0)))
 }
 impl Store {
+    pub(crate) fn library_configure(
+        &self,
+        scope: &str,
+        config: poimen_config::FlowLimits,
+    ) -> Result<()> {
+        db(self.conn.execute("INSERT INTO flow_limits SELECT ?1,min(?2,coalesce((SELECT history_days FROM flow_limit_overrides WHERE scope=?1),?2)),min(?3,coalesce((SELECT max_bytes FROM flow_limit_overrides WHERE scope=?1),?3)) ON CONFLICT(scope) DO UPDATE SET history_days=excluded.history_days,max_bytes=excluded.max_bytes WHERE history_days<>excluded.history_days OR max_bytes<>excluded.max_bytes",params![scope,config.retention_days,config.artifact_quota_bytes]))?;
+        Ok(())
+    }
     pub(crate) fn library_limits(&self, scope: &str, days: u32, bytes: u64) -> Result<()> {
-        if !(1..=3650).contains(&days) || !(1048576..=(1_u64 << 40)).contains(&bytes) {
+        if !(1..=3650).contains(&days) || !(1024..=(1_u64 << 40)).contains(&bytes) {
             return Err("invalid_request");
         }
-        db(self.conn.execute("INSERT INTO flow_limits VALUES(?,?,?) ON CONFLICT(scope) DO UPDATE SET history_days=excluded.history_days,max_bytes=excluded.max_bytes",params![scope,days,bytes]))?;
+        db(self.conn.execute("INSERT INTO flow_limit_overrides VALUES(?,?,?) ON CONFLICT(scope) DO UPDATE SET history_days=excluded.history_days,max_bytes=excluded.max_bytes",params![scope,days,bytes]))?;
         Ok(())
     }
     pub(crate) fn library_storage(&mut self, scope: &str, collect: bool) -> Result<Answer> {
@@ -573,7 +631,8 @@ impl Store {
         let reclaimable_bytes:u64=db(tx.query_row("SELECT coalesce(sum(length),0) FROM flow_sources WHERE digest IN (
                 SELECT digest FROM flow_revisions WHERE rev IN flow_garbage)
             AND NOT EXISTS(SELECT 1 FROM flow_revisions retained WHERE retained.digest=flow_sources.digest AND retained.rev NOT IN flow_garbage)
-            AND NOT EXISTS(SELECT 1 FROM flow_projections p WHERE p.target=flow_sources.digest)",[],|r|r.get(0)))?;
+            AND NOT EXISTS(SELECT 1 FROM flow_source_owners o WHERE o.digest=flow_sources.digest) AND NOT EXISTS(SELECT 1 FROM flow_projections p WHERE p.target=flow_sources.digest)",[],|r|r.get(0)))?;
+        let reclaimable_bytes = reclaimable_bytes + outputs::collect(&tx, scope, cutoff, collect)?;
         let removed: bool = db(tx.query_row(
             "SELECT EXISTS(SELECT 1 FROM flow_garbage)",
             [],
@@ -583,7 +642,7 @@ impl Store {
             db(tx.execute("INSERT INTO flow_watermarks SELECT ?1,MAX(seq) FROM flow_revisions WHERE scope=?1 ON CONFLICT(scope) DO UPDATE SET floor=max(floor,excluded.floor)",[scope]))?;
             db(tx.execute("DELETE FROM flow_heads WHERE rev IN flow_garbage", []))?;
             db(tx.execute("DELETE FROM flow_revisions WHERE rev IN flow_garbage", []))?;
-            db(tx.execute("DELETE FROM flow_sources WHERE NOT EXISTS(SELECT 1 FROM flow_revisions WHERE digest=flow_sources.digest) AND NOT EXISTS(SELECT 1 FROM flow_projections WHERE target=flow_sources.digest)",[]))?;
+            db(tx.execute("DELETE FROM flow_sources WHERE NOT EXISTS(SELECT 1 FROM flow_revisions WHERE digest=flow_sources.digest) AND NOT EXISTS(SELECT 1 FROM flow_source_owners o WHERE o.digest=flow_sources.digest) AND NOT EXISTS(SELECT 1 FROM flow_projections WHERE target=flow_sources.digest)",[]))?;
         }
         let oldest_cursor = db(tx
             .query_row(
@@ -628,3 +687,6 @@ impl Store {
         .map_err(|_| "invalid_graph")
     }
 }
+
+#[cfg(test)]
+mod tests;
