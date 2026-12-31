@@ -411,7 +411,8 @@ where
             if rest[0] == "plan" {
                 roles_cli::plan_pattern(&rest[1..])
             } else {
-                roles_cli::run_pattern(Path::new(""), &rest)
+                let runtime = resolve_runtime_dir(runtime_override, &[]).unwrap_or_default();
+                roles_cli::run_pattern(&runtime, &rest)
             }
         }
         "pattern" => {
