@@ -168,18 +168,17 @@ fn advance(shared: &Shared) -> io::Result<bool> {
                 && receipt.destination == context.machine
                 && receipt.origin == context.origin
                 && state == "running"
+                && let Err(err) = db.finish_remote_flow(ticket, run, &receipt, now())
             {
-                if let Err(err) = db.finish_remote_flow(ticket, run, &receipt, now()) {
-                    db.event_transaction(|| {
-                        db.mark_flow_remote(ticket, "finished", now())?;
-                        db.set_event_run_state(
-                            run,
-                            State::Stalled,
-                            Some(&format!("Rejected remote result: {err}")),
-                            now(),
-                        )
-                    })?;
-                }
+                db.event_transaction(|| {
+                    db.mark_flow_remote(ticket, "finished", now())?;
+                    db.set_event_run_state(
+                        run,
+                        State::Stalled,
+                        Some(&format!("Rejected remote result: {err}")),
+                        now(),
+                    )
+                })?;
             }
         } else if remote.phase == "dispatching" {
             db.mark_flow_remote(ticket, "uncertain", now() + 2_000)?;
