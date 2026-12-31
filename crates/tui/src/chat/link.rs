@@ -159,8 +159,22 @@ fn soon() -> Instant {
 fn send(socket: &Path, order: &Order) -> Result<Reply, String> {
     let end = Instant::now() + RETRY;
     loop {
-        let result = ControlClient::connect_until(socket, soon())
-            .and_then(|mut client| client.call_until(order.clone().operation(), soon()));
+        let result = ControlClient::connect_until(socket, soon()).and_then(|mut client| {
+            let operation = order.clone().operation(|id, files| {
+                if !client.supports("thread_send_attached") {
+                    return Err(ControlError::MissingCapability("thread_send_attached"));
+                }
+                let deadline = soon();
+                files
+                    .iter()
+                    .enumerate()
+                    .map(|(index, file)| {
+                        client.upload_attachment_until(id, index as u32, &file.bytes, deadline)
+                    })
+                    .collect()
+            })?;
+            client.call_until(operation, soon())
+        });
         match result {
             Err(ControlError::Transport(_)) if Instant::now() < end => {
                 thread::sleep(Duration::from_millis(300));
