@@ -2650,6 +2650,7 @@ dependencies = [
  "poimen-protocol",
  "poimen-sdk",
  "poimen-tui",
+ "poimen-vt",
  "regex-automata",
  "rusqlite",
  "serde_json",
