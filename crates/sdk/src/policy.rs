@@ -106,6 +106,18 @@ pub struct HostMemorySnapshot {
     pub budget_bytes: u64,
 }
 
+/// The local mechanism selected by the host for an admitted launch.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum WorkloadClass {
+    #[default]
+    Unknown,
+    Pty,
+    IdleAdapter,
+    RemoteApiStream,
+    ToolWorker,
+}
+
 /// Request to admit a new session or agent turn under the resource governor.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AdmissionRequest {
@@ -114,6 +126,19 @@ pub struct AdmissionRequest {
 }
 
 impl AdmissionRequest {
+    /// Size the ticket with the installed governor while retaining its trusted role and any measured demand.
+    pub fn for_workload(
+        mut self,
+        policy: &dyn ResourceGovernor,
+        class: WorkloadClass,
+        local_peak: Option<u64>,
+    ) -> Self {
+        self.estimated_bytes = policy
+            .estimate_local_bytes(class, self.estimated_bytes)
+            .max(local_peak.unwrap_or(0));
+        self
+    }
+
     /// Minimum free memory after the launch. The daemon enforces these floors
     /// even if a custom governor would otherwise accept the request.
     pub fn headroom_bytes(&self) -> u64 {
@@ -250,6 +275,11 @@ pub trait AdmissionQueue {
 
 /// Public extension trait for resource admission, memory reclamation, and cleanup accounting.
 pub trait ResourceGovernor: Send + Sync {
+    /// Incremental local bytes. Existing governors retain the original role-based estimate.
+    fn estimate_local_bytes(&self, _class: WorkloadClass, role_estimate: u64) -> u64 {
+        role_estimate
+    }
+
     /// Existing governors keep FIFO, including when telemetry is incomplete.
     fn admission_queue(&self) -> Option<&dyn AdmissionQueue> {
         None
