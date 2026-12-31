@@ -13,7 +13,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-const USAGE: &str = "usage: poimen account add PROVIDER ALIAS [--profile DIR] [--access subscription|api_key|unknown] [--default] | list | check [ALIAS|ID] | quota [ALIAS|ID] [--provider PROVIDER] [--refresh] | history [clear] [ALIAS|ID] [--provider PROVIDER] [--range 1h|24h|day|week|7d|month|plan_window] [--group-by hour|day] [--tz-offset-mins N] | claude-statusline <install|remove> ALIAS [--yes] | default ALIAS [--workspace W] | authorize ALIAS --peer PEER [--revoke] | rename ALIAS NEW | unlink ALIAS|ID [--yes] | login ALIAS";
+const USAGE: &str = "usage: poimen account add PROVIDER ALIAS [--profile DIR] [--access subscription|api_key|cloud|unknown] [--default] | list | capabilities [ALIAS|ID] | models ALIAS|ID | check [ALIAS|ID] | quota [ALIAS|ID] [--provider PROVIDER] [--refresh] | history [clear] [ALIAS|ID] [--provider PROVIDER] [--range 1h|24h|day|week|7d|month|plan_window] [--group-by hour|day] [--tz-offset-mins N] | claude-statusline <install|remove> ALIAS [--yes] | default ALIAS [--workspace W] | authorize ALIAS --peer PEER [--revoke] | rename ALIAS NEW | unlink ALIAS|ID [--yes] | login ALIAS";
 const PROBE_TIMEOUT: Duration = Duration::from_secs(20);
 
 fn usage() -> CliError {
@@ -102,6 +102,26 @@ pub fn run(runtime_dir: &Path, args: &[String]) -> Result<(), CliError> {
         return Err(usage());
     }
     let sub = args.remove(0);
+    if sub == "capabilities" || sub == "models" {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let account = match args.as_slice() {
+            [sel] => Some(sel.clone()),
+            [] if sub == "capabilities" => None,
+            _ => return Err(usage()),
+        };
+        let mut client = poimen_sdk::ControlClient::connect_until(
+            &poimen_daemon::socket_path(runtime_dir),
+            deadline,
+        )
+        .map_err(crate::json_cli::control_error)?;
+        let output = if sub == "models" {
+            json!({"models":client.native_models_until(account.ok_or_else(usage)?,deadline).map_err(crate::json_cli::control_error)?})
+        } else {
+            json!({"accounts":client.native_accounts_until(account,deadline).map_err(crate::json_cli::control_error)?})
+        };
+        print(&output);
+        return Ok(());
+    }
     if sub == "quota" {
         let provider = option(&mut args, "--provider")?;
         let refresh = flag(&mut args, "--refresh");
