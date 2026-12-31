@@ -1554,6 +1554,7 @@ pub fn run_tui(runtime_dir: &Path, poimen_exe: &Path, ascii_only: bool) -> Resul
     let mut want_remote: Option<(String, String, bool)> = None;
     let mut remote_pending: Option<mpsc::Receiver<Result<crate::remote::RemoteTerm, String>>> =
         None;
+    let mut display_metrics = crate::display_metrics::DisplayMetrics::from_env();
     let mut needs_draw = true;
     let mut committing: Option<Receiver<Result<String, String>>> = None;
     let mut last_refresh = Instant::now() - Duration::from_secs(1);
@@ -1626,7 +1627,11 @@ pub fn run_tui(runtime_dir: &Path, poimen_exe: &Path, ascii_only: bool) -> Resul
             .is_some_and(|v| Some(v.sid) != focused)
         {
             if let Some(view) = state.history.take() {
-                dirty_panes.insert(view.sid);
+                crate::display_metrics::mark_dirty(
+                    &mut dirty_panes,
+                    view.sid,
+                    display_metrics.as_mut(),
+                );
             }
             if router.focus == FocusMode::History {
                 router.focus = FocusMode::Pty;
@@ -1641,7 +1646,7 @@ pub fn run_tui(runtime_dir: &Path, poimen_exe: &Path, ascii_only: bool) -> Resul
                 if let Err(message) = h.restore_history() {
                     state.status_message = Some(message);
                 }
-                dirty_panes.insert(id);
+                crate::display_metrics::mark_dirty(&mut dirty_panes, id, display_metrics.as_mut());
                 needs_draw = true;
             }
         }
@@ -1664,7 +1669,11 @@ pub fn run_tui(runtime_dir: &Path, poimen_exe: &Path, ascii_only: bool) -> Resul
             if let Ok(sig) = h.signals.try_recv() {
                 match sig {
                     HolderSignal::Dirty => {
-                        dirty_panes.insert(sid);
+                        crate::display_metrics::mark_dirty(
+                            &mut dirty_panes,
+                            sid,
+                            display_metrics.as_mut(),
+                        );
                     }
                     HolderSignal::Disconnected => {
                         let id = h.next_req_id;
@@ -2038,6 +2047,9 @@ pub fn run_tui(runtime_dir: &Path, poimen_exe: &Path, ascii_only: bool) -> Resul
         state.command_input = router.command_line();
         state.filter_input = router.filter_input.clone();
 
+        if let Some(metrics) = &mut display_metrics {
+            metrics.observe_pending(needs_draw);
+        }
         if needs_draw {
             if state.tree_selected > 0 && matches!(router.focus, FocusMode::Nav | FocusMode::Filter)
             {
@@ -2101,6 +2113,9 @@ pub fn run_tui(runtime_dir: &Path, poimen_exe: &Path, ascii_only: bool) -> Resul
                     }
                 })
                 .map_err(|e| format!("draw error: {e}"))?;
+            if let Some(metrics) = &mut display_metrics {
+                metrics.presented();
+            }
             needs_draw = false;
 
             for &(sid, rect) in &layout_metrics.panes {
@@ -2110,13 +2125,20 @@ pub fn run_tui(runtime_dir: &Path, poimen_exe: &Path, ascii_only: bool) -> Resul
                     if let Some(h) = holders.get_mut(&sid)
                         && h.resize_if_needed(new_size.0, new_size.1).unwrap_or(false)
                     {
-                        dirty_panes.insert(sid);
+                        crate::display_metrics::mark_dirty(
+                            &mut dirty_panes,
+                            sid,
+                            display_metrics.as_mut(),
+                        );
                     }
                 }
             }
             last_layout = layout_metrics;
         }
 
+        if let Some(metrics) = &mut display_metrics {
+            metrics.report_if_due();
+        }
         if event::poll(Duration::from_millis(20)).map_err(|e| format!("poll error: {e}"))? {
             let mut event = event::read().map_err(|e| format!("read event: {e}"))?;
             if closing.is_some() && !matches!(event, Event::Resize(..)) {
@@ -3546,7 +3568,11 @@ pub fn run_tui(runtime_dir: &Path, poimen_exe: &Path, ascii_only: bool) -> Resul
                 }
                 Event::Resize(_, _) => {
                     for &sid in holders.keys() {
-                        dirty_panes.insert(sid);
+                        crate::display_metrics::mark_dirty(
+                            &mut dirty_panes,
+                            sid,
+                            display_metrics.as_mut(),
+                        );
                     }
                     needs_draw = true;
                     None
@@ -4248,7 +4274,11 @@ pub fn run_tui(runtime_dir: &Path, poimen_exe: &Path, ascii_only: bool) -> Resul
                                 if let Err(e) = h.write_input(bytes) {
                                     state.status_message = Some(e);
                                 } else {
-                                    dirty_panes.insert(fid);
+                                    crate::display_metrics::mark_dirty(
+                                        &mut dirty_panes,
+                                        fid,
+                                        display_metrics.as_mut(),
+                                    );
                                 }
                             }
                         }
@@ -4684,7 +4714,11 @@ pub fn run_tui(runtime_dir: &Path, poimen_exe: &Path, ascii_only: bool) -> Resul
                                     }
                                     _ => {}
                                 }
-                                dirty_panes.insert(sid);
+                                crate::display_metrics::mark_dirty(
+                                    &mut dirty_panes,
+                                    sid,
+                                    display_metrics.as_mut(),
+                                );
                             }
                         }
                     }
@@ -4697,7 +4731,11 @@ pub fn run_tui(runtime_dir: &Path, poimen_exe: &Path, ascii_only: bool) -> Resul
                     Action::ExitHistory => {
                         state.status_message = None;
                         if let Some(view) = state.history.take() {
-                            dirty_panes.insert(view.sid);
+                            crate::display_metrics::mark_dirty(
+                                &mut dirty_panes,
+                                view.sid,
+                                display_metrics.as_mut(),
+                            );
                         }
                     }
                     Action::ResizePane(axis, grow) => {

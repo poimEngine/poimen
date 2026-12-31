@@ -66,3 +66,13 @@ python3 scripts/bench/compare.py --from-json /tmp/bench-baseline.json /tmp/bench
 | --- | --- | --- | --- | --- |
 | POC graphical comparison | pre-v1 POC | `28×88`, 100,000-line stream | Visual/GUI terminal comparison baseline | Included display compositor overhead; kept only as historical context for why `28×88` and 100,000 lines were chosen. |
 | Six-terminal CLI echo & RSS (`#37` comment, 2026-12-22) | `b545d95` vs `3f0e0dd` (core `68db78f`) | 6 local terminals, 30 echoes after 5 warm-up, 18 alternating pairs | Median per-round `p95`: `0.660 ms` vs `0.701 ms` (`+0.083 ms` paired median); aggregate RSS: `116.13 MiB` vs `111.63 MiB` (`-4.55 MiB` paired median) | Shared Linux x86-64 glibc host, Rust 1.96.1 release; all 18 pairs recovered 6/6 processes with 0 orphans. |
+
+## TUI display queue
+
+Set `POIMEN_TUI_DISPLAY_METRICS=1` on the TUI process and capture stderr to a file. The first successful paint emits a JSON line. The renderer then emits at most one cumulative snapshot per second. This opt-in reports numeric counts and does not include screen content or account identifiers.
+
+- `capacity` is one pending frame. Input, holder, and view changes coalesce in the main loop's pending redraw flag before a synchronous frame presentation.
+- `high_water` is the largest observed pending frame count. `frames_presented` increments only after the renderer successfully draws. Compare snapshots before and after the workload to confirm that it painted new frames.
+- `dirty_panes_high_water` is the largest number of distinct pane snapshots waiting for refresh. Repeated updates to the same pane occupy one entry. The provider transport, durable transcript and chat subscription each have their own buffering.
+
+The JSON record uses `metric=tui_display_queue`, `version=1` and `unit=frames`.
