@@ -1,4 +1,4 @@
-//! Shared flow documents (v1 DAG and v2 event-driven/typed graphs).
+//! Shared flow documents (v1 DAG and v2 event-driven graphs and v3 relationships).
 //! Reading, checking and writing a graph are pure operations.
 //! No role resolution, command strings or execution authority.
 use serde::{Deserialize, Serialize};
@@ -6,6 +6,10 @@ use std::collections::{BTreeMap, BTreeSet};
 
 pub const VERSION: u32 = 1;
 pub const VERSION_V2: u32 = 2;
+pub const VERSION_V3: u32 = 3;
+
+mod relations;
+pub use relations::*;
 pub const MAX_DOCUMENT_BYTES: usize = 1024 * 1024;
 pub const MAX_NODES: usize = 128;
 pub const MAX_EDGES: usize = 512;
@@ -158,6 +162,10 @@ pub struct Flow {
     pub nodes: Vec<Node>,
     #[serde(default)]
     pub edges: Vec<Edge>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub relations: Vec<Relation>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub notes: Vec<Note>,
 }
 
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
@@ -193,6 +201,10 @@ pub struct Node {
     pub consumes: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub inputs: Vec<Input>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub outputs: Vec<Input>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub join: Option<Join>,
     #[serde(default = "default_output")]
     pub output: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -223,6 +235,8 @@ impl Node {
             publishes: Vec::new(),
             consumes: Vec::new(),
             inputs: Vec::new(),
+            outputs: Vec::new(),
+            join: None,
             output: output.into(),
             position: None,
             max_attempts: None,
@@ -367,12 +381,27 @@ impl Flow {
     /// Validate the flow and return every diagnostic (errors and warnings) with exact field paths.
     pub fn diagnostics(&self) -> Vec<Diagnostic> {
         let mut diags = Vec::new();
-        if self.version != VERSION && self.version != VERSION_V2 {
+        if !matches!(self.version, VERSION | VERSION_V2 | VERSION_V3) {
             diags.push(Diagnostic::error(
                 "version",
                 "unsupported_version",
                 format!("unsupported flow version {}", self.version),
             ));
+        }
+
+        if self.version != VERSION_V3 {
+            for (field, present) in [
+                ("relations", !self.relations.is_empty()),
+                ("notes", !self.notes.is_empty()),
+            ] {
+                if present {
+                    diags.push(Diagnostic::error(
+                        field,
+                        "requires_v3",
+                        format!("{field} requires flow version 3"),
+                    ));
+                }
+            }
         }
 
         if let Some(desc) = &self.description
@@ -525,7 +554,21 @@ impl Flow {
                     format!("invalid id, role or output on node {id:?}"),
                 ));
             }
-            if !format_id(&n.output) {
+            if self.version != VERSION_V3 {
+                for (field, present) in [
+                    ("outputs", !n.outputs.is_empty()),
+                    ("join", n.join.is_some()),
+                ] {
+                    if present {
+                        diags.push(Diagnostic::error(
+                            format!("{base}.{field}"),
+                            "requires_v3",
+                            format!("{field} requires flow version 3"),
+                        ));
+                    }
+                }
+            }
+            if !self.valid_port_format(&n.output) {
                 diags.push(Diagnostic::error(
                     format!("{base}.output"),
                     "invalid_node_output",
@@ -716,7 +759,7 @@ impl Flow {
             }
             degree.insert(id, n.inputs.len());
             for (ii, port) in n.inputs.iter().enumerate() {
-                if !name(&port.name) || !format_id(&port.format) {
+                if !name(&port.name) || !self.valid_port_format(&port.format) {
                     diags.push(Diagnostic::error(
                         format!("{base}.inputs[{ii}]"),
                         "invalid_input",
@@ -742,6 +785,11 @@ impl Flow {
                 "unknown_coordinator",
                 format!("unknown coordinator {:?}", self.coordinator),
             ));
+        }
+
+        if self.version == VERSION_V3 {
+            self.validate_relations(&mut diags, &nodes);
+            return diags;
         }
 
         // Validate DAG edges.
@@ -1144,8 +1192,7 @@ impl Flow {
         }
     }
 
-    /// All inputs are mandatory. Each edge represents one distinct producer
-    /// for the target, matching the execution writer's dependency identity.
+    /// Return the first structural error. Use diagnostics() for all field paths.
     pub fn validate(&self) -> Result<(), String> {
         if let Some(first_err) = self.diagnostics().into_iter().find(Diagnostic::is_error) {
             return Err(first_err.message);

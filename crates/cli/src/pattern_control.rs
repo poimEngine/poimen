@@ -103,11 +103,14 @@ pub(crate) fn run(runtime: &Path, args: &[String]) -> Result<(), CliError> {
                 .into_os_string()
                 .into_string()
                 .map_err(|_| input("invalid cwd"))?;
+            let flow = poimen_config::catalog::load_reference(file).map_err(input)?;
+            flow.require_supported_version(poimen_domain::flow::VERSION_V2)
+                .map_err(input)?;
             Operation::PatternStart {
                 request_id: request(&req_args)?,
                 workspace,
                 cwd,
-                flow: poimen_config::catalog::load_reference(file).map_err(input)?,
+                flow,
                 input_revision: revision,
                 goal,
             }

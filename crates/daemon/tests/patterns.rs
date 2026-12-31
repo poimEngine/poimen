@@ -21,6 +21,69 @@ fn compile(flow: Flow) -> CompiledPattern {
 }
 
 #[test]
+fn fixture_exchange_preserves_legacy_executable_revisions() {
+    use poimen_config::patterns::{load, parse_json, parse_toml, preview_toml};
+    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/flows");
+    for (file, digest) in [
+        (
+            "review.json",
+            "f169fdc49df895205ea0ea4da5488c2fcc64b10b165179a89695e7625b7bd399",
+        ),
+        (
+            "review.toml",
+            "f169fdc49df895205ea0ea4da5488c2fcc64b10b165179a89695e7625b7bd399",
+        ),
+        (
+            "blackboard.toml",
+            "f2447080bf21e77dba3611612950efa2f6d527b13e17ea67aa448bcf15cc2b6e",
+        ),
+        (
+            "bounded-timeout.toml",
+            "bb938ae0b6058971f9c43ee2609038bca03eafa29f30220345ff7b3435415fb4",
+        ),
+        (
+            "hierarchy.toml",
+            "8cdb21bd3a118b35c09913e5798bae00ff3d0a4fa51cba1392f179fd63a78cae",
+        ),
+        (
+            "proposal-selection.toml",
+            "e52f164949b134230649cf83223b3ada179cd47d96b085d8791a3407951c7739",
+        ),
+    ] {
+        let flow = load(&dir.join(file)).unwrap();
+        let exchanged =
+            parse_toml(&preview_toml(&parse_json(&flow.to_json().unwrap()).unwrap()).unwrap())
+                .unwrap();
+        assert_eq!(flow, exchanged);
+        let compiled = compile(exchanged);
+        assert_eq!(compiled.revision(), format!("sha256:{digest}"), "{file}");
+        let plan = compiled.plan();
+        let names: std::collections::BTreeMap<_, _> = plan
+            .nodes
+            .iter()
+            .map(|n| (n.uid, n.name.as_str()))
+            .collect();
+        let actual: std::collections::BTreeSet<_> = plan
+            .dependencies
+            .iter()
+            .map(|d| (names[&d.requires], names[&d.node_uid]))
+            .collect();
+        let expected = flow
+            .edges
+            .iter()
+            .map(|e| (e.from.as_str(), e.to.as_str()))
+            .collect();
+        assert_eq!(actual, expected, "{file}");
+    }
+    let v3 = load(&dir.join("relationships-v3.toml")).unwrap();
+    assert!(
+        CompiledPattern::compile(v3, &Config::default(), "abc", "task")
+            .unwrap_err()
+            .contains("unsupported flow version 3")
+    );
+}
+
+#[test]
 fn revision_ignores_layout_and_order_but_tracks_changes_to_roles_and_wiring() {
     let a = compile(example());
     let mut reordered = example();
