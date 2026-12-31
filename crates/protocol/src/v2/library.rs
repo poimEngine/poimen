@@ -201,6 +201,11 @@ pub enum Answer {
         fingerprint: String,
         details: Vec<String>,
     },
+    BindingReview {
+        id: Uuid,
+        revision: Uuid,
+        plan: serde_json::Value,
+    },
     Started {
         uid: Uuid,
         resource_version: u64,

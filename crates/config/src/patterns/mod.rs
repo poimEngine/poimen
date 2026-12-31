@@ -244,6 +244,18 @@ pub fn resolve_pattern(
     })
 }
 
+/// Only a genuinely absent typed pattern may fall through to the ordered-role launcher.
+pub fn resolve_for_launch(
+    root: &Path,
+    cwd: &Path,
+    name: &str,
+) -> Result<Option<ResolvedPattern>, String> {
+    if validate_slug(name).is_ok() && pattern_layers(root, cwd, name)?.is_empty() {
+        return Ok(None);
+    }
+    resolve_pattern(root, cwd, name).map(Some)
+}
+
 /// List every typed pattern visible across `project > user > built-in`, returning the winning layer.
 pub fn resolve_all_patterns(
     config_root: &Path,
@@ -667,6 +679,7 @@ fn validate_role_bindings(flow: &Flow, config: &Config, diags: &mut Vec<Diagnost
         }
         if let Some(declared) = node.max_permission_ceiling.as_deref()
             && let Some(declared_ceiling) = PermissionCeiling::parse_str(declared)
+            && node.requires.is_none()
             && role.ceiling() > declared_ceiling
         {
             diags.push(Diagnostic::error(
@@ -752,6 +765,22 @@ fn validate_role_bindings(flow: &Flow, config: &Config, diags: &mut Vec<Diagnost
                         ));
                     }
                 }
+            }
+        }
+
+        if let Some(req) = &node.requires
+            && let Some(vendor) = config.vendors.get(effective_vendor_name)
+        {
+            for name in &req.capabilities {
+                let cap = serde::de::value::StrDeserializer::<serde::de::value::Error>::new(name);
+                let code =
+                    match <poimen_providers::Capability as serde::Deserialize>::deserialize(cap) {
+                        Ok(cap) if vendor.adapter().require(&[cap]).is_ok() => continue,
+                        Ok(_) => "missing_capability",
+                        Err(_) => "unknown_capability",
+                    };
+                diags.push(Diagnostic::error(format!("{base}.requires.capabilities"), code,
+                    format!("Select a supported adapter capability; {effective_vendor_name} cannot provide {name}")));
             }
         }
 

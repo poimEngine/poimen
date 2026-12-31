@@ -1,5 +1,30 @@
 {
   "$defs": {
+    "BindingRequirements": {
+      "additionalProperties": false,
+      "description": "Portable launch dependencies. Local accounts, model catalogs and host grants\nbelong to the executing machine and cannot be deserialized into this type.",
+      "properties": {
+        "billing": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "capabilities": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "skills": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        }
+      },
+      "type": "object"
+    },
     "Command": {
       "oneOf": [
         {
@@ -290,12 +315,6 @@
               "const": "review",
               "type": "string"
             },
-            "binding_fingerprint": {
-              "type": [
-                "string",
-                "null"
-              ]
-            },
             "cwd": {
               "type": "string"
             },
@@ -478,6 +497,32 @@
           "required": [
             "action",
             "selection"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "action": {
+              "const": "approve_library",
+              "type": "string"
+            },
+            "attempt": {
+              "format": "uuid",
+              "type": "string"
+            },
+            "confirm": {
+              "type": "string"
+            },
+            "node": {
+              "$ref": "#/$defs/NodeRef"
+            }
+          },
+          "required": [
+            "action",
+            "attempt",
+            "confirm",
+            "node"
           ],
           "type": "object"
         },
@@ -1105,6 +1150,16 @@
             "null"
           ]
         },
+        "requires": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/BindingRequirements"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
         "role": {
           "type": "string"
         },
@@ -1131,6 +1186,27 @@
       "required": [
         "id",
         "role"
+      ],
+      "type": "object"
+    },
+    "NodeRef": {
+      "additionalProperties": false,
+      "description": "Local project roots and account identifiers are excluded from the run reference.",
+      "properties": {
+        "node": {
+          "type": "string"
+        },
+        "revision": {
+          "type": "string"
+        },
+        "scope": {
+          "$ref": "#/$defs/Scope2"
+        }
+      },
+      "required": [
+        "scope",
+        "revision",
+        "node"
       ],
       "type": "object"
     },
@@ -3774,6 +3850,28 @@
           "required": [
             "scope",
             "root"
+          ],
+          "type": "object"
+        }
+      ]
+    },
+    "Scope2": {
+      "oneOf": [
+        {
+          "enum": [
+            "user"
+          ],
+          "type": "string"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "project": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "project"
           ],
           "type": "object"
         }

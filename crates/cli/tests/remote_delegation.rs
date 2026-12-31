@@ -479,7 +479,7 @@ fn delegated_context_is_pinned_authorized_incremental_and_projected_once() {
     write_config(
         &a.0,
         &format!(
-            "{}[vendors.complete]\ncommand = {agent:?}\nargs = [\"complete\"]\nacp_mode = \"ask\"\n",
+            "{}[vendors.complete]\ncommand = {agent:?}\nargs = [\"complete\"]\nacp_mode = \"ask\"\nacp_modes = {{ ask = \"ask\" }}\n",
             bind()
         ),
     );
@@ -677,5 +677,265 @@ echo private-result
     let history = call(&["thread", "read", t]).to_string();
     assert_eq!(history.matches("Remote result").count(), 2);
     assert!(!history.contains("private-result"));
+    // The saved tester node follows the same scoped context launch over the live mesh.
+    // All account records and the provider shim live in this fixture's destination.
+    assert!(run(&b.0, &["workspace", "new"]).status.success());
+    let source = b.0.join("review.json");
+    fs::write(
+        &source,
+        include_str!("../../../tests/fixtures/flows/review.json"),
+    )
+    .unwrap();
+    let saved = ok(run(
+        &b.0,
+        &[
+            "library",
+            "w1",
+            "--user",
+            "save",
+            "review",
+            source.to_str().unwrap(),
+        ],
+    ));
+    let revision = saved["revision"].as_str().unwrap();
+    let grant = |rights: &str| {
+        ok(run(
+            &b.0,
+            &["mesh", "library", "grant", &origin, "user", rights],
+        ))
+    };
+    let launch = |plan: &Value| {
+        run(
+            &a.0,
+            &[
+                "thread",
+                "context",
+                "approve-library",
+                t,
+                plan["scope"]["attempt"].as_str().unwrap(),
+                plan["confirm"].as_str().unwrap(),
+                "user",
+                revision,
+                "checks",
+            ],
+        )
+    };
+    grant("read");
+    assert!(!launch(&preview("claude")).status.success());
+    grant("execute,remote-account");
+    assert!(!launch(&preview("claude")).status.success());
+    ok(run(&b.0, &["account", "add", "claude", "fixture"]));
+    ok(run(
+        &b.0,
+        &["account", "authorize", "fixture", "--peer", &origin],
+    ));
+    grant("execute");
+    assert!(!launch(&preview("claude")).status.success());
+    grant("execute,remote-account");
+    fs::remove_file(b.0.join("release")).unwrap();
+    call(&["thread", "mode", t, "ask"]);
+    let plan = preview("claude");
+    let attempt = plan["scope"]["attempt"].as_str().unwrap();
+    ok(launch(&plan));
+    wait_for_file(&b.0.join("seen"), "pinned library node");
+    // Disconnect a peer stream after admission, then re-deliver the exact
+    // dispatch over a new authenticated connection without another start permit.
+    use poimen_protocol::{
+        RequestBody, ResponseBody,
+        delegation::{DelegationReply, DelegationRequest},
+        netd::{ClientHello, DoorKind},
+        read_frame, write_frame,
+    };
+    let scope: poimen_protocol::v2::context::Scope =
+        serde_json::from_value(plan["scope"].clone()).unwrap();
+    let request = DelegationRequest::LibraryContextLaunch {
+        node: poimen_protocol::library_mesh::NodeRef {
+            scope: poimen_protocol::library_mesh::Scope::User,
+            revision: revision.into(),
+            node: "checks".into(),
+        },
+        request_id: scope.attempt,
+        fence: 1,
+        name: format!("context-{attempt}"),
+        scope: Box::new(scope),
+        permission_ceiling: "ask".into(),
+    };
+    let redeliver = || {
+        let mut client =
+            poimen_sdk::PoimenClient::connect(&poimen_daemon::socket_path(&a.0.join("run")))
+                .unwrap();
+        let ResponseBody::TerminalTicket { path, ticket } = client
+            .call(RequestBody::TerminalTicket {
+                peer: machine.clone(),
+            })
+            .unwrap()
+        else {
+            panic!("missing peer ticket")
+        };
+        let mut stream = std::os::unix::net::UnixStream::connect(path).unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        write_frame(
+            &mut stream,
+            &ClientHello {
+                ticket,
+                kind: DoorKind::Delegation,
+            },
+        )
+        .unwrap();
+        write_frame(&mut stream, &request).unwrap();
+        stream
+    };
+    drop(redeliver());
+    let receipt = read_frame::<_, DelegationReply>(&mut redeliver()).unwrap();
+    assert!(
+        matches!(receipt, DelegationReply::Launched { .. }),
+        "{receipt:?}"
+    );
+    assert_eq!(
+        receipt,
+        read_frame::<_, DelegationReply>(&mut redeliver()).unwrap()
+    );
+    ok(launch(&plan));
+    call(&["thread", "context", "revoke", t, attempt]);
+    assert!(!launch(&plan).status.success());
+    assert!(
+        matches!(read_frame::<_,DelegationReply>(&mut redeliver()).unwrap(),DelegationReply::Refused{code,..} if code=="cancelled")
+    );
+    let final_status = call(&["thread", "context", "status", t, attempt]);
+    assert_eq!(final_status["context"]["state"], "revoked");
+    assert!(final_status["context"]["result"].is_null());
     call(&["thread", "close", t]);
+}
+
+#[test]
+fn mesh_library_keyboard_review_merges_the_previewed_bytes_and_restores_history() {
+    use poimen_sdk::{PoimenClient, library_mesh::*};
+    use uuid::Uuid;
+    let a = Sandbox::new("review");
+    let _daemon = start_daemon(&a.0, None);
+    let src = include_str!("../../../tests/fixtures/flows/review.json");
+    let scope = Scope::User;
+    let mut client = PoimenClient::connect(&poimen_daemon::socket_path(&a.0.join("run"))).unwrap();
+    let first = Uuid::now_v7().to_string();
+    let mut revision = Revision {
+        pattern: Uuid::now_v7(),
+        name: "review".into(),
+        parents: vec![],
+        blob: source_digest(src.as_bytes()),
+        format: Format::Json,
+        deleted: false,
+        tags: vec![],
+        size: src.len() as u32,
+    };
+    client
+        .save_mesh_revision(&scope, &first, revision.clone(), src.as_bytes())
+        .unwrap();
+    let left = Uuid::now_v7().to_string();
+    revision.parents = vec![first];
+    revision.name = "renamed".into();
+    client
+        .save_mesh_revision(&scope, &left, revision.clone(), src.as_bytes())
+        .unwrap();
+    let right = Uuid::now_v7().to_string();
+    revision.name = "review".into();
+    revision.deleted = true;
+    client
+        .library_mesh(poimen_sdk::library_mesh::Command::Local {
+            request: PeerRequest::Transfer {
+                scope: scope.clone(),
+                action: Transfer::Offer {
+                    id: right.clone(),
+                    revision,
+                },
+            },
+        })
+        .unwrap();
+    let merged = src.replace("\"x\":0", "\"x\":9");
+    let file = a.0.join("merged.json");
+    fs::write(&file, &merged).unwrap();
+
+    // A real controlling PTY drives Crossterm and inspects the rendered choices.
+    let script = r#"
+import os, pty, sys, fcntl, termios, struct, select, time
+pid, fd=pty.fork()
+if pid==0:
+    fcntl.ioctl(0,termios.TIOCSWINSZ,struct.pack('HHHH',25,120,0,0))
+    os.execv(sys.argv[1],sys.argv[1:])
+def see(needle):
+    data=b''
+    deadline=time.monotonic()+10
+    while needle not in data:
+        if time.monotonic()>=deadline: raise RuntimeError((needle,data[-1000:]))
+        if select.select([fd],[],[],0.1)[0]: data+=os.read(fd,65536)
+try:
+    see(b'merge')
+    os.write(fd,b'm')
+    see(b'confirms')
+    os.write(fd,b'\r')
+    deadline=time.monotonic()+10
+    while True:
+        done,status=os.waitpid(pid,os.WNOHANG)
+        if done: break
+        if time.monotonic()>=deadline: raise TimeoutError("merge confirmation")
+        time.sleep(.02)
+    pid=0
+    assert os.waitstatus_to_exitcode(status)==0
+finally:
+    if pid:
+        os.kill(pid,9)
+        os.waitpid(pid,0)
+    os.close(fd)
+"#;
+    let out = std::process::Command::new("python3")
+        .args([
+            "-c",
+            script,
+            BIN,
+            "--runtime-dir",
+            a.0.join("run").to_str().unwrap(),
+            "mesh",
+            "library",
+            "review",
+            "user",
+            &left,
+            &right,
+            file.to_str().unwrap(),
+        ])
+        .env("XDG_CONFIG_HOME", a.0.join("config"))
+        .env("XDG_STATE_HOME", a.0.join("state"))
+        .env("HOME", &a.0)
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let heads = client.library_heads(&scope).unwrap();
+    assert_eq!(heads.len(), 1);
+    let mut parents = vec![left, right.clone()];
+    parents.sort();
+    assert_eq!(heads[0].revision.parents, parents);
+    assert_eq!(heads[0].revision.name, "renamed");
+    assert_eq!(
+        client.library_source(&scope, &heads[0]).unwrap(),
+        merged.as_bytes()
+    );
+    let restored = run(
+        &a.0,
+        &["mesh", "library", "restore", "user", &heads[0].id, &right],
+    );
+    assert!(
+        restored.status.success(),
+        "{}",
+        String::from_utf8_lossy(&restored.stderr)
+    );
+    let heads = client.library_heads(&scope).unwrap();
+    assert!(!heads[0].revision.deleted);
+    assert_eq!(
+        client.library_source(&scope, &heads[0]).unwrap(),
+        src.as_bytes()
+    );
 }

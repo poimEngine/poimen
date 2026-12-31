@@ -1,5 +1,6 @@
 //! Flow v2 operator controls and authenticated agent context. The store is the
 //! authority for membership. No holder IPC while holding the writer lock.
+mod bindings;
 pub(in crate::server) mod launch;
 mod relations;
 mod scheduler;
@@ -126,6 +127,12 @@ fn status(db: &Store, r: &EventRunRecord) -> Outcome<Value> {
         "start":a.is_starter,"consumer_group":a.consumer_group,"blocked_reason":a.blocked_reason})
         })
         .collect();
+    let bindings: Option<Value> = db
+        .event_bindings(r.run_uid)
+        .map_err(internal)?
+        .map(|raw| serde_json::from_str(&raw))
+        .transpose()
+        .map_err(internal)?;
     let scheduled = db.schedule(r.run_uid).map_err(internal)?.is_some();
     let tickets = db.flow_tickets(r.run_uid).map_err(internal)?;
     let topics = db
@@ -133,7 +140,7 @@ fn status(db: &Store, r: &EventRunRecord) -> Outcome<Value> {
         .map_err(internal)?;
     Ok(
         json!({"ok":true,"run_uid":r.run_uid,"workspace":r.workspace,"pattern":r.pattern_name,"goal":r.goal,
-        "state":r.state,"reason":r.reason,"task_uid":r.task_uid,"agents":rows,"topics":topics,
+        "state":r.state,"reason":r.reason,"task_uid":r.task_uid,"bindings":bindings,"agents":rows,"topics":topics,
         "origin":db.flow_origin_ids(r.run_uid).map_err(internal)?, "routes":db.flow_route_descriptors(r.run_uid).map_err(internal)?, "schedule":if scheduled {"on_demand"} else {"eager"}, "tickets":tickets}),
     )
 }

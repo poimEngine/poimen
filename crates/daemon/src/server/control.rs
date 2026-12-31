@@ -27,6 +27,7 @@ use uuid::Uuid;
 mod files;
 mod library;
 mod native;
+pub(super) use native::account_models;
 mod pulls;
 mod threads;
 use crate::git::Asked;
@@ -1597,6 +1598,17 @@ pub(super) fn serve(shared: &Arc<Shared>, conn: &mut UnixStream, lineage: &[u32]
         );
         return;
     };
+    if pane.is_some_and(|p| lock(&shared.store).is_bound_pane(p).unwrap_or(true)) {
+        let _ = super::send(
+            conn,
+            id,
+            super::err(
+                ErrorCode::PermissionDenied,
+                "Use reviewed coordination tools",
+            ),
+        );
+        return;
+    }
     let capabilities: Vec<String> = v2::CAPABILITIES
         .iter()
         .copied()

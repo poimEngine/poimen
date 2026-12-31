@@ -119,14 +119,14 @@ impl StoredRun {
 }
 
 pub(crate) fn print_review(plan: &FlowLaunch, client: &mut ControlClient) -> Result<(), CliError> {
-    let (fingerprint, nodes) = plan
+    let mut review = plan
         .review(client, Instant::now() + Duration::from_secs(30))
         .map_err(control_error)?;
-    println!(
-        "{}",
-        json!({"preview":true,"review":fingerprint,"nodes":nodes,"workspace":plan.workspace,"scope":plan.scope,"id":plan.id,
-        "revision":plan.revision,"request_id":plan.request_id,"input_revision":plan.input_revision,"task_uid":plan.task_uid,"goal":plan.goal,"cwd":plan.cwd,"options":plan.options})
-    );
+    let meta = json!({"workspace":plan.workspace,"scope":plan.scope,"id":plan.id,
+        "revision":plan.revision,"request_id":plan.request_id,"input_revision":plan.input_revision,"task_uid":plan.task_uid,"goal":plan.goal,"cwd":plan.cwd,"options":plan.options});
+    let details = review.as_object_mut().ok_or_else(usage)?;
+    details.extend(meta.as_object().expect("JSON object").clone());
+    println!("{review}");
     Ok(())
 }
 

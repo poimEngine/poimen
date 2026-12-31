@@ -168,12 +168,28 @@ pub struct Flow {
     pub notes: Vec<Note>,
 }
 
+/// Portable launch dependencies. Local accounts, model catalogs and host grants
+/// belong to the executing machine and cannot be deserialized into this type.
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct BindingRequirements {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub billing: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub capabilities: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub skills: Vec<String>,
+}
+
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct Node {
     pub id: String,
     pub role: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub requires: Option<BindingRequirements>,
     /// Optional per-node persona instructions (up to 16 KiB). Always treated as untrusted data;
     /// never grants permissions, commands, or elevated ceilings.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -226,6 +242,7 @@ impl Node {
         Self {
             id: id.into(),
             role: role.into(),
+            requires: None,
             persona: None,
             replicas: None,
             consumer_group: None,
@@ -338,6 +355,10 @@ impl Flow {
 
     pub fn is_v2(&self) -> bool {
         self.version == VERSION_V2
+    }
+
+    pub fn requires_bindings(&self) -> bool {
+        self.nodes.iter().any(|node| node.requires.is_some())
     }
 
     pub fn is_event_driven(&self) -> bool {
@@ -537,9 +558,49 @@ impl Flow {
         let mut topic_publishers = BTreeMap::<&str, BTreeSet<&str>>::new();
         let mut topic_consumers = BTreeMap::<&str, BTreeSet<&str>>::new();
 
+        let bound = self.requires_bindings();
         for (ni, n) in self.nodes.iter().enumerate() {
             let base = format!("nodes[{ni}]");
             let id = n.id.as_str();
+            if bound && n.requires.is_none() {
+                diags.push(Diagnostic::error(
+                    format!("{base}.requires"),
+                    "unbound_node",
+                    format!("Add local binding requirements to {id}"),
+                ));
+            }
+            if let Some(req) = &n.requires {
+                if req
+                    .billing
+                    .as_deref()
+                    .is_some_and(|b| !matches!(b, "subscription" | "api_key" | "cloud"))
+                {
+                    diags.push(Diagnostic::error(
+                        format!("{base}.requires.billing"),
+                        "invalid_billing",
+                        "Choose subscription, api_key or cloud billing",
+                    ));
+                }
+                if !self.is_event_driven() && self.version != VERSION_V3 {
+                    diags.push(Diagnostic::error(
+                        format!("{base}.requires"),
+                        "binding_runtime",
+                        "Use an event or relationship pattern to launch a locally bound team",
+                    ));
+                }
+                for (field, values) in
+                    [("skills", &req.skills), ("capabilities", &req.capabilities)]
+                {
+                    let mut seen = BTreeSet::new();
+                    if values.len() > 64 || values.iter().any(|v| !name(v) || !seen.insert(v)) {
+                        diags.push(Diagnostic::error(
+                            format!("{base}.requires.{field}"),
+                            "invalid_requirements",
+                            "Use at most 64 distinct dependency names",
+                        ));
+                    }
+                }
+            }
             if !name(id) {
                 diags.push(Diagnostic::error(
                     format!("{base}.id"),
@@ -691,7 +752,11 @@ impl Flow {
                     ));
                 }
                 if let Some(model) = &n.model
-                    && !model_id(model)
+                    && !(model_id(model)
+                        || (n.requires.is_some()
+                            && !model.trim().is_empty()
+                            && model.len() <= 128
+                            && model.chars().all(|c| !c.is_control())))
                 {
                     diags.push(Diagnostic::error(
                         format!("{base}.model"),

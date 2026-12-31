@@ -162,6 +162,8 @@ pub enum EventRunAction {
         #[serde(default)]
         no_worktree: bool,
         #[serde(default, skip_serializing_if = "Option::is_none")]
+        reviewed_binding: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
         command_override: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         task_uid: Option<String>,

@@ -20,6 +20,7 @@ mod conversation;
 mod delegation;
 mod event_runs;
 mod issue_threads;
+mod library_mesh;
 mod page;
 mod patterns;
 mod plugins;
@@ -337,6 +338,7 @@ fn send(conn: &mut UnixStream, id: u64, body: ResponseBody) -> Result<(), FrameE
             &poimen_protocol::HelloResponse {
                 capabilities: vec![
                     poimen_protocol::RESOLVE_PANE.into(),
+                    poimen_protocol::library_mesh::CAPABILITY.into(),
                     COORDINATION.into(),
                     EVIDENCE.into(),
                     poimen_protocol::CLOSE_EMPTY.into(),
@@ -586,6 +588,7 @@ fn handle_client(shared: Arc<Shared>, mut conn: UnixStream, client_id: ClientId)
             RequestBody::Detach { session } => handle_detach(&shared, session, client_id),
             RequestBody::MarkSeen { session } => handle_seen(&shared, session),
             RequestBody::Stop { session } => handle_stop(&shared, session),
+            RequestBody::LibraryMesh { command } => library_mesh::handle(&shared, *command),
             RequestBody::PeerGrant {
                 peer,
                 workspace,
@@ -2290,6 +2293,10 @@ fn authorize_peer(
     let Some(pane) = peer_pane(shared, lineage)? else {
         return Ok(None);
     };
+    if lock(&shared.store).is_bound_pane(pane).map_err(|_| ())? {
+        // Reviewed workers use authenticated Coordinate calls, including for topic delivery.
+        return Err(());
+    }
     if matches!(request, RequestBody::Topic { .. })
         && lock(&shared.store).is_agent(pane).unwrap_or(true)
     {
@@ -2453,6 +2460,7 @@ fn allowed_for_pane(
         // Giving a remote machine access is the operator's call, never an agent's.
         // It covers the sessions of every workspace.
         | RequestBody::Resources
+        | RequestBody::LibraryMesh { .. }
         | RequestBody::PeerGrant { .. }
         | RequestBody::PeerTerminals { .. }
         | RequestBody::PeerSsh { .. }

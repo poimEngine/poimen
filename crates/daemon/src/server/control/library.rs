@@ -71,7 +71,8 @@ impl Session<'_> {
         let (name, dir) = location(&scope)?;
         let needs_limits = matches!(
             &cmd,
-            Command::Lookup { .. } | Command::Start { .. }
+            Command::Lookup { .. }
+                | Command::Start { .. }
                 | Command::List { cursor: None, .. }
                 | Command::Refresh
                 | Command::Save { .. }
@@ -118,6 +119,40 @@ impl Session<'_> {
                 task_uid,
             } => {
                 let flow = lock(&self.shared.store).library_flow(&scope, id, revision)?;
+                if flow.requires_bindings() {
+                    let source = crate::store::flow_origins::FlowOrigin {
+                        principal: &self.principal,
+                        request: Uuid::now_v7(),
+                        scope: &scope,
+                        pattern: id,
+                        revision,
+                        input_revision: &input_revision,
+                        fingerprint: String::new(),
+                        deadline,
+                    };
+                    let action = poimen_protocol::coordination::EventRunAction::Start {
+                        workspace: workspace.parse().map_err(|_| "invalid_request")?,
+                        pattern_name: id.to_string(),
+                        flow_json: serde_json::to_string(&flow).map_err(|_| "invalid_graph")?,
+                        cwd,
+                        goal,
+                        task_uid,
+                        command_override: options.command_override,
+                        no_worktree: options.no_worktree,
+                        confirm: false,
+                        reviewed_binding: None,
+                    };
+                    let result = super::super::event_runs::launch::start(
+                        self.shared,
+                        Some(conn),
+                        action,
+                        Some(&source),
+                    );
+                    let plan = result.unwrap_or_else(|(_, message)| serde_json::json!({"ok":false,"preview":true,"diagnostic":message}));
+                    return Ok(Reply::FlowLibrary {
+                        result: Answer::BindingReview { id, revision, plan },
+                    });
+                }
                 let review = self.review_flow(
                     workspace,
                     &scope,
@@ -146,7 +181,11 @@ impl Session<'_> {
                 binding_fingerprint,
             } => {
                 let flow = lock(&self.shared.store).library_flow(&scope, id, revision)?;
-                if flow.is_event_driven() || flow.version == poimen_domain::flow::VERSION_V3 {
+                let bound = flow.requires_bindings();
+                if bound
+                    || flow.is_event_driven()
+                    || flow.version == poimen_domain::flow::VERSION_V3
+                {
                     use crate::store::flow_origins::FlowOrigin;
                     use poimen_protocol::coordination::EventRunAction;
                     self.operator(workspace)?;
@@ -197,7 +236,8 @@ impl Session<'_> {
                     let (uid, version) = if let Some(saved) = prior {
                         saved
                     } else {
-                        if let Some(expected) = &binding_fingerprint {
+                        let preview = bound && binding_fingerprint.is_none();
+                        if !bound && let Some(expected) = &binding_fingerprint {
                             let review = self.review_flow(
                                 workspace,
                                 &scope,
@@ -222,15 +262,25 @@ impl Session<'_> {
                             task_uid,
                             command_override: options.command_override,
                             no_worktree: options.no_worktree,
-                            confirm: true,
+                            confirm: !preview,
+                            reviewed_binding: if bound { binding_fingerprint } else { None },
                         };
-                        super::super::event_runs::launch::start(
+                        let result = super::super::event_runs::launch::start(
                             self.shared,
                             Some(conn),
                             action,
                             Some(&source),
-                        )
-                        .map_err(|(code, _)| match code {
+                        );
+                        if preview {
+                            let plan = result.unwrap_or_else(|(_, message)| serde_json::json!({"ok":false,"preview":true,"diagnostic":message}));
+                            return Ok(Reply::FlowLibrary {
+                                result: Answer::BindingReview { id, revision, plan },
+                            });
+                        }
+                        result.map_err(|(code, _)| match code {
+                            poimen_protocol::ErrorCode::PermissionDenied if bound => {
+                                "binding_review_required"
+                            }
                             poimen_protocol::ErrorCode::PermissionDenied => "forbidden",
                             poimen_protocol::ErrorCode::Internal => "storage_error",
                             _ => "invalid_request",

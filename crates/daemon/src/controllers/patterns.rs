@@ -116,6 +116,7 @@ impl CompiledPattern {
                 .ok_or_else(|| format!("unknown role {} on node {}", n.role, n.id))?;
             if let Some(declared) = n.max_permission_ceiling.as_deref()
                 && let Some(ceiling) = poimen_config::PermissionCeiling::parse_str(declared)
+                && n.requires.is_none()
                 && role.ceiling() > ceiling
             {
                 return Err(format!(

@@ -23,3 +23,5 @@ pub mod work;
 pub mod workspace_tree;
 
 pub use backend::run_tui;
+
+pub mod library_conflict;

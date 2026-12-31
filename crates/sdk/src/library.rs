@@ -151,6 +151,14 @@ impl ControlClient {
 pub(crate) fn matches(command: &Command, result: &Answer) -> bool {
     match (command, result) {
         (Command::Review { .. }, Answer::Review { fingerprint, .. }) => fingerprint.len() == 64,
+        (
+            Command::Review { id, revision, .. },
+            Answer::BindingReview {
+                id: actual,
+                revision: rev,
+                plan,
+            },
+        ) => id == actual && revision == rev && plan["preview"] == true,
         (Command::Lookup { name }, Answer::Head { entry }) => &entry.name == name && !entry.deleted,
         (
             Command::List {
@@ -231,6 +239,19 @@ pub(crate) fn matches(command: &Command, result: &Answer) -> bool {
                 && entries.windows(2).all(|p| p[0].sequence < p[1].sequence)
                 && *cursor == entries.last().map_or(*after, |e| e.sequence)
         }
+        (
+            Command::Start {
+                id,
+                revision,
+                binding_fingerprint: None,
+                ..
+            },
+            Answer::BindingReview {
+                id: reviewed,
+                revision: rev,
+                plan,
+            },
+        ) => id == reviewed && revision == rev && plan["preview"] == true,
         (Command::Start { request_id, .. }, Answer::Started { uid, .. }) => request_id == uid,
         (Command::Refresh, Answer::Refreshed { .. })
         | (
@@ -260,7 +281,7 @@ impl FlowLaunch {
         &self,
         client: &mut ControlClient,
         deadline: Instant,
-    ) -> Result<(String, Vec<String>), ControlError> {
+    ) -> Result<serde_json::Value, ControlError> {
         let action = Command::Review {
             options: self.options.clone(),
             id: self.id,
@@ -274,7 +295,19 @@ impl FlowLaunch {
             Answer::Review {
                 fingerprint,
                 details,
-            } => Ok((fingerprint, details)),
+            } => Ok(serde_json::json!({"preview":true,"review":fingerprint,"nodes":details})),
+            Answer::BindingReview { plan, .. } => {
+                if let Some(reason) = plan["diagnostic"].as_str() {
+                    return Err(ControlError::Rejected {
+                        code: "binding_preflight".into(),
+                        message: reason.into(),
+                    });
+                }
+                if plan["review"].as_str().is_none_or(|s| s.len() != 64) {
+                    return Err(ControlError::InvalidReply);
+                }
+                Ok(plan)
+            }
             _ => Err(ControlError::InvalidReply),
         }
     }

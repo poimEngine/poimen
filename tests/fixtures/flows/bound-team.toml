@@ -1,0 +1,45 @@
+version = 2
+kind = "orchestrator-worker"
+coordinator = "lead"
+summary = "Review a plan, implement in a worktree, and verify the patch."
+when_to_use = "A Claude planner and two Codex roles share scoped topic messages."
+
+[[topics]]
+name = "approved-plan"
+
+[[topics]]
+name = "patch-evidence"
+
+[[topics]]
+name = "findings"
+
+[[nodes]]
+id = "lead"
+role = "brain"
+vendor = "claude"
+model = "Planning model"
+max_permission_ceiling = "deny"
+requires = { billing = "api_key", capabilities = ["launch", "instructions"], skills = ["plan-tasks"] }
+start = true
+publishes = ["approved-plan"]
+consumes = ["findings"]
+
+[[nodes]]
+id = "implement"
+role = "coder"
+vendor = "codex"
+model = "Coding model"
+max_permission_ceiling = "edit"
+requires = { billing = "subscription", capabilities = ["launch"], skills = ["write-tests"] }
+consumes = ["approved-plan"]
+publishes = ["patch-evidence"]
+
+[[nodes]]
+id = "review"
+role = "reviewer"
+vendor = "codex"
+model = "Coding model"
+max_permission_ceiling = "deny"
+requires = { billing = "subscription", capabilities = ["launch"], skills = ["code-review"] }
+consumes = ["patch-evidence"]
+publishes = ["findings"]

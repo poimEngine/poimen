@@ -87,7 +87,7 @@ impl PatternsStudio {
             goal,
             task_uid,
         };
-        let (digest, details) = plan
+        let review = plan
             .review(&mut client, deadline)
             .map_err(|e| e.to_string())?;
         let mut lines = vec![
@@ -100,7 +100,15 @@ impl PatternsStudio {
             ),
             format!("Goal: {}", plan.goal),
         ];
-        lines.extend(details);
+        let digest = review["review"]
+            .as_str()
+            .ok_or("Missing review digest")?
+            .to_owned();
+        if let Some(details) = review["nodes"].as_array() {
+            lines.extend(details.iter().filter_map(|v| v.as_str().map(str::to_owned)));
+        } else {
+            lines.extend(Self::binding_lines(&review)?);
+        }
         self.notice.clear();
         self.launch_review = Some(LaunchReview {
             plan,

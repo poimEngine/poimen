@@ -177,16 +177,31 @@ fn spawn(shared: &Shared, t: &FlowTicket) -> Outcome<()> {
         ));
     }
     let flow = Flow::from_json(run.flow_json.as_bytes()).map_err(invalid)?;
-    if options.plan_hash
-        != binding_hash(
+    let (team, snapshot) = if flow.requires_bindings() {
+        let team = bindings::preflight(
+            &shared.cfg.runtime_dir,
             &cfg,
+            &flow,
             &root,
             dir,
-            &flow,
             &run.workspace,
-            options.command.is_some(),
-        )?
-    {
+        )?;
+        let hash = bindings::snapshot_id(&team)?;
+        (team, hash)
+    } else {
+        (
+            bindings::Team::new(),
+            binding_hash(
+                &cfg,
+                &root,
+                dir,
+                &flow,
+                &run.workspace,
+                options.command.is_some(),
+            )?,
+        )
+    };
+    if options.plan_hash != snapshot {
         return Err((
             ErrorCode::PermissionDenied,
             "configuration, skill or account binding changed after confirmation".into(),
@@ -212,6 +227,7 @@ fn spawn(shared: &Shared, t: &FlowTicket) -> Outcome<()> {
         },
         workspace,
         config: &cfg,
+        bindings: &team,
         root: &root,
         run: &run,
         no_worktree: options.no_worktree,

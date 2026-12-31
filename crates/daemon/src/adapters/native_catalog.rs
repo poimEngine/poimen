@@ -54,7 +54,9 @@ pub fn codex(
         cmd.env_remove("OPENAI_API_KEY").env_remove("CODEX_API_KEY");
     }
     if let Some(profile) = profile {
-        cmd.env("CODEX_HOME", profile);
+        cmd.env_clear()
+            .envs(poimen_domain::session::bound_process_environment())
+            .env("CODEX_HOME", profile);
     }
     let mut rpc = LocalRpc::start(&mut cmd).map_err(|_| UNAVAILABLE)?;
     request(
@@ -114,7 +116,9 @@ pub fn claude(
 ) -> Result<Vec<String>, &'static str> {
     let cwd = std::env::temp_dir();
     let mut cmd = Command::new(program);
-    cmd.args(args)
+    cmd.env_clear()
+        .envs(poimen_domain::session::bound_process_environment())
+        .args(args)
         .current_dir(&cwd)
         .env("CLAUDE_CONFIG_DIR", profile);
     let mut rpc = LocalRpc::start(&mut cmd).map_err(|_| UNAVAILABLE)?;

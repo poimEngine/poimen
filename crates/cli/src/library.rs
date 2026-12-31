@@ -10,7 +10,7 @@ use std::{
 use uuid::Uuid;
 
 fn usage() -> CliError {
-    CliError::Usage{json:true,message:"poimen library WORKSPACE (--user | --project ROOT) list [QUERY] [--cursor SNAPSHOT ID] [--limit N] [--deleted] | refresh | open ID [REV] | save NAME FILE [ID BASE] | rename ID BASE NAME | duplicate ID REV NAME | delete ID BASE | restore ID BASE REV | changes CURSOR | start ID REV REQUEST_ID CWD INPUT_REV GOAL | stats | collect | limits HISTORY_DAYS MAX_BYTES".into()}
+    CliError::Usage{json:true,message:"poimen library WORKSPACE (--user | --project ROOT) list [QUERY] [--cursor SNAPSHOT ID] [--limit N] [--deleted] | refresh | open ID [REV] | save NAME FILE [ID BASE] | rename ID BASE NAME | duplicate ID REV NAME | delete ID BASE | restore ID BASE REV | changes CURSOR | start ID REV REQUEST_ID CWD INPUT_REV GOAL [--review DIGEST] | stats | collect | limits HISTORY_DAYS MAX_BYTES".into()}
 }
 fn parse_id(v: &str) -> Result<Uuid, CliError> {
     v.parse().map_err(|_| usage())
@@ -41,7 +41,21 @@ pub(crate) fn run(runtime: &Path, args: &[String]) -> Result<(), CliError> {
         .map_err(control_error)?;
     let command = match rest {
         [op, opts @ ..] if op == "list" => list_args(opts)?,
-        [op, id, revision, request_id, cwd, input_revision, goal] if op == "start" => {
+        [
+            op,
+            id,
+            revision,
+            request_id,
+            cwd,
+            input_revision,
+            goal,
+            rest @ ..,
+        ] if op == "start" => {
+            let reviewed = match rest {
+                [] => None,
+                [flag, digest] if flag == "--review" => Some(digest.clone()),
+                _ => return Err(usage()),
+            };
             Command::Start {
                 options: Default::default(),
                 id: parse_id(id)?,
@@ -56,7 +70,7 @@ pub(crate) fn run(runtime: &Path, args: &[String]) -> Result<(), CliError> {
                 input_revision: input_revision.clone(),
                 goal: goal.clone(),
                 task_uid: None,
-                binding_fingerprint: None,
+                binding_fingerprint: reviewed,
             }
         }
         [op] if op == "refresh" => Command::Refresh,
