@@ -30,7 +30,7 @@ pub use poimen_protocol::{
 pub use policy::{
     AdmissionDecision, AdmissionQueue, AdmissionRequest, CapacityRequest, CleanupCapability,
     CleanupReport, CommunityGovernor, HostMemorySnapshot, ReclaimAction, ResourceGovernor,
-    ResourceRole, SessionResourceSnapshot,
+    ResourceRole, SessionResourceSnapshot, WorkloadClass,
 };
 pub mod validation;
 pub use validation::{
