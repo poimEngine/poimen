@@ -9,6 +9,7 @@ mod clients;
 mod commands;
 mod issue;
 pub mod json_cli;
+mod library;
 mod mesh_help;
 mod pattern_control;
 mod plugin;
@@ -390,6 +391,14 @@ where
                     message,
                 })?;
             thread::run(&runtime, &rest)
+        }
+        "library" => {
+            let (runtime, rest) =
+                extract_runtime_dir(runtime_override, rest).map_err(|message| CliError::Usage {
+                    json: true,
+                    message,
+                })?;
+            library::run(&runtime, &rest)
         }
         "pattern"
             if matches!(

@@ -165,6 +165,230 @@
       ],
       "type": "object"
     },
+    "Answer": {
+      "oneOf": [
+        {
+          "properties": {
+            "entries": {
+              "items": {
+                "$ref": "#/$defs/Entry"
+              },
+              "type": "array"
+            },
+            "next": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/Cursor"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "result": {
+              "const": "page",
+              "type": "string"
+            },
+            "snapshot": {
+              "format": "uint64",
+              "minimum": 0,
+              "type": "integer"
+            }
+          },
+          "required": [
+            "result",
+            "entries",
+            "snapshot"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "entry": {
+              "$ref": "#/$defs/Entry"
+            },
+            "next": {
+              "format": "uint32",
+              "minimum": 0,
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
+            "offset": {
+              "format": "uint32",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "result": {
+              "const": "content",
+              "type": "string"
+            },
+            "text": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "result",
+            "entry",
+            "offset",
+            "text"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "offset": {
+              "format": "uint32",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "result": {
+              "const": "upload",
+              "type": "string"
+            },
+            "upload": {
+              "format": "uuid",
+              "type": "string"
+            }
+          },
+          "required": [
+            "result",
+            "upload",
+            "offset"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "entry": {
+              "$ref": "#/$defs/Entry"
+            },
+            "result": {
+              "const": "saved",
+              "type": "string"
+            }
+          },
+          "required": [
+            "result",
+            "entry"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "cursor": {
+              "format": "uint64",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "entries": {
+              "items": {
+                "$ref": "#/$defs/Entry"
+              },
+              "type": "array"
+            },
+            "more": {
+              "type": "boolean"
+            },
+            "result": {
+              "const": "changes",
+              "type": "string"
+            }
+          },
+          "required": [
+            "result",
+            "entries",
+            "cursor",
+            "more"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "generation": {
+              "format": "uint64",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "resource_version": {
+              "format": "uint64",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "result": {
+              "const": "started",
+              "type": "string"
+            },
+            "uid": {
+              "format": "uuid",
+              "type": "string"
+            }
+          },
+          "required": [
+            "result",
+            "uid",
+            "resource_version",
+            "generation"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "files": {
+              "format": "uint",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "result": {
+              "const": "refreshed",
+              "type": "string"
+            }
+          },
+          "required": [
+            "result",
+            "files"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "occupied_bytes": {
+              "format": "uint64",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "oldest_cursor": {
+              "format": "uint64",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "reclaimable_bytes": {
+              "format": "uint64",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "reclaimed_bytes": {
+              "format": "uint64",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "result": {
+              "const": "storage",
+              "type": "string"
+            }
+          },
+          "required": [
+            "result",
+            "occupied_bytes",
+            "reclaimable_bytes",
+            "reclaimed_bytes",
+            "oldest_cursor"
+          ],
+          "type": "object"
+        }
+      ]
+    },
     "ArtifactChunk": {
       "additionalProperties": false,
       "properties": {
@@ -606,6 +830,25 @@
       ],
       "type": "object"
     },
+    "Cursor": {
+      "additionalProperties": false,
+      "properties": {
+        "after": {
+          "format": "uuid",
+          "type": "string"
+        },
+        "snapshot": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "snapshot",
+        "after"
+      ],
+      "type": "object"
+    },
     "Ending": {
       "enum": [
         "done",
@@ -613,6 +856,66 @@
         "cancelled"
       ],
       "type": "string"
+    },
+    "Entry": {
+      "additionalProperties": false,
+      "properties": {
+        "deleted": {
+          "type": "boolean"
+        },
+        "digest": {
+          "type": "string"
+        },
+        "format": {
+          "$ref": "#/$defs/Format"
+        },
+        "id": {
+          "format": "uuid",
+          "type": "string"
+        },
+        "length": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "name": {
+          "type": "string"
+        },
+        "parent": {
+          "format": "uuid",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "revision": {
+          "format": "uuid",
+          "type": "string"
+        },
+        "sequence": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "tags": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "id",
+        "revision",
+        "name",
+        "format",
+        "digest",
+        "length",
+        "deleted",
+        "sequence",
+        "tags"
+      ],
+      "type": "object"
     },
     "FileContent": {
       "properties": {
@@ -806,6 +1109,13 @@
         "root"
       ],
       "type": "object"
+    },
+    "Format": {
+      "enum": [
+        "toml",
+        "json"
+      ],
+      "type": "string"
     },
     "Frame": {
       "properties": {
@@ -2058,6 +2368,22 @@
     },
     "Reply": {
       "oneOf": [
+        {
+          "properties": {
+            "result": {
+              "$ref": "#/$defs/Answer"
+            },
+            "type": {
+              "const": "flow_library",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "result"
+          ],
+          "type": "object"
+        },
         {
           "properties": {
             "entries": {

@@ -25,6 +25,7 @@ use std::{
 use uuid::Uuid;
 
 mod files;
+mod library;
 mod pulls;
 mod threads;
 use crate::git::Asked;
@@ -148,6 +149,7 @@ struct Session<'a> {
     machine: MachineId,
     reader: Option<(Scope, watch::Reader)>,
     git: Option<Kept>,
+    library_upload: Option<library::Pending>,
     /// A paired client: no local process to verify, its grant was checked instead.
     client: bool,
 }
@@ -645,10 +647,72 @@ impl Session<'_> {
         })
     }
 
+    #[allow(clippy::too_many_arguments)]
+    fn start_pattern(
+        &self,
+        request_id: Uuid,
+        workspace: String,
+        cwd: String,
+        flow: poimen_domain::flow::Flow,
+        input_revision: String,
+        goal: String,
+        source_revision: Option<Uuid>,
+        deadline: u64,
+    ) -> Outcome<Reply> {
+        let shared = self.shared;
+        if self.pane.is_some() {
+            return Err("forbidden");
+        }
+        flow.require_supported_version(poimen_domain::flow::VERSION_V2)
+            .map_err(|_| "unsupported_flow_version")?;
+        if flow.is_event_driven() {
+            return Err("invalid_graph");
+        }
+        self.authorize(&workspace)?;
+        let (profile, catalog) = super::patterns::catalog(shared, &cwd, &flow)?;
+        let mut compiled = crate::controllers::patterns::CompiledPattern::compile(
+            flow,
+            &catalog.config,
+            &input_revision,
+            &goal,
+        )
+        .map_err(|_| "invalid_graph")?;
+        compiled.enable(request_id, profile);
+        if let Some(revision) = source_revision {
+            compiled.pin_source(revision);
+        }
+        self.authorize(&workspace)?;
+        let receipt = lock(&shared.store)
+            .commit_checked(
+                &self.principal,
+                request_id,
+                &self.machine,
+                ResourceCommand::RegisterPattern {
+                    workspace,
+                    compiled: Box::new(compiled),
+                },
+                None,
+                || check(deadline).is_ok(),
+            )
+            .map_err(|e| e.code())?;
+        shared.control.signal();
+        let _ = shared.patterns.try_send(());
+        Ok(Reply::Committed {
+            uid: receipt.uid,
+            resource_version: receipt.resource_version,
+            generation: receipt.generation,
+        })
+    }
+
     fn dispatch(&mut self, conn: &UnixStream, deadline: u64, op: Operation) -> Outcome<Reply> {
         check(deadline)?;
         let shared = self.shared;
         match op {
+            Operation::FlowLibrary {
+                workspace,
+                scope,
+                command,
+            } => self.library(&workspace, scope, command, deadline),
             Operation::ClientManage { workspace, command } => {
                 self.operator(&workspace)?;
                 super::clients::manage(shared, workspace, command)
@@ -660,47 +724,16 @@ impl Session<'_> {
                 flow,
                 input_revision,
                 goal,
-            } => {
-                if self.pane.is_some() {
-                    return Err("forbidden");
-                }
-                flow.require_supported_version(poimen_domain::flow::VERSION_V2)
-                    .map_err(|_| "unsupported_flow_version")?;
-                if flow.is_event_driven() {
-                    return Err("invalid_graph");
-                }
-                self.authorize(&workspace)?;
-                let (profile, catalog) = super::patterns::catalog(shared, &cwd, &flow)?;
-                let mut compiled = crate::controllers::patterns::CompiledPattern::compile(
-                    flow,
-                    &catalog.config,
-                    &input_revision,
-                    &goal,
-                )
-                .map_err(|_| "invalid_graph")?;
-                compiled.enable(request_id, profile);
-                self.authorize(&workspace)?;
-                let receipt = lock(&shared.store)
-                    .commit_checked(
-                        &self.principal,
-                        request_id,
-                        &self.machine,
-                        ResourceCommand::RegisterPattern {
-                            workspace,
-                            compiled: Box::new(compiled),
-                        },
-                        None,
-                        || check(deadline).is_ok(),
-                    )
-                    .map_err(|e| e.code())?;
-                shared.control.signal();
-                let _ = shared.patterns.try_send(());
-                Ok(Reply::Committed {
-                    uid: receipt.uid,
-                    resource_version: receipt.resource_version,
-                    generation: receipt.generation,
-                })
-            }
+            } => self.start_pattern(
+                request_id,
+                workspace,
+                cwd,
+                flow,
+                input_revision,
+                goal,
+                None,
+                deadline,
+            ),
             Operation::PatternResume {
                 workspace,
                 request_id,
@@ -1455,6 +1488,7 @@ impl<'a> Client<'a> {
             machine: lock(&shared.registry).topology.machine().clone(),
             reader: None,
             git: None,
+            library_upload: None,
             client: true,
         })
     }
@@ -1616,6 +1650,7 @@ pub(super) fn serve(shared: &Arc<Shared>, conn: &mut UnixStream, lineage: &[u32]
         machine: lock(&shared.registry).topology.machine().clone(),
         reader: None,
         git: None,
+        library_upload: None,
         client: false,
     };
     loop {

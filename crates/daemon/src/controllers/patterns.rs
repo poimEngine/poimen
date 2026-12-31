@@ -19,6 +19,8 @@ use uuid::Uuid;
 pub(crate) struct Frozen {
     revision: String,
     pub(crate) flow: Flow,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) source_revision: Option<Uuid>,
 }
 
 impl Frozen {
@@ -52,6 +54,7 @@ impl Frozen {
         Ok(Self {
             revision: format!("sha256:{:x}", Sha256::digest(data)),
             flow,
+            source_revision: None,
         })
     }
 }
@@ -165,6 +168,13 @@ impl CompiledPattern {
     pub(crate) fn enable(&mut self, uid: Uuid, profile: LaunchProfile) {
         self.plan.run_uid = uid;
         self.launch = Some(profile);
+    }
+
+    pub(crate) fn pin_source(&mut self, revision: Uuid) {
+        self.frozen.source_revision = Some(revision);
+    }
+    pub(crate) fn source_revision(&self) -> Option<Uuid> {
+        self.frozen.source_revision
     }
 
     pub fn revision(&self) -> &str {
