@@ -799,6 +799,14 @@ fn load_pending(daemon: &mut DaemonConn) -> Vec<poimen_protocol::PendingJoinInfo
     }
 }
 
+fn copy_to_terminal(output: &mut impl io::Write, text: String) -> String {
+    use crossterm::clipboard::CopyToClipboard;
+    match execute!(output, CopyToClipboard::to_clipboard_from(text)) {
+        Ok(()) => "Copy requested (requires terminal OSC 52 support).".into(),
+        Err(e) => e.to_string(),
+    }
+}
+
 /// Approve or deny the request whose ID and code the user confirmed; returns what to tell the user.
 fn answer_pending(daemon: &mut DaemonConn, who: &str, approve: bool) -> String {
     let body = if approve {
@@ -2000,16 +2008,23 @@ pub fn run_tui(runtime_dir: &Path, poimen_exe: &Path, ascii_only: bool) -> Resul
                 .terminal
                 .draw(|f| {
                     let ascii = state.effective_ascii();
+                    let active_thread = chat.as_ref().is_some_and(|c| c.active_thread());
+                    let mut tool_area = || crate::layout::tool_area(f, &state, active_thread);
                     if let Some(studio) = accounts_studio.as_mut() {
-                        studio.render(f, f.area(), ascii);
+                        let area = tool_area();
+                        studio.render(f, area, ascii);
                     } else if let Some(chat) = chat.as_mut().filter(|c| c.is_open()) {
-                        crate::chat::draw(f, chat, ascii, crate::layout::accent(&state));
+                        let area = tool_area();
+                        crate::chat::draw(f, area, chat, ascii, crate::layout::accent(&state));
                     } else if let Some(rs_studio) = roles_skills_studio.as_ref() {
-                        rs_studio.render(f, f.area(), ascii);
+                        let area = tool_area();
+                        rs_studio.render(f, area, ascii);
                     } else if let Some(ops) = ops_studio.as_ref() {
-                        ops.render(f, f.area(), ascii);
+                        let area = tool_area();
+                        ops.render(f, area, ascii);
                     } else if let Some(studio) = patterns_studio.as_mut() {
-                        studio.render(f, f.area(), ascii);
+                        let area = tool_area();
+                        studio.render(f, area, ascii);
                     } else {
                         layout_metrics = render_with_layout(f, &state);
                         if let Some(menu) = &actions {
@@ -2125,7 +2140,9 @@ pub fn run_tui(runtime_dir: &Path, poimen_exe: &Path, ascii_only: bool) -> Resul
             if let Some(chat) = chat.as_mut().filter(|c| c.is_open()) {
                 needs_draw = true;
                 let after = chat.event(&event);
-                if after != crate::chat::After::Stay {
+                if let crate::chat::After::Copy(text) = after {
+                    chat.clipboard_note(copy_to_terminal(guard.terminal.backend_mut(), text));
+                } else if after != crate::chat::After::Stay {
                     chat.close();
                     guard.set_paste(false);
                     router.focus = match after {
@@ -2215,16 +2232,8 @@ pub fn run_tui(runtime_dir: &Path, poimen_exe: &Path, ascii_only: bool) -> Resul
                             remote_poller.last = None;
                         }
                         Effect::Copy(text) => {
-                            use crossterm::clipboard::CopyToClipboard;
-                            state.network.note = match execute!(
-                                guard.terminal.backend_mut(),
-                                CopyToClipboard::to_clipboard_from(text)
-                            ) {
-                                Ok(()) => {
-                                    "Copy requested (requires terminal OSC 52 support).".into()
-                                }
-                                Err(e) => e.to_string(),
-                            };
+                            state.network.note =
+                                copy_to_terminal(guard.terminal.backend_mut(), text);
                         }
                         Effect::Save(edit) => {
                             let saved = cfg_root
