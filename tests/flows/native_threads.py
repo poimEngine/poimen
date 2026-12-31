@@ -84,9 +84,12 @@ def verify(binary, directory, mode):
     config.chmod(0o600)
     folder=project/".poimen"/"patterns"
     folder.mkdir(parents=True)
-    (folder/"native.toml").write_bytes((fixtures/"flows"/"native-review-v3.toml").read_bytes())
+    source = (fixtures/"flows"/"native-review-v3.toml").read_text()
     if mode == "observe":
         (project/".canvas-observe").touch()
+    else:
+        source = source.replace('id = "coder"', 'id = "coder"\nmax_permission_ceiling = "deny"', 1)
+    (folder/"native.toml").write_text(source)
     env=dict(os.environ,HOME=directory,XDG_CONFIG_HOME=str(conf.parent),POIMEN_RUNTIME_DIR=str(runtime))
     args=[str(binary),"--runtime-dir",str(runtime)]
     def call(*rest, expect_error=False):
@@ -110,13 +113,22 @@ def verify(binary, directory, mode):
             profile.mkdir(mode=0o700)
             accounts[p]=call("account","add",p,p,"--access",billing,"--default","--profile",str(profile))["account"]["id"]
         team={}
-        for node,role,provider,ceiling in [("lead","brain","claude","ask"),("coder","coder","codex","ask"),("review","reviewer","codex","deny")]:
+        for node,role,provider,ceiling in [("lead","brain","claude","ask"),("coder","coder","codex","ask" if mode == "observe" else "deny"),("review","reviewer","codex","deny")]:
             team[node]=dict(role=role, provider=provider, model="fixture", account_id=accounts[provider],ceiling=ceiling,skills={},worktree=False)
         db_path,=root.rglob("state.db")
         grants=conf/"canvas-bindings.toml"
         grants.write_text(f'[workspace.{workspace}]\ncwd={json.dumps(str(project))}\nceiling="ask"\n[workspace.{workspace}.accounts]\n'+''.join(f'{node}={json.dumps(r["account_id"])}\n' for node,r in team.items()))
         grants.chmod(0o600)
         launch=["pattern","run","native","fixture task","--cwd",str(project),"--workspace",workspace,"--no-worktree"]
+        configured = config.read_text()
+        # Stock Codex ACP has no Deny mode. Preflight must detect this before starting a run.
+        config.write_text(configured.replace('deny="restrict"\n', ''))
+        unavailable=call(*launch,expect_error=True)
+        assert "unsupported_native_mode" in json.dumps(unavailable), unavailable
+        config.write_text(configured + '\n[roles.brain]\nrequired_capabilities=["resume"]\n')
+        unavailable=call(*launch,expect_error=True)
+        assert any(code in json.dumps(unavailable) for code in ("missing_capability", "vendor_lacks_role_capability")), unavailable
+        config.write_text(configured + '\n[roles.brain]\nrequired_capabilities=["structured_output"]\n')
         approved=call(*launch)
         assert approved["preview"] and set(approved["nodes"])==set(team),approved
         invalid=call(*launch,"--confirm","--review","0"*64,expect_error=True)
@@ -194,6 +206,37 @@ def verify(binary, directory, mode):
                 diagnostic=conn.execute("SELECT e.seq,e.change FROM thread_events e ORDER BY e.rowid DESC LIMIT 4").fetchall()
             raise AssertionError((state["state"],state["reason"],state["tickets"],diagnostic))
         assert set(state["threads"])==set(team) and not state["agents"],state
+        def permissions():
+            for name, expected in team.items():
+                thread = state["threads"][name]
+                access = call("thread", "mode", thread)["access"]
+                assert access["ceiling"] == expected["ceiling"], access
+                assert access["limited_by"] == "flow", access
+                assert call("thread","mode",thread,"full",expect_error=True)["error"]["code"] == "mode_above_ceiling"
+                allowed = call("thread", "mode", thread, expected["ceiling"])["access"]
+                assert allowed["chosen"] == expected["ceiling"], allowed
+        permissions()
+        records = [json.loads(line) for path in root.glob("*-profile/observed-grants.jsonl") for line in path.read_text().splitlines()]
+        for name, expected in team.items():
+            turns = [row for row in records if row["node"] == name]
+            assert len(turns) >= (2 if name in ("lead", "coder") else 1), (name, turns)
+            assert all(row["ceiling"] == expected["ceiling"] and row["mode"] == {"ask":"ask","deny":"restrict"}[expected["ceiling"]] for row in turns), turns
+        if mode == "restart":
+            # Simulate the previous schema. Recovery must use the recorded review, not mutable thread modes.
+            daemon.terminate()
+            daemon.wait(timeout=10)
+            with sqlite3.connect(db_path) as conn:
+                conn.execute("DROP TABLE flow_chat_grants")
+            daemon = subprocess.Popen(args+["daemon"],env=env)
+            until = time.monotonic()+12
+            while True:
+                try:
+                    call("pattern","status",run,"--workspace",workspace)
+                    break
+                except AssertionError:
+                    assert time.monotonic()<until
+                    time.sleep(.05)
+            permissions()
         with sqlite3.connect(db_path) as conn:
             assert conn.execute("SELECT count(*) FROM flow_consultations WHERE state='answered'").fetchone()==(1,)
             summaries=conn.execute("SELECT summary FROM flow_completions ORDER BY summary").fetchall()

@@ -133,6 +133,7 @@ pub(super) fn open(
         cfg.flow.max_turns,
         cfg.flow.stream_buffer_bytes,
         &selected.model,
+        mode,
     )
     .map_err(|e| invalid(e.code()))?;
     db.open_native_attempt(t.attempt_uid, thread, backend, &seed, node.start)

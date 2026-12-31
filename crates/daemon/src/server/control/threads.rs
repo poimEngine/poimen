@@ -76,6 +76,17 @@ pub(in crate::server) fn limits(uid: u32, role: Option<&str>, folder: &Path) -> 
     })
 }
 
+pub(in crate::server) fn thread_limits(uid: u32, record: &ThreadRecord) -> Outcome<Limits> {
+    let mut limits = limits(uid, record.role.as_deref(), &record.cwd)?;
+    if let Some(pin) = record.flow_ceiling.map(level)
+        && pin <= limits.ceiling
+    {
+        limits.ceiling = pin;
+        limits.by = "flow";
+    }
+    Ok(limits)
+}
+
 pub(in crate::server) fn level(mode: PermissionMode) -> PermissionCeiling {
     match mode {
         PermissionMode::Deny => PermissionCeiling::Deny,
@@ -440,11 +451,7 @@ impl Session<'_> {
     pub(super) fn thread_access(&self, thread: Uuid, vendor: Option<&str>) -> Outcome<Reply> {
         let record = self.threads()?.thread(thread).map_err(|e| e.code())?;
         let name = record.vendor.as_deref().or(vendor);
-        let limits = limits(
-            self.shared.cfg.owner_uid,
-            record.role.as_deref(),
-            &record.cwd,
-        )?;
+        let limits = thread_limits(self.shared.cfg.owner_uid, &record)?;
         let vendor = name.map(|name| {
             let vendor = limits.config.vendors.get(name).filter(|v| !v.disabled);
             vendor.ok_or("unknown_vendor")
@@ -506,11 +513,7 @@ impl Session<'_> {
         // Keep the profile we validate until its new mode has been recorded.
         let live = lock(&self.shared.conversations);
         let record = self.threads()?.thread(thread).map_err(|e| e.code())?;
-        let limits = limits(
-            self.shared.cfg.owner_uid,
-            record.role.as_deref(),
-            &record.cwd,
-        )?;
+        let limits = thread_limits(self.shared.cfg.owner_uid, &record)?;
         if level(mode) > limits.ceiling {
             return Err("mode_above_ceiling");
         }
@@ -977,11 +980,7 @@ impl Session<'_> {
                     let _ = self.shared.flow_wake.try_send(());
                 }
                 Command::ApproveLibrary { confirm, .. } | Command::Approve { confirm, .. } => {
-                    let limits = limits(
-                        self.shared.cfg.owner_uid,
-                        record.role.as_deref(),
-                        &record.cwd,
-                    )?;
+                    let limits = thread_limits(self.shared.cfg.owner_uid, &record)?;
                     let ceiling = record
                         .mode
                         .map(level)

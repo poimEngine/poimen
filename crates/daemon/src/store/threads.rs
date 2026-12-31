@@ -117,6 +117,10 @@ pub(crate) const SCHEMA: &str = "
         stream_buffer_bytes INTEGER NOT NULL CHECK(stream_buffer_bytes>0),
         admitted INTEGER NOT NULL DEFAULT 0 CHECK(admitted>=0 AND admitted<=max_turns)
     ) STRICT;
+    CREATE TABLE IF NOT EXISTS flow_chat_grants (
+        thread_uid TEXT PRIMARY KEY REFERENCES flow_chat_limits(thread_uid) ON DELETE CASCADE,
+        ceiling TEXT NOT NULL CHECK(ceiling IN ('deny','ask','edit','full'))
+    ) STRICT;
     CREATE INDEX IF NOT EXISTS live_agent_session ON thread_attempts(session_id) WHERE ended=0;
     CREATE TABLE IF NOT EXISTS thread_limits (
         thread_uid TEXT PRIMARY KEY REFERENCES threads(uid) ON DELETE CASCADE,
@@ -150,6 +154,7 @@ pub enum ThreadError {
     VendorRequired,
     QueueFull,
     FlowTurnLimit,
+    AboveFlowCeiling,
     /// The user has to delete something. Nothing is deleted for them.
     QuotaExceeded,
     /// Frames are applied in order. `expected` is the next one.
@@ -174,6 +179,7 @@ pub enum ThreadError {
 impl ThreadError {
     pub fn code(&self) -> &'static str {
         match self {
+            Self::AboveFlowCeiling => "mode_above_ceiling",
             Self::Missing => "not_found",
             Self::Conflict | Self::Answered(_) => "conflict",
             Self::InvalidOption => "invalid_option",
@@ -237,6 +243,7 @@ pub struct ThreadRecord {
     pub requests: u32,
     pub role: Option<String>,
     pub mode: Option<PermissionMode>,
+    pub flow_ceiling: Option<PermissionMode>,
     pub origin: Option<ThreadOrigin>,
     /// Its last usage limit, while it waits or is scheduled (P69).
     pub limit: Option<ThreadLimit>,
@@ -1141,10 +1148,13 @@ impl Store {
                      EXISTS(SELECT 1 FROM thread_attempts WHERE thread_uid=threads.uid AND ended=0),
                      (SELECT count(*) FROM thread_requests
                       WHERE thread_uid=threads.uid AND state='pending'),
-                     role,mode,a.provider,a.account
+                     role,mode,a.provider,a.account,
+                     CASE WHEN f.thread_uid IS NOT NULL THEN coalesce(g.ceiling,'deny') END
                  FROM threads LEFT JOIN thread_queues q ON q.thread_uid=uid
                  LEFT JOIN thread_modes m ON m.thread_uid=uid
-                 LEFT JOIN thread_accounts a ON a.thread_uid=uid WHERE uid=?1",
+                 LEFT JOIN thread_accounts a ON a.thread_uid=uid
+                 LEFT JOIN flow_chat_limits f ON f.thread_uid=uid
+                 LEFT JOIN flow_chat_grants g ON g.thread_uid=uid WHERE uid=?1",
                 [uid.to_string()],
                 |r| {
                     Ok(ThreadRecord {
@@ -1164,6 +1174,9 @@ impl Store {
                         mode: r
                             .get::<_, Option<String>>(11)?
                             .map(|m| PermissionMode::parse(&m).unwrap_or(PermissionMode::Deny)),
+                        flow_ceiling: r
+                            .get::<_, Option<String>>(14)?
+                            .map(|v| PermissionMode::parse(&v).unwrap_or(PermissionMode::Deny)),
                         origin: None,
                         limit: None,
                         account: match (r.get(12)?, r.get(13)?) {
@@ -1236,6 +1249,9 @@ impl Store {
     ) -> Result<()> {
         let tx = self.thread_tx()?;
         read_kind(&tx, uid, "Thread")?;
+        if reviewed_ceiling(&tx, uid)?.is_some_and(|pin| mode > pin) {
+            return Err(ThreadError::AboveFlowCeiling);
+        }
         let changed = tx.execute(
             "INSERT INTO thread_modes VALUES(?1,NULL,?2)
              ON CONFLICT(thread_uid) DO UPDATE SET mode=excluded.mode
@@ -1257,6 +1273,7 @@ impl Store {
         max_turns: u32,
         stream_buffer_bytes: u64,
         model: &str,
+        ceiling: PermissionMode,
     ) -> Result<()> {
         if !poimen_domain::flow::model_id(model)
             || !(1..=4096).contains(&max_turns)
@@ -1267,9 +1284,10 @@ impl Store {
         let tx = self.thread_tx()?;
         read_kind(&tx, thread, "Thread")?;
         let key = thread.to_string();
-        let existing: Option<(String,u32,u64,String)> = tx.query_row(
-            "SELECT run_uid,max_turns,stream_buffer_bytes,model FROM flow_chat_limits WHERE thread_uid=?1",
-            [&key], |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?))).optional()?;
+        let existing: Option<(String,u32,u64,String,String)> = tx.query_row(
+            "SELECT run_uid,max_turns,stream_buffer_bytes,model,coalesce(ceiling,'deny')
+             FROM flow_chat_limits LEFT JOIN flow_chat_grants USING(thread_uid) WHERE thread_uid=?1",
+            [&key], |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?))).optional()?;
         if let Some(pin) = existing {
             return if pin
                 == (
@@ -1277,6 +1295,7 @@ impl Store {
                     max_turns,
                     stream_buffer_bytes,
                     model.to_owned(),
+                    ceiling.as_str().to_owned(),
                 ) {
                 Ok(())
             } else {
@@ -1292,6 +1311,10 @@ impl Store {
         {
             return Err(ThreadError::Conflict);
         }
+        tx.execute(
+            "INSERT INTO flow_chat_grants(thread_uid,ceiling) VALUES(?1,?2)",
+            params![key, ceiling.as_str()],
+        )?;
         tx.commit()?;
         Ok(())
     }
@@ -1875,6 +1898,20 @@ impl Store {
         let tx = self.thread_tx()?;
         let old = read_request(&tx, thread, uid)?;
         let (option, ending) = choose(&old.ask, answer)?;
+        if old.decision.is_none()
+            && let (
+                poimen_domain::thread::Ask::Permission { options, .. },
+                RequestAnswer::Option { id },
+            ) = (&old.ask, answer)
+            && let Some(choice) = options
+                .iter()
+                .find(|choice| choice.id == *id && choice.kind.allows())
+            && let Some(pin) = reviewed_ceiling(&tx, thread)?
+            && (pin == PermissionMode::Deny
+                || choice.kind == poimen_domain::thread::ChoiceKind::AllowAlways)
+        {
+            return Err(ThreadError::AboveFlowCeiling);
+        }
         // It recognises a repeated answer. What the user wrote is not kept.
         let given = digest(&serde_json::to_string(answer)?);
         if let Some(first) = &old.decision {
@@ -2728,6 +2765,18 @@ impl Store {
         tx.commit()?;
         Ok(())
     }
+}
+
+fn reviewed_ceiling(db: &Connection, thread: Uuid) -> Result<Option<PermissionMode>> {
+    Ok(db
+        .query_row(
+            "SELECT coalesce(g.ceiling,'deny') FROM flow_chat_limits f
+        LEFT JOIN flow_chat_grants g USING(thread_uid) WHERE f.thread_uid=?1",
+            [thread.to_string()],
+            |row| row.get::<_, String>(0),
+        )
+        .optional()?
+        .map(|mode| PermissionMode::parse(&mode).unwrap_or(PermissionMode::Deny)))
 }
 
 /// Record the account of the vendor that a message chose, or that it has none.

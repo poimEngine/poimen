@@ -13,6 +13,14 @@ use std::{
     path::{Path, PathBuf},
 };
 
+pub(crate) fn native_backend(provider: &str) -> Option<&'static str> {
+    match provider {
+        "codex" => Some("codex-acp"),
+        "claude" => Some("claude-api-acp"),
+        _ => None,
+    }
+}
+
 /// User-owned grants, scoped to both the workspace and its canonical project directory.
 #[derive(Deserialize, Default)]
 #[serde(deny_unknown_fields)]
@@ -170,22 +178,27 @@ impl BindingContext<'_> {
                 format!("Enable provider {provider}"),
             ))?;
         let native = flow.version == poimen_domain::flow::VERSION_V3;
-        let backend = match provider {
-            "codex" => Some("codex-acp"),
-            "claude" => Some("claude-api-acp"),
-            _ => None,
-        };
+        let backend = native_backend(provider);
         let native_vendor = backend
             .and_then(|b| self.config.vendors.get(b))
             .filter(|v| !v.disabled);
-        let adapter_ceiling = if native {
+        let execution_vendor = if native {
             native_vendor
-                .and_then(|v| v.acp_modes.keys().max().copied())
+                .filter(|v| v.adapter() == poimen_providers::Adapter::Acp)
                 .ok_or((
                     "vendor",
                     "unsupported_binding_adapter",
-                    "Configure a native chat adapter with explicit permission modes".into(),
+                    "Configure the native ACP adapter".into(),
                 ))?
+        } else {
+            vendor
+        };
+        let adapter_ceiling = if native {
+            execution_vendor.acp_modes.keys().max().copied().ok_or((
+                "vendor",
+                "unsupported_binding_adapter",
+                "Configure explicit native permission modes".into(),
+            ))?
         } else {
             match (provider, vendor.command.as_str()) {
                 ("claude", "claude") => PermissionCeiling::Deny,
@@ -210,7 +223,7 @@ impl BindingContext<'_> {
                 "Restore the standard terminal arguments and --model selector".into(),
             ));
         }
-        if vendor
+        if execution_vendor
             .adapter()
             .require(&role.required_capabilities)
             .is_err()
@@ -319,7 +332,7 @@ impl BindingContext<'_> {
         if !native && ceiling == PermissionCeiling::Ask {
             ceiling = PermissionCeiling::Deny;
         }
-        if native && !native_vendor.is_some_and(|v| v.acp_modes.contains_key(&ceiling)) {
+        if native && execution_vendor.mode(Some(ceiling), ceiling).is_err() {
             return Err((
                 "max_permission_ceiling",
                 "unsupported_native_mode",

@@ -3909,7 +3909,7 @@
           ]
         },
         "limited_by": {
-          "description": "Who sets the ceiling: `machine`, `role`, or `none` if it is `full`.",
+          "description": "Who sets the ceiling: `flow`, `machine`, `role`, or `none` for an unrestricted standalone chat.",
           "type": "string"
         },
         "mode": {

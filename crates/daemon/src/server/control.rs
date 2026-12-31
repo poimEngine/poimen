@@ -31,7 +31,7 @@ pub(super) use native::account_models;
 mod pulls;
 mod threads;
 use crate::git::Asked;
-pub(super) use threads::{level, limits, threads_quota, user_config};
+pub(super) use threads::{level, thread_limits, threads_quota, user_config};
 
 type Key = (String, String, Uuid);
 #[derive(Default)]

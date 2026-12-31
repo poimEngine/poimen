@@ -652,6 +652,7 @@ pub fn compile_relationship_plan(flow: &Flow, config: &Config) -> Result<Relatio
 }
 
 fn validate_role_bindings(flow: &Flow, config: &Config, diags: &mut Vec<Diagnostic>) {
+    let native = flow.version == poimen_domain::flow::VERSION_V3 && flow.requires_bindings();
     if flow.version == VERSION_V3 {
         let agents: BTreeMap<_, _> = flow.nodes.iter().map(|n| (n.id.as_str(), n)).collect();
         for (i, relation) in flow.relations.iter().enumerate() {
@@ -740,12 +741,20 @@ fn validate_role_bindings(flow: &Flow, config: &Config, diags: &mut Vec<Diagnost
                     ));
                 }
                 Some(vspec) => {
-                    let adapter = vspec.adapter();
+                    let execution_vendor = if native {
+                        crate::bindings::native_backend(req_vendor)
+                            .and_then(|name| config.vendors.get(name))
+                    } else {
+                        Some(vspec)
+                    };
                     let missing: Vec<_> = role
                         .required_capabilities
                         .iter()
                         .copied()
-                        .filter(|cap| !adapter.capabilities().contains(cap))
+                        .filter(|cap| {
+                            !execution_vendor
+                                .is_some_and(|v| v.adapter().capabilities().contains(cap))
+                        })
                         .collect();
                     if !missing.is_empty() {
                         diags.push(Diagnostic::error(
@@ -757,7 +766,8 @@ fn validate_role_bindings(flow: &Flow, config: &Config, diags: &mut Vec<Diagnost
                             ),
                         ));
                     }
-                    if vspec.acp_mode.is_some()
+                    if !native
+                        && vspec.acp_mode.is_some()
                         && let Err(reason) = vspec.mode(None, role.ceiling())
                     {
                         diags.push(Diagnostic::error(
