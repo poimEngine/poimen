@@ -1090,6 +1090,10 @@ fn run_config(args: &[String]) -> Result<(), String> {
             );
             println!("terminal.scrollback_lines: {}", c.terminal.scrollback_lines);
             println!("terminal.max_paste_bytes: {}", c.terminal.max_paste_bytes);
+            for key in poimen_config::FlowLimits::KEYS {
+                let (value, _) = explain_key(&resolved, key)?;
+                println!("{key}: {value}");
+            }
             println!("tui.sidebar_open: {}", c.tui.sidebar_open);
             println!(
                 "tui.sidebar_width: {}",
