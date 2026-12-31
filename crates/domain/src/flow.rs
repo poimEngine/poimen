@@ -291,7 +291,7 @@ fn format_id(s: &str) -> bool {
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'_' | b'.' | b'/' | b'+'))
 }
 
-fn model_id(s: &str) -> bool {
+pub fn model_id(s: &str) -> bool {
     (1..=128).contains(&s.len())
         && !s.starts_with('-')
         && s.bytes()

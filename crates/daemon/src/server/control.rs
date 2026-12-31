@@ -26,6 +26,7 @@ use uuid::Uuid;
 
 mod files;
 mod library;
+mod native;
 mod pulls;
 mod threads;
 use crate::git::Asked;
@@ -926,6 +927,8 @@ impl Session<'_> {
                 shared.control.signal();
                 Ok(Reply::Resource { resource })
             }
+            Operation::NativeAccounts { account } => self.native_accounts(account.as_deref()),
+            Operation::NativeModels { account } => self.native_models(&account, deadline),
             Operation::AccountQuota {
                 provider,
                 account,

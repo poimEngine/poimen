@@ -397,10 +397,14 @@ pub(crate) fn spawn_holder(
     cwd: Option<&str>,
     extra_env: &BTreeMap<String, String>,
     frames: bool,
+    frame_budget: Option<u64>,
 ) -> io::Result<HolderMeta> {
     let mut full_args: Vec<String> = holder_args.to_vec();
     if frames {
         full_args.push("--frames".to_string());
+        if let Some(bytes) = frame_budget {
+            full_args.extend(["--frame-buffer-bytes".into(), bytes.to_string()]);
+        }
     }
     full_args.push("--session".to_string());
     full_args.push(session.to_string());

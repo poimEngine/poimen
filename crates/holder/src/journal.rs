@@ -32,6 +32,7 @@ struct Entry {
 pub(crate) struct Journal {
     file: File,
     limits: Limits,
+    backlog_limit: Option<u64>,
     entries: VecDeque<Entry>,
     first_seq: u64,
     /// Where the unfinished line starts and ends.
@@ -45,7 +46,7 @@ pub(crate) struct Journal {
 impl Journal {
     /// The name is removed at once. The file lives and dies with this process,
     /// and no other program can open it by path.
-    pub(crate) fn create(dir: &Path) -> io::Result<Self> {
+    pub(crate) fn create(dir: &Path, backlog: Option<u64>) -> io::Result<Self> {
         let nanos = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map_or(0, |d| d.as_nanos());
@@ -57,13 +58,29 @@ impl Journal {
             .mode(0o600)
             .open(&path)?;
         fs::remove_file(&path)?;
-        Ok(Self::new(file, LIMITS))
+        let mut limits = LIMITS;
+        if let Some(bytes) = backlog {
+            if !(1024..=16 * 1024 * 1024).contains(&bytes) {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "invalid frame backlog",
+                ));
+            }
+            limits.bytes = bytes + limits.frame;
+            limits.frames = limits
+                .frames
+                .min(bytes as usize / std::mem::size_of::<Entry>());
+        }
+        let mut journal = Self::new(file, limits);
+        journal.backlog_limit = backlog;
+        Ok(journal)
     }
 
     fn new(file: File, limits: Limits) -> Self {
         Self {
             file,
             limits,
+            backlog_limit: None,
             entries: VecDeque::new(),
             first_seq: 1,
             line: 0,
@@ -97,7 +114,14 @@ impl Journal {
             let rest = &data[taken..];
             let newline = rest.iter().position(|b| *b == b'\n');
             let part = &rest[..newline.unwrap_or(rest.len())];
-            if self.entries.len() >= self.limits.frames {
+            // Finish one legal frame even when it alone is larger than the queued-byte budget.
+            // The separate input channel can still deliver a cancellation or a decision.
+            let backlog_full = self.end == self.line
+                && self.oversized.is_none()
+                && self
+                    .backlog_limit
+                    .is_some_and(|cap| self.pending_bytes() >= cap);
+            if backlog_full || self.entries.len() >= self.limits.frames {
                 self.stall = Some(FrameStall::Full);
                 return taken;
             }
@@ -222,7 +246,7 @@ mod tests {
     fn journal(bytes: u64, frame: u64, frames: usize) -> Journal {
         // Tests share a process, and the clock of macOS can give two of them the same name.
         let mut j = (0..100)
-            .find_map(|_| Journal::create(&std::env::temp_dir()).ok())
+            .find_map(|_| Journal::create(&std::env::temp_dir(), None).ok())
             .unwrap();
         j.limits = Limits {
             bytes,
@@ -233,6 +257,24 @@ mod tests {
     }
     fn all(j: &Journal, seq: u64) -> (FrameKind, u64, Vec<u8>) {
         j.read(seq, 0, 1 << 20).unwrap().unwrap()
+    }
+
+    #[test]
+    fn a_flow_with_a_slow_reader_keeps_the_large_frame_and_subsequent_control_frame() {
+        let mut journal = Journal::create(&std::env::temp_dir(), Some(1024)).unwrap();
+        let mut data = vec![b'a'; 4096];
+        data.push(b'\n');
+        let control = b"{\"method\":\"session/request_permission\"}\n";
+        data.extend_from_slice(control);
+        let taken = journal.append(&data);
+        assert_eq!(taken, 4097);
+        assert_eq!(journal.stall, Some(FrameStall::Full));
+        let (kind, size, contents) = all(&journal, 1);
+        assert_eq!((kind, size), (FrameKind::Complete, 4096));
+        assert_eq!(contents, data[..4096]);
+        assert!(journal.confirm(1));
+        assert_eq!(journal.append(&data[taken..]), control.len());
+        assert_eq!(all(&journal, 2).2, control[..control.len() - 1]);
     }
 
     #[test]

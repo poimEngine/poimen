@@ -900,6 +900,18 @@ fn start_reserved(
     // On pipes, without a terminal.
     frames: bool,
 ) -> ResponseBody {
+    let frame_budget = if frames {
+        let budget = lock(&shared.store).flow_chat_buffer(launch.id);
+        match budget {
+            Ok(bytes) => bytes,
+            Err(_) => {
+                launch.abandon(shared, "flow chat budget unavailable");
+                return err(ErrorCode::Internal, "flow chat budget unavailable");
+            }
+        }
+    } else {
+        None
+    };
     let capacity::Launch { uid, id, dir, ctx } = launch;
     if let Some(scope) = scope {
         let registration = lock(&shared.store).bind_agent(id, ctx.pane, uid, scope);
@@ -941,6 +953,7 @@ fn start_reserved(
         cwd,
         extra_env,
         frames,
+        frame_budget,
     );
     let mut reg = lock(&shared.registry);
     let Some(entry) = reg.sessions.get_mut(&id) else {
