@@ -39,3 +39,22 @@ CREATE TABLE IF NOT EXISTS flow_peer_cursors (
 CREATE INDEX IF NOT EXISTS flow_scoped_sources ON flow_revisions(scope,digest);
 CREATE INDEX IF NOT EXISTS flow_revision_sources ON flow_revisions(digest);
 CREATE TABLE IF NOT EXISTS flow_discovery (scope TEXT PRIMARY KEY);
+CREATE TABLE IF NOT EXISTS flow_limit_overrides (
+    scope TEXT PRIMARY KEY, history_days INTEGER NOT NULL, max_bytes INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS flow_source_owners (
+    owner TEXT NOT NULL, digest TEXT NOT NULL REFERENCES flow_sources(digest),
+    PRIMARY KEY(owner,digest)
+);
+CREATE INDEX IF NOT EXISTS flow_source_owners_by_digest ON flow_source_owners(digest);
+CREATE TABLE IF NOT EXISTS flow_output_blobs (
+    scope TEXT NOT NULL, digest TEXT NOT NULL, length INTEGER NOT NULL, last_used INTEGER NOT NULL,
+    PRIMARY KEY(scope,digest)
+);
+CREATE INDEX IF NOT EXISTS flow_output_retention ON flow_output_blobs(scope,last_used);
+CREATE TABLE IF NOT EXISTS flow_output_refs (
+    attempt TEXT PRIMARY KEY, scope TEXT NOT NULL, digest TEXT NOT NULL, run TEXT NOT NULL,
+    FOREIGN KEY(scope,digest) REFERENCES flow_output_blobs(scope,digest)
+);
+CREATE INDEX IF NOT EXISTS flow_output_owners ON flow_output_refs(scope,digest);
+CREATE INDEX IF NOT EXISTS flow_output_runs ON flow_output_refs(run);

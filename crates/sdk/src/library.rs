@@ -127,3 +127,94 @@ impl ControlClient {
         }
     }
 }
+
+pub(crate) fn matches(command: &Command, result: &Answer) -> bool {
+    match (command, result) {
+        (
+            Command::List {
+                limit,
+                cursor,
+                deleted,
+                ..
+            },
+            Answer::Page {
+                entries,
+                next,
+                snapshot,
+            },
+        ) => {
+            entries.len() <= usize::from(*limit)
+                && cursor.as_ref().is_none_or(|c| {
+                    c.snapshot == *snapshot && entries.first().is_none_or(|e| e.id > c.after)
+                })
+                && entries.windows(2).all(|pair| pair[0].id < pair[1].id)
+                && entries
+                    .iter()
+                    .all(|e| e.sequence <= *snapshot && (*deleted || !e.deleted))
+                && next.as_ref().is_none_or(|c| {
+                    c.snapshot == *snapshot && entries.last().is_some_and(|e| e.id == c.after)
+                })
+        }
+        (
+            Command::Open {
+                id,
+                revision,
+                offset,
+            },
+            Answer::Content {
+                entry,
+                offset: returned,
+                text,
+                ..
+            },
+        ) => {
+            entry.id == *id
+                && revision.is_none_or(|r| r == entry.revision)
+                && returned == offset
+                && text.len() <= CHUNK_BYTES
+        }
+        (Command::Begin { .. }, Answer::Upload { offset: 0, .. }) => true,
+        (
+            Command::Append {
+                upload,
+                offset,
+                text,
+            },
+            Answer::Upload {
+                upload: actual,
+                offset: end,
+            },
+        ) => upload == actual && (*offset as usize).checked_add(text.len()) == Some(*end as usize),
+        (Command::Save { .. }, Answer::Saved { entry }) => !entry.deleted,
+        (Command::Rename { id, base, name }, Answer::Saved { entry }) => {
+            entry.id == *id && entry.parent == Some(*base) && entry.name == *name
+        }
+        (Command::Duplicate { id, name, .. }, Answer::Saved { entry }) => {
+            entry.id != *id && entry.name == *name
+        }
+        (Command::Delete { id, base }, Answer::Saved { entry }) => {
+            entry.id == *id && entry.parent == Some(*base) && entry.deleted
+        }
+        (Command::Restore { id, base, .. }, Answer::Saved { entry }) => {
+            entry.id == *id && entry.parent == Some(*base) && !entry.deleted
+        }
+        (
+            Command::Changes { after, limit },
+            Answer::Changes {
+                entries, cursor, ..
+            },
+        ) => {
+            entries.len() <= usize::from(*limit)
+                && entries.first().is_none_or(|e| e.sequence > *after)
+                && entries.windows(2).all(|p| p[0].sequence < p[1].sequence)
+                && *cursor == entries.last().map_or(*after, |e| e.sequence)
+        }
+        (Command::Start { request_id, .. }, Answer::Started { uid, .. }) => request_id == uid,
+        (Command::Refresh, Answer::Refreshed { .. })
+        | (
+            Command::SetLimits { .. } | Command::Storage | Command::Collect,
+            Answer::Storage { .. },
+        ) => true,
+        _ => false,
+    }
+}

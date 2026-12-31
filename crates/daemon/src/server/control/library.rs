@@ -15,7 +15,7 @@ pub(super) struct Pending {
     text: String,
 }
 
-fn location(scope: Scope) -> Outcome<(String, PathBuf)> {
+fn location(scope: &Scope) -> Outcome<(String, PathBuf)> {
     match scope {
         Scope::User => {
             let root = poimen_config::config_root(
@@ -26,7 +26,7 @@ fn location(scope: Scope) -> Outcome<(String, PathBuf)> {
             Ok(("user".into(), root.join("poimen/patterns")))
         }
         Scope::Project { root } => {
-            let dir = Path::new(&root);
+            let dir = Path::new(root);
             if !dir.is_absolute()
                 || !dir.is_dir()
                 || dir.canonicalize().as_deref().ok() != Some(dir)
@@ -49,7 +49,40 @@ impl Session<'_> {
             return Err("forbidden");
         }
         self.operator(workspace)?;
-        let (scope, dir) = location(scope)?;
+        let (name, dir) = location(&scope)?;
+        let needs_limits = matches!(
+            &cmd,
+            Command::List { cursor: None, .. }
+                | Command::Refresh
+                | Command::Save { .. }
+                | Command::Storage
+                | Command::Collect
+                | Command::SetLimits { .. }
+                | Command::Delete { .. }
+                | Command::Restore { .. }
+                | Command::Rename { .. }
+                | Command::Duplicate { .. }
+        );
+        let ceiling = if needs_limits {
+            let project = match &scope {
+                Scope::User => None,
+                Scope::Project { root } => Some(Path::new(root).join(".poimen/config.toml")),
+            };
+            let root = poimen_config::config_root(
+                std::env::var_os("XDG_CONFIG_HOME").as_deref(),
+                std::env::var_os("HOME").as_deref(),
+            )
+            .map_err(|_| "invalid_catalog")?;
+            Some(
+                poimen_config::load(&root, project.as_deref(), self.shared.cfg.owner_uid)
+                    .map_err(|_| "invalid_catalog")?
+                    .config
+                    .flow,
+            )
+        } else {
+            None
+        };
+        let scope = name;
         let matches_scope = |p: &Pending| p.scope == scope && p.workspace == workspace;
         let result = match cmd {
             Command::Start {
@@ -200,6 +233,9 @@ impl Session<'_> {
             }
             cmd => {
                 let mut store = lock(&self.shared.store);
+                if let Some(config) = ceiling {
+                    store.library_configure(&scope, config)?;
+                }
                 match cmd {
                     Command::Storage => store.library_storage(&scope, false)?,
                     Command::Collect => store.library_storage(&scope, true)?,
@@ -207,7 +243,14 @@ impl Session<'_> {
                         history_days,
                         max_bytes,
                     } => {
+                        let config = ceiling.ok_or("invalid_catalog")?;
+                        if history_days > config.retention_days
+                            || max_bytes > config.artifact_quota_bytes
+                        {
+                            return Err("invalid_request");
+                        }
                         store.library_limits(&scope, history_days, max_bytes)?;
+                        store.library_configure(&scope, config)?;
                         store.library_storage(&scope, false)?
                     }
                     Command::Refresh => Answer::Refreshed {
@@ -242,21 +285,39 @@ impl Session<'_> {
                                     return Err("not_found");
                                 }
                                 let p = self.library_upload.take().ok_or("not_found")?;
+                                store.library_check_files(
+                                    &scope,
+                                    &dir,
+                                    p.edit.id,
+                                    Some(&p.edit.name),
+                                )?;
                                 store.library_save(&scope, &p.edit, &p.text)?
                             }
                             Command::Rename { id, base, name } => {
+                                store.library_check_files(&scope, &dir, Some(id), Some(&name))?;
                                 store.library_change(&scope, id, base, Change::Rename(name))?
                             }
-                            Command::Duplicate { id, revision, name } => store.library_change(
-                                &scope,
-                                id,
-                                revision,
-                                Change::Duplicate(name),
-                            )?,
+                            Command::Duplicate { id, revision, name } => {
+                                store.library_check_files(&scope, &dir, None, Some(&name))?;
+                                store.library_change(
+                                    &scope,
+                                    id,
+                                    revision,
+                                    Change::Duplicate(name),
+                                )?
+                            }
                             Command::Delete { id, base } => {
+                                store.library_check_files(&scope, &dir, Some(id), None)?;
                                 store.library_change(&scope, id, base, Change::Delete)?
                             }
                             Command::Restore { id, base, revision } => {
+                                let restored = store.library_revision_name(&scope, id, revision)?;
+                                store.library_check_files(
+                                    &scope,
+                                    &dir,
+                                    Some(id),
+                                    Some(&restored),
+                                )?;
                                 store.library_change(&scope, id, base, Change::Restore(revision))?
                             }
                             _ => return Err("invalid_request"),
