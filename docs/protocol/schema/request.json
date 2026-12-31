@@ -273,6 +273,12 @@
               "const": "start",
               "type": "string"
             },
+            "binding_fingerprint": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
             "cwd": {
               "type": "string"
             },
@@ -293,6 +299,12 @@
             "revision": {
               "format": "uuid",
               "type": "string"
+            },
+            "task_uid": {
+              "type": [
+                "string",
+                "null"
+              ]
             }
           },
           "required": [

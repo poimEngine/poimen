@@ -118,6 +118,10 @@ pub enum Command {
         cwd: String,
         input_revision: String,
         goal: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        task_uid: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        binding_fingerprint: Option<String>,
     },
     Refresh,
     SetLimits {
