@@ -2,6 +2,7 @@
 //! authority for membership. No holder IPC while holding the writer lock.
 mod bindings;
 pub(in crate::server) mod launch;
+mod native;
 mod relations;
 mod scheduler;
 use super::{Shared, Store, err, handle_stop, lock, probe_with_timeout, session_dir};
@@ -135,13 +136,19 @@ fn status(db: &Store, r: &EventRunRecord) -> Outcome<Value> {
         .map_err(internal)?;
     let scheduled = db.schedule(r.run_uid).map_err(internal)?.is_some();
     let tickets = db.flow_tickets(r.run_uid).map_err(internal)?;
+    let mut threads = std::collections::BTreeMap::new();
+    for ticket in &tickets {
+        if let Some(uid) = db.native_thread_for(ticket.attempt_uid).map_err(internal)? {
+            threads.insert(ticket.node_id.clone(), uid);
+        }
+    }
     let topics = db
         .list_bus_topics(Some(&r.workspace), Some(r.run_uid))
         .map_err(internal)?;
     Ok(
         json!({"ok":true,"run_uid":r.run_uid,"workspace":r.workspace,"pattern":r.pattern_name,"goal":r.goal,
         "state":r.state,"reason":r.reason,"task_uid":r.task_uid,"bindings":bindings,"agents":rows,"topics":topics,
-        "origin":db.flow_origin_ids(r.run_uid).map_err(internal)?, "routes":db.flow_route_descriptors(r.run_uid).map_err(internal)?, "schedule":if scheduled {"on_demand"} else {"eager"}, "tickets":tickets}),
+        "origin":db.flow_origin_ids(r.run_uid).map_err(internal)?, "routes":db.flow_route_descriptors(r.run_uid).map_err(internal)?, "threads":threads,"schedule":if scheduled {"on_demand"} else {"eager"}, "tickets":tickets}),
     )
 }
 
