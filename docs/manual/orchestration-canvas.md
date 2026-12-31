@@ -10,6 +10,29 @@ Use a saved flow when several agents need to collaborate on a task or repeat a r
 
 The CLI can also save, duplicate, restore and delete revisions. A stale save reports a conflict so both edits can be reviewed. [Flow library commands](../flow-library.md)
 
+```mermaid
+sequenceDiagram
+    actor User
+    participant Studio as TUI or desktop
+    participant Library as Local flow library
+    participant Runtime as Local daemon
+    participant Host as Admitting host
+    User->>Studio: Edit graph or apply a reviewed proposal
+    Studio->>Library: Save against the previous revision
+    Library-->>Studio: Immutable revision
+    User->>Studio: Select task and review run
+    Studio->>Runtime: Preview the pinned revision and bindings
+    Runtime-->>Studio: Accounts, models, permissions and routes
+    User->>Studio: Confirm this review
+    Studio->>Runtime: Start with the review fingerprint
+    Runtime->>Host: Offer a ready node
+    alt Host admits the work
+        Host-->>Runtime: Receipt and scoped outputs
+    else Capacity unavailable
+        Runtime-->>Studio: Queued ticket and reason
+    end
+```
+
 ## Choose where each agent runs
 
 A node specifies its role, model requirements, skill requirements and maximum permissions. The operator selects accounts on the current machine. Review the selected model, effective tool permissions and data crossing provider boundaries before confirming. A change to the reviewed inputs requires another confirmation. Keep an interactive shell beside the chat with `F6` to move focus, `F7` to detach the chat, `F8` to reopen it and `F9` to view accounts. Available sign-in methods depend on the adapter. [Native accounts and billing](../providers/native-accounts.md)
