@@ -115,6 +115,19 @@ impl Store {
         serde_json::from_str(&json).map_err(|_| Error::Invalid("invalid pinned dispatch"))
     }
 
+    pub(crate) fn library_dispatch_state(
+        &self,
+        peer: &str,
+        attempt: Uuid,
+    ) -> rusqlite::Result<Option<bool>> {
+        self.conn
+            .query_row(
+                "SELECT cancelled FROM library_dispatch WHERE peer=? AND attempt=?",
+                (peer, attempt.to_string()),
+                |r| r.get(0),
+            )
+            .optional()
+    }
     pub(crate) fn dispatch_cancelled(&self, attempt: Uuid) -> Result<bool> {
         Ok(self
             .conn

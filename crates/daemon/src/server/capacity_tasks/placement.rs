@@ -55,7 +55,11 @@ pub(super) fn policy_block(
     }
 }
 
-fn exclusion(report: &CapacityReport, spec: &TaskSpec) -> Option<&'static str> {
+fn exclusion(
+    report: &CapacityReport,
+    req: &poimen_protocol::capacity::Requirements,
+    memory_mib: u64,
+) -> Option<&'static str> {
     match report.age_ms {
         None => return Some("unknown_sample"),
         Some(age) if age > MAX_TELEMETRY_AGE_SECS * 1000 => return Some("stale_sample"),
@@ -70,7 +74,6 @@ fn exclusion(report: &CapacityReport, spec: &TaskSpec) -> Option<&'static str> {
     if report.provider != Some(true) {
         return Some("provider_unavailable");
     }
-    let req = &spec.requirements;
     for (required, capability, why) in [
         (req.cpu_millis.is_some(), report.cpu, "cpu_unavailable"),
         (req.disk_bytes.is_some(), report.disk, "disk_unavailable"),
@@ -82,19 +85,23 @@ fn exclusion(report: &CapacityReport, spec: &TaskSpec) -> Option<&'static str> {
     }
     match report.usable_bytes {
         None => Some("unknown_memory"),
-        Some(free) if free < (spec.memory_mib << 20) => Some("insufficient_margin"),
+        Some(free) if free < (memory_mib << 20) => Some("insufficient_margin"),
         _ => None,
     }
 }
 
-fn query(shared: &Shared, id: &str, spec: &TaskSpec) -> Result<CapacityReport, &'static str> {
+fn query(
+    shared: &Shared,
+    id: &str,
+    requirements: &poimen_protocol::capacity::Requirements,
+) -> Result<CapacityReport, &'static str> {
     let mut stream = delegation::open_peer(shared, id).map_err(|_| "offline")?;
     let _ = stream.set_read_timeout(Some(Duration::from_millis(1200)));
     write_frame(
         &mut stream,
         &DelegationRequest::Capacity {
             version: VERSION,
-            requirements: spec.requirements.clone(),
+            requirements: requirements.clone(),
         },
     )
     .map_err(|_| "offline")?;
@@ -118,7 +125,7 @@ pub(super) fn rank(decision: &mut PlacementDecision, spec: &TaskSpec) {
             .usable_bytes
             .map(|n| n.min(i64::MAX as u64) as i64 - decision.demand_bytes as i64);
         if c.exclusion.is_none() {
-            c.exclusion = exclusion(r, spec).map(Into::into);
+            c.exclusion = exclusion(r, &spec.requirements, spec.memory_mib).map(Into::into);
         }
         if c.machine == "local" && decision.pressure == Some(true) && c.exclusion.is_none() {
             c.exclusion = Some("local_pressure".into())
@@ -205,7 +212,7 @@ pub(super) fn decide(shared: &Shared, job: &mut Job) -> io::Result<()> {
             } else if started.elapsed() >= Duration::from_secs(5) {
                 c.exclusion = Some("refresh_limited".into())
             } else {
-                match query(shared, &c.machine, spec) {
+                match query(shared, &c.machine, &spec.requirements) {
                     Ok(r) => c.report = Some(r),
                     Err(reason) => c.exclusion = Some(reason.into()),
                 }
@@ -271,4 +278,28 @@ pub(super) fn decide(shared: &Shared, job: &mut Job) -> io::Result<()> {
         (TaskState::Waiting, "no eligible destination online")
     };
     finish(job, state, reason)
+}
+
+pub(in crate::server) fn scoped_peer_available(
+    shared: &Shared,
+    peer: &str,
+    provider: &str,
+    role: &str,
+) -> Result<(), &'static str> {
+    let req = poimen_protocol::capacity::Requirements {
+        provider: provider.to_owned(),
+        role: role.to_owned(),
+        cpu_millis: None,
+        disk_bytes: None,
+        gpu: false,
+    };
+    let report = query(shared, peer, &req)?;
+    match exclusion(
+        &report,
+        &req,
+        poimen_protocol::delegation::DEFAULT_REMOTE_MEMORY_MIB,
+    ) {
+        None => Ok(()),
+        Some(reason) => Err(reason),
+    }
 }

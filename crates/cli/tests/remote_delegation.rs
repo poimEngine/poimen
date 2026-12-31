@@ -501,6 +501,15 @@ done
 echo private-result
 "#).unwrap();
     fs::set_permissions(&shim, fs::Permissions::from_mode(0o700)).unwrap();
+    let local_shell = a.0.join("local-shell");
+    fs::write(&local_shell, "#!/bin/sh\nexec /bin/sh -i\n").unwrap();
+    fs::set_permissions(&local_shell, fs::Permissions::from_mode(0o700)).unwrap();
+    let cfg = a.0.join("config/poimen/config.toml");
+    writeln!(
+        fs::OpenOptions::new().append(true).open(cfg).unwrap(),
+        "\n[flow]\ndemand_driven=true\n[vendors.claude]\ncommand={local_shell:?}\nargs=[]\n"
+    )
+    .unwrap();
     let _da = start_daemon(&a.0, None);
     write_config(
         &b.0,
@@ -806,6 +815,181 @@ echo private-result
     let final_status = call(&["thread", "context", "status", t, attempt]);
     assert_eq!(final_status["context"]["state"], "revoked");
     assert!(final_status["context"]["result"].is_null());
+    let source = a.0.join("dispatch.toml");
+    fs::write(
+        &source,
+        r#"version=3
+coordinator="lead"
+[[nodes]]
+id="lead"
+role="brain"
+vendor="claude"
+[[nodes]]
+id="checks"
+role="tester"
+vendor="claude"
+inputs=[{name="task",format="text"}]
+[[relations]]
+kind="delegates"
+from="lead"
+output="result"
+to="checks"
+input="task"
+"#,
+    )
+    .unwrap();
+    call(&["account", "add", "claude", "local", "--default"]);
+    let saved = call(&[
+        "library",
+        "w1",
+        "--user",
+        "save",
+        "dispatch",
+        source.to_str().unwrap(),
+    ]);
+    let revision = saved["revision"].as_str().unwrap();
+    grant("read,write,execute,remote-account");
+    assert!(
+        run(&a.0, &["mesh", "library", "push", &machine, "user"])
+            .status
+            .success()
+    );
+    let run_id = uuid::Uuid::now_v7().to_string();
+    call(&[
+        "library",
+        "w1",
+        "--user",
+        "start",
+        saved["id"].as_str().unwrap(),
+        revision,
+        &run_id,
+        work.to_str().unwrap(),
+        "approved-input",
+        "dispatch checks",
+    ]);
+    let status = || call(&["pattern", "status", &run_id, "--workspace", "w1"]);
+    let end = Instant::now() + Duration::from_secs(20);
+    let state = loop {
+        let s = status();
+        if !s["agents"].as_array().unwrap().is_empty() {
+            break s;
+        }
+        assert!(Instant::now() < end, "lead was not admitted: {s}");
+        thread::sleep(Duration::from_millis(100));
+    };
+    let ticket = state["tickets"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|t| t["node_id"] == "checks")
+        .unwrap()["attempt_uid"]
+        .as_str()
+        .unwrap();
+    let plan = preview("claude");
+    let attach = |r: &str| {
+        run(
+            &a.0,
+            &[
+                "thread",
+                "context",
+                "approve-library",
+                t,
+                plan["scope"]["attempt"].as_str().unwrap(),
+                plan["confirm"].as_str().unwrap(),
+                "user",
+                r,
+                "checks",
+                ticket,
+            ],
+        )
+    };
+    assert!(!attach(&uuid::Uuid::now_v7().to_string()).status.success());
+    ok(attach(revision));
+    let topic = state["routes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["destination"] == "checks")
+        .unwrap()["topic"]
+        .as_str()
+        .unwrap();
+    let pane = state["agents"][0]["pane"].as_str().unwrap();
+    let out = a.0.join("published");
+    let publish = format!(
+        r#"{} --runtime-dir {} agent coord topic-publish --topic {} --message-uid {} --payload '{{"format":"text","value":"check"}}' >{} 2>&1"#,
+        BIN,
+        a.0.join("run").display(),
+        topic,
+        uuid::Uuid::now_v7(),
+        out.display()
+    );
+    assert!(
+        run(&b.0, &["mesh", "quota", &origin, "1", "1"])
+            .status
+            .success()
+    );
+    assert!(run(&a.0, &["pane", "run", pane, &publish]).status.success());
+    wait_for_file(&out, "coordinator publication");
+    let end = Instant::now() + Duration::from_secs(16);
+    loop {
+        let s = status();
+        let reason = s["tickets"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|t| t["node_id"] == "checks")
+            .unwrap()["reason"]
+            .as_str();
+        if reason.is_some() {
+            break;
+        }
+        assert!(
+            Instant::now() < end,
+            "missing queue cause: {s}, {:?}",
+            fs::read_to_string(&out)
+        );
+        thread::sleep(Duration::from_millis(100));
+    }
+    assert!(
+        !b.0.join("run/context")
+            .join(plan["scope"]["attempt"].as_str().unwrap())
+            .exists()
+    );
+    assert!(
+        run(&b.0, &["mesh", "quota", &origin, "1024", "3"])
+            .status
+            .success()
+    );
+    let end = Instant::now() + Duration::from_secs(25);
+    loop {
+        let s = status();
+        if s["remote"][ticket]["phase"] == "running" {
+            break;
+        }
+        assert!(Instant::now() < end, "remote node not launched: {s}");
+        thread::sleep(Duration::from_millis(100));
+    }
+    assert!(
+        status()["agents"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|n| n["node_id"] != "checks")
+    );
+    call(&["pattern", "stop", &run_id, "--workspace", "w1"]);
+    let end = Instant::now() + Duration::from_secs(20);
+    loop {
+        let s = status();
+        if s["remote"][ticket]["phase"] == "cancelled" {
+            break;
+        }
+        assert!(
+            Instant::now() < end,
+            "remote cancellation not acknowledged: {s}"
+        );
+        thread::sleep(Duration::from_millis(100));
+    }
+    assert!(!attach(revision).status.success());
     call(&["thread", "close", t]);
 }
 

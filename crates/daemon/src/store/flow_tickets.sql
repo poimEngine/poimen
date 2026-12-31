@@ -107,3 +107,17 @@ BEGIN
         WHERE f.topic=NEW.topic
     ) AND closed=0;
 END;
+
+CREATE TABLE IF NOT EXISTS flow_remote_attempts (
+    ticket TEXT PRIMARY KEY REFERENCES flow_tickets(attempt_uid),
+    context_attempt TEXT NOT NULL UNIQUE, assignment TEXT NOT NULL UNIQUE,
+    node TEXT NOT NULL, confirmation TEXT NOT NULL, ceiling TEXT NOT NULL,
+    phase TEXT NOT NULL DEFAULT 'waiting' CHECK(phase IN ('waiting','dispatching','running','cancelling','cancelled','finished','uncertain')),
+    due INTEGER NOT NULL DEFAULT 0
+) STRICT;
+CREATE INDEX IF NOT EXISTS idx_flow_remote_due ON flow_remote_attempts(phase,due);
+
+CREATE TABLE IF NOT EXISTS flow_remote_results (
+    context_attempt TEXT PRIMARY KEY REFERENCES flow_remote_attempts(context_attempt),
+    result_uid TEXT NOT NULL UNIQUE, body TEXT NOT NULL
+) STRICT;

@@ -3,7 +3,8 @@
 mod bindings;
 pub(in crate::server) mod launch;
 mod native;
-mod relations;
+pub(in crate::server) mod relations;
+mod remote;
 mod scheduler;
 use super::{Shared, Store, err, handle_stop, lock, probe_with_timeout, session_dir};
 use crate::store::event_runs::{EventAgentRecord, EventRunRecord, EventRunState as State};
@@ -12,6 +13,7 @@ use poimen_protocol::{
     ErrorCode, ResponseBody,
     coordination::{Coordination, EventRunAction as Action},
 };
+pub(super) use remote::start as start_remote_scheduler;
 pub(super) use scheduler::start_scheduler;
 use serde_json::{Value, json};
 use std::{io, os::unix::net::UnixStream, time::Duration};
@@ -164,7 +166,11 @@ fn status(db: &Store, r: &EventRunRecord) -> Outcome<Value> {
     let scheduled = db.schedule(r.run_uid).map_err(internal)?.is_some();
     let tickets = db.flow_tickets(r.run_uid).map_err(internal)?;
     let mut threads = std::collections::BTreeMap::new();
+    let mut remote = std::collections::BTreeMap::new();
     for ticket in &tickets {
+        if let Some(d) = db.flow_remote(ticket.attempt_uid).map_err(internal)? {
+            remote.insert(ticket.attempt_uid,json!({"node":d.node.node,"machine":d.context.machine,"assignment":d.context.assignment,"attempt":d.context.attempt,"phase":d.phase}));
+        }
         if let Some(uid) = db.native_thread_for(ticket.attempt_uid).map_err(internal)? {
             threads.insert(ticket.node_id.clone(), uid);
         }
@@ -174,7 +180,7 @@ fn status(db: &Store, r: &EventRunRecord) -> Outcome<Value> {
         .map_err(internal)?;
     Ok(
         json!({"ok":true,"run_uid":r.run_uid,"workspace":r.workspace,"pattern":r.pattern_name,"goal":r.goal,
-        "state":r.state,"reason":r.reason,"task_uid":r.task_uid,"bindings":bindings,"agents":rows,"topics":topics,
+        "state":r.state,"reason":r.reason,"task_uid":r.task_uid,"bindings":bindings,"remote":remote,"agents":rows,"topics":topics,
         "origin":db.flow_origin_ids(r.run_uid).map_err(internal)?, "routes":db.flow_route_descriptors(r.run_uid).map_err(internal)?, "threads":threads,"schedule":if scheduled {"on_demand"} else {"eager"}, "tickets":tickets}),
     )
 }

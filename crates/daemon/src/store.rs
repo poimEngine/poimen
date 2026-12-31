@@ -46,6 +46,7 @@ pub(crate) mod clients;
 pub(crate) mod event_runs;
 pub(crate) mod flow_native;
 pub(crate) mod flow_origins;
+pub(crate) mod flow_remote;
 mod flow_routes;
 pub(crate) mod flow_tickets;
 mod journal;

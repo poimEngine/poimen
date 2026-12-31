@@ -918,6 +918,18 @@ fn launch_remote(
         {
             db.authorized_context(target, scope)
                 .map_err(|_| ErrorCode::PermissionDenied)?;
+            if let Some(owner) = db
+                .flow_owner_for_context(scope.attempt)
+                .map_err(|_| ErrorCode::Internal)?
+            {
+                let ticket = owner.parse().map_err(|_| ErrorCode::Internal)?;
+                if !db
+                    .flow_remote_launch_live(ticket)
+                    .map_err(|_| ErrorCode::Internal)?
+                {
+                    return Err(ErrorCode::PermissionDenied.into());
+                }
+            }
         }
         db.commit_assignment_start(
             target,
@@ -1322,6 +1334,7 @@ pub(super) fn context_launch(
     confirm: &str,
     ceiling: &str,
     node: Option<poimen_protocol::library_mesh::NodeRef>,
+    ticket: Option<Uuid>,
 ) -> std::result::Result<(), (&'static str, String)> {
     use crate::store::assignments::{AssignmentOffer, ClaimAssignment, DEFAULT_CLAIM_TTL_MS};
     use poimen_protocol::delegation::{DEFAULT_REMOTE_MEMORY_MIB, DelegationRequest};
@@ -1348,6 +1361,20 @@ pub(super) fn context_launch(
     let name = format!("context-{}", s.attempt);
     let claimed = {
         let mut store = lock(&shared.store);
+        let owner = store
+            .flow_owner_for_context(s.attempt)
+            .map_err(|_| failure("internal"))?;
+        if owner != ticket.map(|t| t.to_string()) {
+            return Err(failure("forbidden"));
+        }
+        if let Some(t) = ticket {
+            let eligible: bool = store
+                .flow_remote_launch_live(t)
+                .map_err(|_| failure("internal"))?;
+            if !eligible {
+                return Err(failure("cancelled"));
+            }
+        }
         if node.is_some()
             && let Some(claim) = store
                 .assignment_claim_record(s.assignment)

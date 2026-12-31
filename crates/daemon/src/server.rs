@@ -297,6 +297,7 @@ fn serve_inner(
     // The network helper, stopped when this function returns however it returns.
     let _net = net.and_then(|mut settings| start_net(&shared, &mut settings));
     delegation::context::start(Arc::downgrade(&shared))?;
+    event_runs::start_remote_scheduler(Arc::downgrade(&shared))?;
     let _clients = clients::start(&shared);
     capacity_tasks::start(Arc::downgrade(&shared), capacity_events)?;
     let mut next_reap = std::time::Instant::now();

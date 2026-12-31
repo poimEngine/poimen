@@ -48,6 +48,8 @@ pub enum Command {
         attempt: Uuid,
         confirm: String,
         node: crate::library_mesh::NodeRef,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        ticket: Option<Uuid>,
     },
     Approve {
         attempt: Uuid,

@@ -950,6 +950,32 @@ impl Session<'_> {
                 _ => None,
             };
             match command {
+                Command::ApproveLibrary {
+                    ticket: Some(ticket),
+                    confirm,
+                    node,
+                    ..
+                } => {
+                    let policy = limits(
+                        self.shared.cfg.owner_uid,
+                        record.role.as_deref(),
+                        &record.cwd,
+                    )?;
+                    let ceiling = record
+                        .mode
+                        .map(level)
+                        .unwrap_or(policy.ceiling)
+                        .min(policy.ceiling);
+                    check(deadline)?;
+                    self.threads()?.bind_flow_remote(
+                        ticket,
+                        s,
+                        &confirm,
+                        &node,
+                        ceiling.as_str(),
+                    )?;
+                    let _ = self.shared.flow_wake.try_send(());
+                }
                 Command::ApproveLibrary { confirm, .. } | Command::Approve { confirm, .. } => {
                     let limits = limits(
                         self.shared.cfg.owner_uid,
@@ -968,6 +994,7 @@ impl Session<'_> {
                         &confirm,
                         ceiling.as_str(),
                         library_node,
+                        None,
                     ) {
                         return Ok(Reply::Error {
                             code: code.into(),

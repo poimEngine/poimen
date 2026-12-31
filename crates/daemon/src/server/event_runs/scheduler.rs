@@ -155,6 +155,12 @@ fn spawn(shared: &std::sync::Arc<Shared>, t: &FlowTicket) -> Outcome<()> {
                 .ok_or_else(denied)?,
         )
     };
+    let remote = lock(&shared.store)
+        .flow_remote(t.attempt_uid)
+        .map_err(internal)?;
+    if let Some(remote) = remote {
+        return super::remote::launch(shared, t, remote);
+    }
     let dir = Path::new(&run.cwd);
     let root = poimen_config::config_root(
         std::env::var_os("XDG_CONFIG_HOME").as_deref(),

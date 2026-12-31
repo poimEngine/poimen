@@ -22,14 +22,14 @@ pub(crate) struct Turn {
     pub offered: bool,
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, serde::Serialize)]
 #[serde(deny_unknown_fields)]
-struct ResultBody {
+pub(crate) struct ResultBody {
     deliveries: Vec<Emission>,
-    complete: Option<String>,
+    pub(super) complete: Option<String>,
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, serde::Serialize)]
 #[serde(deny_unknown_fields)]
 struct Emission {
     topic: String,
@@ -181,6 +181,28 @@ impl Store {
         }
         let result: ResultBody = serde_json::from_str(&text)
             .map_err(|_| io::Error::other("provider response must be a flow result object"))?;
+        self.event_transaction(||{
+            if !self.get_event_run(w.run)?.is_some_and(|r|r.state==super::event_runs::EventRunState::Running){return Ok(());}
+            self.apply_flow_result(w.attempt,Some(id),w.run,&w.agent,&w.node,&w.workspace,result,now)?;
+            self.conn.execute("UPDATE flow_native_turns SET phase='applied',prompt='' WHERE request_uid=? AND phase='sent'",[id.to_string()]).map_err(db_err)?;
+            Ok(())
+        })
+    }
+}
+
+impl Store {
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn apply_flow_result(
+        &self,
+        attempt: Uuid,
+        native_turn: Option<Uuid>,
+        run_uid: Uuid,
+        agent: &str,
+        node: &str,
+        workspace: &str,
+        result: ResultBody,
+        now: i64,
+    ) -> io::Result<()> {
         if result.deliveries.len() > 64
             || result
                 .complete
@@ -189,32 +211,63 @@ impl Store {
         {
             return Err(io::Error::other("flow response exceeds delivery bounds"));
         }
-        self.event_transaction(||{
-            let run=self.get_event_run(w.run)?.ok_or_else(||io::Error::other("run missing"))?;
-            if run.state!=super::event_runs::EventRunState::Running {return Ok(());}
-            for d in result.deliveries {
-                let payload=serde_json::to_string(&json!({"format":d.format,"value":d.value}))?;
-                let allowed:bool=self.conn.query_row("SELECT EXISTS(SELECT 1 FROM flow_routes f JOIN bus_topics b ON b.topic=f.topic WHERE f.run_uid=? AND b.logical_name=? AND b.owner=?)",
-                    params![w.run.to_string(),d.topic,w.agent],|r|r.get(0)).map_err(db_err)?;
-                if !allowed {return Err(io::Error::other("output outside the approved node ports"));}
-                let message = Uuid::now_v7();
-                self.publish_scoped_message(&d.topic,&w.workspace,Some(w.run),&w.agent,message,d.reply_to.map(|u|u.to_string()).as_deref(),&payload,now).map_err(io::Error::other)?;
-                self.conn.execute("INSERT INTO flow_native_output_refs(message_uid,attempt_uid,turn_uid,sha256) VALUES(?,?,?,?)",
-                    params![message.to_string(),w.attempt.to_string(),id.to_string(),crate::controllers::patterns::result_hash(&payload)]).map_err(db_err)?;
-            }
-            if let Some(summary)=result.complete {
-                let flow=poimen_domain::flow::Flow::from_json(run.flow_json.as_bytes()).map_err(io::Error::other)?;
-                if w.node==flow.coordinator && !self.flow_children_complete(w.run,&w.node)? {return Err(io::Error::other("coordinator completed before its children"));}
-                if !self.acknowledge_flow_node(w.attempt,&summary,now)? {return Err(io::Error::other("node completed before its outputs"));}
-                if w.node==flow.coordinator {self.set_event_run_state(w.run,super::event_runs::EventRunState::Done,Some(&summary),now)?;}
-            }
-            self.conn.execute("UPDATE flow_native_turns SET phase='applied',prompt='' WHERE request_uid=? AND phase='sent'",[id.to_string()]).map_err(db_err)?;
-            Ok(())
-        })
-    }
-}
 
-impl Store {
+        let run = self
+            .get_event_run(run_uid)?
+            .ok_or_else(|| io::Error::other("run missing"))?;
+        if run.state != super::event_runs::EventRunState::Running {
+            return Ok(());
+        }
+        for d in result.deliveries {
+            let payload = serde_json::to_string(&json!({"format":d.format,"value":d.value}))?;
+            let allowed:bool=self.conn.query_row("SELECT EXISTS(SELECT 1 FROM flow_routes f JOIN bus_topics b ON b.topic=f.topic WHERE f.run_uid=? AND b.logical_name=? AND b.owner=?)",
+                    params![run_uid.to_string(),d.topic,agent],|r|r.get(0)).map_err(db_err)?;
+            if !allowed {
+                return Err(io::Error::other("output outside the approved node ports"));
+            }
+            let message = Uuid::now_v7();
+            self.publish_scoped_message(
+                &d.topic,
+                workspace,
+                Some(run_uid),
+                agent,
+                message,
+                d.reply_to.map(|u| u.to_string()).as_deref(),
+                &payload,
+                now,
+            )
+            .map_err(io::Error::other)?;
+            if let Some(turn) = native_turn {
+                self.conn.execute(
+                    "INSERT INTO flow_native_output_refs(message_uid,attempt_uid,turn_uid,sha256) VALUES(?,?,?,?)",
+                    params![message.to_string(), attempt.to_string(), turn.to_string(),
+                            crate::controllers::patterns::result_hash(&payload)],
+                ).map_err(db_err)?;
+            }
+        }
+        if let Some(summary) = result.complete {
+            let flow = poimen_domain::flow::Flow::from_json(run.flow_json.as_bytes())
+                .map_err(io::Error::other)?;
+            if node == flow.coordinator && !self.flow_children_complete(run_uid, node)? {
+                return Err(io::Error::other(
+                    "coordinator completed before its children",
+                ));
+            }
+            if !self.acknowledge_flow_node(attempt, &summary, now)? {
+                return Err(io::Error::other("node completed before its outputs"));
+            }
+            if node == flow.coordinator {
+                self.set_event_run_state(
+                    run_uid,
+                    super::event_runs::EventRunState::Done,
+                    Some(&summary),
+                    now,
+                )?;
+            }
+        }
+        Ok(())
+    }
+
     pub(crate) fn native_path(&self, attempt: Uuid) -> io::Result<Option<Option<String>>> {
         self.conn
             .query_row(

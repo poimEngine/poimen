@@ -887,6 +887,20 @@ impl Store {
             return Err(ResourceError::Rejected(Rejection::Conflict));
         }
 
+        if req.payload.len() <= 40 * 1024
+            && let Ok(wire) = serde_json::from_slice::<serde_json::Value>(&req.payload)
+            && wire["flow_result_version"] == 1
+            && wire["attempt"] == req.attempt_uid.to_string()
+            && let Ok(body) =
+                serde_json::from_value::<super::flow_native::ResultBody>(wire["body"].clone())
+        {
+            tx.execute("INSERT INTO flow_remote_results(context_attempt,result_uid,body)
+                SELECT d.context_attempt,?,? FROM flow_remote_attempts d JOIN context_grants g ON g.attempt=d.context_attempt
+                WHERE d.context_attempt=? AND d.assignment=? AND json_extract(g.scope,'$.machine')=? AND g.state='approved'
+                AND d.phase IN ('dispatching','running','uncertain') ON CONFLICT DO NOTHING",
+                params![req.result_uid.to_string(),serde_json::to_string(&body)?,req.attempt_uid.to_string(),req.assignment_uid.to_string(),req.source_peer])?;
+        }
+
         let ack_request_id = Uuid::now_v7();
         tx.execute(
             "INSERT INTO result_receipts(

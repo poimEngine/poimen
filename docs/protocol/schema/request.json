@@ -516,6 +516,13 @@
             },
             "node": {
               "$ref": "#/$defs/NodeRef"
+            },
+            "ticket": {
+              "format": "uuid",
+              "type": [
+                "string",
+                "null"
+              ]
             }
           },
           "required": [

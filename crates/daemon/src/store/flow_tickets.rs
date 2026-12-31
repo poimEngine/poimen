@@ -105,7 +105,7 @@ impl Store {
                 ON CONFLICT(run_uid) DO UPDATE SET max_ready=excluded.max_ready WHERE max_ready<>excluded.max_ready",params![id,ready]).map_err(db_err)?;
             self.conn.query_row("SELECT count(*) <= (SELECT min(max_concurrent,?2) FROM flow_schedules WHERE run_uid=?1)
                 FROM flow_tickets t WHERE t.run_uid=?1 AND (t.state='dispatching' OR (t.state='started'
-                AND (EXISTS(SELECT 1 FROM session_attempts p WHERE p.attempt_uid=t.attempt_uid AND p.state<>'released') OR EXISTS(SELECT 1 FROM flow_native_turns v WHERE v.attempt_uid=t.attempt_uid AND v.phase IN ('offered','sent')))))",
+                AND (EXISTS(SELECT 1 FROM session_attempts p WHERE p.attempt_uid=t.attempt_uid AND p.state<>'released') OR EXISTS(SELECT 1 FROM flow_remote_attempts d WHERE d.ticket=t.attempt_uid AND d.phase IN ('dispatching','running','uncertain','cancelling')) OR EXISTS(SELECT 1 FROM flow_native_turns v WHERE v.attempt_uid=t.attempt_uid AND v.phase IN ('offered','sent')))))",
                 params![id,concurrent], |r|r.get(0)).map_err(db_err)
         })
     }
@@ -163,7 +163,7 @@ impl Store {
                 WHERE r.state='running' AND t.state='ready' AND t.retry_after_ms<=?1 AND (
                     SELECT count(*) FROM flow_tickets a WHERE a.run_uid=t.run_uid AND
                     (a.state='dispatching' OR (a.state='started' AND (EXISTS (
-                       SELECT 1 FROM session_attempts p WHERE p.attempt_uid=a.attempt_uid AND p.state<>'released') OR EXISTS(SELECT 1 FROM flow_native_turns v WHERE v.attempt_uid=a.attempt_uid AND v.phase IN ('offered','sent'))))))
+                       SELECT 1 FROM session_attempts p WHERE p.attempt_uid=a.attempt_uid AND p.state<>'released') OR EXISTS(SELECT 1 FROM flow_remote_attempts d WHERE d.ticket=a.attempt_uid AND d.phase IN ('dispatching','running','uncertain','cancelling')) OR EXISTS(SELECT 1 FROM flow_native_turns v WHERE v.attempt_uid=a.attempt_uid AND v.phase IN ('offered','sent'))))))
                     < s.max_concurrent
                 ORDER BY t.ready_at_ms,t.attempt_uid LIMIT 1)
                 RETURNING attempt_uid,run_uid,node_id,replica_index,agent_name,state,ready_at_ms,reason", [now], ticket)
@@ -216,6 +216,7 @@ impl Store {
 
     pub(crate) fn recover_flow_claims(&self) -> io::Result<()> {
         self.conn.execute_batch("UPDATE flow_tickets SET state=CASE
+            WHEN EXISTS(SELECT 1 FROM flow_remote_attempts d WHERE d.ticket=flow_tickets.attempt_uid AND d.phase IN ('dispatching','running','uncertain','cancelling')) THEN 'started'
             WHEN EXISTS(SELECT 1 FROM flow_native_attempts n WHERE n.attempt_uid=flow_tickets.attempt_uid) THEN 'started'
             WHEN EXISTS(SELECT 1 FROM session_attempts s WHERE s.attempt_uid=flow_tickets.attempt_uid AND s.state='running') THEN 'started'
             WHEN EXISTS(SELECT 1 FROM session_attempts s WHERE s.attempt_uid=flow_tickets.attempt_uid) THEN 'uncertain'

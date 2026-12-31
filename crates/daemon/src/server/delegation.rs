@@ -702,6 +702,31 @@ fn launch_once(
     } else {
         task
     };
+    let task = if let Some(reference) = &args.library {
+        let flow = match lock(&shared.store).mesh_execution_flow(peer, reference) {
+            Ok(f) => f,
+            Err(_) => return refused("forbidden", "library scope was revoked"),
+        };
+        if flow.version == poimen_domain::flow::VERSION_V3 {
+            let Ok(plan) = flow.compile_relationships() else {
+                return refused("invalid_request", "invalid relationship plan");
+            };
+            let routes = super::event_runs::relations::routes(plan)
+                .into_iter()
+                .filter(|r| r.source.node == reference.node)
+                .collect::<Vec<_>>();
+            let Ok(ports) = serde_json::to_string(&routes) else {
+                return refused("invalid_request", "invalid output route");
+            };
+            format!(
+                "{task}\nReturn your completed node result by writing poimen-flow-result.json in the private attempt directory. Use a JSON object with a deliveries array of {{topic,format,value}} and a complete summary. Deliver only these output routes: {ports}. Only this declared result is submitted to the flow."
+            )
+        } else {
+            task
+        }
+    } else {
+        task
+    };
     let prepared = match plan.prepare(
         &shared.cfg.runtime_dir,
         Some(&root),
@@ -1056,6 +1081,31 @@ fn read_session_snapshot(dir: &Path, session: SessionId) -> Vec<u8> {
     }
 }
 
+fn library_result(runtime: &Path, attempt: Uuid) -> Vec<u8> {
+    use std::io::Read;
+    use std::os::unix::fs::MetadataExt;
+    let file = poimen_local::open_regular_beneath(
+        runtime,
+        &Path::new("delegated")
+            .join(attempt.to_string())
+            .join("poimen-flow-result.json"),
+    );
+    let body = file.ok().and_then(|file| {
+        let meta = file.metadata().ok()?;
+        if meta.nlink() != 1 || meta.len() > 32 * 1024 {
+            return None;
+        }
+        let mut bytes = Vec::new();
+        file.take(32 * 1024 + 1).read_to_end(&mut bytes).ok()?;
+        if bytes.len() > 32 * 1024 {
+            return None;
+        }
+        serde_json::from_slice::<crate::store::flow_native::ResultBody>(&bytes).ok()
+    });
+    serde_json::to_vec(&serde_json::json!({"flow_result_version":1,"attempt":attempt,"body":body}))
+        .unwrap_or_default()
+}
+
 fn handle_status(
     shared: &Shared,
     peer: &str,
@@ -1145,7 +1195,12 @@ fn handle_status(
 
     // Session finished on B: capture bounded output, publish Result + evidence atomically, and
     // release B's local reservation.
-    let raw_bytes = read_session_snapshot(&dir, sid);
+    let raw_bytes = match lock(&shared.store).library_dispatch_state(peer, attempt_uid) {
+        Ok(Some(false)) => library_result(&shared.cfg.runtime_dir, attempt_uid),
+        Ok(None) => read_session_snapshot(&dir, sid),
+        Ok(Some(true)) => return refused("cancelled", "library execution was revoked"),
+        Err(_) => return refused("internal", "cannot verify dispatch scope"),
+    };
     let payload_text = String::from_utf8_lossy(&raw_bytes).into_owned();
     let payload_bytes = payload_text.as_bytes().to_vec();
     let result_uid = Uuid::now_v7();

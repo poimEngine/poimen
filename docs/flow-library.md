@@ -62,4 +62,18 @@ A pull or push starts with a fresh, paged list of heads, including deletion summ
 
 Use `mesh library list SCOPE` to inspect divergent heads. `mesh library diff SCOPE LEFT RIGHT` prints the source and metadata differences. `mesh library review SCOPE LEFT RIGHT` opens the keyboard review screen. Select a side with **1** or **2**, then confirm with **Enter**. To combine changes, use `mesh library resolve SCOPE LEFT RIGHT FILE.toml` or supply a JSON file. A file merge takes the name and tags from the left head. Pass a merged TOML or JSON path after the two IDs in `review` and press **m** to inspect the merged file before confirming it. To recover an older side later, use `mesh library restore SCOPE CURRENT_HEAD HISTORICAL_REVISION`. Selecting `left` or `right` also keeps that side's deletion state. A resolution records both parents. Push the reviewed revision to each writable peer.
 
-The explicit dispatch command is `poimen thread context approve-library THREAD ATTEMPT CONFIRM SCOPE REVISION NODE`. It uses the existing context preview and the destination's role policy, account binding, quota and governor. After an interrupted launch use `thread context status THREAD ATTEMPT` to reconcile the same attempt. Revoke the task context with `thread context revoke THREAD ATTEMPT`. Automatic remote placement by the demand-driven scheduler requires its origin-side routing integration.
+The explicit dispatch command is `poimen thread context approve-library THREAD ATTEMPT CONFIRM SCOPE REVISION NODE`. It uses the existing context preview and the destination's role policy, account binding, quota and governor. After an interrupted launch use `thread context status THREAD ATTEMPT` to reconcile the same attempt. Revoke the task context with `thread context revoke THREAD ATTEMPT`.
+
+### Delegate a queued flow node
+
+Start a saved, immutable revision through the library. In the run status, find the target node's `attempt_uid` while its ticket is dormant or ready. Create a task-context preview from an operator chat in the same workspace and project. Review the selected files, messages, destination, role, provider and expiry. Attach that one-use authorization with the optional final ticket argument.
+
+```text
+poimen thread context approve-library THREAD CONTEXT_ATTEMPT CONFIRM SCOPE REVISION NODE FLOW_TICKET
+poimen pattern status RUN --workspace WORKSPACE
+poimen pattern stop RUN --workspace WORKSPACE
+```
+
+The daemon waits for the node's graph dependencies. It polls the authorized peer's current provider, slots and memory margin. A full or unreachable peer leaves the same ticket waiting. Its destination rechecks the paired device, library scope, role, account authority, model, staged task data and memory governor before starting a holder. The status exposes the peer, context attempt, assignment and phase. Local sessions for other nodes can proceed during network I/O. A committed or uncertain remote assignment retains ownership after a disconnect. Stop or context revocation fences further launches and reconciles with the peer when reachable.
+
+A relationship node returns an explicit `poimen-flow-result.json` in its private attempt directory. It contains a `deliveries` array and a nonempty `complete` summary. The destination supplies the allowed output routes in its task brief. Each delivery names the approved topic, format and value. The origin accepts the authenticated receipt once and validates all deliveries in one transaction. A missing or malformed result stalls the run for review. The private terminal transcript stays outside these workflow deliveries.

@@ -46,6 +46,17 @@ impl Store {
         peer: &str,
         reference: &NodeRef,
     ) -> Result<poimen_domain::flow::Node> {
+        self.mesh_execution_flow(peer, reference)?
+            .nodes
+            .into_iter()
+            .find(|n| n.id == reference.node)
+            .ok_or(Error::Forbidden)
+    }
+    pub(crate) fn mesh_execution_flow(
+        &self,
+        peer: &str,
+        reference: &NodeRef,
+    ) -> Result<poimen_domain::flow::Flow> {
         if !self.library_rights(peer, &reference.scope)?.execute {
             return Err(Error::Forbidden);
         }
@@ -55,11 +66,7 @@ impl Store {
             .filter(|r| !r.deleted)
             .ok_or(Error::Forbidden)?;
         let bytes:Vec<u8>=self.conn.query_row("SELECT CAST(source AS BLOB) FROM library_mesh_blobs b JOIN flow_sources s USING(digest) WHERE b.scope=? AND b.digest=?",(&key,&rev.blob),|r|r.get(0))?;
-        parse_flow(rev.format, &bytes)?
-            .nodes
-            .into_iter()
-            .find(|n| n.id == reference.node)
-            .ok_or(Error::Forbidden)
+        parse_flow(rev.format, &bytes)
     }
     pub(crate) fn mesh_project_config(&self, scope: &Scope) -> Result<Option<std::path::PathBuf>> {
         let local = catalog::location(&self.conn, &scope_key(scope)?)?;
