@@ -290,7 +290,7 @@ pub(in crate::server) fn start(
                         &route.destination,
                         route.kind,
                         &route.source.format,
-                        &serde_json::to_value(&route.source.channel)?
+                        serde_json::to_value(&route.source.channel)?
                             .as_str()
                             .unwrap_or_default(),
                         route.request.as_deref(),
