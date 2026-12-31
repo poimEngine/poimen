@@ -10,6 +10,7 @@ pub mod control;
 pub mod files;
 pub mod git;
 pub mod library;
+pub mod library_mesh;
 pub mod pulls;
 pub use control::{ControlClient, ControlError};
 pub mod output;

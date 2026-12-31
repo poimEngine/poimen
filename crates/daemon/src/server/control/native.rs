@@ -103,45 +103,54 @@ impl Session<'_> {
             return Err("account_unavailable");
         }
         let config = user_config(self.shared.cfg.owner_uid).ok_or("invalid_config")?;
-        let meta = metadata(a, &config);
-        let profile = a
-            .profile
-            .as_deref()
-            .map(check_profile)
-            .transpose()
-            .map_err(|_| "account_unisolated")?;
-        let _guard = CATALOG.try_lock().map_err(|_| "resource_capacity")?;
         let until =
             Instant::now() + Duration::from_millis(deadline.saturating_sub(now()?).min(8000));
-        let command = |name: &str| {
-            config
-                .vendors
-                .get(name)
-                .filter(|v| !v.disabled)
-                .ok_or("unknown_vendor")
-        };
-        let models = match meta.backend.as_deref() {
-            Some("codex-acp") => crate::adapters::native_catalog::codex(
-                &command("codex")?.command,
-                profile.as_deref(),
-                a.access == Access::Subscription,
-                until,
-            )?,
-            Some("claude-api-acp") => {
-                let v = command("claude-api-acp")?;
-                crate::adapters::native_catalog::claude(
-                    &v.command,
-                    &v.args,
-                    profile.as_deref().ok_or("account_unisolated")?,
-                    a.access == Access::Cloud,
-                    until,
-                )?
-            }
-            _ => return Err("native_chat_unavailable"),
-        };
+        let models = account_models(a, &config, until)?;
         Ok(Reply::NativeModels {
             account: selector.to_owned(),
             models,
         })
     }
+}
+
+pub(in crate::server) fn account_models(
+    a: &Account,
+    config: &poimen_config::Config,
+    until: Instant,
+) -> Outcome<Vec<String>> {
+    let meta = metadata(a, config);
+    let profile = a
+        .profile
+        .as_deref()
+        .map(check_profile)
+        .transpose()
+        .map_err(|_| "account_unisolated")?;
+    let _guard = CATALOG.try_lock().map_err(|_| "resource_capacity")?;
+    let command = |name: &str| {
+        config
+            .vendors
+            .get(name)
+            .filter(|v| !v.disabled)
+            .ok_or("unknown_vendor")
+    };
+    let models = match meta.backend.as_deref() {
+        Some("codex-acp") => crate::adapters::native_catalog::codex(
+            &command("codex")?.command,
+            profile.as_deref(),
+            a.access == Access::Subscription,
+            until,
+        )?,
+        Some("claude-api-acp") => {
+            let v = command("claude-api-acp")?;
+            crate::adapters::native_catalog::claude(
+                &v.command,
+                &v.args,
+                profile.as_deref().ok_or("account_unisolated")?,
+                a.access == Access::Cloud,
+                until,
+            )?
+        }
+        _ => return Err("native_chat_unavailable"),
+    };
+    Ok(models)
 }

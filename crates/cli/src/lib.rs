@@ -10,6 +10,7 @@ mod commands;
 mod issue;
 pub mod json_cli;
 mod library;
+mod library_mesh;
 mod mesh_help;
 mod pattern_control;
 mod plugin;
@@ -1268,7 +1269,7 @@ fn mesh_config() -> Option<poimen_config::Mesh> {
     cfg.enabled.then_some(cfg)
 }
 
-const MESH_USAGE: &str = "usage: poimen mesh id | grant PEER WORKSPACE [--kind KIND]... | terminals PEER WORKSPACE observe|write|off | ssh PEER on|off | ssh PEER [USER] [SSH_ARGS]... | quota PEER MIB SESSIONS | quota PEER off | terminal PEER SESSION [--write] | sessions PEER | revoke PEER [WORKSPACE] | grants [PEER] | create NETWORK | invite MEMBER | join INVITATION|- [--wait SECS] | remove MEMBER | members | fleet [--json] | capacity preview|submit|show|cancel|watch ... | propose --memory-mib MIB [--role worker|lead] [--transfer-bytes N] [--transfer-files N] [--quota PEER=MIB[:SESSIONS]]... [--max-rtt-ms MS] [--json] | enable [--relay URL]... [--port PORT] [--bind IP] [--advertise IP:PORT]... | disable | relay --host HOST [--contact EMAIL] | tunnel [--allow ID]... | doctor | pair | pending | approve ID@CODE|CODE|ID | deny ID@CODE|CODE|ID";
+const MESH_USAGE: &str = "usage: poimen mesh id | library ... | grant PEER WORKSPACE [--kind KIND]... | terminals PEER WORKSPACE observe|write|off | ssh PEER on|off | ssh PEER [USER] [SSH_ARGS]... | quota PEER MIB SESSIONS | quota PEER off | terminal PEER SESSION [--write] | sessions PEER | revoke PEER [WORKSPACE] | grants [PEER] | create NETWORK | invite MEMBER | join INVITATION|- [--wait SECS] | remove MEMBER | members | fleet [--json] | capacity preview|submit|show|cancel|watch ... | propose --memory-mib MIB [--role worker|lead] [--transfer-bytes N] [--transfer-files N] [--quota PEER=MIB[:SESSIONS]]... [--max-rtt-ms MS] [--json] | enable [--relay URL]... [--port PORT] [--bind IP] [--advertise IP:PORT]... | disable | relay --host HOST [--contact EMAIL] | tunnel [--allow ID]... | doctor | pair | pending | approve ID@CODE|CODE|ID | deny ID@CODE|CODE|ID";
 
 fn run_mesh(runtime_dir: &Path, args: &[String]) -> Result<(), String> {
     match args.first().map(String::as_str) {
@@ -1301,6 +1302,7 @@ fn run_mesh(runtime_dir: &Path, args: &[String]) -> Result<(), String> {
         Some("grant" | "terminals" | "ssh" | "quota" | "revoke" | "grants") => {
             mesh_access(runtime_dir, args)
         }
+        Some("library") => library_mesh::run(runtime_dir, &args[1..]),
         Some("fleet") => mesh_fleet(runtime_dir, args),
         Some("capacity") => capacity::run(runtime_dir, &args[1..]),
         Some("propose") => mesh_propose(runtime_dir, args),

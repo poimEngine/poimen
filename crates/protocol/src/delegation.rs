@@ -25,6 +25,9 @@ pub const MAX_TASK_BYTES: usize = 64 * 1024;
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
 pub enum DelegationRequest {
+    LibraryV1 {
+        request: Box<crate::library_mesh::PeerRequest>,
+    },
     Capacity {
         version: u8,
         requirements: crate::capacity::Requirements,
@@ -54,6 +57,14 @@ pub enum DelegationRequest {
         read_only: bool,
     },
     /// Distinct wire type. A legacy peer cannot start an uncontextualized task.
+    LibraryContextLaunch {
+        node: crate::library_mesh::NodeRef,
+        scope: Box<context::Scope>,
+        fence: u64,
+        request_id: Uuid,
+        name: String,
+        permission_ceiling: String,
+    },
     ContextLaunch {
         scope: Box<context::Scope>,
         fence: u64,
@@ -106,6 +117,7 @@ pub enum DelegationRequest {
 impl DelegationRequest {
     pub fn check(&self) -> Result<(), &'static str> {
         match self {
+            Self::LibraryV1 { .. } => Ok(()),
             Self::Capacity {
                 version,
                 requirements,
@@ -164,7 +176,17 @@ impl DelegationRequest {
                 }
                 Ok(())
             }
-            Self::ContextLaunch {
+            Self::LibraryContextLaunch { node, .. }
+                if node.scope.key().is_err()
+                    || !crate::library_mesh::revision_id(&node.revision)
+                    || !crate::library_mesh::valid_name(&node.node) =>
+            {
+                Err("invalid_request")
+            }
+            Self::LibraryContextLaunch {
+                scope, fence, name, ..
+            }
+            | Self::ContextLaunch {
                 scope, fence, name, ..
             } => {
                 if scope.version != context::VERSION {
@@ -227,6 +249,9 @@ pub struct StartPermit {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
 pub enum DelegationReply {
+    LibraryV1 {
+        answer: Box<crate::library_mesh::Answer>,
+    },
     Capacity {
         report: crate::capacity::CapacityReport,
     },
