@@ -1,4 +1,4 @@
-"""Run real daemon/ACP pipes using offline adapters and a pinned local approval fixture."""
+"""Run real daemon/ACP pipes using offline adapters, an isolated account registry and an operator-reviewed plan."""
 import json
 import os
 from pathlib import Path
@@ -22,15 +22,18 @@ def verify(binary, directory, mode):
     config.write_text('schema_version=1\n[flow]\ndemand_driven=true\nmax_turns=5\n')
     with config.open("a") as f:
         for p,backend in [("claude","claude-api-acp"),("codex","codex-acp")]:
-            f.write(f'\n[vendors.{p}]\ncommand="/bin/sh"\nargs=[]\n[vendors.{backend}]\ncommand="{acp}"\nargs=["flow_{p}"]\n[vendors.{backend}.acp_modes]\ndeny="restrict"\nask="ask"\n')
+            f.write(f'\n[vendors.{p}]\ncommand="{acp}"\nargs=[]\n[vendors.{backend}]\ncommand="{acp}"\nargs=["flow_{p}"]\n[vendors.{backend}.acp_modes]\ndeny="restrict"\nask="ask"\n')
     config.chmod(0o600)
     folder=project/".poimen"/"patterns"
     folder.mkdir(parents=True)
     (folder/"native.toml").write_bytes((fixtures/"flows"/"native-review-v3.toml").read_bytes())
     env=dict(os.environ,HOME=directory,XDG_CONFIG_HOME=str(conf.parent),POIMEN_RUNTIME_DIR=str(runtime))
     args=[str(binary),"--runtime-dir",str(runtime)]
-    def call(*rest):
+    def call(*rest, expect_error=False):
         p=subprocess.run([*args,*rest],env=env,capture_output=True,timeout=12)
+        if expect_error:
+            assert p.returncode, (rest,p.stdout)
+            return json.loads(p.stderr)
         assert not p.returncode,(rest,p.stderr,p.stdout)
         return json.loads(p.stdout)
     daemon=subprocess.Popen(args+["daemon"],env=env)
@@ -50,19 +53,28 @@ def verify(binary, directory, mode):
         for node,role,provider,ceiling in [("lead","brain","claude","ask"),("coder","coder","codex","ask"),("review","reviewer","codex","deny")]:
             team[node]=dict(role=role, provider=provider, model="fixture", account_id=accounts[provider],ceiling=ceiling,skills={},worktree=False)
         db_path,=root.rglob("state.db")
-        with sqlite3.connect(db_path,timeout=5) as conn:
-            # The bindings suite covers consent. Seed only its saved decision in this isolated database.
-            conn.execute("CREATE TABLE native_test_review(review_json TEXT)")
-            conn.execute("INSERT INTO native_test_review VALUES(?)",[json.dumps(team)])
-            conn.execute("CREATE TRIGGER native_review_fixture AFTER INSERT ON event_pattern_runs BEGIN INSERT INTO event_pattern_bindings(run_uid,review_json) SELECT NEW.run_uid,review_json FROM native_test_review; END")
-        state=call("pattern","run","native","fixture task","--cwd",str(project),"--workspace",workspace,"--no-worktree","--confirm")
+        grants=conf/"canvas-bindings.toml"
+        grants.write_text(f'[workspace.{workspace}]\ncwd={json.dumps(str(project))}\nceiling="ask"\n[workspace.{workspace}.accounts]\n'+''.join(f'{node}={json.dumps(r["account_id"])}\n' for node,r in team.items()))
+        grants.chmod(0o600)
+        launch=["pattern","run","native","fixture task","--cwd",str(project),"--workspace",workspace,"--no-worktree"]
+        approved=call(*launch)
+        assert approved["preview"] and set(approved["nodes"])==set(team),approved
+        invalid=call(*launch,"--confirm","--review","0"*64,expect_error=True)
+        assert not invalid["ok"],invalid
+        with sqlite3.connect(db_path) as db:
+            assert db.execute("SELECT COUNT(*) FROM flow_native_attempts").fetchone()==(0,)
+        state=call(*launch,"--confirm","--review",approved["review"])
         run=state["run_uid"]
         end=time.monotonic()+65
         recovered=False
         cancelled=False
         while time.monotonic()<end:
             state=call("pattern","status",run,"--workspace",workspace)
-            if mode in ("restart","cancel") and not recovered and state["threads"]:
+            with sqlite3.connect(db_path) as db:
+                acknowledged=db.execute("SELECT COUNT(*) FROM flow_native_turns WHERE phase='applied'").fetchone()[0]
+            restart_due = mode=="restart" and acknowledged>0
+            cancel_due = mode=="cancel" and bool(state["threads"])
+            if (restart_due or cancel_due) and not recovered:
                 call("pattern","pause",run,"--workspace",workspace)
                 daemon.terminate()
                 daemon.wait(timeout=10)
@@ -106,10 +118,16 @@ def verify(binary, directory, mode):
             admitted=conn.execute("SELECT count(*),sum(admitted) FROM flow_chat_limits WHERE model='fixture'").fetchone()
         print(json.dumps({"native_threads":len(state["threads"]),"pty_agents":len(state["agents"]),"admitted_turns":admitted[1],"corrections":1,"recovered":recovered,"final_state":state["state"]}))
     finally:
-        if run:
-            call("pattern","stop",run,"--workspace",workspace)
-        daemon.terminate()
-        daemon.wait(timeout=10)
+        try:
+            if run and daemon.poll() is None:
+                call("pattern","stop",run,"--workspace",workspace)
+        finally:
+            daemon.terminate()
+            try:
+                daemon.wait(timeout=10)
+            except subprocess.TimeoutExpired:
+                daemon.kill()
+                daemon.wait(timeout=5)
 
 if __name__=="__main__":
     with tempfile.TemporaryDirectory(prefix="native-flow-") as directory:

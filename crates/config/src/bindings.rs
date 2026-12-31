@@ -169,21 +169,40 @@ impl BindingContext<'_> {
                 "unknown_vendor",
                 format!("Enable provider {provider}"),
             ))?;
-        // Only known terminal launch shapes can promise native permission enforcement.
-        let adapter_ceiling = match (provider, vendor.command.as_str()) {
-            ("claude", "claude") => PermissionCeiling::Deny,
-            ("codex", "codex") => PermissionCeiling::Edit,
-            _ => {
-                return Err((
+        let native = flow.version == poimen_domain::flow::VERSION_V3;
+        let backend = match provider {
+            "codex" => Some("codex-acp"),
+            "claude" => Some("claude-api-acp"),
+            _ => None,
+        };
+        let native_vendor = backend
+            .and_then(|b| self.config.vendors.get(b))
+            .filter(|v| !v.disabled);
+        let adapter_ceiling = if native {
+            native_vendor
+                .and_then(|v| v.acp_modes.keys().max().copied())
+                .ok_or((
                     "vendor",
                     "unsupported_binding_adapter",
-                    "Choose a terminal adapter with enforced tool scopes".into(),
-                ));
+                    "Configure a native chat adapter with explicit permission modes".into(),
+                ))?
+        } else {
+            match (provider, vendor.command.as_str()) {
+                ("claude", "claude") => PermissionCeiling::Deny,
+                ("codex", "codex") => PermissionCeiling::Edit,
+                _ => {
+                    return Err((
+                        "vendor",
+                        "unsupported_binding_adapter",
+                        "Choose a terminal adapter with enforced tool scopes".into(),
+                    ));
+                }
             }
         };
-        if !vendor.args.is_empty()
-            || vendor.acp_mode.is_some()
-            || vendor.model_flag.as_deref() != Some("--model")
+        if !native
+            && (!vendor.args.is_empty()
+                || vendor.acp_mode.is_some()
+                || vendor.model_flag.as_deref() != Some("--model"))
         {
             return Err((
                 "vendor",
@@ -254,7 +273,7 @@ impl BindingContext<'_> {
                 format!("Select a {provider} account with {billing} billing"),
             ));
         }
-        if account.access == accounts::Access::Cloud {
+        if !native && account.access == accounts::Access::Cloud {
             return Err(("requires.billing", "unsupported_binding_billing",
                 "The terminal launcher cannot pin a cloud deployment. Select an explicitly authorized API profile and review the plan".into()));
         }
@@ -297,8 +316,18 @@ impl BindingContext<'_> {
             .min(self.config.threads.permission_ceiling)
             .min(adapter_ceiling);
         // Unattended agents cannot satisfy an interactive tool approval.
-        if ceiling == PermissionCeiling::Ask {
+        if !native && ceiling == PermissionCeiling::Ask {
             ceiling = PermissionCeiling::Deny;
+        }
+        if native && !native_vendor.is_some_and(|v| v.acp_modes.contains_key(&ceiling)) {
+            return Err((
+                "max_permission_ceiling",
+                "unsupported_native_mode",
+                format!(
+                    "Configure an ACP mode for the approved {} ceiling",
+                    ceiling.as_str()
+                ),
+            ));
         }
         role.permission_ceiling = ceiling;
         role.read_only_default = ceiling == PermissionCeiling::Deny;
@@ -346,14 +375,24 @@ impl BindingContext<'_> {
             account_id: account.id.clone(),
             billing: account.access,
             ceiling: ceiling.as_str().into(),
-            tool_scope: match (provider, ceiling) {
-                ("claude", _) => "Read, Glob and Grep within the project and assigned skill bundle",
-                ("codex", PermissionCeiling::Edit) => {
-                    "Codex workspace-write sandbox, network disabled"
+            tool_scope: if native {
+                format!(
+                    "Native {} chat, operator-approved {} mode",
+                    backend.unwrap_or("unknown"),
+                    ceiling.as_str()
+                )
+            } else {
+                match (provider, ceiling) {
+                    ("claude", _) => {
+                        "Read, Glob and Grep within the project and assigned skill bundle"
+                    }
+                    ("codex", PermissionCeiling::Edit) => {
+                        "Codex workspace-write sandbox, network disabled"
+                    }
+                    _ => "Codex read-only sandbox, network disabled",
                 }
-                _ => "Codex read-only sandbox, network disabled",
-            }
-            .into(),
+                .into()
+            },
             inputs,
             persona: node.persona.clone(),
             worktree: role.worktree,

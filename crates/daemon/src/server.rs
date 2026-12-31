@@ -288,11 +288,11 @@ fn serve_inner(
     });
 
     event_runs::recover(&shared)?;
-    event_runs::start_scheduler(Arc::downgrade(&shared), flow_events)?;
     recovery::start(Arc::downgrade(&shared))?;
     patterns::start(Arc::downgrade(&shared), wake)?;
     plugins::start(Arc::downgrade(&shared))?;
     conversation::recover(&shared)?;
+    event_runs::start_scheduler(Arc::downgrade(&shared), flow_events)?;
     conversation::start_continuations(Arc::downgrade(&shared))?;
     // The network helper, stopped when this function returns however it returns.
     let _net = net.and_then(|mut settings| start_net(&shared, &mut settings));

@@ -1,26 +1,13 @@
 use super::*;
 use crate::store::{event_runs::EventRunRecord, flow_tickets::FlowTicket};
-use poimen_config::{Config, PermissionCeiling, accounts};
+use poimen_config::{Config, PermissionCeiling, bindings::NodeBinding};
 use poimen_domain::flow::Node;
 use poimen_protocol::v2::threads::PermissionMode;
-use serde::Deserialize;
-use sha2::{Digest, Sha256};
 use std::{
     collections::BTreeMap,
     path::{Path, PathBuf},
     sync::Arc,
 };
-
-#[derive(Deserialize)]
-struct Selection {
-    role: String,
-    provider: String,
-    model: String,
-    account_id: String,
-    ceiling: String,
-    skills: BTreeMap<String, String>,
-    worktree: bool,
-}
 
 #[allow(clippy::too_many_arguments)]
 pub(super) fn open(
@@ -29,54 +16,24 @@ pub(super) fn open(
     run: &EventRunRecord,
     node: &Node,
     cfg: &Config,
-    root: &Path,
     no_worktree: bool,
-    selected: Value,
+    binding: &NodeBinding,
 ) -> Outcome<()> {
-    let selected: Selection = serde_json::from_value(selected).map_err(invalid)?;
-    if selected.role != node.role {
-        return Err(denied());
-    }
-    let role = cfg.roles.get(&node.role).ok_or_else(denied)?;
+    let selected = &binding.review;
+    let role = &binding.role;
+    let account = &binding.account;
     let cap = PermissionCeiling::parse_str(&selected.ceiling).ok_or_else(denied)?;
-    if cap > role.ceiling() || cap > cfg.threads.permission_ceiling {
-        return Err(denied());
-    }
     let backend = match selected.provider.as_str() {
         "codex" => "codex-acp",
         "claude" => "claude-api-acp",
         _ => return Err(invalid("unsupported native provider")),
     };
-    let account = accounts::resolve(
-        root,
-        &selected.provider,
-        Some(&selected.account_id),
-        Some(&run.workspace),
-    )
-    .map_err(invalid)?
-    .ok_or_else(denied)?;
-    if account.id != selected.account_id {
-        return Err(denied());
-    }
     let project = Path::new(&run.cwd);
-    let catalog = poimen_config::load_skill_catalog(
-        Some(&poimen_config::user_skills_dir(root)),
-        Some(&poimen_config::project_skills_dir(project)),
-        &cfg.skills,
-    )
-    .map_err(invalid)?;
-    let mut skills = BTreeMap::new();
-    for (name, digest) in &selected.skills {
-        let doc = catalog
-            .get(name)
-            .filter(|s| !s.is_disabled)
-            .ok_or_else(denied)?
-            .to_markdown();
-        if format!("{:x}", Sha256::digest(&doc)) != *digest {
-            return Err(denied());
-        }
-        skills.insert(name, doc);
-    }
+    let skills: BTreeMap<_, _> = binding
+        .skills
+        .iter()
+        .map(|s| (&s.name, s.to_markdown()))
+        .collect();
     let routes = lock(&shared.store)
         .flow_route_descriptors(run.run_uid)
         .map_err(internal)?

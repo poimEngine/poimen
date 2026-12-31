@@ -218,19 +218,11 @@ fn spawn(shared: &std::sync::Arc<Shared>, t: &FlowTicket) -> Outcome<()> {
         let routes = super::relations::routes(flow.compile_relationships().map_err(invalid)?);
         super::relations::connect(&mut node, &flow.coordinator, &routes);
     }
-    if flow.version == poimen_domain::flow::VERSION_V3 && options.command.is_none() {
-        if let Some(bound) = team.get(&node.id) {
-            return super::native::open(
-                shared,
-                t,
-                &run,
-                &node,
-                &cfg,
-                &root,
-                options.no_worktree,
-                serde_json::to_value(&bound.review).map_err(internal)?,
-            );
-        }
+    if flow.version == poimen_domain::flow::VERSION_V3
+        && options.command.is_none()
+        && let Some(bound) = team.get(&node.id)
+    {
+        return super::native::open(shared, t, &run, &node, &cfg, options.no_worktree, bound);
     }
     let workspace = run.workspace.parse().map_err(invalid)?;
     launch::Launch {

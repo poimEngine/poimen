@@ -369,6 +369,20 @@ while True:
     method = prompt.get("method")
     if scenario == "exit_in_" + str(method).rpartition("/")[2]:
         sys.exit(0)
+    if scenario=="app-server" and not method.startswith("session/"):
+        if method=="initialize": send(id=prompt["id"],result={})
+        elif method=="account/read": send(id=prompt["id"],result={"account":{"type":"chatgpt"}})
+        elif method=="model/list": send(id=prompt["id"],result={"data":[{"model":"fixture"}],"nextCursor":None})
+        continue
+    if scenario=="flow_claude" and method=="initialize" and not prompt.get("params",{}).get("clientCapabilities"):
+        send(id=prompt["id"],result={"protocolVersion":1,"agentCapabilities":{"auth":{"status":{}},"sessionCapabilities":{"options":{}}}})
+        continue
+    if scenario=="flow_claude" and method=="auth/status":
+        send(id=prompt["id"],result={"state":"authenticated","accounts":[{"active":True,"_meta":{"claudeCode":{"kind":"api_key"}}}]})
+        continue
+    if scenario=="flow_claude" and method=="session/options":
+        send(id=prompt["id"],result={"models":{"availableModels":[{"modelId":"fixture"}]}})
+        continue
     if method == "initialize":
         while scenario in ("slow_start", "modes_slow") and not os.path.exists("start"):
             time.sleep(0.01)

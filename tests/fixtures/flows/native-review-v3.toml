@@ -5,6 +5,7 @@ coordinator = "lead"
 id = "lead"
 role = "brain"
 vendor = "claude"
+requires = {billing = "api_key"}
 model = "fixture"
 output = "text"
 
@@ -12,6 +13,7 @@ output = "text"
 id = "coder"
 role = "coder"
 vendor = "codex"
+requires = {billing = "subscription"}
 model = "fixture"
 inputs = [{name="brief", format="text"}]
 output = "text"
@@ -20,6 +22,7 @@ output = "text"
 id = "review"
 role = "reviewer"
 vendor = "codex"
+requires = {billing = "subscription"}
 model = "fixture"
 inputs = [{name="brief", format="text"}]
 output = "text"

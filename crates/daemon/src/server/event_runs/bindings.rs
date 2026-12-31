@@ -68,10 +68,23 @@ pub(super) fn preflight(
         ));
     }
     for (id, binding) in &team {
-        if !binding.vendor.available() {
+        let adapter = if flow.version == poimen_domain::flow::VERSION_V3 {
+            let backend = match binding.review.provider.as_str() {
+                "claude" => "claude-api-acp",
+                "codex" => "codex-acp",
+                _ => return Err(invalid(format!("{id}: unknown native adapter"))),
+            };
+            config
+                .vendors
+                .get(backend)
+                .ok_or_else(|| invalid(format!("{id}: configure adapter {backend}")))?
+        } else {
+            &binding.vendor
+        };
+        if !adapter.available() {
             return Err(invalid(format!(
-                "{id}: install the {} terminal adapter on this host",
-                binding.vendor.name
+                "{id}: install the {} adapter on this host",
+                adapter.name
             )));
         }
     }
