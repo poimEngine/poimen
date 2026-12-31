@@ -89,7 +89,9 @@ pub(super) fn start(shared: &Shared, conn: &UnixStream, action: Action) -> Outco
     {
         return Err(invalid(format!("{}: {}", d.path, d.message)));
     }
-    config.flow.bound_attempts(&mut flow, config.flow.demand_driven);
+    config
+        .flow
+        .bound_attempts(&mut flow, config.flow.demand_driven);
     let routes = if relational {
         if !config.flow.demand_driven {
             return Err(invalid(
