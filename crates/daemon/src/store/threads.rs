@@ -1450,6 +1450,13 @@ impl Store {
                 false
             }
         };
+        let outside_flow:bool=tx.query_row("SELECT EXISTS(SELECT 1 FROM flow_native_attempts n
+            JOIN flow_tickets t ON t.attempt_uid=n.attempt_uid JOIN event_pattern_runs r USING(run_uid)
+            WHERE n.thread_uid=?1 AND (n.closed OR r.state<>'running' OR EXISTS
+            (SELECT 1 FROM flow_completions c WHERE c.attempt_uid=t.attempt_uid)))",[&key],|r|r.get(0))?;
+        if outside_flow {
+            return Err(ThreadError::Conflict);
+        }
         if exhausted.is_some() {
             tx.execute(
                 "UPDATE flow_chat_limits SET admitted=admitted+1 WHERE thread_uid=?1",

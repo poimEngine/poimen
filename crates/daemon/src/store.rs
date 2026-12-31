@@ -43,6 +43,7 @@ pub(crate) mod results;
 pub use effects::{Receipt, ResourceCommand};
 pub(crate) mod clients;
 pub(crate) mod event_runs;
+pub(crate) mod flow_native;
 pub(crate) mod flow_origins;
 mod flow_routes;
 pub(crate) mod flow_tickets;

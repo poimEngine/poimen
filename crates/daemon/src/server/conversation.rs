@@ -1031,6 +1031,9 @@ fn listen(
         if saved.is_err() {
             return Some(failure("The conversation could not be saved."));
         }
+        if over {
+            let _ = shared.flow_wake.try_send(());
+        }
         shared.control.signal();
         talk.lines.extend(step.send);
         started |= talk.acp.ready();
