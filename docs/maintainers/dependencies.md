@@ -3,14 +3,14 @@
 The **Rust dependency policy** check runs on pull requests to `staging` and `main` and on every push to `staging`. It installs cargo-deny 0.22.2 from the release archive, verifies the archive's SHA-256, and runs these steps in order:
 
 1. **Fetch RustSec advisory database.** If this step fails, the advisory data is missing. It is not a vulnerability: rerun the job. `deny.toml` also rejects a database older than seven days (`maximum-db-staleness`), so a stale local copy fails the check and never passes silently.
-2. **Check advisories, sources and licenses** against the committed lockfile (`--locked --offline`).
+2. **Check advisories, sources and licenses** against the committed lockfile (`--locked`).
 3. **Check exception owners, expiry and the offline license fixture.** `.github/policy/fixtures/deny/` holds a crate with a `GPL-3.0-only` dependency. The real `deny.toml` must reject it without network access.
 
 To reproduce the check locally:
 
 ```sh
 cargo deny fetch db
-cargo deny --locked --offline check advisories sources licenses
+cargo deny --locked check advisories sources licenses
 REQUIRE_CARGO_DENY=1 python3 -B -m unittest discover -s .github/policy -p test_dependency_exceptions.py
 ```
 

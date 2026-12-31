@@ -30,7 +30,7 @@ jobs:
       - name: Fetch RustSec advisory database
         run: cargo deny fetch db
       - name: Check advisories, sources and licenses
-        run: cargo deny --locked --offline check advisories sources licenses
+        run: cargo deny --locked check advisories sources licenses
       - name: Check exception owners, expiry and the offline license fixture
         env:
           REQUIRE_CARGO_DENY: "1"
