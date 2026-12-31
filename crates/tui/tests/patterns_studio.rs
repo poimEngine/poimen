@@ -491,6 +491,48 @@ fn invalid_text_graph_move_history_and_external_conflict_share_one_draft() {
 }
 
 #[test]
+fn proposal_rechecks_host_permissions_before_applying_a_reviewed_patch() {
+    use poimen_tui::patterns_studio::proposal::revision;
+    use std::os::unix::fs::PermissionsExt;
+
+    let f = Fixture::new();
+    let mut s = f.open();
+    let source = s.draft.as_ref().unwrap().source().to_owned();
+    let patch = serde_json::json!({
+        "base": revision(&source),
+        "operations": [
+            {"op":"add_reader","id":"check","role":"reviewer","vendor":"codex","output":"text"},
+            {"op":"feed","from":"patch","to":"check","input":"patch"}
+        ]
+    })
+    .to_string();
+    s.review_proposal(&patch).unwrap();
+    let file = poimen_config::user_file(&f.config);
+    make_dir(file.parent().unwrap());
+    fs::write(
+        &file,
+        "schema_version = 1\n[threads]\npermission_ceiling = \"deny\"\n",
+    )
+    .unwrap();
+    fs::set_permissions(&file, fs::Permissions::from_mode(0o600)).unwrap();
+    s.view = CanvasView::Proposal;
+    s.handle_key(key(KeyCode::Char('A')));
+    assert!(
+        s.notice.contains("exceeding authorized ceiling"),
+        "{}",
+        s.notice
+    );
+    assert!(
+        s.review_proposal(&patch)
+            .unwrap_err()
+            .contains("exceeding authorized ceiling")
+    );
+    assert_eq!(s.draft.as_ref().unwrap().source(), source);
+    assert!(!s.dirty);
+    assert_eq!(fs::read_to_string(&f.path).unwrap(), source);
+}
+
+#[test]
 fn named_ports_and_approved_proposal_match_manual_edits() {
     use poimen_tui::patterns_studio::proposal::revision;
     let f = Fixture::new();

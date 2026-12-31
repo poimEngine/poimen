@@ -22,6 +22,33 @@ fn deadline() -> Instant {
     Instant::now() + Duration::from_secs(5)
 }
 impl Library {
+    pub(super) fn proposal_ceiling(
+        &self,
+        root: &Path,
+        cwd: &Path,
+        requires_bindings: bool,
+    ) -> Result<Option<poimen_config::PermissionCeiling>, String> {
+        // A grant can be narrowed or revoked while an assistant is responding.
+        let current = poimen_config::bindings::MachineBindings::load(root)?;
+        let Some(grant) = current.workspace.get(&self.workspace) else {
+            if requires_bindings
+                || self
+                    .grants
+                    .as_ref()
+                    .is_ok_and(|g| g.workspace.contains_key(&self.workspace))
+            {
+                return Err("Missing workspace binding grant for this project".into());
+            }
+            return Ok(None);
+        };
+        if grant.cwd != cwd {
+            return Err("Workspace binding grant belongs to another project".into());
+        }
+        poimen_config::PermissionCeiling::parse_str(&grant.ceiling)
+            .map(Some)
+            .ok_or_else(|| "Invalid workspace permission ceiling".into())
+    }
+
     pub(super) fn select_for_task(&mut self, task: &str, name: &str) -> Result<(), String> {
         use poimen_protocol::{RequestBody, ResponseBody, coordination::TaskAction};
         let reply = self

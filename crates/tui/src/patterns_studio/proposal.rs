@@ -61,6 +61,7 @@ fn preview(
     base: &str,
     graph: &Flow,
     config: &Config,
+    ceiling: PermissionCeiling,
     response: &str,
 ) -> Result<(Flow, Vec<String>), String> {
     if response.len() > 32768 {
@@ -168,13 +169,13 @@ fn preview(
             }
         }
     }
-    patterns::validate_generated_proposal(
-        &flow,
-        Some(graph),
-        config,
-        PermissionCeiling::Full,
-        true,
-    )?;
+    let allow_spawn = graph.nodes.iter().any(|node| {
+        config
+            .roles
+            .get(&node.role)
+            .is_some_and(|role| role.can_spawn)
+    });
+    patterns::validate_generated_proposal(&flow, Some(graph), config, ceiling, allow_spawn)?;
     Ok((flow, diff))
 }
 
@@ -197,6 +198,40 @@ pub(super) struct Panel {
 }
 
 impl PatternsStudio {
+    fn preview_proposal(&self, text: &str) -> Result<(Flow, Vec<String>), String> {
+        let graph = self.draft.as_ref().ok_or("Missing source")?.graph();
+        let project = self.cwd.join(".poimen/config.toml");
+        let current = poimen_config::load(
+            &self.config_root,
+            Some(&project),
+            poimen_local::current_uid(),
+        )
+        .map_err(|e| e.to_string())?
+        .config;
+        let mut ceiling = self
+            .config
+            .threads
+            .permission_ceiling
+            .min(current.threads.permission_ceiling);
+        if let Some(library) = &self.library
+            && let Some(grant) =
+                library.proposal_ceiling(&self.config_root, &self.cwd, graph.requires_bindings())?
+        {
+            ceiling = ceiling.min(grant);
+        }
+        let (flow, diff) = preview(&self.proposal_base()?, graph, &self.config, ceiling, text)?;
+        if flow
+            .nodes
+            .iter()
+            .any(|node| self.config.roles.get(&node.role) != current.roles.get(&node.role))
+        {
+            return Err(
+                "Role permissions or settings changed. Reopen Studio and review again.".into(),
+            );
+        }
+        Ok((flow, diff))
+    }
+
     fn proposal_base(&self) -> Result<String, String> {
         let draft = self.draft.as_ref().ok_or("Missing source")?;
         let digest = revision(draft.source());
@@ -387,10 +422,9 @@ impl PatternsStudio {
 
     pub fn review_proposal(&mut self, text: &str) -> Result<(), String> {
         self.ensure_editable()?;
-        let draft = self.draft.as_ref().unwrap();
         self.proposal.diff.clear();
         self.proposal.response = None;
-        let (_, diff) = preview(&self.proposal_base()?, draft.graph(), &self.config, text)?;
+        let (_, diff) = self.preview_proposal(text)?;
         self.proposal.diff = diff;
         self.proposal.response = Some(text.into());
         self.scroll_y = 0;
@@ -400,15 +434,13 @@ impl PatternsStudio {
     pub(super) fn apply_proposal(&mut self) -> Result<(), String> {
         self.ensure_editable()?;
         self.check_proposal_head()?;
-        let base = self.proposal_base()?;
-        let draft = self.draft.as_mut().unwrap();
         let response = self
             .proposal
             .response
             .as_deref()
             .ok_or("Review a proposal first")?;
-        let (graph, _) = preview(&base, draft.graph(), &self.config, response)?;
-        draft.patch(&graph)?;
+        let (graph, _) = self.preview_proposal(response)?;
+        self.draft.as_mut().unwrap().patch(&graph)?;
         self.sync_from_draft();
         self.proposal = Panel::default();
         self.notice = "Applied to draft".into();
