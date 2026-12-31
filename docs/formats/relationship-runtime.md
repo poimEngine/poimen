@@ -7,11 +7,21 @@ Pin the validated Flow v3 revision and call `poimen_config::patterns::compile_re
 - On successful child completion, deliver `reports[child]` to its owner attempt. This route has no activation input. Replayed completion cannot start the owner.
 - A consultation is a correlated side conversation between eligible peers. Scope its counter to run and directed node pair across attempts. Persist the request ID, one-based iteration and deadline before sending. A duplicate request reuses the receipt. Match the reply to the request ID. Pause on timeout or `IterationLimit`; neither result releases an input. Cancellation wins over late replies.
 - Project and user limits default to eager v2 execution. Set `[flow]
-demand_driven = true` in the user TOML, then start a saved v3 graph with `poimen pattern run <name> <goal> --workspace <id> --confirm`. Patterns Studio sends the same graph through the same event-run endpoint. The older managed `pattern start` command accepts v1/v2 graphs.
+demand_driven = true` in the user TOML, then start a saved v3 graph with `poimen pattern run <name> <goal> --workspace <id> --confirm`. For a saved v3 graph, Patterns Studio sends the library item ID, revision, task and request ID to the daemon. Retrying a confirmed start reuses its request ID. The older managed `pattern start` command accepts v1/v2 graphs.
+
+## Work from a task in Patterns Studio
+
+Press `P` in the task view, search with `/`, then press Enter on the gallery selection to remember the pattern for that task. In the Guide (`g`), check its scope, revision, account bindings and most recent recorded workspace use. From a personal pattern, `w` shows the project override destination before saving. Use `D` to delete an override and `R` to restore its retained revision.
+
+Press `b` for the dotted canvas. Arrows pan, Shift–arrows move the selected agent, `+` and `-` zoom, and `f` fits the graph. Use `c` on the source and target to select the connection and its ports. Submitting an existing connection removes it. Press `M` to jump to the selection in TOML, then `i` to type. Ctrl–Z and Ctrl–Y traverse the same edit history in both views.
+
+In Studio, `P` opens an assistant proposal. Select an account, review the outgoing prompt, then press `S` to send it. Review the returned diff and press `A` to apply it to the draft. Save with `w`; `r` opens the explicit run form.
 
 ## Inspect and complete a run
 
 `poimen pattern status <run-uuid> --workspace <id>` returns admission tickets, holders, and named routes. Each route identifies its producing node and output, receiving node and input, channel, and format. The SQLite transaction for launch pins the authored graph, installs all subscriptions and queues only the coordinator. Editing a source file leaves that run attached to its saved graph.
+
+In the TUI run view, `[` and `]` select a member. Press `o` for its conversation or terminal, `A` for accepted artifact evidence, or `P` to edit a future revision seeded from the running graph. Press `x`, then `y`, to stop outstanding work.
 
 Inside a worker, `poimen agent coord task-context` exposes its route descriptors. Publish a JSON envelope on the declared output topic. For example, a correction question on a text port can carry `{"format":"text","value":"Which field failed?"}`. Structured ports carry an object or array. Artifact ports carry a UUID reference. Resolve artifact content through the authorized artifact store. An actor can consume its declared inputs and produce its own declared outputs.
 

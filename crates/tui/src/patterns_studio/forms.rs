@@ -99,6 +99,10 @@ impl FormField {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum FormKind {
+    Prompt,
+    Rename,
+    Restore,
+    Wire { from: usize, to: usize },
     EditAgent { index: Option<usize> },
     EditTopic { index: Option<usize> },
     NewPattern,

@@ -87,6 +87,24 @@ impl ChatDock {
         self.push(chat);
     }
 
+    pub(crate) fn inspect(
+        &mut self,
+        workspace: String,
+        cwd: PathBuf,
+        config: &poimen_config::Config,
+        thread: Uuid,
+    ) {
+        if let Some(index) = self.existing_thread(&workspace, thread, usize::MAX) {
+            self.show(Some(index));
+            return;
+        }
+        let mut chat = Chat::new(&self.socket);
+        chat.host = self.host.clone();
+        chat.open(workspace, cwd, config);
+        chat.enter(thread, Mode::Read);
+        self.push(chat);
+    }
+
     fn push(&mut self, chat: Chat) {
         self.focus = Some(self.chats.len());
         self.chats.push(chat);

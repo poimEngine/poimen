@@ -17,11 +17,13 @@ pub(super) struct LaunchReview {
 impl PatternsStudio {
     pub(crate) fn select_for_run(&mut self, name: &str, goal: Option<&str>) -> Result<(), String> {
         self.filter.clear();
+        self.update_filter();
         self.selected_pattern = self
             .patterns
             .iter()
             .position(|p| p.name == name.trim_start_matches('@'))
             .ok_or("Pattern is not available in this workspace")?;
+        self.open_draft()?;
         self.open_run_form();
         if let (Some(form), Some(goal)) = (&mut self.form, goal) {
             form.fields[1].value = goal.to_owned();
@@ -64,6 +66,16 @@ impl PatternsStudio {
         let head = client
             .flow_head_until(&ws, &scope, name, deadline)
             .map_err(|e| e.to_string())?;
+        if let Some(lib) = &self.library
+            && p.tier != PatternTier::Builtin
+        {
+            let selected = lib.head(p.tier, name)?;
+            if (selected.id, selected.revision) != (head.id, head.revision) {
+                return Err(
+                    "The saved revision changed. Reload the diagram before launching.".into(),
+                );
+            }
+        }
         let (_, source) = client
             .open_flow_until(&ws, &scope, head.id, Some(head.revision), deadline)
             .map_err(|e| e.to_string())?;
@@ -81,7 +93,7 @@ impl PatternsStudio {
             scope,
             id: head.id,
             revision: head.revision,
-            request_id: Uuid::now_v7(),
+            request_id: self.run_request.unwrap_or_else(Uuid::now_v7),
             cwd,
             input_revision: poimen_daemon::controllers::patterns::result_hash(&brief),
             goal,
