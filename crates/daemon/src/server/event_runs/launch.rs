@@ -90,6 +90,7 @@ pub(super) fn start(shared: &Shared, conn: &UnixStream, action: Action) -> Outco
     {
         return Err(invalid(format!("{}: {}", d.path, d.message)));
     }
+    config.flow.bound_attempts(&mut flow, false);
     let slots = expand(&mut flow)?;
     let required_agents = slots.len();
     let estimated_bytes: u64 = slots
@@ -172,6 +173,9 @@ pub(super) fn start(shared: &Shared, conn: &UnixStream, action: Action) -> Outco
         .event_transaction(|| {
             let ts = now();
             let run = db.create_event_run(id, &ws, &pattern_name, &json, &goal, &cwd, task, ts)?;
+            if let Some(seconds) = config.flow.topic_lifetime(false) {
+                db.set_run_topic_lifetime(id, seconds)?;
+            }
             if let Some(uid) = task {
                 db.sync_task_from_event_run(uid, State::Starting, None, ts)?;
             }

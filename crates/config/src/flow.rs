@@ -11,6 +11,8 @@ pub struct FlowLimits {
     pub stream_buffer_bytes: u64,
     pub artifact_quota_bytes: u64,
     pub retention_days: u32,
+    attempts_set: bool,
+    topic_ttl_set: bool,
 }
 
 impl Default for FlowLimits {
@@ -25,11 +27,36 @@ impl Default for FlowLimits {
             stream_buffer_bytes: 65_536,
             artifact_quota_bytes: 1_073_741_824,
             retention_days: 30,
+            attempts_set: false,
+            topic_ttl_set: false,
         }
     }
 }
 
 impl FlowLimits {
+    /// Freeze the effective limit into the executable copy. Unconfigured legacy runs retain their original graph.
+    pub fn bound_attempts(&self, flow: &mut poimen_domain::flow::Flow, demand_driven: bool) {
+        if !demand_driven && !self.attempts_set {
+            return;
+        }
+        if flow
+            .max_attempts
+            .unwrap_or(poimen_domain::flow::DEFAULT_MAX_ATTEMPTS)
+            > self.max_attempts
+        {
+            flow.max_attempts = Some(self.max_attempts);
+        }
+        for node in &mut flow.nodes {
+            if node.max_attempts.is_some_and(|n| n > self.max_attempts) {
+                node.max_attempts = Some(self.max_attempts);
+            }
+        }
+    }
+
+    pub fn topic_lifetime(&self, demand_driven: bool) -> Option<u64> {
+        (demand_driven || self.topic_ttl_set).then_some(self.topic_ttl_secs)
+    }
+
     pub const KEYS: [&'static str; 9] = [
         "flow.demand_driven",
         "flow.max_ready",
@@ -176,6 +203,8 @@ impl FlowPatch {
                 .artifact_quota_bytes
                 .unwrap_or(base.artifact_quota_bytes),
             retention_days: self.retention_days.unwrap_or(base.retention_days),
+            attempts_set: base.attempts_set || self.max_attempts.is_some(),
+            topic_ttl_set: base.topic_ttl_set || self.topic_ttl_secs.is_some(),
         }
     }
 }

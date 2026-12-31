@@ -48,3 +48,29 @@ fn errors_identify_the_offending_field_and_scope() {
         assert_eq!(error.file, "bad.toml");
     }
 }
+
+#[test]
+fn retry_limits_tighten_only_explicit_or_opted_in_legacy_plans() {
+    let doc = include_bytes!("../../../tests/fixtures/flows/review.json");
+    let mut flow = poimen_domain::flow::Flow::from_json(doc).unwrap();
+    flow.max_attempts = Some(8);
+    flow.nodes[0].max_attempts = Some(6);
+    let legacy = FlowLimits::default();
+    legacy.bound_attempts(&mut flow, false);
+    assert_eq!(flow.max_attempts, Some(8));
+    assert_eq!(legacy.topic_lifetime(false), None);
+    let limits = resolve(
+        Some((
+            "schema_version = 1\n[flow]\nmax_attempts = 2\ntopic_ttl_secs = 12",
+            "u",
+        )),
+        None,
+    )
+    .unwrap()
+    .config
+    .flow;
+    limits.bound_attempts(&mut flow, false);
+    assert_eq!(flow.max_attempts, Some(2));
+    assert_eq!(flow.nodes[0].max_attempts, Some(2));
+    assert_eq!(limits.topic_lifetime(false), Some(12));
+}

@@ -13,3 +13,7 @@ Set these values in the TOML configuration under `[flow]`. A project may tighten
 | `stream_buffer_bytes` | 65,536 | 1,024 to 16,777,216 | bytes per stream |
 | `artifact_quota_bytes` | 1,073,741,824 | 1,024 to 1,099,511,627,776 | bytes of artifacts |
 | `retention_days` | 30 | 1 to 3,650 | days of history |
+
+A new run freezes its attempt ceiling. A lower node-specific limit still applies. Legacy runs keep their authored retry budget unless the operator explicitly configures a ceiling.
+
+Topic lifetime starts when a run reaches a terminal state. The collector removes up to 128 delivered message rows per transaction. A pending group lease keeps its unread offsets, and a paused run retains its topics. Pre-existing runs retain their original policy. The durable recovery journal has a separate retention lifecycle.
