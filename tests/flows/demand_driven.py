@@ -4,6 +4,7 @@ import json
 import os
 from pathlib import Path
 import signal
+import shlex
 import subprocess
 import sys
 import tempfile
@@ -11,7 +12,7 @@ import time
 import uuid
 
 
-def verify(binary, directory):
+def verify(binary, directory, relational=False):
     root = Path(directory)
     runtime = root / "run"
     config = root / "config"
@@ -67,7 +68,12 @@ consumes = ["work"]
 
     def boot():
         process = subprocess.Popen(args + ["daemon"], env=env)
-        wait(lambda: call("list"), lambda _: process.poll() is None)
+        try:
+            wait(lambda: call("workspace", "list"), lambda _: process.poll() is None)
+        except BaseException:
+            process.terminate()
+            process.wait(timeout=10)
+            raise
         return process
 
     daemon = boot()
@@ -75,6 +81,67 @@ consumes = ["work"]
     run = None
     try:
         ws = call("workspace", "new")["workspace"]
+        if relational:
+            source = Path(__file__).resolve().parents[1] / "fixtures" / "flows" / "relationships-v3.toml"
+            (patterns / "review.toml").write_bytes(source.read_bytes())
+            launched = call("pattern", "run", "review", "review offline", "--workspace", ws, "--cwd", str(project), "--no-worktree", "--command", "/bin/sh", "--confirm")
+            run = launched["run_uid"]
+            status = lambda: call("pattern", "status", run, "--workspace", ws)
+            live = lambda node: wait(status, lambda s: any(a["node_id"] == node for a in s["agents"]))
+            def coord(node, *command, ok=True):
+                pane = next(a["pane"] for a in live(node)["agents"] if a["node_id"] == node)
+                result = root / str(uuid.uuid4())
+                invocation = shlex.join(args + ["agent", "coord", *command])
+                line = f"{invocation} > {result}.json 2>&1; echo $? > {result}.exit"
+                p = subprocess.run(args + ["pane","run",pane,line],env=env,capture_output=True,timeout=12)
+                assert p.returncode == 0, p.stderr
+                wait(lambda: result.with_suffix(".exit").is_file() and result.with_suffix(".exit").read_text().strip(), bool)
+                rc = int(result.with_suffix(".exit").read_text())
+                out = result.with_suffix(".json").read_text()
+                assert (rc == 0) == ok, (node,command,rc,out)
+                return out
+            routes = launched["routes"]
+            def route(src, dst, kind):
+                return next(r for r in routes if r["source"]["node"]==src and r["destination"]==dst and r["kind"]==kind)
+            def emit(r, value, *, actor=None, message=None, reply=None, ok=True, fmt=None):
+                event = str(uuid.uuid4()) if message is None else message
+                payload = json.dumps({"format":fmt or r["source"]["format"],"value":value})
+                coord(actor or r["source"]["node"], "topic-publish","--topic",r["topic"],"--message-uid",event,
+                      "--payload",payload,*(["--key",reply] if reply else []),ok=ok)
+                return event
+            assert len(live("lead")["agents"]) == 1
+            (patterns / "review.toml").unlink()
+            brief = route("lead","coder","delegation")
+            emit(brief, {"task":"fixture"},fmt="unknown",ok=False)
+            emit(brief, {"task":"fixture"})
+            live("coder")
+            assert all(a["node_id"]!="review" for a in status()["agents"])
+            emit(route("lead","tester","feed"), {"test":True})
+            live("tester")
+            question = route("coder","tester","request")
+            reply = route("tester","coder","reply")
+            first = emit(question, "please check the correction")
+            emit(reply, {"ok": True},reply=str(uuid.uuid4()),ok=False)
+            emit(reply, {"ok": True},reply=first)
+            emit(reply, {"ok": True},reply=first,ok=False)
+            patch = route("coder","review","feed")
+            emit(patch,str(uuid.uuid4()),actor="tester",ok=False)
+            emit(patch,str(uuid.uuid4()))
+            assert all(a["node_id"]!="review" for a in status()["agents"])
+            emit(route("coder","lead","report"),str(uuid.uuid4()))
+            coord("coder","report-done","--summary","corrected patch")
+            coord("lead","report-done","--summary","early",ok=False)
+            event = str(uuid.uuid4())
+            for _ in range(2):
+                emit(route("tester","review","feed"),{"ok":True},message=event)
+            assert len(live("review")["tickets"]) == 4
+            coord("tester","report-done","--summary","tested")
+            coord("review","report-done","--summary","approved")
+            coord("lead","report-done","--summary","completed the review")
+            assert status()["state"] == "done"
+            print(json.dumps({"format_version":3,"nodes":4,"initial_holders":1,"correlated_corrections":1,
+                              "source_removed":True,"final_state":"done"}))
+            return
         initial = call("pattern", "run", "leased", "offline fixture", "--workspace", ws,
                        "--cwd", str(project), "--no-worktree", "--command", "/bin/sh", "--confirm")
         run = initial["run_uid"]
@@ -112,4 +179,4 @@ consumes = ["work"]
 
 if __name__ == "__main__":
     with tempfile.TemporaryDirectory(prefix="flow-") as directory:
-        verify(Path(sys.argv[1]).resolve(), directory)
+        verify(Path(sys.argv[1]).resolve(), directory, "--relations" in sys.argv[2:])

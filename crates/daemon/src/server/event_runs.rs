@@ -1,6 +1,7 @@
 //! Flow v2 operator controls and authenticated agent context. The store is the
 //! authority for membership. No holder IPC while holding the writer lock.
 mod launch;
+mod relations;
 mod scheduler;
 use super::{Shared, Store, err, handle_stop, lock, probe_with_timeout, session_dir};
 use crate::store::event_runs::{EventAgentRecord, EventRunRecord, EventRunState as State};
@@ -133,7 +134,7 @@ fn status(db: &Store, r: &EventRunRecord) -> Outcome<Value> {
     Ok(
         json!({"ok":true,"run_uid":r.run_uid,"workspace":r.workspace,"pattern":r.pattern_name,"goal":r.goal,
         "state":r.state,"reason":r.reason,"task_uid":r.task_uid,"agents":rows,"topics":topics,
-        "schedule":if scheduled {"on_demand"} else {"eager"}, "tickets":tickets}),
+        "routes":db.flow_route_descriptors(r.run_uid).map_err(internal)?, "schedule":if scheduled {"on_demand"} else {"eager"}, "tickets":tickets}),
     )
 }
 
@@ -202,11 +203,44 @@ pub(super) fn agent(
             .and_then(|uid| db.task_by_uid(&run.workspace, uid).ok().flatten());
         return Ok(
             json!({"run_uid":id,"task_uid":run.task_uid,"task":task,"goal":run.goal,"pattern":run.pattern_name,
+            "routes":db.flow_route_descriptors(id).map_err(internal)?.into_iter().filter(|r|r["source"]["node"]==agent.node_id || r["destination"]==agent.node_id).collect::<Vec<_>>(),
             "state":run.state,"persona":persona,"agent":agent,"coordinator":flow.coordinator,"topics":flow.topics,"nodes":topology}),
         );
     }
     if run.state.suppresses_wake() {
         return Err((ErrorCode::InvalidState, "run paused or finished".into()));
+    }
+    if flow.version == poimen_domain::flow::VERSION_V3
+        && let Coordination::ReportDone { ref summary } = action
+    {
+        if summary.trim().is_empty() || summary.len() > 1024 {
+            return Err(invalid("expected 1..1024 bytes"));
+        }
+        if agent.node_id == flow.coordinator
+            && !db
+                .flow_children_complete(id, &flow.coordinator)
+                .map_err(internal)?
+        {
+            return Err((
+                ErrorCode::InvalidState,
+                "pending child completions or consultations".into(),
+            ));
+        }
+        if !db
+            .acknowledge_flow_node(attempt, summary, now())
+            .map_err(internal)?
+        {
+            return Err((
+                ErrorCode::InvalidState,
+                "publish the required outputs before completing this node".into(),
+            ));
+        }
+        if agent.node_id != flow.coordinator {
+            let _ = shared.flow_wake.try_send(());
+            return Ok(
+                json!({"ok":true,"run_uid":id,"completed_node":agent.node_id,"attempt_uid":attempt}),
+            );
+        }
     }
     let (state, reason) = match action {
         Coordination::ReportBlocked { reason, details } if !reason.trim().is_empty() => (

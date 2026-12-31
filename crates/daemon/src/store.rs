@@ -43,6 +43,7 @@ pub(crate) mod results;
 pub use effects::{Receipt, ResourceCommand};
 pub(crate) mod clients;
 pub(crate) mod event_runs;
+mod flow_routes;
 pub(crate) mod flow_tickets;
 mod journal;
 pub(crate) mod ledger;

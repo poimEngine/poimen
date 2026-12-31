@@ -87,6 +87,7 @@ fn denied_binding(node: &str, vendor: &str) -> Failure {
 }
 
 fn step(shared: &Shared) -> io::Result<bool> {
+    lock(&shared.store).expire_flow_consultations(now())?;
     let retiring = lock(&shared.store).retiring_flow_holder(now())?;
     if let Some((attempt, session)) = retiring {
         let id = SessionId::new(session);
@@ -179,11 +180,16 @@ fn spawn(shared: &Shared, t: &FlowTicket) -> Outcome<()> {
             "configuration, skill or account binding changed after confirmation".into(),
         ));
     }
-    let node = flow
+    let mut node = flow
         .nodes
         .iter()
         .find(|n| n.id == t.node_id)
-        .ok_or_else(|| invalid("node absent from immutable run snapshot"))?;
+        .ok_or_else(|| invalid("node absent from immutable run snapshot"))?
+        .clone();
+    if flow.version == poimen_domain::flow::VERSION_V3 {
+        let routes = super::relations::routes(flow.compile_relationships().map_err(invalid)?);
+        super::relations::connect(&mut node, &flow.coordinator, &routes);
+    }
     let workspace = run.workspace.parse().map_err(invalid)?;
     launch::Launch {
         shared,
@@ -199,5 +205,5 @@ fn spawn(shared: &Shared, t: &FlowTicket) -> Outcome<()> {
         no_worktree: options.no_worktree,
         command: options.command.as_deref(),
     }
-    .spawn(node, t.replica_index, &t.agent_name)
+    .spawn(&node, t.replica_index, &t.agent_name)
 }

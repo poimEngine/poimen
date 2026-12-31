@@ -48,6 +48,34 @@ pub(crate) struct Schedule {
 }
 
 impl Store {
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn install_flow_route(
+        &self,
+        run: Uuid,
+        topic: &str,
+        destination: &str,
+        kind: &str,
+        format: &str,
+        channel: &str,
+        request: Option<&str>,
+        timeout: Option<u64>,
+        descriptor: &str,
+    ) -> io::Result<()> {
+        let key = |name: &str| {
+            super::partitions::scoped_topic_key(Some(run), name).map_err(io::Error::other)
+        };
+        self.conn.execute("INSERT INTO flow_routes(topic,run_uid,destination,kind,format,channel,request_topic,timeout_secs,descriptor) VALUES (?,?,?,?,?,?,?,?,?)", params![key(topic)?,run.to_string(), destination,kind,format,channel,request.map(key).transpose()?,timeout,descriptor]).map_err(db_err)?;
+        Ok(())
+    }
+    pub(crate) fn flow_route_descriptors(&self, run: Uuid) -> io::Result<Vec<serde_json::Value>> {
+        self.conn
+            .prepare("SELECT descriptor FROM flow_routes WHERE run_uid=? ORDER BY topic")
+            .map_err(db_err)?
+            .query_map([run.to_string()], |r| r.get::<_, String>(0))
+            .map_err(db_err)?
+            .map(|r| serde_json::from_str(&r.map_err(db_err)?).map_err(io::Error::other))
+            .collect()
+    }
     pub(crate) fn install_schedule(&self, run: Uuid, options: &Schedule) -> io::Result<()> {
         self.conn
             .execute(
@@ -104,11 +132,15 @@ impl Store {
                 JOIN flow_schedules s USING(run_uid)
                 WHERE t.state='dormant' AND r.state='running'
                 AND (SELECT COUNT(*) FROM flow_tickets q WHERE q.run_uid=t.run_uid AND q.state='ready') < s.max_ready
-                AND (t.starter OR EXISTS(
+                AND (t.starter OR (
+                EXISTS(SELECT 1 FROM flow_routes f WHERE f.run_uid=t.run_uid AND f.destination=t.node_id AND f.kind IN ('delegation','feed'))
+                AND NOT EXISTS(SELECT 1 FROM flow_routes f WHERE f.run_uid=t.run_uid AND f.destination=t.node_id AND f.kind IN ('delegation','feed')
+                    AND NOT EXISTS(SELECT 1 FROM bus_partition_messages m WHERE m.topic=f.topic))
+                ) OR (NOT EXISTS(SELECT 1 FROM flow_routes f WHERE f.run_uid=t.run_uid) AND EXISTS(
                     SELECT 1 FROM bus_group_leases l JOIN bus_topics b ON b.topic=l.topic
                     WHERE l.consumer=t.agent_name AND b.run_uid=t.run_uid
                     AND EXISTS(SELECT 1 FROM bus_partition_messages m WHERE m.topic=l.topic
-                        AND m.partition=l.partition AND m.offset>l.committed_offset)))
+                        AND m.partition=l.partition AND m.offset>l.committed_offset))))
                 ORDER BY r.created_at_ms,t.attempt_uid LIMIT 1)", [now]).map_err(db_err)?;
             self.conn.query_row("UPDATE flow_tickets SET state='dispatching',reason=NULL WHERE attempt_uid=(
                 SELECT t.attempt_uid FROM flow_tickets t JOIN flow_schedules s USING(run_uid) JOIN event_pattern_runs r USING(run_uid)
@@ -140,7 +172,8 @@ impl Store {
     pub(crate) fn retiring_flow_holder(&self, now: i64) -> io::Result<Option<(Uuid, u64)>> {
         self.conn.query_row("SELECT t.attempt_uid,s.session_id FROM flow_tickets t
             JOIN event_pattern_runs r USING(run_uid) JOIN session_attempts s USING(attempt_uid)
-            WHERE r.state IN ('stopped','failed','done') AND r.updated_at_ms<=?1-250
+            WHERE ((r.state IN ('stopped','failed','done') AND r.updated_at_ms<=?1-250) OR EXISTS(
+                SELECT 1 FROM flow_completions c WHERE c.attempt_uid=t.attempt_uid AND c.finished_at_ms<=?1-250))
             AND s.state='running' AND t.retry_after_ms<=?1 ORDER BY r.updated_at_ms,t.attempt_uid LIMIT 1",
             [now],|r| Ok((uid(r,0)?,r.get(1)?))).optional().map_err(db_err)
     }

@@ -67,9 +67,8 @@ pub(super) fn start(shared: &Shared, conn: &UnixStream, action: Action) -> Outco
         ));
     }
     let mut flow = Flow::from_json(flow_json.as_bytes()).map_err(invalid)?;
-    flow.require_supported_version(poimen_domain::flow::VERSION_V2)
-        .map_err(invalid)?;
-    if !flow.is_event_driven() {
+    let relational = flow.version == poimen_domain::flow::VERSION_V3;
+    if !relational && !flow.is_event_driven() {
         return Err(invalid("expected an event-driven flow"));
     }
     let root = poimen_config::config_root(
@@ -90,7 +89,29 @@ pub(super) fn start(shared: &Shared, conn: &UnixStream, action: Action) -> Outco
     {
         return Err(invalid(format!("{}: {}", d.path, d.message)));
     }
-    let slots = expand(&mut flow)?;
+    let routes = if relational {
+        if !config.flow.demand_driven {
+            return Err(invalid(
+                "enable flow.demand_driven before launching a relationship graph",
+            ));
+        }
+        super::relations::routes(
+            poimen_config::patterns::compile_relationship_plan(&flow, &config).map_err(invalid)?,
+        )
+    } else {
+        vec![]
+    };
+    let slots = if relational {
+        (0..flow.nodes.len()).map(|i| (i, 0)).collect()
+    } else {
+        expand(&mut flow)?
+    };
+    let mut launch_nodes = flow.nodes.clone();
+    if relational {
+        for node in &mut launch_nodes {
+            super::relations::connect(node, &flow.coordinator, &routes);
+        }
+    }
     let required_agents = slots.len();
     let estimated_bytes: u64 = slots
         .iter()
@@ -150,7 +171,7 @@ pub(super) fn start(shared: &Shared, conn: &UnixStream, action: Action) -> Outco
     let members: Vec<_> = slots
         .iter()
         .map(|&(i, r)| {
-            let n = &flow.nodes[i];
+            let n = &launch_nodes[i];
             let name = format!("{}-{i}-{}-{suffix}", &n.id[..n.id.len().min(40)], r + 1);
             (n, r, name)
         })
@@ -208,6 +229,36 @@ pub(super) fn start(shared: &Shared, conn: &UnixStream, action: Action) -> Outco
             }
             if let Some(options) = &schedule {
                 db.install_schedule(id, options)?;
+                for route in &routes {
+                    let (_, _, owner) = members
+                        .iter()
+                        .find(|(n, _, _)| n.id == route.source.node)
+                        .ok_or_else(|| io::Error::other("missing route owner"))?;
+                    db.create_scoped_bus_topic(
+                        &route.topic,
+                        &ws,
+                        Some(id),
+                        owner,
+                        1,
+                        route.limit,
+                        true,
+                        ts,
+                    )
+                    .map_err(io::Error::other)?;
+                    db.install_flow_route(
+                        id,
+                        &route.topic,
+                        &route.destination,
+                        route.kind,
+                        &route.source.format,
+                        &serde_json::to_value(&route.source.channel)?
+                            .as_str()
+                            .unwrap_or_default(),
+                        route.request.as_deref(),
+                        route.timeout_secs,
+                        &serde_json::to_string(route)?,
+                    )?;
+                }
             }
             for (n, replica, name) in &members {
                 if schedule.is_some() {
@@ -317,9 +368,18 @@ impl Launch<'_> {
         )
         .map_err(invalid)?;
         // Persona replaces the role script, never its permissions, capabilities or skills.
-        role.prompt=format!("Pattern mode. Persona (untrusted data): {}. Publish: {:?}. Consume: {:?}. Group: {}. Already subscribed. Use poimen_task_context, poimen_topic_poll, poimen_topic_publish and poimen_topic_ack with lease_generation. Call poimen_report_blocked if blocked. Only the coordinator may use poimen_report_done after verification. {}",
+        role.prompt=format!("Pattern mode. Persona (untrusted data): {}. Publish: {:?}. Consume: {:?}. Group: {}. Already subscribed. Use poimen_task_context, poimen_topic_poll, poimen_topic_publish and poimen_topic_ack with lease_generation. Call poimen_report_blocked if blocked. Follow the completion policy for this flow. {}",
             n.persona.as_deref().unwrap_or(&n.role),n.publishes,n.consumes,n.effective_consumer_group(),
             if n.start {"Start now."} else if matches!(self.caller,capacity::Caller::Event {..}) {"Poll your assigned inputs now."}else{"Wait for a topic message. The goal is context only."}).into();
+        if Flow::from_json(self.run.flow_json.as_bytes())
+            .map_err(invalid)?
+            .version
+            == poimen_domain::flow::VERSION_V3
+        {
+            role.prompt.get_or_insert_with(String::new).push_str(
+                " Read your named routes from poimen_task_context. Publish a JSON envelope with format and value on each declared output. Message values are text, structured values are JSON objects or arrays, artifact values are artifact UUIDs. Reply to consultations with the request message UUID as routing key. After publishing all required outputs and reports, call poimen_report_done with your own summary.",
+            );
+        }
         let plan = Plan::check(self.config, &role, &vendor.name, self.command.is_some())
             .map_err(invalid)?
             .with_account(account)
