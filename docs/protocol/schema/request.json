@@ -6,6 +6,378 @@
           "additionalProperties": false,
           "properties": {
             "action": {
+              "const": "list",
+              "type": "string"
+            },
+            "cursor": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/Cursor"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "deleted": {
+              "default": false,
+              "type": "boolean"
+            },
+            "limit": {
+              "format": "uint8",
+              "maximum": 255,
+              "minimum": 0,
+              "type": "integer"
+            },
+            "query": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "action",
+            "query",
+            "limit"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "action": {
+              "const": "open",
+              "type": "string"
+            },
+            "id": {
+              "format": "uuid",
+              "type": "string"
+            },
+            "offset": {
+              "format": "uint32",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "revision": {
+              "format": "uuid",
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
+          "required": [
+            "action",
+            "id",
+            "offset"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "description": "Uploads are connection-local. A new Begin discards the previous upload.",
+          "properties": {
+            "action": {
+              "const": "begin",
+              "type": "string"
+            },
+            "edit": {
+              "$ref": "#/$defs/Edit"
+            }
+          },
+          "required": [
+            "action",
+            "edit"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "action": {
+              "const": "append",
+              "type": "string"
+            },
+            "offset": {
+              "format": "uint32",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "text": {
+              "type": "string"
+            },
+            "upload": {
+              "format": "uuid",
+              "type": "string"
+            }
+          },
+          "required": [
+            "action",
+            "upload",
+            "offset",
+            "text"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "action": {
+              "const": "save",
+              "type": "string"
+            },
+            "upload": {
+              "format": "uuid",
+              "type": "string"
+            }
+          },
+          "required": [
+            "action",
+            "upload"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "action": {
+              "const": "rename",
+              "type": "string"
+            },
+            "base": {
+              "format": "uuid",
+              "type": "string"
+            },
+            "id": {
+              "format": "uuid",
+              "type": "string"
+            },
+            "name": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "action",
+            "id",
+            "base",
+            "name"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "action": {
+              "const": "duplicate",
+              "type": "string"
+            },
+            "id": {
+              "format": "uuid",
+              "type": "string"
+            },
+            "name": {
+              "type": "string"
+            },
+            "revision": {
+              "format": "uuid",
+              "type": "string"
+            }
+          },
+          "required": [
+            "action",
+            "id",
+            "revision",
+            "name"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "action": {
+              "const": "delete",
+              "type": "string"
+            },
+            "base": {
+              "format": "uuid",
+              "type": "string"
+            },
+            "id": {
+              "format": "uuid",
+              "type": "string"
+            }
+          },
+          "required": [
+            "action",
+            "id",
+            "base"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "action": {
+              "const": "restore",
+              "type": "string"
+            },
+            "base": {
+              "format": "uuid",
+              "type": "string"
+            },
+            "id": {
+              "format": "uuid",
+              "type": "string"
+            },
+            "revision": {
+              "format": "uuid",
+              "type": "string"
+            }
+          },
+          "required": [
+            "action",
+            "id",
+            "base",
+            "revision"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "action": {
+              "const": "changes",
+              "type": "string"
+            },
+            "after": {
+              "format": "uint64",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "limit": {
+              "format": "uint8",
+              "maximum": 255,
+              "minimum": 0,
+              "type": "integer"
+            }
+          },
+          "required": [
+            "action",
+            "after",
+            "limit"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "action": {
+              "const": "start",
+              "type": "string"
+            },
+            "cwd": {
+              "type": "string"
+            },
+            "goal": {
+              "type": "string"
+            },
+            "id": {
+              "format": "uuid",
+              "type": "string"
+            },
+            "input_revision": {
+              "type": "string"
+            },
+            "request_id": {
+              "format": "uuid",
+              "type": "string"
+            },
+            "revision": {
+              "format": "uuid",
+              "type": "string"
+            }
+          },
+          "required": [
+            "action",
+            "id",
+            "revision",
+            "request_id",
+            "cwd",
+            "input_revision",
+            "goal"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "action": {
+              "const": "refresh",
+              "type": "string"
+            }
+          },
+          "required": [
+            "action"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "action": {
+              "const": "set_limits",
+              "type": "string"
+            },
+            "history_days": {
+              "format": "uint32",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "max_bytes": {
+              "format": "uint64",
+              "minimum": 0,
+              "type": "integer"
+            }
+          },
+          "required": [
+            "action",
+            "history_days",
+            "max_bytes"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "action": {
+              "const": "storage",
+              "type": "string"
+            }
+          },
+          "required": [
+            "action"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "action": {
+              "const": "collect",
+              "type": "string"
+            }
+          },
+          "required": [
+            "action"
+          ],
+          "type": "object"
+        }
+      ]
+    },
+    "Command2": {
+      "oneOf": [
+        {
+          "additionalProperties": false,
+          "properties": {
+            "action": {
               "const": "preview",
               "type": "string"
             },
@@ -101,6 +473,25 @@
         }
       ]
     },
+    "Cursor": {
+      "additionalProperties": false,
+      "properties": {
+        "after": {
+          "format": "uuid",
+          "type": "string"
+        },
+        "snapshot": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "snapshot",
+        "after"
+      ],
+      "type": "object"
+    },
     "Dependency": {
       "additionalProperties": false,
       "properties": {
@@ -141,6 +532,44 @@
         "from",
         "to",
         "input"
+      ],
+      "type": "object"
+    },
+    "Edit": {
+      "additionalProperties": false,
+      "properties": {
+        "base": {
+          "format": "uuid",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "format": {
+          "$ref": "#/$defs/Format"
+        },
+        "id": {
+          "description": "None for a new pattern. Updates require both fields.",
+          "format": "uuid",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "name": {
+          "type": "string"
+        },
+        "tags": {
+          "default": [],
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "name",
+        "format"
       ],
       "type": "object"
     },
@@ -239,6 +668,13 @@
         "hierarchical",
         "blackboard",
         "market"
+      ],
+      "type": "string"
+    },
+    "Format": {
+      "enum": [
+        "toml",
+        "json"
       ],
       "type": "string"
     },
@@ -531,6 +967,31 @@
     },
     "Operation": {
       "oneOf": [
+        {
+          "additionalProperties": false,
+          "properties": {
+            "command": {
+              "$ref": "#/$defs/Command"
+            },
+            "method": {
+              "const": "flow_library",
+              "type": "string"
+            },
+            "scope": {
+              "$ref": "#/$defs/Scope"
+            },
+            "workspace": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "method",
+            "workspace",
+            "scope",
+            "command"
+          ],
+          "type": "object"
+        },
         {
           "additionalProperties": false,
           "description": "Only the local operator can issue, inspect or withdraw client grants.",
@@ -2562,7 +3023,7 @@
           "description": "Operator-only preview, approval and lifecycle of a pinned remote task.",
           "properties": {
             "command": {
-              "$ref": "#/$defs/Command"
+              "$ref": "#/$defs/Command2"
             },
             "method": {
               "const": "thread_context",
@@ -2911,6 +3372,40 @@
         "admin"
       ],
       "type": "string"
+    },
+    "Scope": {
+      "oneOf": [
+        {
+          "additionalProperties": false,
+          "properties": {
+            "scope": {
+              "const": "user",
+              "type": "string"
+            }
+          },
+          "required": [
+            "scope"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "root": {
+              "type": "string"
+            },
+            "scope": {
+              "const": "project",
+              "type": "string"
+            }
+          },
+          "required": [
+            "scope",
+            "root"
+          ],
+          "type": "object"
+        }
+      ]
     },
     "Selection": {
       "additionalProperties": false,

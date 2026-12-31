@@ -1,0 +1,192 @@
+use super::{Outcome, Session, lock};
+use crate::store::library::{Change, valid_edit};
+use poimen_protocol::v2::{
+    Reply,
+    library::{Answer, CHUNK_BYTES, Command, Edit, Scope},
+};
+use std::path::{Path, PathBuf};
+use uuid::Uuid;
+
+pub(super) struct Pending {
+    id: Uuid,
+    workspace: String,
+    scope: String,
+    edit: Edit,
+    text: String,
+}
+
+fn location(scope: Scope) -> Outcome<(String, PathBuf)> {
+    match scope {
+        Scope::User => {
+            let root = poimen_config::config_root(
+                std::env::var_os("XDG_CONFIG_HOME").as_deref(),
+                std::env::var_os("HOME").as_deref(),
+            )
+            .map_err(|_| "invalid_catalog")?;
+            Ok(("user".into(), root.join("poimen/patterns")))
+        }
+        Scope::Project { root } => {
+            let dir = Path::new(&root);
+            if !dir.is_absolute()
+                || !dir.is_dir()
+                || dir.canonicalize().as_deref().ok() != Some(dir)
+            {
+                return Err("invalid_cwd");
+            }
+            Ok((format!("project:{root}"), dir.join(".poimen/patterns")))
+        }
+    }
+}
+impl Session<'_> {
+    pub(super) fn library(
+        &mut self,
+        workspace: &str,
+        scope: Scope,
+        cmd: Command,
+        deadline: u64,
+    ) -> Outcome<Reply> {
+        if self.client {
+            return Err("forbidden");
+        }
+        self.operator(workspace)?;
+        let (scope, dir) = location(scope)?;
+        let matches_scope = |p: &Pending| p.scope == scope && p.workspace == workspace;
+        let result = match cmd {
+            Command::Start {
+                id,
+                revision,
+                request_id,
+                cwd,
+                input_revision,
+                goal,
+            } => {
+                let flow = lock(&self.shared.store).library_flow(&scope, id, revision)?;
+                match self.start_pattern(
+                    request_id,
+                    workspace.into(),
+                    cwd,
+                    flow,
+                    input_revision,
+                    goal,
+                    Some(revision),
+                    deadline,
+                )? {
+                    Reply::Committed {
+                        uid,
+                        resource_version,
+                        generation,
+                    } => Answer::Started {
+                        uid,
+                        resource_version,
+                        generation,
+                    },
+                    _ => return Err("internal"),
+                }
+            }
+            Command::Begin { edit } => {
+                valid_edit(&edit)?;
+                let upload = Uuid::now_v7();
+                self.library_upload = Some(Pending {
+                    id: upload,
+                    workspace: workspace.into(),
+                    scope: scope.clone(),
+                    edit,
+                    text: String::new(),
+                });
+                Answer::Upload { upload, offset: 0 }
+            }
+            Command::Append {
+                upload,
+                offset,
+                text,
+            } => {
+                let pending = self
+                    .library_upload
+                    .as_mut()
+                    .filter(|p| p.id == upload && matches_scope(p))
+                    .ok_or("not_found")?;
+                if pending.text.len() != offset as usize
+                    || text.is_empty()
+                    || text.len() > CHUNK_BYTES
+                    || pending.text.len() + text.len() > poimen_domain::flow::MAX_DOCUMENT_BYTES
+                {
+                    return Err("invalid_request");
+                }
+                pending.text.push_str(&text);
+                Answer::Upload {
+                    upload,
+                    offset: pending.text.len() as u32,
+                }
+            }
+            cmd => {
+                let mut store = lock(&self.shared.store);
+                match cmd {
+                    Command::Storage => store.library_storage(&scope, false)?,
+                    Command::Collect => store.library_storage(&scope, true)?,
+                    Command::SetLimits {
+                        history_days,
+                        max_bytes,
+                    } => {
+                        store.library_limits(&scope, history_days, max_bytes)?;
+                        store.library_storage(&scope, false)?
+                    }
+                    Command::Refresh => Answer::Refreshed {
+                        files: store.library_refresh(&scope, &dir)?,
+                    },
+                    Command::List {
+                        query,
+                        cursor,
+                        limit,
+                        deleted,
+                    } => {
+                        store.library_discover(&scope, &dir)?;
+                        store.library_page(&scope, &query, cursor, limit, deleted)?
+                    }
+                    Command::Open {
+                        id,
+                        revision,
+                        offset,
+                    } => store.library_open(&scope, id, revision, offset)?,
+                    Command::Changes { after, limit } => {
+                        store.library_changes(&scope, after, limit)?
+                    }
+                    cmd => {
+                        store.library_flush(&scope, &dir, false)?;
+                        let entry = match cmd {
+                            Command::Save { upload } => {
+                                if !self
+                                    .library_upload
+                                    .as_ref()
+                                    .is_some_and(|p| p.id == upload && matches_scope(p))
+                                {
+                                    return Err("not_found");
+                                }
+                                let p = self.library_upload.take().ok_or("not_found")?;
+                                store.library_save(&scope, &p.edit, &p.text)?
+                            }
+                            Command::Rename { id, base, name } => {
+                                store.library_change(&scope, id, base, Change::Rename(name))?
+                            }
+                            Command::Duplicate { id, revision, name } => store.library_change(
+                                &scope,
+                                id,
+                                revision,
+                                Change::Duplicate(name),
+                            )?,
+                            Command::Delete { id, base } => {
+                                store.library_change(&scope, id, base, Change::Delete)?
+                            }
+                            Command::Restore { id, base, revision } => {
+                                store.library_change(&scope, id, base, Change::Restore(revision))?
+                            }
+                            _ => return Err("invalid_request"),
+                        };
+                        store.library_flush(&scope, &dir, false)?;
+                        Answer::Saved { entry }
+                    }
+                }
+            }
+        };
+        Ok(Reply::FlowLibrary { result })
+    }
+}

@@ -875,3 +875,20 @@ pub fn validate_generated_proposal(
 pub fn preview_toml(flow: &Flow) -> Result<String, String> {
     toml::to_string_pretty(flow).map_err(|e| e.to_string())
 }
+
+/// A directory selected by a local operator for standalone pattern sources.
+pub fn check_library_dir(dir: &Path) -> std::io::Result<bool> {
+    check_root(dir)
+}
+
+pub fn read_library_source(path: &Path) -> std::io::Result<String> {
+    check_root(path.parent().ok_or(std::io::ErrorKind::InvalidInput)?)?;
+    read_limited(path, MAX_DOCUMENT_BYTES as u64, None)
+}
+
+pub fn write_library_source(path: &Path, content: &str, replace: bool) -> std::io::Result<()> {
+    let dir = path.parent().ok_or(std::io::ErrorKind::InvalidInput)?;
+    check_root(dir)?;
+    write_private(path, content.as_bytes(), replace)?;
+    fs::File::open(dir)?.sync_all()
+}

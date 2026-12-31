@@ -1155,6 +1155,13 @@ fn examples() -> Vec<(Operation, Reply)> {
             },
             Reply::AccountQuotaHistoryCleared { deleted: 4 },
         ),
+        (
+            Operation::FlowLibrary {
+                workspace: "w1".into(), scope: v2::library::Scope::User,
+                command: v2::library::Command::List {query:"".into(),cursor:None,limit:8,deleted:false},
+            },
+            Reply::FlowLibrary {result: v2::library::Answer::Page {entries:vec![],next:None,snapshot:0}},
+        ),
     ]
 }
 
