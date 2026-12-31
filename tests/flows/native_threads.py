@@ -1,4 +1,5 @@
 """Run real daemon/ACP pipes using offline adapters, an isolated account registry and an operator-reviewed plan."""
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -7,6 +8,63 @@ import subprocess
 import sys
 import tempfile
 import time
+
+
+def observe_native(call, db_path, workspace, run):
+    def canvas_query(workspace, run, op, **fields):
+        options = ["--after",str(fields["after"])] if op == "observe" else [fields["agent_name"]]
+        return call("pattern",op,run,*options,"--workspace",workspace)
+    cursor = 0
+    latest = {}
+    def wait_for(predicate):
+        nonlocal cursor
+        end = time.monotonic()+20
+        while time.monotonic() < end:
+            page = canvas_query(workspace, run, "observe", after=cursor)
+            assert page["cursor"] >= cursor
+            cursor = page["cursor"]
+            for row in page["agents"]:
+                latest[row["node_id"]] = row
+            if predicate():
+                return
+            time.sleep(.05)
+        raise AssertionError((latest,call("pattern","status",run,"--workspace",workspace)))
+    def waiting(node):
+        return latest.get(node, {}).get("blocked_reason") == "Permission decision"
+    wait_for(lambda: waiting("lead"))
+    lead = latest["lead"]
+    assert lead["thread"] and lead["attempt"] and lead["role"] == "brain" and lead["pane"] is None
+    with sqlite3.connect(db_path) as db:
+        request, = db.execute("SELECT uid FROM thread_requests WHERE thread_uid=? AND state='pending'",[lead["thread"]]).fetchone()
+    call("thread","answer",lead["thread"],request,"--option","yes")
+    wait_for(lambda: not waiting("lead") and waiting("coder"))
+    coder = latest["coder"]
+    assert coder["thread"] != lead["thread"] and coder["attempt"] != lead["attempt"]
+    evidence = canvas_query(workspace,run,"evidence",agent_name=lead["agent_name"])["evidence"]
+    assert evidence and all(e["attempt"] == lead["attempt"] and e["turn"] and e["sha256"] for e in evidence), evidence
+    with sqlite3.connect(db_path) as db:
+        for output in evidence:
+            payload, = db.execute("SELECT payload FROM bus_partition_messages WHERE message_uid=?", [output["message"]]).fetchone()
+            assert hashlib.sha256(payload.encode()).hexdigest() == output["sha256"]
+    other = call("workspace","new")["workspace"]
+    denied = call("pattern","evidence",run,lead["agent_name"],"--workspace",other,expect_error=True)
+    assert not denied["ok"]
+    assert not canvas_query(workspace,run,"evidence",agent_name=coder["agent_name"])["evidence"]
+    assert not canvas_query(workspace,run,"evidence",agent_name="unrelated")["evidence"]
+    full = canvas_query(workspace,run,"observe",after=0)["agents"]
+    assert any(r["thread"] == coder["thread"] and r["attempt"] == coder["attempt"] for r in full)
+    call("pattern","stop",run,"--workspace",workspace)
+    wait_for(lambda: latest["coder"]["state"] == "cancelled" and latest["coder"]["blocked_reason"] is None)
+    with sqlite3.connect(db_path) as db:
+        end = time.monotonic()+15
+        while time.monotonic()<end and db.execute("SELECT count(*) FROM flow_native_attempts WHERE closed=0").fetchone() != (0,):
+            time.sleep(.1)
+        assert db.execute("SELECT count(*) FROM flow_native_attempts WHERE closed=0").fetchone() == (0,)
+        assert db.execute("SELECT count(*) FROM event_pattern_agents").fetchone() == (0,)
+    assert not canvas_query(workspace,run,"evidence",agent_name=coder["agent_name"])["evidence"]
+    assert canvas_query(workspace,run,"evidence",agent_name=lead["agent_name"])["evidence"] == evidence
+    print(json.dumps({"native_cursor":cursor,"approval_cleared":True,"lead_outputs":len(evidence),"cancelled_attempt":coder["attempt"],"pty_agents":0}))
+    return cursor, lead, coder, evidence
 
 
 def verify(binary, directory, mode):
@@ -27,6 +85,8 @@ def verify(binary, directory, mode):
     folder=project/".poimen"/"patterns"
     folder.mkdir(parents=True)
     (folder/"native.toml").write_bytes((fixtures/"flows"/"native-review-v3.toml").read_bytes())
+    if mode == "observe":
+        (project/".canvas-observe").touch()
     env=dict(os.environ,HOME=directory,XDG_CONFIG_HOME=str(conf.parent),POIMEN_RUNTIME_DIR=str(runtime))
     args=[str(binary),"--runtime-dir",str(runtime)]
     def call(*rest, expect_error=False):
@@ -65,6 +125,29 @@ def verify(binary, directory, mode):
             assert db.execute("SELECT COUNT(*) FROM flow_native_attempts").fetchone()==(0,)
         state=call(*launch,"--confirm","--review",approved["review"])
         run=state["run_uid"]
+        if mode == "observe":
+            cursor, lead, coder, saved = observe_native(call, db_path, workspace, run)
+            daemon.terminate()
+            daemon.wait(timeout=10)
+            daemon = subprocess.Popen(args+["daemon"],env=env)
+            end = time.monotonic()+12
+            while True:
+                try:
+                    full = call("pattern","observe",run,"--workspace",workspace)
+                    break
+                except AssertionError:
+                    if time.monotonic()>=end:
+                        raise
+                    time.sleep(.05)
+            restored = next(r for r in full["agents"] if r["node_id"] == "coder")
+            assert restored["state"] == "cancelled" and restored["attempt"] == coder["attempt"] and restored["thread"] == coder["thread"]
+            assert call("pattern","observe",run,"--after",str(cursor),"--workspace",workspace)["cursor"] >= cursor
+            assert call("pattern","evidence",run,lead["agent_name"],"--workspace",workspace)["evidence"] == saved
+            assert not call("pattern","evidence",run,coder["agent_name"],"--workspace",workspace)["evidence"]
+            with sqlite3.connect(db_path) as db:
+                assert db.execute("SELECT COUNT(*) FROM flow_tickets WHERE attempt_uid=?",[coder["attempt"]]).fetchone() == (1,)
+                assert db.execute("SELECT COUNT(*) FROM flow_native_attempts WHERE closed=0").fetchone() == (0,)
+            return
         end=time.monotonic()+65
         recovered=False
         cancelled=False

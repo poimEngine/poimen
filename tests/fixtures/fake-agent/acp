@@ -116,6 +116,9 @@ def flow_turn():
         instructions=json.loads(data["instructions"])
         flow_node=instructions["node"]
         flow_routes=instructions["routes"]
+    if data["instructions"] and flow_node in ("lead", "coder") and os.path.isfile(".canvas-observe"):
+        # Exercise a real ACP approval on two separate node threads.
+        ask("session/request_permission", **permission("inspect fixture"))
     outputs=[r for r in flow_routes if r["source"]["node"]==flow_node]
     deliveries=[]
     complete=None

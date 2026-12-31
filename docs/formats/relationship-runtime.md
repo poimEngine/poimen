@@ -33,3 +33,9 @@ Run the two offline PTY scenarios with a locally built CLI:
 python3 tests/flows/demand_driven.py target/debug/poimen
 python3 tests/flows/demand_driven.py target/debug/poimen --relations
 ```
+
+### Inspect a running node
+
+In the Runs panel, use the bracket keys to select a member. Press `o` to open the thread that owns the selected attempt and `A` to see its accepted outputs. A permission request or provider reset updates the live map. A stopped attempt keeps its chat and prior evidence available for inspection.
+
+`poimen pattern observe RUN --workspace W` returns up to twelve changed members and a cursor. Pass `--after CURSOR` before the workspace flag to continue polling. Reconnect with the last cursor or start at zero to reconstruct the map. `poimen pattern evidence RUN MEMBER --workspace W` returns up to eight accepted output previews. Native delivery references identify their thread turn, attempt, and content digest. Eviction of a retained topic message removes its delivery reference. A completed native attempt retains its completion summary with its own digest.

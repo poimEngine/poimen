@@ -249,6 +249,7 @@ pub fn run_pattern(runtime_dir: &Path, args: &[String]) -> Result<(), CliError> 
         "duplicate" => run_pattern_duplicate(runtime_dir, &env, &args[1..]),
         "validate" => run_pattern_validate(&env, &args[1..]),
         "delete" => run_pattern_delete(runtime_dir, &env, &args[1..]),
+        "observe" | "evidence" => inspect_run_member(runtime_dir, sub, &args[1..]),
         "runs" | "pause" | "resume" | "status" | "stop" => {
             event_control(runtime_dir, sub, &args[1..])
         }
@@ -673,6 +674,43 @@ fn run_pattern_delete(runtime: &Path, env: &LoadedEnv, args: &[String]) -> Resul
         "path": path.display().to_string(),
     }));
     Ok(())
+}
+
+fn inspect_run_member(runtime: &Path, op: &str, args: &[String]) -> Result<(), CliError> {
+    let (run, rest) = args.split_first().ok_or_else(|| usage("missing run UID"))?;
+    let mut client = connect_daemon(runtime)?;
+    let (args, selected) = match rest {
+        [args @ .., flag, value] if flag == "--workspace" => (
+            args,
+            Some(value.parse().map_err(|_| usage("invalid workspace"))?),
+        ),
+        _ => (rest, None),
+    };
+    let workspace = crate::topic::resolve_workspace(&mut client, selected)?;
+    let run_uid = run.clone();
+    let action = match (op, args) {
+        ("observe", []) => EventRunAction::Observe {
+            workspace,
+            run_uid,
+            after: 0,
+        },
+        ("observe", [flag, value]) if flag == "--after" => EventRunAction::Observe {
+            workspace,
+            run_uid,
+            after: value.parse().map_err(|_| usage("invalid cursor"))?,
+        },
+        ("evidence", [agent_name]) => EventRunAction::Evidence {
+            workspace,
+            run_uid,
+            agent_name: agent_name.clone(),
+        },
+        _ => {
+            return Err(usage(
+                "poimen pattern observe RUN [--after CURSOR] [--workspace W] | evidence RUN MEMBER [--workspace W]",
+            ));
+        }
+    };
+    send_event(&mut client, action)
 }
 
 fn event_control(runtime: &Path, op: &str, args: &[String]) -> Result<(), CliError> {

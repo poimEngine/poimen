@@ -197,7 +197,10 @@ impl Store {
                 let allowed:bool=self.conn.query_row("SELECT EXISTS(SELECT 1 FROM flow_routes f JOIN bus_topics b ON b.topic=f.topic WHERE f.run_uid=? AND b.logical_name=? AND b.owner=?)",
                     params![w.run.to_string(),d.topic,w.agent],|r|r.get(0)).map_err(db_err)?;
                 if !allowed {return Err(io::Error::other("output outside the approved node ports"));}
-                self.publish_scoped_message(&d.topic,&w.workspace,Some(w.run),&w.agent,Uuid::now_v7(),d.reply_to.map(|u|u.to_string()).as_deref(),&payload,now).map_err(io::Error::other)?;
+                let message = Uuid::now_v7();
+                self.publish_scoped_message(&d.topic,&w.workspace,Some(w.run),&w.agent,message,d.reply_to.map(|u|u.to_string()).as_deref(),&payload,now).map_err(io::Error::other)?;
+                self.conn.execute("INSERT INTO flow_native_output_refs(message_uid,attempt_uid,turn_uid,sha256) VALUES(?,?,?,?)",
+                    params![message.to_string(),w.attempt.to_string(),id.to_string(),crate::controllers::patterns::result_hash(&payload)]).map_err(db_err)?;
             }
             if let Some(summary)=result.complete {
                 let flow=poimen_domain::flow::Flow::from_json(run.flow_json.as_bytes()).map_err(io::Error::other)?;

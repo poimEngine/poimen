@@ -591,3 +591,12 @@ publishes = ["results"]
     }
     let _ = fs::remove_dir_all(&root);
 }
+
+#[test]
+fn native_canvas_tracks_approval_evidence_and_reconnect() {
+    let status = std::process::Command::new("python3")
+        .args(["-B", "../../tests/flows/native_threads.py", BIN, "observe"])
+        .status()
+        .expect("run the offline native canvas scenario");
+    assert!(status.success());
+}

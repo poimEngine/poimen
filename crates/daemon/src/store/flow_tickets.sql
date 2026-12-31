@@ -76,6 +76,13 @@ CREATE TABLE IF NOT EXISTS flow_native_turns (
     phase TEXT NOT NULL CHECK(phase IN ('offered','sent','applied','failed'))
 ) STRICT;
 CREATE UNIQUE INDEX IF NOT EXISTS flow_native_active_turn ON flow_native_turns(attempt_uid) WHERE phase IN ('offered','sent');
+CREATE TABLE IF NOT EXISTS flow_native_output_refs (
+    message_uid TEXT PRIMARY KEY REFERENCES bus_partition_messages(message_uid) ON DELETE CASCADE,
+    attempt_uid TEXT NOT NULL REFERENCES flow_native_attempts(attempt_uid),
+    turn_uid TEXT NOT NULL REFERENCES flow_native_turns(request_uid),
+    sha256 TEXT NOT NULL
+) STRICT;
+CREATE INDEX IF NOT EXISTS native_outputs_by_attempt ON flow_native_output_refs(attempt_uid);
 CREATE TABLE IF NOT EXISTS flow_native_seen (
     attempt_uid TEXT NOT NULL REFERENCES flow_native_attempts(attempt_uid),
     message_uid TEXT NOT NULL REFERENCES bus_partition_messages(message_uid),

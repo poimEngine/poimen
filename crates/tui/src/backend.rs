@@ -2624,8 +2624,22 @@ pub fn run_tui(runtime_dir: &Path, poimen_exe: &Path, ascii_only: bool) -> Resul
                                             format!("Evidence for {agent_name} (Esc to return)\n");
                                         if let Some(rows) = data["evidence"].as_array() {
                                             for row in rows {
-                                                text.push_str(&format!("\nAttempt {}\nRevision {}\npoimen:message:{}:sha256:{}\n{}\n",
-                                                    row["attempt"],row["revision"],row["message"].as_str().unwrap_or(""),row["sha256"].as_str().unwrap_or(""),row["preview"].as_str().unwrap_or("")));
+                                                let reference = row["artifact_ref"]
+                                                    .as_str()
+                                                    .map(str::to_owned)
+                                                    .unwrap_or_else(|| {
+                                                        format!(
+                                                            "poimen:message:{}:sha256:{}",
+                                                            row["message"].as_str().unwrap_or(""),
+                                                            row["sha256"].as_str().unwrap_or("")
+                                                        )
+                                                    });
+                                                text.push_str(&format!(
+                                                    "\nAttempt {}\nRevision {}\n{reference}\n{}\n",
+                                                    row["attempt"],
+                                                    row["revision"],
+                                                    row["preview"].as_str().unwrap_or("")
+                                                ));
                                             }
                                             if rows.is_empty() {
                                                 text.push_str("No accepted evidence");
