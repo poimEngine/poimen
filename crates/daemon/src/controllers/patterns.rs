@@ -24,6 +24,9 @@ pub(crate) struct Frozen {
 impl Frozen {
     pub(crate) fn verify(&self) -> Result<(), ResourceError> {
         let invalid = || ResourceError::Lifecycle(Fault::InvalidGraph);
+        self.flow
+            .require_supported_version(poimen_domain::flow::VERSION_V2)
+            .map_err(|_| invalid())?;
         let saved = self.flow.to_json().map_err(|_| invalid())?;
         if self.revision != format!("sha256:{:x}", Sha256::digest(saved)) {
             return Err(invalid());
@@ -82,6 +85,7 @@ impl CompiledPattern {
         revision: &str,
         goal: &str,
     ) -> Result<Self, String> {
+        flow.require_supported_version(poimen_domain::flow::VERSION_V2)?;
         validate_request_id(revision).map_err(|_| "invalid input revision")?;
         // Task projection includes the goal twice, in its name and body.
         let goal_bytes = serde_json::to_vec(goal).map_err(|e| e.to_string())?.len();
