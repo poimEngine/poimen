@@ -1,6 +1,6 @@
 //! Flow v2 operator controls and authenticated agent context. The store is the
 //! authority for membership. No holder IPC while holding the writer lock.
-mod launch;
+pub(in crate::server) mod launch;
 mod relations;
 mod scheduler;
 use super::{Shared, Store, err, handle_stop, lock, probe_with_timeout, session_dir};
@@ -53,7 +53,7 @@ fn execute(shared: &Shared, conn: &UnixStream, action: Action) -> Outcome<Value>
                 "task_uid":r.task_uid,"created_at_ms":r.created_at_ms})).collect();
             return Ok(json!({"ok":true,"runs":rows}));
         }
-        Start { .. } => return launch::start(shared, conn, action),
+        Start { .. } => return launch::start(shared, Some(conn), action, None),
         Status { run_uid, .. }
         | Pause { run_uid, .. }
         | Resume { run_uid, .. }
@@ -134,7 +134,7 @@ fn status(db: &Store, r: &EventRunRecord) -> Outcome<Value> {
     Ok(
         json!({"ok":true,"run_uid":r.run_uid,"workspace":r.workspace,"pattern":r.pattern_name,"goal":r.goal,
         "state":r.state,"reason":r.reason,"task_uid":r.task_uid,"agents":rows,"topics":topics,
-        "routes":db.flow_route_descriptors(r.run_uid).map_err(internal)?, "schedule":if scheduled {"on_demand"} else {"eager"}, "tickets":tickets}),
+        "origin":db.flow_origin_ids(r.run_uid).map_err(internal)?, "routes":db.flow_route_descriptors(r.run_uid).map_err(internal)?, "schedule":if scheduled {"on_demand"} else {"eager"}, "tickets":tickets}),
     )
 }
 
@@ -203,7 +203,7 @@ pub(super) fn agent(
             .and_then(|uid| db.task_by_uid(&run.workspace, uid).ok().flatten());
         return Ok(
             json!({"run_uid":id,"task_uid":run.task_uid,"task":task,"goal":run.goal,"pattern":run.pattern_name,
-            "routes":db.flow_route_descriptors(id).map_err(internal)?.into_iter().filter(|r|r["source"]["node"]==agent.node_id || r["destination"]==agent.node_id).collect::<Vec<_>>(),
+            "origin":db.flow_origin_ids(id).map_err(internal)?, "routes":db.flow_route_descriptors(id).map_err(internal)?.into_iter().filter(|r|r["source"]["node"]==agent.node_id || r["destination"]==agent.node_id).collect::<Vec<_>>(),
             "state":run.state,"persona":persona,"agent":agent,"coordinator":flow.coordinator,"topics":flow.topics,"nodes":topology}),
         );
     }
