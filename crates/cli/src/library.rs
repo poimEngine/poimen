@@ -43,6 +43,7 @@ pub(crate) fn run(runtime: &Path, args: &[String]) -> Result<(), CliError> {
         [op, opts @ ..] if op == "list" => list_args(opts)?,
         [op, id, revision, request_id, cwd, input_revision, goal] if op == "start" => {
             Command::Start {
+                options: Default::default(),
                 id: parse_id(id)?,
                 revision: parse_id(revision)?,
                 request_id: parse_id(request_id)?,

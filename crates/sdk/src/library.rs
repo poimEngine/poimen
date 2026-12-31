@@ -243,6 +243,7 @@ pub(crate) fn matches(command: &Command, result: &Answer) -> bool {
 
 #[derive(Debug, Clone)]
 pub struct FlowLaunch {
+    pub options: LaunchOptions,
     pub workspace: String,
     pub scope: Scope,
     pub id: Uuid,
@@ -261,6 +262,7 @@ impl FlowLaunch {
         deadline: Instant,
     ) -> Result<(String, Vec<String>), ControlError> {
         let action = Command::Review {
+            options: self.options.clone(),
             id: self.id,
             revision: self.revision,
             cwd: self.cwd.clone(),
@@ -283,6 +285,7 @@ impl FlowLaunch {
         deadline: Instant,
     ) -> Result<(Uuid, u64, u64), ControlError> {
         let action = Command::Start {
+            options: self.options.clone(),
             id: self.id,
             revision: self.revision,
             request_id: self.request_id,

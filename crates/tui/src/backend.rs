@@ -4518,32 +4518,11 @@ pub fn run_tui(runtime_dir: &Path, poimen_exe: &Path, ascii_only: bool) -> Resul
                                 &active_cfg,
                             ) {
                                 Ok(mut studio) => {
-                                    if let Some(ws) = state.active_workspace
-                                        && let Ok(ResponseBody::Backlog { data }) =
-                                            daemon.call(RequestBody::Backlog {
-                                                workspace: ws,
-                                                action: Box::new(
-                                                    poimen_protocol::coordination::TaskAction::List {
-                                                        state: None,
-                                                        include_archived: false,
-                                                    },
-                                                ),
-                                            })
-                                        && let Some(arr) = data["tasks"].as_array()
-                                    {
-                                        let tasks = arr
-                                            .iter()
-                                            .filter_map(|t| {
-                                                Some(crate::patterns_studio::BacklogTaskChoice {
-                                                    id: t["id"].as_u64()?,
-                                                    uid: t["uid"].as_str()?.to_owned(),
-                                                    title: t["title"].as_str()?.to_owned(),
-                                                    state: t["state"].as_str()?.to_owned(),
-                                                })
-                                            })
-                                            .collect();
-                                        studio.set_backlog_tasks(tasks);
-                                    }
+                                    load_studio_tasks(
+                                        &mut studio,
+                                        state.active_workspace,
+                                        &mut daemon,
+                                    );
                                     patterns_studio = Some(studio);
                                     state.overlay = OverlayMode::Patterns;
                                 }
@@ -5285,6 +5264,36 @@ fn load_tui_pattern_rows(
     rows
 }
 
+fn load_studio_tasks(
+    studio: &mut crate::patterns_studio::PatternsStudio,
+    workspace: Option<WorkspaceId>,
+    daemon: &mut DaemonConn,
+) {
+    if let Some(ws) = workspace
+        && let Ok(ResponseBody::Backlog { data }) = daemon.call(RequestBody::Backlog {
+            workspace: ws,
+            action: Box::new(poimen_protocol::coordination::TaskAction::List {
+                state: None,
+                include_archived: false,
+            }),
+        })
+        && let Some(arr) = data["tasks"].as_array()
+    {
+        let tasks = arr
+            .iter()
+            .filter_map(|t| {
+                Some(crate::patterns_studio::BacklogTaskChoice {
+                    id: t["id"].as_u64()?,
+                    uid: t["uid"].as_str()?.to_owned(),
+                    title: t["title"].as_str()?.to_owned(),
+                    state: t["state"].as_str()?.to_owned(),
+                })
+            })
+            .collect();
+        studio.set_backlog_tasks(tasks);
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn run_pattern_in_tui(
     studio_slot: &mut Option<crate::patterns_studio::PatternsStudio>,
@@ -5305,6 +5314,7 @@ fn run_pattern_in_tui(
             Ok(layers) if !layers.is_empty() => {
                 match crate::patterns_studio::PatternsStudio::open(root, cwd, cfg).and_then(
                     |mut studio| {
+                        load_studio_tasks(&mut studio, state.active_workspace, daemon);
                         studio.select_for_run(name, task)?;
                         Ok(studio)
                     },

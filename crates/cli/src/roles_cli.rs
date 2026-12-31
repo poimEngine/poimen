@@ -731,6 +731,10 @@ fn run_pattern_launch(
     let mut task_parts: Vec<String> = Vec::new();
 
     let mut confirm = false;
+    let mut preview = false;
+    let mut reviewed = None;
+    let mut source_revision = None;
+    let mut request_id = None;
     let mut task_uid = None;
     let mut i = 1;
     while i < args.len() {
@@ -738,6 +742,29 @@ fn run_pattern_launch(
             "--" => {
                 task_parts.extend_from_slice(&args[i + 1..]);
                 break;
+            }
+            "--review" | "--request-id" | "--source-revision" => {
+                let value = args
+                    .get(i + 1)
+                    .ok_or_else(|| usage("missing review digest or UUID"))?;
+                match args[i].as_str() {
+                    "--review" => reviewed = Some(value.clone()),
+                    "--request-id" => {
+                        request_id = Some(crate::pattern_control::request(&args[i..i + 2])?)
+                    }
+                    _ => {
+                        source_revision = Some(
+                            value
+                                .parse()
+                                .map_err(|_| usage("invalid source revision"))?,
+                        )
+                    }
+                }
+                i += 2;
+            }
+            "--preview" => {
+                preview = true;
+                i += 1;
             }
             "--confirm" | "--yes" => {
                 confirm = true;
@@ -825,30 +852,79 @@ fn run_pattern_launch(
             ));
         }
     }
-    if let Ok(ref pattern) = resolved
-        && (pattern.flow.is_event_driven()
-            || pattern.flow.version == poimen_domain::flow::VERSION_V3)
-    {
-        if shell_fallback || no_prompt_paste {
-            return Err(usage("event patterns require role delivery"));
+    if let Ok(ref pattern) = resolved {
+        if shell_fallback || no_prompt_paste || pattern.layers.is_empty() {
+            return Err(usage("stored flows require a saved name and role delivery"));
         }
-        let mut client = connect_daemon(runtime_dir)?;
-        let workspace = crate::topic::resolve_workspace(&mut client, workspace_override)?;
-        let action = EventRunAction::Start {
-            workspace,
-            pattern_name: pattern.name.clone(),
-            flow_json: serde_json::to_string(&pattern.flow).map_err(|e| usage(e.to_string()))?,
-            goal: task_parts.join(" "),
+        let event = pattern.flow.is_event_driven()
+            || pattern.flow.version == poimen_domain::flow::VERSION_V3;
+        let mut daemon = connect_daemon(runtime_dir)?;
+        let workspace = crate::topic::resolve_workspace(&mut daemon, workspace_override)?;
+        let goal = task_parts.join(" ");
+        if event && !preview && !confirm && reviewed.is_none() {
+            // The existing preview reports live quota and admission constraints.
+            return send_event(
+                &mut daemon,
+                EventRunAction::Start {
+                    workspace,
+                    pattern_name: pattern.name.clone(),
+                    flow_json: serde_json::to_string(&pattern.flow)
+                        .map_err(|e| usage(e.to_string()))?,
+                    cwd: env.cwd.display().to_string(),
+                    goal,
+                    confirm: false,
+                    no_worktree,
+                    command_override,
+                    task_uid,
+                },
+            );
+        }
+        let brief = serde_json::to_string(&(&task_uid, &goal)).map_err(|e| usage(e.to_string()))?;
+        let (plan, mut client) = crate::pattern_control::StoredRun {
+            workspace: workspace.to_string(),
             cwd: env.cwd.display().to_string(),
-            confirm,
-            no_worktree,
-            command_override,
+            input_revision: poimen_daemon::controllers::patterns::result_hash(&brief),
+            revision: source_revision,
+            request_id: request_id.unwrap_or_else(uuid::Uuid::now_v7),
+            options: poimen_sdk::library::LaunchOptions {
+                no_worktree,
+                command_override,
+            },
             task_uid,
-        };
-        return send_event(&mut client, action);
+            goal,
+        }
+        .plan(runtime_dir, pattern)?;
+        if preview || (!confirm && reviewed.is_none()) {
+            return crate::pattern_control::print_review(&plan, &mut client);
+        }
+        let (uid, resource_version, generation) = plan
+            .start(
+                &mut client,
+                reviewed,
+                std::time::Instant::now() + Duration::from_secs(90),
+            )
+            .map_err(crate::json_cli::control_error)?;
+        if event {
+            return send_event(
+                &mut daemon,
+                EventRunAction::Status {
+                    workspace,
+                    run_uid: uid.to_string(),
+                },
+            );
+        }
+        print_json(
+            &json!({"type":"committed","uid":uid,"resource_version":resource_version,"generation":generation}),
+        );
+        return Ok(());
     }
-    if task_uid.is_some() {
-        return Err(usage("--task-id requires an event pattern"));
+    if task_uid.is_some()
+        || preview
+        || reviewed.is_some()
+        || request_id.is_some()
+        || source_revision.is_some()
+    {
+        return Err(usage("task and review options require a saved flow"));
     }
     let Some(pattern) = env.config.patterns.get(name) else {
         if let Err(e) = resolved {

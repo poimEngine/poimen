@@ -22,6 +22,7 @@ impl Session<'_> {
         input: &str,
         goal: &str,
         task: Option<&str>,
+        options: &poimen_protocol::v2::library::LaunchOptions,
         flow: &Flow,
     ) -> Outcome<Review> {
         let dir = Path::new(cwd);
@@ -91,7 +92,7 @@ impl Session<'_> {
                     &config.vendors,
                     node.vendor.as_deref(),
                     node.model.as_deref(),
-                    true,
+                    options.command_override.is_none(),
                 )
                 .map_err(|_| "no_available_vendor")?;
                 let account = poimen_config::accounts::resolve(
@@ -113,6 +114,9 @@ impl Session<'_> {
             }
             format!("{config:?}:{skills:?}:{effective:?}")
         } else {
+            if options != &Default::default() {
+                return Err("invalid_request");
+            }
             let (profile, catalog) = crate::server::patterns::catalog(self.shared, cwd, flow)?;
             crate::controllers::patterns::CompiledPattern::compile(
                 flow.clone(),
@@ -136,7 +140,10 @@ impl Session<'_> {
             profile.fingerprint
         };
         let fingerprint = crate::controllers::patterns::result_hash(
-            &json!([workspace, scope, revision, cwd, input, goal, task, settings]).to_string(),
+            &json!([
+                workspace, scope, revision, cwd, input, goal, task, options, settings
+            ])
+            .to_string(),
         );
         Ok(Review {
             fingerprint,

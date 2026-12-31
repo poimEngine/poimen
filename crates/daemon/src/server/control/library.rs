@@ -106,6 +106,7 @@ impl Session<'_> {
         let matches_scope = |p: &Pending| p.scope == scope && p.workspace == workspace;
         let result = match cmd {
             Command::Review {
+                options,
                 id,
                 revision,
                 cwd,
@@ -122,6 +123,7 @@ impl Session<'_> {
                     &input_revision,
                     &goal,
                     task_uid.as_deref(),
+                    &options,
                     &flow,
                 )?;
                 Answer::Review {
@@ -130,6 +132,7 @@ impl Session<'_> {
                 }
             }
             Command::Start {
+                options,
                 id,
                 revision,
                 request_id,
@@ -163,6 +166,7 @@ impl Session<'_> {
                             &input_revision,
                             &task_uid,
                             &binding_fingerprint,
+                            &options,
                             &goal,
                         ))
                         .map_err(|_| "invalid_request")?,
@@ -199,6 +203,7 @@ impl Session<'_> {
                                 &input_revision,
                                 &goal,
                                 task_uid.as_deref(),
+                                &options,
                                 &flow,
                             )?;
                             if &review.fingerprint != expected {
@@ -212,8 +217,8 @@ impl Session<'_> {
                             cwd,
                             goal,
                             task_uid,
-                            command_override: None,
-                            no_worktree: false,
+                            command_override: options.command_override,
+                            no_worktree: options.no_worktree,
                             confirm: true,
                         };
                         super::super::event_runs::launch::start(
@@ -245,6 +250,7 @@ impl Session<'_> {
                     &input_revision,
                     &goal,
                     task_uid.as_deref(),
+                    &options,
                     &flow,
                 )?;
                 if binding_fingerprint

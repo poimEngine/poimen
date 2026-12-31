@@ -76,6 +76,7 @@ impl PatternsStudio {
         }
         let brief = serde_json::to_string(&(&task_uid, &goal)).map_err(|e| e.to_string())?;
         let plan = FlowLaunch {
+            options: Default::default(),
             workspace: ws,
             scope,
             id: head.id,
@@ -100,6 +101,7 @@ impl PatternsStudio {
             format!("Goal: {}", plan.goal),
         ];
         lines.extend(details);
+        self.notice.clear();
         self.launch_review = Some(LaunchReview {
             plan,
             digest,

@@ -3,6 +3,16 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 pub const CAPABILITY: &str = "flow_library";
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(deny_unknown_fields)]
+pub struct LaunchOptions {
+    #[serde(default)]
+    pub no_worktree: bool,
+    #[serde(default)]
+    pub command_override: Option<String>,
+}
+
 /// Small enough for JSON escaping inside a 64 KiB control frame.
 pub const CHUNK_BYTES: usize = 4096;
 pub const MAX_PAGE: usize = 16;
@@ -116,6 +126,8 @@ pub enum Command {
         limit: u8,
     },
     Review {
+        #[serde(default)]
+        options: LaunchOptions,
         id: Uuid,
         revision: Uuid,
         cwd: String,
@@ -125,6 +137,8 @@ pub enum Command {
         task_uid: Option<String>,
     },
     Start {
+        #[serde(default)]
+        options: LaunchOptions,
         id: Uuid,
         revision: Uuid,
         request_id: Uuid,
