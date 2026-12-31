@@ -1517,6 +1517,89 @@
       }
     }
   },
+  "native_accounts": {
+    "invalid_request": {
+      "deadline_ms": 800000,
+      "id": 72,
+      "operation": {
+        "account": "work",
+        "method": "native_accounts",
+        "principal": "untrusted"
+      }
+    },
+    "rejection": {
+      "id": 72,
+      "result": {
+        "code": "invalid_request",
+        "message": "invalid_request",
+        "type": "error"
+      }
+    },
+    "request": {
+      "deadline_ms": 800000,
+      "id": 72,
+      "operation": {
+        "account": "work",
+        "method": "native_accounts"
+      }
+    },
+    "response": {
+      "id": 72,
+      "result": {
+        "accounts": [
+          {
+            "alias": "work",
+            "backend": "codex-acp",
+            "billing": "subscription",
+            "features": [
+              "device_login"
+            ],
+            "id": "01990402-0000-7000-8000-000000000016",
+            "installed": true,
+            "provider": "codex"
+          }
+        ],
+        "type": "native_accounts"
+      }
+    }
+  },
+  "native_models": {
+    "invalid_request": {
+      "deadline_ms": 800000,
+      "id": 73,
+      "operation": {
+        "account": "work",
+        "method": "native_models",
+        "principal": "untrusted"
+      }
+    },
+    "rejection": {
+      "id": 73,
+      "result": {
+        "code": "invalid_request",
+        "message": "invalid_request",
+        "type": "error"
+      }
+    },
+    "request": {
+      "deadline_ms": 800000,
+      "id": 73,
+      "operation": {
+        "account": "work",
+        "method": "native_models"
+      }
+    },
+    "response": {
+      "id": 73,
+      "result": {
+        "account": "work",
+        "models": [
+          "example"
+        ],
+        "type": "native_models"
+      }
+    }
+  },
   "pattern_consult": {
     "invalid_request": {
       "deadline_ms": 800000,

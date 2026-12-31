@@ -593,6 +593,15 @@
         }
       ]
     },
+    "Billing": {
+      "enum": [
+        "subscription",
+        "api_key",
+        "cloud",
+        "unknown"
+      ],
+      "type": "string"
+    },
     "Change": {
       "oneOf": [
         {
@@ -674,6 +683,19 @@
           "type": "object"
         }
       ]
+    },
+    "ChatFeature": {
+      "enum": [
+        "device_login",
+        "model_catalog",
+        "streaming",
+        "tools",
+        "approval",
+        "cancel",
+        "resume",
+        "usage"
+      ],
+      "type": "string"
     },
     "Choice": {
       "description": "An option in the words of the agent.",
@@ -1766,6 +1788,47 @@
           "type": "object"
         }
       ]
+    },
+    "NativeAccount": {
+      "properties": {
+        "alias": {
+          "type": "string"
+        },
+        "backend": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "billing": {
+          "$ref": "#/$defs/Billing"
+        },
+        "features": {
+          "description": "Supported by the local integration. The backend negotiates optional features per session.",
+          "items": {
+            "$ref": "#/$defs/ChatFeature"
+          },
+          "type": "array"
+        },
+        "id": {
+          "type": "string"
+        },
+        "installed": {
+          "type": "boolean"
+        },
+        "provider": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "id",
+        "alias",
+        "provider",
+        "billing",
+        "installed",
+        "features"
+      ],
+      "type": "object"
     },
     "Next": {
       "oneOf": [
@@ -3159,6 +3222,48 @@
           "required": [
             "type",
             "access"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "accounts": {
+              "items": {
+                "$ref": "#/$defs/NativeAccount"
+              },
+              "type": "array"
+            },
+            "type": {
+              "const": "native_accounts",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "accounts"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "account": {
+              "type": "string"
+            },
+            "models": {
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
+            "type": {
+              "const": "native_models",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "account",
+            "models"
           ],
           "type": "object"
         },

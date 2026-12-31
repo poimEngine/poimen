@@ -3206,6 +3206,42 @@
         },
         {
           "additionalProperties": false,
+          "properties": {
+            "account": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "method": {
+              "const": "native_accounts",
+              "type": "string"
+            }
+          },
+          "required": [
+            "method"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "account": {
+              "type": "string"
+            },
+            "method": {
+              "const": "native_models",
+              "type": "string"
+            }
+          },
+          "required": [
+            "method",
+            "account"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
           "description": "Query plan quota percentages, windows, resets, credits and spend per account (#475).\nWorks even when an account has no threads; separate from `thread_usage`.",
           "properties": {
             "account": {

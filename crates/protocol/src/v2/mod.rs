@@ -7,6 +7,7 @@ pub mod files;
 pub mod git;
 pub mod history;
 pub mod library;
+pub mod native;
 pub mod pulls;
 pub mod quota;
 pub mod threads;
@@ -90,6 +91,8 @@ pub const CAPABILITIES: &[&str] = &[
     "thread_handoff",
     "thread_context",
     "thread_usage",
+    "native_accounts",
+    "native_models",
     "account_quota",
     "account_usage_history",
     "account_quota_history_clear",
@@ -635,6 +638,12 @@ pub enum Operation {
         workspace: String,
         uid: Uuid,
     },
+    NativeAccounts {
+        account: Option<String>,
+    },
+    NativeModels {
+        account: String,
+    },
     /// Query plan quota percentages, windows, resets, credits and spend per account (#475).
     /// Works even when an account has no threads; separate from `thread_usage`.
     AccountQuota {
@@ -739,6 +748,8 @@ impl Operation {
             Self::ThreadAccess { .. } => "thread_access",
             Self::ThreadSetMode { .. } => "thread_set_mode",
             Self::AttentionRead { .. } => "attention_read",
+            Self::NativeAccounts { .. } => "native_accounts",
+            Self::NativeModels { .. } => "native_models",
             Self::AccountQuota { .. } => "account_quota",
             Self::AccountUsageHistory { .. } => "account_usage_history",
             Self::AccountQuotaHistoryClear { .. } => "account_quota_history_clear",
@@ -904,6 +915,13 @@ pub enum Reply {
     },
     ThreadAccess {
         access: Box<ThreadAccess>,
+    },
+    NativeAccounts {
+        accounts: Vec<native::NativeAccount>,
+    },
+    NativeModels {
+        account: String,
+        models: Vec<String>,
     },
     AccountQuota {
         accounts: Vec<quota::AccountQuotaReport>,

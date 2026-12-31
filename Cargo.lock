@@ -2782,6 +2782,7 @@ version = "0.0.0"
 dependencies = [
  "base64 0.23.1",
  "imagesize",
+ "libc",
  "poimen-domain",
  "serde",
  "serde_json",
@@ -2808,6 +2809,7 @@ dependencies = [
  "poimen-domain",
  "poimen-local",
  "poimen-protocol",
+ "poimen-providers",
  "poimen-sdk",
  "poimen-vt",
  "ratatui",

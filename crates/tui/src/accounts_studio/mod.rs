@@ -21,6 +21,7 @@ use poimen_protocol::v2::history::{
     AccountHistory, AccountUsageHistoryReport, HistoryGranularity, HistoryRange,
 };
 use poimen_protocol::v2::quota::{AccountQuotaReport, MeasurementState, QuotaLimit, QuotaStatus};
+use poimen_providers::codex_login::{CodexLogin, LoginState};
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
@@ -193,6 +194,9 @@ enum AccountsDialog {
         alias: String,
         provider: String,
     },
+    DeviceLogin {
+        alias: String,
+    },
     ConnectGuide {
         alias: String,
         provider: String,
@@ -235,6 +239,7 @@ pub struct AccountsStudio {
     /// Optional fixed clock override for deterministic snapshot tests.
     pub now_override_ms: Option<i64>,
     dialog: Option<AccountsDialog>,
+    login: Option<CodexLogin>,
     hit_regions: Vec<(Rect, HitTarget)>,
 }
 
@@ -262,6 +267,7 @@ impl AccountsStudio {
             notice: String::new(),
             now_override_ms: None,
             dialog: None,
+            login: None,
             hit_regions: Vec::new(),
         };
         studio.reload_accounts();
@@ -753,7 +759,8 @@ impl AccountsStudio {
                             2 => {
                                 draft.access = match draft.access {
                                     Access::Subscription => Access::ApiKey,
-                                    Access::ApiKey => Access::Unknown,
+                                    Access::ApiKey => Access::Cloud,
+                                    Access::Cloud => Access::Unknown,
                                     Access::Unknown => Access::Subscription,
                                 };
                             }
@@ -830,16 +837,7 @@ impl AccountsStudio {
                     }
                     KeyCode::Char('v') => self.trigger_verify_account(alias),
                     KeyCode::Char('l') => {
-                        let profile = self
-                            .accounts
-                            .iter()
-                            .find(|a| a.id == *account_id)
-                            .and_then(|a| a.profile.clone());
-                        self.dialog = Some(AccountsDialog::ConnectGuide {
-                            alias: alias.clone(),
-                            provider: provider.clone(),
-                            profile,
-                        });
+                        self.open_login(account_id, alias, provider);
                         AccountsEffect::Stay
                     }
                     KeyCode::Char('n') => {
@@ -871,16 +869,7 @@ impl AccountsStudio {
                     KeyCode::Enter => match *selected {
                         0 => self.trigger_verify_account(alias),
                         1 => {
-                            let profile = self
-                                .accounts
-                                .iter()
-                                .find(|a| a.id == *account_id)
-                                .and_then(|a| a.profile.clone());
-                            self.dialog = Some(AccountsDialog::ConnectGuide {
-                                alias: alias.clone(),
-                                provider: provider.clone(),
-                                profile,
-                            });
+                            self.open_login(account_id, alias, provider);
                             AccountsEffect::Stay
                         }
                         2 => {
@@ -1018,6 +1007,30 @@ impl AccountsStudio {
                     AccountsEffect::Stay
                 }
             },
+            AccountsDialog::DeviceLogin { alias } => {
+                if let Some(login) = self.login.as_mut() {
+                    login.poll();
+                }
+                let state = self.login.as_ref().map(CodexLogin::state);
+                match key.code {
+                    KeyCode::Esc => {
+                        self.login.take();
+                        AccountsEffect::Stay
+                    }
+                    KeyCode::Enter if matches!(state, Some(LoginState::Complete)) => {
+                        self.login.take();
+                        self.trigger_verify_account(alias)
+                    }
+                    KeyCode::Enter if matches!(state, Some(LoginState::Failed(_))) => {
+                        self.login.take();
+                        AccountsEffect::Stay
+                    }
+                    _ => {
+                        self.dialog = Some(dialog);
+                        AccountsEffect::Stay
+                    }
+                }
+            }
             AccountsDialog::ConnectGuide { alias, .. } => match key.code {
                 KeyCode::Esc | KeyCode::Enter => AccountsEffect::Stay,
                 KeyCode::Char('v') | KeyCode::Char('r') => self.trigger_verify_account(alias),
@@ -1026,6 +1039,54 @@ impl AccountsStudio {
                     AccountsEffect::Stay
                 }
             },
+        }
+    }
+
+    fn open_login(&mut self, id: &str, alias: &str, provider: &str) {
+        let Some(account) = self.accounts.iter().find(|a| a.id == id && a.active()) else {
+            self.notice = "La cuenta ya no esta disponible.".into();
+            return;
+        };
+        if provider != "codex" || account.access != Access::Subscription {
+            self.dialog = Some(AccountsDialog::ConnectGuide {
+                alias: alias.into(),
+                provider: provider.into(),
+                profile: account.profile.clone(),
+            });
+            return;
+        }
+        let profile = match account.profile.as_deref().map(check_profile).transpose() {
+            Ok(profile) => profile,
+            Err(_) => {
+                self.notice = "El perfil de Codex no esta disponible.".into();
+                return;
+            }
+        };
+        let command = poimen_daemon::current_uid()
+            .ok()
+            .and_then(|uid| poimen_config::load(&self.config_root, None, uid).ok())
+            .and_then(|r| {
+                r.config
+                    .vendors
+                    .get("codex")
+                    .filter(|v| !v.disabled)
+                    .map(|v| v.command.clone())
+            });
+        let Some(command) = command else {
+            self.notice = "Codex no esta habilitado en la configuracion del usuario.".into();
+            return;
+        };
+        match CodexLogin::start(&command, profile.as_deref()) {
+            Ok(login) => {
+                self.login = Some(login);
+                self.dialog = Some(AccountsDialog::DeviceLogin {
+                    alias: alias.into(),
+                });
+            }
+            Err(_) => {
+                self.notice =
+                    "No se pudo iniciar Codex app-server. Comprueba la instalacion de Codex.".into()
+            }
         }
     }
 
@@ -1165,6 +1226,10 @@ impl AccountsStudio {
         Ok(format!(
             "Cuenta {alias} ({provider}) desvinculada. Historial y procesos abiertos conservados."
         ))
+    }
+
+    pub(crate) fn poll_login(&mut self) -> bool {
+        self.login.as_mut().is_some_and(CodexLogin::poll)
     }
 
     pub fn render(&mut self, frame: &mut Frame<'_>, area: Rect, ascii: bool) {
@@ -1407,6 +1472,8 @@ impl AccountsStudio {
                 None => {
                     let msg = if self.loading_quota {
                         "Cargando..."
+                    } else if acct.access == Access::Cloud {
+                        "Facturacion cloud"
                     } else if acct.access == Access::ApiKey {
                         "No aplica (API key)"
                     } else {
@@ -1984,6 +2051,29 @@ impl AccountsStudio {
                     Line::from("[y/Enter Desvincular]   [n/Esc Cancelar]").style(accent),
                 ],
             ),
+            AccountsDialog::DeviceLogin { alias } => {
+                let mut lines = vec![Line::from(format!("Conectar {alias} a Codex")).style(bold)];
+                match self.login.as_ref().map(CodexLogin::state) {
+                    Some(LoginState::Connecting) => {
+                        lines.push(Line::from("Esperando el servidor local de Codex..."))
+                    }
+                    Some(LoginState::Waiting {
+                        verification_url,
+                        code,
+                    }) => {
+                        lines.push(Line::from("Abre esta direccion e introduce el codigo:"));
+                        lines.push(Line::from(verification_url.clone()));
+                        lines.push(Line::from(code.clone()).style(accent));
+                    }
+                    Some(LoginState::Complete) => {
+                        lines.push(Line::from("Cuenta conectada. Enter para verificar."))
+                    }
+                    Some(LoginState::Failed(reason)) => lines.push(Line::from(*reason)),
+                    None => lines.push(Line::from("La sesion ya no esta disponible.")),
+                }
+                lines.push(Line::from("[Esc Cerrar]").style(accent));
+                (" Conectar cuenta ", lines)
+            }
             AccountsDialog::ConnectGuide {
                 alias,
                 provider,
@@ -2052,6 +2142,7 @@ fn access_label(a: Access) -> &'static str {
     match a {
         Access::Subscription => "Suscripcion",
         Access::ApiKey => "API key",
+        Access::Cloud => "Cloud",
         Access::Unknown => "Desconocido",
     }
 }
@@ -2071,6 +2162,9 @@ fn status_label(s: QuotaStatus) -> &'static str {
 fn explain_empty_report(acct: &Account, rep: &AccountQuotaReport, now: i64) -> String {
     let reason = rep.stale_reason.as_deref().unwrap_or("");
     let lower = reason.to_ascii_lowercase();
+    if acct.access == Access::Cloud {
+        return "Facturacion cloud".into();
+    }
     if acct.access == Access::ApiKey {
         if let Some(sp) = rep.spend.first()
             && let Some(amount) = sp.spent

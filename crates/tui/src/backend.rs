@@ -1930,6 +1930,7 @@ pub fn run_tui(runtime_dir: &Path, poimen_exe: &Path, ascii_only: bool) -> Resul
             }
         }
         if let Some(studio) = accounts_studio.as_mut() {
+            needs_draw |= studio.poll_login();
             for upd in accounts_rx.try_iter() {
                 needs_draw = true;
                 match upd {
