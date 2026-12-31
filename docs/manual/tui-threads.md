@@ -2,6 +2,12 @@
 
 From a terminal, press `Ctrl+\` to enter navigation mode, then `C` to open conversations. Press `Enter` to open a thread or `n` to start one in the current terminal directory.
 
+## Work beside a shell
+
+Use `F6` to move input between the shell and open chats. The `>` in the pane footer shows which pane has focus. At narrow widths, `F6` brings the next pane into view. `F7` detaches the focused pane and `F8` reopens the most recently detached pane. The shell keeps its PTY and each chat keeps its draft and reading position while the TUI is open.
+
+From `:accounts`, select an account and press `t` to browse its threads. In a split you can open Accounts with `F9`. Selecting a thread already in the workspace returns to its existing pane. To continue under a different account, focus the source thread, open Accounts, select the destination and press `x`. Write the context you want to share. `Esc` cancels, `Ctrl-S` creates the linked thread, and `Enter` in its composer sends the reviewed text. Press `B` while reading the new thread to return to the source on this host.
+
 ## Find an action
 
 Press `F1` while reading or writing to see thread actions and a summary of pending requests, queued messages and the working directory. Type a few words, select an action with the arrow keys and press `Enter`. Press `Esc` to go back.

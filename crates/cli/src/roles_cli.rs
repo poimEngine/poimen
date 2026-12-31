@@ -827,11 +827,19 @@ fn run_pattern_launch(
     if let Ok(ref pattern) = resolved {
         pattern
             .flow
-            .require_supported_version(poimen_domain::flow::VERSION_V2)
+            .require_supported_version(poimen_domain::flow::VERSION_V3)
             .map_err(|e| runtime_err("unsupported_flow_version", e))?;
+        if pattern.flow.version == poimen_domain::flow::VERSION_V3 && !env.config.flow.demand_driven
+        {
+            return Err(runtime_err(
+                "scheduler_disabled",
+                "enable flow.demand_driven before launching a relationship graph",
+            ));
+        }
     }
     if let Ok(ref pattern) = resolved
-        && pattern.flow.is_event_driven()
+        && (pattern.flow.is_event_driven()
+            || pattern.flow.version == poimen_domain::flow::VERSION_V3)
     {
         if shell_fallback || no_prompt_paste {
             return Err(usage("event patterns require role delivery"));

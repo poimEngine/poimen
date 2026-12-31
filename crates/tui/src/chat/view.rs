@@ -12,6 +12,9 @@ use ratatui::widgets::{Clear, Paragraph};
 const COMPOSER: usize = 6;
 const HELP: &[&str] = &[
     "Conversations    j/k move   Enter open   n new   Esc close",
+    "  F6            focus the next chat or shell",
+    "  F7 / F8       detach the focused pane / reopen the last detached pane",
+    "  F9            accounts: t opens threads, x reviews a context transfer",
     "",
     "Reading          F1 or : search thread actions",
     "  Tab            switch Terminal / Chat",
@@ -129,7 +132,14 @@ pub(super) fn item(item: &Item, columns: usize, presentation: Presentation) -> V
     out
 }
 
-pub(crate) fn draw(frame: &mut Frame<'_>, area: Rect, chat: &mut Chat, ascii: bool, accent: Color) {
+pub(crate) fn draw(
+    frame: &mut Frame<'_>,
+    area: Rect,
+    chat: &mut Chat,
+    ascii: bool,
+    accent: Color,
+    focused: bool,
+) {
     frame.render_widget(Clear, area);
     if area.width < 20 || area.height < 6 {
         frame.render_widget(Paragraph::new("Too small"), area);
@@ -157,6 +167,10 @@ pub(crate) fn draw(frame: &mut Frame<'_>, area: Rect, chat: &mut Chat, ascii: bo
     frame.render_widget(Paragraph::new(padded(hint)), row(area.height - 1));
     let body = Rect::new(area.x, area.y + 1, area.width, area.height - 2);
     chat.size = (columns, body.height as usize);
+    if let Some(review) = &chat.transfer {
+        transfer_view(frame, body, review, focused);
+        return;
+    }
     if chat.help {
         let help = HELP.iter().map(|l| Line::from(*l));
         frame.render_widget(Paragraph::new(help.collect::<Vec<_>>()), body);
@@ -330,7 +344,7 @@ pub(crate) fn draw(frame: &mut Frame<'_>, area: Rect, chat: &mut Chat, ascii: bo
                 files,
                 sending: chat.sending.get(&talk.thread),
             };
-            conversation(frame, talk, composer, body, ascii, strong);
+            conversation(frame, talk, composer, body, ascii, strong, focused);
         }
     }
 }
@@ -344,8 +358,18 @@ fn pick(text: String, selected: bool) -> Line<'static> {
 }
 
 fn header(chat: &Chat) -> String {
+    if let Some(review) = &chat.transfer {
+        return format!(
+            " Transfer to {} on {}",
+            line(&review.account.id),
+            line(&chat.host)
+        );
+    }
     let Some(talk) = &chat.talk else {
-        return format!(" Chat {}", chat.workspace);
+        return match &chat.account {
+            Some(account) => format!(" Threads for {} on {}", line(&account.id), line(&chat.host)),
+            None => format!(" Chat {} on {}", chat.workspace, line(&chat.host)),
+        };
     };
     let segment = match talk.presentation {
         Presentation::Terminal => "[Terminal]  Chat ",
@@ -377,6 +401,15 @@ fn header(chat: &Chat) -> String {
             out += &format!("@{}", line(a.alias.as_deref().unwrap_or("unlinked")));
         }
     }
+    if let Some(Ok(native)) = &talk.native {
+        use poimen_protocol::v2::native::Billing;
+        out += match native.billing {
+            Billing::Subscription => " (subscription)",
+            Billing::ApiKey => " (API key)",
+            Billing::Cloud => " (cloud)",
+            Billing::Unknown => " (unknown billing)",
+        };
+    }
     let allowed = talk.access.as_ref().map(allowed).unwrap_or_default();
     if !allowed.is_empty() {
         out += &format!(" | {allowed}");
@@ -388,7 +421,7 @@ fn header(chat: &Chat) -> String {
         let paused = if info.paused { ", paused" } else { "" };
         out += &format!(" | queue {}{paused}", info.queued);
     }
-    out + &format!(" | {}", title(info))
+    out + &format!(" | {} | {}", title(info), line(&chat.host))
 }
 
 fn title(info: &ThreadInfo) -> String {
@@ -405,6 +438,9 @@ pub(super) fn short(id: Uuid) -> String {
 }
 
 fn hint(chat: &Chat) -> String {
+    if chat.transfer.is_some() {
+        return " Ctrl-S accept summary | Esc cancel".into();
+    }
     let Some(talk) = &chat.talk else {
         return " j/k move | Enter open | n new | ? help | Esc close".into();
     };
@@ -421,6 +457,7 @@ fn hint(chat: &Chat) -> String {
         Mode::Read if talk.limit().is_some() => {
             "Stopped by a usage limit: L limit | i write | d diff | ? help | Esc back"
         }
+        Mode::Read if talk.source.is_some() => "B open source thread | i write | ? help | Esc back",
         Mode::Read => "F1 actions | / turns | i write | a answer | d diff | ? help | Esc back",
         Mode::Write if talk.handoff.is_some() => {
             "Changing what the other provider gets: Esc review it | Enter new line"
@@ -482,7 +519,7 @@ fn list(chat: &Chat, body: Rect) -> Vec<Line<'static>> {
     let Some(all) = &chat.threads else {
         return vec![Line::from("Loading")];
     };
-    if chat.vendors.is_empty() {
+    if chat.vendors.is_empty() && all.is_empty() {
         let width = body.width as usize;
         return SETUP.iter().map(|l| Line::from(fit(l, width))).collect();
     }
@@ -510,7 +547,7 @@ fn list(chat: &Chat, body: Rect) -> Vec<Line<'static>> {
         let start = format!("{} {state:<11} ", if selected { ">" } else { " " });
         let room = (body.width as usize).saturating_sub(start.len() + width(&vendor) + 2);
         let title = fit(&title(info), room);
-        let gap = " ".repeat(room - width(&title) + 1);
+        let gap = " ".repeat(room.saturating_sub(width(&title)) + 1);
         pick(format!("{start}{title}{gap}{vendor}"), selected)
     });
     lines.collect()
@@ -529,6 +566,7 @@ fn conversation(
     body: Rect,
     ascii: bool,
     strong: Style,
+    focused: bool,
 ) {
     let columns = body.width as usize;
     let Composer {
@@ -616,7 +654,7 @@ fn conversation(
         })
         .collect();
     frame.render_widget(Paragraph::new(shown), part(at + 1, tall));
-    if writing {
+    if writing && focused {
         let x = (column + prompt.len()).min(columns - 1) as u16;
         let y = part(at + 1 + cursor - first, 1).y;
         frame.set_cursor_position(Position::new(body.x + x, y));
@@ -1085,4 +1123,42 @@ pub(super) fn usage_lines(usage: &ThreadUsage) -> Vec<String> {
     out.push(String::new());
     out.push("Quota windows and resets: Poimen does not read them yet.".into());
     out
+}
+
+fn transfer_view(frame: &mut Frame<'_>, body: Rect, review: &super::Transfer, focused: bool) {
+    let width = usize::from(body.width);
+    let title = format!(
+        "From {}. Write the context to carry over. Ctrl-S creates the linked thread; Enter there sends.",
+        review.source.thread
+    );
+    let title_rows = rows(&title, width);
+    let n = title_rows.len().min(usize::from(body.height) / 2);
+    let lines = title_rows
+        .into_iter()
+        .take(n)
+        .map(|r| Line::from(&title[r]))
+        .collect::<Vec<_>>();
+    frame.render_widget(Paragraph::new(lines), body);
+    let editor = Rect::new(
+        body.x,
+        body.y + n as u16,
+        body.width,
+        body.height - n as u16,
+    );
+    let draft = &review.summary;
+    let (row, column) = draft.place(width);
+    let top = (row + 1).saturating_sub(usize::from(editor.height));
+    let lines = rows(&draft.text, width)
+        .into_iter()
+        .skip(top)
+        .take(usize::from(editor.height))
+        .map(|r| Line::from(&draft.text[r]))
+        .collect::<Vec<_>>();
+    frame.render_widget(Paragraph::new(lines), editor);
+    if focused {
+        frame.set_cursor_position((
+            editor.x + column.min(width - 1) as u16,
+            editor.y + (row - top) as u16,
+        ));
+    }
 }

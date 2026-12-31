@@ -118,6 +118,7 @@ struct Registry {
 // Lock order when both are needed: registry, then store. Never keep a
 // store guard across a registry lookup (including temporaries in a match).
 struct Shared {
+    flow_wake: std::sync::mpsc::SyncSender<()>,
     capacity_wake: std::sync::mpsc::SyncSender<()>,
     capacity_refresh: Mutex<BTreeMap<String, std::time::Instant>>,
     key: Arc<poimen_local::ListenerKey>,
@@ -248,8 +249,10 @@ fn serve_inner(
         plugins.pids.clone(),
     )?;
     let (patterns, wake) = std::sync::mpsc::sync_channel(1);
+    let (flow_wake, flow_events) = std::sync::mpsc::sync_channel(1);
     let (capacity_wake, capacity_events) = std::sync::mpsc::sync_channel(1);
     let shared = Arc::new(Shared {
+        flow_wake,
         capacity_wake,
         capacity_refresh: Mutex::default(),
         patterns,
@@ -284,6 +287,7 @@ fn serve_inner(
     });
 
     event_runs::recover(&shared)?;
+    event_runs::start_scheduler(Arc::downgrade(&shared), flow_events)?;
     recovery::start(Arc::downgrade(&shared))?;
     patterns::start(Arc::downgrade(&shared), wake)?;
     plugins::start(Arc::downgrade(&shared))?;
@@ -739,9 +743,9 @@ fn handle_client(shared: Arc<Shared>, mut conn: UnixStream, client_id: ClientId)
 }
 
 #[allow(clippy::too_many_arguments)]
-fn handle_create(
+fn handle_create<'a>(
     shared: &Shared,
-    requester: &UnixStream,
+    requester: impl Into<capacity::Caller<'a>>,
     program: &str,
     args: &[String],
     cwd: Option<&str>,
@@ -872,7 +876,7 @@ fn handle_create(
     }
     let launch = match capacity::reserve(
         shared,
-        capacity::Caller::Client(requester),
+        requester.into(),
         request_id,
         &digest,
         reservation,

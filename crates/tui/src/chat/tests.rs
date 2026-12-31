@@ -83,8 +83,9 @@ fn screen(chat: &mut Chat) -> String {
 }
 fn screen_at(chat: &mut Chat, width: u16, height: u16) -> String {
     let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
-    let draw =
-        |f: &mut ratatui::Frame<'_>| draw(f, f.area(), chat, true, ratatui::style::Color::Blue);
+    let draw = |f: &mut ratatui::Frame<'_>| {
+        draw(f, f.area(), chat, true, ratatui::style::Color::Blue, true)
+    };
     terminal.draw(draw).unwrap();
     let cells = terminal
         .backend()
@@ -1532,4 +1533,35 @@ fn mentions_only_complete_on_selection_and_delete_removes_files_from_the_draft()
     assert!(orders.try_recv().is_err());
     assert!(path.exists());
     std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn an_account_picker_revalidates_ownership_before_delivering_a_draft() {
+    let (mut chat, orders) = chat();
+    let thread = Uuid::now_v7();
+    let account = |id: &str| ThreadAccount {
+        id: id.into(),
+        provider: "one".into(),
+        alias: Some("shared alias".into()),
+    };
+    let bound = |id: &str| ThreadInfo {
+        account: Some(account(id)),
+        ..info(thread)
+    };
+    chat.account = Some(account("a"));
+    chat.apply(Update::Threads(vec![
+        ThreadInfo {
+            workspace: "w2".into(),
+            ..bound("a")
+        },
+        bound("b"),
+        bound("a"),
+    ]));
+    assert_eq!(chat.threads.as_ref().unwrap(), &[bound("a")]);
+    press(&mut chat, "\riheld draft");
+    now_is(&mut chat, bound("b"));
+    assert!(chat.talk.is_none());
+    assert!(chat.note.contains("ownership"));
+    assert_eq!(chat.drafts[&thread].text, "held draft");
+    assert!(orders.try_recv().is_err());
 }

@@ -4,6 +4,10 @@ use std::os::unix::fs::DirBuilderExt;
 
 /// Two `claude` accounts and one `codex` account, with their own profiles.
 fn accounts(d: &Daemon, default: &str, unlinked: Option<&str>) {
+    fixture_accounts(d, default, unlinked, "subscription");
+}
+
+fn fixture_accounts(d: &Daemon, default: &str, unlinked: Option<&str>, claude_access: &str) {
     let mut out = String::from("schema_version = 1\n");
     for (id, provider, alias) in [
         ("id-a", "claude", "a"),
@@ -12,8 +16,13 @@ fn accounts(d: &Daemon, default: &str, unlinked: Option<&str>) {
     ] {
         let dir = d.root.join(format!("profile-{alias}"));
         let _ = fs::DirBuilder::new().mode(0o700).create(&dir);
+        let access = if provider == "claude" {
+            claude_access
+        } else {
+            "subscription"
+        };
         out += &format!(
-            "[[account]]\nid = {id:?}\nprovider = {provider:?}\nalias = {alias:?}\naccess = \"subscription\"\nprofile = {:?}\ndefault = {}\n",
+            "[[account]]\nid = {id:?}\nprovider = {provider:?}\nalias = {alias:?}\naccess = {access:?}\nprofile = {:?}\ndefault = {}\n",
             dir.display().to_string(),
             alias == default || alias == "c",
         );
@@ -244,4 +253,179 @@ fn native_threads_retain_the_registry_owner_across_adapter_names() {
         d.message(send_op(rejected, "claude-api-acp")),
         "claude_api_account_required"
     );
+}
+
+/// Send actual terminal escape sequences through the TUI and check each recipient
+/// independently, using a real shell and the repository's offline ACP fixture.
+#[test]
+fn native_chat_split_routes_input_and_transfers_only_reviewed_context() {
+    let d = Daemon::start("split-accounts");
+    let python = std::env::split_paths(&std::env::var_os("PATH").unwrap())
+        .map(|dir| dir.join("python3"))
+        .find(|path| path.is_file())
+        .expect("python3 for the offline ACP fixture");
+    d.configure(&format!(
+        "[vendors.claude-api-acp]\ncommand = {python:?}\nargs = [{AGENT:?}, \"native_split\"]\ndefault_model = \"fixture-model\"\nacp_mode = \"ask\""
+    ));
+    fixture_accounts(&d, "a", None, "api_key");
+    let original = create(&d, Some("a")).unwrap();
+    let other = create(&d, Some("b")).unwrap();
+    assert!(d.run(&["start", "--", "/bin/sh", "-i"]).status.success());
+
+    const FOCUS: &str = "\x1b[17~";
+    const DETACH: &str = "\x1b[18~";
+    const REOPEN: &str = "\x1b[19~";
+    const ACCOUNTS: &str = "\x1b[20~";
+    let mut tui = Tui::with_width(&d, &["--ascii"], 144);
+    tui.see("[RW]");
+    tui.press("marker=survived; echo SHELL_READY\r");
+    tui.see("SHELL_READY");
+    tui.press("\x1c:accounts\r");
+    tui.see("Cuentas y uso");
+    tui.press("t");
+    tui.see("Threads for id-a");
+    tui.see("[ready]");
+    tui.press("\ri");
+    tui.see("Enter send");
+    tui.press("chat-only");
+    tui.see("chat-only");
+    assert!(tui.screen.text().contains("SHELL_READY"));
+    tui.press(FOCUS);
+    tui.see(">Shell");
+    let side_by_side = d.root.join("beside");
+    tui.press(&format!("printf beside > {}\r", side_by_side.display()));
+    until("focused shell received the command beside chat", || {
+        fs::read_to_string(&side_by_side).is_ok_and(|s| s == "beside")
+    });
+    assert!(tui.screen.text().contains("chat-only"));
+    assert!(d.changes(original).is_empty());
+    tui.press(FOCUS);
+    tui.see(">Chat");
+    tui.press(DETACH);
+    tui.see(">Shell");
+    let receipt = d.root.join("receipt");
+    tui.press(&format!(
+        "printf '%s' \"$marker\" > {}\r",
+        receipt.display()
+    ));
+    until("the same shell handled the command", || {
+        fs::read_to_string(&receipt).is_ok_and(|s| s == "survived")
+    });
+    tui.press(REOPEN);
+    tui.see("chat-only");
+    tui.press(FOCUS);
+    tui.see(">Shell");
+    tui.press(DETACH);
+    tui.see(">Chat");
+    let unknown_model = d.root.join("profile-a/unknown-model");
+    fs::write(&unknown_model, "").unwrap();
+    tui.press("-sent\r");
+    tui.see("model_unavailable");
+    assert!(d.changes(original).is_empty());
+    fs::remove_file(unknown_model).unwrap();
+    let wrong_billing = d.root.join("profile-a/wrong-billing");
+    fs::write(&wrong_billing, "").unwrap();
+    tui.press("\r");
+    tui.see("claude_api_auth_required");
+    assert!(d.changes(original).is_empty());
+    fs::remove_file(wrong_billing).unwrap();
+    tui.press("\r");
+    until("one turn on account A", || d.endings(original).len() == 1);
+    assert_eq!(d.text(original, ItemKind::UserMessage), "chat-only-sent");
+    assert!(
+        d.text(original, ItemKind::AgentMessage)
+            .contains("profile-a")
+    );
+    assert!(d.changes(other).is_empty());
+
+    tui.press(ACCOUNTS);
+    tui.see("Cuentas y uso");
+    tui.press("jx");
+    tui.see("Transfer to id-b");
+    tui.press("discarded text");
+    tui.escape("claude-api-acp@a");
+    assert_eq!(
+        d.one(&["list", "w1"])["page"]["threads"]
+            .as_array()
+            .unwrap()
+            .len(),
+        2
+    );
+    tui.press(ACCOUNTS);
+    tui.see("Cuentas y uso");
+    tui.press("jx");
+    tui.see("Transfer to id-b");
+    tui.press("approved summary");
+    tui.see("approved summary");
+    let threads = || {
+        d.one(&["list", "w1"])["page"]["threads"]
+            .as_array()
+            .unwrap()
+            .clone()
+    };
+    assert_eq!(threads().len(), 2);
+    tui.press("\x13");
+    tui.see("claude-api-acp@b");
+    let linked = threads()
+        .into_iter()
+        .find(|t| t["title"] == format!("Continued from {original}"))
+        .unwrap();
+    let destination = linked["thread"].as_str().unwrap().parse().unwrap();
+    assert_eq!(d.info(destination).account.unwrap().id, "id-b");
+    assert!(d.changes(destination).is_empty());
+    tui.press("\r");
+    until("one turn on account B", || {
+        d.endings(destination).len() == 1
+    });
+    assert_eq!(
+        d.text(destination, ItemKind::UserMessage),
+        "approved summary"
+    );
+    assert!(
+        d.text(destination, ItemKind::AgentMessage)
+            .contains("profile-b")
+    );
+    assert_eq!(d.text(original, ItemKind::UserMessage), "chat-only-sent");
+    tui.escape("B open source thread");
+    tui.press("r");
+    tui.see("New conversation title");
+    tui.press("Follow-up\r");
+    until("#591 renamed the destination", || {
+        d.info(destination).title == "Follow-up"
+    });
+    tui.press(REOPEN);
+    tui.see(">Shell");
+    tui.press(&format!(
+        "printf '%s' \"$marker\" >> {}\r",
+        receipt.display()
+    ));
+    until("shell state survived its detach", || {
+        fs::read_to_string(&receipt).is_ok_and(|s| s == "survivedsurvived")
+    });
+    tui.pty.kill().unwrap();
+
+    // The same bound thread can be selected in a fresh, narrow terminal.
+    let mut narrow = Tui::with_width(&d, &["--ascii"], 64);
+    narrow.see("[RW]");
+    narrow.press("\x1c:accounts\r");
+    narrow.see("Cuentas y uso");
+    narrow.press("t");
+    narrow.see("[ready]");
+    narrow.press("\r");
+    narrow.see("chat-only-sent");
+    narrow.press(FOCUS);
+    narrow.see(">Shell");
+    assert!(!narrow.screen.text().contains("chat-only-sent"));
+    narrow.press(FOCUS);
+    narrow.see("chat-only-sent");
+    narrow.press(ACCOUNTS);
+    narrow.see("Cuentas y uso");
+    narrow.press("jt");
+    narrow.see("Follow-up");
+    narrow.press("\r");
+    narrow.see("approved summary");
+    narrow.press("B");
+    narrow.see("chat-only-sent");
+    assert!(!narrow.screen.text().contains("approved summary"));
+    narrow.pty.kill().unwrap();
 }

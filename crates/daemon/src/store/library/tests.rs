@@ -192,10 +192,16 @@ fn storage_failure_and_project_quota_leave_the_previous_head_unchanged() {
         .library_save("user", &edit("daily", None), SOURCE)
         .unwrap();
     let next = format!("# {}\n{SOURCE}", "x".repeat(100_000));
-    let config = poimen_config::FlowLimits {
-        artifact_quota_bytes: 1024,
-        ..Default::default()
-    };
+    let config = poimen_config::resolve(
+        Some((
+            "schema_version = 1\n[flow]\nartifact_quota_bytes = 1024",
+            "test.toml",
+        )),
+        None,
+    )
+    .unwrap()
+    .config
+    .flow;
     store.library_configure("user", config).unwrap();
     assert_eq!(
         store.library_save("user", &edit("daily", Some(&first)), &next),

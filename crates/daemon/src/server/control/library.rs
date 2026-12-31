@@ -96,8 +96,95 @@ impl Session<'_> {
                 cwd,
                 input_revision,
                 goal,
+                task_uid,
+                binding_fingerprint,
             } => {
                 let flow = lock(&self.shared.store).library_flow(&scope, id, revision)?;
+                if binding_fingerprint.is_some() {
+                    return Err("binding_review_required");
+                }
+                if flow.version == poimen_domain::flow::VERSION_V3 {
+                    use crate::store::flow_origins::FlowOrigin;
+                    use poimen_protocol::coordination::EventRunAction;
+                    self.operator(workspace)?;
+                    super::check(deadline)?;
+                    if request_id.is_nil()
+                        || poimen_domain::bus::validate_request_id(&input_revision).is_err()
+                        || scope
+                            .strip_prefix("project:")
+                            .is_some_and(|root| !Path::new(&cwd).starts_with(root))
+                    {
+                        return Err("invalid_request");
+                    }
+                    let fingerprint = crate::controllers::patterns::result_hash(
+                        &serde_json::to_string(&(
+                            workspace,
+                            &scope,
+                            id,
+                            revision,
+                            &cwd,
+                            &input_revision,
+                            &task_uid,
+                            &binding_fingerprint,
+                            &goal,
+                        ))
+                        .map_err(|_| "invalid_request")?,
+                    );
+                    let source = FlowOrigin {
+                        principal: &self.principal,
+                        request: request_id,
+                        scope: &scope,
+                        pattern: id,
+                        revision,
+                        input_revision: &input_revision,
+                        fingerprint,
+                        deadline,
+                    };
+                    let receipt = |store: &crate::Store| {
+                        store.flow_start_receipt(&source).map_err(|e| {
+                            if e.kind() == std::io::ErrorKind::AlreadyExists {
+                                "idempotency_conflict"
+                            } else {
+                                "storage_error"
+                            }
+                        })
+                    };
+                    let prior = receipt(&lock(&self.shared.store))?;
+                    let (uid, version) = if let Some(saved) = prior {
+                        saved
+                    } else {
+                        let action = EventRunAction::Start {
+                            workspace: workspace.parse().map_err(|_| "invalid_request")?,
+                            pattern_name: id.to_string(),
+                            flow_json: serde_json::to_string(&flow).map_err(|_| "invalid_graph")?,
+                            cwd,
+                            goal,
+                            task_uid,
+                            command_override: None,
+                            no_worktree: false,
+                            confirm: true,
+                        };
+                        super::super::event_runs::launch::start(
+                            self.shared,
+                            None,
+                            action,
+                            Some(&source),
+                        )
+                        .map_err(|(code, _)| match code {
+                            poimen_protocol::ErrorCode::PermissionDenied => "forbidden",
+                            poimen_protocol::ErrorCode::Internal => "storage_error",
+                            _ => "invalid_request",
+                        })?;
+                        receipt(&lock(&self.shared.store))?.ok_or("storage_error")?
+                    };
+                    return Ok(Reply::FlowLibrary {
+                        result: Answer::Started {
+                            uid,
+                            resource_version: version,
+                            generation: 1,
+                        },
+                    });
+                }
                 match self.start_pattern(
                     request_id,
                     workspace.into(),

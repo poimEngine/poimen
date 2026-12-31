@@ -83,7 +83,7 @@ pub fn result_hash(payload: &str) -> String {
 
 impl CompiledPattern {
     pub fn compile(
-        flow: Flow,
+        mut flow: Flow,
         config: &Config,
         revision: &str,
         goal: &str,
@@ -95,6 +95,8 @@ impl CompiledPattern {
         if goal_bytes > (poimen_protocol::MAX_FRAME_LEN - 4096) / 2 {
             return Err("goal exceeds the local resource budget".into());
         }
+        flow.validate()?;
+        config.flow.bound_attempts(&mut flow, false);
         let frozen = Frozen::new(flow)?;
         if let Some(err) = poimen_config::patterns::validate_flow_with_config(&frozen.flow, config)
             .into_iter()

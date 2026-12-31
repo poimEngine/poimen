@@ -91,15 +91,17 @@ impl Link {
         }
     }
 
-    pub fn watch(&mut self, what: Watch) {
+    pub fn source(&self, thread: Uuid) -> Option<Uuid> {
+        super::backlink::source(&self.socket, thread)
+    }
+
+    pub fn watch(&mut self, what: Watch, mut after: Option<u64>) {
         self.rest();
         self.stop = Arc::default();
-        self.watcher += 1;
         let (id, tx) = (self.watcher, self.tx.clone());
         let (stop, socket) = (self.stop.clone(), self.socket.clone());
         thread::spawn(move || {
             let mut tell = |update| !stop.load(Relaxed) && tx.send((id, update)).is_ok();
-            let mut after = None;
             let mut offline = false;
             while !stop.load(Relaxed) {
                 let result =
@@ -134,6 +136,7 @@ impl Link {
     /// Watch nothing.
     pub fn rest(&mut self) {
         self.stop.store(true, Relaxed);
+        self.watcher += 1;
     }
 
     pub fn next(&self) -> Option<Update> {
@@ -160,6 +163,20 @@ fn send(socket: &Path, order: &Order) -> Result<Reply, String> {
     let end = Instant::now() + RETRY;
     loop {
         let result = ControlClient::connect_until(socket, soon()).and_then(|mut client| {
+            super::native::verify(&mut client, order, soon())?;
+            if let Order::Create {
+                id,
+                source: Some(parent),
+                ..
+            } = order
+            {
+                super::backlink::record(socket, *id, *parent).map_err(|e| {
+                    ControlError::Rejected {
+                        code: format!("Cannot save source thread reference: {e}"),
+                        message: e.to_string(),
+                    }
+                })?;
+            }
             let operation = order.clone().operation(|id, files| {
                 if !client.supports("thread_send_attached") {
                     return Err(ControlError::MissingCapability("thread_send_attached"));
@@ -240,6 +257,7 @@ fn events(
     };
     let mut wait_ms = 0;
     let mut usage_fetched = false;
+    let mut owner = None;
     loop {
         let read = Operation::ThreadRead {
             thread,
@@ -250,6 +268,15 @@ fn events(
             return Err(ControlError::InvalidReply);
         };
         let info = info(client)?;
+        if let Some(account) = &info.account
+            && owner.as_ref() != Some(account)
+        {
+            let native = super::native::account(client, account, soon()).map_err(|e| e.to_string());
+            if !tell(Update::Native(thread, native)) {
+                return Ok(());
+            }
+            owner = Some(account.clone());
+        }
         let mut requests = vec![];
         if info.requests > 0 {
             let pending = Operation::ThreadRequests {
