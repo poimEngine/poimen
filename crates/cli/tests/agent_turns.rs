@@ -25,6 +25,7 @@ mod accounts;
 #[path = "agent_turns/handoff.rs"]
 mod handoff;
 
+const TOOL_PATH: &str = "/usr/bin:/bin:/run/current-system/sw/bin";
 const BIN: &str = env!("CARGO_BIN_EXE_poimen");
 const AGENT: &str = concat!(
     env!("CARGO_MANIFEST_DIR"),
@@ -151,12 +152,12 @@ impl Daemon {
     fn isolate<'a>(root: &Path, command: &'a mut Command) -> &'a mut Command {
         command
             .env_clear()
-            .env("PATH", "/usr/bin:/bin")
+            .env("PATH", TOOL_PATH)
             .env("HOME", root)
             .stdin(Stdio::null())
     }
     fn spawn(root: &Path) -> Child {
-        Self::spawn_with_path(root, "/usr/bin:/bin")
+        Self::spawn_with_path(root, TOOL_PATH)
     }
     fn spawn_with_path(root: &Path, path: &str) -> Child {
         let child = Self::isolate(root, &mut Command::new(BIN))
@@ -1717,13 +1718,16 @@ struct Tui {
 }
 impl Tui {
     fn open(d: &Daemon, flags: &[&str]) -> Self {
+        Self::with_width(d, flags, 80)
+    }
+    fn with_width(d: &Daemon, flags: &[&str], cols: u16) -> Self {
         let root = d.root.display();
         let mut args = vec!["-i".into(), format!("HOME={root}"), "SHELL=/bin/sh".into()];
-        args.extend(["PATH=/usr/bin:/bin".into(), "TERM=xterm-256color".into()]);
+        args.extend([format!("PATH={TOOL_PATH}"), "TERM=xterm-256color".into()]);
         args.extend([BIN.into(), "--runtime-dir".into(), format!("{root}/run")]);
         args.push("tui".into());
         args.extend(flags.iter().map(|f| f.to_string()));
-        let size = poimen_holder::pty::Size { rows: 24, cols: 80 };
+        let size = poimen_holder::pty::Size { rows: 24, cols };
         let spawned = poimen_holder::pty::Pty::spawn("/usr/bin/env", &args, Some(&d.root), size);
         let (pty, mut reader, input) = spawned.unwrap();
         let (tx, output) = std::sync::mpsc::channel();
@@ -1735,7 +1739,7 @@ impl Tui {
                 }
             }
         });
-        let screen = MiniVtScreen::new(24, 80);
+        let screen = MiniVtScreen::new(24, cols);
         Self {
             pty,
             input,

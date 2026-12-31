@@ -121,7 +121,7 @@ impl Session<'_> {
                 .ok_or("unknown_vendor")
         };
         let models = match meta.backend.as_deref() {
-            Some("codex-acp") => poimen_providers::native_catalog::codex(
+            Some("codex-acp") => crate::adapters::native_catalog::codex(
                 &command("codex")?.command,
                 profile.as_deref(),
                 a.access == Access::Subscription,
@@ -129,7 +129,7 @@ impl Session<'_> {
             )?,
             Some("claude-api-acp") => {
                 let v = command("claude-api-acp")?;
-                poimen_providers::native_catalog::claude(
+                crate::adapters::native_catalog::claude(
                     &v.command,
                     &v.args,
                     profile.as_deref().ok_or("account_unisolated")?,

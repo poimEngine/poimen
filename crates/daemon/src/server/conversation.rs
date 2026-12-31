@@ -647,6 +647,17 @@ fn run(
         (None, None) => Origin::New,
     };
     let (mut acp, first) = Acp::start_from(&cwd, &agent.mode, origin);
+    let model = lock(&shared.store).flow_chat_model(thread);
+    let Ok(model) = model else {
+        drop(live);
+        return close(shared, thread, None, Fault::Model.events());
+    };
+    if let Some(model) = model
+        && acp.require_model(model).is_err()
+    {
+        drop(live);
+        return close(shared, thread, None, Fault::Model.events());
+    }
     if let Some(billing) = agent.billing {
         acp.require_billing(billing);
     }
@@ -906,7 +917,11 @@ fn start(
         capacity::Caller::Turn,
         None,
         &digest,
-        shared.roles.request(None, false),
+        shared.roles.request(None, false).for_workload(
+            shared.governor.as_ref(),
+            poimen_sdk::WorkloadClass::ToolWorker,
+            None,
+        ),
         Some(workspace),
         None,
     ) {

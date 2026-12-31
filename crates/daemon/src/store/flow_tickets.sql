@@ -61,3 +61,7 @@ CREATE TABLE IF NOT EXISTS flow_run_origins (
     fingerprint TEXT NOT NULL,
     UNIQUE(principal,request_id)
 ) STRICT;
+CREATE TABLE IF NOT EXISTS flow_observed_limits (
+    run_uid TEXT PRIMARY KEY REFERENCES flow_schedules(run_uid),
+    max_ready INTEGER NOT NULL CHECK(max_ready>0)
+) STRICT;

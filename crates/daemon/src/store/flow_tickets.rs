@@ -93,6 +93,22 @@ impl Store {
         Ok(())
     }
 
+    pub(crate) fn tighten_flow_admission(
+        &self,
+        run: Uuid,
+        ready: u32,
+        concurrent: u32,
+    ) -> io::Result<bool> {
+        let id = run.to_string();
+        self.event_transaction(|| {
+            self.conn.execute("INSERT INTO flow_observed_limits(run_uid,max_ready) VALUES(?1,?2)
+                ON CONFLICT(run_uid) DO UPDATE SET max_ready=excluded.max_ready WHERE max_ready<>excluded.max_ready",params![id,ready]).map_err(db_err)?;
+            self.conn.query_row("SELECT count(*) <= (SELECT min(max_concurrent,?2) FROM flow_schedules WHERE run_uid=?1)
+                FROM flow_tickets t WHERE t.run_uid=?1 AND (t.state='dispatching' OR (t.state='started'
+                AND EXISTS(SELECT 1 FROM session_attempts p WHERE p.attempt_uid=t.attempt_uid AND p.state<>'released')))",
+                params![id,concurrent], |r|r.get(0)).map_err(db_err)
+        })
+    }
     pub(crate) fn schedule(&self, run: Uuid) -> io::Result<Option<Schedule>> {
         self.conn.query_row("SELECT no_worktree,command,plan_hash,max_ready,max_concurrent FROM flow_schedules WHERE run_uid=?1",
             [run.to_string()], |r| Ok(Schedule { no_worktree:r.get(0)?, command:r.get(1)?, plan_hash:r.get(2)?, max_ready:r.get(3)?, max_concurrent:r.get(4)? }))
@@ -131,7 +147,7 @@ impl Store {
                 SELECT t.attempt_uid FROM flow_tickets t JOIN event_pattern_runs r USING(run_uid)
                 JOIN flow_schedules s USING(run_uid)
                 WHERE t.state='dormant' AND r.state='running'
-                AND (SELECT COUNT(*) FROM flow_tickets q WHERE q.run_uid=t.run_uid AND q.state='ready') < s.max_ready
+                AND (SELECT COUNT(*) FROM flow_tickets q WHERE q.run_uid=t.run_uid AND q.state='ready') < min(s.max_ready,coalesce((SELECT max_ready FROM flow_observed_limits WHERE run_uid=t.run_uid),s.max_ready))
                 AND (t.starter OR (
                 EXISTS(SELECT 1 FROM flow_routes f WHERE f.run_uid=t.run_uid AND f.destination=t.node_id AND f.kind IN ('delegation','feed'))
                 AND NOT EXISTS(SELECT 1 FROM flow_routes f WHERE f.run_uid=t.run_uid AND f.destination=t.node_id AND f.kind IN ('delegation','feed')

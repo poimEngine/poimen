@@ -209,3 +209,55 @@ fn a_native_chat_requires_the_registered_billing_before_and_during_the_turn() {
         );
     }
 }
+
+#[test]
+fn an_explicit_model_requires_confirmation_and_cannot_drift() {
+    use crate::acp::Fault;
+    let options = |current: &str| {
+        json!([{"id":"engine","category":"model","type":"select","currentValue":current,
+        "options":[{"group":"Group","options":[{"value":"approved"},{"value":"other"}]}]}])
+    };
+    let setup = |model: &str| {
+        let (mut acp, _) = Acp::start("/work", "ask");
+        acp.require_model(model.to_owned()).unwrap();
+        let initialized = json!({"id":acp.request,"result":{"protocolVersion":1}});
+        acp.receive(initialized.to_string().as_bytes()).unwrap();
+        acp
+    };
+    let open = |acp: &mut Acp| {
+        let session = json!({"id":acp.request,"result":{"sessionId":"s","modes":{"availableModes":[{"id":"ask"}]},
+            "configOptions":options("other")}});
+        acp.receive(session.to_string().as_bytes())
+    };
+    let confirm = |acp: &mut Acp, result: Value| {
+        let response = json!({"id":acp.request,"result":result});
+        acp.receive(response.to_string().as_bytes())
+    };
+    let mut missing = setup("missing");
+    assert_eq!(open(&mut missing), Err(Fault::Model));
+    let mut rejected = setup("approved");
+    let action = open(&mut rejected).unwrap();
+    let outgoing: Value = serde_json::from_str(&action.send[0]).unwrap();
+    assert_eq!(outgoing["method"], "session/set_config_option");
+    assert_eq!(
+        outgoing["params"],
+        json!({"sessionId":"s","configId":"engine","value":"approved"})
+    );
+    assert!(rejected.prompt("early").is_none());
+    assert_eq!(
+        confirm(&mut rejected, json!({"configOptions":options("other")})),
+        Err(Fault::Model)
+    );
+    let mut approved = setup("approved");
+    open(&mut approved).unwrap();
+    confirm(&mut approved, json!({"configOptions":options("approved")})).unwrap();
+    assert!(approved.prompt("early").is_none());
+    confirm(&mut approved, json!({})).unwrap();
+    assert!(approved.prompt("go").is_some());
+    let update = json!({"method":"session/update","params":{"sessionId":"s","update":{
+        "sessionUpdate":"config_option_update","configOptions":options("other")}}});
+    assert_eq!(
+        approved.receive(update.to_string().as_bytes()),
+        Err(Fault::Model)
+    );
+}

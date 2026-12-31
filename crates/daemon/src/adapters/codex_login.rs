@@ -1,5 +1,5 @@
 //! Interactive device sign-in using Codex app-server's v2 stdio protocol.
-use crate::local_rpc::LocalRpc;
+use super::local_rpc::LocalRpc;
 use serde_json::{Value, json};
 use std::io;
 use std::path::Path;
@@ -141,16 +141,15 @@ impl CodexLogin {
     }
 
     fn stop(&mut self) {
-        if let Some(id) = self.login_id.take() {
-            if self
+        if let Some(id) = self.login_id.take()
+            && self
                 .rpc
                 .send(json!({"id":3,"method":"account/login/cancel","params":{"loginId":id}}))
                 .is_ok()
-            {
-                let _ = self
-                    .rpc
-                    .response(3, Instant::now() + Duration::from_millis(100), |_| {});
-            }
+        {
+            let _ = self
+                .rpc
+                .response(3, Instant::now() + Duration::from_millis(100), |_| {});
         }
         self.rpc.stop();
     }
@@ -223,6 +222,7 @@ mod tests {
 import json, os, sys
 from pathlib import Path
 root = Path(os.environ["CODEX_HOME"])
+(root / "pid").write_text(str(os.getpid()))
 assert os.sys.argv[1:] == ["app-server"]
 assert not("OPENAI_API_KEY" in os.environ or "CODEX_API_KEY" in os.environ)
 def recv(): return json.loads(input())
@@ -262,7 +262,8 @@ input()
             assert!(Instant::now() < until);
             std::thread::sleep(Duration::from_millis(10));
         }
-        let pid = idle.rpc.pid();
+        #[cfg(target_os = "linux")]
+        let pid = fs::read_to_string(root.join("PENDING/pid")).unwrap();
         drop(idle);
         #[cfg(target_os = "linux")]
         assert!(!Path::new(&format!("/proc/{pid}")).exists());

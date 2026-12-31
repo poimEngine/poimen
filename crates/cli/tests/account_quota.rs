@@ -502,3 +502,65 @@ reply(m, {"data":[{"model":profile.name},{"model":"first"}],"nextCursor":None})
     assert!(!output.status.success());
     assert!(String::from_utf8_lossy(&output.stderr).contains("account_login_required"));
 }
+
+#[test]
+fn claude_catalog_checks_the_active_billing_identity_before_reading_session_options() {
+    let env = QuotaEnv::start("claude-catalog", "#!/bin/sh\nexit 1");
+    let adapter = env.bin.join("claude-agent-acp");
+    fs::write(&adapter, r#"#!/usr/bin/env python3
+import json, os, sys
+from pathlib import Path
+
+assert "--hide-claude-auth" in sys.argv[1:]
+profile = Path(os.environ["CLAUDE_CONFIG_DIR"])
+def respond(method, result):
+    request = json.loads(input())
+    assert request["method"] == method
+    if method == "session/options":
+        assert Path(request["params"]["cwd"]).is_absolute()
+        (profile / "options-read").touch()
+    print(json.dumps({"jsonrpc":"2.0", "id":request["id"], "result":result}), flush=True)
+
+respond("initialize", {"protocolVersion":1,"agentCapabilities":{"auth":{"status":{}}, "sessionCapabilities":{"options":{}}}})
+identities = {"api":("api_key","Claude"), "cloud":("external","AWS Bedrock"), "personal":("subscription","Claude"), "external":("external","Unknown gateway")}
+kind, label = identities[profile.name]
+respond("auth/status", {"state":"authenticated", "accounts":[{"active":True, "label":label, "_meta":{"claudeCode":{"kind":kind}}}]})
+respond("session/options", {"configOptions":[{"id":"model", "category":"model", "type":"select", "options":[{"group":"catalog", "options":[{"value":"claude-fast"}, {"value":"claude-fast"}, {"value":"claude-deep"}]}]}]})
+"#).unwrap();
+    fs::set_permissions(&adapter, fs::Permissions::from_mode(0o700)).unwrap();
+    for (alias, access, allowed) in [
+        ("api", "api_key", true),
+        ("cloud", "cloud", true),
+        ("personal", "api_key", false),
+        ("external", "cloud", false),
+    ] {
+        let profile = env.profile(alias, "{}");
+        env.ok_json(&[
+            "account",
+            "add",
+            "claude",
+            alias,
+            "--access",
+            access,
+            "--profile",
+            profile.to_str().unwrap(),
+        ]);
+        let request = env.cli(&["account", "models", alias]);
+        assert_eq!(
+            request.status.success(),
+            allowed,
+            "{}",
+            String::from_utf8_lossy(&request.stderr)
+        );
+        assert_eq!(profile.join("options-read").exists(), allowed);
+        if allowed {
+            let data: Value = serde_json::from_slice(&request.stdout).unwrap();
+            assert_eq!(
+                data["models"],
+                serde_json::json!(["claude-deep", "claude-fast"])
+            );
+        } else {
+            assert!(String::from_utf8_lossy(&request.stderr).contains("claude_api_auth_required"));
+        }
+    }
+}

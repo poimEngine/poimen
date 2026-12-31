@@ -71,7 +71,7 @@ impl Session<'_> {
         let (name, dir) = location(&scope)?;
         let needs_limits = matches!(
             &cmd,
-            Command::Lookup { .. }
+            Command::Lookup { .. } | Command::Start { .. }
                 | Command::List { cursor: None, .. }
                 | Command::Refresh
                 | Command::Save { .. }
@@ -102,6 +102,9 @@ impl Session<'_> {
         } else {
             None
         };
+        if let Some(config) = ceiling {
+            lock(&self.shared.store).library_configure(&name, config)?;
+        }
         let scope = name;
         let matches_scope = |p: &Pending| p.scope == scope && p.workspace == workspace;
         let result = match cmd {
@@ -319,9 +322,6 @@ impl Session<'_> {
             }
             cmd => {
                 let mut store = lock(&self.shared.store);
-                if let Some(config) = ceiling {
-                    store.library_configure(&scope, config)?;
-                }
                 match cmd {
                     Command::Lookup { name } => {
                         poimen_config::validate_slug(&name).map_err(|_| "invalid_request")?;

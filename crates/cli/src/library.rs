@@ -170,3 +170,152 @@ fn list_args(args: &[String]) -> Result<Command, CliError> {
         deleted,
     })
 }
+
+/// Existing offline pattern commands also participate in CAS when a workspace is running.
+pub(crate) struct PatternWriter {
+    client: ControlClient,
+    workspace: String,
+    scope: Scope,
+    deadline: Instant,
+}
+
+impl PatternWriter {
+    pub(crate) fn connect(
+        runtime: &Path,
+        project: &Path,
+        scope: poimen_config::patterns::PatternScope,
+    ) -> Result<Option<Self>, CliError> {
+        if runtime.as_os_str().is_empty() {
+            return Ok(None);
+        }
+        let socket = poimen_daemon::socket_path(runtime);
+        if !socket.try_exists().map_err(invalid)? {
+            return Ok(None);
+        }
+        let workspace = match std::env::var("POIMEN_WORKSPACE_ID") {
+            Ok(w) => w,
+            Err(_) => {
+                use poimen_protocol::{RequestBody, ResponseBody};
+                let mut topology = crate::json_cli::connect_daemon(runtime)?;
+                let mut cursor = None;
+                let mut ws = None;
+                loop {
+                    let reply = topology
+                        .call(RequestBody::ListTopology { cursor })
+                        .map_err(invalid)?;
+                    let ResponseBody::Topology { entries, next } = reply else {
+                        return Err(invalid("could not read workspace directory"));
+                    };
+                    for entry in entries {
+                        if ws
+                            .replace(entry.workspace)
+                            .is_some_and(|id| id != entry.workspace)
+                        {
+                            return Err(invalid(
+                                "select a workspace with poimen library WORKSPACE",
+                            ));
+                        }
+                    }
+                    let Some(next) = next else { break };
+                    cursor = Some(next);
+                }
+                let Some(ws) = ws else { return Ok(None) };
+                ws.to_string()
+            }
+        };
+        let deadline = Instant::now() + Duration::from_secs(30);
+        let client = ControlClient::connect_until(&socket, deadline).map_err(control_error)?;
+        let scope = match scope {
+            poimen_config::patterns::PatternScope::User => Scope::User,
+            poimen_config::patterns::PatternScope::Project => Scope::Project {
+                root: project
+                    .canonicalize()
+                    .map_err(invalid)?
+                    .to_str()
+                    .ok_or_else(usage)?
+                    .to_string(),
+            },
+        };
+        Ok(Some(Self {
+            client,
+            workspace,
+            scope,
+            deadline,
+        }))
+    }
+
+    fn head(&mut self, name: &str) -> Result<Option<poimen_sdk::library::Entry>, CliError> {
+        use poimen_sdk::library::Answer;
+        let mut cursor = None;
+        loop {
+            let answer = self
+                .client
+                .library_until(
+                    &self.workspace,
+                    &self.scope,
+                    Command::List {
+                        query: name.into(),
+                        limit: MAX_PAGE as u8,
+                        deleted: false,
+                        cursor,
+                    },
+                    self.deadline,
+                )
+                .map_err(control_error)?;
+            let Answer::Page { entries, next, .. } = answer else {
+                return Err(invalid("unexpected library response"));
+            };
+            if let Some(entry) = entries.into_iter().find(|e| e.name == name) {
+                return Ok(Some(entry));
+            }
+            if next.is_none() {
+                return Ok(None);
+            }
+            cursor = next;
+        }
+    }
+
+    pub(crate) fn save(
+        &mut self,
+        name: &str,
+        source: &str,
+        overwrite: bool,
+    ) -> Result<(), CliError> {
+        let head = self.head(name)?;
+        if head.is_some() && !overwrite {
+            return Err(CliError::JsonRuntime {
+                code: "name_conflict".into(),
+                message: format!("pattern {name} already exists"),
+            });
+        }
+        let edit = Edit {
+            id: head.as_ref().map(|e| e.id),
+            base: head.as_ref().map(|e| e.revision),
+            name: name.into(),
+            format: Format::Toml,
+            tags: head.map(|e| e.tags).unwrap_or_default(),
+        };
+        self.client
+            .save_flow_until(&self.workspace, &self.scope, edit, source, self.deadline)
+            .map_err(control_error)?;
+        Ok(())
+    }
+
+    pub(crate) fn delete(&mut self, name: &str) -> Result<Format, CliError> {
+        let head = self
+            .head(name)?
+            .ok_or_else(|| invalid(format!("pattern {name} does not exist in this scope")))?;
+        self.client
+            .library_until(
+                &self.workspace,
+                &self.scope,
+                Command::Delete {
+                    id: head.id,
+                    base: head.revision,
+                },
+                self.deadline,
+            )
+            .map_err(control_error)?;
+        Ok(head.format)
+    }
+}

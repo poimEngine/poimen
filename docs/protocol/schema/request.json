@@ -290,6 +290,12 @@
               "const": "review",
               "type": "string"
             },
+            "binding_fingerprint": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
             "cwd": {
               "type": "string"
             },

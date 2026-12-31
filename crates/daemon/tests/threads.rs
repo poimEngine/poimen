@@ -1334,3 +1334,65 @@ fn a_new_turn_withdraws_what_the_last_one_said() {
     assert!(started);
     assert!(notices(&dir, thread).is_empty());
 }
+
+#[test]
+fn flow_turn_limits_survive_restart_and_do_not_count_idempotent_replays() {
+    let fixture = Fixture::new();
+    let mut store = fixture.open();
+    let chat = thread(&mut store, "flow reviewer");
+    let run = Uuid::now_v7();
+    let first = Uuid::now_v7();
+    store
+        .bind_flow_chat(chat, run, 2, 2048, "model-one")
+        .unwrap();
+    let accept = |store: &mut Store, id, text| {
+        store.send_to_thread(&me(), chat, id, text, Some("fake"), true, QUOTA)
+    };
+    assert!(accept(&mut store, first, "review").unwrap().1);
+    assert!(!accept(&mut store, first, "review").unwrap().1);
+    assert_eq!(
+        store.flow_chat_model(chat).unwrap().as_deref(),
+        Some("model-one")
+    );
+    assert!(matches!(
+        store.bind_flow_chat(chat, run, 2, 2048, "other"),
+        Err(ThreadError::Conflict)
+    ));
+    drop(store);
+    let mut store = fixture.open();
+    store
+        .bind_flow_chat(chat, run, 2, 2048, "model-one")
+        .unwrap();
+    assert!(matches!(
+        store.bind_flow_chat(chat, run, 3, 2048, "model-one"),
+        Err(ThreadError::Conflict)
+    ));
+    assert!(matches!(
+        store.bind_flow_chat(chat, Uuid::now_v7(), 2, 2048, "model-one"),
+        Err(ThreadError::Conflict)
+    ));
+    assert!(!accept(&mut store, Uuid::now_v7(), "correct").unwrap().1);
+    assert!(matches!(
+        accept(&mut store, Uuid::now_v7(), "third"),
+        Err(ThreadError::FlowTurnLimit)
+    ));
+    assert!(!accept(&mut store, first, "review").unwrap().1);
+    assert_eq!(waiting(&store, chat), ["correct"]);
+
+    let other = thread(&mut store, "manual");
+    store
+        .send_to_thread(
+            &me(),
+            other,
+            Uuid::now_v7(),
+            "hello",
+            Some("fake"),
+            true,
+            QUOTA,
+        )
+        .unwrap();
+    assert!(matches!(
+        store.bind_flow_chat(other, run, 2, 2048, "model-one"),
+        Err(ThreadError::Conflict)
+    ));
+}

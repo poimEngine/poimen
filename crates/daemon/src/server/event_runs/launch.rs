@@ -30,6 +30,22 @@ fn expand(flow: &mut Flow) -> Outcome<Vec<(usize, u32)>> {
     Ok(slots)
 }
 
+fn flow_request(
+    shared: &Shared,
+    role: &str,
+    override_program: Option<&str>,
+) -> poimen_sdk::AdmissionRequest {
+    use poimen_sdk::WorkloadClass;
+    let class = match override_program {
+        Some("/bin/sh" | "/bin/bash" | "/bin/dash" | "/bin/zsh") => WorkloadClass::Pty,
+        _ => WorkloadClass::ToolWorker,
+    };
+    shared
+        .roles
+        .request(Some(role), true)
+        .for_workload(shared.governor.as_ref(), class, None)
+}
+
 pub(in crate::server) fn start(
     shared: &Shared,
     conn: Option<&UnixStream>,
@@ -124,10 +140,7 @@ pub(in crate::server) fn start(
     let estimated_bytes: u64 = slots
         .iter()
         .map(|&(i, _)| {
-            shared
-                .roles
-                .request(Some(&flow.nodes[i].role), true)
-                .estimated_bytes
+            flow_request(shared, &flow.nodes[i].role, command_override.as_deref()).estimated_bytes
         })
         .fold(0u64, u64::saturating_add);
     let exempt = lock(&shared.store)
@@ -277,7 +290,7 @@ pub(in crate::server) fn start(
                         &route.destination,
                         route.kind,
                         &route.source.format,
-                        &serde_json::to_value(&route.source.channel)?
+                        serde_json::to_value(&route.source.channel)?
                             .as_str()
                             .unwrap_or_default(),
                         route.request.as_deref(),
@@ -423,7 +436,7 @@ impl Launch<'_> {
                 self.caller,
                 None,
                 &digest,
-                shared.roles.request(Some(&role.name), true),
+                flow_request(shared, &role.name, self.command),
                 Some(self.workspace),
                 None,
             )

@@ -1,34 +1,26 @@
 //! Bounded local JSON-lines transport for short-lived provider control requests.
+use poimen_local::command::Group;
 use serde_json::Value;
 use std::io::{self, BufRead, BufReader, Read, Write};
-use std::os::unix::process::CommandExt;
-use std::process::{Child, ChildStdin, Command, Stdio};
+use std::process::{ChildStdin, Command};
 use std::sync::mpsc::{Receiver, sync_channel};
 use std::time::Instant;
 
 pub(crate) struct LocalRpc {
-    child: Child,
+    child: Option<Group>,
     writer: ChildStdin,
     pub frames: Receiver<Value>,
-    stopped: bool,
 }
 
 impl LocalRpc {
     pub fn start(command: &mut Command) -> io::Result<Self> {
-        let mut child = command
-            .process_group(0)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .spawn()?;
-        let writer = child.stdin.take().expect("piped stdin");
-        let mut reader = BufReader::new(child.stdout.take().expect("piped stdout"));
+        let (child, writer, stdout) = Group::open_stdio(command)?;
+        let mut reader = BufReader::new(stdout);
         let (sender, frames) = sync_channel(8);
         let rpc = Self {
-            child,
+            child: Some(child),
             writer,
             frames,
-            stopped: false,
         };
         std::thread::Builder::new()
             .name("provider-control".into())
@@ -93,27 +85,7 @@ impl LocalRpc {
         Err("catalog_unavailable")
     }
 
-    #[cfg(test)]
-    pub fn pid(&self) -> u32 {
-        self.child.id()
-    }
-
     pub fn stop(&mut self) {
-        if self.stopped {
-            return;
-        }
-        self.stopped = true;
-        // The child leads a new process group and has not been reaped. Stop its adapter helpers too.
-        if let Ok(pid) = i32::try_from(self.child.id()) {
-            unsafe {
-                libc::kill(-pid, libc::SIGKILL);
-            }
-        }
-        let _ = self.child.wait();
-    }
-}
-impl Drop for LocalRpc {
-    fn drop(&mut self) {
-        self.stop();
+        self.child.take();
     }
 }

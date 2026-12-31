@@ -110,9 +110,24 @@ fn start_daemon(runtime: &Path, path_env: &str) -> DaemonGuard {
 }
 
 fn daemon_with_budget(runtime: &Path, path_env: &str, budget: Option<u32>) -> DaemonGuard {
+    daemon_with_settings(runtime, path_env, budget, None)
+}
+
+fn daemon_with_settings(
+    runtime: &Path,
+    path_env: &str,
+    budget: Option<u32>,
+    config_root: Option<&Path>,
+) -> DaemonGuard {
     fs::create_dir_all(runtime).unwrap();
     let mut command = Command::new(BIN);
     command.env_remove("POIMEN_MEMORY_BUDGET_MIB");
+    if let Some(root) = config_root {
+        command
+            .env("XDG_CONFIG_HOME", root)
+            .env("XDG_STATE_HOME", root.join("state"))
+            .env("HOME", root);
+    }
     if let Some(cap) = budget {
         command.env("POIMEN_MEMORY_BUDGET_MIB", cap.to_string());
     }
@@ -2502,7 +2517,7 @@ fn library_cli_and_sdk_reopen_and_restore_exact_sources() {
     let runtime = root.join("run");
     let project = root.canonicalize().unwrap();
     let project_str = project.to_str().unwrap();
-    let daemon = start_daemon(&runtime, "/usr/bin:/bin");
+    let daemon = daemon_with_settings(&runtime, "/usr/bin:/bin", None, Some(&root));
     let cli = |args: &[&str]| {
         let out = run_poimen(&runtime, &root, &root, "/usr/bin:/bin", args);
         assert!(out.status.success(), "{args:?}: {out:?}");
@@ -2523,7 +2538,20 @@ fn library_cli_and_sdk_reopen_and_restore_exact_sources() {
         include_str!("../../../tests/fixtures/flows/review.toml")
     );
     write_private(&path, &source);
+    let personal = json(cli(&[
+        "library",
+        "w1",
+        "--user",
+        "save",
+        name,
+        path.to_str().unwrap(),
+    ]));
     let entry = json(action(&["save", name, path.to_str().unwrap()]));
+    assert_ne!(personal["id"], entry["id"]);
+    assert_eq!(
+        json(cli(&["pattern", "show", "@review"]))["pattern"]["tier"],
+        "project"
+    );
     let id = entry["id"].as_str().unwrap();
     let rev = entry["revision"].as_str().unwrap();
     assert_eq!(action(&["open", id, rev]), source);
@@ -2543,6 +2571,10 @@ fn library_cli_and_sdk_reopen_and_restore_exact_sources() {
     assert_ne!(page["entries"][0]["id"], next["entries"][0]["id"]);
     let deleted = json(action(&["delete", id, rev]));
     assert!(!project.join(".poimen/patterns/review.toml").exists());
+    assert_eq!(
+        json(cli(&["pattern", "show", "@review"]))["pattern"]["tier"],
+        "user"
+    );
     let restored = json(action(&[
         "restore",
         id,
@@ -2551,6 +2583,16 @@ fn library_cli_and_sdk_reopen_and_restore_exact_sources() {
     ]));
     assert_eq!(restored["entry"]["id"], id);
     assert_eq!(action(&["open", id]), source);
+    cli(&["pattern", "duplicate", "@review", "from-cli", "--project"]);
+    assert_eq!(
+        json(action(&["list", "from-cli"]))["entries"][0]["name"],
+        "from-cli"
+    );
+    cli(&["pattern", "delete", "from-cli", "--project"]);
+    assert_eq!(
+        json(action(&["list", "from-cli", "--deleted"]))["entries"][0]["deleted"],
+        true
+    );
     drop(daemon);
     fs::remove_dir_all(root).unwrap();
 }
