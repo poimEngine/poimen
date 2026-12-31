@@ -67,6 +67,8 @@ pub(super) fn start(shared: &Shared, conn: &UnixStream, action: Action) -> Outco
         ));
     }
     let mut flow = Flow::from_json(flow_json.as_bytes()).map_err(invalid)?;
+    flow.require_supported_version(poimen_domain::flow::VERSION_V2)
+        .map_err(invalid)?;
     if !flow.is_event_driven() {
         return Err(invalid("expected an event-driven flow"));
     }
