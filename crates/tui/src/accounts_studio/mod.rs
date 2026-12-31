@@ -105,6 +105,11 @@ impl HistoryPeriodTab {
 pub enum AccountsEffect {
     Stay,
     Close,
+    /// Browse this account's threads or start a reviewed transfer from the focused chat.
+    OpenThreads {
+        account: poimen_protocol::v2::threads::ThreadAccount,
+        transfer: bool,
+    },
     /// Ask the backend to fetch quota for all accounts or one specific account.
     RefreshQuota {
         account: Option<String>,
@@ -468,6 +473,19 @@ impl AccountsStudio {
             return self.handle_dialog_key(key);
         }
 
+        if matches!(key.code, KeyCode::Char('t' | 'x'))
+            && key.modifiers.is_empty()
+            && let Some(account) = self.selected_account()
+        {
+            return AccountsEffect::OpenThreads {
+                account: poimen_protocol::v2::threads::ThreadAccount {
+                    id: account.id.clone(),
+                    provider: account.provider.clone(),
+                    alias: Some(account.alias.clone()),
+                },
+                transfer: key.code == KeyCode::Char('x'),
+            };
+        }
         match self.screen {
             AccountsScreen::List => self.handle_list_key(key),
             AccountsScreen::Detail | AccountsScreen::History => self.handle_detail_key(key),
@@ -1249,7 +1267,7 @@ impl AccountsStudio {
             .borders(Borders::ALL)
             .border_set(box_border(ascii))
             .border_style(accent)
-            .title(title);
+            .title(format!("{title} t threads  x transfer "));
         let inner = block.inner(area);
         frame.render_widget(block, area);
         if inner.width < 20 || inner.height < 8 {
