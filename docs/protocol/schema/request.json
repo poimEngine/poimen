@@ -6,6 +6,23 @@
           "additionalProperties": false,
           "properties": {
             "action": {
+              "const": "lookup",
+              "type": "string"
+            },
+            "name": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "action",
+            "name"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "action": {
               "const": "list",
               "type": "string"
             },
@@ -3632,6 +3649,19 @@
           "properties": {
             "scope": {
               "const": "user",
+              "type": "string"
+            }
+          },
+          "required": [
+            "scope"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "scope": {
+              "const": "bundled",
               "type": "string"
             }
           },

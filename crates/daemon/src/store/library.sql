@@ -58,3 +58,6 @@ CREATE TABLE IF NOT EXISTS flow_output_refs (
 );
 CREATE INDEX IF NOT EXISTS flow_output_owners ON flow_output_refs(scope,digest);
 CREATE INDEX IF NOT EXISTS flow_output_runs ON flow_output_refs(run);
+CREATE TABLE IF NOT EXISTS flow_bundled_catalog (
+    singleton INTEGER PRIMARY KEY CHECK(singleton = 1), digest TEXT NOT NULL
+);

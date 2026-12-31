@@ -169,6 +169,22 @@
       "oneOf": [
         {
           "properties": {
+            "entry": {
+              "$ref": "#/$defs/Entry"
+            },
+            "result": {
+              "const": "head",
+              "type": "string"
+            }
+          },
+          "required": [
+            "result",
+            "entry"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
             "entries": {
               "items": {
                 "$ref": "#/$defs/Entry"

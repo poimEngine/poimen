@@ -12,6 +12,7 @@ pub const MAX_PAGE: usize = 16;
 #[serde(tag = "scope", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Scope {
     User,
+    Bundled,
     Project { root: String },
 }
 
@@ -64,6 +65,9 @@ pub struct Edit {
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Command {
+    Lookup {
+        name: String,
+    },
     List {
         query: String,
         cursor: Option<Cursor>,
@@ -140,6 +144,9 @@ pub struct Cursor {
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(tag = "result", rename_all = "snake_case")]
 pub enum Answer {
+    Head {
+        entry: Entry,
+    },
     Page {
         entries: Vec<Entry>,
         next: Option<Cursor>,

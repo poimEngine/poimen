@@ -17,6 +17,7 @@ pub(super) struct Pending {
 
 fn location(scope: &Scope) -> Outcome<(String, PathBuf)> {
     match scope {
+        Scope::Bundled => Ok((crate::store::library::BUNDLED_SCOPE.into(), PathBuf::new())),
         Scope::User => {
             let root = poimen_config::config_root(
                 std::env::var_os("XDG_CONFIG_HOME").as_deref(),
@@ -49,10 +50,26 @@ impl Session<'_> {
             return Err("forbidden");
         }
         self.operator(workspace)?;
+        let bundled = matches!(scope, Scope::Bundled);
+        if bundled {
+            if !matches!(
+                &cmd,
+                Command::Lookup { .. }
+                    | Command::List { .. }
+                    | Command::Open { .. }
+                    | Command::Start { .. }
+                    | Command::Changes { .. }
+                    | Command::Storage
+            ) {
+                return Err("forbidden");
+            }
+            lock(&self.shared.store).library_bundled()?;
+        }
         let (name, dir) = location(&scope)?;
         let needs_limits = matches!(
             &cmd,
-            Command::List { cursor: None, .. }
+            Command::Lookup { .. }
+                | Command::List { cursor: None, .. }
                 | Command::Refresh
                 | Command::Save { .. }
                 | Command::Storage
@@ -65,7 +82,7 @@ impl Session<'_> {
         );
         let ceiling = if needs_limits {
             let project = match &scope {
-                Scope::User => None,
+                Scope::User | Scope::Bundled => None,
                 Scope::Project { root } => Some(Path::new(root).join(".poimen/config.toml")),
             };
             let root = poimen_config::config_root(
@@ -157,6 +174,16 @@ impl Session<'_> {
                     store.library_configure(&scope, config)?;
                 }
                 match cmd {
+                    Command::Lookup { name } => {
+                        poimen_config::validate_slug(&name).map_err(|_| "invalid_request")?;
+                        if !bundled {
+                            store.library_flush(&scope, &dir, false)?;
+                            store.library_check_files(&scope, &dir, None, Some(&name))?;
+                        }
+                        Answer::Head {
+                            entry: store.library_named(&scope, &name)?.ok_or("not_found")?,
+                        }
+                    }
                     Command::Storage => store.library_storage(&scope, false)?,
                     Command::Collect => store.library_storage(&scope, true)?,
                     Command::SetLimits {
@@ -182,7 +209,9 @@ impl Session<'_> {
                         limit,
                         deleted,
                     } => {
-                        store.library_discover(&scope, &dir)?;
+                        if !bundled {
+                            store.library_discover(&scope, &dir)?;
+                        }
                         store.library_page(&scope, &query, cursor, limit, deleted)?
                     }
                     Command::Open {

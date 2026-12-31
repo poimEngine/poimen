@@ -6,6 +6,26 @@ use poimen_protocol::v2::{Operation, Reply};
 use std::time::Instant;
 
 impl ControlClient {
+    pub fn flow_head_until(
+        &mut self,
+        workspace: &str,
+        scope: &Scope,
+        name: &str,
+        deadline: Instant,
+    ) -> Result<Entry, ControlError> {
+        match self.library_until(
+            workspace,
+            scope,
+            Command::Lookup {
+                name: name.to_owned(),
+            },
+            deadline,
+        )? {
+            Answer::Head { entry } => Ok(entry),
+            _ => Err(ControlError::InvalidReply),
+        }
+    }
+
     pub fn library_until(
         &mut self,
         workspace: &str,
@@ -130,6 +150,7 @@ impl ControlClient {
 
 pub(crate) fn matches(command: &Command, result: &Answer) -> bool {
     match (command, result) {
+        (Command::Lookup { name }, Answer::Head { entry }) => &entry.name == name && !entry.deleted,
         (
             Command::List {
                 limit,
