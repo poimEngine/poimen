@@ -1,4 +1,4 @@
-//! Standalone typed flow documents (v1 & v2), unified resolution (`project > user > built-in`),
+//! Standalone typed flow documents (v1, v2 and v3), unified resolution (`project > user > built-in`),
 //! config-aware diagnostics, ceiling checks, explicit scoped save/delete, and proposal validation.
 //! Existing `[patterns]` templates keep their ordered launch semantics.
 use crate::catalog::builtin_typed_templates;
@@ -7,7 +7,10 @@ use crate::skills::check_root;
 use crate::{Config, PermissionCeiling, validate_slug};
 use poimen_domain::{
     bus::Requirement,
-    flow::{Diagnostic, Flow, FlowKind, MAX_DOCUMENT_BYTES, Node, TopicSpec, VERSION_V2},
+    flow::{
+        Diagnostic, Flow, FlowKind, MAX_DOCUMENT_BYTES, Node, Relation, RelationshipPlan,
+        TopicSpec, VERSION_V2, VERSION_V3,
+    },
 };
 use serde::Serialize;
 use std::collections::{BTreeMap, BTreeSet};
@@ -356,6 +359,8 @@ pub fn starter_flow_for_kind(kind: FlowKind, description: Option<String>) -> Flo
             });
             Flow {
                 version: VERSION_V2,
+                relations: Vec::new(),
+                notes: Vec::new(),
                 kind: Some(FlowKind::Dag),
                 coordinator: "plan".into(),
                 description: description
@@ -395,6 +400,8 @@ pub fn starter_flow_for_kind(kind: FlowKind, description: Option<String>) -> Flo
 
             Flow {
                 version: VERSION_V2,
+                relations: Vec::new(),
+                notes: Vec::new(),
                 kind: Some(FlowKind::OrchestratorWorker),
                 coordinator: "orchestrator".into(),
                 description: description.or_else(|| {
@@ -445,6 +452,8 @@ pub fn starter_flow_for_kind(kind: FlowKind, description: Option<String>) -> Flo
 
             Flow {
                 version: VERSION_V2,
+                relations: Vec::new(),
+                notes: Vec::new(),
                 kind: Some(FlowKind::Hierarchical),
                 coordinator: "director".into(),
                 description: description.or_else(|| {
@@ -503,6 +512,8 @@ pub fn starter_flow_for_kind(kind: FlowKind, description: Option<String>) -> Flo
 
             Flow {
                 version: VERSION_V2,
+                relations: Vec::new(),
+                notes: Vec::new(),
                 kind: Some(FlowKind::Blackboard),
                 coordinator: "synthesizer".into(),
                 description: description.or_else(|| {
@@ -548,6 +559,8 @@ pub fn starter_flow_for_kind(kind: FlowKind, description: Option<String>) -> Flo
 
             Flow {
                 version: VERSION_V2,
+                relations: Vec::new(),
+                notes: Vec::new(),
                 kind: Some(FlowKind::Market),
                 coordinator: "market-maker".into(),
                 description: description.or_else(|| {
@@ -591,6 +604,41 @@ pub fn starter_flow_for_kind(kind: FlowKind, description: Option<String>) -> Flo
 /// domain and configuration diagnostic with severity (`error`/`warning`) and field path.
 pub fn validate_flow_with_config(flow: &Flow, config: &Config) -> Vec<Diagnostic> {
     let mut diags = flow.diagnostics();
+    validate_role_bindings(flow, config, &mut diags);
+    diags
+}
+
+/// Produce the v3 scheduler contract only after structural and local role checks succeed.
+pub fn compile_relationship_plan(flow: &Flow, config: &Config) -> Result<RelationshipPlan, String> {
+    let plan = flow.compile_relationships()?;
+    let mut diags = Vec::new();
+    validate_role_bindings(flow, config, &mut diags);
+    match diags.into_iter().find(Diagnostic::is_error) {
+        Some(d) => Err(format!("{}: {}", d.path, d.message)),
+        None => Ok(plan),
+    }
+}
+
+fn validate_role_bindings(flow: &Flow, config: &Config, diags: &mut Vec<Diagnostic>) {
+    if flow.version == VERSION_V3 {
+        let agents: BTreeMap<_, _> = flow.nodes.iter().map(|n| (n.id.as_str(), n)).collect();
+        for (i, relation) in flow.relations.iter().enumerate() {
+            if let Relation::Delegates(c) = relation
+                && let Some(node) = agents.get(c.from.as_str())
+                && let Some(role) = config.roles.get(&node.role)
+                && !role.can_spawn
+            {
+                diags.push(Diagnostic::error(
+                    format!("relations[{i}].from"),
+                    "delegation_forbidden",
+                    format!(
+                        "role '{}' on '{}' lacks can_spawn for delegation",
+                        role.name, node.id
+                    ),
+                ));
+            }
+        }
+    }
     for (ni, node) in flow.nodes.iter().enumerate() {
         let base = format!("nodes[{ni}]");
         let Some(role) = config.roles.get(&node.role) else {
@@ -601,11 +649,12 @@ pub fn validate_flow_with_config(flow: &Flow, config: &Config) -> Vec<Diagnostic
             ));
             continue;
         };
-        if !(Requirement {
-            format: &node.output,
-            input_revision: "preview",
-        })
-        .valid()
+        if flow.version != VERSION_V3
+            && !(Requirement {
+                format: &node.output,
+                input_revision: "preview",
+            })
+            .valid()
         {
             diags.push(Diagnostic::error(
                 format!("{base}.output"),
@@ -738,7 +787,6 @@ pub fn validate_flow_with_config(flow: &Flow, config: &Config) -> Vec<Diagnostic
             }
         }
     }
-    diags
 }
 
 /// Validate a typed flow against the resolved role catalog and an authorized permission ceiling.

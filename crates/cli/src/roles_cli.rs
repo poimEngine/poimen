@@ -192,6 +192,16 @@ pub fn plan_pattern(args: &[String]) -> Result<(), CliError> {
     let flow =
         poimen_config::catalog::load_reference(path).map_err(|e| runtime_err("invalid_flow", e))?;
     let config = load_env()?.config;
+    if flow.version == poimen_domain::flow::VERSION_V3 {
+        poimen_domain::bus::validate_request_id(revision)
+            .map_err(|_| runtime_err("invalid_pattern", "invalid input revision"))?;
+        let compiled = poimen_config::patterns::compile_relationship_plan(&flow, &config)
+            .map_err(|e| runtime_err("invalid_pattern", e))?;
+        print_json(
+            &json!({"ok":true,"preview":true,"version":flow.version,"input_revision":revision,"goal":goal,"ready":[flow.coordinator],"compiled":compiled}),
+        );
+        return Ok(());
+    }
     let starters: Option<Vec<String>> = flow.is_event_driven().then(|| {
         flow.nodes
             .iter()
@@ -805,6 +815,21 @@ fn run_pattern_launch(
         .transpose()?;
     let env = target_env.as_ref().unwrap_or(env);
     let resolved = poimen_config::patterns::resolve_pattern(&env.config_root, &env.cwd, name);
+    // A broken typed override must never fall through to a same-name ordered launch.
+    if let Err(e) = &resolved
+        && env.config.patterns.contains_key(name)
+        && !poimen_config::patterns::pattern_layers(&env.config_root, &env.cwd, name)
+            .map_err(|e| runtime_err("invalid_pattern", e))?
+            .is_empty()
+    {
+        return Err(runtime_err("invalid_pattern", e));
+    }
+    if let Ok(ref pattern) = resolved {
+        pattern
+            .flow
+            .require_supported_version(poimen_domain::flow::VERSION_V2)
+            .map_err(|e| runtime_err("unsupported_flow_version", e))?;
+    }
     if let Ok(ref pattern) = resolved
         && pattern.flow.is_event_driven()
     {

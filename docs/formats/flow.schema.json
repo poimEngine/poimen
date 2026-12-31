@@ -1,11 +1,11 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "title": "Poimen flow v1 / v2",
+  "title": "Poimen flow v1 / v2 / v3",
   "type": "object",
   "additionalProperties": false,
   "required": ["version", "coordinator", "nodes"],
   "properties": {
-    "version": {"type": "integer", "enum": [1, 2]},
+    "version": {"type": "integer", "enum": [1, 2, 3]},
     "kind": {
       "type": ["string", "null"],
       "enum": ["dag", "orchestrator-worker", "hierarchical", "blackboard", "market", null]
@@ -19,11 +19,38 @@
     "timeout_secs": {"type": ["integer", "null"], "minimum": 1, "maximum": 7200},
     "topics": {"type": "array", "maxItems": 64, "items": {"$ref": "#/$defs/topic"}},
     "nodes": {"type": "array", "minItems": 1, "maxItems": 128, "items": {"$ref": "#/$defs/node"}},
+    "relations": {"type": "array", "maxItems": 512, "items": {"$ref": "#/$defs/relation"}},
+    "notes": {"type": "array", "maxItems": 128, "items": {"$ref": "#/$defs/note"}},
     "edges": {"type": "array", "maxItems": 512, "items": {"$ref": "#/$defs/edge"}}
+  },
+  "if": {"properties": {"version": {"const": 3}}},
+  "then": {
+    "properties": {
+      "kind": {"enum": ["dag", null]}, "edges": {"maxItems": 0}, "topics": {"maxItems": 0},
+      "nodes": {"items": {"properties": {
+        "output": {"$ref": "#/$defs/typedFormat"},
+        "inputs": {"items": {"properties": {"format": {"$ref": "#/$defs/typedFormat"}}}},
+        "outputs": {"items": {"properties": {"format": {"$ref": "#/$defs/typedFormat"}}}},
+        "replicas": {"type": "null"}, "consumer_group": {"type": "null"},
+        "publishes": {"maxItems": 0}, "consumes": {"maxItems": 0}
+      }}}
+    }
+  },
+  "else": {
+    "properties": {
+      "relations": {"maxItems": 0}, "notes": {"maxItems": 0},
+      "nodes": {"items": {"properties": {
+        "outputs": {"maxItems": 0}, "join": {"type": "null"},
+        "output": {"$ref": "#/$defs/legacyFormat"},
+        "inputs": {"items": {"properties": {"format": {"$ref": "#/$defs/legacyFormat"}}}}
+      }}}
+    }
   },
   "$defs": {
     "name": {"type": "string", "pattern": "^[A-Za-z0-9_-]{1,64}$"},
-    "format": {"type": "string", "pattern": "^[A-Za-z0-9_./+-]{1,128}$"},
+    "format": {"anyOf": [{"$ref": "#/$defs/legacyFormat"}, {"$ref": "#/$defs/typedFormat"}]},
+    "typedFormat": {"type": "string", "maxLength": 128, "pattern": "^(text|markdown|file|diff|pr|issue|json|table/v1|json:[A-Za-z0-9_./+-]+)$"},
+    "legacyFormat": {"type": "string", "pattern": "^[A-Za-z0-9_./+-]{1,128}$"},
     "model": {"type": ["string", "null"], "pattern": "^[^-\\s][!-~]{0,127}$"},
     "ceiling": {"type": ["string", "null"], "enum": ["deny", "ask", "edit", "full", null]},
     "coordinate": {"type": "integer", "minimum": -2147483648, "maximum": 2147483647},
@@ -60,6 +87,12 @@
         "publishes": {"type": "array", "items": {"$ref": "#/$defs/name"}},
         "consumes": {"type": "array", "items": {"$ref": "#/$defs/name"}},
         "output": {"$ref": "#/$defs/format", "default": "text"},
+        "outputs": {"type": "array", "items": {"$ref": "#/$defs/input"}},
+        "join": {"oneOf": [
+          {"type": "null"},
+          {"type": "object", "additionalProperties": false, "required": ["kind"], "properties": {"kind": {"const": "all"}}},
+          {"type": "object", "additionalProperties": false, "required": ["kind", "input"], "properties": {"kind": {"const": "selected"}, "input": {"$ref": "#/$defs/name"}}}
+        ]},
         "inputs": {"type": "array", "items": {"$ref": "#/$defs/input"}},
         "position": {"$ref": "#/$defs/position"},
         "max_attempts": {"type": ["integer", "null"], "minimum": 1, "maximum": 10},
@@ -72,6 +105,24 @@
       "additionalProperties": false,
       "required": ["name", "format"],
       "properties": {"name": {"$ref": "#/$defs/name"}, "format": {"$ref": "#/$defs/format"}}
+    },
+    "note": {
+      "type": "object", "additionalProperties": false, "required": ["id", "text"],
+      "properties": {"id": {"$ref": "#/$defs/name"}, "text": {"type": "string", "minLength": 1, "maxLength": 1024}, "position": {"$ref": "#/$defs/position"}}
+    },
+    "relation": {
+      "type": "object", "required": ["kind", "from", "to"], "unevaluatedProperties": false,
+      "properties": {"from": {"$ref": "#/$defs/name"}, "to": {"$ref": "#/$defs/name"}},
+      "oneOf": [
+        {"properties": {"kind": {"enum": ["feeds", "delegates"]}, "output": {"$ref": "#/$defs/name"}, "input": {"$ref": "#/$defs/name"}}, "required": ["output", "input"]},
+        {"properties": {"kind": {"const": "reports"}, "output": {"$ref": "#/$defs/name"}}, "required": ["output"]},
+        {"properties": {
+          "kind": {"const": "consults"},
+          "request_output": {"$ref": "#/$defs/name"}, "reply_output": {"$ref": "#/$defs/name"},
+          "max_iterations": {"type": "integer", "minimum": 1, "maximum": 32},
+          "timeout_secs": {"type": "integer", "minimum": 1, "maximum": 7200}
+        }, "required": ["request_output", "reply_output", "max_iterations", "timeout_secs"]}
+      ]
     },
     "edge": {
       "type": "object",
