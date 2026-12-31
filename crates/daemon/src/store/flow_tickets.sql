@@ -49,3 +49,15 @@ CREATE INDEX IF NOT EXISTS idx_flow_reply_topic ON flow_routes(request_topic) WH
 CREATE TABLE IF NOT EXISTS flow_completions (
     attempt_uid TEXT PRIMARY KEY REFERENCES flow_tickets(attempt_uid), summary TEXT NOT NULL, finished_at_ms INTEGER NOT NULL
 ) STRICT;
+CREATE TABLE IF NOT EXISTS flow_run_origins (
+    receipt INTEGER PRIMARY KEY AUTOINCREMENT,
+    run_uid TEXT NOT NULL UNIQUE REFERENCES event_pattern_runs(run_uid),
+    principal TEXT NOT NULL,
+    request_id TEXT NOT NULL,
+    scope TEXT NOT NULL,
+    pattern_id TEXT NOT NULL,
+    revision TEXT NOT NULL REFERENCES flow_revisions(rev),
+    input_revision TEXT NOT NULL,
+    fingerprint TEXT NOT NULL,
+    UNIQUE(principal,request_id)
+) STRICT;

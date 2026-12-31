@@ -663,7 +663,8 @@ impl Session<'_> {
         if self.pane.is_some() {
             return Err("forbidden");
         }
-        flow.require_supported_version(poimen_domain::flow::VERSION_V2).map_err(|_|"unsupported_flow_version")?;
+        flow.require_supported_version(poimen_domain::flow::VERSION_V2)
+            .map_err(|_| "unsupported_flow_version")?;
         if flow.is_event_driven() {
             return Err("invalid_graph");
         }
