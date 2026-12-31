@@ -12,7 +12,7 @@ import time
 import uuid
 
 
-def verify(binary, directory, relational=False):
+def verify(binary, directory, relational=False, library=False):
     root = Path(directory)
     runtime = root / "run"
     config = root / "config"
@@ -22,6 +22,10 @@ def verify(binary, directory, relational=False):
         path.mkdir(parents=True, mode=0o700)
     settings = config / "poimen" / "config.toml"
     settings.write_text("schema_version = 1\n[flow]\ndemand_driven = true\n")
+    if library:
+        with settings.open("a") as out:
+            for vendor in ("claude","codex","gemini"):
+                out.write(f'\n[vendors.{vendor}]\ncommand = "/bin/sh"\nargs = []\n')
     settings.chmod(0o600)
     (patterns / "leased.toml").write_text('''version = 2
 kind = "orchestrator-worker"
@@ -81,6 +85,30 @@ consumes = ["work"]
     run = None
     try:
         ws = call("workspace", "new")["workspace"]
+        if library:
+            for vendor in ("claude","codex","gemini"):
+                subprocess.run(args + ["account","add",vendor,vendor,"--default"],env=env,check=True,capture_output=True)
+            src = Path(__file__).resolve().parents[1] / "fixtures" / "flows" / "relationships-v3.toml"
+            lib = ["library",ws,"--project",str(project)]
+            saved = call(*lib,"save","review",str(src))
+            entry = saved
+            request = str(uuid.uuid4())
+            start = [*lib,"start",entry["id"],entry["revision"],request,str(project),"input-v1","test review"]
+            receipt = call(*start)
+            run = receipt["uid"]
+            assert run == request and receipt["generation"] == 1 and receipt["resource_version"] > 0
+            status = call("pattern","status",run,"--workspace",ws)
+            assert status["origin"] == {"pattern_id":entry["id"],"revision":entry["revision"],"input_revision":"input-v1"}
+            call(*lib,"delete",entry["id"],entry["revision"])
+            daemon.terminate()
+            daemon.wait(timeout=10)
+            daemon=boot()
+            assert call(*start) == receipt
+            different = subprocess.run(args + [*start[:-1],"changed goal"],env=env,capture_output=True)
+            assert different.returncode and b"conflict" in different.stdout + different.stderr, different
+            assert sum(r["run_uid"]==request for r in call("pattern","runs","--workspace",ws)["runs"]) == 1
+            print(json.dumps({"library_start":run,"stable_receipt":True,"source_revision":entry["revision"],"source_deleted":True,"recovered":True}))
+            return
         if relational:
             source = Path(__file__).resolve().parents[1] / "fixtures" / "flows" / "relationships-v3.toml"
             (patterns / "review.toml").write_bytes(source.read_bytes())
@@ -179,4 +207,4 @@ consumes = ["work"]
 
 if __name__ == "__main__":
     with tempfile.TemporaryDirectory(prefix="flow-") as directory:
-        verify(Path(sys.argv[1]).resolve(), directory, "--relations" in sys.argv[2:])
+        verify(Path(sys.argv[1]).resolve(), directory, "--relations" in sys.argv[2:], "--library" in sys.argv[2:])

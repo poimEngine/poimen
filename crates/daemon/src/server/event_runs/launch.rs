@@ -30,7 +30,12 @@ fn expand(flow: &mut Flow) -> Outcome<Vec<(usize, u32)>> {
     Ok(slots)
 }
 
-pub(super) fn start(shared: &Shared, conn: &UnixStream, action: Action) -> Outcome<Value> {
+pub(in crate::server) fn start(
+    shared: &Shared,
+    conn: Option<&UnixStream>,
+    action: Action,
+    origin: Option<&crate::store::flow_origins::FlowOrigin<'_>>,
+) -> Outcome<Value> {
     let Action::Start {
         workspace,
         pattern_name,
@@ -166,7 +171,7 @@ pub(super) fn start(shared: &Shared, conn: &UnixStream, action: Action) -> Outco
         };
         return Err((ErrorCode::PermissionDenied, detail));
     }
-    let id = Uuid::now_v7();
+    let id = origin.map(|o| o.request).unwrap_or_else(Uuid::now_v7);
     let ws = workspace.to_string();
     let suffix = format!("{:012x}", id.as_u128() & 0xffffffffffff);
     let members: Vec<_> = slots
@@ -197,6 +202,18 @@ pub(super) fn start(shared: &Shared, conn: &UnixStream, action: Action) -> Outco
         None
     };
     let db = lock(&shared.store);
+    if let Some(origin) = origin {
+        if let Some((prior, _)) = db.flow_start_receipt(origin).map_err(invalid)? {
+            drop(db);
+            return inspect(shared, prior);
+        }
+        super::super::control::check(origin.deadline).map_err(invalid)?;
+        if schedule.is_none() {
+            return Err(invalid(
+                "library event launches require demand-driven scheduling",
+            ));
+        }
+    }
     let (task, goal) = if let Some(key) = task_uid {
         let (uid, default_goal) = db.task_goal(&ws, &key).map_err(invalid)?;
         let effective_goal = if goal.trim().is_empty() {
@@ -214,6 +231,9 @@ pub(super) fn start(shared: &Shared, conn: &UnixStream, action: Action) -> Outco
             let run = db.create_event_run(id, &ws, &pattern_name, &json, &goal, &cwd, task, ts)?;
             if let Some(seconds) = config.flow.topic_lifetime(config.flow.demand_driven) {
                 db.set_run_topic_lifetime(id, seconds)?;
+            }
+            if let Some(origin) = origin {
+                db.record_flow_origin(origin, id)?;
             }
             if let Some(uid) = task {
                 db.sync_task_from_event_run(uid, State::Starting, None, ts)?;
@@ -293,7 +313,9 @@ pub(super) fn start(shared: &Shared, conn: &UnixStream, action: Action) -> Outco
     }
     let context = Launch {
         shared,
-        caller: capacity::Caller::Client(conn),
+        caller: capacity::Caller::Client(
+            conn.ok_or_else(|| internal("missing eager launch connection"))?,
+        ),
         workspace,
         config: &config,
         root: &root,

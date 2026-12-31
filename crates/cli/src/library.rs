@@ -54,6 +54,8 @@ pub(crate) fn run(runtime: &Path, args: &[String]) -> Result<(), CliError> {
                     .to_owned(),
                 input_revision: input_revision.clone(),
                 goal: goal.clone(),
+                task_uid: None,
+                binding_fingerprint: None,
             }
         }
         [op] if op == "refresh" => Command::Refresh,
