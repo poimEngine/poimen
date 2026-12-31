@@ -660,7 +660,7 @@ impl Store {
             .optional()
             .map_err(db_err)?
         {
-            if key != storage_key {
+            if key != storage_key || (rec.owner_only && rec.run_uid.is_some() && (existing.sender != sender || existing.payload != payload || existing.subtask_key.as_deref() != subtask_key)) {
                 return Err(PartitionError::Conflict(
                     "message_uid already belongs to another topic".into(),
                 ));
@@ -671,6 +671,9 @@ impl Store {
             });
         }
 
+        if rec.run_uid.is_some() && rec.owner_only {
+            self.validate_route_message(storage_key, sender, subtask_key, payload, now_ms)?;
+        }
         if let Some(limit) = rec.max_messages {
             let total: u64 = self
                 .conn
