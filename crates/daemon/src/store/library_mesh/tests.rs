@@ -693,3 +693,125 @@ fn adopted_create_receipt_binds_only_the_fenced_library_attempt_for_cancellation
         Some(sid.to_string())
     );
 }
+
+#[test]
+fn exported_bound_team_survives_authorized_mesh_chunks() {
+    let sender = Fixture::new();
+    let receiver = Fixture::new();
+    sender
+        .1
+        .library_grant(
+            PEER,
+            &Scope::User,
+            Rights {
+                read: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    receiver
+        .1
+        .library_grant(
+            PEER,
+            &Scope::User,
+            Rights {
+                write: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    let team = parse_flow(
+        Format::Toml,
+        include_bytes!("../../../../../tests/fixtures/flows/bound-team.toml"),
+    )
+    .unwrap();
+    let toml = poimen_config::patterns::preview_toml(&team)
+        .unwrap()
+        .into_bytes();
+    let json = team.to_json().unwrap();
+    for (name, format, bytes) in [("toml", Format::Toml, toml), ("json", Format::Json, json)] {
+        let id = Uuid::now_v7().to_string();
+        let mut manifest = rev(&bytes);
+        manifest.name = format!("bound-{name}");
+        manifest.format = format;
+        save(&sender.1, &id, &manifest, &bytes);
+        let metadata = sender
+            .1
+            .library_serve(PEER, request(Transfer::Metadata { id: id.clone() }))
+            .unwrap();
+        let Answer::Metadata { entry } = metadata else {
+            panic!("missing metadata")
+        };
+        let mut receipt = receiver
+            .1
+            .library_serve(
+                PEER,
+                request(Transfer::Offer {
+                    id: id.clone(),
+                    revision: entry.revision,
+                }),
+            )
+            .unwrap();
+        let mut payload = Vec::new();
+        while let Answer::Receipt {
+            offset: Some(offset),
+        } = receipt
+        {
+            let chunk = sender
+                .1
+                .library_serve(
+                    PEER,
+                    request(Transfer::Chunk {
+                        id: id.clone(),
+                        offset,
+                    }),
+                )
+                .unwrap();
+            let Answer::Chunk { offset: got, data } = chunk else {
+                panic!("missing payload")
+            };
+            assert_eq!(got, offset);
+            payload.extend(ArtifactChunk::decode(&data).unwrap());
+            receipt = receiver
+                .1
+                .library_serve(
+                    PEER,
+                    request(Transfer::Append {
+                        id: id.clone(),
+                        offset,
+                        data,
+                    }),
+                )
+                .unwrap();
+        }
+        assert!(matches!(receipt, Answer::Receipt { offset: None }));
+        assert_eq!(payload, bytes);
+        let source = std::str::from_utf8(&payload).unwrap();
+        for private in [
+            "local-only-",
+            "private-profile-",
+            "fixture-token-609",
+            "account_id",
+        ] {
+            assert!(!source.contains(private));
+        }
+        let graph = parse_flow(format, &payload).unwrap();
+        assert_eq!(graph.nodes.len(), 3);
+        assert!(
+            graph.nodes[0]
+                .requires
+                .as_ref()
+                .unwrap()
+                .skills
+                .iter()
+                .any(|s| s == "plan-tasks")
+        );
+        assert!(
+            !receiver
+                .1
+                .library_rights(PEER, &Scope::User)
+                .unwrap()
+                .remote_account
+        );
+    }
+}

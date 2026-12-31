@@ -241,7 +241,6 @@ impl Store {
         conn.execute_batch(partitions::SCHEMA).map_err(db_err)?;
         partitions::migrate(conn)?;
         conn.execute_batch(event_runs::SCHEMA).map_err(db_err)?;
-        conn.execute_batch(flow_tickets::SCHEMA).map_err(db_err)?;
         conn.execute_batch(backlog::SCHEMA).map_err(db_err)?;
         quota_history::init_schema(conn).map_err(db_err)?;
         conn.execute_batch(pulls::SCHEMA).map_err(db_err)?;
@@ -250,6 +249,7 @@ impl Store {
         conn.execute_batch(issue_threads::SCHEMA).map_err(db_err)?;
         conn.execute_batch(schedules::SCHEMA).map_err(db_err)?;
         conn.execute_batch(threads::SCHEMA).map_err(db_err)?;
+        conn.execute_batch(flow_tickets::SCHEMA).map_err(db_err)?;
         conn.execute_batch(context::SCHEMA).map_err(db_err)?;
         conn.execute_batch(attachments::SCHEMA).map_err(db_err)?;
         attachments::expire(conn)?;
