@@ -76,7 +76,12 @@ fn preview_reads_both_formats_without_a_runtime_and_never_opens_a_terminal() {
             String::from_utf8_lossy(&result.stdout),
             String::from_utf8_lossy(&result.stderr)
         );
-        assert!(message.contains("unsupported flow version 3"), "{message}");
+        let reason = if subcommand == "run" {
+            "enable flow.demand_driven"
+        } else {
+            "unsupported flow version 3"
+        };
+        assert!(message.contains(reason), "{message}");
     }
     let bad = home.join("bad.json");
     fs::write(

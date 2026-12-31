@@ -1,6 +1,8 @@
 //! Flow v2 operator controls and authenticated agent context. The store is the
 //! authority for membership. No holder IPC while holding the writer lock.
 mod launch;
+mod relations;
+mod scheduler;
 use super::{Shared, Store, err, handle_stop, lock, probe_with_timeout, session_dir};
 use crate::store::event_runs::{EventAgentRecord, EventRunRecord, EventRunState as State};
 use poimen_domain::{flow::Flow, session::SessionId, topology::PaneId};
@@ -8,6 +10,7 @@ use poimen_protocol::{
     ErrorCode, ResponseBody,
     coordination::{Coordination, EventRunAction as Action},
 };
+pub(super) use scheduler::start_scheduler;
 use serde_json::{Value, json};
 use std::{io, os::unix::net::UnixStream, time::Duration};
 use uuid::Uuid;
@@ -100,6 +103,7 @@ fn execute(shared: &Shared, conn: &UnixStream, action: Action) -> Outcome<Value>
         stop_agents(shared, &agents)?;
     }
     if matches!(action, Resume { .. }) {
+        let _ = shared.flow_wake.try_send(());
         resume_pending(shared, &agents);
     }
     inspect(shared, id)
@@ -122,12 +126,15 @@ fn status(db: &Store, r: &EventRunRecord) -> Outcome<Value> {
         "start":a.is_starter,"consumer_group":a.consumer_group,"blocked_reason":a.blocked_reason})
         })
         .collect();
+    let scheduled = db.schedule(r.run_uid).map_err(internal)?.is_some();
+    let tickets = db.flow_tickets(r.run_uid).map_err(internal)?;
     let topics = db
         .list_bus_topics(Some(&r.workspace), Some(r.run_uid))
         .map_err(internal)?;
     Ok(
         json!({"ok":true,"run_uid":r.run_uid,"workspace":r.workspace,"pattern":r.pattern_name,"goal":r.goal,
-        "state":r.state,"reason":r.reason,"task_uid":r.task_uid,"agents":rows,"topics":topics}),
+        "state":r.state,"reason":r.reason,"task_uid":r.task_uid,"agents":rows,"topics":topics,
+        "routes":db.flow_route_descriptors(r.run_uid).map_err(internal)?, "schedule":if scheduled {"on_demand"} else {"eager"}, "tickets":tickets}),
     )
 }
 
@@ -154,6 +161,7 @@ fn stop_agents(shared: &Shared, agents: &[EventAgentRecord]) -> Outcome<()> {
 }
 
 pub(super) fn recover(shared: &Shared) -> io::Result<()> {
+    lock(&shared.store).recover_flow_claims()?;
     let interrupted = lock(&shared.store).interrupted_event_runs()?;
     for id in interrupted {
         let agents = {
@@ -195,11 +203,44 @@ pub(super) fn agent(
             .and_then(|uid| db.task_by_uid(&run.workspace, uid).ok().flatten());
         return Ok(
             json!({"run_uid":id,"task_uid":run.task_uid,"task":task,"goal":run.goal,"pattern":run.pattern_name,
+            "routes":db.flow_route_descriptors(id).map_err(internal)?.into_iter().filter(|r|r["source"]["node"]==agent.node_id || r["destination"]==agent.node_id).collect::<Vec<_>>(),
             "state":run.state,"persona":persona,"agent":agent,"coordinator":flow.coordinator,"topics":flow.topics,"nodes":topology}),
         );
     }
     if run.state.suppresses_wake() {
         return Err((ErrorCode::InvalidState, "run paused or finished".into()));
+    }
+    if flow.version == poimen_domain::flow::VERSION_V3
+        && let Coordination::ReportDone { ref summary } = action
+    {
+        if summary.trim().is_empty() || summary.len() > 1024 {
+            return Err(invalid("expected 1..1024 bytes"));
+        }
+        if agent.node_id == flow.coordinator
+            && !db
+                .flow_children_complete(id, &flow.coordinator)
+                .map_err(internal)?
+        {
+            return Err((
+                ErrorCode::InvalidState,
+                "pending child completions or consultations".into(),
+            ));
+        }
+        if !db
+            .acknowledge_flow_node(attempt, summary, now())
+            .map_err(internal)?
+        {
+            return Err((
+                ErrorCode::InvalidState,
+                "publish the required outputs before completing this node".into(),
+            ));
+        }
+        if agent.node_id != flow.coordinator {
+            let _ = shared.flow_wake.try_send(());
+            return Ok(
+                json!({"ok":true,"run_uid":id,"completed_node":agent.node_id,"attempt_uid":attempt}),
+            );
+        }
     }
     let (state, reason) = match action {
         Coordination::ReportBlocked { reason, details } if !reason.trim().is_empty() => (
@@ -270,7 +311,14 @@ pub(super) fn reconcile(shared: &Shared) -> io::Result<()> {
     let runs = lock(&shared.store).active_event_runs()?;
     for run in runs {
         let id = run.run_uid;
-        let agents = lock(&shared.store).list_event_run_agents(id)?;
+        let db = lock(&shared.store);
+        if db.schedule(id)?.is_some() {
+            // Only explicit coordinator completion closes a demand-driven run. Dormant consumers
+            // and admission waits are legitimate periods without a live holder.
+            continue;
+        }
+        let agents = db.list_event_run_agents(id)?;
+        drop(db);
         let ids: Vec<SessionId> = agents
             .iter()
             .filter_map(|a| a.session_id.parse().ok())
