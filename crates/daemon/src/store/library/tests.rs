@@ -309,3 +309,64 @@ fn file_backed_results_survive_restart_until_the_last_run_releases_them() {
     ));
     assert!(outputs::read(&store.conn, "user", &output.sha256).is_err());
 }
+
+#[test]
+fn gallery_pages_search_and_rank_in_studio_order_across_old_and_new_sources() {
+    let root = TestDir::new();
+    let mut store = Store::open(&root.0).unwrap();
+    for n in (0..20).rev() {
+        store
+            .library_save("user", &edit(&format!("copy-{n:02}"), None), SOURCE)
+            .unwrap();
+    }
+    let event = include_str!("../../../../../tests/fixtures/flows/bound-team.toml");
+    let event_head = store
+        .library_save("user", &edit("zz-event", None), event)
+        .unwrap();
+    store
+        .library_save("other", &edit("private", None), SOURCE)
+        .unwrap();
+    store
+        .conn
+        .execute("DELETE FROM flow_gallery_sources", [])
+        .unwrap();
+    let Answer::Gallery {
+        rows,
+        total,
+        position,
+        snapshot,
+    } = store
+        .library_gallery("user", "", 0, Some("copy-16"))
+        .unwrap()
+    else {
+        panic!()
+    };
+    assert_eq!((total, position, rows.len()), (21, Some(17), MAX_PAGE));
+    assert_eq!(rows[0].entry.id, event_head.id);
+    assert!(rows[0].event_driven);
+    assert_eq!(rows[1].entry.name, "copy-00");
+    let Answer::Gallery {
+        rows,
+        total,
+        snapshot: next,
+        ..
+    } = store.library_gallery("user", "tester", 16, None).unwrap()
+    else {
+        panic!()
+    };
+    assert_eq!((total, next), (20, snapshot));
+    assert_eq!(rows[0].entry.name, "copy-16");
+    store
+        .library_change("user", event_head.id, event_head.revision, Change::Delete)
+        .unwrap();
+    let Answer::Gallery {
+        rows,
+        snapshot: after,
+        ..
+    } = store.library_gallery("user", "zz-event", 0, None).unwrap()
+    else {
+        panic!()
+    };
+    assert!(rows.is_empty());
+    assert!(after > snapshot);
+}

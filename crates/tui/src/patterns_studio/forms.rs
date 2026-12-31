@@ -11,6 +11,7 @@ pub const NEW_ROLE_OPTION: &str = "+ nuevo rol…";
 pub enum FieldKind {
     Text,
     Choice(Vec<String>),
+    Suggestions(Vec<String>),
     Bool,
     /// Multi-line text field with `$EDITOR` trigger (`Ctrl-e` or `E` when not typing).
     LongText,
@@ -76,7 +77,7 @@ impl FormField {
 
     pub fn cycle(&mut self, delta: isize) {
         match &self.kind {
-            FieldKind::Choice(opts) if !opts.is_empty() => {
+            FieldKind::Choice(opts) | FieldKind::Suggestions(opts) if !opts.is_empty() => {
                 let pos = opts.iter().position(|o| o == &self.value).unwrap_or(0);
                 let next = (pos as isize + delta).rem_euclid(opts.len() as isize) as usize;
                 self.value = opts[next].clone();
@@ -93,7 +94,10 @@ impl FormField {
     }
 
     pub fn is_text(&self) -> bool {
-        matches!(self.kind, FieldKind::Text | FieldKind::LongText)
+        matches!(
+            self.kind,
+            FieldKind::Text | FieldKind::LongText | FieldKind::Suggestions(_)
+        )
     }
 }
 
@@ -200,6 +204,14 @@ impl StudioForm {
         }
 
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+        if ctrl
+            && key.code == KeyCode::Char('u')
+            && let Some(f) = self.fields.get_mut(self.selected)
+            && matches!(f.kind, FieldKind::Suggestions(_))
+        {
+            f.value.clear();
+            return FormAction::Stay;
+        }
         if ctrl
             && matches!(key.code, KeyCode::Char('e') | KeyCode::Char('E'))
             && let Some(f) = self.fields.get(self.selected)

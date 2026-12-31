@@ -18,6 +18,8 @@ A new save returns an ID and revision. An update requires the expected head. If 
 
 The first list imports existing files. Later pages contain only metadata and stay at the same snapshot even while edits arrive. Continue with `list [QUERY] --cursor SNAPSHOT AFTER_ID` using the two fields in `next`. Use `list --deleted` to include tombstones. After external additions or removals use `refresh`. A `cursor_expired` response means a fresh list is required before replaying changes.
 
+Patterns Studio negotiates `flow_gallery` for ordered, searchable metadata pages. Each response carries the current scope revision and an optional named pattern’s rank. Studio checks that revision when assembling a window or reusing cached pages. It opens the selected source at the revision shown in the gallery. [Gallery measurements and reproduction](performance/gallery-10000.md)
+
 ## Durability and collection
 
 SQLite records the head, source digest, parent revision, searchable metadata and pending filesystem operation together. Projection publishes private files atomically. A restart retries pending operations. If the on-disk digest diverges, the daemon reports a projection conflict. Refresh imports the on-disk edit as a revision and retains the earlier bytes. The existing `pattern new`, `pattern duplicate` and `pattern delete` commands use the daemon when a workspace is running. They still work offline. If multiple workspaces are open, name the target with `poimen library WORKSPACE`. An offline or external edit reaches the library through discovery, refresh or a subsequent write that touches the same name.

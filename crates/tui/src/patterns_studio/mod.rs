@@ -13,6 +13,7 @@
 pub mod diagram;
 pub mod draft;
 pub mod forms;
+mod gallery;
 mod library;
 pub mod proposal;
 mod recovery;
@@ -133,7 +134,7 @@ pub struct PatternsStudio {
     pub config_root: PathBuf,
     pub cwd: PathBuf,
     pub config: Config,
-    pub patterns: Vec<ResolvedPattern>,
+    pub patterns: Vec<gallery::GalleryRow>,
     pub filter: String,
     visible: Vec<usize>,
     pub selected_pattern: usize,
@@ -232,10 +233,9 @@ impl PatternsStudio {
         self.task_context = task;
         let resolved = name.map(|s| {
             self.library
-                .as_ref()
+                .as_mut()
                 .and_then(|lib| lib.name_for_id(s))
-                .unwrap_or(s)
-                .to_owned()
+                .unwrap_or_else(|| s.to_owned())
         });
         let name = resolved.as_deref();
         self.reload_patterns(name)?;
@@ -258,29 +258,28 @@ impl PatternsStudio {
             .map_err(|_| "Invalid run identity")?;
         let resolved = self
             .library
-            .as_ref()
+            .as_mut()
             .and_then(|lib| lib.name_for_id(name))
-            .unwrap_or(name)
-            .to_owned();
+            .unwrap_or_else(|| name.to_owned());
         let name = resolved.as_str();
         self.filter.clear();
-        self.update_filter();
-        if let Some(pos) = self
-            .patterns
-            .iter()
-            .position(|p| p.name == name && &p.flow == flow && p.tier != PatternTier::Builtin)
+        self.reload_patterns(Some(name))?;
+        if !self
+            .current_pattern()
+            .is_some_and(|p| p.name == name && &p.flow == flow && p.tier != PatternTier::Builtin)
         {
-            self.selected_pattern = pos;
-        } else {
             let next = format!("{}-next", name.chars().take(48).collect::<String>());
             self.selected_pattern = self.patterns.len();
-            self.patterns.push(ResolvedPattern {
-                name: next,
-                tier: PatternTier::Project,
-                layers: vec![],
-                path: None,
-                flow: flow.clone(),
-            });
+            self.patterns.push(
+                ResolvedPattern {
+                    name: next,
+                    tier: PatternTier::Project,
+                    layers: vec![],
+                    path: None,
+                    flow: flow.clone(),
+                }
+                .into(),
+            );
             self.update_filter();
         }
         self.future_run = Some(uid.to_string());
@@ -296,32 +295,69 @@ impl PatternsStudio {
     }
 
     pub fn reload_patterns(&mut self, select_name: Option<&str>) -> Result<(), String> {
-        self.future_run = None;
-        let mut all = match &mut self.library {
-            Some(lib) => {
-                let all = lib.catalog(&self.config_root, &self.cwd)?;
-                lib.search(&self.filter)?;
-                all
-            }
-            None => patterns::resolve_all_patterns(&self.config_root, &self.cwd)?,
-        };
-        // Show project first, then user, then event-driven built-ins, then v1 DAG built-ins.
-        all.sort_by_key(|p| {
-            let tier_rank = match p.tier {
-                PatternTier::Project => 0u8,
-                PatternTier::User => 1u8,
-                PatternTier::Builtin => 2u8,
+        self.reload_window(select_name.map(|n| (None, n)))
+    }
+
+    fn reload_window(&mut self, anchor: Option<(Option<PatternTier>, &str)>) -> Result<(), String> {
+        self.patterns = if let Some(lib) = self.library.as_mut().filter(|l| l.paged) {
+            lib.window(
+                &self.config_root,
+                &self.cwd,
+                &self.filter,
+                lib.offset,
+                anchor,
+            )?
+        } else {
+            let mut all = match &mut self.library {
+                Some(lib) => {
+                    let all = lib.catalog(&self.config_root, &self.cwd)?;
+                    lib.search(&self.filter)?;
+                    all
+                }
+                None => patterns::resolve_all_patterns(&self.config_root, &self.cwd)?,
             };
-            (tier_rank, !p.flow.is_event_driven(), p.name.clone())
-        });
-        self.patterns = all;
+            // Show project first, then user, then event-driven built-ins, then v1 DAG built-ins.
+            all.sort_by_key(|p| {
+                let tier_rank = match p.tier {
+                    PatternTier::Project => 0u8,
+                    PatternTier::User => 1u8,
+                    PatternTier::Builtin => 2u8,
+                };
+                (tier_rank, !p.flow.is_event_driven(), p.name.clone())
+            });
+            all.into_iter().map(Into::into).collect()
+        };
+        self.select_window(anchor)
+    }
+
+    fn browse(&mut self, query: &str, position: u32) -> Result<(), String> {
+        if self.dirty {
+            return Err("Save the draft or undo its edits before switching patterns".into());
+        }
+        if let Some(lib) = &mut self.library {
+            if lib.paged {
+                self.patterns = lib.window(&self.config_root, &self.cwd, query, position, None)?;
+                self.selected_pattern = position.saturating_sub(lib.offset) as usize;
+            } else {
+                lib.search(query)?;
+                self.selected_pattern = 0;
+            }
+        } else {
+            self.selected_pattern = 0;
+        }
+        self.filter = query.into();
+        self.select_window(None)
+    }
+
+    fn select_window(&mut self, anchor: Option<(Option<PatternTier>, &str)>) -> Result<(), String> {
+        self.future_run = None;
         self.update_filter();
-        if let Some(target) = select_name {
+        if let Some((tier, target)) = anchor {
             let filtered = self.filtered_indices();
-            if let Some(pos) = filtered
-                .iter()
-                .position(|&idx| self.patterns[idx].name == target)
-            {
+            if let Some(pos) = filtered.iter().position(|&idx| {
+                self.patterns[idx].name == target
+                    && tier.is_none_or(|t| t == self.patterns[idx].tier)
+            }) {
                 self.selected_pattern = pos;
             }
         }
@@ -345,7 +381,11 @@ impl PatternsStudio {
             .patterns
             .iter()
             .enumerate()
-            .filter(|(_, p)| {
+            .filter(|(_, row)| {
+                if self.library.as_ref().is_some_and(|l| l.paged) {
+                    return true;
+                }
+                let Some(p) = &row.resolved else { return false };
                 needle.is_empty()
                     || p.name.to_ascii_lowercase().contains(&needle)
                     || self.library.as_ref().is_some_and(|lib| lib.found(p))
@@ -368,13 +408,13 @@ impl PatternsStudio {
     pub fn current_pattern(&self) -> Option<&ResolvedPattern> {
         let indices = self.filtered_indices();
         let real = *indices.get(self.selected_pattern)?;
-        self.patterns.get(real)
+        self.patterns.get(real)?.resolved.as_ref()
     }
 
     fn current_pattern_mut(&mut self) -> Option<&mut ResolvedPattern> {
         let indices = self.filtered_indices();
         let real = *indices.get(self.selected_pattern)?;
-        self.patterns.get_mut(real)
+        self.patterns.get_mut(real)?.resolved.as_mut()
     }
 
     pub fn recompute_diagnostics(&mut self) {
@@ -410,12 +450,32 @@ impl PatternsStudio {
         self.checkpoint_due = None;
         self.recovery = None;
         self.source_editing = false;
-        self.draft = match self.current_pattern().cloned() {
-            Some(p) if p.path.is_some() && self.library.is_some() => {
-                Some(self.library.as_mut().unwrap().read(&p)?)
+        let index = self.visible.get(self.selected_pattern).copied();
+        let indexed = index.filter(|&i| {
+            self.library.as_ref().is_some_and(|l| l.paged)
+                && self.patterns[i]
+                    .resolved
+                    .as_ref()
+                    .is_none_or(|p| p.path.is_some() || p.tier == PatternTier::Builtin)
+        });
+        self.draft = if let Some(i) = indexed {
+            let row = &self.patterns[i];
+            let (p, draft) = self.library.as_mut().unwrap().hydrate(
+                &self.config_root,
+                &self.cwd,
+                row.tier,
+                &row.name,
+            )?;
+            self.patterns[i].resolved = Some(p);
+            Some(draft)
+        } else {
+            match self.current_pattern().cloned() {
+                Some(p) if p.path.is_some() && self.library.is_some() => {
+                    Some(self.library.as_mut().unwrap().read(&p)?)
+                }
+                Some(p) => Some(draft::Draft::open(&p)?),
+                None => None,
             }
-            Some(p) => Some(draft::Draft::open(&p)?),
-            None => None,
         };
         self.layout = self
             .current_pattern()
@@ -806,6 +866,18 @@ impl PatternsStudio {
             if len == 0 {
                 return;
             }
+            let dest = self.selected_pattern as isize + delta;
+            if (dest < 0 || dest >= len as isize)
+                && let Some(lib) = self.library.as_ref().filter(|l| l.paged)
+            {
+                let absolute = lib.offset as isize + dest;
+                if (0..lib.total as isize).contains(&absolute) {
+                    if let Err(e) = self.browse(&self.filter.clone(), absolute as u32) {
+                        self.notice = e;
+                    }
+                    return;
+                }
+            }
             let next =
                 (self.selected_pattern as isize + delta).clamp(0, (len - 1) as isize) as usize;
             if next != self.selected_pattern {
@@ -1173,16 +1245,26 @@ impl PatternsStudio {
     fn open_new_pattern_form(&mut self) {
         let mut sources = vec!["scratch".to_owned()];
         sources.extend(self.patterns.iter().map(|p| p.name.clone()));
+        let base = if self.library.as_ref().is_some_and(|l| l.paged) {
+            FormField {
+                label: "Base".into(),
+                value: "scratch".into(),
+                kind: forms::FieldKind::Suggestions(sources),
+                hint: "←/→ choose a suggestion or Ctrl-u and type any template name".into(),
+            }
+        } else {
+            FormField::choice(
+                "Base",
+                "scratch",
+                sources,
+                "←/→ choose 'scratch' or any template",
+            )
+        };
         self.form = Some(StudioForm::fields(
             FormKind::NewPattern,
             "New pattern (from scratch or template)",
             vec![
-                FormField::choice(
-                    "Base",
-                    "scratch",
-                    sources,
-                    "←/→ choose 'scratch' or any template",
-                ),
+                base,
                 FormField::choice(
                     "Scope",
                     "project",
@@ -1336,21 +1418,9 @@ impl PatternsStudio {
             return StudioEffect::Stay;
         };
         let result: Result<StudioEffect, String> = match form.kind {
-            FormKind::Filter => {
-                let query = form.val(0).trim();
-                if let Some(lib) = &mut self.library
-                    && let Err(err) = lib.search(query)
-                {
-                    self.form.as_mut().unwrap().error = Some(err);
-                    return StudioEffect::Stay;
-                }
-                self.filter = query.into();
-                self.update_filter();
-                self.selected_pattern = 0;
-                self.selected_node = 0;
-                self.scroll_y = 0;
-                self.open_draft().map(|()| StudioEffect::Stay)
-            }
+            FormKind::Filter => self
+                .browse(form.val(0).trim(), 0)
+                .map(|()| StudioEffect::Stay),
             FormKind::Rename | FormKind::Restore => self.change_library(&form),
             FormKind::Prompt => self.prepare_prompt(&form),
             FormKind::Wire { from, to } => {
@@ -1572,16 +1642,20 @@ impl PatternsStudio {
             starter.summary = Some(format!("Custom pattern {name}"));
             starter.when_to_use = Some("Describe when to use this team".into());
             starter
+        } else if let Some(lib) = self.library.as_mut().filter(|l| l.paged) {
+            lib.template_flow(base)?
         } else {
             self.patterns
                 .iter()
-                .find(|p| p.name == base)
+                .find(|r| r.name == base)
+                .and_then(|r| r.resolved.as_ref())
                 .map(|p| p.flow.clone())
                 .ok_or_else(|| format!("Unknown template {base:?}"))?
         };
 
         let saved_path = self.write_source(scope, &name, &patterns::preview_toml(&flow)?, false)?;
-        self.reload_patterns(Some(&name))?;
+        self.filter.clear();
+        self.reload_scope(scope, &name)?;
         self.focus = StudioFocus::Canvas;
         self.notice = format!("Created '{}' at {}", name, saved_path.display());
         Ok(StudioEffect::PatternsChanged)
@@ -1627,19 +1701,11 @@ impl PatternsStudio {
     }
 
     fn reload_scope(&mut self, scope: PatternScope, name: &str) -> Result<(), String> {
-        self.reload_patterns(Some(name))?;
-        if self
-            .current_pattern()
-            .is_none_or(|p| p.name != name || p.tier.as_str() != scope.as_str())
-            && let Some(pos) = self.visible.iter().position(|i| {
-                let p = &self.patterns[*i];
-                p.name == name && p.tier.as_str() == scope.as_str()
-            })
-        {
-            self.selected_pattern = pos;
-            self.open_draft()?;
-        }
-        Ok(())
+        let tier = match scope {
+            PatternScope::Project => PatternTier::Project,
+            PatternScope::User => PatternTier::User,
+        };
+        self.reload_window(Some((Some(tier), name)))
     }
 
     fn write_source(
@@ -1937,7 +2003,7 @@ impl PatternsStudio {
                 PatternTier::User => "[U]",
                 PatternTier::Builtin => "[B]",
             };
-            let kind = if p.flow.is_event_driven() { "ev" } else { "dg" };
+            let kind = if p.event_driven { "ev" } else { "dg" };
             let row = format!("{marker}{tag} {} ({kind})", p.name);
             let style = if is_sel { sel_style } else { Style::default() };
             lines.push(Line::from(Span::styled(row, style)));

@@ -2,6 +2,7 @@
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
+pub const GALLERY_CAPABILITY: &str = "flow_gallery";
 pub const CAPABILITY: &str = "flow_library";
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
@@ -60,6 +61,13 @@ pub struct Entry {
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct GalleryEntry {
+    pub entry: Entry,
+    pub event_driven: bool,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]
 pub struct Edit {
     /// None for a new pattern. Updates require both fields.
@@ -77,6 +85,12 @@ pub struct Edit {
 pub enum Command {
     Lookup {
         name: String,
+    },
+    /// Current heads in Studio order. A page never contains document bodies.
+    Gallery {
+        query: String,
+        offset: u32,
+        anchor: Option<String>,
     },
     List {
         query: String,
@@ -173,6 +187,12 @@ pub struct Cursor {
 pub enum Answer {
     Head {
         entry: Entry,
+    },
+    Gallery {
+        rows: Vec<GalleryEntry>,
+        total: u32,
+        position: Option<u32>,
+        snapshot: u64,
     },
     Page {
         entries: Vec<Entry>,

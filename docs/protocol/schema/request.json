@@ -46,6 +46,36 @@
         },
         {
           "additionalProperties": false,
+          "description": "Current heads in Studio order. A page never contains document bodies.",
+          "properties": {
+            "action": {
+              "const": "gallery",
+              "type": "string"
+            },
+            "anchor": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "offset": {
+              "format": "uint32",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "query": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "action",
+            "query",
+            "offset"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
           "properties": {
             "action": {
               "const": "list",

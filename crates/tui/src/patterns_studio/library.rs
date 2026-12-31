@@ -11,6 +11,10 @@ pub(super) struct Library {
     seat: poimen_sdk::PoimenClient,
     workspace: String,
     project: Scope,
+    pub(super) paged: bool,
+    pub(super) offset: u32,
+    pub(super) total: u32,
+    cache: std::rc::Rc<std::cell::RefCell<gallery::Cache>>,
     entries: BTreeMap<(PatternTier, String), Entry>,
     matches: std::collections::BTreeSet<(PatternTier, String)>,
     accounts: Result<Vec<poimen_config::accounts::Account>, String>,
@@ -87,7 +91,7 @@ impl Library {
         match tier {
             PatternTier::Project => Ok(self.project.clone()),
             PatternTier::User => Ok(Scope::User),
-            _ => Err("Built-in patterns are read-only".into()),
+            PatternTier::Builtin => Ok(Scope::Bundled),
         }
     }
     pub(super) fn command(&mut self, tier: PatternTier, cmd: Command) -> Result<Answer, String> {
@@ -139,12 +143,30 @@ impl Library {
         Ok(())
     }
 
-    pub(super) fn name_for_id(&self, id: &str) -> Option<&str> {
+    pub(super) fn name_for_id(&mut self, id: &str) -> Option<String> {
         let uid = id.parse::<poimen_sdk::control::Uuid>().ok()?;
+        if self.paged {
+            for tier in [
+                PatternTier::Project,
+                PatternTier::User,
+                PatternTier::Builtin,
+            ] {
+                if let Ok(Answer::Content { entry, .. }) = self.command(
+                    tier,
+                    Command::Open {
+                        id: uid,
+                        revision: None,
+                        offset: 0,
+                    },
+                ) {
+                    return Some(entry.name);
+                }
+            }
+        }
         self.entries
             .values()
             .find(|e| e.id == uid)
-            .map(|e| e.name.as_str())
+            .map(|e| e.name.clone())
     }
 
     pub(super) fn found(&self, p: &ResolvedPattern) -> bool {
@@ -204,6 +226,250 @@ impl Library {
         self.entries = entries;
         self.deleted = deleted;
         Ok(all)
+    }
+
+    fn reconcile(&mut self, tier: PatternTier, dir: &Path) -> Result<(), String> {
+        let changes = self
+            .cache
+            .borrow_mut()
+            .watches
+            .entry(tier)
+            .or_default()
+            .drain(dir);
+        let result =
+            match changes {
+                gallery::Changes::Full => self.command(tier, Command::Refresh).map(|_| ()),
+                gallery::Changes::Names(names) => names.into_iter().try_for_each(|name| match self
+                    .client
+                    .flow_head_until(&self.workspace, &self.scope(tier)?, &name, deadline())
+                {
+                    Ok(_) => Ok(()),
+                    Err(poimen_sdk::ControlError::Rejected { code, .. }) if code == "not_found" => {
+                        Ok(())
+                    }
+                    Err(e) => Err(e.to_string()),
+                }),
+            };
+        if result.is_err() {
+            self.cache.borrow_mut().watches.remove(&tier);
+        }
+        result
+    }
+
+    fn gallery_page(
+        &mut self,
+        tier: PatternTier,
+        query: &str,
+        offset: u32,
+        anchor: Option<&str>,
+    ) -> Result<gallery::Page, String> {
+        let query = if tier.as_str().contains(&query.to_ascii_lowercase()) {
+            ""
+        } else {
+            query
+        };
+        let cached = self.cache.borrow().page(tier, query, offset, anchor);
+        if let Some(page) = cached {
+            match self.command(
+                tier,
+                Command::Changes {
+                    after: page.snapshot,
+                    limit: 1,
+                },
+            ) {
+                Ok(Answer::Changes { entries, .. }) if entries.is_empty() => return Ok(page),
+                _ => self.cache.borrow_mut().invalidate(tier),
+            }
+        }
+        let Answer::Gallery {
+            rows,
+            total,
+            position,
+            snapshot,
+        } = self.command(
+            tier,
+            Command::Gallery {
+                query: query.into(),
+                offset,
+                anchor: anchor.map(str::to_owned),
+            },
+        )?
+        else {
+            return Err("Unexpected gallery response".into());
+        };
+        let page = gallery::Page {
+            rows,
+            total,
+            position,
+            snapshot,
+        };
+        self.cache
+            .borrow_mut()
+            .insert(tier, query, offset, anchor, page.clone());
+        Ok(page)
+    }
+
+    pub(super) fn window(
+        &mut self,
+        root: &Path,
+        cwd: &Path,
+        query: &str,
+        requested_offset: u32,
+        anchor: Option<(Option<PatternTier>, &str)>,
+    ) -> Result<Vec<gallery::GalleryRow>, String> {
+        use gallery::WINDOW_ROWS;
+        self.reconcile(PatternTier::Project, &PatternScope::Project.dir(root, cwd))?;
+        self.reconcile(PatternTier::User, &PatternScope::User.dir(root, cwd))?;
+        let mut scopes = Vec::new();
+        let mut total = 0;
+        let mut found = None;
+        for tier in [
+            PatternTier::Project,
+            PatternTier::User,
+            PatternTier::Builtin,
+        ] {
+            let seek = anchor
+                .filter(|(t, _)| found.is_none() && t.is_none_or(|t| t == tier))
+                .map(|(_, name)| name);
+            let page = self.gallery_page(tier, query, 0, seek)?;
+            if let Some(pos) = page.position {
+                found = Some(total + pos);
+            }
+            let end = total + page.total;
+            scopes.push((tier, total, end, page));
+            total = end;
+        }
+        let offset = found
+            .unwrap_or(requested_offset)
+            .min(total.saturating_sub(1))
+            / WINDOW_ROWS
+            * WINDOW_ROWS;
+        let mut rows = Vec::new();
+        let mut entries = BTreeMap::new();
+        for (tier, start, end, first) in scopes {
+            let mut pos = offset.max(start);
+            let stop = end.min(offset + WINDOW_ROWS);
+            let snapshot = first.snapshot;
+            let mut first = Some(first);
+            while pos < stop {
+                let page = if pos == start {
+                    first.take().unwrap()
+                } else {
+                    self.gallery_page(tier, query, pos - start, None)?
+                };
+                if page.snapshot != snapshot || page.rows.is_empty() {
+                    return Err("Library changed while paging. Reopen the gallery.".into());
+                }
+                for poimen_sdk::library::GalleryEntry {
+                    entry,
+                    event_driven,
+                } in page.rows.into_iter().take((stop - pos) as usize)
+                {
+                    rows.push(gallery::GalleryRow {
+                        name: entry.name.clone(),
+                        tier,
+                        event_driven,
+                        resolved: None,
+                    });
+                    entries.insert((tier, entry.name.clone()), entry);
+                    pos += 1;
+                }
+            }
+        }
+        self.total = total;
+        self.offset = offset;
+        self.entries = entries;
+        Ok(rows)
+    }
+
+    pub(super) fn template_flow(&mut self, name: &str) -> Result<Flow, String> {
+        poimen_config::validate_slug(name)?;
+        for tier in [
+            PatternTier::Project,
+            PatternTier::User,
+            PatternTier::Builtin,
+        ] {
+            let scope = self.scope(tier)?;
+            let entry = match self
+                .client
+                .flow_head_until(&self.workspace, &scope, name, deadline())
+            {
+                Ok(head) => head,
+                Err(poimen_sdk::ControlError::Rejected { code, .. }) if code == "not_found" => {
+                    continue;
+                }
+                Err(e) => return Err(e.to_string()),
+            };
+            let (_, source) = self
+                .client
+                .open_flow_until(
+                    &self.workspace,
+                    &scope,
+                    entry.id,
+                    Some(entry.revision),
+                    deadline(),
+                )
+                .map_err(|e| e.to_string())?;
+            return match entry.format {
+                Format::Toml => patterns::parse_toml(&source),
+                Format::Json => patterns::parse_json(source.as_bytes()),
+            };
+        }
+        Err(format!("Unknown template {name:?}"))
+    }
+
+    pub(super) fn hydrate(
+        &mut self,
+        root: &Path,
+        cwd: &Path,
+        tier: PatternTier,
+        name: &str,
+    ) -> Result<(ResolvedPattern, draft::Draft), String> {
+        let head = self.head(tier, name)?;
+        let dir = match tier {
+            PatternTier::Project => Some(PatternScope::Project),
+            PatternTier::User => Some(PatternScope::User),
+            PatternTier::Builtin => None,
+        };
+        let path = dir.map(|scope| {
+            scope
+                .dir(root, cwd)
+                .join(format!("{name}.{}", head.format.extension()))
+        });
+        let layers = patterns::pattern_layers(root, cwd, name)?
+            .into_iter()
+            .map(|(tier, _)| tier)
+            .collect();
+        let resolve = |flow| ResolvedPattern {
+            name: name.into(),
+            tier,
+            path,
+            layers,
+            flow,
+        };
+        if let Some(draft) = self.cache.borrow().preview(tier, head.revision) {
+            return Ok((resolve(draft.graph().clone()), draft));
+        }
+        let (_, source) = self
+            .client
+            .open_flow_until(
+                &self.workspace,
+                &self.scope(tier)?,
+                head.id,
+                Some(head.revision),
+                deadline(),
+            )
+            .map_err(|e| e.to_string())?;
+        let flow = match head.format {
+            Format::Json => patterns::parse_json_unchecked(source.as_bytes()),
+            Format::Toml => patterns::parse_toml_unchecked(&source),
+        }?;
+        let p = resolve(flow);
+        let draft = draft::Draft::from_file(&p, Some(source))?;
+        self.cache
+            .borrow_mut()
+            .remember_preview(tier, head.revision, &draft);
+        Ok((p, draft))
     }
 
     pub(super) fn binding_status(&self, flow: &Flow, config: &Config) -> String {
@@ -325,7 +591,12 @@ impl PatternsStudio {
                 }
             }
         }
+        let cache = gallery::workspace_cache(socket, &workspace, &self.config_root, &root);
         self.library = Some(Library {
+            paged: client.supports(poimen_sdk::library::GALLERY_CAPABILITY),
+            offset: 0,
+            total: 0,
+            cache,
             client,
             seat,
             workspace,
@@ -376,10 +647,25 @@ impl PatternsStudio {
             self.notice = "Save the draft before restoring".into();
             return;
         }
-        let Some(lib) = self.library.as_ref() else {
+        let Some(lib) = self.library.as_mut() else {
             self.notice = "Connect to the flow library to restore revisions".into();
             return;
         };
+        if lib.paged {
+            let mut deleted = Vec::new();
+            for tier in [PatternTier::Project, PatternTier::User] {
+                match lib.page(tier, "", true) {
+                    Ok(entries) => {
+                        deleted.extend(entries.into_iter().filter(|e| e.deleted).map(|e| (tier, e)))
+                    }
+                    Err(e) => {
+                        self.notice = e;
+                        return;
+                    }
+                }
+            }
+            lib.deleted = deleted;
+        }
         let items = lib
             .deleted
             .iter()
