@@ -127,6 +127,8 @@ COMMANDS:
                                Talk with an agent whose vendor has `acp_mode` (JSON)
   pattern <list|show|new|duplicate|validate|delete|plan|run>
                                Manage, validate, preview or launch patterns (project > user > built-in)
+  library WORKSPACE (--user | --project ROOT) ACTION
+                               Read, edit and restore immutable flow revisions
   pattern start FILE|@NAME --workspace W --revision REV [--request-id UUIDv7] -- GOAL...
   pattern <status|cancel|resume> W RUN
   pattern output W RUN NODE    Read a verified node result

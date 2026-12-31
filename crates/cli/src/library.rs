@@ -1,7 +1,7 @@
 use crate::json_cli::{CliError, control_error};
 use poimen_sdk::{
     ControlClient,
-    library::{Command, Edit, Format, MAX_PAGE, Scope},
+    library::{Command, Cursor, Edit, Format, MAX_PAGE, Scope},
 };
 use std::{
     path::Path,
@@ -10,7 +10,7 @@ use std::{
 use uuid::Uuid;
 
 fn usage() -> CliError {
-    CliError::Usage{json:true,message:"poimen library WORKSPACE (--user | --project ROOT) list [QUERY] | refresh | open ID [REV] | save NAME FILE [ID BASE] | rename ID BASE NAME | duplicate ID REV NAME | delete ID BASE | restore ID BASE REV | changes CURSOR | stats | collect | limits HISTORY_DAYS MAX_BYTES".into()}
+    CliError::Usage{json:true,message:"poimen library WORKSPACE (--user | --project ROOT) list [QUERY] [--cursor SNAPSHOT ID] [--limit N] [--deleted] | refresh | open ID [REV] | save NAME FILE [ID BASE] | rename ID BASE NAME | duplicate ID REV NAME | delete ID BASE | restore ID BASE REV | changes CURSOR | start ID REV REQUEST_ID CWD INPUT_REV GOAL | stats | collect | limits HISTORY_DAYS MAX_BYTES".into()}
 }
 fn parse_id(v: &str) -> Result<Uuid, CliError> {
     v.parse().map_err(|_| usage())
@@ -40,12 +40,22 @@ pub(crate) fn run(runtime: &Path, args: &[String]) -> Result<(), CliError> {
     let mut client = ControlClient::connect_until(&poimen_daemon::socket_path(runtime), deadline)
         .map_err(control_error)?;
     let command = match rest {
-        [op, q @ ..] if op == "list" && q.len() <= 1 => Command::List {
-            query: q.first().cloned().unwrap_or_default(),
-            cursor: None,
-            limit: MAX_PAGE as u8,
-            deleted: false,
-        },
+        [op, opts @ ..] if op == "list" => list_args(opts)?,
+        [op, id, revision, request_id, cwd, input_revision, goal] if op == "start" => {
+            Command::Start {
+                id: parse_id(id)?,
+                revision: parse_id(revision)?,
+                request_id: parse_id(request_id)?,
+                cwd: Path::new(cwd)
+                    .canonicalize()
+                    .map_err(invalid)?
+                    .to_str()
+                    .ok_or_else(usage)?
+                    .to_owned(),
+                input_revision: input_revision.clone(),
+                goal: goal.clone(),
+            }
+        }
         [op] if op == "refresh" => Command::Refresh,
         [op, id, rev @ ..] if op == "open" && rev.len() <= 1 => {
             let (_, source) = client
@@ -124,4 +134,36 @@ pub(crate) fn run(runtime: &Path, args: &[String]) -> Result<(), CliError> {
         .map_err(control_error)?;
     println!("{}", serde_json::to_string(&answer).map_err(invalid)?);
     Ok(())
+}
+
+fn list_args(args: &[String]) -> Result<Command, CliError> {
+    let mut args = args.iter();
+    let mut query = None;
+    let mut cursor = None;
+    let mut limit = MAX_PAGE as u8;
+    let mut deleted = false;
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
+            "--deleted" => deleted = true,
+            "--limit" => {
+                limit = args.next().ok_or_else(usage)?.parse().map_err(invalid)?;
+                if !(1..=MAX_PAGE as u8).contains(&limit) {
+                    return Err(usage());
+                }
+            }
+            "--cursor" => {
+                let snapshot = args.next().ok_or_else(usage)?.parse().map_err(invalid)?;
+                let after = parse_id(args.next().ok_or_else(usage)?)?;
+                cursor = Some(Cursor { snapshot, after });
+            }
+            word if !word.starts_with("--") && query.is_none() => query = Some(word.to_owned()),
+            _ => return Err(usage()),
+        }
+    }
+    Ok(Command::List {
+        query: query.unwrap_or_default(),
+        cursor,
+        limit,
+        deleted,
+    })
 }
