@@ -34,7 +34,7 @@ use uuid::Uuid;
 pub(super) struct Catalog {
     pub config: Config,
     root: PathBuf,
-    vendors: BTreeMap<String, ResolvedVendor>,
+    pub(super) vendors: BTreeMap<String, ResolvedVendor>,
 }
 
 pub(super) fn catalog(

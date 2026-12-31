@@ -659,6 +659,7 @@ impl Session<'_> {
         input_revision: String,
         goal: String,
         source_revision: Option<Uuid>,
+        backlog_task: Option<Uuid>,
         deadline: u64,
     ) -> Outcome<Reply> {
         let shared = self.shared;
@@ -682,6 +683,7 @@ impl Session<'_> {
         compiled.enable(request_id, profile);
         if let Some(revision) = source_revision {
             compiled.pin_source(revision);
+            compiled.pin_backlog_task(backlog_task);
         }
         self.authorize(&workspace)?;
         let receipt = lock(&shared.store)
@@ -714,7 +716,7 @@ impl Session<'_> {
                 workspace,
                 scope,
                 command,
-            } => self.library(&workspace, scope, command, deadline),
+            } => self.library(conn, &workspace, scope, command, deadline),
             Operation::ClientManage { workspace, command } => {
                 self.operator(&workspace)?;
                 super::clients::manage(shared, workspace, command)
@@ -733,6 +735,7 @@ impl Session<'_> {
                 flow,
                 input_revision,
                 goal,
+                None,
                 None,
                 deadline,
             ),

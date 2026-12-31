@@ -21,6 +21,8 @@ pub(crate) struct Frozen {
     pub(crate) flow: Flow,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) source_revision: Option<Uuid>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) backlog_task: Option<Uuid>,
 }
 
 impl Frozen {
@@ -55,6 +57,7 @@ impl Frozen {
             revision: format!("sha256:{:x}", Sha256::digest(data)),
             flow,
             source_revision: None,
+            backlog_task: None,
         })
     }
 }
@@ -175,6 +178,12 @@ impl CompiledPattern {
 
     pub(crate) fn pin_source(&mut self, revision: Uuid) {
         self.frozen.source_revision = Some(revision);
+    }
+    pub(crate) fn pin_backlog_task(&mut self, id: Option<Uuid>) {
+        self.frozen.backlog_task = id;
+    }
+    pub(crate) fn backlog_task(&self) -> Option<Uuid> {
+        self.frozen.backlog_task
     }
     pub(crate) fn source_revision(&self) -> Option<Uuid> {
         self.frozen.source_revision

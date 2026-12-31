@@ -57,6 +57,7 @@ pub(crate) fn run(runtime: &Path, args: &[String]) -> Result<(), CliError> {
                 _ => return Err(usage()),
             };
             Command::Start {
+                options: Default::default(),
                 id: parse_id(id)?,
                 revision: parse_id(revision)?,
                 request_id: parse_id(request_id)?,

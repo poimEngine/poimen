@@ -283,7 +283,7 @@ pub(in crate::server) fn start(
             return inspect(shared, prior);
         }
         super::super::control::check(origin.deadline).map_err(invalid)?;
-        if schedule.is_none() {
+        if schedule.is_none() && conn.is_none() {
             return Err(invalid(
                 "library event launches require demand-driven scheduling",
             ));

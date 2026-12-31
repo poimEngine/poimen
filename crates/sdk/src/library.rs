@@ -6,6 +6,26 @@ use poimen_protocol::v2::{Operation, Reply};
 use std::time::Instant;
 
 impl ControlClient {
+    pub fn flow_head_until(
+        &mut self,
+        workspace: &str,
+        scope: &Scope,
+        name: &str,
+        deadline: Instant,
+    ) -> Result<Entry, ControlError> {
+        match self.library_until(
+            workspace,
+            scope,
+            Command::Lookup {
+                name: name.to_owned(),
+            },
+            deadline,
+        )? {
+            Answer::Head { entry } => Ok(entry),
+            _ => Err(ControlError::InvalidReply),
+        }
+    }
+
     pub fn library_until(
         &mut self,
         workspace: &str,
@@ -130,6 +150,16 @@ impl ControlClient {
 
 pub(crate) fn matches(command: &Command, result: &Answer) -> bool {
     match (command, result) {
+        (Command::Review { .. }, Answer::Review { fingerprint, .. }) => fingerprint.len() == 64,
+        (
+            Command::Review { id, revision, .. },
+            Answer::BindingReview {
+                id: actual,
+                revision: rev,
+                plan,
+            },
+        ) => id == actual && revision == rev && plan["preview"] == true,
+        (Command::Lookup { name }, Answer::Head { entry }) => &entry.name == name && !entry.deleted,
         (
             Command::List {
                 limit,
@@ -229,5 +259,82 @@ pub(crate) fn matches(command: &Command, result: &Answer) -> bool {
             Answer::Storage { .. },
         ) => true,
         _ => false,
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct FlowLaunch {
+    pub options: LaunchOptions,
+    pub workspace: String,
+    pub scope: Scope,
+    pub id: Uuid,
+    pub revision: Uuid,
+    pub request_id: Uuid,
+    pub cwd: String,
+    pub input_revision: String,
+    pub goal: String,
+    pub task_uid: Option<String>,
+}
+
+impl FlowLaunch {
+    pub fn review(
+        &self,
+        client: &mut ControlClient,
+        deadline: Instant,
+    ) -> Result<serde_json::Value, ControlError> {
+        let action = Command::Review {
+            options: self.options.clone(),
+            id: self.id,
+            revision: self.revision,
+            cwd: self.cwd.clone(),
+            input_revision: self.input_revision.clone(),
+            goal: self.goal.clone(),
+            task_uid: self.task_uid.clone(),
+        };
+        match client.library_until(&self.workspace, &self.scope, action, deadline)? {
+            Answer::Review {
+                fingerprint,
+                details,
+            } => Ok(serde_json::json!({"preview":true,"review":fingerprint,"nodes":details})),
+            Answer::BindingReview { plan, .. } => {
+                if let Some(reason) = plan["diagnostic"].as_str() {
+                    return Err(ControlError::Rejected {
+                        code: "binding_preflight".into(),
+                        message: reason.into(),
+                    });
+                }
+                if plan["review"].as_str().is_none_or(|s| s.len() != 64) {
+                    return Err(ControlError::InvalidReply);
+                }
+                Ok(plan)
+            }
+            _ => Err(ControlError::InvalidReply),
+        }
+    }
+    pub fn start(
+        &self,
+        client: &mut ControlClient,
+        fingerprint: Option<String>,
+        deadline: Instant,
+    ) -> Result<(Uuid, u64, u64), ControlError> {
+        let action = Command::Start {
+            options: self.options.clone(),
+            id: self.id,
+            revision: self.revision,
+            request_id: self.request_id,
+            cwd: self.cwd.clone(),
+            input_revision: self.input_revision.clone(),
+            goal: self.goal.clone(),
+            task_uid: self.task_uid.clone(),
+            binding_fingerprint: fingerprint,
+        };
+        match client.library_until(&self.workspace, &self.scope, action, deadline)? {
+            Answer::Started {
+                uid,
+                resource_version,
+                generation,
+            } => Ok((uid, resource_version, generation)),
+            _ => Err(ControlError::InvalidReply),
+        }
     }
 }

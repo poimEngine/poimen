@@ -70,6 +70,8 @@ pub(crate) fn valid_edit(edit: &Edit) -> Result<()> {
     }
     poimen_config::validate_slug(&edit.name).map_err(|_| "invalid_request")
 }
+pub(crate) const BUNDLED_SCOPE: &str = "bundled";
+
 fn projection(
     tx: &Transaction<'_>,
     scope: &str,
@@ -77,6 +79,9 @@ fn projection(
     prior: Option<&str>,
     target: Option<&str>,
 ) -> Result<()> {
+    if scope == BUNDLED_SCOPE {
+        return Ok(());
+    }
     db(tx.execute(
         "INSERT INTO flow_projections(scope,name,format,prior,target) VALUES (?,?,?,?,?)
         ON CONFLICT(scope,name,format) DO UPDATE SET target=excluded.target",
@@ -388,7 +393,7 @@ fn page_size(limit: u8) -> Result<usize> {
 }
 
 impl Store {
-    fn library_named(&self, scope: &str, name: &str) -> Result<Option<Entry>> {
+    pub(crate) fn library_named(&self, scope: &str, name: &str) -> Result<Option<Entry>> {
         let sql = format!(
             "SELECT {COLUMNS} FROM flow_heads h JOIN flow_revisions r ON r.rev=h.rev WHERE h.scope=? AND h.name=? AND h.deleted=0"
         );
@@ -404,6 +409,54 @@ impl Store {
         revision: Uuid,
     ) -> Result<String> {
         Ok(find(&self.conn, scope, id, Some(revision))?.name)
+    }
+
+    pub(crate) fn library_bundled(&mut self) -> Result<()> {
+        use std::sync::OnceLock;
+        type Catalog = (String, Vec<(&'static str, String)>);
+        static CATALOG: OnceLock<Catalog> = OnceLock::new();
+        if CATALOG.get().is_none() {
+            let mut sources = Vec::new();
+            let mut index = String::new();
+            for (&name, flow) in poimen_config::builtin_typed_templates() {
+                let source =
+                    poimen_config::patterns::preview_toml(flow).map_err(|_| "invalid_graph")?;
+                index.push_str(name);
+                index.push(':');
+                index.push_str(&result_hash(&source));
+                index.push('\n');
+                sources.push((name, source));
+            }
+            let _ = CATALOG.set((result_hash(&index), sources));
+        }
+        let (digest, sources) = CATALOG.get().ok_or("internal")?;
+        let installed: bool = db(self.conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM flow_bundled_catalog WHERE digest=?)",
+            [digest],
+            |r| r.get(0),
+        ))?;
+        if installed {
+            return Ok(());
+        }
+        for (name, source) in sources {
+            self.import_file(BUNDLED_SCOPE, name, Format::Toml, source)?;
+        }
+        let entries = {
+            let mut q = db(self
+                .conn
+                .prepare("SELECT id,rev,name FROM flow_heads WHERE scope=? AND deleted=0"))?;
+            db(db(q.query_map([BUNDLED_SCOPE], |r| {
+                Ok((uuid_at(r, 0)?, uuid_at(r, 1)?, r.get::<_, String>(2)?))
+            }))?
+            .collect::<rusqlite::Result<Vec<_>>>())?
+        };
+        for (id, revision, name) in entries {
+            if !poimen_config::builtin_typed_templates().contains_key(name.as_str()) {
+                self.library_change(BUNDLED_SCOPE, id, revision, Change::Delete)?;
+            }
+        }
+        db(self.conn.execute("INSERT INTO flow_bundled_catalog(singleton,digest) VALUES (1,?) ON CONFLICT(singleton) DO UPDATE SET digest=excluded.digest",[digest]))?;
+        Ok(())
     }
 
     pub(crate) fn library_check_files(

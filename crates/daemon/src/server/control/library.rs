@@ -1,3 +1,4 @@
+mod review;
 use super::{Outcome, Session, lock};
 use crate::store::library::{Change, valid_edit};
 use poimen_protocol::v2::{
@@ -17,6 +18,7 @@ pub(super) struct Pending {
 
 fn location(scope: &Scope) -> Outcome<(String, PathBuf)> {
     match scope {
+        Scope::Bundled => Ok((crate::store::library::BUNDLED_SCOPE.into(), PathBuf::new())),
         Scope::User => {
             let root = poimen_config::config_root(
                 std::env::var_os("XDG_CONFIG_HOME").as_deref(),
@@ -40,6 +42,7 @@ fn location(scope: &Scope) -> Outcome<(String, PathBuf)> {
 impl Session<'_> {
     pub(super) fn library(
         &mut self,
+        conn: &std::os::unix::net::UnixStream,
         workspace: &str,
         scope: Scope,
         cmd: Command,
@@ -49,10 +52,27 @@ impl Session<'_> {
             return Err("forbidden");
         }
         self.operator(workspace)?;
+        let bundled = matches!(scope, Scope::Bundled);
+        if bundled {
+            if !matches!(
+                &cmd,
+                Command::Lookup { .. }
+                    | Command::List { .. }
+                    | Command::Open { .. }
+                    | Command::Review { .. }
+                    | Command::Start { .. }
+                    | Command::Changes { .. }
+                    | Command::Storage
+            ) {
+                return Err("forbidden");
+            }
+            lock(&self.shared.store).library_bundled()?;
+        }
         let (name, dir) = location(&scope)?;
         let needs_limits = matches!(
             &cmd,
-            Command::Start { .. }
+            Command::Lookup { .. }
+                | Command::Start { .. }
                 | Command::List { cursor: None, .. }
                 | Command::Refresh
                 | Command::Save { .. }
@@ -66,7 +86,7 @@ impl Session<'_> {
         );
         let ceiling = if needs_limits {
             let project = match &scope {
-                Scope::User => None,
+                Scope::User | Scope::Bundled => None,
                 Scope::Project { root } => Some(Path::new(root).join(".poimen/config.toml")),
             };
             let root = poimen_config::config_root(
@@ -89,7 +109,68 @@ impl Session<'_> {
         let scope = name;
         let matches_scope = |p: &Pending| p.scope == scope && p.workspace == workspace;
         let result = match cmd {
+            Command::Review {
+                options,
+                id,
+                revision,
+                cwd,
+                input_revision,
+                goal,
+                task_uid,
+            } => {
+                let flow = lock(&self.shared.store).library_flow(&scope, id, revision)?;
+                if flow.requires_bindings() {
+                    let source = crate::store::flow_origins::FlowOrigin {
+                        principal: &self.principal,
+                        request: Uuid::now_v7(),
+                        scope: &scope,
+                        pattern: id,
+                        revision,
+                        input_revision: &input_revision,
+                        fingerprint: String::new(),
+                        deadline,
+                    };
+                    let action = poimen_protocol::coordination::EventRunAction::Start {
+                        workspace: workspace.parse().map_err(|_| "invalid_request")?,
+                        pattern_name: id.to_string(),
+                        flow_json: serde_json::to_string(&flow).map_err(|_| "invalid_graph")?,
+                        cwd,
+                        goal,
+                        task_uid,
+                        command_override: options.command_override,
+                        no_worktree: options.no_worktree,
+                        confirm: false,
+                        reviewed_binding: None,
+                    };
+                    let result = super::super::event_runs::launch::start(
+                        self.shared,
+                        Some(conn),
+                        action,
+                        Some(&source),
+                    );
+                    let plan = result.unwrap_or_else(|(_, message)| serde_json::json!({"ok":false,"preview":true,"diagnostic":message}));
+                    return Ok(Reply::FlowLibrary {
+                        result: Answer::BindingReview { id, revision, plan },
+                    });
+                }
+                let review = self.review_flow(
+                    workspace,
+                    &scope,
+                    revision,
+                    &cwd,
+                    &input_revision,
+                    &goal,
+                    task_uid.as_deref(),
+                    &options,
+                    &flow,
+                )?;
+                Answer::Review {
+                    fingerprint: review.fingerprint,
+                    details: review.details,
+                }
+            }
             Command::Start {
+                options,
                 id,
                 revision,
                 request_id,
@@ -101,10 +182,10 @@ impl Session<'_> {
             } => {
                 let flow = lock(&self.shared.store).library_flow(&scope, id, revision)?;
                 let bound = flow.requires_bindings();
-                if !bound && binding_fingerprint.is_some() {
-                    return Err("binding_review_required");
-                }
-                if bound || flow.version == poimen_domain::flow::VERSION_V3 {
+                if bound
+                    || flow.is_event_driven()
+                    || flow.version == poimen_domain::flow::VERSION_V3
+                {
                     use crate::store::flow_origins::FlowOrigin;
                     use poimen_protocol::coordination::EventRunAction;
                     self.operator(workspace)?;
@@ -127,6 +208,7 @@ impl Session<'_> {
                             &input_revision,
                             &task_uid,
                             &binding_fingerprint,
+                            &options,
                             &goal,
                         ))
                         .map_err(|_| "invalid_request")?,
@@ -155,6 +237,22 @@ impl Session<'_> {
                         saved
                     } else {
                         let preview = bound && binding_fingerprint.is_none();
+                        if !bound && let Some(expected) = &binding_fingerprint {
+                            let review = self.review_flow(
+                                workspace,
+                                &scope,
+                                revision,
+                                &cwd,
+                                &input_revision,
+                                &goal,
+                                task_uid.as_deref(),
+                                &options,
+                                &flow,
+                            )?;
+                            if &review.fingerprint != expected {
+                                return Err("binding_review_changed");
+                            }
+                        }
                         let action = EventRunAction::Start {
                             workspace: workspace.parse().map_err(|_| "invalid_request")?,
                             pattern_name: id.to_string(),
@@ -162,14 +260,14 @@ impl Session<'_> {
                             cwd,
                             goal,
                             task_uid,
-                            command_override: None,
-                            no_worktree: false,
+                            command_override: options.command_override,
+                            no_worktree: options.no_worktree,
                             confirm: !preview,
-                            reviewed_binding: binding_fingerprint,
+                            reviewed_binding: if bound { binding_fingerprint } else { None },
                         };
                         let result = super::super::event_runs::launch::start(
                             self.shared,
-                            None,
+                            Some(conn),
                             action,
                             Some(&source),
                         );
@@ -197,14 +295,32 @@ impl Session<'_> {
                         },
                     });
                 }
+                let review = self.review_flow(
+                    workspace,
+                    &scope,
+                    revision,
+                    &cwd,
+                    &input_revision,
+                    &goal,
+                    task_uid.as_deref(),
+                    &options,
+                    &flow,
+                )?;
+                if binding_fingerprint
+                    .as_ref()
+                    .is_some_and(|e| e != &review.fingerprint)
+                {
+                    return Err("binding_review_changed");
+                }
                 match self.start_pattern(
                     request_id,
                     workspace.into(),
                     cwd,
                     flow,
                     input_revision,
-                    goal,
+                    review.goal,
                     Some(revision),
+                    review.task,
                     deadline,
                 )? {
                     Reply::Committed {
@@ -257,6 +373,16 @@ impl Session<'_> {
             cmd => {
                 let mut store = lock(&self.shared.store);
                 match cmd {
+                    Command::Lookup { name } => {
+                        poimen_config::validate_slug(&name).map_err(|_| "invalid_request")?;
+                        if !bundled {
+                            store.library_flush(&scope, &dir, false)?;
+                            store.library_check_files(&scope, &dir, None, Some(&name))?;
+                        }
+                        Answer::Head {
+                            entry: store.library_named(&scope, &name)?.ok_or("not_found")?,
+                        }
+                    }
                     Command::Storage => store.library_storage(&scope, false)?,
                     Command::Collect => store.library_storage(&scope, true)?,
                     Command::SetLimits {
@@ -282,7 +408,9 @@ impl Session<'_> {
                         limit,
                         deleted,
                     } => {
-                        store.library_discover(&scope, &dir)?;
+                        if !bundled {
+                            store.library_discover(&scope, &dir)?;
+                        }
                         store.library_page(&scope, &query, cursor, limit, deleted)?
                     }
                     Command::Open {

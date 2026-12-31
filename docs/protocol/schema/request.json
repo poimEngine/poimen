@@ -31,6 +31,23 @@
           "additionalProperties": false,
           "properties": {
             "action": {
+              "const": "lookup",
+              "type": "string"
+            },
+            "name": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "action",
+            "name"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "action": {
               "const": "list",
               "type": "string"
             },
@@ -295,6 +312,54 @@
           "additionalProperties": false,
           "properties": {
             "action": {
+              "const": "review",
+              "type": "string"
+            },
+            "cwd": {
+              "type": "string"
+            },
+            "goal": {
+              "type": "string"
+            },
+            "id": {
+              "format": "uuid",
+              "type": "string"
+            },
+            "input_revision": {
+              "type": "string"
+            },
+            "options": {
+              "$ref": "#/$defs/LaunchOptions",
+              "default": {
+                "command_override": null,
+                "no_worktree": false
+              }
+            },
+            "revision": {
+              "format": "uuid",
+              "type": "string"
+            },
+            "task_uid": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
+          "required": [
+            "action",
+            "id",
+            "revision",
+            "cwd",
+            "input_revision",
+            "goal"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "action": {
               "const": "start",
               "type": "string"
             },
@@ -316,6 +381,13 @@
             },
             "input_revision": {
               "type": "string"
+            },
+            "options": {
+              "$ref": "#/$defs/LaunchOptions",
+              "default": {
+                "command_override": null,
+                "no_worktree": false
+              }
             },
             "request_id": {
               "format": "uuid",
@@ -876,6 +948,23 @@
           "type": "object"
         }
       ]
+    },
+    "LaunchOptions": {
+      "additionalProperties": false,
+      "properties": {
+        "command_override": {
+          "default": null,
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "no_worktree": {
+          "default": false,
+          "type": "boolean"
+        }
+      },
+      "type": "object"
     },
     "Manage": {
       "oneOf": [
@@ -3726,6 +3815,19 @@
           "properties": {
             "scope": {
               "const": "user",
+              "type": "string"
+            }
+          },
+          "required": [
+            "scope"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "scope": {
+              "const": "bundled",
               "type": "string"
             }
           },

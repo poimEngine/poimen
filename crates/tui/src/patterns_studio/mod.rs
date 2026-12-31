@@ -12,6 +12,7 @@
 
 pub mod diagram;
 pub mod forms;
+mod run;
 
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind};
 use diagram::{RenderedDiagram, render_diagram, render_tree};
@@ -110,23 +111,13 @@ pub enum StudioEffect {
         goal: String,
         task_uid: Option<String>,
     },
-    /// Launch a classic v1 ordered/DAG pattern.
-    RunClassicPattern {
-        name: String,
-        goal: String,
-    },
+    ConfirmLaunch,
     /// User picked `+ nuevo rol…` inside a role selector (hook for #557).
     RequestNewRole,
 }
 
-struct BindingDialog {
-    text: String,
-    digest: String,
-    launch: StudioEffect,
-    scroll: u16,
-}
-
 pub struct PatternsStudio {
+    launch_review: Option<run::LaunchReview>,
     pub config_root: PathBuf,
     pub cwd: PathBuf,
     pub config: Config,
@@ -142,8 +133,6 @@ pub struct PatternsStudio {
     pub diagnostics: Vec<Diagnostic>,
     pub form: Option<StudioForm>,
     pub editor_field: Option<usize>,
-    pub(crate) reviewed_binding: Option<String>,
-    binding_dialog: Option<BindingDialog>,
     pub backlog_tasks: Vec<BacklogTaskChoice>,
     pub node_states: BTreeMap<String, String>,
     pub notice: String,
@@ -152,6 +141,7 @@ pub struct PatternsStudio {
 impl PatternsStudio {
     pub fn open(config_root: &Path, cwd: &Path, config: &Config) -> Result<Self, String> {
         let mut studio = Self {
+            launch_review: None,
             config_root: config_root.to_path_buf(),
             cwd: cwd.to_path_buf(),
             config: config.clone(),
@@ -167,8 +157,6 @@ impl PatternsStudio {
             diagnostics: Vec::new(),
             form: None,
             editor_field: None,
-            reviewed_binding: None,
-            binding_dialog: None,
             backlog_tasks: Vec::new(),
             node_states: BTreeMap::new(),
             notice: String::new(),
@@ -309,19 +297,11 @@ impl PatternsStudio {
         self.recompute_diagnostics();
     }
 
-    pub(crate) fn review_bindings(
-        &mut self,
-        data: &serde_json::Value,
-        launch: StudioEffect,
-    ) -> Result<(), String> {
+    fn binding_lines(data: &serde_json::Value) -> Result<Vec<String>, String> {
         if let Some(reason) = data["diagnostic"].as_str() {
             return Err(reason.to_owned());
         }
         let nodes = data["nodes"].as_object().ok_or("Missing binding plan")?;
-        let digest = data["review"]
-            .as_str()
-            .ok_or("Missing review digest")?
-            .to_owned();
         let mut lines = vec![
             format!(
                 "Workspace {} | {} | {} ({})",
@@ -377,32 +357,15 @@ impl PatternsStudio {
                 );
             }
         }
-        self.binding_dialog = Some(BindingDialog {
-            text: lines.join("\n"),
-            digest,
-            launch,
-            scroll: 0,
-        });
-        Ok(())
+        Ok(lines)
     }
 
     pub fn handle_key(&mut self, key: KeyEvent) -> StudioEffect {
         if key.kind == KeyEventKind::Release {
             return StudioEffect::Stay;
         }
-        if let Some(dialog) = self.binding_dialog.as_mut() {
-            match key.code {
-                KeyCode::Down => dialog.scroll = dialog.scroll.saturating_add(1),
-                KeyCode::Up => dialog.scroll = dialog.scroll.saturating_sub(1),
-                KeyCode::Esc => self.binding_dialog = None,
-                KeyCode::Enter => {
-                    let dialog = self.binding_dialog.take().unwrap();
-                    self.reviewed_binding = Some(dialog.digest);
-                    return dialog.launch;
-                }
-                _ => {}
-            }
-            return StudioEffect::Stay;
+        if let Some(effect) = self.review_key(key) {
+            return effect;
         }
         self.notice.clear();
 
@@ -922,19 +885,6 @@ impl PatternsStudio {
         ));
     }
 
-    pub(crate) fn select_run(&mut self, name: &str, goal: Option<&str>) -> Result<(), String> {
-        self.selected_pattern = self
-            .patterns
-            .iter()
-            .position(|p| p.name == name)
-            .ok_or_else(|| format!("Reopen pattern {name} in Patterns Studio"))?;
-        self.open_run_form();
-        if let (Some(form), Some(goal)) = (&mut self.form, goal) {
-            form.fields[1].value = goal.to_owned();
-        }
-        Ok(())
-    }
-
     fn open_run_form(&mut self) {
         let Some(p) = self.current_pattern() else {
             return;
@@ -1310,23 +1260,19 @@ impl PatternsStudio {
         if goal.is_empty() && task_uid.is_none() {
             return Err("Provide a goal or pick a backlog task".into());
         }
-        if p.flow.is_event_driven() || p.flow.version == poimen_domain::flow::VERSION_V3 {
-            Ok(StudioEffect::RunEventPattern {
-                pattern_name: p.name.clone(),
-                flow: Box::new(p.flow.clone()),
-                goal,
-                task_uid,
-            })
-        } else {
-            Ok(StudioEffect::RunClassicPattern {
-                name: p.name.clone(),
-                goal,
-            })
-        }
+        Ok(StudioEffect::RunEventPattern {
+            pattern_name: p.name.clone(),
+            flow: Box::new(p.flow.clone()),
+            goal,
+            task_uid,
+        })
     }
 
     /// Render the complete Patterns Studio into `area` (works cleanly at 80×24 and 140×40, Unicode & ASCII).
     pub fn render(&mut self, frame: &mut Frame<'_>, area: Rect, ascii: bool) {
+        if self.render_review(frame, area) {
+            return;
+        }
         let border_set = box_border(ascii);
         let accent = if ascii {
             Style::default().add_modifier(Modifier::BOLD)
@@ -1381,23 +1327,6 @@ impl PatternsStudio {
 
         if let Some(form) = &self.form {
             self.render_form(frame, area, form, ascii, sel_style);
-        }
-        if let Some(dialog) = &self.binding_dialog {
-            frame.render_widget(Clear, area);
-            frame.render_widget(
-                Paragraph::new(dialog.text.as_str())
-                    .wrap(Wrap { trim: false })
-                    .scroll((dialog.scroll, 0))
-                    .block(
-                        Block::default()
-                            .borders(Borders::ALL)
-                            .border_set(box_border(ascii))
-                            .title(
-                                " Review bindings | Up/Down scroll | Enter launch | Esc cancel ",
-                            ),
-                    ),
-                area,
-            );
         }
     }
 

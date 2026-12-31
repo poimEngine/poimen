@@ -26,6 +26,20 @@ Use `stats` to inspect logical occupied bytes and reclaimable bytes. Use `collec
 
 Set `[flow].retention_days` and `[flow].artifact_quota_bytes` in configuration. A per-library `limits DAYS BYTES` override can only narrow the configured ceilings. A lower quota blocks new allocations while retained revisions, active results and shared references stay readable.
 
+## Review and run a saved flow
+
+In the TUI, use `:pattern run NAME`, pick a backlog task or type a goal, then press Ctrl-S. The review shows the active workspace directory, the saved revision, and the provider, model, permission ceiling and skills for each node. Escape cancels the launch. Enter starts the reviewed graph. Keyboard and mouse launches from the pattern list open the same form. The current project's patterns take precedence over user patterns and bundled templates.
+
+The CLI exposes the same review for a named flow. Here `--revision` identifies the task input and `--source-revision` identifies an immutable library revision.
+
+```sh
+poimen pattern start @review --workspace w1 --revision input42 --task 7 --preview --
+poimen pattern start @review --workspace w1 --revision input42 --task 7 \
+  --source-revision "$FLOW_REVISION" --request-id "$REQUEST_ID" --review "$REVIEW" --
+```
+
+Use the `revision`, `request_id` and `review` values from the preview in the second command. If a binding changes after review, request a fresh preview. To review a custom goal, omit `--task` and supply the same goal after `--` in both commands. The shorter `poimen pattern run NAME --preview --workspace w1 -- GOAL` also accepts `--cwd DIR` to select a project.
+
 ## Paired libraries
 
 First delivery requires a reachable replica with the revision. Each daemon keeps its own SQLite database. Once a pull completes, ordinary library search and open work offline.
