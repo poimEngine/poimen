@@ -124,6 +124,9 @@ fn stage(
             ))?;
             if let (Some(seq), Some(rev)) = (key.as_array_mut(), compiled.source_revision()) {
                 seq.push(serde_json::to_value(rev)?);
+                if let Some(task) = compiled.backlog_task() {
+                    seq.push(serde_json::to_value(task)?);
+                }
             }
             key
         }

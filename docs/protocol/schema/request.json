@@ -287,6 +287,47 @@
           "additionalProperties": false,
           "properties": {
             "action": {
+              "const": "review",
+              "type": "string"
+            },
+            "cwd": {
+              "type": "string"
+            },
+            "goal": {
+              "type": "string"
+            },
+            "id": {
+              "format": "uuid",
+              "type": "string"
+            },
+            "input_revision": {
+              "type": "string"
+            },
+            "revision": {
+              "format": "uuid",
+              "type": "string"
+            },
+            "task_uid": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
+          "required": [
+            "action",
+            "id",
+            "revision",
+            "cwd",
+            "input_revision",
+            "goal"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "action": {
               "const": "start",
               "type": "string"
             },

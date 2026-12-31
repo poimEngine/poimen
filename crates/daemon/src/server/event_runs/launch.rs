@@ -94,7 +94,9 @@ pub(in crate::server) fn start(
     {
         return Err(invalid(format!("{}: {}", d.path, d.message)));
     }
-    config.flow.bound_attempts(&mut flow, config.flow.demand_driven);
+    config
+        .flow
+        .bound_attempts(&mut flow, config.flow.demand_driven);
     let routes = if relational {
         if !config.flow.demand_driven {
             return Err(invalid(
@@ -208,7 +210,7 @@ pub(in crate::server) fn start(
             return inspect(shared, prior);
         }
         super::super::control::check(origin.deadline).map_err(invalid)?;
-        if schedule.is_none() {
+        if schedule.is_none() && conn.is_none() {
             return Err(invalid(
                 "library event launches require demand-driven scheduling",
             ));

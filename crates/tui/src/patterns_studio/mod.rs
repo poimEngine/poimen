@@ -12,6 +12,7 @@
 
 pub mod diagram;
 pub mod forms;
+mod run;
 
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind};
 use diagram::{RenderedDiagram, render_diagram, render_tree};
@@ -110,16 +111,13 @@ pub enum StudioEffect {
         goal: String,
         task_uid: Option<String>,
     },
-    /// Launch a classic v1 ordered/DAG pattern.
-    RunClassicPattern {
-        name: String,
-        goal: String,
-    },
+    ConfirmLaunch,
     /// User picked `+ nuevo rol…` inside a role selector (hook for #557).
     RequestNewRole,
 }
 
 pub struct PatternsStudio {
+    launch_review: Option<run::LaunchReview>,
     pub config_root: PathBuf,
     pub cwd: PathBuf,
     pub config: Config,
@@ -143,6 +141,7 @@ pub struct PatternsStudio {
 impl PatternsStudio {
     pub fn open(config_root: &Path, cwd: &Path, config: &Config) -> Result<Self, String> {
         let mut studio = Self {
+            launch_review: None,
             config_root: config_root.to_path_buf(),
             cwd: cwd.to_path_buf(),
             config: config.clone(),
@@ -281,6 +280,9 @@ impl PatternsStudio {
     pub fn handle_key(&mut self, key: KeyEvent) -> StudioEffect {
         if key.kind == KeyEventKind::Release {
             return StudioEffect::Stay;
+        }
+        if let Some(effect) = self.review_key(key) {
+            return effect;
         }
         self.notice.clear();
 
@@ -1130,23 +1132,19 @@ impl PatternsStudio {
         if goal.is_empty() && task_uid.is_none() {
             return Err("Provide a goal or pick a backlog task".into());
         }
-        if p.flow.is_event_driven() || p.flow.version == poimen_domain::flow::VERSION_V3 {
-            Ok(StudioEffect::RunEventPattern {
-                pattern_name: p.name.clone(),
-                flow: Box::new(p.flow.clone()),
-                goal,
-                task_uid,
-            })
-        } else {
-            Ok(StudioEffect::RunClassicPattern {
-                name: p.name.clone(),
-                goal,
-            })
-        }
+        Ok(StudioEffect::RunEventPattern {
+            pattern_name: p.name.clone(),
+            flow: Box::new(p.flow.clone()),
+            goal,
+            task_uid,
+        })
     }
 
     /// Render the complete Patterns Studio into `area` (works cleanly at 80×24 and 140×40, Unicode & ASCII).
     pub fn render(&mut self, frame: &mut Frame<'_>, area: Rect, ascii: bool) {
+        if self.render_review(frame, area) {
+            return;
+        }
         let border_set = box_border(ascii);
         let accent = if ascii {
             Style::default().add_modifier(Modifier::BOLD)

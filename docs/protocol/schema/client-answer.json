@@ -322,6 +322,29 @@
         },
         {
           "properties": {
+            "details": {
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
+            "fingerprint": {
+              "type": "string"
+            },
+            "result": {
+              "const": "review",
+              "type": "string"
+            }
+          },
+          "required": [
+            "result",
+            "fingerprint",
+            "details"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
             "generation": {
               "format": "uint64",
               "minimum": 0,

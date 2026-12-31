@@ -115,6 +115,15 @@ pub enum Command {
         after: u64,
         limit: u8,
     },
+    Review {
+        id: Uuid,
+        revision: Uuid,
+        cwd: String,
+        input_revision: String,
+        goal: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        task_uid: Option<String>,
+    },
     Start {
         id: Uuid,
         revision: Uuid,
@@ -173,6 +182,10 @@ pub enum Answer {
         entries: Vec<Entry>,
         cursor: u64,
         more: bool,
+    },
+    Review {
+        fingerprint: String,
+        details: Vec<String>,
     },
     Started {
         uid: Uuid,

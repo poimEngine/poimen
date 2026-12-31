@@ -759,11 +759,7 @@ impl OpsStudio {
                 pattern_idx,
                 error,
             } => {
-                let event_pats: Vec<&ResolvedPattern> = self
-                    .patterns
-                    .iter()
-                    .filter(|p| p.flow.is_event_driven())
-                    .collect();
+                let event_pats: Vec<&ResolvedPattern> = self.patterns.iter().collect();
                 match key.code {
                     KeyCode::Esc => return OpsEffect::Stay,
                     KeyCode::Left | KeyCode::Char('h') | KeyCode::Up | KeyCode::Char('k') => {
@@ -787,7 +783,7 @@ impl OpsStudio {
                                 goal: task_title.clone(),
                             };
                         } else {
-                            *error = Some("No event patterns available".into());
+                            *error = Some("No patterns available".into());
                             self.dialog = Some(dialog);
                         }
                     }
@@ -1500,16 +1496,12 @@ impl OpsStudio {
                 error,
                 ..
             } => {
-                let event_pats: Vec<&ResolvedPattern> = self
-                    .patterns
-                    .iter()
-                    .filter(|p| p.flow.is_event_driven())
-                    .collect();
+                let event_pats: Vec<&ResolvedPattern> = self.patterns.iter().collect();
                 lines.push(Line::from(format!("Task: {task_title}")));
                 if let Some(p) = event_pats.get(*pattern_idx) {
                     lines.push(Line::from(Span::styled(
                         format!(
-                            "Pattern (h/l): < {} > ({} agents) — Enter to launch",
+                            "Pattern (h/l): < {} > ({} agents) — Enter to review",
                             p.name,
                             p.flow.nodes.len()
                         ),

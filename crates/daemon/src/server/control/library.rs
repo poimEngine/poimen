@@ -1,3 +1,4 @@
+mod review;
 use super::{Outcome, Session, lock};
 use crate::store::library::{Change, valid_edit};
 use poimen_protocol::v2::{
@@ -41,6 +42,7 @@ fn location(scope: &Scope) -> Outcome<(String, PathBuf)> {
 impl Session<'_> {
     pub(super) fn library(
         &mut self,
+        conn: &std::os::unix::net::UnixStream,
         workspace: &str,
         scope: Scope,
         cmd: Command,
@@ -57,6 +59,7 @@ impl Session<'_> {
                 Command::Lookup { .. }
                     | Command::List { .. }
                     | Command::Open { .. }
+                    | Command::Review { .. }
                     | Command::Start { .. }
                     | Command::Changes { .. }
                     | Command::Storage
@@ -102,6 +105,30 @@ impl Session<'_> {
         let scope = name;
         let matches_scope = |p: &Pending| p.scope == scope && p.workspace == workspace;
         let result = match cmd {
+            Command::Review {
+                id,
+                revision,
+                cwd,
+                input_revision,
+                goal,
+                task_uid,
+            } => {
+                let flow = lock(&self.shared.store).library_flow(&scope, id, revision)?;
+                let review = self.review_flow(
+                    workspace,
+                    &scope,
+                    revision,
+                    &cwd,
+                    &input_revision,
+                    &goal,
+                    task_uid.as_deref(),
+                    &flow,
+                )?;
+                Answer::Review {
+                    fingerprint: review.fingerprint,
+                    details: review.details,
+                }
+            }
             Command::Start {
                 id,
                 revision,
@@ -113,10 +140,7 @@ impl Session<'_> {
                 binding_fingerprint,
             } => {
                 let flow = lock(&self.shared.store).library_flow(&scope, id, revision)?;
-                if binding_fingerprint.is_some() {
-                    return Err("binding_review_required");
-                }
-                if flow.version == poimen_domain::flow::VERSION_V3 {
+                if flow.is_event_driven() || flow.version == poimen_domain::flow::VERSION_V3 {
                     use crate::store::flow_origins::FlowOrigin;
                     use poimen_protocol::coordination::EventRunAction;
                     self.operator(workspace)?;
@@ -166,6 +190,21 @@ impl Session<'_> {
                     let (uid, version) = if let Some(saved) = prior {
                         saved
                     } else {
+                        if let Some(expected) = &binding_fingerprint {
+                            let review = self.review_flow(
+                                workspace,
+                                &scope,
+                                revision,
+                                &cwd,
+                                &input_revision,
+                                &goal,
+                                task_uid.as_deref(),
+                                &flow,
+                            )?;
+                            if &review.fingerprint != expected {
+                                return Err("binding_review_changed");
+                            }
+                        }
                         let action = EventRunAction::Start {
                             workspace: workspace.parse().map_err(|_| "invalid_request")?,
                             pattern_name: id.to_string(),
@@ -179,7 +218,7 @@ impl Session<'_> {
                         };
                         super::super::event_runs::launch::start(
                             self.shared,
-                            None,
+                            Some(conn),
                             action,
                             Some(&source),
                         )
@@ -198,14 +237,31 @@ impl Session<'_> {
                         },
                     });
                 }
+                let review = self.review_flow(
+                    workspace,
+                    &scope,
+                    revision,
+                    &cwd,
+                    &input_revision,
+                    &goal,
+                    task_uid.as_deref(),
+                    &flow,
+                )?;
+                if binding_fingerprint
+                    .as_ref()
+                    .is_some_and(|e| e != &review.fingerprint)
+                {
+                    return Err("binding_review_changed");
+                }
                 match self.start_pattern(
                     request_id,
                     workspace.into(),
                     cwd,
                     flow,
                     input_revision,
-                    goal,
+                    review.goal,
                     Some(revision),
+                    review.task,
                     deadline,
                 )? {
                     Reply::Committed {
