@@ -41,6 +41,7 @@ pub(crate) mod evidence;
 pub(crate) mod issue_threads;
 pub(crate) mod results;
 pub use effects::{Receipt, ResourceCommand};
+mod canvas;
 pub(crate) mod clients;
 pub(crate) mod event_runs;
 pub(crate) mod flow_origins;
@@ -249,6 +250,7 @@ impl Store {
         conn.execute_batch(issue_threads::SCHEMA).map_err(db_err)?;
         conn.execute_batch(schedules::SCHEMA).map_err(db_err)?;
         conn.execute_batch(threads::SCHEMA).map_err(db_err)?;
+        conn.execute_batch(canvas::SCHEMA).map_err(db_err)?;
         conn.execute_batch(context::SCHEMA).map_err(db_err)?;
         conn.execute_batch(attachments::SCHEMA).map_err(db_err)?;
         attachments::expire(conn)?;

@@ -35,6 +35,10 @@ CREATE TABLE IF NOT EXISTS backlog_tasks (
 ) STRICT;
 
 CREATE INDEX IF NOT EXISTS idx_backlog_ws_state ON backlog_tasks(workspace, state, id DESC);
+CREATE TABLE IF NOT EXISTS backlog_pattern_choice (
+    task_uid TEXT PRIMARY KEY REFERENCES backlog_tasks(uid) ON DELETE CASCADE,
+    name TEXT NOT NULL
+) STRICT;
 CREATE INDEX IF NOT EXISTS backlog_runs ON event_pattern_runs(task_uid, created_at_ms DESC);
 "#;
 
@@ -380,6 +384,15 @@ impl Store {
     fn render_task(&self, t: &TaskRow) -> io::Result<Value> {
         let runs = self.task_runs(&t.uid)?;
         let latest = runs.first();
+        let choice: Option<String> = self
+            .conn
+            .query_row(
+                "SELECT name FROM backlog_pattern_choice WHERE task_uid=?",
+                [&t.uid],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(db_err)?;
         let criteria_done = t.criteria.iter().filter(|c| c.checked).count();
         let subtasks_done = t.subtasks.iter().filter(|s| s.done).count();
         Ok(json!({
@@ -398,6 +411,7 @@ impl Store {
             "issue_url": t.issue_url,
             "untrusted_source": t.untrusted_source,
             "run_uid": latest.and_then(|r| r["run_uid"].as_str()),
+            "selected_pattern": choice,
             "pattern": latest.and_then(|r| r["pattern"].as_str()),
             "runs": runs,
             "threads": t.threads,
@@ -630,6 +644,7 @@ impl Store {
                 "subtasks_progress": rendered["subtasks_progress"],
                 "run_uid": rendered["run_uid"],
                 "pattern": rendered["pattern"],
+                "selected_pattern": rendered["selected_pattern"],
                 "threads": rendered["threads"],
                 "prs": rendered["prs"],
                 "updated_at_ms": rendered["updated_at_ms"],
@@ -780,6 +795,18 @@ impl Store {
                 include_archived,
             } => self.list_tasks(ws, state.as_deref(), include_archived),
             Show { id } => self.show_task(ws, &id),
+            SelectPattern { id, name } => {
+                poimen_config::validate_slug(&name).map_err(io::Error::other)?;
+                let task = self.load_task_row(ws, &id)?;
+                self.conn
+                    .execute(
+                        "INSERT INTO backlog_pattern_choice VALUES(?1,?2)
+                    ON CONFLICT(task_uid) DO UPDATE SET name=excluded.name",
+                        params![task.uid, name],
+                    )
+                    .map_err(db_err)?;
+                self.show_task(ws, &id)
+            }
             Create {
                 title,
                 spec,

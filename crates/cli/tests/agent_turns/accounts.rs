@@ -429,3 +429,171 @@ fn native_chat_split_routes_input_and_transfers_only_reviewed_context() {
     assert!(!narrow.screen.text().contains("approved summary"));
     narrow.pty.kill().unwrap();
 }
+
+#[test]
+fn canvas_proposal_contacts_only_the_reviewed_assistant_and_applies_to_draft() {
+    use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+    use poimen_tui::patterns_studio::{PatternsStudio, StudioEffect};
+    let d = Daemon::start("canvas-proposal");
+    let python = std::env::split_paths(&std::env::var_os("PATH").unwrap())
+        .map(|p| p.join("python3"))
+        .find(|p| p.is_file())
+        .expect("Python for the offline ACP fixture")
+        .canonicalize()
+        .unwrap();
+    d.configure(&format!(
+        "[vendors.codex-acp]\ncommand={python:?}\nargs=[{AGENT:?},'canvas_proposal']"
+    ));
+    accounts(&d, "a", None);
+    let config = d.root.join(".config");
+    let config_file = config.join("poimen/config.toml");
+    let raw = fs::read_to_string(&config_file).unwrap();
+    let cfg = poimen_config::resolve(Some((&raw, "config.toml")), None)
+        .unwrap()
+        .config;
+    let dir = d.root.join(".poimen/patterns");
+    fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(&dir)
+        .unwrap();
+    let src = include_str!("../../../../tests/fixtures/flows/review.toml");
+    let path = dir.join("review.toml");
+    fs::write(&path, src).unwrap();
+    let socket = d.root.join("run/daemon.sock");
+    let starts = d.root.join("canvas-adapter-starts");
+    for _ in 0..10 {
+        let mut browser =
+            PatternsStudio::connected(&config, &d.root, &cfg, &socket, "w1".into()).unwrap();
+        browser.reload_patterns(Some("review")).unwrap();
+        browser.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+    }
+    assert!(!starts.exists());
+    assert!(
+        poimen_sdk::PoimenClient::connect(&socket)
+            .unwrap()
+            .list_sessions()
+            .unwrap()
+            .is_empty()
+    );
+    let mut s = PatternsStudio::open(&config, &d.root, &cfg).unwrap();
+    s.attach_library(&socket, "w1".into()).unwrap();
+    s.reload_patterns(Some("review")).unwrap();
+    let key = |code| KeyEvent::new(code, KeyModifiers::NONE);
+    s.handle_key(key(KeyCode::Char('P')));
+    s.handle_key(key(KeyCode::Right)); // explicitly pick the single eligible assistant
+    s.handle_key(key(KeyCode::Tab));
+    for c in "Add a read-only Codex reviewer after implementation".chars() {
+        s.handle_key(key(KeyCode::Char(c)));
+    }
+    s.handle_key(key(KeyCode::Enter));
+    let log = d.root.join("canvas-proposal-received");
+    assert!(!log.exists());
+    assert!(!starts.exists());
+    let StudioEffect::AskAssistant(req) = s.handle_key(key(KeyCode::Char('S'))) else {
+        panic!("{} {:?}", s.notice, s.form)
+    };
+    assert_eq!(req.account, "id-c");
+    assert_eq!(req.vendor, "codex-acp");
+    s.start_proposal(req, socket.clone(), "w1".into());
+    until("assistant response", || s.poll_proposal());
+    assert!(s.notice.contains("Review the diff"), "{}", s.notice);
+    s.handle_key(key(KeyCode::Char('A')));
+    assert!(s.dirty, "{}", s.notice);
+    assert_eq!(
+        s.current_pattern().unwrap().flow.nodes.last().unwrap().id,
+        "second-review"
+    );
+    assert_eq!(fs::read_to_string(&path).unwrap(), src);
+    let received = fs::read_to_string(log).unwrap();
+    assert!(received.starts_with(d.root.join("profile-c").to_str().unwrap()));
+    assert_eq!(received.lines().count(), 1);
+    assert_eq!(fs::read_to_string(starts).unwrap().lines().count(), 1);
+    // A second workspace client indexes an external edit while the reviewed
+    // proposal remains based on the older revision.
+    s.handle_key(KeyEvent::new(KeyCode::Char('z'), KeyModifiers::CONTROL));
+    assert_eq!(s.draft.as_ref().unwrap().source(), src);
+    let base = received.split_whitespace().last().unwrap();
+    let patch = serde_json::json!({"base": base, "operations": [
+        {"op":"add_reader", "id":"another-review", "role":"reviewer", "vendor":"codex", "output":"text"},
+        {"op":"feed","from":"patch","to":"another-review","input":"changes"}
+    ]});
+    s.review_proposal(&patch.to_string()).unwrap();
+    fs::write(&path, format!("# concurrent edit\n{src}")).unwrap();
+    let mut second = PatternsStudio::open(&config, &d.root, &cfg).unwrap();
+    second.attach_library(&socket, "w1".into()).unwrap();
+    s.handle_key(key(KeyCode::Char('A')));
+    assert!(s.notice.contains("Stale library revision"), "{}", s.notice);
+    assert_eq!(s.draft.as_ref().unwrap().source(), src);
+    let mut client = poimen_sdk::PoimenClient::connect(&socket).unwrap();
+    let body = client
+        .call(poimen_protocol::RequestBody::EventRun {
+            action: poimen_protocol::coordination::EventRunAction::List {
+                workspace: Some("w1".parse().unwrap()),
+            },
+        })
+        .unwrap();
+    assert!(
+        matches!(body,poimen_protocol::ResponseBody::EventRun {data} if data["runs"]==serde_json::json!([]))
+    );
+}
+
+#[test]
+fn canvas_recovers_incomplete_source_after_the_tui_process_exits() {
+    let d = Daemon::start("canvas-reattach");
+    let library = d.root.join(".config/poimen/patterns");
+    fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(&library)
+        .unwrap();
+    let path = library.join("aaa-reattach.toml");
+    let source = include_str!("../../../../tests/fixtures/flows/review.toml");
+    fs::write(&path, source).unwrap();
+    assert!(
+        d.run(&[
+            "start",
+            "--",
+            "/bin/sh",
+            "-c",
+            "echo canvas-shell; exec cat"
+        ])
+        .status
+        .success()
+    );
+    let open = || {
+        let mut tui = Tui::open(&d, &["--ascii"]);
+        tui.see("canvas-shell");
+        tui.press("\x1c:patterns\r");
+        tui.see("Patterns Studio");
+        tui
+    };
+    let mut first = open();
+    first.see("aaa-reattach");
+    first.press("mi!");
+    first.see("Stale preview");
+    let checkpoints = d.root.join(".config/poimen/canvas-drafts");
+    until("private canvas checkpoint", || {
+        fs::read_dir(&checkpoints).is_ok_and(|rows| {
+            rows.flatten().any(|row| {
+                row.path().extension().is_some_and(|ext| ext == "json")
+                    && fs::read_to_string(row.path()).is_ok_and(|text| text.contains("!version"))
+            })
+        })
+    });
+    first.pty.kill().unwrap();
+    let mut reopened = open();
+    reopened.see("Stale preview");
+    reopened.press("m");
+    reopened.see("!version");
+    assert_eq!(fs::read_to_string(path).unwrap(), source);
+    assert_eq!(
+        poimen_sdk::PoimenClient::connect(&d.root.join("run/daemon.sock"))
+            .unwrap()
+            .list_sessions()
+            .unwrap()
+            .len(),
+        1
+    );
+    reopened.pty.kill().unwrap();
+}

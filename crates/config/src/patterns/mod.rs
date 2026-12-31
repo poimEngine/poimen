@@ -100,9 +100,14 @@ pub fn parse_toml(source: &str) -> Result<Flow, String> {
     Ok(flow)
 }
 
+/// Read an authoring document with the same file and size checks as the resolver.
+pub fn read_pattern_source(path: &Path) -> Result<String, String> {
+    read_limited(path, MAX_DOCUMENT_BYTES as u64, None)
+        .map_err(|e| format!("{}: {e}", path.display()))
+}
+
 pub fn load_unchecked(path: &Path) -> Result<Flow, String> {
-    let source = read_limited(path, MAX_DOCUMENT_BYTES as u64, None)
-        .map_err(|e| format!("{}: {e}", path.display()))?;
+    let source = read_pattern_source(path)?;
     match path.extension().and_then(|ext| ext.to_str()) {
         Some("json") => parse_json_unchecked(source.as_bytes()),
         Some("toml") => parse_toml_unchecked(&source),
@@ -313,8 +318,27 @@ pub fn save_pattern(
     flow: &Flow,
     overwrite: bool,
 ) -> Result<PathBuf, String> {
+    save_pattern_text(
+        config_root,
+        cwd,
+        scope,
+        name,
+        &preview_toml(flow)?,
+        overwrite,
+    )
+}
+
+/// Save validated authoring text verbatim, including comments and layout.
+pub fn save_pattern_text(
+    config_root: &Path,
+    cwd: &Path,
+    scope: PatternScope,
+    name: &str,
+    content: &str,
+    overwrite: bool,
+) -> Result<PathBuf, String> {
     validate_slug(name)?;
-    flow.validate()?;
+    parse_toml(content)?;
     let dir = scope.dir(config_root, cwd);
     check_root(&dir).map_err(|e| e.to_string())?;
     let path = dir.join(format!("{name}.toml"));
@@ -323,10 +347,6 @@ pub fn save_pattern(
             "pattern '{name}' already exists in {} scope (pass --force to overwrite)",
             scope.as_str()
         ));
-    }
-    let content = toml::to_string_pretty(flow).map_err(|e| e.to_string())?;
-    if content.len() > MAX_DOCUMENT_BYTES {
-        return Err("pattern exceeds 1 MiB".into());
     }
     write_private(&path, content.as_bytes(), overwrite).map_err(|e| e.to_string())?;
     Ok(path)
@@ -956,6 +976,15 @@ pub fn preview_toml(flow: &Flow) -> Result<String, String> {
 /// A directory selected by a local operator for standalone pattern sources.
 pub fn check_library_dir(dir: &Path) -> std::io::Result<bool> {
     check_root(dir)
+}
+
+/// A recovery record contains at most one raw document and its last graph, JSON escaped.
+pub fn read_private_canvas_draft(path: &Path) -> std::io::Result<String> {
+    read_limited(
+        path,
+        16 * MAX_DOCUMENT_BYTES as u64,
+        Some(crate::load::euid()),
+    )
 }
 
 pub fn read_library_source(path: &Path) -> std::io::Result<String> {

@@ -55,7 +55,10 @@ fn execute(shared: &Shared, conn: &UnixStream, action: Action) -> Outcome<Value>
             return Ok(json!({"ok":true,"runs":rows}));
         }
         Start { .. } => return launch::start(shared, Some(conn), action, None),
-        Status { run_uid, .. }
+        Graph { run_uid, .. }
+        | Evidence { run_uid, .. }
+        | Observe { run_uid, .. }
+        | Status { run_uid, .. }
         | Pause { run_uid, .. }
         | Resume { run_uid, .. }
         | Stop { run_uid, .. } => Uuid::parse_str(run_uid).map_err(invalid)?,
@@ -68,6 +71,30 @@ fn execute(shared: &Shared, conn: &UnixStream, action: Action) -> Outcome<Value>
             .filter(|r| Some(&r.workspace) == ws.as_ref())
             .ok_or_else(denied)?;
         let next = match action {
+            Graph { offset, .. } => {
+                let start = offset as usize;
+                let text = run
+                    .flow_json
+                    .get(start..)
+                    .ok_or_else(|| invalid("Invalid graph offset"))?;
+                let mut end = text.len().min(4096);
+                while !text.is_char_boundary(end) {
+                    end -= 1;
+                }
+                return Ok(json!({"text":&text[..end],"more":end<text.len()}));
+            }
+            Evidence { ref agent_name, .. } => {
+                return db.canvas_evidence(id, agent_name).map_err(internal);
+            }
+            Observe { after, .. } => {
+                let (cursor, agents) = db
+                    .canvas_members(id, i64::try_from(after).map_err(invalid)?)
+                    .map_err(internal)?;
+                return Ok(
+                    json!({"run_uid":id,"pattern":run.pattern_name,"state":run.state,
+                    "reason":run.reason,"cursor":cursor,"more":agents.len()==12,"agents":agents}),
+                );
+            }
             Status { .. } => return status(&db, &run),
             Pause { .. }
                 if matches!(run.state, State::Running | State::Stalled | State::Degraded) =>

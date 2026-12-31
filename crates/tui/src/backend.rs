@@ -1732,6 +1732,15 @@ pub fn run_tui(runtime_dir: &Path, poimen_exe: &Path, ascii_only: bool) -> Resul
 
         // Periodic lightweight telemetry + agent activity refresh (every 1.5s).
         if last_meta_refresh.elapsed() >= Duration::from_millis(1500) {
+            if let Some(ops) = ops_studio
+                .as_mut()
+                .filter(|ops| ops.tab == crate::ops_studio::OpsTab::Runs)
+            {
+                if let Err(e) = refresh_live_page(ops, &mut daemon) {
+                    ops.notice = e;
+                }
+                needs_draw = true;
+            }
             let now = Instant::now();
             if let Some(fid) = state.panes.focused()
                 && let Some(h) = holders.get_mut(&fid)
@@ -1988,6 +1997,7 @@ pub fn run_tui(runtime_dir: &Path, poimen_exe: &Path, ascii_only: bool) -> Resul
                 || router.editing_label()
                 || state.overlay == OverlayMode::Machines
                 || accounts_studio.is_some()
+                || patterns_studio.is_some()
                 || chat_docks
                     .get(&state.active_workspace)
                     .is_some_and(|dock| dock.focused()),
@@ -2033,6 +2043,10 @@ pub fn run_tui(runtime_dir: &Path, poimen_exe: &Path, ascii_only: bool) -> Resul
         state.command_input = router.command_line();
         state.filter_input = router.filter_input.clone();
 
+        if let Some(studio) = patterns_studio.as_mut() {
+            needs_draw |= studio.poll_proposal();
+            needs_draw |= studio.checkpoint_if_idle();
+        }
         if needs_draw {
             if state.tree_selected > 0 && matches!(router.focus, FocusMode::Nav | FocusMode::Filter)
             {
@@ -2369,6 +2383,13 @@ pub fn run_tui(runtime_dir: &Path, poimen_exe: &Path, ascii_only: bool) -> Resul
 
             let pending_action: Option<Action> = match event {
                 _ if dock_accounts => Some(Action::OpenAccountsOverlay),
+                Event::Paste(ref text) if patterns_studio.is_some() => {
+                    if let Some(studio) = patterns_studio.as_mut() {
+                        studio.paste_source(text);
+                    }
+                    needs_draw = true;
+                    None
+                }
                 ref input if actions.is_some() && !matches!(input, Event::Resize(..)) => {
                     let result = actions
                         .as_mut()
@@ -2521,6 +2542,118 @@ pub fn run_tui(runtime_dir: &Path, poimen_exe: &Path, ascii_only: bool) -> Resul
                                     Err(e) => ops.notice = e,
                                 }
                             }
+                            crate::ops_studio::OpsEffect::InspectThread(thread) => {
+                                chat_docks
+                                    .entry(Some(ops.workspace))
+                                    .or_insert_with(|| {
+                                        crate::chat::ChatDock::new(
+                                            poimen_daemon::socket_path(&runtime_dir),
+                                            state.host_label.clone(),
+                                        )
+                                    })
+                                    .inspect(
+                                        ops.workspace.to_string(),
+                                        ops.cwd.clone(),
+                                        &ops.config,
+                                        thread,
+                                    );
+                                ops_studio = None;
+                                state.overlay = OverlayMode::None;
+                                router.focus = FocusMode::Pty;
+                            }
+                            crate::ops_studio::OpsEffect::InspectSession(sid) => {
+                                if state
+                                    .session_by_id(sid)
+                                    .is_some_and(|s| s.workspace == Some(ops.workspace))
+                                {
+                                    focus_session_anywhere(
+                                        &mut state,
+                                        &mut tab_layouts,
+                                        sid,
+                                        &mut tracker,
+                                    );
+                                    ops_studio = None;
+                                    state.overlay = OverlayMode::None;
+                                    router.focus = FocusMode::Pty;
+                                } else {
+                                    ops.notice = "The owning session is no longer attached".into();
+                                }
+                            }
+                            crate::ops_studio::OpsEffect::ReadEvidence {
+                                run_uid,
+                                agent_name,
+                            } => {
+                                let req = RequestBody::EventRun {
+                                    action:
+                                        poimen_protocol::coordination::EventRunAction::Evidence {
+                                            workspace: ops.workspace,
+                                            run_uid,
+                                            agent_name: agent_name.clone(),
+                                        },
+                                };
+                                match daemon.call(req) {
+                                    Ok(ResponseBody::EventRun { data }) => {
+                                        let mut text =
+                                            format!("Evidence for {agent_name} (Esc to return)\n");
+                                        if let Some(rows) = data["evidence"].as_array() {
+                                            for row in rows {
+                                                text.push_str(&format!("\nAttempt {}\nRevision {}\npoimen:message:{}:sha256:{}\n{}\n",
+                                                    row["attempt"],row["revision"],row["message"].as_str().unwrap_or(""),row["sha256"].as_str().unwrap_or(""),row["preview"].as_str().unwrap_or("")));
+                                            }
+                                            if rows.is_empty() {
+                                                text.push_str("No accepted evidence");
+                                            }
+                                        }
+                                        ops.evidence = Some(text);
+                                        ops.scroll_y = 0;
+                                    }
+                                    Ok(ResponseBody::Error { message, .. }) | Err(message) => {
+                                        ops.notice = message
+                                    }
+                                    _ => ops.notice = "Unexpected evidence response".into(),
+                                }
+                            }
+                            crate::ops_studio::OpsEffect::EditAfterRun { run, name, graph } => {
+                                match crate::patterns_studio::PatternsStudio::connected(
+                                    &ops.config_root,
+                                    &ops.cwd,
+                                    &ops.config,
+                                    &poimen_daemon::socket_path(&runtime_dir),
+                                    ops.workspace.to_string(),
+                                )
+                                .and_then(|mut s| {
+                                    s.edit_after_run(&run, &name, &graph)?;
+                                    Ok(s)
+                                }) {
+                                    Ok(studio) => {
+                                        patterns_studio = Some(studio);
+                                        ops_studio = None;
+                                        state.overlay = OverlayMode::Patterns;
+                                    }
+                                    Err(e) => ops.notice = e,
+                                }
+                            }
+                            crate::ops_studio::OpsEffect::OpenPatterns { name, task } => {
+                                let result = crate::patterns_studio::PatternsStudio::connected(
+                                    &ops.config_root,
+                                    &ops.cwd,
+                                    &ops.config,
+                                    &poimen_daemon::socket_path(&runtime_dir),
+                                    ops.workspace.to_string(),
+                                )
+                                .and_then(|mut studio| {
+                                    studio.for_task(task, name.as_deref())?;
+                                    Ok(studio)
+                                });
+                                match result {
+                                    Ok(studio) => {
+                                        patterns_studio = Some(studio);
+                                        ops_studio = None;
+                                        state.overlay = OverlayMode::Patterns;
+                                    }
+                                    Err(e) => ops.notice = e,
+                                }
+                            }
                             crate::ops_studio::OpsEffect::RunPatternForTask {
                                 pattern_name,
                                 flow,
@@ -2639,6 +2772,17 @@ pub fn run_tui(runtime_dir: &Path, poimen_exe: &Path, ascii_only: bool) -> Resul
                     } else if let Some(studio) = patterns_studio.as_mut() {
                         needs_draw = true;
                         match studio.handle_key(key) {
+                            crate::patterns_studio::StudioEffect::AskAssistant(req) => {
+                                if let Some(ws) = state.active_workspace {
+                                    studio.start_proposal(
+                                        req,
+                                        poimen_daemon::socket_path(&runtime_dir),
+                                        ws.to_string(),
+                                    );
+                                } else {
+                                    studio.notice = "Select a workspace first".into();
+                                }
+                            }
                             crate::patterns_studio::StudioEffect::Stay => {}
                             crate::patterns_studio::StudioEffect::Close => {
                                 patterns_studio = None;
@@ -4640,8 +4784,9 @@ pub fn run_tui(runtime_dir: &Path, poimen_exe: &Path, ascii_only: bool) -> Resul
                             state.overlay = OverlayMode::None;
                         } else if let Some(ws) = state.active_workspace {
                             let root = cfg_root.clone().unwrap_or_else(|| PathBuf::from("."));
-                            let cwd =
-                                std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+                            let cwd = active_workspace_cwd(&state)
+                                .or_else(|| std::env::current_dir().ok())
+                                .unwrap_or_else(|| PathBuf::from("."));
                             let mut studio = crate::ops_studio::OpsStudio::open(
                                 tab,
                                 ws,
@@ -4662,12 +4807,20 @@ pub fn run_tui(runtime_dir: &Path, poimen_exe: &Path, ascii_only: bool) -> Resul
                             state.overlay = OverlayMode::None;
                         } else {
                             let root = cfg_root.clone().unwrap_or_else(|| PathBuf::from("."));
-                            let cwd =
-                                std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
-                            match crate::patterns_studio::PatternsStudio::open(
+                            let cwd = active_workspace_cwd(&state)
+                                .or_else(|| std::env::current_dir().ok())
+                                .unwrap_or_else(|| PathBuf::from("."));
+                            let Some(ws) = state.active_workspace else {
+                                state.status_message =
+                                    Some("Select a workspace to open its pattern library".into());
+                                continue;
+                            };
+                            match crate::patterns_studio::PatternsStudio::connected(
                                 &root,
                                 &cwd,
                                 &active_cfg,
+                                &poimen_daemon::socket_path(&runtime_dir),
+                                ws.to_string(),
                             ) {
                                 Ok(mut studio) => {
                                     if let Some(ws) = state.active_workspace
@@ -4932,6 +5085,9 @@ pub fn run_tui(runtime_dir: &Path, poimen_exe: &Path, ascii_only: bool) -> Resul
         }
     }
 
+    if let Some(studio) = &mut patterns_studio {
+        studio.checkpoint()?;
+    }
     drop(guard);
     Ok(())
 }
@@ -5792,6 +5948,67 @@ fn toggle_skill_global_in_tui(
     }
 }
 
+fn refresh_live_page(
+    ops: &mut crate::ops_studio::OpsStudio,
+    daemon: &mut DaemonConn,
+) -> Result<(), String> {
+    use poimen_protocol::coordination::EventRunAction;
+    let Some(uid) = ops
+        .current_run()
+        .and_then(|r| r["run_uid"].as_str())
+        .map(str::to_owned)
+    else {
+        ops.selected_run_detail = serde_json::Value::Null;
+        ops.pinned_graph = None;
+        return Ok(());
+    };
+    let mut read = |action| match daemon.call(RequestBody::EventRun { action })? {
+        ResponseBody::EventRun { data } => Ok(data),
+        ResponseBody::Error { message, .. } => Err(message),
+        _ => Err("Unexpected live run response".into()),
+    };
+    if ops.pinned_graph.as_ref().is_none_or(|(id, _)| id != &uid) {
+        ops.selected_run_detail = serde_json::Value::Null;
+        ops.selected_member = 0;
+        let mut source = String::new();
+        loop {
+            let page = read(EventRunAction::Graph {
+                workspace: ops.workspace,
+                run_uid: uid.clone(),
+                offset: source.len() as u32,
+            })?;
+            let text = page["text"]
+                .as_str()
+                .filter(|t| !t.is_empty())
+                .ok_or("Missing pinned graph")?;
+            if source.len() + text.len() > poimen_domain::flow::MAX_DOCUMENT_BYTES {
+                return Err("Pinned graph exceeds limit".into());
+            }
+            source.push_str(text);
+            if page["more"] != true {
+                break;
+            }
+        }
+        ops.pinned_graph = Some((
+            uid.clone(),
+            poimen_domain::flow::Flow::from_json(source.as_bytes())?,
+        ));
+    }
+    let start = std::time::Instant::now();
+    for _ in 0..8 {
+        let after = ops.live_cursor(&uid);
+        let page = read(EventRunAction::Observe {
+            workspace: ops.workspace,
+            run_uid: uid.clone(),
+            after,
+        })?;
+        if !ops.apply_live_page(after, page)? || start.elapsed() >= Duration::from_millis(30) {
+            break;
+        }
+    }
+    Ok(())
+}
+
 fn refresh_ops_studio(ops: &mut crate::ops_studio::OpsStudio, daemon: &mut DaemonConn) {
     let ws = ops.workspace;
     match ops.tab {
@@ -5830,23 +6047,18 @@ fn refresh_ops_studio(ops: &mut crate::ops_studio::OpsStudio, daemon: &mut Daemo
                 },
             }) {
                 let rows = data["runs"].as_array().cloned().unwrap_or_default();
-                let idx = ops.selected_run.min(rows.len().saturating_sub(1));
-                let detail = rows
-                    .get(idx)
+                let was = ops
+                    .current_run()
                     .and_then(|r| r["run_uid"].as_str())
-                    .and_then(|uid| {
-                        match daemon.call(RequestBody::EventRun {
-                            action: poimen_protocol::coordination::EventRunAction::Status {
-                                workspace: ws,
-                                run_uid: uid.to_owned(),
-                            },
-                        }) {
-                            Ok(ResponseBody::EventRun { data }) => Some(data),
-                            _ => None,
-                        }
-                    })
-                    .unwrap_or(serde_json::Value::Null);
-                ops.set_runs(rows, detail);
+                    .map(str::to_owned);
+                ops.runs = rows;
+                ops.selected_run = was
+                    .as_deref()
+                    .and_then(|id| ops.runs.iter().position(|r| r["run_uid"] == id))
+                    .unwrap_or_else(|| ops.selected_run.min(ops.runs.len().saturating_sub(1)));
+                if let Err(e) = refresh_live_page(ops, daemon) {
+                    ops.notice = e;
+                }
             }
         }
         crate::ops_studio::OpsTab::Events => {
