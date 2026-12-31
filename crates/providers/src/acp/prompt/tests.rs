@@ -153,3 +153,59 @@ fn note_block_follows_user_text_and_respects_budget() {
     );
     assert!(tight.ready());
 }
+
+#[test]
+fn a_native_chat_requires_the_registered_billing_before_and_during_the_turn() {
+    use crate::acp::{Fault, NativeBilling};
+    let subscription = |kind: &str| {
+        json!({"method":"_auth/status_update",
+        "params":{"authStatus":{"kind":kind,"label":"private account"}}})
+    };
+    let claude = |kind: &str| {
+        json!({"method":"auth/status_update",
+        "params":{"state":"authenticated","accounts":[{"active":true,"label": if kind == "external" { "AWS Bedrock" } else { "private account" },
+        "_meta":{"claudeCode":{"kind":kind}}}]}})
+    };
+
+    for (billing, valid, invalid) in [
+        (
+            NativeBilling::CodexSubscription,
+            subscription("account"),
+            subscription("api_key"),
+        ),
+        (
+            NativeBilling::CodexApi,
+            subscription("api_key"),
+            subscription("account"),
+        ),
+        (NativeBilling::ClaudeApi, claude("api_key"), claude("oauth")),
+        (
+            NativeBilling::ClaudeCloud,
+            claude("external"),
+            claude("api_key"),
+        ),
+    ] {
+        let mut acp = session(json!({}));
+        acp.require_billing(billing);
+        for state in [None, Some(&invalid)] {
+            if let Some(state) = state {
+                acp.receive(state.to_string().as_bytes()).unwrap();
+            }
+            assert_eq!(
+                acp.prompt_with_attachments("private input", &[], 1024),
+                Err(PromptError::BillingMismatch)
+            );
+        }
+        acp.receive(valid.to_string().as_bytes()).unwrap();
+        assert!(acp.prompt("permitted turn").is_some());
+        assert_eq!(
+            acp.receive(invalid.to_string().as_bytes()),
+            Err(Fault::SignIn)
+        );
+        assert!(
+            !serde_json::to_string(&acp)
+                .unwrap()
+                .contains("private account")
+        );
+    }
+}

@@ -209,9 +209,32 @@ impl Asked {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum NativeBilling {
+    CodexSubscription,
+    CodexApi,
+    ClaudeApi,
+    ClaudeCloud,
+}
+
+impl NativeBilling {
+    fn label(self) -> &'static str {
+        match self {
+            Self::CodexSubscription => "Codex subscription",
+            Self::CodexApi => "OpenAI API",
+            Self::ClaudeApi => "Claude API",
+            Self::ClaudeCloud => "Claude cloud",
+        }
+    }
+}
+
 /// One connection with one session. Another process can go on with a copy.
 #[derive(Clone, Serialize, Deserialize)]
 pub struct Acp {
+    #[serde(default)]
+    billing: Option<NativeBilling>,
+    #[serde(default)]
+    billing_confirmed: bool,
     cwd: String,
     mode: String,
     /// The mode for the next turn, chosen while the agent was changing to `mode`.
@@ -461,6 +484,8 @@ impl Acp {
     /// confirms that it can. Otherwise it starts a new session.
     pub fn start_from(cwd: &str, mode: &str, origin: Origin) -> (Self, String) {
         let mut acp = Self {
+            billing: None,
+            billing_confirmed: false,
             cwd: cwd.into(),
             mode: mode.into(),
             next_mode: None,
@@ -493,6 +518,11 @@ impl Acp {
             }),
         );
         (acp, first)
+    }
+
+    pub fn require_billing(&mut self, billing: NativeBilling) {
+        self.billing = Some(billing);
+        self.billing_confirmed = false;
     }
 
     /// The modes to which the agent can change when the user accepts that.
@@ -686,13 +716,48 @@ impl Acp {
                     self.limit_resets_ms = Some(at);
                 }
             }
+            (Some("_auth/status_update"), None)
+                if matches!(
+                    self.billing,
+                    Some(NativeBilling::CodexSubscription | NativeBilling::CodexApi)
+                ) =>
+            {
+                let kind = message["params"]["authStatus"]["kind"].as_str();
+                self.billing_confirmed = matches!(
+                    (self.billing, kind),
+                    (Some(NativeBilling::CodexSubscription), Some("account"))
+                        | (Some(NativeBilling::CodexApi), Some("api_key"))
+                );
+                if self.in_turn() && !self.billing_confirmed {
+                    return Err(Fault::SignIn);
+                }
+            }
             (Some("auth/status_update"), None) => {
                 let accounts = message["params"]["accounts"].as_array();
                 let active = accounts.into_iter().flatten().find(|a| a["active"] == true);
-                self.account = active
-                    .and_then(|a| a["label"].as_str())
-                    .filter(|l| !l.is_empty() && l.len() <= MAX_ITEM_NAME)
-                    .map(str::to_owned);
+                if let Some(billing) = self.billing {
+                    let status = &message["params"];
+                    match billing {
+                        NativeBilling::ClaudeApi | NativeBilling::ClaudeCloud => {
+                            self.billing_confirmed =
+                                crate::native_catalog::claude_api_authenticated(
+                                    status,
+                                    billing == NativeBilling::ClaudeCloud,
+                                );
+                        }
+                        _ if status["state"] != "authenticated" => self.billing_confirmed = false,
+                        _ => {}
+                    }
+                    if self.in_turn() && !self.billing_confirmed {
+                        return Err(Fault::SignIn);
+                    }
+                    self.account = self.billing_confirmed.then(|| billing.label().to_owned());
+                } else {
+                    self.account = active
+                        .and_then(|a| a["label"].as_str())
+                        .filter(|l| !l.is_empty() && l.len() <= MAX_ITEM_NAME)
+                        .map(str::to_owned);
+                }
             }
             // Nobody waits for an answer to any other notification.
             (Some(_), None) => {}

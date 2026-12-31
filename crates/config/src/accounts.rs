@@ -15,6 +15,7 @@ const MAX_BYTES: u64 = 65536;
 pub enum Access {
     Subscription,
     ApiKey,
+    Cloud,
     Unknown,
 }
 
@@ -23,6 +24,7 @@ impl Access {
         match s {
             "subscription" => Some(Self::Subscription),
             "api_key" => Some(Self::ApiKey),
+            "cloud" => Some(Self::Cloud),
             "unknown" => Some(Self::Unknown),
             _ => None,
         }
@@ -217,6 +219,15 @@ pub fn find<'a>(accounts: &'a mut [Account], selector: &str) -> Option<&'a mut A
         .position(|a| a.active() && a.alias == selector)
         .or_else(|| accounts.iter().position(|a| a.id == selector))?;
     accounts.get_mut(pos)
+}
+
+/// The name stored in a user account can differ from the chat transport.
+pub fn chat_provider(vendor: &str) -> &str {
+    match vendor {
+        "codex-acp" => "codex",
+        "claude-api-acp" => "claude",
+        other => other,
+    }
 }
 
 /// The account a new run of `provider` uses. `wanted` is an alias or an id

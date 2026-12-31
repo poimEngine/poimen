@@ -126,6 +126,7 @@ struct AcpRole {
 }
 
 struct Agent {
+    billing: Option<poimen_providers::acp::NativeBilling>,
     program: String,
     args: Vec<String>,
     mode: String,
@@ -251,6 +252,14 @@ fn agent(shared: &Shared, thread: &ThreadRecord, vendor: &str) -> Result<Agent, 
     installed(thread, vendor)?;
     let allowed = vendor.acp_modes.range(..=limits.ceiling);
     let account = thread_account(thread, &vendor.name)?;
+    let require_claude_api = vendor.name == "claude-api-acp";
+    if require_claude_api {
+        let profile = account
+            .as_ref()
+            .and_then(|a| a.profile.as_deref())
+            .ok_or("account_unisolated")?;
+        poimen_config::accounts::check_profile(profile).map_err(|_| "account_unisolated")?;
+    }
     let mut env = BTreeMap::new();
     if let Some(a) = &account
         && let Some((var, dir)) = poimen_config::accounts::account_env(a)?
@@ -262,6 +271,22 @@ fn agent(shared: &Shared, thread: &ThreadRecord, vendor: &str) -> Result<Agent, 
     let args = vendor.args.clone();
     let vendor_name = vendor.name.clone();
     let mode = mode.into();
+    use poimen_config::accounts::Access;
+    use poimen_providers::acp::NativeBilling;
+    let billing = match (
+        vendor_name.as_str(),
+        account.as_ref().map(|a| (a.provider.as_str(), a.access)),
+    ) {
+        ("codex-acp", Some(("codex", Access::Subscription))) => {
+            Some(NativeBilling::CodexSubscription)
+        }
+        ("codex-acp", Some(("codex", Access::ApiKey))) => Some(NativeBilling::CodexApi),
+        ("codex-acp", Some(("codex", _))) => return Err("unsupported_billing"),
+        ("claude-api-acp", Some(("claude", Access::Cloud))) => Some(NativeBilling::ClaudeCloud),
+        ("claude-api-acp", Some(("claude", Access::ApiKey))) => Some(NativeBilling::ClaudeApi),
+        ("claude-api-acp", _) => return Err("claude_api_account_required"),
+        _ => None,
+    };
     let role = thread.role.as_ref().map(|role| AcpRole {
         config: limits.config,
         role: role.clone(),
@@ -269,6 +294,7 @@ fn agent(shared: &Shared, thread: &ThreadRecord, vendor: &str) -> Result<Agent, 
         ceiling: limits.ceiling,
     });
     Ok(Agent {
+        billing,
         allowed,
         program,
         args,
@@ -298,17 +324,30 @@ pub(super) fn thread_account(
     thread: &ThreadRecord,
     vendor: &str,
 ) -> Result<Option<poimen_config::accounts::Account>, &'static str> {
+    use poimen_config::accounts::{Access, chat_provider, pick};
     let choosing = thread.vendor.as_deref() != Some(vendor);
+    let provider = chat_provider(vendor);
     let wanted = match &thread.account {
-        Some((provider, id)) if provider == vendor => Some(id.as_str()),
-        // Chosen at creation for another provider: refuse, do not swap.
+        Some((saved, id)) if chat_provider(saved) == provider => Some(id.as_str()),
         Some(_) if thread.vendor.is_none() => return Err("account_provider_mismatch"),
+        _ if vendor == "claude-api-acp" => return Err("account_required"),
         _ if choosing => None,
         _ => return Ok(None),
     };
     let all = accounts()?;
-    let workspace = Some(thread.resource.workspace.as_str());
-    poimen_config::accounts::pick(&all, vendor, wanted, workspace).map(|a| a.cloned())
+    // Older releases stored the transport name for accounts created against a custom ACP vendor.
+    let key = if wanted.is_some_and(|id| all.iter().any(|a| a.id == id && a.provider == vendor)) {
+        vendor
+    } else {
+        provider
+    };
+    let chosen = pick(&all, key, wanted, Some(thread.resource.workspace.as_str()))?;
+    if vendor == "claude-api-acp"
+        && !chosen.is_some_and(|a| matches!(a.access, Access::ApiKey | Access::Cloud))
+    {
+        return Err("claude_api_account_required");
+    }
+    Ok(chosen.cloned())
 }
 
 /// The user has to fix these first. Until then the queue waits.
@@ -319,6 +358,9 @@ fn fixable(code: &str) -> bool {
             | "mode_unavailable"
             | "mode_unclassified"
             | "agent_not_found"
+            | "claude_api_account_required"
+            | "claude_api_auth_required"
+            | "account_provider_mismatch"
             | "account_unavailable"
             | "account_not_found"
             | "account_required"
@@ -605,6 +647,9 @@ fn run(
         (None, None) => Origin::New,
     };
     let (mut acp, first) = Acp::start_from(&cwd, &agent.mode, origin);
+    if let Some(billing) = agent.billing {
+        acp.require_billing(billing);
+    }
     acp.allow(agent.allowed.clone());
     if continuation.summary.is_some() {
         acp.summarise();

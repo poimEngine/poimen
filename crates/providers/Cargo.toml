@@ -7,6 +7,7 @@ license.workspace = true
 publish.workspace = true
 
 [dependencies]
+libc = "0.2"
 base64 = "0.23.1"
 imagesize = { version = "0.14.0", default-features = false, features = ["gif", "jpeg", "png", "webp"] }
 poimen-domain = { path = "../domain" }

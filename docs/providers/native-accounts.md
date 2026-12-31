@@ -1,0 +1,20 @@
+# Native chat accounts
+
+Accounts Studio opens a Codex device sign-in when the operator chooses a Codex subscription and selects **Connect**. It starts the configured Codex executable in the selected profile and shows the verification address and one-time code. Escape cancels the pending attempt. A dropped or expired attempt can be started again. The provider manages the credentials in its own profile. Use a different private directory for each account.
+
+| Registry provider | Billing setting | Chat backend | Required executable |
+| --- | --- | --- | --- |
+| codex | subscription | codex-acp | codex for device login and catalog, codex-acp for chat |
+| codex | api_key | codex-acp | codex for catalog, codex-acp for chat |
+| claude | api_key or cloud | claude-api-acp | claude-agent-acp with the selected API or cloud identity |
+
+Register a private profile with `poimen account add codex work --profile /absolute/path/to/profile --access subscription`. List native account metadata with `poimen account capabilities`. To query the actual catalog for one profile, run `poimen account models work`. The server lists metadata without starting an adapter. A requested catalog opens a temporary local process. The Claude adapter opens a temporary session to obtain its model options. Neither catalog sends a prompt. An empty catalog, missing executable or billing mismatch is visible to the caller. Quota remains separately available through `poimen account quota`.
+
+Poimen negotiates its local control operations and ACP v1 at connection time. The reference backend versions are Codex CLI 0.180.0, codex-acp 2.18.0 and claude-agent-acp 0.119.2. ChatGPT sign-in requires the Codex app-server device-code method. The native chat consumes the existing structured thread stream, permission decisions, cancellation and durable resume. A registered native account requires billing confirmation from its running adapter before its first prompt. Claude API and cloud accounts require an explicit local profile. Use the [Codex app-server reference](https://developers.openai.com/codex/app-server) and [ACP adapter conformance record](contract.md#agents-that-were-tried) for the underlying protocols.
+
+## Voluntary live smoke
+
+1. Create an isolated provider profile and register it in Accounts Studio. Choose the billing mode that the operator has approved for this run.
+2. For Codex subscription, open Connect, cancel once, then reconnect and complete verification in the browser. For Claude, use an authorized API or cloud profile with the matching billing setting.
+3. Query its catalog, start a native thread bound to that account and send one agreed test prompt. Exercise a tool approval, a denial and a cancellation. Reopen the thread and check the saved transcript and owner.
+4. Record the adapter versions, billing category, operating system and observed outcomes. Keep prompts, device codes, secrets and account identifiers out of the report. Real-account usage needs operator authorization for each billing route. Track Claude evidence in [issue 538](https://github.com/poimEngine/poimen/issues/538).

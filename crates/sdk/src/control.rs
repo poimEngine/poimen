@@ -4,6 +4,7 @@ use crate::{PoimenClient, SdkError};
 use poimen_local::deadline::monotonic_ms;
 pub use poimen_protocol::v2::context;
 pub use poimen_protocol::v2::history;
+pub use poimen_protocol::v2::native;
 pub use poimen_protocol::v2::quota;
 pub use poimen_protocol::v2::threads::RequestDecision;
 pub use poimen_protocol::v2::{Dependency, Node, Operation, Plan, Reply, Resource, Selector, Uuid};
@@ -116,6 +117,32 @@ impl ControlClient {
             offset += block.len() as u64;
         }
         Ok(uid)
+    }
+
+    pub fn native_accounts_until(
+        &mut self,
+        account: Option<String>,
+        deadline: Instant,
+    ) -> Result<Vec<native::NativeAccount>, ControlError> {
+        let Reply::NativeAccounts { accounts } =
+            self.call_until(Operation::NativeAccounts { account }, deadline)?
+        else {
+            return Err(ControlError::InvalidReply);
+        };
+        Ok(accounts)
+    }
+
+    pub fn native_models_until(
+        &mut self,
+        account: String,
+        deadline: Instant,
+    ) -> Result<Vec<String>, ControlError> {
+        let Reply::NativeModels { models, .. } =
+            self.call_until(Operation::NativeModels { account }, deadline)?
+        else {
+            return Err(ControlError::InvalidReply);
+        };
+        Ok(models)
     }
 
     /// Query plan quota percentages, windows and resets for registered accounts (#475).
@@ -575,6 +602,15 @@ fn matches_request(op: &Operation, reply: &Reply) -> bool {
         (Operation::PullLinks { worktree, .. }, Reply::PullLinks { worktree: id, .. }) => {
             worktree == id
         }
+        (Operation::NativeAccounts { account }, Reply::NativeAccounts { accounts }) => accounts
+            .iter()
+            .all(|a| account.as_ref().is_none_or(|s| s == &a.id || s == &a.alias)),
+        (
+            Operation::NativeModels { account },
+            Reply::NativeModels {
+                account: returned, ..
+            },
+        ) => account == returned,
         (Operation::AccountQuota { .. }, Reply::AccountQuota { .. }) => true,
         (Operation::AccountUsageHistory { .. }, Reply::AccountUsageHistory { .. }) => true,
         (Operation::AccountQuotaHistoryClear { .. }, Reply::AccountQuotaHistoryCleared { .. }) => {

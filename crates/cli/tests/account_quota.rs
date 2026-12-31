@@ -428,3 +428,77 @@ exit 0
         "stale late result must not carry old account limits"
     );
 }
+
+#[test]
+fn native_metadata_and_models_are_scoped_to_the_selected_profile() {
+    let env = QuotaEnv::start("native", "#!/bin/sh\nexit 1");
+    let codex = env.bin.join("codex");
+    fs::write(
+        &codex,
+        r#"#!/usr/bin/env python3
+import json, os, sys
+from pathlib import Path
+assert sys.argv[1:] == ["app-server"]
+profile = Path(os.environ["CODEX_HOME"])
+def expect(method):
+    msg = json.loads(input())
+    assert msg["method"] == method
+    return msg
+def reply(msg, result):
+    print(json.dumps({"id":msg["id"], "result":result}), flush=True)
+reply(expect("initialize"), {"userAgent":"fixture"})
+expect("initialized")
+reply(expect("account/read"), {"account":{"type":"chatgpt" if profile.name == "sub" else "apiKey"}})
+m = expect("model/list")
+assert not m["params"]["includeHidden"]
+reply(m, {"data":[{"model":"hidden","hidden":True},{"model":"first"}],"nextCursor":"second"})
+m = expect("model/list")
+assert m["params"]["cursor"] == "second"
+reply(m, {"data":[{"model":profile.name},{"model":"first"}],"nextCursor":None})
+"#,
+    )
+    .unwrap();
+    fs::set_permissions(&codex, fs::Permissions::from_mode(0o700)).unwrap();
+    for (alias, access) in [("sub", "subscription"), ("api", "api_key")] {
+        let profile = env.profile(alias, "{}");
+        env.ok_json(&[
+            "account",
+            "add",
+            "codex",
+            alias,
+            "--access",
+            access,
+            "--profile",
+            profile.to_str().unwrap(),
+        ]);
+    }
+    let rows = env.ok_json(&["account", "capabilities"]);
+    let rows = rows["accounts"].as_array().unwrap();
+    assert_eq!(rows.len(), 2);
+    for row in rows {
+        assert!(!row.to_string().contains(env.root.to_str().unwrap()));
+        assert!(row.get("profile").is_none());
+        let alias = row["alias"].as_str().unwrap();
+        assert_eq!(row["backend"], "codex-acp");
+        let features = row["features"].as_array().unwrap();
+        assert_eq!(features.iter().any(|v| v == "device_login"), alias == "sub");
+        let mut expected = vec!["first", alias];
+        expected.sort_unstable();
+        let models = env.ok_json(&["account", "models", alias]);
+        assert_eq!(models["models"], serde_json::json!(expected));
+    }
+    let profile = env.profile("wrong", "{}");
+    env.ok_json(&[
+        "account",
+        "add",
+        "codex",
+        "wrong",
+        "--access",
+        "subscription",
+        "--profile",
+        profile.to_str().unwrap(),
+    ]);
+    let output = env.cli(&["account", "models", "wrong"]);
+    assert!(!output.status.success());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("account_login_required"));
+}
