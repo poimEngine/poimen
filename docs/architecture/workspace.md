@@ -61,3 +61,5 @@ python3 scripts/check-deps.py
 ```
 
 `scripts/check-deps.py` fails when a crate adds a dependency edge that is not in the table, or when a crate uses a PTY or OS process crate outside the boundaries above. The license is `LicenseRef-Pending` until the license decision is made; the minimum supported Rust version is not declared yet.
+
+The CLI end-to-end tests use `poimen-vt` as a dev-dependency to decode fragmented PTY frames. The CLI runtime dependency list stays unchanged.
