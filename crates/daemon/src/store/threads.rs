@@ -1388,6 +1388,19 @@ impl Store {
         // Its turn can start much later, and must not fail then.
         unused(&tx, owner, &row, uid)?;
         let key = thread.to_string();
+        let exhausted = tx
+            .query_row(
+                "SELECT admitted>=max_turns FROM flow_chat_limits WHERE thread_uid=?1",
+                [&key],
+                |r| r.get::<_, bool>(0),
+            )
+            .optional()?;
+        if exhausted == Some(true) {
+            return Err(ThreadError::FlowTurnLimit);
+        }
+        if handoff.is_some() && exhausted.is_some() {
+            return Err(ThreadError::Conflict);
+        }
         if let Some(token) = handoff {
             let target = vendor.ok_or(ThreadError::VendorRequired)?;
             if !free || active_turn(&tx, thread)?.is_some() || queued(&tx, thread)? != 0 {
@@ -1437,16 +1450,6 @@ impl Store {
                 false
             }
         };
-        let exhausted = tx
-            .query_row(
-                "SELECT admitted>=max_turns FROM flow_chat_limits WHERE thread_uid=?1",
-                [&key],
-                |r| r.get::<_, bool>(0),
-            )
-            .optional()?;
-        if exhausted == Some(true) {
-            return Err(ThreadError::FlowTurnLimit);
-        }
         if exhausted.is_some() {
             tx.execute(
                 "UPDATE flow_chat_limits SET admitted=admitted+1 WHERE thread_uid=?1",

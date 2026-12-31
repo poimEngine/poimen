@@ -29,6 +29,13 @@ pub(in crate::server) fn handoff(
                 return Ok(Reply::ThreadMessage { message });
             }
         }
+        if store
+            .flow_chat_model(thread)
+            .map_err(|e| e.code())?
+            .is_some()
+        {
+            return Err("conflict");
+        }
         let record = store.thread(thread).map_err(|e| e.code())?;
         if store.active_turn(thread).map_err(|e| e.code())?.is_some() {
             return Err("turn_active");
