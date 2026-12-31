@@ -193,6 +193,18 @@
           },
           "type": "array"
         },
+        "notes": {
+          "items": {
+            "$ref": "#/$defs/Note"
+          },
+          "type": "array"
+        },
+        "relations": {
+          "items": {
+            "$ref": "#/$defs/Relation"
+          },
+          "type": "array"
+        },
         "summary": {
           "type": [
             "string",
@@ -332,6 +344,40 @@
       ],
       "type": "object"
     },
+    "Join": {
+      "oneOf": [
+        {
+          "additionalProperties": false,
+          "properties": {
+            "kind": {
+              "const": "all",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "input": {
+              "type": "string"
+            },
+            "kind": {
+              "const": "selected",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "input"
+          ],
+          "type": "object"
+        }
+      ]
+    },
     "Manage": {
       "oneOf": [
         {
@@ -442,6 +488,16 @@
           },
           "type": "array"
         },
+        "join": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Join"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
         "max_attempts": {
           "format": "uint32",
           "minimum": 0,
@@ -466,6 +522,12 @@
         "output": {
           "default": "text",
           "type": "string"
+        },
+        "outputs": {
+          "items": {
+            "$ref": "#/$defs/Input"
+          },
+          "type": "array"
         },
         "persona": {
           "description": "Optional per-node persona instructions (up to 16 KiB). Always treated as untrusted data;\nnever grants permissions, commands, or elevated ceilings.",
@@ -526,6 +588,32 @@
       "required": [
         "id",
         "role"
+      ],
+      "type": "object"
+    },
+    "Note": {
+      "additionalProperties": false,
+      "properties": {
+        "id": {
+          "type": "string"
+        },
+        "position": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Position"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "text": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "id",
+        "text"
       ],
       "type": "object"
     },
@@ -2837,6 +2925,134 @@
         "y"
       ],
       "type": "object"
+    },
+    "Relation": {
+      "oneOf": [
+        {
+          "additionalProperties": false,
+          "properties": {
+            "from": {
+              "type": "string"
+            },
+            "input": {
+              "type": "string"
+            },
+            "kind": {
+              "const": "delegates",
+              "type": "string"
+            },
+            "output": {
+              "type": "string"
+            },
+            "to": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "from",
+            "output",
+            "to",
+            "input"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "from": {
+              "type": "string"
+            },
+            "input": {
+              "type": "string"
+            },
+            "kind": {
+              "const": "feeds",
+              "type": "string"
+            },
+            "output": {
+              "type": "string"
+            },
+            "to": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "from",
+            "output",
+            "to",
+            "input"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "from": {
+              "type": "string"
+            },
+            "kind": {
+              "const": "reports",
+              "type": "string"
+            },
+            "output": {
+              "type": "string"
+            },
+            "to": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "from",
+            "to",
+            "output"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "from": {
+              "type": "string"
+            },
+            "kind": {
+              "const": "consults",
+              "type": "string"
+            },
+            "max_iterations": {
+              "format": "uint32",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "reply_output": {
+              "type": "string"
+            },
+            "request_output": {
+              "type": "string"
+            },
+            "timeout_secs": {
+              "format": "uint64",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "to": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "from",
+            "to",
+            "request_output",
+            "reply_output",
+            "max_iterations",
+            "timeout_secs"
+          ],
+          "type": "object"
+        }
+      ]
     },
     "RequestAnswer": {
       "oneOf": [
