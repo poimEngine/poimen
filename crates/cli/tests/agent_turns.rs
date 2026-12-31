@@ -801,12 +801,19 @@ fn an_agent_from_before_a_crash_is_gone_before_the_next_one_starts() {
     d.call(Operation::ThreadClose { thread: closed });
     // It is stopped by force soon, so a slow machine has no time to lose here.
     assert_eq!(d.send(closed, "stubborn_too", "x"), "queued");
-    for _ in 0..20 {
-        assert_eq!(saved(closed), 0);
-        thread::sleep(Duration::from_millis(2));
-    }
-    assert!(!d.info(closed).paused);
-    d.crash(Duration::from_millis(1500));
+    // Freeze the crash boundary while the acknowledged message is still queued.
+    d.child.kill().unwrap();
+    d.child.wait().unwrap();
+    assert_eq!(saved(closed), 0);
+    let queue: (bool, u32) = db.query_row(
+        "SELECT paused, (SELECT count(*) FROM thread_messages WHERE thread_uid=?1 AND state='queued')
+         FROM thread_queues WHERE thread_uid=?1",
+        [closed.to_string()],
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    ).unwrap();
+    assert_eq!(queue, (false, 1));
+    thread::sleep(Duration::from_millis(1500));
+    d.child = Daemon::spawn(&d.root);
     assert!(d.info(closed).paused);
     // The one without a turn is still there.
     assert_eq!(d.send(slow, "stubborn", "x"), "working");
