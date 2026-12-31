@@ -706,10 +706,14 @@ fn task_pattern_override_history_through_the_daemon() {
     let workspace: WorkspaceId = "w1".parse().unwrap();
     let cfg = Config::default();
     let open = || {
-        let mut s = PatternsStudio::open(&config, &project, &cfg).unwrap();
-        s.attach_library(&daemon.socket, workspace.to_string())
-            .unwrap();
-        s
+        PatternsStudio::connected(
+            &config,
+            &project,
+            &cfg,
+            &daemon.socket,
+            workspace.to_string(),
+        )
+        .unwrap()
     };
     let key = |ch| KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE);
     let enter = KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE);
@@ -846,13 +850,94 @@ fn task_pattern_override_history_through_the_daemon() {
     for ch in "Review the task".chars() {
         author.handle_key(key(ch));
     }
-    assert!(matches!(author.handle_key(enter), StudioEffect::Stay));
+    let StudioEffect::RunEventPattern {
+        pattern_name,
+        flow,
+        goal,
+        task_uid,
+    } = author.handle_key(enter)
+    else {
+        panic!("run form should request a launch review")
+    };
     let error = author
-        .form
-        .as_ref()
-        .and_then(|f| f.error.as_deref())
-        .unwrap_or(&author.notice);
+        .prepare_launch(
+            &daemon.socket,
+            workspace,
+            &pattern_name,
+            &flow,
+            goal,
+            task_uid,
+        )
+        .unwrap_err();
     assert!(error.contains("host_unauthorized"), "{error}");
+
+    // A cached gallery must notice edits made while the overlay is closed.
+    let directory = project_file.parent().unwrap();
+    for n in 0..57 {
+        fs::write(directory.join(format!("paged-{n:02}.toml")), source).unwrap();
+    }
+    let mut gallery = open();
+    gallery.for_task(None, Some("paged-56")).unwrap();
+    assert_eq!(gallery.current_pattern().unwrap().name, "paged-56");
+    let page_filter = |s: &mut PatternsStudio, query: &str| {
+        s.handle_key(key('/'));
+        for c in query.chars() {
+            s.handle_key(key(c));
+        }
+        s.handle_key(enter);
+    };
+    // Search starts at the first result even after jumping to a task on page two.
+    gallery.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+    page_filter(&mut gallery, "paged-");
+    assert_eq!(gallery.current_pattern().unwrap().name, "paged-00");
+    for n in 1..57 {
+        gallery.handle_key(key('j'));
+        assert_eq!(
+            gallery.current_pattern().unwrap().name,
+            format!("paged-{n:02}")
+        );
+    }
+    for n in (46..56).rev() {
+        gallery.handle_key(key('k'));
+        assert_eq!(
+            gallery.current_pattern().unwrap().name,
+            format!("paged-{n:02}")
+        );
+    }
+    let selected = gallery.current_pattern().unwrap().name.clone();
+    let draft = gallery.draft.as_ref().unwrap().source().to_owned();
+    page_filter(&mut gallery, &"x".repeat(257));
+    assert!(gallery.form.as_ref().unwrap().error.is_some());
+    assert_eq!(gallery.current_pattern().unwrap().name, selected);
+    assert_eq!(gallery.draft.as_ref().unwrap().source(), draft);
+    assert_eq!(gallery.filter, "paged-");
+    drop(gallery);
+    let file = directory.join("paged-56.toml");
+    let external = include_str!("../../../tests/fixtures/flows/bound-team.toml").replace(
+        "Review a plan, implement in a worktree, and verify the patch.",
+        "externalneedle",
+    );
+    fs::write(&file, &external).unwrap();
+    let mut gallery = open();
+    page_filter(&mut gallery, "externalneedle");
+    assert_eq!(gallery.current_pattern().unwrap().name, "paged-56");
+    drop(gallery);
+    // Same inode, length and directory mtime. Directory timestamps alone miss this.
+    fs::write(&file, external.replace("externalneedle", "modifiedneedle")).unwrap();
+    let mut gallery = open();
+    page_filter(&mut gallery, "externalneedle");
+    assert!(gallery.current_pattern().is_none());
+    drop(gallery);
+    let renamed = directory.join("renamed-external.toml");
+    fs::rename(&file, &renamed).unwrap();
+    let mut gallery = open();
+    page_filter(&mut gallery, "modifiedneedle");
+    assert_eq!(gallery.current_pattern().unwrap().name, "renamed-external");
+    fs::remove_file(renamed).unwrap();
+    let mut gallery = open();
+    page_filter(&mut gallery, "modifiedneedle");
+    assert!(gallery.current_pattern().is_none());
+
     assert!(
         poimen_sdk::PoimenClient::connect(&daemon.socket)
             .unwrap()

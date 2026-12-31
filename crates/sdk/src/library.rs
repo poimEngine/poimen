@@ -161,6 +161,31 @@ pub(crate) fn matches(command: &Command, result: &Answer) -> bool {
         ) => id == actual && revision == rev && plan["preview"] == true,
         (Command::Lookup { name }, Answer::Head { entry }) => &entry.name == name && !entry.deleted,
         (
+            Command::Gallery { offset, anchor, .. },
+            Answer::Gallery {
+                rows,
+                total,
+                position,
+                snapshot,
+            },
+        ) => {
+            rows.len() == total.saturating_sub(*offset).min(MAX_PAGE as u32) as usize
+                && rows
+                    .iter()
+                    .all(|r| !r.entry.deleted && r.entry.sequence <= *snapshot)
+                && rows.windows(2).all(|p| {
+                    (!p[0].event_driven, &p[0].entry.name) < (!p[1].event_driven, &p[1].entry.name)
+                })
+                && position.is_none_or(|rank| {
+                    anchor.is_some()
+                        && rank < *total
+                        && rank
+                            .checked_sub(*offset)
+                            .and_then(|i| rows.get(i as usize))
+                            .is_none_or(|r| Some(&r.entry.name) == anchor.as_ref())
+                })
+        }
+        (
             Command::List {
                 limit,
                 cursor,

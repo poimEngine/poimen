@@ -1,4 +1,5 @@
 //! The SQLite head, immutable source and file projection intent change atomically.
+mod gallery;
 pub(super) mod outputs;
 use super::{Store, now_ms};
 use crate::controllers::patterns::result_hash;
@@ -203,6 +204,7 @@ impl Store {
             "INSERT OR IGNORE INTO flow_sources VALUES(?,?,?)",
             params![entry.digest, source, entry.length],
         ))?;
+        gallery::index_source(&tx, &entry.digest, entry.format, &flow)?;
         append(
             &tx,
             scope,

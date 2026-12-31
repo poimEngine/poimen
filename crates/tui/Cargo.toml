@@ -21,3 +21,6 @@ toml_edit = "0.25.22"
 toml = "1.2.3"
 serde = { version = "1", features = ["derive"] }
 sha2 = "0.10"
+
+[target.'cfg(target_os = "linux")'.dependencies]
+rustix = { version = "1", features = ["fs"] }

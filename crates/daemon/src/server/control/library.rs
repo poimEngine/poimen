@@ -57,6 +57,7 @@ impl Session<'_> {
             if !matches!(
                 &cmd,
                 Command::Lookup { .. }
+                    | Command::Gallery { .. }
                     | Command::List { .. }
                     | Command::Open { .. }
                     | Command::Review { .. }
@@ -73,6 +74,7 @@ impl Session<'_> {
             &cmd,
             Command::Lookup { .. }
                 | Command::Start { .. }
+                | Command::Gallery { .. }
                 | Command::List { cursor: None, .. }
                 | Command::Refresh
                 | Command::Save { .. }
@@ -402,6 +404,16 @@ impl Session<'_> {
                     Command::Refresh => Answer::Refreshed {
                         files: store.library_refresh(&scope, &dir)?,
                     },
+                    Command::Gallery {
+                        query,
+                        offset,
+                        anchor,
+                    } => {
+                        if !bundled {
+                            store.library_discover(&scope, &dir)?;
+                        }
+                        store.library_gallery(&scope, &query, offset, anchor.as_deref())?
+                    }
                     Command::List {
                         query,
                         cursor,

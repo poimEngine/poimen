@@ -185,6 +185,45 @@
         },
         {
           "properties": {
+            "position": {
+              "format": "uint32",
+              "minimum": 0,
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
+            "result": {
+              "const": "gallery",
+              "type": "string"
+            },
+            "rows": {
+              "items": {
+                "$ref": "#/$defs/GalleryEntry"
+              },
+              "type": "array"
+            },
+            "snapshot": {
+              "format": "uint64",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "total": {
+              "format": "uint32",
+              "minimum": 0,
+              "type": "integer"
+            }
+          },
+          "required": [
+            "result",
+            "rows",
+            "total",
+            "snapshot"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
             "entries": {
               "items": {
                 "$ref": "#/$defs/Entry"
@@ -1214,6 +1253,21 @@
       "required": [
         "cursor",
         "change"
+      ],
+      "type": "object"
+    },
+    "GalleryEntry": {
+      "properties": {
+        "entry": {
+          "$ref": "#/$defs/Entry"
+        },
+        "event_driven": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "entry",
+        "event_driven"
       ],
       "type": "object"
     },

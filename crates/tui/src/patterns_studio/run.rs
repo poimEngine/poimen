@@ -17,13 +17,11 @@ pub(super) struct LaunchReview {
 impl PatternsStudio {
     pub(crate) fn select_for_run(&mut self, name: &str, goal: Option<&str>) -> Result<(), String> {
         self.filter.clear();
-        self.update_filter();
-        self.selected_pattern = self
-            .patterns
-            .iter()
-            .position(|p| p.name == name.trim_start_matches('@'))
-            .ok_or("Pattern is not available in this workspace")?;
-        self.open_draft()?;
+        let name = name.trim_start_matches('@');
+        self.reload_patterns(Some(name))?;
+        if self.current_pattern().is_none_or(|p| p.name != name) {
+            return Err("Pattern is not available in this workspace".into());
+        }
         self.open_run_form();
         if let (Some(form), Some(goal)) = (&mut self.form, goal) {
             form.fields[1].value = goal.to_owned();
@@ -31,7 +29,8 @@ impl PatternsStudio {
         Ok(())
     }
 
-    pub(crate) fn prepare_launch(
+    /// Resolve the run-form effect into a daemon-reviewed launch for the host UI.
+    pub fn prepare_launch(
         &mut self,
         socket: &Path,
         workspace: WorkspaceId,

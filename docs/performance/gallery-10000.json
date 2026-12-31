@@ -1,0 +1,1098 @@
+{
+  "schema": 2,
+  "evidence": "installed_product_local_fixtures",
+  "suite": "library",
+  "only": null,
+  "started_utc": "2026-12-31T07:37:54.878373+00:00",
+  "host": {
+    "os": "NixOS 26.05 (Yarara)",
+    "kernel": "6.18.57",
+    "arch": "x86_64",
+    "logical_cpus": 20,
+    "cpu_affinity": [
+      0,
+      1,
+      2,
+      3,
+      4,
+      5,
+      6,
+      7,
+      8,
+      9,
+      10,
+      11,
+      12,
+      13,
+      14,
+      15,
+      16,
+      17,
+      18,
+      19
+    ],
+    "cpu": "13th Gen Intel(R) Core(TM) i9-13900H",
+    "mem_total": "MemTotal:       32545696 kB",
+    "python": "3.13.15",
+    "observer_rustc": "rustc 1.96.1 (31fca3adb 2026-06-26)",
+    "tmux": "tmux 3.7b",
+    "terminal": "detached tmux, tmux-256color, ASCII"
+  },
+  "product": {
+    "path": "gallery-final-poimen",
+    "sha256": "9722ebd07a82f8e8b410aafec5a5c98479a7a8e9ae53852c4e4d5e92c1133c42",
+    "pin": "9b51a64+sha256:a9486e251fed9ad191f1d336b7755ec71a393f687103c539c7b11aeaf4c20fa7",
+    "profile": "dev-debug0"
+  },
+  "product_toolchain": "rustc-1.96.1",
+  "control": {
+    "path": "studio-146d1c6",
+    "sha256": "de17244ec5e86eea4242fb21086e19376773a662c5fe3fa40c6a05f06133b6b6",
+    "pin": "146d1c6712dd5e5ab0591fc496106dde70ae0a09",
+    "profile": "dev-debug0"
+  },
+  "harness_binary_sha256": null,
+  "driver_sha256": {
+    "common.py": "76a36d2e46d98b68b8ade3b2eb2099dc34045817549c12314200a1c45d58693d",
+    "fixture_agent.py": "c93ebbb91b09eb90b9b2fc441a38293e32605ec15f97b38fbf5388bef1ea3408",
+    "flow.py": "06dca7774e1037283f06547157c96275e71605cf42149dd5f6f1d2a42ff2af12",
+    "library.py": "bafe6cde3c1790b264787d023d398d6365daccd47cd4fd3583b052ce39c13693",
+    "run.py": "2708a69831c6deb62fb1781ec987697bd11a7dfd0e44bf1e3a5be9366702fa72",
+    "stream_agent.py": "4b02299d9cd83f326adea73191d507f7af80c0ba92579a97a69c9d2556f62169",
+    "studio.py": "f724a0b78c80c4cf91e513512977ffae1f361360c5b39e2340f43c94b28175ea"
+  },
+  "runs": 2,
+  "probes": 3,
+  "cycles": 100,
+  "admission_budget_mib": 4096,
+  "cgroup_parent": null,
+  "rows": [
+    {
+      "rep": 1,
+      "variant": "studio",
+      "case": "80x24",
+      "raw": {
+        "shell_admission_retries": [],
+        "cold_first_page_ms": [
+          233.754064
+        ],
+        "cold_search_ms": [
+          17.98238
+        ],
+        "warm_first_page_ms": [
+          207.369097,
+          208.543077,
+          222.423152,
+          204.914073
+        ],
+        "warm_search_ms": [
+          17.457529,
+          17.615447,
+          17.175766
+        ],
+        "after_browsing": {
+          "elapsed_s": 1.0009146299998974,
+          "rss_bytes": {
+            "daemon": 34177024,
+            "tui": 49131520,
+            "holders": 18534400,
+            "fixture_adapters": 0,
+            "local_tools": 0,
+            "children": 4800512
+          },
+          "cpu_percent_one_core": {
+            "daemon": 0.0,
+            "tui": 0.9990862057837065,
+            "holders": 0.0,
+            "fixture_adapters": 0.0,
+            "local_tools": 0.0,
+            "children": 0.0
+          }
+        }
+      },
+      "loadavg_before": [
+        7.31103515625,
+        6.470703125,
+        5.59912109375
+      ],
+      "status": "measured"
+    },
+    {
+      "rep": 1,
+      "variant": "library-ui",
+      "case": "80x24",
+      "raw": {
+        "refresh_batches": [
+          {
+            "files": 1000,
+            "elapsed_ms": 11995.611373
+          },
+          {
+            "files": 2000,
+            "elapsed_ms": 13022.703248
+          },
+          {
+            "files": 3000,
+            "elapsed_ms": 10039.080635
+          },
+          {
+            "files": 4000,
+            "elapsed_ms": 14688.205444
+          },
+          {
+            "files": 5000,
+            "elapsed_ms": 10273.170997
+          },
+          {
+            "files": 6000,
+            "elapsed_ms": 15190.279492
+          },
+          {
+            "files": 7000,
+            "elapsed_ms": 10980.304711
+          },
+          {
+            "files": 8000,
+            "elapsed_ms": 14617.989367
+          },
+          {
+            "files": 9000,
+            "elapsed_ms": 10034.910614
+          },
+          {
+            "files": 10000,
+            "elapsed_ms": 10216.253268
+          }
+        ],
+        "catalog": "10,000 indexed project files",
+        "shell_admission_retries": [],
+        "cold_first_page_ms": [
+          978.799667
+        ],
+        "cold_search_ms": [
+          111.542797
+        ],
+        "warm_first_page_ms": [
+          34.14658,
+          17.03861,
+          58.975721,
+          29.658534
+        ],
+        "warm_search_ms": [
+          16.768715,
+          20.202504,
+          17.751223
+        ],
+        "after_browsing": {
+          "elapsed_s": 1.0009642069999245,
+          "rss_bytes": {
+            "daemon": 45789184,
+            "tui": 35602432,
+            "holders": 23543808,
+            "fixture_adapters": 0,
+            "local_tools": 0,
+            "children": 4403200
+          },
+          "cpu_percent_one_core": {
+            "daemon": 0.0,
+            "tui": 0.9990367217996592,
+            "holders": 1.9980734435993184,
+            "fixture_adapters": 0.0,
+            "local_tools": 0.0,
+            "children": 0.0
+          }
+        }
+      },
+      "loadavg_before": [
+        7.12548828125,
+        6.44580078125,
+        5.595703125
+      ],
+      "status": "measured"
+    },
+    {
+      "rep": 1,
+      "variant": "studio",
+      "case": "160x48",
+      "raw": {
+        "shell_admission_retries": [],
+        "cold_first_page_ms": [
+          233.532128
+        ],
+        "cold_search_ms": [
+          17.54551
+        ],
+        "warm_first_page_ms": [
+          196.196884,
+          192.212716,
+          212.381378,
+          198.283287
+        ],
+        "warm_search_ms": [
+          17.117924,
+          19.247707,
+          17.75952
+        ],
+        "after_browsing": {
+          "elapsed_s": 1.0017925510001078,
+          "rss_bytes": {
+            "daemon": 34058240,
+            "tui": 49025024,
+            "holders": 18489344,
+            "fixture_adapters": 0,
+            "local_tools": 0,
+            "children": 4681728
+          },
+          "cpu_percent_one_core": {
+            "daemon": 0.9982106564893917,
+            "tui": 0.0,
+            "holders": 0.9982106564893917,
+            "fixture_adapters": 0.0,
+            "local_tools": 0.0,
+            "children": 0.0
+          }
+        }
+      },
+      "loadavg_before": [
+        5.45556640625,
+        6.02001953125,
+        5.54345703125
+      ],
+      "status": "measured"
+    },
+    {
+      "rep": 1,
+      "variant": "library-ui",
+      "case": "160x48",
+      "raw": {
+        "refresh_batches": [
+          {
+            "files": 1000,
+            "elapsed_ms": 10866.963056
+          },
+          {
+            "files": 2000,
+            "elapsed_ms": 10724.295936
+          },
+          {
+            "files": 3000,
+            "elapsed_ms": 14441.589954
+          },
+          {
+            "files": 4000,
+            "elapsed_ms": 9920.184061
+          },
+          {
+            "files": 5000,
+            "elapsed_ms": 14059.996044
+          },
+          {
+            "files": 6000,
+            "elapsed_ms": 10660.886805
+          },
+          {
+            "files": 7000,
+            "elapsed_ms": 15025.796967
+          },
+          {
+            "files": 8000,
+            "elapsed_ms": 15835.9655
+          },
+          {
+            "files": 9000,
+            "elapsed_ms": 11612.924658
+          },
+          {
+            "files": 10000,
+            "elapsed_ms": 10832.989518
+          }
+        ],
+        "catalog": "10,000 indexed project files",
+        "shell_admission_retries": [],
+        "cold_first_page_ms": [
+          1108.330972
+        ],
+        "cold_search_ms": [
+          93.832653
+        ],
+        "warm_first_page_ms": [
+          17.066844,
+          17.290635,
+          29.15947,
+          16.970667
+        ],
+        "warm_search_ms": [
+          17.410297,
+          16.52702,
+          16.464407
+        ],
+        "after_browsing": {
+          "elapsed_s": 1.005666107000252,
+          "rss_bytes": {
+            "daemon": 46116864,
+            "tui": 38731776,
+            "holders": 23633920,
+            "fixture_adapters": 0,
+            "local_tools": 0,
+            "children": 4734976
+          },
+          "cpu_percent_one_core": {
+            "daemon": 0.0,
+            "tui": 0.0,
+            "holders": 0.0,
+            "fixture_adapters": 0.0,
+            "local_tools": 0.0,
+            "children": 0.0
+          }
+        }
+      },
+      "loadavg_before": [
+        5.57958984375,
+        6.03662109375,
+        5.5517578125
+      ],
+      "status": "measured"
+    },
+    {
+      "rep": 1,
+      "variant": "indexed",
+      "case": "metadata",
+      "raw": {
+        "refresh_batches": [
+          {
+            "files": 1000,
+            "elapsed_ms": 14738.247356
+          },
+          {
+            "files": 2000,
+            "elapsed_ms": 10006.063947
+          },
+          {
+            "files": 3000,
+            "elapsed_ms": 10052.986407
+          },
+          {
+            "files": 4000,
+            "elapsed_ms": 10224.026361
+          },
+          {
+            "files": 5000,
+            "elapsed_ms": 14204.363806
+          },
+          {
+            "files": 6000,
+            "elapsed_ms": 10088.628419
+          },
+          {
+            "files": 7000,
+            "elapsed_ms": 10178.864709
+          },
+          {
+            "files": 8000,
+            "elapsed_ms": 10155.092291
+          },
+          {
+            "files": 9000,
+            "elapsed_ms": 15103.457274
+          },
+          {
+            "files": 10000,
+            "elapsed_ms": 11318.745072
+          }
+        ],
+        "cold_first_page_ms": [
+          6.710172
+        ],
+        "warm_first_page_ms": [
+          6.692616,
+          5.97211,
+          5.851864
+        ],
+        "cold_search_ms": [
+          19.446292
+        ],
+        "warm_search_ms": [
+          17.623573,
+          20.891616,
+          16.597829
+        ],
+        "after_browsing": {
+          "elapsed_s": 1.0009622139996281,
+          "rss_bytes": {
+            "daemon": 40947712,
+            "tui": 0,
+            "holders": 0,
+            "fixture_adapters": 0,
+            "local_tools": 0,
+            "children": 0
+          },
+          "cpu_percent_one_core": {
+            "daemon": 0.0,
+            "tui": 0.0,
+            "holders": 0.0,
+            "fixture_adapters": 0.0,
+            "local_tools": 0.0,
+            "children": 0.0
+          }
+        }
+      },
+      "loadavg_before": [
+        5.5302734375,
+        5.82958984375,
+        5.537109375
+      ],
+      "status": "measured"
+    },
+    {
+      "rep": 2,
+      "variant": "library-ui",
+      "case": "80x24",
+      "raw": {
+        "refresh_batches": [
+          {
+            "files": 1000,
+            "elapsed_ms": 10094.864907
+          },
+          {
+            "files": 2000,
+            "elapsed_ms": 14118.952399
+          },
+          {
+            "files": 3000,
+            "elapsed_ms": 14406.842365
+          },
+          {
+            "files": 4000,
+            "elapsed_ms": 9841.167137
+          },
+          {
+            "files": 5000,
+            "elapsed_ms": 15547.023512
+          },
+          {
+            "files": 6000,
+            "elapsed_ms": 11240.402031
+          },
+          {
+            "files": 7000,
+            "elapsed_ms": 11889.16463
+          },
+          {
+            "files": 8000,
+            "elapsed_ms": 11808.095246
+          },
+          {
+            "files": 9000,
+            "elapsed_ms": 16167.30071
+          },
+          {
+            "files": 10000,
+            "elapsed_ms": 11350.440498
+          }
+        ],
+        "catalog": "10,000 indexed project files",
+        "shell_admission_retries": [],
+        "cold_first_page_ms": [
+          993.141847
+        ],
+        "cold_search_ms": [
+          88.945208
+        ],
+        "warm_first_page_ms": [
+          36.732684,
+          35.067,
+          34.889149,
+          36.058583
+        ],
+        "warm_search_ms": [
+          16.117929,
+          15.783617,
+          17.091939
+        ],
+        "after_browsing": {
+          "elapsed_s": 1.0031398719993376,
+          "rss_bytes": {
+            "daemon": 45932544,
+            "tui": 38350848,
+            "holders": 23584768,
+            "fixture_adapters": 0,
+            "local_tools": 0,
+            "children": 4538368
+          },
+          "cpu_percent_one_core": {
+            "daemon": 0.9968699559383681,
+            "tui": 0.0,
+            "holders": 0.9968699559383681,
+            "fixture_adapters": 0.0,
+            "local_tools": 0.0,
+            "children": 0.0
+          }
+        }
+      },
+      "loadavg_before": [
+        5.138671875,
+        5.62548828125,
+        5.50048828125
+      ],
+      "status": "measured"
+    },
+    {
+      "rep": 2,
+      "variant": "studio",
+      "case": "80x24",
+      "raw": {
+        "shell_admission_retries": [],
+        "cold_first_page_ms": [
+          246.013246
+        ],
+        "cold_search_ms": [
+          16.915682
+        ],
+        "warm_first_page_ms": [
+          190.480854,
+          217.172062,
+          220.593587,
+          191.223856
+        ],
+        "warm_search_ms": [
+          17.532972,
+          16.730974,
+          15.799769
+        ],
+        "after_browsing": {
+          "elapsed_s": 1.002959016999739,
+          "rss_bytes": {
+            "daemon": 34287616,
+            "tui": 49844224,
+            "holders": 18497536,
+            "fixture_adapters": 0,
+            "local_tools": 0,
+            "children": 4677632
+          },
+          "cpu_percent_one_core": {
+            "daemon": 0.9970497129497966,
+            "tui": 0.9970497129497966,
+            "holders": 0.9970497129497966,
+            "fixture_adapters": 0.0,
+            "local_tools": 0.0,
+            "children": 0.0
+          }
+        }
+      },
+      "loadavg_before": [
+        4.39013671875,
+        5.51318359375,
+        5.50048828125
+      ],
+      "status": "measured"
+    },
+    {
+      "rep": 2,
+      "variant": "library-ui",
+      "case": "160x48",
+      "raw": {
+        "refresh_batches": [
+          {
+            "files": 1000,
+            "elapsed_ms": 10708.790669
+          },
+          {
+            "files": 2000,
+            "elapsed_ms": 10879.806432
+          },
+          {
+            "files": 3000,
+            "elapsed_ms": 9435.133391
+          },
+          {
+            "files": 4000,
+            "elapsed_ms": 15016.148576
+          },
+          {
+            "files": 5000,
+            "elapsed_ms": 11063.666136
+          },
+          {
+            "files": 6000,
+            "elapsed_ms": 11143.225156
+          },
+          {
+            "files": 7000,
+            "elapsed_ms": 11699.787714
+          },
+          {
+            "files": 8000,
+            "elapsed_ms": 11601.083569
+          },
+          {
+            "files": 9000,
+            "elapsed_ms": 15989.459832
+          },
+          {
+            "files": 10000,
+            "elapsed_ms": 10721.641376
+          }
+        ],
+        "catalog": "10,000 indexed project files",
+        "shell_admission_retries": [],
+        "cold_first_page_ms": [
+          934.384954
+        ],
+        "cold_search_ms": [
+          94.204048
+        ],
+        "warm_first_page_ms": [
+          29.745045,
+          30.303036,
+          17.799248,
+          17.613701
+        ],
+        "warm_search_ms": [
+          16.847023,
+          18.594801,
+          17.916838
+        ],
+        "after_browsing": {
+          "elapsed_s": 1.0021943530000499,
+          "rss_bytes": {
+            "daemon": 45666304,
+            "tui": 39280640,
+            "holders": 23166976,
+            "fixture_adapters": 0,
+            "local_tools": 0,
+            "children": 4812800
+          },
+          "cpu_percent_one_core": {
+            "daemon": 0.0,
+            "tui": 0.9978104516419584,
+            "holders": 0.9978104516419584,
+            "fixture_adapters": 0.0,
+            "local_tools": 0.0,
+            "children": 0.0
+          }
+        }
+      },
+      "loadavg_before": [
+        4.39013671875,
+        5.51318359375,
+        5.50048828125
+      ],
+      "status": "measured"
+    },
+    {
+      "rep": 2,
+      "variant": "studio",
+      "case": "160x48",
+      "raw": {
+        "shell_admission_retries": [],
+        "cold_first_page_ms": [
+          238.869451
+        ],
+        "cold_search_ms": [
+          16.932225
+        ],
+        "warm_first_page_ms": [
+          182.361542,
+          184.231525,
+          184.591563,
+          183.36569
+        ],
+        "warm_search_ms": [
+          17.938989,
+          17.312642,
+          18.430966
+        ],
+        "after_browsing": {
+          "elapsed_s": 1.0008703379999133,
+          "rss_bytes": {
+            "daemon": 34660352,
+            "tui": 49807360,
+            "holders": 18432000,
+            "fixture_adapters": 0,
+            "local_tools": 0,
+            "children": 4456448
+          },
+          "cpu_percent_one_core": {
+            "daemon": 0.9991304188296233,
+            "tui": 0.0,
+            "holders": 0.0,
+            "fixture_adapters": 0.0,
+            "local_tools": 0.0,
+            "children": 0.0
+          }
+        }
+      },
+      "loadavg_before": [
+        4.2373046875,
+        4.99365234375,
+        5.30322265625
+      ],
+      "status": "measured"
+    },
+    {
+      "rep": 2,
+      "variant": "indexed",
+      "case": "metadata",
+      "raw": {
+        "refresh_batches": [
+          {
+            "files": 1000,
+            "elapsed_ms": 10584.349877
+          },
+          {
+            "files": 2000,
+            "elapsed_ms": 10528.763807
+          },
+          {
+            "files": 3000,
+            "elapsed_ms": 11218.46518
+          },
+          {
+            "files": 4000,
+            "elapsed_ms": 10611.84458
+          },
+          {
+            "files": 5000,
+            "elapsed_ms": 9810.55912
+          },
+          {
+            "files": 6000,
+            "elapsed_ms": 9997.171514
+          },
+          {
+            "files": 7000,
+            "elapsed_ms": 9835.956985
+          },
+          {
+            "files": 8000,
+            "elapsed_ms": 9919.71945
+          },
+          {
+            "files": 9000,
+            "elapsed_ms": 10053.613714
+          },
+          {
+            "files": 10000,
+            "elapsed_ms": 10126.20735
+          }
+        ],
+        "cold_first_page_ms": [
+          6.493514
+        ],
+        "warm_first_page_ms": [
+          7.254451,
+          7.49621,
+          7.424759
+        ],
+        "cold_search_ms": [
+          25.173107
+        ],
+        "warm_search_ms": [
+          17.762987,
+          19.575782,
+          19.641443
+        ],
+        "after_browsing": {
+          "elapsed_s": 1.0007205180008896,
+          "rss_bytes": {
+            "daemon": 37625856,
+            "tui": 0,
+            "holders": 0,
+            "fixture_adapters": 0,
+            "local_tools": 0,
+            "children": 0
+          },
+          "cpu_percent_one_core": {
+            "daemon": 0.9992800007715151,
+            "tui": 0.0,
+            "holders": 0.0,
+            "fixture_adapters": 0.0,
+            "local_tools": 0.0,
+            "children": 0.0
+          }
+        }
+      },
+      "loadavg_before": [
+        0.4833984375,
+        0.615234375,
+        0.7138671875
+      ],
+      "status": "measured"
+    }
+  ],
+  "workload": {
+    "library_entries": 10000,
+    "seed": 14,
+    "nodes": 128,
+    "edges": 512,
+    "query": "item-09999",
+    "terminal_cells": [
+      [
+        80,
+        24
+      ],
+      [
+        160,
+        48
+      ]
+    ]
+  },
+  "resumed": {
+    "started_utc": "2026-12-31T20:17:51.283425+00:00",
+    "original_rep": 1,
+    "combined_rep": 2,
+    "variant": "indexed",
+    "case": "metadata"
+  },
+  "summary": [
+    {
+      "variant": "studio",
+      "case": "80x24",
+      "measured_runs": 2,
+      "planned_runs": 2,
+      "metrics": {
+        "cold_first_page_ms": {
+          "n": 2,
+          "min": 233.754064,
+          "max": 246.013246,
+          "mean": 239.883655,
+          "stdev": 6.129591000000005,
+          "variance": 37.57188582728106,
+          "p95": 246.013246,
+          "misses": null
+        },
+        "warm_first_page_ms": {
+          "n": 8,
+          "min": 190.480854,
+          "max": 222.423152,
+          "mean": 207.83996975,
+          "stdev": 11.451653765815418,
+          "variance": 131.14037397211445,
+          "p95": 222.423152,
+          "misses": 8,
+          "target_met": false
+        },
+        "cold_search_ms": {
+          "n": 2,
+          "min": 16.915682,
+          "max": 17.98238,
+          "mean": 17.449030999999998,
+          "stdev": 0.5333489999999994,
+          "variance": 0.28446115580099934,
+          "p95": 17.98238,
+          "misses": null
+        },
+        "warm_search_ms": {
+          "n": 6,
+          "min": 15.799769,
+          "max": 17.615447,
+          "mean": 17.052076166666666,
+          "stdev": 0.6324184419642367,
+          "variance": 0.39995308573647265,
+          "p95": 17.615447,
+          "misses": null
+        }
+      }
+    },
+    {
+      "variant": "library-ui",
+      "case": "80x24",
+      "measured_runs": 2,
+      "planned_runs": 2,
+      "metrics": {
+        "cold_first_page_ms": {
+          "n": 2,
+          "min": 978.799667,
+          "max": 993.141847,
+          "mean": 985.970757,
+          "stdev": 7.171089999999992,
+          "variance": 51.42453178809989,
+          "p95": 993.141847,
+          "misses": null
+        },
+        "warm_first_page_ms": {
+          "n": 8,
+          "min": 17.03861,
+          "max": 58.975721,
+          "mean": 35.320857625,
+          "stdev": 10.78205850452082,
+          "variance": 116.25278559490974,
+          "p95": 58.975721,
+          "misses": 0,
+          "target_met": true
+        },
+        "cold_search_ms": {
+          "n": 2,
+          "min": 88.945208,
+          "max": 111.542797,
+          "mean": 100.2440025,
+          "stdev": 11.2987945,
+          "variance": 127.66275715323025,
+          "p95": 111.542797,
+          "misses": null
+        },
+        "warm_search_ms": {
+          "n": 6,
+          "min": 15.783617,
+          "max": 20.202504,
+          "mean": 17.285987833333333,
+          "stdev": 1.451965105384931,
+          "variance": 2.1082026672554735,
+          "p95": 20.202504,
+          "misses": null
+        }
+      }
+    },
+    {
+      "variant": "studio",
+      "case": "160x48",
+      "measured_runs": 2,
+      "planned_runs": 2,
+      "metrics": {
+        "cold_first_page_ms": {
+          "n": 2,
+          "min": 233.532128,
+          "max": 238.869451,
+          "mean": 236.20078949999998,
+          "stdev": 2.668661499999999,
+          "variance": 7.121754201582244,
+          "p95": 238.869451,
+          "misses": null
+        },
+        "warm_first_page_ms": {
+          "n": 8,
+          "min": 182.361542,
+          "max": 212.381378,
+          "mean": 191.703073125,
+          "stdev": 9.711586816523894,
+          "variance": 94.3149184948807,
+          "p95": 212.381378,
+          "misses": 8,
+          "target_met": false
+        },
+        "cold_search_ms": {
+          "n": 2,
+          "min": 16.932225,
+          "max": 17.54551,
+          "mean": 17.238867499999998,
+          "stdev": 0.3066425000000006,
+          "variance": 0.09402962280625037,
+          "p95": 17.54551,
+          "misses": null
+        },
+        "warm_search_ms": {
+          "n": 6,
+          "min": 17.117924,
+          "max": 19.247707,
+          "mean": 17.967958,
+          "stdev": 0.7127898679229852,
+          "variance": 0.5080693958136666,
+          "p95": 19.247707,
+          "misses": null
+        }
+      }
+    },
+    {
+      "variant": "library-ui",
+      "case": "160x48",
+      "measured_runs": 2,
+      "planned_runs": 2,
+      "metrics": {
+        "cold_first_page_ms": {
+          "n": 2,
+          "min": 934.384954,
+          "max": 1108.330972,
+          "mean": 1021.3579629999999,
+          "stdev": 86.97300899999999,
+          "variance": 7564.30429451408,
+          "p95": 1108.330972,
+          "misses": null
+        },
+        "warm_first_page_ms": {
+          "n": 8,
+          "min": 16.970667,
+          "max": 30.303036,
+          "mean": 21.99358075,
+          "stdev": 6.009139741129876,
+          "variance": 36.10976042842644,
+          "p95": 30.303036,
+          "misses": 0,
+          "target_met": true
+        },
+        "cold_search_ms": {
+          "n": 2,
+          "min": 93.832653,
+          "max": 94.204048,
+          "mean": 94.0183505,
+          "stdev": 0.1856975000000034,
+          "variance": 0.034483561506251266,
+          "p95": 94.204048,
+          "misses": null
+        },
+        "warm_search_ms": {
+          "n": 6,
+          "min": 16.464407,
+          "max": 18.594801,
+          "mean": 17.293397666666667,
+          "stdev": 0.7713413139675728,
+          "variance": 0.5949674226332216,
+          "p95": 18.594801,
+          "misses": null
+        }
+      }
+    },
+    {
+      "variant": "indexed",
+      "case": "metadata",
+      "measured_runs": 2,
+      "planned_runs": 2,
+      "metrics": {
+        "cold_first_page_ms": {
+          "n": 2,
+          "min": 6.493514,
+          "max": 6.710172,
+          "mean": 6.601843000000001,
+          "stdev": 0.1083289999999999,
+          "variance": 0.011735172240999977,
+          "p95": 6.710172,
+          "misses": null
+        },
+        "warm_first_page_ms": {
+          "n": 6,
+          "min": 5.851864,
+          "max": 7.49621,
+          "mean": 6.782001666666667,
+          "stdev": 0.6677710802384967,
+          "variance": 0.4459182156028889,
+          "p95": 7.49621,
+          "misses": 0,
+          "target_met": true
+        },
+        "cold_search_ms": {
+          "n": 2,
+          "min": 19.446292,
+          "max": 25.173107,
+          "mean": 22.3096995,
+          "stdev": 2.863407500000001,
+          "variance": 8.199102511056255,
+          "p95": 25.173107,
+          "misses": null
+        },
+        "warm_search_ms": {
+          "n": 6,
+          "min": 16.597829,
+          "max": 20.891616,
+          "mean": 18.682205,
+          "stdev": 1.4668788358744331,
+          "variance": 2.151733519136332,
+          "p95": 20.891616,
+          "misses": null
+        }
+      }
+    }
+  ],
+  "gate": {
+    "passed": true,
+    "blockers": []
+  }
+}

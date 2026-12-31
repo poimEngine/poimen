@@ -14,6 +14,7 @@ struct Version {
     error: Option<String>,
 }
 
+#[derive(Clone)]
 pub struct Draft {
     pub base: Arc<str>,
     pub file_base: Option<String>,

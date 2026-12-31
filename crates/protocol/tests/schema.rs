@@ -1174,6 +1174,11 @@ fn examples() -> Vec<(Operation, Reply)> {
             Operation::NativeModels { account: "work".into() },
             Reply::NativeModels { account: "work".into(), models: vec!["example".into()] },
         ),
+        (
+            Operation::FlowLibrary {workspace:"w1".into(),scope:v2::library::Scope::User,
+                command:v2::library::Command::Gallery {query:"review".into(),offset:0,anchor:None}},
+            Reply::FlowLibrary {result:v2::library::Answer::Gallery{rows:vec![],total:0,snapshot:0,position:None}},
+        ),
     ]
 }
 

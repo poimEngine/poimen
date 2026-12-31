@@ -31,6 +31,7 @@ pub const VERSIONS: &[u32] = &[2, 1];
 pub const CAPABILITIES: &[&str] = &[
     "client_manage",
     library::CAPABILITY,
+    library::GALLERY_CAPABILITY,
     "list_resources",
     "get_resource",
     "watch",
@@ -735,6 +736,10 @@ impl Operation {
             Self::ThreadSteer { .. } => "thread_steer",
             Self::ThreadRequests { .. } => "thread_requests",
             Self::ThreadAnswer { .. } => "thread_answer",
+            Self::FlowLibrary {
+                command: library::Command::Gallery { .. },
+                ..
+            } => library::GALLERY_CAPABILITY,
             Self::FlowLibrary { .. } => library::CAPABILITY,
             Self::ClientManage { .. } => "client_manage",
             Self::ThreadHandoff { .. } => "thread_handoff",
