@@ -1,4 +1,9 @@
-# Flujos de agentes v1 y v2
+# Agent flows
+
+Flow v3 adds executable relationships and canvas notes. See the [v3 authoring format](flow-v3.md) and [runtime contract](relationship-runtime.md).
+
+## Legacy Flow v1 and v2
+
 
 El [documento de ejemplo](../../tests/fixtures/flows/review.json) representa una tarea v1 con dos ramas y una revisión. Un editor puede leerlo, mover nodos y guardar el resultado sin arrancar el daemon, una terminal o un proveedor. El [esquema JSON](flow.schema.json) describe la estructura de **v1** y **v2**. La [validación de dominio](../../crates/domain/src/flow.rs) comprueba además las relaciones y devuelve todos los problemas con gravedad (`error`/`warning`) y ruta del campo.
 

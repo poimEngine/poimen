@@ -26,10 +26,10 @@ pub(super) struct Frames {
 }
 
 impl Frames {
-    pub(super) fn create(dir: &Path) -> io::Result<Self> {
+    pub(super) fn create(dir: &Path, queued_bytes: Option<u64>) -> io::Result<Self> {
         Ok(Self {
             inner: Mutex::new(Inner {
-                journal: Journal::create(dir)?,
+                journal: Journal::create(dir, queued_bytes)?,
                 closed: false,
                 waiters: 0,
             }),

@@ -12,8 +12,17 @@ Pulsa `Ctrl-b` y luego `:` para abrir la paleta desde una terminal. En `NAV` bas
 | Git, PR e issues | `G` abre cambios por worktree, diff, preparación de archivos y commit. `:issue URL [rol]` muestra una vista previa. | `poimen pr show/create/propose/link` y `poimen issue start/comment/assign/close`. La revisión, autorización, ejecución y limpieza de scripts se hacen con `poimen worktree`. |
 | Configuración y plugins | `:reload`, configuración de red y `:plugins` para revisar, aprobar, recargar y detener plugins. | `poimen config init/path/show/check/explain`, `poimen vendor list` y `poimen plugin check`. Edita los atajos y el tema en los archivos de configuración. |
 | Roles y habilidades | `R`, `S`, `:spawn`, `:role new`, `:role add-skill`, `:skill new`, `:skill global` y `:catalog` para revisar e intercambiar definiciones. | Quitar una habilidad de un rol o eliminar el rol con `poimen role remove-skill/delete`. Para deshabilitar, restablecer o explicar una habilidad usa `poimen skill disable/reset/explain`. |
-| Conversaciones | `C` o `:chat` abre hilos, mensajes, permisos, solicitudes y cola. | `poimen thread rename/close/delete` administra el ciclo de vida del hilo. Salir del chat con Esc no elimina la conversación. |
+| [Conversations](tui-threads.md) | `C` or `:chat` opens threads. Press `F1` for actions, `Tab` to switch views, `/` to find a turn or `Ctrl+O` to attach files. You can rename a thread or close its agent from the action menu. | `poimen thread delete T --yes` deletes the thread. `poimen thread read T` retrieves older text. |
+| Cuentas y uso | Desde `Actions` (busca «cuentas», «uso», «límites» o el proveedor) o con `:accounts` y `:usage`. Agrupa por producto y cuenta, distingue predeterminada (`*`) de activa (`[USO]`), muestra porcentajes, reinicios, antigüedad e historial por hora, día, semana o mes, y permite añadir, elegir, verificar, renombrar o desvincular confirmando el alcance sin tocar procesos ya abiertos. | `poimen account login ALIAS` ejecuta el inicio de sesión oficial del proveedor; `poimen account quota` y `poimen account history` consultan las lecturas en JSON o tabla desde la CLI. |
 | Flujos y agentes | `P` abre patrones. `:work` permite seguir ejecuciones, consultar resultados, responder, cancelar y reanudar. `:work submit` revisa el flujo antes de iniciarlo. | `poimen pattern plan` genera el plan por CLI. La mensajería entre agentes, las esperas y las operaciones autenticadas de `agent coord` tienen su propia interfaz de programación. |
+
+## Recorrido rápido: Cuentas y uso desde Actions
+
+1. Abre **Actions** (`F1`, `Space` en `NAV` o botón `[Actions]`) y escribe `cuentas`, `uso`, `límites` o el nombre del proveedor (`claude`, `codex`, `antigravity`, `gemini`), o ejecuta `:accounts` / `:usage`.
+2. Recorre la lista con `j`/`k`, flechas o la rueda del ratón: la cabecera de columnas y el indicador de posición (`1/5`) permanecen visibles en terminales de `80×24` y en modo ASCII puro.
+3. Pulsa `d` o `Enter` para abrir **Detalles** y `h` (o teclas `1`–`4`) para consultar el **Historial** por hora, día, semana o mes, con origen, cobertura y separación estricta entre cuota del proveedor, créditos prepago, gasto por API y actividad local (`observed_by_poimen`).
+4. Pulsa `e` (**Elegir**) para seleccionar el perfil de los nuevos agentes e hilos del workspace, `a` (**Agregar**) o `m` (**Gestionar**) para verificar, conectar, renombrar, fijar como predeterminada o desvincular; cada cambio confirma su alcance y conserva intactos los procesos ya abiertos.
+5. Pulsa `Esc` para volver a la vista anterior sin desplazar la conversación ni perder el borrador de `:chat`.
 
 ## Prioridades sugeridas
 

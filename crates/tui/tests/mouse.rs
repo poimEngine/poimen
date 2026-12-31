@@ -265,3 +265,30 @@ fn sgr_and_x10_mouse_encoding_match_terminal_standards() {
     .unwrap();
     assert_eq!(x10, vec![0x1b, b'[', b'M', 34, 35, 36]);
 }
+
+#[test]
+fn footer_counts_live_sessions_once_and_marks_partial_telemetry() {
+    let (mut state, _, _) = split_state();
+    let (_, full) = render_metrics(&state, 80, 24);
+    assert!(
+        full.contains("Sessions 2  |  PIDs 2  |  RAM 20.0 MiB"),
+        "{full}"
+    );
+    state.sessions[1].child_pid = state.sessions[0].child_pid;
+    state.sessions[1].memory_bytes = None;
+    state.sessions.push(state.sessions[0].clone());
+    state.focus = FocusMode::Command;
+    let (_, partial) = render_metrics(&state, 80, 24);
+    assert!(
+        partial.contains("Sessions 2  |  PIDs 1  |  RAM 8.0 MiB + ?"),
+        "{partial}"
+    );
+    state.sessions[1].child_pid = None;
+    let (_, compact) = render_metrics(&state, 48, 20);
+    assert!(compact.contains("PTY 2 | PID 1+? | RAM 8.0 MiB + ?"));
+    state.sessions[1].state = StateInfo::Failed;
+    let (_, live) = render_metrics(&state, 80, 24);
+    assert!(live.contains("Sessions 1  |  PIDs 1  |  RAM 8.0 MiB"));
+    state.tui.show_footer = false;
+    assert!(!render_metrics(&state, 80, 24).1.contains("All PTYs"));
+}

@@ -1,5 +1,8 @@
 //! Shared role preflight and private launch files for CLI and TUI.
 //! Metadata is descriptive. Only the authenticated daemon can grant permissions.
+pub mod codex_login;
+mod local_rpc;
+pub(crate) mod native_catalog;
 pub mod worktree_scripts;
 use poimen_config::{
     Config, PermissionCeiling, RoleSpec, SkillTier, load_skill_catalog, project_skills_dir,

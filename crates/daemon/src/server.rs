@@ -7,7 +7,14 @@ mod checks;
 mod mcp;
 use crate::store::coordination::Scope;
 use poimen_protocol::coordination::{COORDINATION, EVIDENCE};
+mod antigravity_quota;
+mod claude_quota;
 mod clients;
+pub use claude_quota::{
+    install_statusline_bridge as install_claude_statusline_bridge,
+    remove_statusline_bridge as remove_claude_statusline_bridge,
+};
+mod codex_quota;
 mod control;
 mod conversation;
 mod delegation;
@@ -18,6 +25,7 @@ mod patterns;
 mod plugins;
 mod pr_feedback;
 mod pressure;
+mod quota;
 use page::Page;
 use poimen_protocol::PageCursor;
 mod recovery;
@@ -110,6 +118,7 @@ struct Registry {
 // Lock order when both are needed: registry, then store. Never keep a
 // store guard across a registry lookup (including temporaries in a match).
 struct Shared {
+    flow_wake: std::sync::mpsc::SyncSender<()>,
     capacity_wake: std::sync::mpsc::SyncSender<()>,
     capacity_refresh: Mutex<BTreeMap<String, std::time::Instant>>,
     key: Arc<poimen_local::ListenerKey>,
@@ -120,6 +129,7 @@ struct Shared {
     result_ready: Condvar,
     delegating: Mutex<BTreeMap<String, Weak<Mutex<()>>>>,
     control: control::Hub,
+    quota: quota::QuotaCache,
     git: Arc<crate::git::Service>,
     patterns: std::sync::mpsc::SyncSender<()>,
     plugins: plugins::Supervisor,
@@ -239,8 +249,10 @@ fn serve_inner(
         plugins.pids.clone(),
     )?;
     let (patterns, wake) = std::sync::mpsc::sync_channel(1);
+    let (flow_wake, flow_events) = std::sync::mpsc::sync_channel(1);
     let (capacity_wake, capacity_events) = std::sync::mpsc::sync_channel(1);
     let shared = Arc::new(Shared {
+        flow_wake,
         capacity_wake,
         capacity_refresh: Mutex::default(),
         patterns,
@@ -255,6 +267,7 @@ fn serve_inner(
         result_ready: Condvar::new(),
         delegating: Mutex::default(),
         control: control::Hub::default(),
+        quota: quota::QuotaCache::default(),
         git: Default::default(),
         registry,
         refresh,
@@ -274,6 +287,7 @@ fn serve_inner(
     });
 
     event_runs::recover(&shared)?;
+    event_runs::start_scheduler(Arc::downgrade(&shared), flow_events)?;
     recovery::start(Arc::downgrade(&shared))?;
     patterns::start(Arc::downgrade(&shared), wake)?;
     plugins::start(Arc::downgrade(&shared))?;
@@ -729,9 +743,9 @@ fn handle_client(shared: Arc<Shared>, mut conn: UnixStream, client_id: ClientId)
 }
 
 #[allow(clippy::too_many_arguments)]
-fn handle_create(
+fn handle_create<'a>(
     shared: &Shared,
-    requester: &UnixStream,
+    requester: impl Into<capacity::Caller<'a>>,
     program: &str,
     args: &[String],
     cwd: Option<&str>,
@@ -862,7 +876,7 @@ fn handle_create(
     }
     let launch = match capacity::reserve(
         shared,
-        capacity::Caller::Client(requester),
+        requester.into(),
         request_id,
         &digest,
         reservation,
@@ -890,6 +904,18 @@ fn start_reserved(
     // On pipes, without a terminal.
     frames: bool,
 ) -> ResponseBody {
+    let frame_budget = if frames {
+        let budget = lock(&shared.store).flow_chat_buffer(launch.id);
+        match budget {
+            Ok(bytes) => bytes,
+            Err(_) => {
+                launch.abandon(shared, "flow chat budget unavailable");
+                return err(ErrorCode::Internal, "flow chat budget unavailable");
+            }
+        }
+    } else {
+        None
+    };
     let capacity::Launch { uid, id, dir, ctx } = launch;
     if let Some(scope) = scope {
         let registration = lock(&shared.store).bind_agent(id, ctx.pane, uid, scope);
@@ -931,6 +957,7 @@ fn start_reserved(
         cwd,
         extra_env,
         frames,
+        frame_budget,
     );
     let mut reg = lock(&shared.registry);
     let Some(entry) = reg.sessions.get_mut(&id) else {

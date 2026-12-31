@@ -913,6 +913,8 @@ impl PatternsStudio {
                     return Err(format!("Agent ID {id:?} already exists"));
                 }
                 p.flow.nodes.push(Node {
+                    outputs: Vec::new(),
+                    join: None,
                     id: id.clone(),
                     role,
                     output: "text".into(),
@@ -1107,6 +1109,8 @@ impl PatternsStudio {
         {
             return Err(format!("Fix {}: {}", err.path, err.message));
         }
+        p.flow
+            .require_supported_version(poimen_domain::flow::VERSION_V3)?;
         let chosen_task = form.val(0).trim();
         let goal = form.val(1).trim().to_owned();
         let task_uid = if chosen_task == "(custom goal)" || chosen_task.is_empty() {
@@ -1126,7 +1130,7 @@ impl PatternsStudio {
         if goal.is_empty() && task_uid.is_none() {
             return Err("Provide a goal or pick a backlog task".into());
         }
-        if p.flow.is_event_driven() {
+        if p.flow.is_event_driven() || p.flow.version == poimen_domain::flow::VERSION_V3 {
             Ok(StudioEffect::RunEventPattern {
                 pattern_name: p.name.clone(),
                 flow: Box::new(p.flow.clone()),

@@ -309,7 +309,7 @@ const HELP_ROWS: &[&str] = &[
     "  :plugins       Local Lua plugins: e approve | r reload | d stop",
     "  Space p        Multi-Role Patterns (:patterns / :pattern run <name> [task])",
     "  :work [workspace] | :work submit FILE REV GOAL  Follow runs and answer",
-    "  C / :chat [workspace]   Talk with an agent and answer what it asks (? there for its keys)",
+    "  C / :chat      Thread | F1 actions | Tab Terminal/Chat | Ctrl-O files | ? help",
     "  :catalog list | show KIND NAME | import | copy | assign | export",
     "Command Palette (:):",
     "  :spawn <role> | :role new | :skill new | :diff | :commit <msg> | :tasks",
@@ -637,7 +637,15 @@ pub fn render(frame: &mut Frame<'_>, state: &ViewState) -> Vec<(SessionId, Rect)
 
 /// Render the full workspace shell and return both inner pane rects and exact clickable hit regions.
 pub fn render_with_layout(frame: &mut Frame<'_>, state: &ViewState) -> LayoutMetrics {
-    let area = frame.area();
+    render_within(frame, frame.area(), state, true)
+}
+
+pub(crate) fn render_within(
+    frame: &mut Frame<'_>,
+    area: Rect,
+    state: &ViewState,
+    shell_focused: bool,
+) -> LayoutMetrics {
     let palette = resolve_palette(&state.theme);
     let mut metrics = LayoutMetrics::default();
 
@@ -649,12 +657,14 @@ pub fn render_with_layout(frame: &mut Frame<'_>, state: &ViewState) -> LayoutMet
             || state.status_message.is_some()
             || matches!(state.focus, FocusMode::Command | FocusMode::Filter),
     );
+    let stats_h = summary_height(area, state);
     let vertical = Layout::default()
         .direction(Direction::Vertical)
         .constraints([
             Constraint::Length(top_h),
             Constraint::Length(tab_h),
             Constraint::Min(3),
+            Constraint::Length(stats_h),
             Constraint::Length(foot_h),
         ])
         .split(area);
@@ -689,9 +699,19 @@ pub fn render_with_layout(frame: &mut Frame<'_>, state: &ViewState) -> LayoutMet
     };
 
     metrics.pane_area = pane_area;
-    metrics.panes = render_panes(frame, pane_area, state, &palette, &mut metrics.regions);
+    metrics.panes = render_panes(
+        frame,
+        pane_area,
+        state,
+        &palette,
+        &mut metrics.regions,
+        shell_focused,
+    );
+    if stats_h > 0 {
+        render_summary(frame, vertical[3], state, false);
+    }
     if foot_h > 0 {
-        render_footer(frame, vertical[3], state, &palette, &mut metrics.regions);
+        render_footer(frame, vertical[4], state, &palette, &mut metrics.regions);
     }
     if state.overlay != OverlayMode::None {
         // Preserve pane geometry for PTY resizes, but only expose modal actions.
@@ -1596,6 +1616,7 @@ fn render_panes(
     state: &ViewState,
     palette: &Palette,
     regions: &mut Vec<HitRegion>,
+    shell_focused: bool,
 ) -> Vec<(SessionId, Rect)> {
     let visible = state.panes.visible_rects(area);
     if visible.is_empty() {
@@ -1634,7 +1655,7 @@ fn render_panes(
     let focused_id = state.panes.focused();
     let mut inner_rects = Vec::with_capacity(visible.len());
     for (sid, rect) in visible {
-        let is_focused = focused_id == Some(sid);
+        let is_focused = shell_focused && focused_id == Some(sid);
         regions.push(HitRegion {
             rect,
             action: HitAction::FocusPane(sid),
@@ -1768,6 +1789,87 @@ fn render_terminal_pane(
     }
 
     inner
+}
+
+fn summary_height(area: Rect, state: &ViewState) -> u16 {
+    u16::from(state.tui.show_footer && area.height >= 20 && area.width >= 40)
+}
+
+/// Full-screen tools have their own shortcut row. Keep the same session
+/// summary outside their content, without changing the underlying PTY size.
+pub(crate) fn tool_area(frame: &mut Frame<'_>, state: &ViewState, active_thread: bool) -> Rect {
+    tool_area_within(frame, frame.area(), state, active_thread)
+}
+
+pub(crate) fn tool_area_within(
+    frame: &mut Frame<'_>,
+    mut area: Rect,
+    state: &ViewState,
+    active_thread: bool,
+) -> Rect {
+    if summary_height(area, state) > 0 {
+        area.height -= 1;
+        render_summary(
+            frame,
+            Rect::new(area.x, area.bottom(), area.width, 1),
+            state,
+            active_thread,
+        );
+    }
+    area
+}
+
+fn render_summary(frame: &mut Frame<'_>, area: Rect, state: &ViewState, active_thread: bool) {
+    // The daemon supplies one row per live terminal session, independent of
+    // the selected workspace, panes and the presentation of a conversation.
+    let mut sessions = BTreeSet::new();
+    let mut pids = BTreeSet::new();
+    let mut missing_pid = false;
+    let mut memory = 0u64;
+    let mut reported = 0;
+    for session in &state.sessions {
+        if !matches!(
+            session.state,
+            StateInfo::Starting | StateInfo::Running | StateInfo::Stopping
+        ) || !sessions.insert(session.id)
+        {
+            continue;
+        }
+        match session.child_pid.filter(|pid| *pid != 0) {
+            Some(pid) => {
+                pids.insert(pid);
+            }
+            None => missing_pid = true,
+        }
+        if let Some(bytes) = session.memory_bytes {
+            memory = memory.saturating_add(bytes);
+            reported += 1;
+        }
+    }
+    let count = sessions.len();
+    let processes = match (pids.len(), missing_pid) {
+        (0, true) => "?".into(),
+        (n, true) => format!("{n}+?"),
+        (n, false) => n.to_string(),
+    };
+    let ram = match reported {
+        0 => "?".into(),
+        n if n < count => format!("{} + ?", format_bytes_human(memory)),
+        _ => format_bytes_human(memory),
+    };
+    let text = if active_thread && area.width >= 64 {
+        format!(" Open thread 1  |  PTY sessions {count}  |  PIDs {processes}  |  RAM {ram}")
+    } else if area.width >= 64 {
+        format!(" All PTYs  |  Sessions {count}  |  PIDs {processes}  |  RAM {ram}")
+    } else if active_thread {
+        format!(" 1 thread PTY {count} PID {processes} RAM {ram}")
+    } else {
+        format!(" PTY {count} | PID {processes} | RAM {ram}")
+    };
+    frame.render_widget(
+        Paragraph::new(text).style(Style::default().add_modifier(Modifier::BOLD)),
+        area,
+    );
 }
 
 fn render_footer(
