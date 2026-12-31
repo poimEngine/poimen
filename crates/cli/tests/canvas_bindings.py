@@ -31,7 +31,7 @@ if sys.argv[1:] == ["app-server"] or pathlib.Path(sys.argv[0]).name == "claude-a
             "initialize": {"protocolVersion": 1, "agentCapabilities": {"auth": {"status": {}}, "sessionCapabilities": {"options": {}}}},
             "auth/status": {"state": "authenticated", "accounts": [
                 {"active": True, "_meta": {"claudeCode": {"kind": "api_key"}}}]},
-            "account/read": {"account": {"type": "apiKey" if (profile / "wrong-billing").exists() else "chatgpt"}},
+            "account/read": {"account": {"email":"canary-only@example.test", "password":"fixture-password-609", "type": "apiKey" if (profile / "wrong-billing").exists() else "chatgpt"}},
             "model/list": {"data": [{"model": "codex-fixture-2"}, {"model": "hidden", "hidden": True}]},
             "session/options": {"models": {"availableModels": [{"modelId": "claude-fixture-1"}]}},
         }
@@ -123,7 +123,8 @@ def run(root):
         assert (root / "private-profile-claude/discovery.log").read_text().endswith("auth/status\nsession/options\n")
         assert review["preview"] and cli("pattern", "runs", "--workspace", ws)["runs"] == []
         assert not list(root.glob("*.json"))
-        assert "fixture-token-609" not in json.dumps(review)
+        private_details = ("fixture-token-609", "fixture-password-609", "canary-only@example.test", "private-profile-codex", "private-profile-claude")
+        assert all(value not in json.dumps(review) for value in private_details)
         nodes = review["nodes"]
         assert nodes["lead"]["model"] == "claude-fixture-1"
         assert nodes["implement"]["ceiling"] == "edit" and nodes["review"]["ceiling"] == "deny"
@@ -157,6 +158,7 @@ def run(root):
             screen.expect("Review flow launch")
             screen.expect("claude-fixture-1")
             screen.expect("local-only-codex")
+            assert all(value.encode() not in screen.output for value in private_details)
             before_grant = grant.read_text()
             grant.write_text(before_grant.replace('ceiling="edit"', 'ceiling="deny"'))
             try:
@@ -261,7 +263,7 @@ def run(root):
                     "data": base64.b64encode(raw).decode()}
             decoded = base64.b64decode(json.loads(json.dumps(wire))["data"], validate=True)
             assert decoded == raw
-            for secret in (b"fixture-token-609", b"local-only-", b"private-profile-", b"account_id"):
+            for secret in (*[value.encode() for value in private_details], b"local-only-", b"account_id"):
                 assert secret not in decoded
             args = ["catalog", "import", "pattern", "imported-" + extension, str(export), "--project"]
             cli(*args, "--accept", cli(*args)["receipt"])

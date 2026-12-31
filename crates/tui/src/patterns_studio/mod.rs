@@ -8,17 +8,22 @@
 //!   coordinator toggle, agent/topic form with `$EDITOR` persona editing)
 //! - Create from scratch or template, duplicate, delete, save to project/user showing exact path
 //!   (built-ins remain read-only)
-//! - Live validation with exact field paths, read-only TOML preview, and launch with goal or task.
+//! - Live validation with exact field paths, editable TOML draft, and launch with goal or task.
 
 pub mod diagram;
+pub mod draft;
 pub mod forms;
+mod library;
+pub mod proposal;
+mod recovery;
 mod run;
+mod source;
 
-use crossterm::event::{KeyCode, KeyEvent, KeyEventKind};
+use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use diagram::{RenderedDiagram, render_diagram, render_tree};
 use forms::{FormAction, FormField, FormKind, NEW_ROLE_OPTION, StudioForm};
 use poimen_config::patterns::{
-    self, PatternScope, PatternTier, ResolvedPattern, preview_toml, validate_flow_with_config,
+    self, PatternScope, PatternTier, ResolvedPattern, validate_flow_with_config,
 };
 use poimen_config::{Config, PermissionCeiling};
 use poimen_domain::flow::{Diagnostic, Flow, FlowKind, Node, TopicSpec};
@@ -58,6 +63,8 @@ pub enum StudioFocus {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CanvasView {
     Diagram,
+    Spatial,
+    Proposal,
     Tree,
     Guide,
     Toml,
@@ -67,15 +74,19 @@ impl CanvasView {
     pub fn label(self) -> &'static str {
         match self {
             Self::Diagram => "Diagram",
+            Self::Proposal => "Assistant",
+            Self::Spatial => "Canvas",
             Self::Tree => "Tree",
             Self::Guide => "Guide",
-            Self::Toml => "TOML (RO)",
+            Self::Toml => "TOML",
         }
     }
 
     pub fn next(self) -> Self {
         match self {
-            Self::Diagram => Self::Tree,
+            Self::Diagram => Self::Spatial,
+            Self::Spatial => Self::Proposal,
+            Self::Proposal => Self::Tree,
             Self::Tree => Self::Guide,
             Self::Guide => Self::Toml,
             Self::Toml => Self::Diagram,
@@ -95,6 +106,7 @@ pub struct BacklogTaskChoice {
 /// Action returned by the studio to the hosting TUI loop.
 #[derive(Clone, Debug)]
 pub enum StudioEffect {
+    AskAssistant(proposal::AssistantRequest),
     Stay,
     Close,
     /// Suspend TUI, edit `initial` in `$EDITOR`, then call `apply_editor_result`.
@@ -123,6 +135,7 @@ pub struct PatternsStudio {
     pub config: Config,
     pub patterns: Vec<ResolvedPattern>,
     pub filter: String,
+    visible: Vec<usize>,
     pub selected_pattern: usize,
     pub focus: StudioFocus,
     pub view: CanvasView,
@@ -134,19 +147,51 @@ pub struct PatternsStudio {
     pub form: Option<StudioForm>,
     pub editor_field: Option<usize>,
     pub backlog_tasks: Vec<BacklogTaskChoice>,
+    pub task_context: Option<BacklogTaskChoice>,
+    pub last_used: BTreeMap<String, i64>,
     pub node_states: BTreeMap<String, String>,
     pub notice: String,
+    pub draft: Option<draft::Draft>,
+    library: Option<library::Library>,
+    recovery: Option<recovery::Recovery>,
+    checkpoint_due: Option<std::time::Instant>,
+    pub future_run: Option<String>,
+    run_request: Option<poimen_sdk::control::Uuid>,
+    source_editing: bool,
+    proposal: proposal::Panel,
+    layout: diagram::CanvasLayout,
+    viewport: diagram::Viewport,
+    port_offset: usize,
 }
 
 impl PatternsStudio {
     pub fn open(config_root: &Path, cwd: &Path, config: &Config) -> Result<Self, String> {
-        let mut studio = Self {
+        let mut studio = Self::new(config_root, cwd, config);
+        studio.reload_patterns(None)?;
+        Ok(studio)
+    }
+
+    pub fn connected(
+        config_root: &Path,
+        cwd: &Path,
+        config: &Config,
+        socket: &Path,
+        workspace: String,
+    ) -> Result<Self, String> {
+        let mut studio = Self::new(config_root, cwd, config);
+        studio.attach_library(socket, workspace)?;
+        Ok(studio)
+    }
+
+    fn new(config_root: &Path, cwd: &Path, config: &Config) -> Self {
+        Self {
             launch_review: None,
             config_root: config_root.to_path_buf(),
             cwd: cwd.to_path_buf(),
             config: config.clone(),
             patterns: Vec::new(),
             filter: String::new(),
+            visible: Vec::new(),
             selected_pattern: 0,
             focus: StudioFocus::Gallery,
             view: CanvasView::Diagram,
@@ -158,11 +203,92 @@ impl PatternsStudio {
             form: None,
             editor_field: None,
             backlog_tasks: Vec::new(),
+            task_context: None,
+            last_used: BTreeMap::new(),
             node_states: BTreeMap::new(),
             notice: String::new(),
+            draft: None,
+            library: None,
+            recovery: None,
+            checkpoint_due: None,
+            future_run: None,
+            run_request: None,
+            source_editing: false,
+            proposal: Default::default(),
+            layout: Default::default(),
+            viewport: Default::default(),
+            port_offset: 0,
+        }
+    }
+
+    pub fn for_task(
+        &mut self,
+        task: Option<BacklogTaskChoice>,
+        name: Option<&str>,
+    ) -> Result<(), String> {
+        if let Some(t) = &task {
+            self.set_backlog_tasks(vec![t.clone()]);
+        }
+        self.task_context = task;
+        let resolved = name.map(|s| {
+            self.library
+                .as_ref()
+                .and_then(|lib| lib.name_for_id(s))
+                .unwrap_or(s)
+                .to_owned()
+        });
+        let name = resolved.as_deref();
+        self.reload_patterns(name)?;
+        self.focus = if self
+            .current_pattern()
+            .is_some_and(|p| Some(p.name.as_str()) == name)
+        {
+            StudioFocus::Canvas
+        } else {
+            StudioFocus::Gallery
         };
-        studio.reload_patterns(None)?;
-        Ok(studio)
+        Ok(())
+    }
+
+    /// A running graph is immutable. Seed an independent editable working copy
+    /// from its pinned graph even when the original library item has changed.
+    pub fn edit_after_run(&mut self, run: &str, name: &str, flow: &Flow) -> Result<(), String> {
+        let uid = run
+            .parse::<poimen_sdk::control::Uuid>()
+            .map_err(|_| "Invalid run identity")?;
+        let resolved = self
+            .library
+            .as_ref()
+            .and_then(|lib| lib.name_for_id(name))
+            .unwrap_or(name)
+            .to_owned();
+        let name = resolved.as_str();
+        self.filter.clear();
+        self.update_filter();
+        if let Some(pos) = self
+            .patterns
+            .iter()
+            .position(|p| p.name == name && &p.flow == flow && p.tier != PatternTier::Builtin)
+        {
+            self.selected_pattern = pos;
+        } else {
+            let next = format!("{}-next", name.chars().take(48).collect::<String>());
+            self.selected_pattern = self.patterns.len();
+            self.patterns.push(ResolvedPattern {
+                name: next,
+                tier: PatternTier::Project,
+                layers: vec![],
+                path: None,
+                flow: flow.clone(),
+            });
+            self.update_filter();
+        }
+        self.future_run = Some(uid.to_string());
+        self.open_draft()?;
+        self.focus = StudioFocus::Canvas;
+        self.view = CanvasView::Spatial;
+        self.notice = format!("Future revision from run {uid}");
+        Ok(())
     }
 
     pub fn set_backlog_tasks(&mut self, tasks: Vec<BacklogTaskChoice>) {
@@ -170,7 +296,15 @@ impl PatternsStudio {
     }
 
     pub fn reload_patterns(&mut self, select_name: Option<&str>) -> Result<(), String> {
-        let mut all = patterns::resolve_all_patterns(&self.config_root, &self.cwd)?;
+        self.future_run = None;
+        let mut all = match &mut self.library {
+            Some(lib) => {
+                let all = lib.catalog(&self.config_root, &self.cwd)?;
+                lib.search(&self.filter)?;
+                all
+            }
+            None => patterns::resolve_all_patterns(&self.config_root, &self.cwd)?,
+        };
         // Show project first, then user, then event-driven built-ins, then v1 DAG built-ins.
         all.sort_by_key(|p| {
             let tier_rank = match p.tier {
@@ -181,6 +315,7 @@ impl PatternsStudio {
             (tier_rank, !p.flow.is_event_driven(), p.name.clone())
         });
         self.patterns = all;
+        self.update_filter();
         if let Some(target) = select_name {
             let filtered = self.filtered_indices();
             if let Some(pos) = filtered
@@ -196,18 +331,28 @@ impl PatternsStudio {
         self.connect_source = None;
         self.selected_node = 0;
         self.scroll_y = 0;
-        self.recompute_diagnostics();
+        self.open_draft()?;
         Ok(())
     }
 
-    pub fn filtered_indices(&self) -> Vec<usize> {
+    pub fn filtered_indices(&self) -> &[usize] {
+        &self.visible
+    }
+
+    fn update_filter(&mut self) {
         let needle = self.filter.trim().to_ascii_lowercase();
-        self.patterns
+        self.visible = self
+            .patterns
             .iter()
             .enumerate()
             .filter(|(_, p)| {
                 needle.is_empty()
                     || p.name.to_ascii_lowercase().contains(&needle)
+                    || self.library.as_ref().is_some_and(|lib| lib.found(p))
+                    || p.flow
+                        .nodes
+                        .iter()
+                        .any(|n| n.role.to_ascii_lowercase().contains(&needle))
                     || p.tier.as_str().contains(&needle)
                     || p.flow
                         .summary
@@ -259,7 +404,76 @@ impl PatternsStudio {
         };
     }
 
+    fn open_draft(&mut self) -> Result<(), String> {
+        self.proposal = Default::default();
+        self.draft = None;
+        self.checkpoint_due = None;
+        self.recovery = None;
+        self.source_editing = false;
+        self.draft = match self.current_pattern().cloned() {
+            Some(p) if p.path.is_some() && self.library.is_some() => {
+                Some(self.library.as_mut().unwrap().read(&p)?)
+            }
+            Some(p) => Some(draft::Draft::open(&p)?),
+            None => None,
+        };
+        self.layout = self
+            .current_pattern()
+            .map(|p| diagram::CanvasLayout::new(&p.flow))
+            .unwrap_or_default();
+        self.viewport = Default::default();
+        self.port_offset = 0;
+        self.recompute_diagnostics();
+        self.recover_draft()
+    }
+
+    fn sync_from_draft(&mut self) {
+        let Some(draft) = self.draft.as_ref() else {
+            return;
+        };
+        self.dirty = draft.dirty();
+        if self.recovery.is_some() {
+            self.checkpoint_due =
+                Some(std::time::Instant::now() + std::time::Duration::from_millis(400));
+        }
+        let flow = draft.graph().clone();
+        self.selected_node = self
+            .selected_node
+            .min(diagram::len(&flow).saturating_sub(1));
+        self.layout = diagram::CanvasLayout::new(&flow);
+        self.viewport.invalidate();
+        if let Some(p) = self.current_pattern_mut() {
+            p.flow = flow;
+        }
+        self.recompute_diagnostics();
+    }
+
+    fn finish_graph_edit(&mut self) {
+        let Some(flow) = self.current_pattern().map(|p| p.flow.clone()) else {
+            return;
+        };
+        if let Some(draft) = self.draft.as_mut()
+            && let Err(e) = draft.patch(&flow)
+        {
+            self.notice = e;
+        }
+        self.sync_from_draft();
+    }
+
+    fn ensure_valid_source(&self) -> Result<(), String> {
+        let draft = self.draft.as_ref().ok_or("No source draft available")?;
+        if let Some(e) = draft.error() {
+            return Err(format!("Stale preview: {e}"));
+        }
+        Ok(())
+    }
+
     fn ensure_editable(&self) -> Result<(), String> {
+        self.ensure_valid_source()?;
+        self.ensure_writable()
+    }
+
+    fn ensure_writable(&self) -> Result<(), String> {
         let p = self
             .current_pattern()
             .ok_or_else(|| "No pattern selected".to_owned())?;
@@ -369,11 +583,104 @@ impl PatternsStudio {
         }
         self.notice.clear();
 
+        if self.form.is_none()
+            && key.modifiers.contains(KeyModifiers::CONTROL)
+            && matches!(key.code, KeyCode::Char('z' | 'y'))
+        {
+            if let Some(draft) = self.draft.as_mut() {
+                draft.history(key.code == KeyCode::Char('y'));
+            }
+            self.connect_source = None;
+            self.sync_from_draft();
+            return StudioEffect::Stay;
+        }
+        if self.source_editing {
+            self.source_key(key);
+            return StudioEffect::Stay;
+        }
         if self.form.is_some() {
             return self.handle_form_key(key);
         }
 
+        if self.view == CanvasView::Spatial && self.focus == StudioFocus::Canvas {
+            let delta = match key.code {
+                KeyCode::Left => Some((-1, 0)),
+                KeyCode::Right => Some((1, 0)),
+                KeyCode::Up => Some((0, -1)),
+                KeyCode::Down => Some((0, 1)),
+                _ => None,
+            };
+            if let Some((x, y)) = delta {
+                if key.modifiers.contains(KeyModifiers::SHIFT) {
+                    if let Err(e) = self.ensure_editable() {
+                        self.notice = e;
+                    } else {
+                        let idx = self.selected_node;
+                        if let Some(p) = self.current_pattern_mut() {
+                            let mut pos = diagram::position(&p.flow, idx);
+                            pos.x = pos.x.saturating_add(x);
+                            pos.y = pos.y.saturating_add(y);
+                            if let Some(n) = p.flow.nodes.get_mut(idx) {
+                                n.position = Some(pos);
+                                self.finish_graph_edit();
+                            } else {
+                                self.notice = "Topic position follows the layout".into();
+                            }
+                        }
+                    }
+                } else {
+                    self.viewport.pan(x * 4, y * 2);
+                }
+                return StudioEffect::Stay;
+            }
+            match key.code {
+                KeyCode::Char('+') => self.viewport.zoom(1.25),
+                KeyCode::Char('-') => self.viewport.zoom(0.8),
+                KeyCode::Char('f') => self.viewport.fit(&self.layout),
+                KeyCode::Char(']') => {
+                    self.port_offset = (self.port_offset + 1).min(
+                        self.layout
+                            .ports(self.selected_node)
+                            .count()
+                            .saturating_sub(1),
+                    )
+                }
+                KeyCode::Char('[') => self.port_offset = self.port_offset.saturating_sub(1),
+                _ => {}
+            }
+        }
+        if matches!(key.code, KeyCode::Char('r' | 'w' | 'y'))
+            && let Err(e) = self.ensure_valid_source()
+        {
+            self.notice = e;
+            return StudioEffect::Stay;
+        }
+        if self.dirty && matches!(key.code, KeyCode::Char('/' | 'N')) {
+            self.notice = "Save the draft or undo its edits before switching patterns".into();
+            return StudioEffect::Stay;
+        }
         match key.code {
+            KeyCode::Char('i') if self.view == CanvasView::Toml => self.begin_source(),
+            KeyCode::Char('e') if self.view == CanvasView::Toml => self.begin_source(),
+            KeyCode::Char('R') => self.library_restore(),
+            KeyCode::Char('n') => self.library_rename(),
+            KeyCode::Char('P') => self.prompt(),
+            KeyCode::Char('S') if self.view == CanvasView::Proposal => {
+                match self.request_proposal() {
+                    Ok(e) => return e,
+                    Err(e) => self.notice = e,
+                }
+            }
+            KeyCode::Char('A') if self.view == CanvasView::Proposal => {
+                if let Err(e) = self.apply_proposal() {
+                    self.notice = e;
+                }
+            }
+            KeyCode::Char('b') => {
+                self.view = CanvasView::Spatial;
+                self.focus = StudioFocus::Canvas;
+            }
+            KeyCode::Char('M') => self.jump_to_source(),
             KeyCode::Esc if self.connect_source.is_some() => {
                 self.connect_source = None;
                 self.notice = "Cancelled connection".into();
@@ -382,6 +689,10 @@ impl PatternsStudio {
                 self.focus = StudioFocus::Gallery;
             }
             KeyCode::Esc | KeyCode::Char('q') => {
+                if let Err(e) = self.checkpoint() {
+                    self.notice = e;
+                    return StudioEffect::Stay;
+                }
                 return StudioEffect::Close;
             }
             KeyCode::Char('/') => {
@@ -437,12 +748,26 @@ impl PatternsStudio {
             KeyCode::Char('y') => self.open_duplicate_form(),
             KeyCode::Char('w') => self.open_save_form(),
             KeyCode::Char('D') => self.open_delete_form(),
+            KeyCode::Char('r') if self.future_run.is_some() => {
+                self.notice = "Save this future revision before starting another run".into()
+            }
             KeyCode::Char('r') => self.open_run_form(),
             // Canvas editing actions
             KeyCode::Char('a') => self.open_agent_form(None),
             KeyCode::Char('T') => self.open_topic_form(None),
             KeyCode::Char('e') | KeyCode::Enter => {
                 if self.focus == StudioFocus::Gallery {
+                    if let (Some(task), Some(name)) = (
+                        &self.task_context,
+                        self.current_pattern().map(|p| p.name.clone()),
+                    ) && let Some(lib) = &mut self.library
+                    {
+                        if let Err(e) = lib.select_for_task(&task.uid, &name) {
+                            self.notice = e;
+                            return StudioEffect::Stay;
+                        }
+                        self.notice = format!("Selected {name} for task #{}", task.id);
+                    }
                     self.focus = StudioFocus::Canvas;
                 } else if self.connect_source.is_some() {
                     self.finish_connect();
@@ -484,18 +809,27 @@ impl PatternsStudio {
             let next =
                 (self.selected_pattern as isize + delta).clamp(0, (len - 1) as isize) as usize;
             if next != self.selected_pattern {
+                if self.dirty {
+                    self.notice =
+                        "Save the draft or undo its edits before switching patterns".into();
+                    return;
+                }
+                self.future_run = None;
                 self.selected_pattern = next;
                 self.selected_node = 0;
                 self.connect_source = None;
                 self.scroll_y = 0;
                 self.dirty = false;
-                self.recompute_diagnostics();
+                if let Err(e) = self.open_draft() {
+                    self.notice = e;
+                }
             }
         } else if matches!(self.view, CanvasView::Toml | CanvasView::Guide) {
             self.scroll_y = self.scroll_y.saturating_add_signed(delta);
         } else if let Some(p) = self.current_pattern() {
             let total = diagram::len(&p.flow);
             if total > 0 {
+                self.port_offset = 0;
                 self.selected_node =
                     (self.selected_node as isize + delta).clamp(0, (total - 1) as isize) as usize;
             }
@@ -532,6 +866,53 @@ impl PatternsStudio {
             return;
         };
         let to = self.selected_node;
+        if let Some(p) = self.current_pattern()
+            && !p.flow.is_event_driven()
+            && from != to
+            && let (Some(src), Some(dst)) = (p.flow.nodes.get(from), p.flow.nodes.get(to))
+        {
+            let typed = p.flow.version == poimen_domain::flow::VERSION_V3;
+            let mut ports = dst
+                .inputs
+                .iter()
+                .filter(|i| typed || i.format == src.output)
+                .map(|i| i.name.clone())
+                .collect::<Vec<_>>();
+            let create = "(new input)";
+            ports.push(create.into());
+            let mut fields = vec![
+                FormField::choice(
+                    "Target port",
+                    ports[0].clone(),
+                    ports,
+                    "Select an input; submitting an existing edge disconnects it",
+                ),
+                FormField::text("New input", &src.id, "Used when creating an input"),
+            ];
+            if typed {
+                let outputs = std::iter::once("result".to_owned())
+                    .chain(src.outputs.iter().map(|o| o.name.clone()))
+                    .collect();
+                fields.push(FormField::choice(
+                    "Source port",
+                    "result",
+                    outputs,
+                    "Named output on the source node",
+                ));
+            }
+            self.form = Some(StudioForm::fields(
+                FormKind::Wire { from, to },
+                format!(
+                    "{}.{} ({}) -> {}",
+                    src.id,
+                    if typed { "result" } else { "out" },
+                    src.output,
+                    dst.id
+                ),
+                fields,
+            ));
+            return;
+        }
         let res = self
             .current_pattern_mut()
             .map(|p| diagram::toggle_connection(&mut p.flow, from, to));
@@ -539,7 +920,7 @@ impl PatternsStudio {
             Some(Ok(msg)) => {
                 self.dirty = true;
                 self.notice = msg;
-                self.recompute_diagnostics();
+                self.finish_graph_edit();
             }
             Some(Err(e)) => self.notice = e,
             None => {}
@@ -562,7 +943,7 @@ impl PatternsStudio {
             self.connect_source = None;
             self.dirty = true;
             self.notice = format!("Removed {name} and its links");
-            self.recompute_diagnostics();
+            self.finish_graph_edit();
         }
     }
 
@@ -585,7 +966,7 @@ impl PatternsStudio {
             Some(m) => {
                 self.dirty = true;
                 self.notice = m;
-                self.recompute_diagnostics();
+                self.finish_graph_edit();
             }
             None => self.notice = "Select an agent to toggle starter".into(),
         }
@@ -606,7 +987,7 @@ impl PatternsStudio {
             Some(m) => {
                 self.dirty = true;
                 self.notice = m;
-                self.recompute_diagnostics();
+                self.finish_graph_edit();
             }
             None => self.notice = "Select an agent to make coordinator".into(),
         }
@@ -843,7 +1224,7 @@ impl PatternsStudio {
             return;
         }
         let scope = match p.tier {
-            PatternTier::User => "user",
+            PatternTier::User if self.task_context.is_none() => "user",
             _ => "project",
         };
         self.form = Some(StudioForm::fields(
@@ -886,6 +1267,10 @@ impl PatternsStudio {
     }
 
     fn open_run_form(&mut self) {
+        if self.dirty {
+            self.notice = "Save the draft before starting a run".into();
+            return;
+        }
         let Some(p) = self.current_pattern() else {
             return;
         };
@@ -893,13 +1278,20 @@ impl PatternsStudio {
         for t in &self.backlog_tasks {
             task_opts.push(format!("#{} {} [{}]", t.id, t.title, t.state));
         }
+        let selected = self
+            .task_context
+            .as_ref()
+            .map(|t| format!("#{} {} [{}]", t.id, t.title, t.state))
+            .unwrap_or_else(|| "(custom goal)".to_owned());
+        let title = format!("Run pattern '{}' ({} agents)", p.name, p.flow.nodes.len());
+        self.run_request = Some(poimen_sdk::control::Uuid::now_v7());
         self.form = Some(StudioForm::fields(
             FormKind::RunPattern,
-            format!("Run pattern '{}' ({} agents)", p.name, p.flow.nodes.len()),
+            title,
             vec![
                 FormField::choice(
                     "Backlog task",
-                    "(custom goal)",
+                    selected,
                     task_opts,
                     "←/→ pick a backlog task or leave custom goal",
                 ),
@@ -945,12 +1337,44 @@ impl PatternsStudio {
         };
         let result: Result<StudioEffect, String> = match form.kind {
             FormKind::Filter => {
-                self.filter = form.val(0).trim().to_owned();
+                let query = form.val(0).trim();
+                if let Some(lib) = &mut self.library
+                    && let Err(err) = lib.search(query)
+                {
+                    self.form.as_mut().unwrap().error = Some(err);
+                    return StudioEffect::Stay;
+                }
+                self.filter = query.into();
+                self.update_filter();
                 self.selected_pattern = 0;
                 self.selected_node = 0;
                 self.scroll_y = 0;
-                self.recompute_diagnostics();
-                Ok(StudioEffect::Stay)
+                self.open_draft().map(|()| StudioEffect::Stay)
+            }
+            FormKind::Rename | FormKind::Restore => self.change_library(&form),
+            FormKind::Prompt => self.prepare_prompt(&form),
+            FormKind::Wire { from, to } => {
+                let port = if form.val(0) == "(new input)" {
+                    form.val(1)
+                } else {
+                    form.val(0)
+                };
+                self.current_pattern_mut()
+                    .ok_or_else(|| "No pattern selected".to_owned())
+                    .and_then(|p| {
+                        diagram::wire_output(
+                            &mut p.flow,
+                            from,
+                            to,
+                            form.fields.get(2).map_or("result", |f| &f.value),
+                            port,
+                        )
+                    })
+                    .map(|message| {
+                        self.notice = message;
+                        self.finish_graph_edit();
+                        StudioEffect::Stay
+                    })
             }
             FormKind::EditAgent { index } => self
                 .apply_agent_form(&form, index)
@@ -1070,7 +1494,7 @@ impl PatternsStudio {
         }
         self.dirty = true;
         self.notice = format!("Updated agent '{id}'");
-        self.recompute_diagnostics();
+        self.finish_graph_edit();
         Ok(())
     }
 
@@ -1126,7 +1550,7 @@ impl PatternsStudio {
         }
         self.dirty = true;
         self.notice = format!("Updated topic '#{name}'");
-        self.recompute_diagnostics();
+        self.finish_graph_edit();
         Ok(())
     }
 
@@ -1156,8 +1580,7 @@ impl PatternsStudio {
                 .ok_or_else(|| format!("Unknown template {base:?}"))?
         };
 
-        let saved_path =
-            patterns::save_pattern(&self.config_root, &self.cwd, scope, &name, &flow, false)?;
+        let saved_path = self.write_source(scope, &name, &patterns::preview_toml(&flow)?, false)?;
         self.reload_patterns(Some(&name))?;
         self.focus = StudioFocus::Canvas;
         self.notice = format!("Created '{}' at {}", name, saved_path.display());
@@ -1172,17 +1595,76 @@ impl PatternsStudio {
         };
         let name = form.val(1).trim().to_owned();
         poimen_config::validate_slug(&name)?;
-        let flow = self
-            .current_pattern()
-            .ok_or_else(|| "No pattern selected".to_owned())?
-            .flow
-            .clone();
-        let saved_path =
-            patterns::save_pattern(&self.config_root, &self.cwd, scope, &name, &flow, false)?;
-        self.reload_patterns(Some(&name))?;
+        self.ensure_valid_source()?;
+        let source = self.draft.as_ref().unwrap().source().to_owned();
+        let saved_path = scope
+            .dir(&self.config_root, &self.cwd)
+            .join(format!("{name}.toml"));
+        let original = self.current_pattern().and_then(|p| {
+            (p.tier.as_str() == scope.as_str()
+                && !self.dirty
+                && p.path.as_ref()?.extension()?.to_str() == Some("toml"))
+            .then(|| (p.tier, p.name.clone()))
+        });
+        if let (Some((tier, old)), Some(lib)) = (original, self.library.as_mut()) {
+            let head = lib.head(tier, &old)?;
+            lib.command(
+                tier,
+                poimen_sdk::library::Command::Duplicate {
+                    id: head.id,
+                    revision: head.revision,
+                    name: name.clone(),
+                },
+            )?;
+        } else {
+            self.write_source(scope, &name, &source, false)?;
+        }
+        self.filter.clear();
+        self.reload_scope(scope, &name)?;
         self.focus = StudioFocus::Canvas;
         self.notice = format!("Duplicated to {}", saved_path.display());
         Ok(StudioEffect::PatternsChanged)
+    }
+
+    fn reload_scope(&mut self, scope: PatternScope, name: &str) -> Result<(), String> {
+        self.reload_patterns(Some(name))?;
+        if self
+            .current_pattern()
+            .is_none_or(|p| p.name != name || p.tier.as_str() != scope.as_str())
+            && let Some(pos) = self.visible.iter().position(|i| {
+                let p = &self.patterns[*i];
+                p.name == name && p.tier.as_str() == scope.as_str()
+            })
+        {
+            self.selected_pattern = pos;
+            self.open_draft()?;
+        }
+        Ok(())
+    }
+
+    fn write_source(
+        &mut self,
+        scope: PatternScope,
+        name: &str,
+        source: &str,
+        overwrite: bool,
+    ) -> Result<PathBuf, String> {
+        if let Some(lib) = self.library.as_mut() {
+            let tier = match scope {
+                PatternScope::Project => PatternTier::Project,
+                PatternScope::User => PatternTier::User,
+            };
+            let base = if overwrite {
+                Some(lib.head(tier, name)?)
+            } else {
+                None
+            };
+            lib.save(tier, name, source, base)?;
+            return Ok(scope
+                .dir(&self.config_root, &self.cwd)
+                .join(format!("{name}.toml")));
+        }
+        patterns::save_pattern_text(&self.config_root, &self.cwd, scope, name, source, overwrite)
     }
 
     fn apply_save_form(&mut self, form: &StudioForm) -> Result<StudioEffect, String> {
@@ -1204,9 +1686,38 @@ impl PatternsStudio {
         {
             return Err(format!("{}: {}", err.path, err.message));
         }
-        let saved_path =
-            patterns::save_pattern(&self.config_root, &self.cwd, scope, &name, &flow, true)?;
-        self.reload_patterns(Some(&name))?;
+        self.ensure_valid_source()?;
+        let draft = self.draft.as_ref().unwrap();
+        let p = self.current_pattern().unwrap();
+        let same_layer = p.name == name && scope.as_str() == p.tier.as_str();
+        if same_layer && self.recovery.as_ref().is_some_and(|r| r.conflict) {
+            return Err("Revision conflict. Save the recovered draft under a new name.".into());
+        }
+        if same_layer && let Some(path) = &p.path {
+            let head = patterns::read_pattern_source(path)?;
+            if Some(&head) != draft.file_base.as_ref() {
+                let first = head
+                    .lines()
+                    .zip(draft.file_base.as_deref().unwrap_or("").lines())
+                    .position(|(a, b)| a != b)
+                    .unwrap_or_else(|| {
+                        head.lines()
+                            .count()
+                            .min(draft.file_base.as_deref().unwrap_or("").lines().count())
+                    });
+                return Err(format!(
+                    "Revision conflict at line {} in {}. Draft retained.",
+                    first + 1,
+                    path.display()
+                ));
+            }
+        }
+        let overwrite = same_layer && p.path.is_some();
+        let source = draft.source().to_owned();
+        let saved_path = self.write_source(scope, &name, &source, overwrite)?;
+        self.clear_checkpoint()?;
+        self.filter.clear();
+        self.reload_scope(scope, &name)?;
         self.notice = format!("Saved to {}", saved_path.display());
         Ok(StudioEffect::PatternsChanged)
     }
@@ -1223,8 +1734,24 @@ impl PatternsStudio {
             }
         };
         let name = p.name.clone();
+        if let Some((tier, path)) = p.path.clone().map(|path| (p.tier, path))
+            && let Some(lib) = self.library.as_mut()
+        {
+            let head = lib.head(tier, &name)?;
+            lib.command(
+                tier,
+                poimen_sdk::library::Command::Delete {
+                    id: head.id,
+                    base: head.revision,
+                },
+            )?;
+            self.clear_checkpoint()?;
+            self.reload_patterns(Some(&name))?;
+            self.notice = format!("Deleted {}", path.display());
+            return Ok(StudioEffect::PatternsChanged);
+        }
         let deleted_path = patterns::delete_pattern(&self.config_root, &self.cwd, scope, &name)?;
-        self.reload_patterns(None)?;
+        self.reload_patterns(Some(&name))?;
         self.notice = format!("Deleted {}", deleted_path.display());
         Ok(StudioEffect::PatternsChanged)
     }
@@ -1294,9 +1821,15 @@ impl PatternsStudio {
             .borders(Borders::ALL)
             .border_set(border_set)
             .title(format!(
-                " Patterns Studio [{}] {} | v:view t:tree m:TOML g:guide | Esc:close ",
+                " Patterns Studio [{}] {} | b:canvas m:TOML P:assistant v:views | Esc:close ",
                 self.view.label(),
-                if self.dirty { "*UNSAVED*" } else { "" }
+                if self.future_run.is_some() {
+                    "Future run draft"
+                } else if self.dirty {
+                    "*UNSAVED*"
+                } else {
+                    ""
+                }
             ));
         let inner = outer.inner(area);
         frame.render_widget(Clear, area);
@@ -1321,8 +1854,33 @@ impl PatternsStudio {
             .constraints([Constraint::Length(gallery_w), Constraint::Min(30)])
             .split(main_area);
 
-        self.render_gallery(frame, panes[0], ascii, accent, sel_style);
-        self.render_canvas(frame, panes[1], ascii, accent);
+        if self.view == CanvasView::Proposal {
+            if main_area.width >= 110 {
+                let limits = Layout::default()
+                    .direction(Direction::Horizontal)
+                    .constraints([Constraint::Percentage(45), Constraint::Percentage(55)])
+                    .split(main_area);
+                self.draw_proposal(frame, limits[0]);
+                if let Some(p) = self.current_pattern() {
+                    let graph = render_diagram(
+                        &p.flow,
+                        self.selected_node,
+                        None,
+                        limits[1].width.into(),
+                        ascii,
+                        &self.node_states,
+                    );
+                    frame.render_widget(Paragraph::new(graph.lines.join("\n")), limits[1]);
+                }
+            } else {
+                self.draw_proposal(frame, main_area);
+            }
+        } else if self.view == CanvasView::Spatial && self.focus == StudioFocus::Canvas {
+            self.render_canvas(frame, main_area, ascii, accent);
+        } else {
+            self.render_gallery(frame, panes[0], ascii, accent, sel_style);
+            self.render_canvas(frame, panes[1], ascii, accent);
+        }
         self.render_footer(frame, footer_area, ascii);
 
         if let Some(form) = &self.form {
@@ -1391,7 +1949,7 @@ impl PatternsStudio {
     }
 
     fn render_canvas(&mut self, frame: &mut Frame<'_>, area: Rect, ascii: bool, accent: Style) {
-        let Some(p) = self.current_pattern().cloned() else {
+        let Some(p) = self.current_pattern() else {
             frame.render_widget(Paragraph::new("No pattern selected"), area);
             return;
         };
@@ -1433,6 +1991,44 @@ impl PatternsStudio {
                 ascii,
                 &self.node_states,
             ),
+            CanvasView::Proposal => return,
+            CanvasView::Spatial => {
+                let wide = inner.width >= 110;
+                let panes = Layout::default()
+                    .direction(if wide {
+                        Direction::Horizontal
+                    } else {
+                        Direction::Vertical
+                    })
+                    .constraints([
+                        Constraint::Min(1),
+                        Constraint::Length(if wide { 37 } else { 4 }),
+                    ])
+                    .split(inner);
+                let mut fields = vec![Line::from(format!(
+                    "{}   [ / ] ports",
+                    diagram::label(&p.flow, self.selected_node)
+                ))];
+                if let Some(n) = p.flow.nodes.get(self.selected_node) {
+                    fields.push(Line::from(format!("Role {} | out: {}", n.role, n.output)));
+                }
+                fields.extend(
+                    self.layout
+                        .ports(self.selected_node)
+                        .skip(self.port_offset)
+                        .take(panes[1].height as usize)
+                        .map(Line::raw),
+                );
+                frame.render_widget(Paragraph::new(fields), panes[1]);
+                self.viewport.paint(
+                    frame,
+                    panes[0],
+                    &self.layout,
+                    self.selected_node,
+                    self.connect_source,
+                );
+                return;
+            }
             CanvasView::Tree => {
                 render_tree(&p.flow, self.selected_node, self.connect_source, ascii)
             }
@@ -1440,11 +2036,45 @@ impl PatternsStudio {
                 let mut lines = Vec::new();
                 lines.push(format!("Name:        {}", p.name));
                 lines.push(format!("Tier:        {}", p.tier.as_str()));
+                if let Some(id) = self.library_revision() {
+                    lines.push(format!("Revision: {id}"));
+                } else if let Some(draft) = &self.draft {
+                    lines.push(format!(
+                        "Source revision: {}",
+                        &proposal::revision(&draft.base)[..12]
+                    ));
+                }
+                if let Some(lib) = &self.library {
+                    lines.push(lib.binding_status(&p.flow, &self.config));
+                }
+                if p.flow.version == poimen_domain::flow::VERSION_V3
+                    && let Ok(plan) = patterns::compile_relationship_plan(&p.flow, &self.config)
+                {
+                    lines.push(format!(
+                        "Compiled: {} agents, {} reports, {} consultations",
+                        plan.activation.len(),
+                        plan.reports.len(),
+                        plan.consultations.len()
+                    ));
+                }
                 lines.push(format!(
                     "Kind:        {}",
                     p.flow.kind.unwrap_or(FlowKind::Dag).as_str()
                 ));
                 lines.push(format!("Coordinator: {}", p.flow.coordinator));
+                lines.push(format!(
+                    "Last run: {}",
+                    self.library
+                        .as_ref()
+                        .and_then(|lib| lib.head(p.tier, &p.name).ok())
+                        .and_then(|entry| self.last_used.get(&entry.id.to_string()))
+                        .or_else(|| self.last_used.get(&p.name))
+                        .map(|ms| format!("{ms} ms UTC"))
+                        .unwrap_or_else(|| "none in recent workspace runs".into())
+                ));
+                for diag in self.diagnostics.iter().filter(|d| d.is_error()) {
+                    lines.push(format!("{}: {}", diag.path, diag.message));
+                }
                 if let Some(path) = &p.path {
                     lines.push(format!("Path:        {}", path.display()));
                 } else {
@@ -1489,11 +2119,8 @@ impl PatternsStudio {
                 }
             }
             CanvasView::Toml => {
-                let toml_text = preview_toml(&p.flow).unwrap_or_else(|e| format!("# error: {e}"));
-                RenderedDiagram {
-                    lines: toml_text.lines().map(str::to_owned).collect(),
-                    selected_row_range: None,
-                }
+                self.render_source(frame, inner);
+                return;
             }
         };
 
@@ -1529,7 +2156,9 @@ impl PatternsStudio {
         } else {
             format!(" | {}", self.notice)
         };
-        let diag_line = if let Some(first) = errs.first() {
+        let diag_line = if let Some(error) = self.draft.as_ref().and_then(draft::Draft::error) {
+            Line::from(format!("Stale preview: {error}"))
+        } else if let Some(first) = errs.first() {
             let style = if ascii {
                 Style::default().add_modifier(Modifier::BOLD)
             } else {
@@ -1565,7 +2194,17 @@ impl PatternsStudio {
             Line::from("Valid: 0 errors, 0 warnings")
         };
 
-        let keys = "hjkl:nav a:agent T:topic c:connect x:del s:start e:edit N:new y:dup w:save D:delete r:run";
+        let keys = if self.focus == StudioFocus::Gallery && self.view != CanvasView::Proposal {
+            "j/k:pick /:find g:details y:copy n:rename R:restore D:delete w:save b:canvas"
+        } else if self.view == CanvasView::Proposal {
+            "P:compose  PgUp/Dn:review  S:send reviewed context  A:apply diff  w:save"
+        } else if self.view == CanvasView::Spatial {
+            "j/k:select arrows:pan Shift-arrows:move +/-:zoom f:fit c:wire M:source"
+        } else if self.view == CanvasView::Toml {
+            "i:edit TOML  Esc:finish typing  Ctrl-z:undo  Ctrl-y:redo  m:graph  w:save"
+        } else {
+            "hjkl:nav a:agent T:topic c:connect x:del s:start e:edit N:new y:dup w:save D:delete r:run"
+        };
         let path_hint = self
             .current_pattern()
             .and_then(|p| p.path.as_ref())

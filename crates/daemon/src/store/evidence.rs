@@ -299,6 +299,32 @@ mod tests {
     }
 
     #[test]
+    fn canvas_evidence_keeps_its_attempt_after_the_worker_stops() {
+        let (db, a, b, attempt) = setup();
+        let uid = Uuid::now_v7();
+        db.create_event_run(uid, "w1", "flow", "{}", "test", ".", None, 1)
+            .unwrap();
+        db.conn.execute("INSERT INTO event_pattern_agents
+            (run_uid,node_id,replica_index,agent_name,role,pane_id,session_id,is_starter,consumer_group,consumes_json,publishes_json,updated_at_ms)
+            VALUES(?,'check',0,'check','reviewer','w1:p1','s1',1,'check','[]','[]',1)",[uid.to_string()]).unwrap();
+        let digest = format!("{:x}", Sha256::digest("ok"));
+        db.exchange(a, b, "result", Exchange::Expect(SPEC)).unwrap();
+        db.exchange(a, b, "result", submit(attempt, &digest))
+            .unwrap();
+        db.conn.execute("DELETE FROM agent_policies", []).unwrap();
+        let data = db.canvas_evidence(uid, "check").unwrap();
+        assert_eq!(data["evidence"][0]["attempt"], attempt.to_string());
+        assert_eq!(data["evidence"][0]["sha256"], digest);
+        assert_eq!(data["evidence"][0]["preview"], "ok");
+        assert!(db.exchange(a, b, "late", submit(attempt, &digest)).is_err());
+        assert_eq!(db.canvas_evidence(uid, "check").unwrap(), data);
+        assert_eq!(
+            db.canvas_evidence(Uuid::now_v7(), "check").unwrap()["evidence"],
+            serde_json::json!([])
+        );
+    }
+
+    #[test]
     fn early_payload_is_revalidated_and_survives_eviction() {
         let (db, a, b, attempt) = setup();
         let digest = format!("{:x}", Sha256::digest("ok"));

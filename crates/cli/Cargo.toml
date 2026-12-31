@@ -22,6 +22,7 @@ regex-automata = "0.4.19"
 
 [dev-dependencies]
 poimen-vt = { path = "../vt" }
+crossterm = "0.29.0"
 rusqlite = { version = "0.41", features = ["bundled", "backup", "fallible_uint"] }
 toml = "1.2.3"
 

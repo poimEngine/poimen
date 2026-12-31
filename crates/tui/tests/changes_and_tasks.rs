@@ -655,3 +655,209 @@ fn long_status_is_marked_partial() {
     assert!(groups[0].truncated);
     fs::remove_dir_all(dir).unwrap();
 }
+
+/// Run the production library client and a real daemon in an isolated XDG home.
+/// Setting the child's environment keeps other parallel tests and the user's library separate.
+#[test]
+fn task_pattern_override_history_through_the_daemon() {
+    use poimen_config::{Config, patterns::PatternTier};
+    use poimen_domain::topology::WorkspaceId;
+    use poimen_tui::ops_studio::{OpsEffect, OpsStudio, OpsTab};
+    use poimen_tui::patterns_studio::{PatternsStudio, StudioEffect};
+    use std::os::unix::fs::DirBuilderExt;
+
+    if std::env::var_os("POIMEN_TEST_STUDIO_CHILD").is_none() {
+        let root = temp_dir("library");
+        let result = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "task_pattern_override_history_through_the_daemon",
+                "--nocapture",
+            ])
+            .env("POIMEN_TEST_STUDIO_CHILD", "1")
+            .env("HOME", &root)
+            .env("XDG_CONFIG_HOME", root.join("config"))
+            .env("XDG_STATE_HOME", root.join("state"))
+            .env("XDG_DATA_HOME", root.join("data"))
+            .output()
+            .unwrap();
+        let _ = fs::remove_dir_all(root);
+        assert!(
+            result.status.success(),
+            "{}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+        return;
+    }
+    let daemon = Daemon::start();
+    let config = PathBuf::from(std::env::var_os("XDG_CONFIG_HOME").unwrap());
+    let project = daemon.root.join("project");
+    let user = config.join("poimen/patterns");
+    for dir in [&project, &user] {
+        fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(dir)
+            .unwrap();
+    }
+    let source = include_str!("../../../tests/fixtures/flows/review.toml");
+    fs::write(user.join("review.toml"), source).unwrap();
+    let project_file = project.join(".poimen/patterns/review.toml");
+    let workspace: WorkspaceId = "w1".parse().unwrap();
+    let cfg = Config::default();
+    let open = || {
+        let mut s = PatternsStudio::open(&config, &project, &cfg).unwrap();
+        s.attach_library(&daemon.socket, workspace.to_string())
+            .unwrap();
+        s
+    };
+    let key = |ch| KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE);
+    let enter = KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE);
+    let mut ops = OpsStudio::open(OpsTab::Tasks, workspace, &config, &project, &cfg);
+    use poimen_protocol::{RequestBody, ResponseBody, coordination::TaskAction};
+    let mut client = poimen_sdk::PoimenClient::connect(&daemon.socket).unwrap();
+    let mut backlog = |action| match client
+        .call(RequestBody::Backlog {
+            workspace,
+            action: Box::new(action),
+        })
+        .unwrap()
+    {
+        ResponseBody::Backlog { data } => data,
+        reply => panic!("unexpected backlog response {reply:?}"),
+    };
+    backlog(TaskAction::Create {
+        title: "Review".into(),
+        spec: String::new(),
+        criteria: vec![],
+        subtasks: vec![],
+        thread_uids: vec![],
+        pr_links: vec![],
+    });
+    let task_list = || TaskAction::List {
+        state: None,
+        include_archived: false,
+    };
+    ops.tasks = backlog(task_list())["tasks"].as_array().unwrap().clone();
+    let OpsEffect::OpenPatterns { task, name } = ops.handle_key(key('P')) else {
+        panic!("task shortcut")
+    };
+    let mut studio = open();
+    studio.for_task(task, name.as_deref()).unwrap();
+    studio.handle_key(key('/'));
+    for c in "review".chars() {
+        studio.handle_key(key(c));
+    }
+    studio.handle_key(enter);
+    assert_eq!(studio.current_pattern().unwrap().tier, PatternTier::User);
+    studio.handle_key(enter);
+    assert_eq!(
+        backlog(task_list())["tasks"][0]["selected_pattern"],
+        "review"
+    );
+    studio.handle_key(key('w'));
+    assert_eq!(studio.form.as_ref().unwrap().val(0), "project");
+    assert!(
+        matches!(studio.handle_key(enter), StudioEffect::PatternsChanged),
+        "{}",
+        studio.notice
+    );
+    assert_eq!(fs::read_to_string(&project_file).unwrap(), source);
+    assert_eq!(
+        fs::read_to_string(user.join("review.toml")).unwrap(),
+        source
+    );
+    assert_eq!(studio.current_pattern().unwrap().tier, PatternTier::Project);
+
+    studio.handle_key(key('D'));
+    assert!(matches!(
+        studio.handle_key(key('y')),
+        StudioEffect::PatternsChanged
+    ));
+    assert!(!project_file.exists());
+    assert_eq!(studio.current_pattern().unwrap().tier, PatternTier::User);
+    drop(studio);
+    let mut studio = open();
+    studio.handle_key(key('R'));
+    assert!(matches!(
+        studio.handle_key(enter),
+        StudioEffect::PatternsChanged
+    ));
+    assert_eq!(studio.current_pattern().unwrap().tier, PatternTier::Project);
+    assert_eq!(fs::read_to_string(&project_file).unwrap(), source);
+    studio.handle_key(key('n'));
+    for ch in "review-restored".chars() {
+        studio.handle_key(key(ch));
+    }
+    assert!(matches!(
+        studio.handle_key(enter),
+        StudioEffect::PatternsChanged
+    ));
+    assert!(project_file.with_file_name("review-restored.toml").exists());
+    assert!(!project_file.exists());
+    // Open an independent branch from a running graph, close the pane while
+    // typing, and reattach using a new SDK connection.
+    let pinned = studio.current_pattern().unwrap().flow.clone();
+    let run = poimen_sdk::control::Uuid::now_v7().to_string();
+    studio
+        .edit_after_run(&run, "review-restored", &pinned)
+        .unwrap();
+    studio.handle_key(KeyEvent::new(KeyCode::Right, KeyModifiers::SHIFT));
+    let moved = studio.current_pattern().unwrap().flow.clone();
+    assert_ne!(moved, pinned);
+    studio.handle_key(key('m'));
+    studio.handle_key(key('i'));
+    studio.handle_key(KeyEvent::new(KeyCode::End, KeyModifiers::CONTROL));
+    studio.paste_source("broken = [");
+    studio.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+    assert!(
+        matches!(studio.handle_key(key('q')), StudioEffect::Close),
+        "{}",
+        studio.notice
+    );
+    drop(studio);
+    let mut studio = open();
+    studio
+        .edit_after_run(&run, "review-restored", &pinned)
+        .unwrap();
+    assert_eq!(&moved, &studio.current_pattern().unwrap().flow);
+    assert!(
+        studio
+            .draft
+            .as_ref()
+            .unwrap()
+            .source()
+            .ends_with("broken = [")
+    );
+    assert!(studio.draft.as_ref().unwrap().error().is_some());
+    assert_eq!(studio.future_run.as_deref(), Some(run.as_str()));
+    let mut author = open();
+    author.reload_patterns(Some("review-restored")).unwrap();
+    assert!(!author.dirty);
+    assert_eq!(author.current_pattern().unwrap().flow, pinned);
+    fs::write(
+        project_file.with_file_name("bound-team.toml"),
+        include_str!("../../../tests/fixtures/flows/bound-team.toml"),
+    )
+    .unwrap();
+    author.reload_patterns(Some("bound-team")).unwrap();
+    author.handle_key(key('r'));
+    author.handle_key(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE));
+    for ch in "Review the task".chars() {
+        author.handle_key(key(ch));
+    }
+    assert!(matches!(author.handle_key(enter), StudioEffect::Stay));
+    let error = author
+        .form
+        .as_ref()
+        .and_then(|f| f.error.as_deref())
+        .unwrap_or(&author.notice);
+    assert!(error.contains("host_unauthorized"), "{error}");
+    assert!(
+        poimen_sdk::PoimenClient::connect(&daemon.socket)
+            .unwrap()
+            .list_sessions()
+            .unwrap()
+            .is_empty()
+    );
+}

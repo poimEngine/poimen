@@ -225,6 +225,10 @@ fn ops_studio_tasks_runs_live_diagram_and_events_at_80x24_and_140x40() {
             {"node_id": "worker", "role": "coder", "consumer_group": "workers", "pane": "w1:p2", "blocked_reason": "waiting on API review"}
         ]
     });
+    ops.pinned_graph = Some((
+        run_uid.into(),
+        poimen_config::builtin_typed_templates()["orchestrator-worker"].clone(),
+    ));
     ops.set_runs(vec![run_row], run_detail);
 
     let runs_140 = render_text(&ops, 140, 40, false);
