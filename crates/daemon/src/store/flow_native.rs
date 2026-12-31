@@ -74,6 +74,26 @@ impl Store {
         Ok(())
     }
 
+    /// Each process is recorded before launch. A thread without any attempt cannot have sent
+    /// this accepted turn to a provider, even if the daemon stopped before it recorded delivery.
+    pub(crate) fn undispatched_native_turn(&self, thread: Uuid) -> io::Result<Option<Uuid>> {
+        let found = self
+            .conn
+            .query_row(
+                "SELECT u.request_uid FROM flow_native_attempts n
+             JOIN flow_native_turns u USING(attempt_uid)
+             JOIN resources r ON r.uid=u.request_uid AND r.target=n.thread_uid
+             WHERE n.thread_uid=?1 AND n.closed=0 AND u.phase IN ('offered','sent')
+             AND r.kind='Turn' AND r.phase='working'
+             AND NOT EXISTS(SELECT 1 FROM thread_attempts WHERE thread_uid=n.thread_uid)",
+                [thread.to_string()],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(db_err)?;
+        found.map(uid).transpose()
+    }
+
     pub(crate) fn native_work(&self, now: i64) -> io::Result<Option<Work>> {
         let row=self.conn.query_row("SELECT n.thread_uid,n.attempt_uid,t.run_uid,r.workspace,t.agent_name,t.node_id,n.backend,
             (r.state IN ('failed','done','stopped') OR c.attempt_uid IS NOT NULL) AS close

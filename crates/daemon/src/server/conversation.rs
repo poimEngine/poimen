@@ -710,7 +710,15 @@ pub(super) fn interrupt(
     let mut store = lock(&shared.store);
     let active = store.active_turn(thread).map_err(|e| e.code())? == Some(turn);
     let mut talk = guard.as_mut().filter(|_| active);
-    let unsent = talk.as_ref().is_some_and(|t| t.message.is_some());
+    let unsent = match &talk {
+        Some(talk) => talk.message.is_some(),
+        None => {
+            store
+                .undispatched_native_turn(thread)
+                .map_err(|_| "internal")?
+                == Some(turn)
+        }
+    };
     let next = talk.as_ref().map(|t| {
         let mut acp = t.acp.clone();
         let lines = acp.cancel();
@@ -1182,6 +1190,35 @@ fn resume(shared: &Arc<Shared>, thread: Uuid, session: SessionId) -> bool {
     true
 }
 
+/// The scheduler owns admission for paused and running flows. Use the already-charged
+/// message and its immutable grants when it admits a turn parked before its first process.
+pub(super) fn dispatch_parked(shared: &Arc<Shared>, thread: Uuid, turn: Uuid) -> io::Result<()> {
+    let live = lock(&shared.conversations);
+    if live.contains_key(&thread) {
+        return Ok(());
+    }
+    let store = lock(&shared.store);
+    if store.undispatched_native_turn(thread)? != Some(turn) {
+        return Ok(());
+    }
+    let record = store
+        .thread(thread)
+        .map_err(|e| io::Error::other(e.code()))?;
+    let message = store
+        .active_message(thread)
+        .map_err(|e| io::Error::other(e.code()))?;
+    drop(store);
+    if let Some(message) = message {
+        let agent = agent(
+            shared,
+            &record,
+            record.vendor.as_deref().unwrap_or_default(),
+        );
+        run(shared, live, thread, message, agent);
+    }
+    Ok(())
+}
+
 /// Go on with the agents that a previous daemon left. One that was being
 /// stopped, or without a state that can be read, is stopped here.
 pub(super) fn recover(shared: &Arc<Shared>) -> io::Result<()> {
@@ -1195,6 +1232,12 @@ pub(super) fn recover(shared: &Arc<Shared>) -> io::Result<()> {
     let why = || failure(RESTARTED);
     let (running, idle): (Vec<_>, Vec<_>) = left.into_iter().partition(|(_, s)| s.is_some());
     for (thread, _) in idle {
+        if lock(&shared.store)
+            .undispatched_native_turn(thread)?
+            .is_some()
+        {
+            continue;
+        }
         close(shared, thread, None, why());
     }
     for (thread, session) in running {

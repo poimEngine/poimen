@@ -180,5 +180,6 @@ fn advance_turn(shared: &Arc<Shared>, work: &crate::store::flow_native::Work) ->
         .map_err(io::Error::other)?;
         lock(&shared.store).native_accepted(turn.id)?;
     }
+    super::super::conversation::dispatch_parked(shared, work.thread, turn.id)?;
     lock(&shared.store).apply_native_turn(work, turn.id, now())
 }

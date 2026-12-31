@@ -3,6 +3,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import shutil
 import sqlite3
 import subprocess
 import sys
@@ -91,6 +92,27 @@ def verify(binary, directory, mode):
         source = source.replace('id = "coder"', 'id = "coder"\nmax_permission_ceiling = "deny"', 1)
     (folder/"native.toml").write_text(source)
     env=dict(os.environ,HOME=directory,XDG_CONFIG_HOME=str(conf.parent),POIMEN_RUNTIME_DIR=str(runtime))
+    parked = mode in ("parked", "parked-cancel")
+    gate = root / "hold-checkpoint"
+    entered = root / "checkpoint-entered"
+    if parked:
+        # Hold the Git checkpoint before the first holder can exist. The recovered
+        # daemon must leave this accepted turn parked until the operator resumes.
+        tool_dir = root / "bin"
+        tool_dir.mkdir()
+        wrapper = tool_dir / "git"
+        wrapper.write_text(f"""#!{sys.executable}
+import os, sys, time
+from pathlib import Path
+gate = Path({str(gate)!r})
+if '--path-format=absolute' in sys.argv and gate.exists():
+    Path({str(entered)!r}).touch()
+    end = time.monotonic() + 12
+    while gate.exists() and time.monotonic() < end: time.sleep(.02)
+os.execv({shutil.which('git')!r}, ['git', *sys.argv[1:]])
+""")
+        wrapper.chmod(0o700)
+        env["PATH"] = str(tool_dir) + os.pathsep + env["PATH"]
     args=[str(binary),"--runtime-dir",str(runtime)]
     def call(*rest, expect_error=False):
         p=subprocess.run([*args,*rest],env=env,capture_output=True,timeout=12)
@@ -135,6 +157,8 @@ def verify(binary, directory, mode):
         assert not invalid["ok"],invalid
         with sqlite3.connect(db_path) as db:
             assert db.execute("SELECT COUNT(*) FROM flow_native_attempts").fetchone()==(0,)
+        if parked:
+            gate.touch()
         state=call(*launch,"--confirm","--review",approved["review"])
         run=state["run_uid"]
         if mode == "observe":
@@ -169,10 +193,15 @@ def verify(binary, directory, mode):
                 acknowledged=db.execute("SELECT COUNT(*) FROM flow_native_turns WHERE phase='applied'").fetchone()[0]
             restart_due = mode=="restart" and acknowledged>0
             cancel_due = mode=="cancel" and bool(state["threads"])
-            if (restart_due or cancel_due) and not recovered:
+            if (restart_due or cancel_due or (parked and entered.exists())) and not recovered:
                 call("pattern","pause",run,"--workspace",workspace)
                 daemon.terminate()
                 daemon.wait(timeout=10)
+                if parked:
+                    gate.unlink()
+                    with sqlite3.connect(db_path) as db:
+                        assert db.execute("SELECT count(*) FROM thread_attempts").fetchone() == (0,)
+                        assert db.execute("SELECT count(*) FROM resources WHERE kind='Turn' AND phase='working'").fetchone() == (1,)
                 daemon=subprocess.Popen(args+["daemon"],env=env)
                 while time.monotonic()<end:
                     try:
@@ -183,9 +212,9 @@ def verify(binary, directory, mode):
                     break
                 assert state["state"]=="paused"
                 recovered=True
-                action="stop" if mode=="cancel" else "resume"
+                action="stop" if mode in ("cancel","parked-cancel") else "resume"
                 state=call("pattern",action,run,"--workspace",workspace)
-                if mode=="cancel":
+                if action=="stop":
                     cancelled=True
                     break
                 continue
@@ -198,6 +227,9 @@ def verify(binary, directory, mode):
                 while time.monotonic()<end and conn.execute("SELECT count(*) FROM flow_native_attempts WHERE closed=0").fetchone()!=(0,):
                     time.sleep(.1)
                 assert conn.execute("SELECT count(*) FROM flow_native_attempts WHERE closed=0").fetchone()==(0,)
+                if parked:
+                    assert conn.execute("SELECT count(*) FROM thread_attempts").fetchone() == (0,)
+                    assert conn.execute("SELECT count(*) FROM resources WHERE kind='Turn' AND phase='cancelled'").fetchone() == (1,)
             assert state["state"]=="stopped"
             print(json.dumps({"recovered":recovered,"native_threads":len(state["threads"]),"final_state":"stopped","revived":False}))
             return
@@ -244,6 +276,8 @@ def verify(binary, directory, mode):
             admitted=conn.execute("SELECT count(*),sum(admitted) FROM flow_chat_limits WHERE model='fixture'").fetchone()
         print(json.dumps({"native_threads":len(state["threads"]),"pty_agents":len(state["agents"]),"admitted_turns":admitted[1],"corrections":1,"recovered":recovered,"final_state":state["state"]}))
     finally:
+        if parked:
+            gate.unlink(missing_ok=True)
         try:
             if run and daemon.poll() is None:
                 call("pattern","stop",run,"--workspace",workspace)
