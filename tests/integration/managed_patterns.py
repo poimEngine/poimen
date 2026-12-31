@@ -1,14 +1,8 @@
 #!/usr/bin/env python3
 """Exercise the actual daemon, capacity gate, PTYs and v2 client offline."""
 from contextlib import closing
-import fcntl
 import json
 import os
-import pty
-import re
-import select
-import struct
-import termios
 from pathlib import Path
 import sqlite3
 import subprocess as sp
@@ -16,6 +10,8 @@ import sys
 import tempfile
 import time
 import unittest
+
+from terminal_screen import terminal_screen
 
 BINARY = os.path.abspath(sys.argv.pop())
 FLOW = Path(__file__).resolve().parents[1] / "fixtures/flows/review.toml"
@@ -255,65 +251,27 @@ Path(os.environ['HOME'],'peer').write_text(json.loads(p.stderr)['error']['code']
         # Start the TUI outside the project, as when reattaching from another shell.
         sp.run([BINARY, "start", "--workspace", "w1", "--", sys.executable, "-c", "import time; time.sleep(90)"],
                check=True, capture_output=True, cwd=self.home, env=self.env, timeout=10)
-        master, slave = pty.openpty()
-        with os.fdopen(master, "r+b", buffering=0) as tty:
-            with os.fdopen(slave, "r+b", buffering=0) as terminal:
-                fcntl.ioctl(terminal, termios.TIOCSWINSZ, struct.pack("HHHH", 40, 140, 0, 0))
-                proc = sp.Popen([BINARY, "tui", "--ascii"], stdin=terminal, stdout=terminal,
-                                stderr=terminal, env={**self.env, "TERM":"xterm-256color", "SHELL":"/bin/sh"}, cwd=other,
-                                start_new_session=True, preexec_fn=lambda: fcntl.ioctl(0, termios.TIOCSCTTY, 0))
-            try:
-                data = b""
-                def expect(label):
-                    nonlocal data
-                    deadline = time.monotonic() + 8
-                    # Ratatui redraws only the cells that changed between frames.
-                    rows = [""] * 40
-                    while True:
-                        row = col = 0
-                        grid = [[" "] * 140 for _ in rows]
-                        for token in re.finditer(r"\x1b\[([?\d;:]*)([A-Za-z~])|([^\x1b\r\n]+)", data.decode("utf-8", errors="ignore")):
-                            args, code, text = token.groups()
-                            if code == "H":
-                                pos = (args or "1;1").split(";")
-                                row, col = int(pos[0] or 1)-1, int(pos[-1] or 1)-1
-                            elif code == "J" and args == "2":
-                                grid = [[" "] * 140 for _ in rows]
-                            elif text and 0 <= row < len(grid):
-                                n = min(len(text), 140-col)
-                                if n > 0:
-                                    grid[row][col:col+n] = text[:n]
-                                    col += n
-                        rows = ["".join(r) for r in grid]
-                        if any(label.decode() in line for line in rows):
-                            return
-                        remaining = deadline - time.monotonic()
-                        self.assertGreater(remaining, 0, (label, "\n".join(r.rstrip() for r in rows)))
-                        if select.select([tty], [], [], remaining)[0]:
-                            data += os.read(tty.fileno(), 8192)
-                expect(b"Workspaces")
-                tty.write(b"\x1c:pattern run journey\r")
-                expect(b"Backlog task")
-                tty.write(b"\x1b[C\x13")
-                expect(b"Review flow launch")
-                self.assertFalse(self.rows("SELECT 1 FROM flow_pins"))
-                tty.write(b"\x1b")
-                expect(b"Launch cancelled")
-                self.assertFalse(self.rows("SELECT 1 FROM flow_pins"))
-                tty.write(b"r")
-                expect(b"Backlog task")
-                tty.write(b"\x1b[C\x13")
-                expect(b"Review flow launch")
-                tty.write(b"\r")
-                self.until(lambda: bool(self.rows("SELECT owner FROM flow_pins")))
-                run, = self.rows("SELECT owner FROM flow_pins")[0]
-                self.until(lambda: self.cli("pattern", "status", "w1", run)["phase"] == "done")
-                self.assertEqual(self.rows("SELECT json_extract(document, '$.spec.pattern.backlog_task') FROM resources WHERE kind='Run'"), [(task,)])
-                output = self.cli("pattern", "output", "w1", run, "review")["payload"]
-                self.assertEqual(json.loads(output)["inputs"], ["code", "tests"])
-            finally:
-                proc.terminate()
-                proc.wait(timeout=5)
+        with terminal_screen([BINARY, "tui", "--ascii"], other, self.env) as screen:
+            screen.expect("Workspaces")
+            screen.send(b"\x1c:pattern run journey\r")
+            screen.expect("Backlog task")
+            screen.send(b"\x1b[C\x13")
+            screen.expect("Review flow launch")
+            self.assertFalse(self.rows("SELECT 1 FROM flow_pins"))
+            screen.send(b"\x1b")
+            screen.expect("Launch cancelled")
+            self.assertFalse(self.rows("SELECT 1 FROM flow_pins"))
+            screen.send(b"r")
+            screen.expect("Backlog task")
+            screen.send(b"\x1b[C\x13")
+            screen.expect("Review flow launch")
+            screen.send(b"\r")
+            self.until(lambda: bool(self.rows("SELECT owner FROM flow_pins")))
+            run, = self.rows("SELECT owner FROM flow_pins")[0]
+            self.until(lambda: self.cli("pattern", "status", "w1", run)["phase"] == "done")
+            self.assertEqual(self.rows("SELECT json_extract(document, '$.spec.pattern.backlog_task') FROM resources WHERE kind='Run'"), [(task,)])
+            output = self.cli("pattern", "output", "w1", run, "review")["payload"]
+            self.assertEqual(json.loads(output)["inputs"], ["code", "tests"])
 
     def test_simulator_runs_hierarchy_blackboard_proposal_selection_and_shepherd_recipes(self):
         self.configure("simulator")

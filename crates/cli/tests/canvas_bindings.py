@@ -8,6 +8,9 @@ import sys
 import tempfile
 import time
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[3] / "tests/integration"))
+from terminal_screen import terminal_screen
+
 BIN = Path(sys.argv[1]).resolve()
 FIXTURE = Path(__file__).resolve().parents[3] / "tests/fixtures/flows/bound-team.toml"
 FAKE = r"""#!/usr/bin/env python3
@@ -145,6 +148,23 @@ def run(root):
         assert cli(*action)["nodes"]["implement"]["ceiling"] == "deny"
         config_file.unlink()
         assert cli("pattern", "runs", "--workspace", ws)["runs"] == []
+        # Review the same project bindings in the application and invalidate consent before Enter.
+        with terminal_screen([BIN, "--runtime-dir", runtime, "tui", "--ascii"], project, env, rows=80) as screen:
+            screen.expect("Workspaces")
+            screen.send(b"\x1c:pattern run team Review the patch\r")
+            screen.expect("Backlog task")
+            screen.send(b"\x13")
+            screen.expect("Review flow launch")
+            screen.expect("claude-fixture-1")
+            screen.expect("local-only-codex")
+            before_grant = grant.read_text()
+            grant.write_text(before_grant.replace('ceiling="edit"', 'ceiling="deny"'))
+            try:
+                screen.send(b"\r")
+                screen.expect("binding_review_required")
+                assert cli("pattern", "runs", "--workspace", ws)["runs"] == []
+            finally:
+                grant.write_text(before_grant)
         started = cli(*action, "--confirm", "--review", review["review"])
         try:
             assert started["bindings"] == nodes and len(started["agents"]) == 3
