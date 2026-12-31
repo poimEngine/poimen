@@ -1718,13 +1718,16 @@ struct Tui {
 }
 impl Tui {
     fn open(d: &Daemon, flags: &[&str]) -> Self {
+        Self::with_width(d, flags, 80)
+    }
+    fn with_width(d: &Daemon, flags: &[&str], cols: u16) -> Self {
         let root = d.root.display();
         let mut args = vec!["-i".into(), format!("HOME={root}"), "SHELL=/bin/sh".into()];
         args.extend([format!("PATH={TOOL_PATH}"), "TERM=xterm-256color".into()]);
         args.extend([BIN.into(), "--runtime-dir".into(), format!("{root}/run")]);
         args.push("tui".into());
         args.extend(flags.iter().map(|f| f.to_string()));
-        let size = poimen_holder::pty::Size { rows: 24, cols: 80 };
+        let size = poimen_holder::pty::Size { rows: 24, cols };
         let spawned = poimen_holder::pty::Pty::spawn("/usr/bin/env", &args, Some(&d.root), size);
         let (pty, mut reader, input) = spawned.unwrap();
         let (tx, output) = std::sync::mpsc::channel();
@@ -1736,7 +1739,7 @@ impl Tui {
                 }
             }
         });
-        let screen = MiniVtScreen::new(24, 80);
+        let screen = MiniVtScreen::new(24, cols);
         Self {
             pty,
             input,

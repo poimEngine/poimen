@@ -637,7 +637,15 @@ pub fn render(frame: &mut Frame<'_>, state: &ViewState) -> Vec<(SessionId, Rect)
 
 /// Render the full workspace shell and return both inner pane rects and exact clickable hit regions.
 pub fn render_with_layout(frame: &mut Frame<'_>, state: &ViewState) -> LayoutMetrics {
-    let area = frame.area();
+    render_within(frame, frame.area(), state, true)
+}
+
+pub(crate) fn render_within(
+    frame: &mut Frame<'_>,
+    area: Rect,
+    state: &ViewState,
+    shell_focused: bool,
+) -> LayoutMetrics {
     let palette = resolve_palette(&state.theme);
     let mut metrics = LayoutMetrics::default();
 
@@ -691,7 +699,14 @@ pub fn render_with_layout(frame: &mut Frame<'_>, state: &ViewState) -> LayoutMet
     };
 
     metrics.pane_area = pane_area;
-    metrics.panes = render_panes(frame, pane_area, state, &palette, &mut metrics.regions);
+    metrics.panes = render_panes(
+        frame,
+        pane_area,
+        state,
+        &palette,
+        &mut metrics.regions,
+        shell_focused,
+    );
     if stats_h > 0 {
         render_summary(frame, vertical[3], state, false);
     }
@@ -1601,6 +1616,7 @@ fn render_panes(
     state: &ViewState,
     palette: &Palette,
     regions: &mut Vec<HitRegion>,
+    shell_focused: bool,
 ) -> Vec<(SessionId, Rect)> {
     let visible = state.panes.visible_rects(area);
     if visible.is_empty() {
@@ -1639,7 +1655,7 @@ fn render_panes(
     let focused_id = state.panes.focused();
     let mut inner_rects = Vec::with_capacity(visible.len());
     for (sid, rect) in visible {
-        let is_focused = focused_id == Some(sid);
+        let is_focused = shell_focused && focused_id == Some(sid);
         regions.push(HitRegion {
             rect,
             action: HitAction::FocusPane(sid),
@@ -1782,7 +1798,15 @@ fn summary_height(area: Rect, state: &ViewState) -> u16 {
 /// Full-screen tools have their own shortcut row. Keep the same session
 /// summary outside their content, without changing the underlying PTY size.
 pub(crate) fn tool_area(frame: &mut Frame<'_>, state: &ViewState, active_thread: bool) -> Rect {
-    let mut area = frame.area();
+    tool_area_within(frame, frame.area(), state, active_thread)
+}
+
+pub(crate) fn tool_area_within(
+    frame: &mut Frame<'_>,
+    mut area: Rect,
+    state: &ViewState,
+    active_thread: bool,
+) -> Rect {
     if summary_height(area, state) > 0 {
         area.height -= 1;
         render_summary(

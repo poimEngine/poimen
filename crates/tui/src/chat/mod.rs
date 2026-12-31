@@ -1,8 +1,12 @@
 //! Conversations with an agent (`:chat`). The daemon owns them; this shows
 //! what the SDK reads and sends what the user decides.
+mod backlink;
+mod dock;
 mod files;
+pub(crate) use dock::{ChatDock, DockEvent};
 mod form;
 mod link;
+mod native;
 mod panel;
 mod text;
 mod view;
@@ -16,8 +20,8 @@ use poimen_domain::thread::{ChoiceKind, Ending, ItemKind, ThreadChange, ThreadEv
 use poimen_protocol::v2::git::GitPath;
 use poimen_protocol::v2::threads::{
     Ask, HandoffPlan, HandoffSubmit, PermissionMode, QueuedMessage, RequestAnswer, RestoreEdge,
-    RestorePlan, ThreadAccess, ThreadCheckpoints, ThreadInfo, ThreadLimit, ThreadQueue,
-    ThreadRequest, ThreadUsage, TurnCheckpoint, TurnDiff,
+    RestorePlan, ThreadAccess, ThreadAccount, ThreadCheckpoints, ThreadInfo, ThreadLimit,
+    ThreadQueue, ThreadRequest, ThreadUsage, TurnCheckpoint, TurnDiff,
 };
 use poimen_sdk::control::{Operation, Uuid};
 use std::collections::BTreeMap;
@@ -33,15 +37,21 @@ const KEPT: usize = 2 * 1024 * 1024;
 #[derive(Clone, Debug, PartialEq)]
 enum Order {
     Create {
+        source: Option<Uuid>,
         workspace: String,
         id: Uuid,
         cwd: GitPath,
+        account: Option<ThreadAccount>,
+        title: String,
+        role: Option<String>,
+        mode: Option<PermissionMode>,
     },
     Rename {
         thread: Uuid,
         title: String,
     },
     Send {
+        binding: Option<native::Binding>,
         thread: Uuid,
         id: Uuid,
         vendor: Option<String>,
@@ -59,6 +69,7 @@ enum Order {
         turn: Uuid,
     },
     Steer {
+        binding: Option<native::Binding>,
         thread: Uuid,
         turn: Uuid,
         id: Uuid,
@@ -135,14 +146,23 @@ impl Order {
         upload: impl FnOnce(Uuid, &[Attachment]) -> Result<Vec<Uuid>, poimen_sdk::ControlError>,
     ) -> Result<Operation, poimen_sdk::ControlError> {
         Ok(match self {
-            Self::Create { workspace, id, cwd } => Operation::ThreadCreate {
+            Self::Create {
+                workspace,
+                id,
+                cwd,
+                account,
+                title,
+                role,
+                mode,
+                ..
+            } => Operation::ThreadCreate {
                 workspace,
                 request_id: id,
-                title: String::new(),
+                title,
                 cwd,
-                role: None,
-                mode: None,
-                account: None,
+                role,
+                mode,
+                account: account.map(|a| a.id),
             },
             Self::Rename { thread, title } => Operation::ThreadRename { thread, title },
             Self::Send {
@@ -151,6 +171,7 @@ impl Order {
                 vendor,
                 text,
                 files,
+                ..
             } if !files.is_empty() => Operation::ThreadSendAttached {
                 thread,
                 request_id: id,
@@ -187,6 +208,7 @@ impl Order {
                 turn,
                 id,
                 text,
+                ..
             } => Operation::ThreadSteer {
                 thread,
                 turn,
@@ -246,6 +268,10 @@ impl Order {
 }
 
 enum Update {
+    Native(
+        Uuid,
+        Result<poimen_protocol::v2::native::NativeAccount, String>,
+    ),
     Threads(Vec<ThreadInfo>),
     Events {
         /// There is more before the first one.
@@ -277,6 +303,8 @@ enum Update {
 pub(crate) enum After {
     Stay,
     Copy(String),
+    Source(Uuid),
+    CancelTransfer(Uuid),
     /// Closed, back to the terminal.
     Terminal,
     /// Closed with `Ctrl-\`, to the navigation.
@@ -368,6 +396,9 @@ enum Presentation {
 
 struct Talk {
     thread: Uuid,
+    source: Option<Uuid>,
+    seen: Option<u64>,
+    native: Option<Result<poimen_protocol::v2::native::NativeAccount, String>>,
     info: Option<ThreadInfo>,
     items: Vec<Item>,
     /// Text that was not read or not kept.
@@ -406,7 +437,19 @@ struct Retry {
     files: Vec<Attachment>,
 }
 
+struct Transfer {
+    source: ThreadInfo,
+    account: ThreadAccount,
+    summary: Draft,
+    id: Uuid,
+}
+
 pub(crate) struct Chat {
+    host: String,
+    account: Option<ThreadAccount>,
+    transfer: Option<Transfer>,
+    spots: BTreeMap<Uuid, (usize, usize)>,
+    owners: BTreeMap<Uuid, ThreadAccount>,
     link: Link,
     workspace: String,
     cwd: PathBuf,
@@ -434,6 +477,11 @@ pub(crate) struct Chat {
 impl Chat {
     pub(crate) fn new(socket: &Path) -> Self {
         Self {
+            host: String::new(),
+            account: None,
+            transfer: None,
+            spots: BTreeMap::new(),
+            owners: BTreeMap::new(),
             link: Link::new(socket.into()),
             workspace: String::new(),
             cwd: PathBuf::new(),
@@ -468,39 +516,42 @@ impl Chat {
         self.list();
     }
 
-    pub(crate) fn active_thread(&self) -> bool {
-        self.open && self.talk.is_some()
-    }
-
-    pub(crate) fn is_open(&self) -> bool {
-        self.open
-    }
-
-    /// The agents go on, and so do the orders on their way.
-    pub(crate) fn close(&mut self) {
-        self.open = false;
-        self.selected = self.talk.take().map(|t| t.thread).or(self.selected);
-        self.link.rest();
-    }
-
     fn list(&mut self) {
-        self.selected = self.talk.take().map(|t| t.thread).or(self.selected);
+        if let Some(talk) = self.talk.take() {
+            self.selected = Some(talk.thread);
+            if let Some(spot) = talk.spot {
+                self.spots.insert(talk.thread, spot);
+            } else {
+                self.spots.remove(&talk.thread);
+            }
+        }
         self.threads = None;
         self.help = false;
-        self.link.watch(Watch::Threads(self.workspace.clone()));
+        self.watch();
     }
 
     fn enter(&mut self, thread: Uuid, mode: Mode) {
         self.note.clear();
+        if let Some(account) = self
+            .threads
+            .as_ref()
+            .and_then(|all| all.iter().find(|t| t.thread == thread))
+            .and_then(|info| info.account.as_ref())
+        {
+            self.owners.entry(thread).or_insert_with(|| account.clone());
+        }
         self.talk = Some(Talk {
             thread,
+            source: self.link.source(thread),
+            seen: None,
+            native: None,
             info: None,
             items: vec![],
             cut: false,
             requests: vec![],
             turn: None,
             vendor: None,
-            spot: None,
+            spot: self.spots.get(&thread).copied(),
             other_spot: None,
             presentation: Presentation::Terminal,
             panel: None,
@@ -516,7 +567,21 @@ impl Chat {
             diff: None,
             handoff: None,
         });
-        self.link.watch(Watch::Thread(thread));
+        self.watch();
+    }
+
+    fn watch(&mut self) {
+        if !self.open {
+            return;
+        }
+        self.offline = None;
+        match &self.talk {
+            Some(talk) => self.link.watch(Watch::Thread(talk.thread), talk.seen),
+            None if self.transfer.is_none() => self
+                .link
+                .watch(Watch::Threads(self.workspace.clone()), None),
+            None => {}
+        }
     }
 
     /// Whether something changed.
@@ -545,8 +610,19 @@ impl Chat {
                 self.threads = Some(vec![]);
                 self.note = format!("Not available: {code}");
             }
+            Update::Native(thread, result) => {
+                if let Some(talk) = self.talk.as_mut().filter(|t| t.thread == thread) {
+                    if let Ok(account) = &result
+                        && let Some(backend) = &account.backend
+                    {
+                        talk.vendor = Some(backend.clone());
+                    }
+                    talk.native = Some(result);
+                }
+            }
             Update::Threads(mut all) => {
                 // Those that wait for the user first. The others stay in order.
+                all.retain(|t| t.workspace == self.workspace && self.accepts(t));
                 all.sort_by_key(|t| t.requests == 0);
                 if !all.iter().any(|t| Some(t.thread) == self.selected) {
                     self.selected = all.first().map(|t| t.thread);
@@ -561,7 +637,24 @@ impl Chat {
                 queue,
                 usage,
             } => {
+                let Some(current) = &self.talk else { return };
+                if info.thread != current.thread {
+                    return;
+                }
+                if info.workspace != self.workspace || !self.accepts(&info) {
+                    self.list();
+                    self.note = "Thread ownership changed. Select it again from Accounts.".into();
+                    return;
+                }
+                if let Some(account) = &info.account {
+                    self.owners
+                        .entry(info.thread)
+                        .or_insert_with(|| account.clone());
+                }
                 if let Some(talk) = &mut self.talk {
+                    if let Some(last) = events.last() {
+                        talk.seen = Some(last.seq);
+                    }
                     if usage.is_some() {
                         talk.usage = usage.map(|u| (*u, std::time::Instant::now()));
                     }
@@ -663,6 +756,13 @@ impl Chat {
         }
     }
 
+    fn accepts(&self, info: &ThreadInfo) -> bool {
+        self.account
+            .iter()
+            .chain(self.owners.get(&info.thread))
+            .all(|expected| same_account(Some(expected), info.account.as_ref()))
+    }
+
     /// Ask what the agent may do, if `again` or if it can be something else now.
     fn read_access(&mut self, again: bool) {
         let Some(talk) = &mut self.talk else { return };
@@ -692,7 +792,12 @@ impl Chat {
                     Err(why) => self.note = format!("Not created: {why}"),
                     Ok(()) => {
                         self.enter(id, Mode::Write);
-                        self.choose_vendor();
+                        if let Some(review) = self.transfer.take() {
+                            self.drafts.insert(id, review.summary);
+                        }
+                        if self.account.is_none() {
+                            self.choose_vendor();
+                        }
                     }
                 }
             }
@@ -865,6 +970,12 @@ impl Chat {
 
     /// Text from the clipboard. It never acts as keys.
     fn paste(&mut self, text: &str) {
+        if let Some(review) = &mut self.transfer {
+            if self.creating.is_none() {
+                review.summary.insert(text);
+            }
+            return;
+        }
         if self.help {
             return;
         }
@@ -920,6 +1031,9 @@ impl Chat {
         if control && matches!(key.code, KeyCode::Char('\\' | '4')) {
             return After::Navigation;
         }
+        if self.transfer.is_some() {
+            return self.review_key(key);
+        }
         if self.help {
             self.help = false;
             return After::Stay;
@@ -951,6 +1065,13 @@ impl Chat {
         if control && key.code == KeyCode::Char('c') {
             self.stop();
             return After::Stay;
+        }
+        if talk.mode == Mode::Read
+            && (key.modifiers - KeyModifiers::SHIFT).is_empty()
+            && key.code == KeyCode::Char('B')
+            && let Some(id) = talk.source
+        {
+            return After::Source(id);
         }
         match talk.mode {
             Mode::Write => self.write_key(key.code, key.modifiers),
@@ -1009,7 +1130,7 @@ impl Chat {
     }
 
     fn create(&mut self) {
-        if self.vendors.is_empty() {
+        if self.account.is_none() && self.vendors.is_empty() {
             self.note = "No agent can chat yet: install an ACP adapter".into();
             return;
         }
@@ -1017,15 +1138,78 @@ impl Chat {
         self.creating = Some(id);
         self.note = "Creating".into();
         self.order(Order::Create {
+            source: None,
             workspace: self.workspace.clone(),
             id,
             cwd: GitPath::new(self.cwd.as_os_str().as_bytes()),
+            title: String::new(),
+            role: None,
+            mode: None,
+            account: self.account.clone(),
         });
+    }
+
+    fn review_key(&mut self, key: KeyEvent) -> After {
+        let review = self.transfer.as_mut().unwrap();
+        if self.creating.is_some() {
+            return After::Stay;
+        }
+        let draft = &mut review.summary;
+        let control = key.modifiers.contains(KeyModifiers::CONTROL);
+        match key.code {
+            KeyCode::Esc => {
+                let source = review.source.thread;
+                self.transfer = None;
+                return After::CancelTransfer(source);
+            }
+            KeyCode::Char('s') if control => {
+                if draft.text.trim().is_empty() {
+                    self.note = "Write the summary before accepting it.".into();
+                } else {
+                    let order = Order::Create {
+                        source: Some(review.source.thread),
+                        workspace: review.source.workspace.clone(),
+                        id: review.id,
+                        title: format!("{TRANSFER_TITLE}{}", review.source.thread),
+                        cwd: review.source.cwd.clone(),
+                        account: Some(review.account.clone()),
+                        role: review.source.role.clone(),
+                        mode: review.source.mode,
+                    };
+                    self.creating = Some(review.id);
+                    self.note = "Creating linked thread".into();
+                    self.order(order);
+                }
+            }
+            KeyCode::Char(c) if !control && !key.modifiers.contains(KeyModifiers::ALT) => {
+                draft.insert(c.encode_utf8(&mut [0; 4]))
+            }
+            KeyCode::Enter => draft.insert("\n"),
+            KeyCode::Backspace => draft.erase(),
+            KeyCode::Delete => draft.delete(),
+            KeyCode::Left => draft.left(),
+            KeyCode::Right => draft.right(),
+            KeyCode::Up => draft.go(self.size.0, -1, None),
+            KeyCode::Down => draft.go(self.size.0, 1, None),
+            KeyCode::Home => draft.go(self.size.0, 0, Some(0)),
+            KeyCode::End => draft.go(self.size.0, 0, Some(usize::MAX)),
+            _ => {}
+        }
+        After::Stay
     }
 
     /// The only one there is, or let the user pick.
     fn choose_vendor(&mut self) {
         if let Some(talk) = &mut self.talk {
+            if self.account.is_some()
+                || talk
+                    .info
+                    .as_ref()
+                    .and_then(|i| i.account.as_ref())
+                    .is_some_and(|a| matches!(a.provider.as_str(), "claude" | "codex"))
+            {
+                return;
+            }
             match &self.vendors[..] {
                 [] => self.note = "No agent can chat yet: install an ACP adapter".into(),
                 [one] => talk.vendor = Some(one.clone()),
@@ -1343,6 +1527,10 @@ impl Chat {
     /// as the screen said before the user chose.
     fn hand_to(&mut self, vendor: String) {
         let Some(talk) = &self.talk else { return };
+        if talk.info.as_ref().is_some_and(|i| i.account.is_some()) {
+            self.note = "Use F9 Accounts, then x to review a linked conversation.".into();
+            return;
+        }
         let thread = talk.thread;
         if talk.info.as_ref().is_some_and(|i| i.agent) {
             self.order(Order::Close { thread });
@@ -1555,6 +1743,40 @@ impl Chat {
             self.note = "The agent is not working".into();
             return;
         }
+        let binding = if let Some(owner) = info.account.as_ref()
+            && (self.account.is_some() || matches!(owner.provider.as_str(), "claude" | "codex"))
+        {
+            let account = match &talk.native {
+                Some(Ok(account))
+                    if account.id == owner.id && account.provider == owner.provider =>
+                {
+                    account
+                }
+                Some(Err(error)) => {
+                    self.note = format!("Account unavailable: {error}");
+                    return;
+                }
+                _ => {
+                    self.note = "Loading account capabilities".into();
+                    return;
+                }
+            };
+            let Some(backend) = account.backend.as_deref().filter(|_| account.installed) else {
+                self.note = "Native chat is unavailable for this account.".into();
+                return;
+            };
+            if info.vendor.as_deref().is_some_and(|v| v != backend) {
+                self.note =
+                    "This thread uses another transport. Use F9 to review a transfer.".into();
+                return;
+            }
+            Some(native::Binding {
+                account: account.clone(),
+                workspace: self.workspace.clone(),
+            })
+        } else {
+            None
+        };
         if info.vendor.is_none() && talk.vendor.is_none() {
             self.choose_vendor();
             if self.talk.as_ref().is_none_or(|t| t.vendor.is_none()) {
@@ -1576,12 +1798,14 @@ impl Chat {
         let thread = talk.thread;
         let order = match turn.filter(|_| correction) {
             Some(turn) => Order::Steer {
+                binding,
                 thread,
                 turn,
                 id,
                 text,
             },
             None => Order::Send {
+                binding,
                 thread,
                 id,
                 vendor: vendor.or(talk.vendor.clone()),
@@ -1704,6 +1928,8 @@ fn now_ms() -> i64 {
     let since = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH);
     since.map_or(0, |d| d.as_millis() as i64)
 }
+
+const TRANSFER_TITLE: &str = "Continued from ";
 
 impl Talk {
     fn switch_view(&mut self) {
@@ -1890,3 +2116,8 @@ impl Item {
 
 #[cfg(test)]
 mod tests;
+
+fn same_account(a: Option<&ThreadAccount>, b: Option<&ThreadAccount>) -> bool {
+    a.zip(b)
+        .is_some_and(|(a, b)| a.id == b.id && a.provider == b.provider)
+}

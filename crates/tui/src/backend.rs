@@ -1535,8 +1535,11 @@ pub fn run_tui(runtime_dir: &Path, poimen_exe: &Path, ascii_only: bool) -> Resul
     let mut accounts_studio: Option<crate::accounts_studio::AccountsStudio> = None;
     let (accounts_tx, accounts_rx) = mpsc::channel::<AccountsUpdate>();
     // It stays when it is closed, with the messages that were not sent.
-    let mut chat: Option<crate::chat::Chat> = None;
-    let mut want_chat: Option<Option<String>> = None;
+    let mut chat_docks: BTreeMap<Option<WorkspaceId>, crate::chat::ChatDock> = BTreeMap::new();
+    let mut want_chat: Option<(
+        Option<String>,
+        Option<poimen_protocol::v2::threads::ThreadAccount>,
+    )> = None;
     let mut notices = crate::plugins::Notices::default();
     notices.poll(&mut |r| daemon.call(r)); // from here on, everything is news
     let mut remote_term: Option<crate::remote::RemoteTerm> = None;
@@ -1555,7 +1558,14 @@ pub fn run_tui(runtime_dir: &Path, poimen_exe: &Path, ascii_only: bool) -> Resul
 
     loop {
         // Reconcile connected holders with the set of sessions visible in the active tab's pane layout.
-        let desired_panes: BTreeSet<SessionId> = state.panes.leaves().into_iter().collect();
+        let desired_panes: BTreeSet<SessionId> = if chat_docks
+            .get(&state.active_workspace)
+            .is_none_or(|d| d.has_shell())
+        {
+            state.panes.leaves().into_iter().collect()
+        } else {
+            BTreeSet::new()
+        };
         let stale_holders: Vec<SessionId> = holders
             .keys()
             .copied()
@@ -1832,7 +1842,7 @@ pub fn run_tui(runtime_dir: &Path, poimen_exe: &Path, ascii_only: bool) -> Resul
         } else if let Some(console) = &mut work {
             needs_draw |= console.tick(&mut state.work, &mut state.overlay_selected);
         }
-        if let Some(name) = want_chat.take() {
+        if let Some((name, account)) = want_chat.take() {
             needs_draw = true;
             let config = current_cfg.as_ref().map(|c| c.get().config.clone());
             let named = name.map(|n| n.parse::<WorkspaceId>());
@@ -1840,24 +1850,51 @@ pub fn run_tui(runtime_dir: &Path, poimen_exe: &Path, ascii_only: bool) -> Resul
                 Err(_) => state.status_message = Some("usage: :chat [workspace]".into()),
                 Ok(None) => state.status_message = Some("no workspace, use :chat w1".into()),
                 Ok(Some(workspace)) => {
-                    let here = (Some(workspace) == state.active_workspace)
-                        .then(|| active_workspace_cwd(&state))
-                        .flatten();
-                    let cwd = here.or_else(|| std::env::current_dir().ok());
+                    if Some(workspace) != state.active_workspace {
+                        let tab = state
+                            .sessions
+                            .iter()
+                            .filter(|s| s.workspace == Some(workspace))
+                            .find_map(|s| s.tab)
+                            .or_else(|| {
+                                state
+                                    .directory
+                                    .keys()
+                                    .filter(|entry| entry.workspace == workspace)
+                                    .find_map(|e| e.tab)
+                            });
+                        if let Some(tab) = tab {
+                            switch_to_tab(&mut state, &mut tab_layouts, tab, None);
+                        } else {
+                            if let Some(tab) = state.active_tab.take() {
+                                tab_layouts.insert(tab, std::mem::take(&mut state.panes));
+                            }
+                            state.panes = PaneLayout::default();
+                            state.active_workspace = Some(workspace);
+                        }
+                    }
+                    let cwd = active_workspace_cwd(&state).or_else(|| std::env::current_dir().ok());
                     let socket = poimen_daemon::socket_path(&runtime_dir);
-                    chat.get_or_insert_with(|| crate::chat::Chat::new(&socket))
-                        .open(
+                    chat_docks
+                        .entry(state.active_workspace)
+                        .or_insert_with(|| {
+                            crate::chat::ChatDock::new(socket, state.host_label.clone())
+                        })
+                        .browse(
                             workspace.to_string(),
                             cwd.unwrap_or_default(),
                             &config.unwrap_or_default(),
+                            account,
                         );
+                    router.focus = FocusMode::Pty;
+                    router.prefix_armed = false;
                     state.overlay = OverlayMode::None;
                     guard.set_paste(true);
                 }
             }
         }
-        if let Some(chat) = chat.as_mut().filter(|c| c.is_open()) {
-            needs_draw |= chat.tick();
+        for (workspace, dock) in &mut chat_docks {
+            needs_draw |= dock.tick() && *workspace == state.active_workspace;
         }
         if let Some((machine, target, write)) = want_remote.take() {
             begin_remote(
@@ -1951,7 +1988,9 @@ pub fn run_tui(runtime_dir: &Path, poimen_exe: &Path, ascii_only: bool) -> Resul
                 || router.editing_label()
                 || state.overlay == OverlayMode::Machines
                 || accounts_studio.is_some()
-                || chat.as_ref().is_some_and(|c| c.is_open()),
+                || chat_docks
+                    .get(&state.active_workspace)
+                    .is_some_and(|dock| dock.focused()),
         );
         if let Some(job) = &network_job {
             let update = match job.try_recv() {
@@ -2009,14 +2048,13 @@ pub fn run_tui(runtime_dir: &Path, poimen_exe: &Path, ascii_only: bool) -> Resul
                 .terminal
                 .draw(|f| {
                     let ascii = state.effective_ascii();
-                    let active_thread = chat.as_ref().is_some_and(|c| c.active_thread());
+                    let active_thread = chat_docks
+                        .get(&state.active_workspace)
+                        .is_some_and(|dock| dock.active_thread());
                     let mut tool_area = || crate::layout::tool_area(f, &state, active_thread);
                     if let Some(studio) = accounts_studio.as_mut() {
                         let area = tool_area();
                         studio.render(f, area, ascii);
-                    } else if let Some(chat) = chat.as_mut().filter(|c| c.is_open()) {
-                        let area = tool_area();
-                        crate::chat::draw(f, area, chat, ascii, crate::layout::accent(&state));
                     } else if let Some(rs_studio) = roles_skills_studio.as_ref() {
                         let area = tool_area();
                         rs_studio.render(f, area, ascii);
@@ -2027,7 +2065,16 @@ pub fn run_tui(runtime_dir: &Path, poimen_exe: &Path, ascii_only: bool) -> Resul
                         let area = tool_area();
                         studio.render(f, area, ascii);
                     } else {
-                        layout_metrics = render_with_layout(f, &state);
+                        layout_metrics = if actions.is_none()
+                            && closing.is_none()
+                            && !router.editing_label()
+                            && state.overlay == OverlayMode::None
+                            && let Some(dock) = chat_docks.get_mut(&state.active_workspace)
+                        {
+                            dock.draw(f, &state)
+                        } else {
+                            render_with_layout(f, &state)
+                        };
                         if let Some(menu) = &actions {
                             menu.render(f, &state, &mut layout_metrics);
                         } else if let Some(prompt) = &closing {
@@ -2099,10 +2146,25 @@ pub fn run_tui(runtime_dir: &Path, poimen_exe: &Path, ascii_only: bool) -> Resul
                     crate::accounts_studio::AccountsEffect::Stay => {}
                     crate::accounts_studio::AccountsEffect::Close => {
                         accounts_studio = None;
-                        if chat.as_ref().is_none_or(|c| !c.is_open()) {
-                            state.overlay = OverlayMode::None;
-                            router.focus = FocusMode::Pty;
+                        state.overlay = OverlayMode::None;
+                        router.focus = FocusMode::Pty;
+                    }
+                    crate::accounts_studio::AccountsEffect::OpenThreads { account, transfer } => {
+                        if transfer {
+                            let result = chat_docks
+                                .get_mut(&state.active_workspace)
+                                .ok_or("Focus a source conversation first.")
+                                .and_then(|dock| dock.transfer(account));
+                            if let Err(message) = result {
+                                studio.notice = message.to_owned();
+                                continue;
+                            }
+                        } else {
+                            want_chat = Some((None, Some(account)));
                         }
+                        accounts_studio = None;
+                        state.overlay = OverlayMode::None;
+                        router.focus = FocusMode::Pty;
                     }
                     crate::accounts_studio::AccountsEffect::RefreshQuota { account, refresh } => {
                         spawn_accounts_quota_fetch(
@@ -2138,22 +2200,42 @@ pub fn run_tui(runtime_dir: &Path, poimen_exe: &Path, ascii_only: bool) -> Resul
                 }
                 continue;
             }
-            if let Some(chat) = chat.as_mut().filter(|c| c.is_open()) {
-                needs_draw = true;
-                let after = chat.event(&event);
-                if let crate::chat::After::Copy(text) = after {
-                    chat.clipboard_note(copy_to_terminal(guard.terminal.backend_mut(), text));
-                } else if after != crate::chat::After::Stay {
-                    chat.close();
-                    guard.set_paste(false);
-                    router.focus = match after {
-                        crate::chat::After::Navigation => FocusMode::Nav,
-                        _ => FocusMode::Pty,
-                    };
+            let mut dock_accounts = false;
+            if !matches!(event, Event::Resize(..))
+                && actions.is_none()
+                && !router.editing_label()
+                && patterns_studio.is_none()
+                && roles_skills_studio.is_none()
+                && ops_studio.is_none()
+                && state.overlay == OverlayMode::None
+                && !matches!(router.focus, FocusMode::Command | FocusMode::Filter)
+                && !router.prefix_armed
+                && router.leader_seq.is_empty()
+                && let Some(dock) = chat_docks.get_mut(&state.active_workspace)
+            {
+                use crate::chat::DockEvent;
+                let was_chat = dock.focused();
+                let outcome = dock.event(&event, state.tui.mouse);
+                if was_chat != dock.focused() && router.focus == FocusMode::Nav {
+                    router.focus = FocusMode::Pty;
                 }
-                // Nothing behind it sees more than a change of size.
-                if !matches!(event, Event::Resize(..)) {
-                    event = Event::FocusLost;
+                match outcome {
+                    DockEvent::Shell => {}
+                    DockEvent::Consumed => {
+                        needs_draw = true;
+                        continue;
+                    }
+                    DockEvent::Navigation => {
+                        router.focus = FocusMode::Nav;
+                        needs_draw = true;
+                        continue;
+                    }
+                    DockEvent::Accounts => dock_accounts = true,
+                    DockEvent::Copy(text) => {
+                        dock.clipboard_note(copy_to_terminal(guard.terminal.backend_mut(), text));
+                        needs_draw = true;
+                        continue;
+                    }
                 }
             }
             if state.overlay == OverlayMode::Machines {
@@ -2286,6 +2368,7 @@ pub fn run_tui(runtime_dir: &Path, poimen_exe: &Path, ascii_only: bool) -> Resul
             }
 
             let pending_action: Option<Action> = match event {
+                _ if dock_accounts => Some(Action::OpenAccountsOverlay),
                 ref input if actions.is_some() && !matches!(input, Event::Resize(..)) => {
                     let result = actions
                         .as_mut()
@@ -3596,7 +3679,7 @@ pub fn run_tui(runtime_dir: &Path, poimen_exe: &Path, ascii_only: bool) -> Resul
                             Action::None
                         }
                         Ok(PaletteCommand::Chat(workspace)) => {
-                            want_chat = Some(workspace);
+                            want_chat = Some((workspace, None));
                             Action::None
                         }
                         Ok(PaletteCommand::IssuePreview { issue_url, role }) => {
@@ -4493,7 +4576,7 @@ pub fn run_tui(runtime_dir: &Path, poimen_exe: &Path, ascii_only: bool) -> Resul
                         state.overlay_selected = 0;
                         state.overlay = OverlayMode::Plugins;
                     }
-                    Action::OpenChat => want_chat = Some(None),
+                    Action::OpenChat => want_chat = Some((None, None)),
                     Action::OpenAccountsOverlay => {
                         if accounts_studio.is_some() {
                             accounts_studio = None;
