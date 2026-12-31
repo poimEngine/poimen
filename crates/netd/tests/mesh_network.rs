@@ -988,3 +988,264 @@ fn secondary_failover_single_authority_and_conflict_blocks_new_grants() {
     b.stop();
     let _ = std::fs::remove_dir_all(&root);
 }
+
+#[test]
+fn library_revision_survives_disconnect_and_resolves_offline_edits() {
+    use poimen_protocol::v2::Uuid;
+    use poimen_sdk::{PoimenClient, library_mesh::*};
+
+    let root = std::env::temp_dir().join(format!("mesh-lib-{}", Uuid::now_v7()));
+    let mut a = Node::new(root.join("a"));
+    let mut b = Node::new(root.join("b"));
+    assert!(matches!(
+        a.call(RequestBody::MeshCreate {
+            network_id: "library".into()
+        }),
+        ResponseBody::MeshNetwork { .. }
+    ));
+    assert!(matches!(
+        join(&b, &invite(&a, &b)),
+        ResponseBody::MeshNetwork { .. }
+    ));
+    a.until("paired", |s| s.2.contains(&b.id));
+    b.until("paired", |s| s.2.contains(&a.id));
+    let scope = Scope::Project("team".into());
+    let padded = format!(
+        "{}{}",
+        include_str!("../../../tests/fixtures/flows/review.json"),
+        " ".repeat(CHUNK)
+    );
+    let source = padded.as_str();
+    let connect = |n: &Node| PoimenClient::connect(&socket_path(&n.runtime)).unwrap();
+    let deadline = || Instant::now() + Duration::from_secs(15);
+    let control = |n: &Node| {
+        poimen_sdk::ControlClient::connect_until(&socket_path(&n.runtime), deadline()).unwrap()
+    };
+    use poimen_sdk::library;
+    let project = |n: &Node| library::Scope::Project {
+        root: n.dir.to_str().unwrap().into(),
+    };
+    for n in [&a, &b] {
+        assert!(
+            matches!(n.call(RequestBody::CreateWorkspace),ResponseBody::WorkspaceCreated {workspace} if workspace.to_string()=="w1")
+        );
+        connect(n)
+            .library_mesh(Command::Bind {
+                scope: scope.clone(),
+                root: n.dir.to_str().unwrap().into(),
+            })
+            .unwrap();
+    }
+    let grant = |n: &Node, peer: &Node, rights: Rights| {
+        connect(n)
+            .library_mesh(Command::Grant {
+                peer: peer.id.clone(),
+                scope: scope.clone(),
+                rights,
+            })
+            .unwrap()
+    };
+    let saved = control(&a)
+        .save_flow_until(
+            "w1",
+            &project(&a),
+            library::Edit {
+                id: None,
+                base: None,
+                name: "review".into(),
+                format: library::Format::Json,
+                tags: vec![],
+            },
+            source,
+            deadline(),
+        )
+        .unwrap();
+    let pattern = saved.id;
+    let first = saved.revision.to_string();
+    let base = connect(&a).library_entry(&scope, &first).unwrap().revision;
+    assert_eq!(base.pattern, pattern);
+    assert!(connect(&b).sync_library(&a.id, &scope, false).is_err());
+    grant(
+        &a,
+        &b,
+        Rights {
+            read: true,
+            ..Default::default()
+        },
+    );
+    let transfer = |action| PeerRequest::Transfer {
+        scope: scope.clone(),
+        action,
+    };
+    let read = |offset| Command::Remote {
+        peer: a.id.clone(),
+        request: transfer(Transfer::Chunk {
+            id: first.clone(),
+            offset,
+        }),
+    };
+    let Answer::Chunk { offset, data } = connect(&b).library_mesh(read(0)).unwrap() else {
+        panic!("expected source chunk")
+    };
+    connect(&b)
+        .library_mesh(Command::Local {
+            request: transfer(Transfer::Offer {
+                id: first.clone(),
+                revision: base.clone(),
+            }),
+        })
+        .unwrap();
+    assert_eq!(
+        connect(&b)
+            .library_mesh(Command::Local {
+                request: transfer(Transfer::Append {
+                    id: first.clone(),
+                    offset,
+                    data
+                })
+            })
+            .unwrap(),
+        Answer::Receipt {
+            offset: Some(CHUNK as u32)
+        }
+    );
+    grant(&a, &b, Rights::default());
+    assert!(connect(&b).library_mesh(read(CHUNK as u32)).is_err());
+    assert_eq!(
+        connect(&b)
+            .library_mesh(Command::Status {
+                peer: a.id.clone(),
+                scope: scope.clone()
+            })
+            .unwrap(),
+        Answer::Status {
+            status: "access_denied".into()
+        }
+    );
+    b.stop();
+    b.start();
+    b.until("B rejoined with a partial transfer", |s| s.1 == 2);
+    grant(
+        &a,
+        &b,
+        Rights {
+            read: true,
+            ..Default::default()
+        },
+    );
+    let stats = connect(&b).sync_library(&a.id, &scope, false).unwrap();
+    assert_eq!((stats.chunks, stats.bytes), (1, source.len() - CHUNK));
+    assert_eq!(
+        connect(&b)
+            .sync_library(&a.id, &scope, false)
+            .unwrap()
+            .bytes,
+        0
+    );
+    assert!(connect(&b).sync_library(&a.id, &scope, true).is_err());
+
+    a.stop();
+    b.stop();
+    b.start();
+    b.until("B reopened", |s| s.1 == 2);
+    let mut cb = connect(&b);
+    let mut local = control(&b);
+    let library::Answer::Page { entries, .. } = local
+        .library_until(
+            "w1",
+            &project(&b),
+            library::Command::List {
+                query: "review".into(),
+                cursor: None,
+                limit: 8,
+                deleted: false,
+            },
+            deadline(),
+        )
+        .unwrap()
+    else {
+        panic!("expected search results")
+    };
+    assert_eq!(entries.len(), 1);
+    assert_eq!(entries[0].revision, saved.revision);
+    assert_eq!(
+        local
+            .open_flow_until(
+                "w1",
+                &project(&b),
+                pattern,
+                Some(saved.revision),
+                deadline()
+            )
+            .unwrap()
+            .1,
+        source
+    );
+    let copied = cb.library_entry(&scope, &first).unwrap();
+    assert_eq!(
+        cb.library_source(&scope, &copied).unwrap(),
+        source.as_bytes()
+    );
+    let right = Uuid::now_v7().to_string();
+    let mut renamed = base.clone();
+    renamed.parents = vec![first.clone()];
+    renamed.name = "renamed".into();
+    cb.save_mesh_revision(&scope, &right, renamed.clone(), source.as_bytes())
+        .unwrap();
+
+    a.start();
+    a.until("A reopened", |s| s.1 == 2);
+    let mut ca = connect(&a);
+    let left = Uuid::now_v7().to_string();
+    let changed = source.replace("\"x\":0", "\"x\":9");
+    let mut moved = base.clone();
+    moved.parents = vec![first.clone()];
+    moved.blob = source_digest(changed.as_bytes());
+    moved.size = changed.len() as u32;
+    ca.save_mesh_revision(&scope, &left, moved, changed.as_bytes())
+        .unwrap();
+    cb.sync_library(&a.id, &scope, false).unwrap();
+    let review = Review::load(&mut cb, &scope, &right, &left).unwrap();
+    assert!(review.lines().iter().any(|s| s.contains("renamed")));
+    let merged = Uuid::now_v7().to_string();
+    review
+        .resolve(
+            &mut cb,
+            &scope,
+            false,
+            Some((Format::Json, changed.as_bytes())),
+            &merged,
+        )
+        .unwrap();
+    grant(
+        &a,
+        &b,
+        Rights {
+            read: true,
+            write: true,
+            ..Default::default()
+        },
+    );
+    cb.sync_library(&a.id, &scope, true).unwrap();
+    let heads = ca.library_heads(&scope).unwrap();
+    assert_eq!(heads.len(), 1);
+    assert_eq!(heads[0].id, merged);
+    assert_eq!(heads[0].revision.parents.len(), 2);
+    assert_eq!(heads[0].revision.name, "renamed");
+    assert_eq!(
+        ca.library_source(&scope, &heads[0]).unwrap(),
+        changed.as_bytes()
+    );
+    grant(&a, &b, Rights::default());
+    assert!(cb.sync_library(&a.id, &scope, false).is_err());
+    assert_eq!(
+        cb.library_mesh(Command::Status {
+            peer: a.id.clone(),
+            scope
+        })
+        .unwrap(),
+        Answer::Status {
+            status: "access_denied".into()
+        }
+    );
+}

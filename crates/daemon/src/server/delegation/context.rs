@@ -329,6 +329,25 @@ pub(in crate::server) fn collect(shared: &Shared, s: &Grant) -> Outcome<()> {
 pub(in crate::server) fn start(weak: Weak<Shared>) -> io::Result<()> {
     // Local expiry does not wait for any network call. A disconnected peer's
     // lease is rechecked on every use and on the next successful sweep.
+    if let Some(shared) = weak.upgrade() {
+        let pending = lock(&shared.store)
+            .cancelled_library_holders()
+            .map_err(io::Error::other)?;
+        if !pending.is_empty() {
+            thread::Builder::new().spawn(move || {
+                for (peer, assignment, attempt, fence) in pending {
+                    handle_cancel(
+                        &shared,
+                        &peer,
+                        assignment,
+                        attempt,
+                        fence,
+                        "recovered cancellation",
+                    );
+                }
+            })?;
+        }
+    }
     let cleanup = weak.clone();
     thread::Builder::new().spawn(move || {
         loop {

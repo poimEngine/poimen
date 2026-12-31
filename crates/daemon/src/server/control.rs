@@ -27,6 +27,7 @@ use uuid::Uuid;
 mod files;
 mod library;
 mod native;
+pub(super) use native::account_models;
 mod pulls;
 mod threads;
 use crate::git::Asked;

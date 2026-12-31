@@ -129,6 +129,11 @@ impl Store {
                 params![peer, workspace],
             )
             .map_err(db_err)?;
+        gone += tx.execute(
+            "DELETE FROM library_permissions WHERE peer=?1 AND (?2 IS NULL OR scope='project/'||?2)",
+            params![peer, workspace],
+        ).map_err(db_err)?;
+        tx.execute("DELETE FROM library_mesh_pending WHERE principal=?1 AND (?2 IS NULL OR scope='project/'||?2)", params![peer, workspace]).map_err(db_err)?;
         // SSH and capacity quotas are per-machine, not per-workspace: only revoking the peer takes them.
         if workspace.is_none() {
             gone += tx
@@ -320,7 +325,7 @@ impl Store {
         let any: i64 = self
             .conn
             .query_row(
-                "SELECT (SELECT COUNT(*) FROM peer_grants WHERE peer=?1) + (SELECT COUNT(*) FROM peer_terminals WHERE peer=?1) + (SELECT COUNT(*) FROM peer_ssh WHERE peer=?1) + (SELECT COUNT(*) FROM peer_quotas WHERE peer=?1)",
+                "SELECT (SELECT COUNT(*) FROM peer_grants WHERE peer=?1) + (SELECT COUNT(*) FROM peer_terminals WHERE peer=?1) + (SELECT COUNT(*) FROM peer_ssh WHERE peer=?1) + (SELECT COUNT(*) FROM peer_quotas WHERE peer=?1) + (SELECT COUNT(*) FROM library_permissions WHERE peer=?1)",
                 [peer],
                 |r| r.get(0),
             )
@@ -332,7 +337,7 @@ impl Store {
     pub fn peers_with_access(&self) -> io::Result<Vec<String>> {
         let mut stmt = self
             .conn
-            .prepare("SELECT peer FROM peer_grants UNION SELECT peer FROM peer_terminals UNION SELECT peer FROM peer_ssh UNION SELECT peer FROM peer_quotas")
+            .prepare("SELECT peer FROM peer_grants UNION SELECT peer FROM peer_terminals UNION SELECT peer FROM peer_ssh UNION SELECT peer FROM peer_quotas UNION SELECT peer FROM library_permissions")
             .map_err(db_err)?;
         let rows = stmt.query_map([], |r| r.get(0)).map_err(db_err)?;
         rows.collect::<Result<_, _>>().map_err(db_err)

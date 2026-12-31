@@ -482,6 +482,7 @@ fn matches_request(op: &Operation, reply: &Reply) -> bool {
                             && selection.role == context.scope.role
                     }
                     Status { attempt }
+                    | ApproveLibrary { attempt, .. }
                     | Approve { attempt, .. }
                     | Fetch { attempt, .. }
                     | Revoke { attempt } => *attempt == context.scope.attempt,

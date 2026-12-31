@@ -96,6 +96,12 @@ fn fail<T>(code: ErrorCode, message: impl Into<String>) -> Result<T, (ErrorCode,
 #[derive(Clone, Copy)]
 pub(super) enum Caller<'a> {
     Client(&'a UnixStream),
+    Library {
+        conn: &'a UnixStream,
+        grant: &'a poimen_protocol::v2::context::Scope,
+        scope: &'a poimen_protocol::library_mesh::Scope,
+        uses_account: bool,
+    },
     Event {
         run: Uuid,
         ticket: Uuid,
@@ -116,9 +122,31 @@ impl<'a> From<&'a UnixStream> for Caller<'a> {
 }
 
 impl Caller<'_> {
+    fn library_allowed(&self, store: &crate::Store) -> bool {
+        let Self::Library {
+            grant,
+            scope,
+            uses_account,
+            ..
+        } = self
+        else {
+            return true;
+        };
+        store
+            .dispatch_cancelled(grant.attempt)
+            .is_ok_and(|cancelled| !cancelled)
+            && store.check_lease(grant).is_ok()
+            && store
+                .library_rights(&grant.origin, scope)
+                .is_ok_and(|rights| rights.execute && (!uses_account || rights.remote_account))
+    }
     fn cancelled(&self, shared: &Shared) -> bool {
         match self {
             Self::Client(conn) => poimen_local::disconnected(*conn).unwrap_or(true),
+            Self::Library { conn, .. } => {
+                poimen_local::disconnected(*conn).unwrap_or(true)
+                    || !self.library_allowed(&lock(&shared.store))
+            }
             Self::Pattern(id) => !lock(&shared.store).pattern_live(*id).unwrap_or(false),
             Self::Event { run, ticket, .. } | Self::EventSetup { run, ticket } => {
                 !lock(&shared.store)
@@ -158,7 +186,12 @@ pub(super) fn reserve(
         }
         Err(e) => return fail(ErrorCode::Internal, e.to_string()),
     };
-    if let Caller::Pattern(id) | Caller::Event { ticket: id, .. } = requester {
+    let stable_attempt = match requester {
+        Caller::Pattern(id) | Caller::Event { ticket: id, .. } => Some(id),
+        Caller::Library { grant, .. } => Some(grant.attempt),
+        _ => None,
+    };
+    if let Some(id) = stable_attempt {
         // The Run writer already reserved the attempt. This same identity is
         // unique in the queue, launch journal, policy and verified delivery.
         slot.uid = id;
@@ -211,7 +244,9 @@ pub(super) fn reserve(
                 Caller::Pattern(id) | Caller::Event { ticket: id, .. } => {
                     Some(Identity::Pattern(id))
                 }
-                Caller::Client(_) => request_id.map(|rid| Identity::Client(rid.to_owned())),
+                Caller::Client(_) | Caller::Library { .. } => {
+                    request_id.map(|rid| Identity::Client(rid.to_owned()))
+                }
                 Caller::Turn | Caller::EventSetup { .. } => None,
             };
             let now = monotonic_ms().map_err(|e| (ErrorCode::Internal, e.to_string()))?;
@@ -385,14 +420,15 @@ pub(super) fn reserve(
             tab: loc.tab,
             pane: loc.pane,
         };
-        match lock(&shared.store).reserve(
-            &slot,
-            id,
-            request_id,
-            digest,
-            &reservation,
-            &session_topo,
-        ) {
+        let store = lock(&shared.store);
+        if !requester.library_allowed(&store) {
+            reg.topology.close_pane(loc.pane);
+            return fail(
+                ErrorCode::PermissionDenied,
+                "library dispatch is no longer authorized",
+            );
+        }
+        match store.reserve(&slot, id, request_id, digest, &reservation, &session_topo) {
             Ok(true) => {}
             result => {
                 reg.topology.close_pane(loc.pane);

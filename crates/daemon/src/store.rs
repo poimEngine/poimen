@@ -49,6 +49,7 @@ pub(crate) mod flow_tickets;
 mod journal;
 pub(crate) mod ledger;
 pub(crate) mod library;
+pub mod library_mesh;
 mod lifecycle;
 pub(crate) mod partitions;
 pub(crate) mod patterns;
@@ -227,6 +228,8 @@ impl Store {
                     .map_err(db_err)?;
             }
         }
+        conn.execute_batch(include_str!("store/library_mesh.sql"))
+            .map_err(db_err)?;
         conn.execute_batch(peers::SCHEMA).map_err(db_err)?;
         conn.execute_batch(clients::SCHEMA).map_err(db_err)?;
         conn.execute_batch(assignments::SCHEMA).map_err(db_err)?;
@@ -479,6 +482,7 @@ impl Store {
                 report.marked_ambiguous.push(req_id);
             }
         }
+        self.recover_library_dispatches().map_err(db_err)?;
         Ok(report)
     }
 

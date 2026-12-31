@@ -857,7 +857,14 @@ fn launch_remote(
             name,
             role,
         ),
-        DelegationRequest::ContextLaunch {
+        DelegationRequest::LibraryContextLaunch {
+            scope,
+            fence,
+            request_id,
+            name,
+            ..
+        }
+        | DelegationRequest::ContextLaunch {
             scope,
             fence,
             request_id,
@@ -906,7 +913,9 @@ fn launch_remote(
             }
         }
         let mut db = lock(store);
-        if let DelegationRequest::ContextLaunch { scope, .. } = request {
+        if let DelegationRequest::ContextLaunch { scope, .. }
+        | DelegationRequest::LibraryContextLaunch { scope, .. } = request
+        {
             db.authorized_context(target, scope)
                 .map_err(|_| ErrorCode::PermissionDenied)?;
         }
@@ -1312,6 +1321,7 @@ pub(super) fn context_launch(
     s: &poimen_protocol::v2::context::Scope,
     confirm: &str,
     ceiling: &str,
+    node: Option<poimen_protocol::library_mesh::NodeRef>,
 ) -> std::result::Result<(), (&'static str, String)> {
     use crate::store::assignments::{AssignmentOffer, ClaimAssignment, DEFAULT_CLAIM_TTL_MS};
     use poimen_protocol::delegation::{DEFAULT_REMOTE_MEMORY_MIB, DelegationRequest};
@@ -1322,9 +1332,42 @@ pub(super) fn context_launch(
     {
         return Err(failure("peer_offline"));
     }
+    let mut revision = format!("context-v1:{}", s.manifest_sha256);
+    if let Some(reference) = node.as_ref() {
+        if !poimen_protocol::library_mesh::revision_id(&reference.revision)
+            || !poimen_protocol::library_mesh::valid_name(&reference.node)
+        {
+            return Err(failure("invalid_request"));
+        }
+        let key = reference.scope.key().map_err(failure)?;
+        revision.push_str(&format!(
+            ":flow:{key}:{}:{}",
+            reference.revision, reference.node
+        ));
+    }
     let name = format!("context-{}", s.attempt);
     let claimed = {
         let mut store = lock(&shared.store);
+        if node.is_some()
+            && let Some(claim) = store
+                .assignment_claim_record(s.assignment)
+                .map_err(|_| failure("internal"))?
+        {
+            let previous = store
+                .resource(s.assignment)
+                .map_err(|_| failure("internal"))?;
+            let context = store.context(s.attempt).map_err(failure)?;
+            if claim.attempt_uid == Some(s.attempt)
+                && claim.destination == s.machine
+                && previous.spec.get("input_revision").and_then(Value::as_str) == Some(&revision)
+                && crate::store::context::digest(s).map_err(failure)? == confirm
+                && context.state == "approved"
+                && claim.phase.as_str() == "committed"
+            {
+                return Ok(());
+            }
+            return Err(failure("conflict"));
+        }
         store.approve_context(s, confirm).map_err(failure)?;
         store
             .offer_assignment(
@@ -1340,7 +1383,7 @@ pub(super) fn context_launch(
                     target: s.machine.clone(),
                     memory_bytes: DEFAULT_REMOTE_MEMORY_MIB << 20,
                     cpu_millis: 1000,
-                    input_revision: Some(format!("context-v1:{}", s.manifest_sha256)),
+                    input_revision: Some(revision),
                 },
             )
             .map_err(|e| failure(e.code()))?;
@@ -1360,12 +1403,23 @@ pub(super) fn context_launch(
             )
             .map_err(|e| failure(e.code()))?
     };
-    let request = DelegationRequest::ContextLaunch {
-        scope: Box::new(s.clone()),
-        fence: claimed.fence,
-        request_id: Uuid::now_v7(),
-        name,
-        permission_ceiling: ceiling.into(),
+    let request = if let Some(node) = node {
+        DelegationRequest::LibraryContextLaunch {
+            node,
+            scope: Box::new(s.clone()),
+            fence: claimed.fence,
+            request_id: s.attempt,
+            name,
+            permission_ceiling: ceiling.into(),
+        }
+    } else {
+        DelegationRequest::ContextLaunch {
+            scope: Box::new(s.clone()),
+            fence: claimed.fence,
+            request_id: Uuid::now_v7(),
+            name,
+            permission_ceiling: ceiling.into(),
+        }
     };
     launch_remote(
         &shared.store,

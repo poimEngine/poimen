@@ -41,11 +41,28 @@ pub struct Selection {
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Command {
-    Preview { selection: Box<Selection> },
-    Approve { attempt: Uuid, confirm: String },
-    Status { attempt: Uuid },
-    Fetch { attempt: Uuid, path: String },
-    Revoke { attempt: Uuid },
+    Preview {
+        selection: Box<Selection>,
+    },
+    ApproveLibrary {
+        attempt: Uuid,
+        confirm: String,
+        node: crate::library_mesh::NodeRef,
+    },
+    Approve {
+        attempt: Uuid,
+        confirm: String,
+    },
+    Status {
+        attempt: Uuid,
+    },
+    Fetch {
+        attempt: Uuid,
+        path: String,
+    },
+    Revoke {
+        attempt: Uuid,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
