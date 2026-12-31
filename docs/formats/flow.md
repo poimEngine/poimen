@@ -149,3 +149,37 @@ Consulta el [contrato v2](../protocol/schema/README.md) y sus ejemplos. Las tabl
 cargo test --locked -p poimen-daemon --test patterns
 cargo test --locked -p poimen-cli --test pattern_plan --test managed_patterns --test control_v2
 ```
+
+## Machine-local account bindings
+
+The [three-agent example](../../tests/fixtures/flows/bound-team.toml) assigns a Claude planner, a Codex implementer and a read-only Codex reviewer. Each node's `requires` table lists portable billing, capability and skill requirements. Use an exact native model ID in `model`, or map the pattern's label to a catalog ID on this host.
+
+Grant the workspace and its canonical project directory in the user's `$XDG_CONFIG_HOME/poimen/canvas-bindings.toml`. The example grants editing to workspace `w1` and uses two existing local account aliases. Node selections take precedence over workspace account preferences and provider defaults.
+
+```toml
+[workspace.w1]
+cwd = "/absolute/path/to/project"
+ceiling = "edit"
+
+[workspace.w1.accounts]
+lead = "planning"
+implement = "development"
+review = "development"
+
+[workspace.w1.model_aliases.claude]
+"Planning model" = "your-listed-claude-model-id"
+
+[workspace.w1.model_aliases.codex]
+"Coding model" = "your-listed-codex-model-id"
+```
+
+Use isolated provider profiles. Discovery asks the selected backend for its authenticated model catalog. Every bound node must resolve before launch. For terminal workers, Claude supports an API profile with read tools. Codex supports subscription and API profiles with read-only or workspace-write sandboxing. An unattended approval ceiling enforces read-only access. The daemon checks topic membership and limits worker coordination to the reviewed tools.
+
+```sh
+poimen pattern run ./team.toml "Review the patch" --workspace w1
+poimen pattern run ./team.toml "Review the patch" --workspace w1 --confirm --review DIGEST
+```
+
+Copy the digest from the first response after reviewing the account, billing, model, role, skill hashes, effective access and topic deliveries for each node. Future topic payloads depend on the workers' outputs. The review identifies their sources and recipients. The second command repeats preflight. Changes to effective bindings require a new review. Catalog JSON and TOML exports contain the portable flow. The daemon stores the account selections and audit snapshot locally.
+
+With demand-driven scheduling, each eligible ticket rechecks the reviewed bindings before reserving a holder. A changed grant, model or skill stalls the run. To run a saved revision, use `poimen library WORKSPACE --project ROOT start ID REV REQUEST_ID CWD INPUT_REV GOAL`. For a bound revision this returns a binding review. Repeat the request with `--review DIGEST` to launch it. The receipt pins the library revision and preserves the request ID across retries.

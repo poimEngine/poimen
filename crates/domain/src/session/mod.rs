@@ -75,6 +75,29 @@ impl Session {
     }
 }
 
+/// Base process environment for an isolated provider profile. Catalog probes and launched
+/// workers must agree on the account even when the daemon inherited provider overrides.
+pub fn bound_process_environment() -> impl Iterator<Item = (&'static str, std::ffi::OsString)> {
+    [
+        "HOME",
+        "USER",
+        "LOGNAME",
+        "PATH",
+        "LANG",
+        "LC_ALL",
+        "TERM",
+        "COLORTERM",
+        "TMPDIR",
+        "XDG_CONFIG_HOME",
+        "XDG_STATE_HOME",
+        "XDG_RUNTIME_DIR",
+        "SSL_CERT_FILE",
+        "SSL_CERT_DIR",
+    ]
+    .into_iter()
+    .filter_map(|key| std::env::var_os(key).map(|value| (key, value)))
+}
+
 /// Check Unix environment syntax without copying keys or values into errors.
 pub fn valid_environment(env: &std::collections::BTreeMap<String, String>) -> bool {
     env.iter()

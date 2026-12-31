@@ -306,6 +306,30 @@
         },
         {
           "properties": {
+            "id": {
+              "format": "uuid",
+              "type": "string"
+            },
+            "plan": true,
+            "result": {
+              "const": "binding_review",
+              "type": "string"
+            },
+            "revision": {
+              "format": "uuid",
+              "type": "string"
+            }
+          },
+          "required": [
+            "result",
+            "id",
+            "revision",
+            "plan"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
             "generation": {
               "format": "uint64",
               "minimum": 0,

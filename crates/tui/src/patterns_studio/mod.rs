@@ -119,6 +119,13 @@ pub enum StudioEffect {
     RequestNewRole,
 }
 
+struct BindingDialog {
+    text: String,
+    digest: String,
+    launch: StudioEffect,
+    scroll: u16,
+}
+
 pub struct PatternsStudio {
     pub config_root: PathBuf,
     pub cwd: PathBuf,
@@ -135,6 +142,8 @@ pub struct PatternsStudio {
     pub diagnostics: Vec<Diagnostic>,
     pub form: Option<StudioForm>,
     pub editor_field: Option<usize>,
+    pub(crate) reviewed_binding: Option<String>,
+    binding_dialog: Option<BindingDialog>,
     pub backlog_tasks: Vec<BacklogTaskChoice>,
     pub node_states: BTreeMap<String, String>,
     pub notice: String,
@@ -158,6 +167,8 @@ impl PatternsStudio {
             diagnostics: Vec::new(),
             form: None,
             editor_field: None,
+            reviewed_binding: None,
+            binding_dialog: None,
             backlog_tasks: Vec::new(),
             node_states: BTreeMap::new(),
             notice: String::new(),
@@ -235,6 +246,26 @@ impl PatternsStudio {
 
     pub fn recompute_diagnostics(&mut self) {
         self.diagnostics = match self.current_pattern() {
+            Some(p) if p.flow.requires_bindings() => {
+                let mut issues = validate_flow_with_config(&p.flow, &self.config);
+                match poimen_config::load_skill_catalog(
+                    Some(&poimen_config::user_skills_dir(&self.config_root)),
+                    Some(&poimen_config::project_skills_dir(&self.cwd)),
+                    &self.config.skills,
+                ) {
+                    Ok(skills) => issues.extend(poimen_config::bindings::skill_diagnostics(
+                        &p.flow,
+                        &self.config,
+                        &skills,
+                    )),
+                    Err(message) => issues.push(Diagnostic::error(
+                        "nodes",
+                        "skill_catalog_unavailable",
+                        message,
+                    )),
+                }
+                issues
+            }
             Some(p) => validate_flow_with_config(&p.flow, &self.config),
             None => Vec::new(),
         };
@@ -278,8 +309,99 @@ impl PatternsStudio {
         self.recompute_diagnostics();
     }
 
+    pub(crate) fn review_bindings(
+        &mut self,
+        data: &serde_json::Value,
+        launch: StudioEffect,
+    ) -> Result<(), String> {
+        if let Some(reason) = data["diagnostic"].as_str() {
+            return Err(reason.to_owned());
+        }
+        let nodes = data["nodes"].as_object().ok_or("Missing binding plan")?;
+        let digest = data["review"]
+            .as_str()
+            .ok_or("Missing review digest")?
+            .to_owned();
+        let mut lines = vec![
+            format!(
+                "Workspace {} | {} | {} ({})",
+                data["workspace"], data["cwd"], data["host"], data["schedule"]
+            ),
+            format!("Task: {}", data["task"]),
+        ];
+        for (id, node) in nodes {
+            lines.push(format!(
+                "{} | {} | {} / {} | account {} ({}) | {} access",
+                id,
+                node["role"],
+                node["provider"],
+                node["model"],
+                node["account_id"],
+                node["billing"],
+                node["ceiling"]
+            ));
+            if let Some(version) = node["role_sha256"].as_str() {
+                lines.push(format!("  Role version: {version:.12}"));
+            }
+            if let Some(tools) = node["tool_scope"].as_str() {
+                lines.push(format!("  Tools: {tools}"));
+            }
+            if let Some(persona) = node["persona"].as_str() {
+                lines.push(format!("  Persona: {persona}"));
+            }
+            lines.push(
+                if node["worktree"] == true && data["no_worktree"] == false {
+                    "  Work directory: agent worktree when available".into()
+                } else {
+                    "  Work directory: project".into()
+                },
+            );
+            if let Some(skills) = node["skills"].as_object() {
+                lines.push(format!(
+                    "  Skills: {}",
+                    skills
+                        .iter()
+                        .filter_map(|(name, version)| {
+                            version.as_str().map(|value| format!("{name}@{value:.12}"))
+                        })
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                ));
+            }
+            if let Some(inputs) = node["inputs"].as_array() {
+                lines.extend(
+                    inputs
+                        .iter()
+                        .filter_map(|v| v.as_str())
+                        .map(|s| format!("  {s}")),
+                );
+            }
+        }
+        self.binding_dialog = Some(BindingDialog {
+            text: lines.join("\n"),
+            digest,
+            launch,
+            scroll: 0,
+        });
+        Ok(())
+    }
+
     pub fn handle_key(&mut self, key: KeyEvent) -> StudioEffect {
         if key.kind == KeyEventKind::Release {
+            return StudioEffect::Stay;
+        }
+        if let Some(dialog) = self.binding_dialog.as_mut() {
+            match key.code {
+                KeyCode::Down => dialog.scroll = dialog.scroll.saturating_add(1),
+                KeyCode::Up => dialog.scroll = dialog.scroll.saturating_sub(1),
+                KeyCode::Esc => self.binding_dialog = None,
+                KeyCode::Enter => {
+                    let dialog = self.binding_dialog.take().unwrap();
+                    self.reviewed_binding = Some(dialog.digest);
+                    return dialog.launch;
+                }
+                _ => {}
+            }
             return StudioEffect::Stay;
         }
         self.notice.clear();
@@ -555,6 +677,8 @@ impl PatternsStudio {
         ];
 
         let existing = index.and_then(|i| self.current_pattern()?.flow.nodes.get(i).cloned());
+        let requirements = existing.as_ref().and_then(|node| node.requires.clone());
+        let required = requirements.clone().unwrap_or_default();
         let (title, id, role, vendor, model, replicas, group, ceiling, start, persona) =
             match existing {
                 Some(n) => {
@@ -618,6 +742,30 @@ impl PatternsStudio {
                 FormField::choice("Max ceiling", ceiling, ceilings, "Blank = role ceiling"),
                 FormField::boolean("Starter", start, "Space/←/→ toggle initial goal delivery"),
                 FormField::long_text("Persona", persona, "Ctrl-e to edit multi-line in $EDITOR"),
+                FormField::boolean(
+                    "Bind locally",
+                    requirements.is_some(),
+                    "Require an approved account and an exact catalog model",
+                ),
+                FormField::text(
+                    "Capabilities",
+                    required.capabilities.join(", "),
+                    "Comma-separated adapter capabilities",
+                ),
+                FormField::text(
+                    "Required skills",
+                    required.skills.join(", "),
+                    "Comma-separated skill names",
+                ),
+                FormField::choice(
+                    "Billing",
+                    required.billing.unwrap_or_default(),
+                    ["", "subscription", "api_key", "cloud"]
+                        .iter()
+                        .map(|s| s.to_string())
+                        .collect(),
+                    "Blank = review the selected account billing",
+                ),
             ],
         ));
     }
@@ -774,6 +922,19 @@ impl PatternsStudio {
         ));
     }
 
+    pub(crate) fn select_run(&mut self, name: &str, goal: Option<&str>) -> Result<(), String> {
+        self.selected_pattern = self
+            .patterns
+            .iter()
+            .position(|p| p.name == name)
+            .ok_or_else(|| format!("Reopen pattern {name} in Patterns Studio"))?;
+        self.open_run_form();
+        if let (Some(form), Some(goal)) = (&mut self.form, goal) {
+            form.fields[1].value = goal.to_owned();
+        }
+        Ok(())
+    }
+
     fn open_run_form(&mut self) {
         let Some(p) = self.current_pattern() else {
             return;
@@ -890,6 +1051,23 @@ impl PatternsStudio {
         let start = form.val(7) == "true";
         let persona = (!form.val(8).trim().is_empty()).then(|| form.val(8).to_owned());
 
+        let list = |index| {
+            form.val(index)
+                .split(',')
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+                .collect()
+        };
+        let requires = if form.val(9) == "true" {
+            Some(poimen_domain::flow::BindingRequirements {
+                billing: (!form.val(12).is_empty()).then(|| form.val(12).to_owned()),
+                capabilities: list(10),
+                skills: list(11),
+            })
+        } else {
+            None
+        };
         let Some(p) = self.current_pattern_mut() else {
             return Err("No pattern selected".into());
         };
@@ -899,6 +1077,7 @@ impl PatternsStudio {
                     diagram::rename(&mut p.flow, i, &id)?;
                 }
                 let node = &mut p.flow.nodes[i];
+                node.requires = requires;
                 node.role = role;
                 node.vendor = vendor;
                 node.model = model;
@@ -916,6 +1095,7 @@ impl PatternsStudio {
                     outputs: Vec::new(),
                     join: None,
                     id: id.clone(),
+                    requires,
                     role,
                     output: "text".into(),
                     inputs: Vec::new(),
@@ -1202,6 +1382,23 @@ impl PatternsStudio {
         if let Some(form) = &self.form {
             self.render_form(frame, area, form, ascii, sel_style);
         }
+        if let Some(dialog) = &self.binding_dialog {
+            frame.render_widget(Clear, area);
+            frame.render_widget(
+                Paragraph::new(dialog.text.as_str())
+                    .wrap(Wrap { trim: false })
+                    .scroll((dialog.scroll, 0))
+                    .block(
+                        Block::default()
+                            .borders(Borders::ALL)
+                            .border_set(box_border(ascii))
+                            .title(
+                                " Review bindings | Up/Down scroll | Enter launch | Esc cancel ",
+                            ),
+                    ),
+                area,
+            );
+        }
     }
 
     fn render_gallery(
@@ -1485,7 +1682,7 @@ impl PatternsStudio {
                 let is_sel = i == form.selected;
                 let marker = if is_sel { ">" } else { " " };
                 let val_preview = if field.value.len() > 36 {
-                    format!("{}...", &field.value[..33])
+                    format!("{}...", field.value.chars().take(33).collect::<String>())
                 } else {
                     field.value.clone()
                 };

@@ -167,6 +167,11 @@ pub enum Answer {
         cursor: u64,
         more: bool,
     },
+    BindingReview {
+        id: Uuid,
+        revision: Uuid,
+        plan: serde_json::Value,
+    },
     Started {
         uid: Uuid,
         resource_version: u64,

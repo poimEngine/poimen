@@ -209,6 +209,19 @@ pub(crate) fn matches(command: &Command, result: &Answer) -> bool {
                 && entries.windows(2).all(|p| p[0].sequence < p[1].sequence)
                 && *cursor == entries.last().map_or(*after, |e| e.sequence)
         }
+        (
+            Command::Start {
+                id,
+                revision,
+                binding_fingerprint: None,
+                ..
+            },
+            Answer::BindingReview {
+                id: reviewed,
+                revision: rev,
+                plan,
+            },
+        ) => id == reviewed && revision == rev && plan["preview"] == true,
         (Command::Start { request_id, .. }, Answer::Started { uid, .. }) => request_id == uid,
         (Command::Refresh, Answer::Refreshed { .. })
         | (

@@ -38,6 +38,11 @@ BEGIN
         ELSE NULL END WHERE run_uid = NEW.run_uid;
 END;
 
+CREATE TABLE IF NOT EXISTS event_pattern_bindings (
+    run_uid TEXT PRIMARY KEY REFERENCES event_pattern_runs(run_uid) ON DELETE CASCADE,
+    review_json TEXT NOT NULL
+) STRICT;
+
 CREATE INDEX IF NOT EXISTS idx_event_runs_ws ON event_pattern_runs(workspace, created_at_ms);
 
 CREATE TABLE IF NOT EXISTS event_pattern_agents (
@@ -277,6 +282,40 @@ impl Store {
             }
             Ok(count)
         })
+    }
+
+    /// Membership is tied to the policy's current session, never to a caller-supplied run ID.
+    pub(crate) fn is_bound_pane(&self, pane: poimen_domain::topology::PaneId) -> io::Result<bool> {
+        self.conn
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM agent_policies p
+             JOIN event_pattern_agents a ON a.pane_id=p.pane AND a.session_id=p.session
+             JOIN event_pattern_bindings b ON b.run_uid=a.run_uid WHERE p.pane=?1)",
+                [pane.to_string()],
+                |row| row.get(0),
+            )
+            .map_err(db_err)
+    }
+
+    pub(crate) fn pin_event_bindings(&self, run: Uuid, review: &str) -> io::Result<()> {
+        self.conn
+            .execute(
+                "INSERT INTO event_pattern_bindings(run_uid, review_json) VALUES (?1, ?2)",
+                params![run.to_string(), review],
+            )
+            .map_err(db_err)?;
+        Ok(())
+    }
+
+    pub(crate) fn event_bindings(&self, run: Uuid) -> io::Result<Option<String>> {
+        self.conn
+            .query_row(
+                "SELECT review_json FROM event_pattern_bindings WHERE run_uid=?1",
+                params![run.to_string()],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(db_err)
     }
 
     pub fn register_event_agent(&self, agent: &EventAgentRecord) -> Result<(), io::Error> {

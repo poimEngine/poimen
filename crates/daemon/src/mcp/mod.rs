@@ -98,6 +98,22 @@ fn execute(
         .scope(pane, session, attempt)
         .map_err(storage)?
         .ok_or(ErrorCode::PermissionDenied)?;
+    if !matches!(
+        action,
+        Identity {}
+            | TaskContext {}
+            | TopicPublish { .. }
+            | TopicPoll { .. }
+            | TopicAck { .. }
+            | ReportBlocked { .. }
+            | ReportDone { .. }
+    ) && lock(&shared.store).is_bound_pane(pane).map_err(storage)?
+    {
+        return Err(CoordErr::with_msg(
+            ErrorCode::PermissionDenied,
+            "Tool outside the reviewed binding",
+        ));
+    }
     let peer = |target: &str| -> Result<PaneId> {
         let target = target.strip_prefix('@').unwrap_or(target);
         let agents = lock(&shared.store).list_agents(Some(ws)).map_err(storage)?;

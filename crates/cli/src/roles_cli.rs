@@ -603,7 +603,12 @@ fn run_pattern_validate(env: &LoadedEnv, args: &[String]) -> Result<(), CliError
     let (meta, flow) =
         poimen_config::patterns::resolve_pattern_unchecked(&env.config_root, &env.cwd, reference)
             .map_err(|e| runtime_err("invalid_flow", e))?;
-    let diagnostics = poimen_config::patterns::validate_flow_with_config(&flow, &env.config);
+    let mut diagnostics = poimen_config::patterns::validate_flow_with_config(&flow, &env.config);
+    diagnostics.extend(poimen_config::bindings::skill_diagnostics(
+        &flow,
+        &env.config,
+        &env.catalog,
+    ));
     let error_count = diagnostics.iter().filter(|d| d.is_error()).count();
     let warning_count = diagnostics.len() - error_count;
     let valid = error_count == 0 && (!strict || warning_count == 0);
@@ -731,7 +736,7 @@ fn run_pattern_launch(
 ) -> Result<(), CliError> {
     let Some(name) = args.first().filter(|a| !a.starts_with('-')) else {
         return Err(usage(
-            "usage: poimen pattern run <NAME> [TASK...] [--workspace <W>] [--cwd <DIR>] [--no-worktree] [--shell-fallback] [--command <CMD>] [--no-prompt-paste]",
+            "usage: poimen pattern run <NAME> [TASK...] [--confirm [--review DIGEST]] [--workspace <W>] [--cwd <DIR>] [--no-worktree] [--shell-fallback] [--command <CMD>] [--no-prompt-paste]",
         ));
     };
     let mut workspace_override: Option<WorkspaceId> = None;
@@ -743,6 +748,7 @@ fn run_pattern_launch(
     let mut task_parts: Vec<String> = Vec::new();
 
     let mut confirm = false;
+    let mut reviewed_binding = None;
     let mut task_uid = None;
     let mut i = 1;
     while i < args.len() {
@@ -754,6 +760,14 @@ fn run_pattern_launch(
             "--confirm" | "--yes" => {
                 confirm = true;
                 i += 1;
+            }
+            "--review" => {
+                reviewed_binding = Some(
+                    args.get(i + 1)
+                        .ok_or_else(|| usage("--review requires a preflight digest"))?
+                        .clone(),
+                );
+                i += 2;
             }
             "--task" | "--task-id" => {
                 task_uid = Some(
@@ -814,17 +828,9 @@ fn run_pattern_launch(
         .map(|dir| load_env_at(Some(dir)))
         .transpose()?;
     let env = target_env.as_ref().unwrap_or(env);
-    let resolved = poimen_config::patterns::resolve_pattern(&env.config_root, &env.cwd, name);
-    // A broken typed override must never fall through to a same-name ordered launch.
-    if let Err(e) = &resolved
-        && env.config.patterns.contains_key(name)
-        && !poimen_config::patterns::pattern_layers(&env.config_root, &env.cwd, name)
-            .map_err(|e| runtime_err("invalid_pattern", e))?
-            .is_empty()
-    {
-        return Err(runtime_err("invalid_pattern", e));
-    }
-    if let Ok(ref pattern) = resolved {
+    let resolved = poimen_config::patterns::resolve_for_launch(&env.config_root, &env.cwd, name)
+        .map_err(|e| runtime_err("invalid_pattern", e))?;
+    if let Some(ref pattern) = resolved {
         pattern
             .flow
             .require_supported_version(poimen_domain::flow::VERSION_V3)
@@ -837,7 +843,7 @@ fn run_pattern_launch(
             ));
         }
     }
-    if let Ok(ref pattern) = resolved
+    if let Some(ref pattern) = resolved
         && (pattern.flow.is_event_driven()
             || pattern.flow.version == poimen_domain::flow::VERSION_V3)
     {
@@ -854,18 +860,27 @@ fn run_pattern_launch(
             cwd: env.cwd.display().to_string(),
             confirm,
             no_worktree,
+            reviewed_binding,
             command_override,
             task_uid,
         };
+        if !confirm && pattern.flow.requires_bindings() {
+            let review = client
+                .0
+                .preflight_event_bindings(action)
+                .map_err(|e| runtime_err("binding_preflight", e.to_string()))?;
+            print_json(&review);
+            return Ok(());
+        }
         return send_event(&mut client, action);
+    }
+    if reviewed_binding.is_some() {
+        return Err(usage("Reviewed bindings require an event pattern"));
     }
     if task_uid.is_some() {
         return Err(usage("--task-id requires an event pattern"));
     }
     let Some(pattern) = env.config.patterns.get(name) else {
-        if let Err(e) = resolved {
-            return Err(runtime_err("unknown_pattern", e));
-        }
         return Err(runtime_err(
             "unknown_pattern",
             format!("unknown pattern {name:?} (run `poimen pattern list`)"),

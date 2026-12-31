@@ -100,10 +100,11 @@ impl Session<'_> {
                 binding_fingerprint,
             } => {
                 let flow = lock(&self.shared.store).library_flow(&scope, id, revision)?;
-                if binding_fingerprint.is_some() {
+                let bound = flow.requires_bindings();
+                if !bound && binding_fingerprint.is_some() {
                     return Err("binding_review_required");
                 }
-                if flow.version == poimen_domain::flow::VERSION_V3 {
+                if bound || flow.version == poimen_domain::flow::VERSION_V3 {
                     use crate::store::flow_origins::FlowOrigin;
                     use poimen_protocol::coordination::EventRunAction;
                     self.operator(workspace)?;
@@ -153,6 +154,7 @@ impl Session<'_> {
                     let (uid, version) = if let Some(saved) = prior {
                         saved
                     } else {
+                        let preview = bound && binding_fingerprint.is_none();
                         let action = EventRunAction::Start {
                             workspace: workspace.parse().map_err(|_| "invalid_request")?,
                             pattern_name: id.to_string(),
@@ -162,15 +164,25 @@ impl Session<'_> {
                             task_uid,
                             command_override: None,
                             no_worktree: false,
-                            confirm: true,
+                            confirm: !preview,
+                            reviewed_binding: binding_fingerprint,
                         };
-                        super::super::event_runs::launch::start(
+                        let result = super::super::event_runs::launch::start(
                             self.shared,
                             None,
                             action,
                             Some(&source),
-                        )
-                        .map_err(|(code, _)| match code {
+                        );
+                        if preview {
+                            let plan = result.unwrap_or_else(|(_, message)| serde_json::json!({"ok":false,"preview":true,"diagnostic":message}));
+                            return Ok(Reply::FlowLibrary {
+                                result: Answer::BindingReview { id, revision, plan },
+                            });
+                        }
+                        result.map_err(|(code, _)| match code {
+                            poimen_protocol::ErrorCode::PermissionDenied if bound => {
+                                "binding_review_required"
+                            }
                             poimen_protocol::ErrorCode::PermissionDenied => "forbidden",
                             poimen_protocol::ErrorCode::Internal => "storage_error",
                             _ => "invalid_request",

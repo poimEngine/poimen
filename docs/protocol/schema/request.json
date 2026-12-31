@@ -1,5 +1,30 @@
 {
   "$defs": {
+    "BindingRequirements": {
+      "additionalProperties": false,
+      "description": "Portable launch dependencies. Local accounts, model catalogs and host grants\nbelong to the executing machine and cannot be deserialized into this type.",
+      "properties": {
+        "billing": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "capabilities": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "skills": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        }
+      },
+      "type": "object"
+    },
     "Command": {
       "oneOf": [
         {
@@ -1008,6 +1033,16 @@
           "type": [
             "integer",
             "null"
+          ]
+        },
+        "requires": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/BindingRequirements"
+            },
+            {
+              "type": "null"
+            }
           ]
         },
         "role": {

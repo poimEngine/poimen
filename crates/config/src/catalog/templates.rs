@@ -64,6 +64,7 @@ fn v2_node(
     Node {
         id: id.into(),
         role: role.into(),
+        requires: None,
         persona: Some(persona.into()),
         replicas,
         consumer_group: consumer_group.map(str::to_owned),

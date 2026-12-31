@@ -318,3 +318,42 @@ fn patterns_studio_80x24_and_140x40_unicode_ascii_editing_validation_and_run() {
 
     let _ = fs::remove_dir_all(&root);
 }
+
+#[test]
+fn role_inspector_preserves_portable_binding_requirements() {
+    let root = std::env::temp_dir().join(format!("p609-inspector-{}", std::process::id()));
+    let project = root.join("repo");
+    let patterns = project.join(".poimen/patterns");
+    make_dir(&patterns);
+    make_dir(&root.join("config"));
+    fs::write(
+        patterns.join("bound-team.toml"),
+        include_str!("../../../tests/fixtures/flows/bound-team.toml"),
+    )
+    .unwrap();
+    let mut studio =
+        PatternsStudio::open(&root.join("config"), &project, &Config::default()).unwrap();
+    studio.reload_patterns(Some("bound-team")).unwrap();
+    studio.handle_key(key(KeyCode::Char('l')));
+    studio.handle_key(key(KeyCode::Char('e')));
+    let form = studio.form.as_ref().expect("editable agent");
+    for (label, value) in [
+        ("Bind locally", "true"),
+        ("Capabilities", "launch, instructions"),
+        ("Required skills", "plan-tasks"),
+        ("Billing", "api_key"),
+    ] {
+        assert_eq!(
+            form.fields.iter().find(|f| f.label == label).unwrap().value,
+            value
+        );
+    }
+    studio.handle_key(ctrl('s'));
+    let req = studio.current_pattern().unwrap().flow.nodes[0]
+        .requires
+        .as_ref()
+        .unwrap();
+    assert_eq!(req.billing.as_deref(), Some("api_key"));
+    assert_eq!(req.skills, ["plan-tasks"]);
+    fs::remove_dir_all(root).unwrap();
+}

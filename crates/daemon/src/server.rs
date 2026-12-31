@@ -2290,6 +2290,10 @@ fn authorize_peer(
     let Some(pane) = peer_pane(shared, lineage)? else {
         return Ok(None);
     };
+    if lock(&shared.store).is_bound_pane(pane).map_err(|_| ())? {
+        // Reviewed workers use authenticated Coordinate calls, including for topic delivery.
+        return Err(());
+    }
     if matches!(request, RequestBody::Topic { .. })
         && lock(&shared.store).is_agent(pane).unwrap_or(true)
     {
