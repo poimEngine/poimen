@@ -955,6 +955,7 @@ impl Session<'_> {
             match command {
                 Command::ApproveLibrary {
                     ticket: Some(ticket),
+                    when_busy,
                     confirm,
                     node,
                     ..
@@ -976,9 +977,15 @@ impl Session<'_> {
                         &confirm,
                         &node,
                         ceiling.as_str(),
+                        when_busy.as_deref(),
                     )?;
                     let _ = self.shared.flow_wake.try_send(());
                 }
+                Command::ApproveLibrary {
+                    when_busy: Some(_),
+                    ticket: None,
+                    ..
+                } => return Err("invalid_request"),
                 Command::ApproveLibrary { confirm, .. } | Command::Approve { confirm, .. } => {
                     let limits = thread_limits(self.shared.cfg.owner_uid, &record)?;
                     let ceiling = record

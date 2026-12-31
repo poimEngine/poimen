@@ -121,3 +121,8 @@ CREATE TABLE IF NOT EXISTS flow_remote_results (
     context_attempt TEXT PRIMARY KEY REFERENCES flow_remote_attempts(context_attempt),
     result_uid TEXT NOT NULL UNIQUE, body TEXT NOT NULL
 ) STRICT;
+
+CREATE TABLE IF NOT EXISTS flow_remote_policies(
+    ticket TEXT PRIMARY KEY REFERENCES flow_remote_attempts(ticket), policy TEXT NOT NULL,
+    local_owned INTEGER NOT NULL DEFAULT 0
+) STRICT;

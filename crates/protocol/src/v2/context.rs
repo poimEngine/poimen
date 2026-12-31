@@ -50,6 +50,8 @@ pub enum Command {
         node: crate::library_mesh::NodeRef,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         ticket: Option<Uuid>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        when_busy: Option<String>,
     },
     Approve {
         attempt: Uuid,

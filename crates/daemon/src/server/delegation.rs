@@ -599,7 +599,118 @@ fn launch_once(
     if library_node.is_some() && role.vendor != provider && !role.fallback.contains(&provider) {
         return refused("forbidden", "provider outside destination role policy");
     }
-    let bound_account = account.as_ref().map(|a| a.id.clone());
+    let requirements = library_node.as_ref().and_then(|n| n.requires.as_ref());
+    let skill_root = project
+        .as_deref()
+        .and_then(std::path::Path::parent)
+        .and_then(std::path::Path::parent);
+    let mut skill_choices = std::collections::BTreeMap::new();
+    let mut strict_args = None;
+    if let Some(required) = requirements {
+        use poimen_config::accounts::Access;
+        let Some(acct) = account.as_ref() else {
+            return refused(
+                "account_required",
+                "A destination account must be explicitly authorized for this peer",
+            );
+        };
+        if required
+            .billing
+            .as_deref()
+            .is_some_and(|expected| Access::parse(expected) != Some(acct.access))
+            || !matches!(
+                (provider.as_str(), acct.access),
+                ("claude", Access::ApiKey) | ("codex", Access::ApiKey | Access::Subscription)
+            )
+        {
+            return refused(
+                "billing_mismatch",
+                "The destination terminal adapter cannot enforce this billing method",
+            );
+        }
+        if acct
+            .profile
+            .as_deref()
+            .is_none_or(|p| poimen_config::accounts::check_profile(p).is_err())
+        {
+            return refused(
+                "account_unisolated",
+                "An isolated destination account profile is required",
+            );
+        }
+        if vendor.command != provider
+            || vendor.model_flag.as_deref() != Some("--model")
+            || !vendor.args.is_empty()
+            || vendor.acp_mode.is_some()
+        {
+            return refused(
+                "unsupported_binding_adapter",
+                "The destination must use a standard permission-enforcing adapter",
+            );
+        }
+        if library_node
+            .as_ref()
+            .is_none_or(|n| n.model.is_none() || n.vendor.as_ref() != Some(&provider))
+        {
+            return refused(
+                "binding_required",
+                "Remote execution requires an explicit model and provider in the pinned node",
+            );
+        }
+        for name in &required.capabilities {
+            let Ok(cap) =
+                serde_json::from_value::<poimen_providers::Capability>(serde_json::json!(name))
+            else {
+                return refused("unknown_capability", "The pinned capability is unknown");
+            };
+            if vendor.adapter().require(&[cap]).is_err() {
+                return refused(
+                    "missing_capability",
+                    "The destination adapter lacks a pinned capability",
+                );
+            }
+        }
+        let catalog = match poimen_config::load_skill_catalog(
+            Some(&poimen_config::user_skills_dir(&root)),
+            skill_root.map(poimen_config::project_skills_dir).as_deref(),
+            &cfg.skills,
+        ) {
+            Ok(catalog) => catalog,
+            Err(_) => {
+                return refused(
+                    "skills_unavailable",
+                    "The destination skill catalog could not be loaded",
+                );
+            }
+        };
+        for name in role.skills.iter().chain(required.skills.iter()) {
+            if catalog.get(name).is_none_or(|doc| doc.is_disabled) {
+                return refused(
+                    "skill_unavailable",
+                    format!("Install and enable the destination skill {name}"),
+                );
+            }
+            skill_choices.insert(name.clone(), true);
+        }
+        role.permission_ceiling =
+            role.ceiling()
+                .min(cfg.threads.permission_ceiling)
+                .min(if provider == "claude" {
+                    PermissionCeiling::Deny
+                } else {
+                    PermissionCeiling::Edit
+                });
+        if role.permission_ceiling == PermissionCeiling::Ask {
+            role.permission_ceiling = PermissionCeiling::Deny;
+        }
+        role.read_only_default = role.ceiling() == PermissionCeiling::Deny;
+        strict_args = Some(super::event_runs::bindings::terminal_args(
+            &provider,
+            role.ceiling(),
+            acct.access,
+        ));
+    }
+    let bound_account = account.clone();
     let uses_account =
         account.is_some() || vendor.adapter() != poimen_providers::Adapter::Simulator;
     if let Some(reference) = &args.library
@@ -639,7 +750,7 @@ fn launch_once(
         return refused(code, format!("cannot isolate {provider} profile"));
     }
     let plan = match crate::adapters::Plan::check(&cfg, &role, &provider, false) {
-        Ok(p) if p.injects_instructions() => p.with_account(account),
+        Ok(p) if p.injects_instructions() => p.with_account(account).with_skills(skill_choices),
         Ok(_) => {
             return refused(
                 "invalid_request",
@@ -663,7 +774,7 @@ fn launch_once(
             "destination cannot select the pinned model",
         );
     }
-    let mut launch_args = vendor.args.clone();
+    let mut launch_args = strict_args.unwrap_or_else(|| vendor.args.clone());
     if let (Some(flag), Some(model)) = (&vendor.model_flag, &model) {
         launch_args.extend([flag.clone(), model.clone()]);
     }
@@ -719,7 +830,7 @@ fn launch_once(
                 return refused("invalid_request", "invalid output route");
             };
             format!(
-                "{task}\nReturn your completed node result by writing poimen-flow-result.json in the private attempt directory. Use a JSON object with a deliveries array of {{topic,format,value}} and a complete summary. Deliver only these output routes: {ports}. Only this declared result is submitted to the flow."
+                "{task}\nReturn your completed node result by writing poimen-flow-result.json in the private attempt directory. In a read-only session, print the same compact JSON on a separate final line beginning with POIMEN_FLOW_RESULT and one space. Use a JSON object with a deliveries array of {{topic,format,value}} and a complete summary. Deliver only these output routes: {ports}. Only this declared result is submitted to the flow."
             )
         } else {
             task
@@ -727,10 +838,14 @@ fn launch_once(
     } else {
         task
     };
-    let prepared = match plan.prepare(
+    let mut prepared = match plan.prepare(
         &shared.cfg.runtime_dir,
         Some(&root),
-        Some(&attempt_dir),
+        Some(if requirements.is_some() {
+            skill_root.unwrap_or(&attempt_dir)
+        } else {
+            &attempt_dir
+        }),
         None,
         &args.name,
         model.as_deref(),
@@ -741,6 +856,29 @@ fn launch_once(
         Ok(p) => p,
         Err(e) => return refused("invalid_state", format!("prepare failed: {e}")),
     };
+
+    if requirements.is_some() {
+        prepared
+            .env
+            .insert("POIMEN_BOUND_ACCOUNT".into(), "1".into());
+        if provider == "claude" {
+            prepared.launch.args.splice(
+                ..0,
+                ["--add-dir".into(), prepared.directory.display().to_string()],
+            );
+        } else {
+            let Ok(key) = serde_json::to_string(&attempt_dir) else {
+                return refused("invalid_state", "invalid attempt directory");
+            };
+            prepared.launch.args.extend([
+                "-c".into(),
+                format!("projects.{key}.trust_level=\"untrusted\""),
+            ]);
+            if let Some(prompt) = prepared.first_prompt.take() {
+                prepared.launch.args.push(prompt);
+            }
+        }
+    }
 
     // No holder may be launched until A has durably committed this exact attempt.
     if let Some(err) = prepare_checked(
@@ -759,9 +897,8 @@ fn launch_once(
         && (!context::ready(shared, s)
             || (args.library.is_some()
                 && uses_account
-                && !poimen_config::accounts::resolve_for_peer(&root, &provider, peer).is_ok_and(
-                    |resolved| resolved.as_ref().map(|a| &a.id) == bound_account.as_ref(),
-                ))
+                && !poimen_config::accounts::resolve_for_peer(&root, &provider, peer)
+                    .is_ok_and(|resolved| resolved == bound_account))
             || args.library.as_ref().is_some_and(|n| {
                 !lock(&shared.store)
                     .library_rights(peer, &n.scope)
@@ -1081,7 +1218,7 @@ fn read_session_snapshot(dir: &Path, session: SessionId) -> Vec<u8> {
     }
 }
 
-fn library_result(runtime: &Path, attempt: Uuid) -> Vec<u8> {
+fn library_result(runtime: &Path, attempt: Uuid, snapshot: impl FnOnce() -> Vec<u8>) -> Vec<u8> {
     use std::io::Read;
     use std::os::unix::fs::MetadataExt;
     let file = poimen_local::open_regular_beneath(
@@ -1101,6 +1238,19 @@ fn library_result(runtime: &Path, attempt: Uuid) -> Vec<u8> {
             return None;
         }
         serde_json::from_slice::<crate::store::flow_native::ResultBody>(&bytes).ok()
+    });
+    let body = body.or_else(|| {
+        let bytes = snapshot();
+        let line = bytes
+            .split(|b| *b == b'\n')
+            .rev()
+            .map(|l| l.strip_suffix(b"\r").unwrap_or(l))
+            .find(|l| !l.is_empty())?;
+        let json = line.strip_prefix(b"POIMEN_FLOW_RESULT ")?;
+        if json.len() > 32 * 1024 {
+            return None;
+        }
+        serde_json::from_slice::<crate::store::flow_native::ResultBody>(json).ok()
     });
     serde_json::to_vec(&serde_json::json!({"flow_result_version":1,"attempt":attempt,"body":body}))
         .unwrap_or_default()
@@ -1195,8 +1345,11 @@ fn handle_status(
 
     // Session finished on B: capture bounded output, publish Result + evidence atomically, and
     // release B's local reservation.
-    let raw_bytes = match lock(&shared.store).library_dispatch_state(peer, attempt_uid) {
-        Ok(Some(false)) => library_result(&shared.cfg.runtime_dir, attempt_uid),
+    let scoped = lock(&shared.store).library_dispatch_state(peer, attempt_uid);
+    let raw_bytes = match scoped {
+        Ok(Some(false)) => library_result(&shared.cfg.runtime_dir, attempt_uid, || {
+            read_session_snapshot(&dir, sid)
+        }),
         Ok(None) => read_session_snapshot(&dir, sid),
         Ok(Some(true)) => return refused("cancelled", "library execution was revoked"),
         Err(_) => return refused("internal", "cannot verify dispatch scope"),

@@ -10,6 +10,9 @@ import sys
 import tempfile
 import time
 
+sys.path.insert(0,str(Path(__file__).resolve().parents[1]/"integration"/"terminal_contract"))
+from run import HolderClient
+
 
 def observe_native(call, db_path, workspace, run):
     def canvas_query(workspace, run, op, **fields):
@@ -288,6 +291,17 @@ os.execv({shutil.which('git')!r}, ['git', *sys.argv[1:]])
             except subprocess.TimeoutExpired:
                 daemon.kill()
                 daemon.wait(timeout=5)
+            for session in (runtime/"sessions").glob("s*"):
+                try:
+                    holder=HolderClient(session,session.name)
+                except (OSError,AssertionError):
+                    continue
+                try:
+                    holder.call("terminate")
+                except (OSError,EOFError):
+                    pass
+                finally:
+                    holder.close()
 
 if __name__=="__main__":
     with tempfile.TemporaryDirectory(prefix="native-flow-") as directory:

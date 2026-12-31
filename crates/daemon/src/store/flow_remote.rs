@@ -10,6 +10,8 @@ pub(crate) struct Remote {
     pub confirmation: String,
     pub ceiling: String,
     pub phase: String,
+    pub policy: Option<String>,
+    pub local: bool,
 }
 
 /// Keep the exact context attempt tied to one previously unadmitted ticket. No
@@ -22,7 +24,11 @@ impl Store {
         confirm: &str,
         node: &NodeRef,
         ceiling: &str,
+        policy: Option<&str>,
     ) -> Result<(), &'static str> {
+        if policy.is_some_and(|p| poimen_config::validate_slug(p).is_err()) {
+            return Err("invalid_request");
+        }
         let grant = self.context(context.attempt)?;
         if grant.scope != *context
             || grant.confirm.as_deref() != Some(confirm)
@@ -65,11 +71,18 @@ impl Store {
         if n.role != context.role || n.vendor.as_ref().is_some_and(|v| v != &context.provider) {
             return Err("forbidden");
         }
+        let mut limit = poimen_config::PermissionCeiling::parse_str(ceiling).ok_or("forbidden")?;
         if let Some(review) = self
             .event_bindings(run.parse().map_err(|_| "internal")?)
             .map_err(|_| "internal")?
         {
             let data: serde_json::Value = serde_json::from_str(&review).map_err(|_| "internal")?;
+            let approved = data.get(&node.node).ok_or("forbidden")?;
+            let reviewed = approved["ceiling"]
+                .as_str()
+                .and_then(poimen_config::PermissionCeiling::parse_str)
+                .ok_or("forbidden")?;
+            limit = limit.min(reviewed);
             if data
                 .get(&node.node)
                 .and_then(|r| r.get("provider"))
@@ -80,11 +93,34 @@ impl Store {
             }
         }
 
+        let ceiling = limit.as_str();
         let reference = serde_json::to_string(node).map_err(|_| "invalid_request")?;
-        let inserted=self.conn.execute("INSERT INTO flow_remote_attempts(ticket,context_attempt,assignment,node,confirmation,ceiling) VALUES(?,?,?,?,?,?)
+        let tx = self.conn.unchecked_transaction().map_err(|_| "internal")?;
+        let inserted=tx.execute("INSERT INTO flow_remote_attempts(ticket,context_attempt,assignment,node,confirmation,ceiling) VALUES(?,?,?,?,?,?)
             ON CONFLICT DO NOTHING",params![ticket.to_string(),context.attempt.to_string(),context.assignment.to_string(),reference,confirm,ceiling]).map_err(|_|"internal")?;
-        if inserted==0 && !self.conn.query_row("SELECT EXISTS(SELECT 1 FROM flow_remote_attempts WHERE ticket=? AND context_attempt=? AND node=? AND confirmation=? AND ceiling=?)",
+        if inserted==0 && !tx.query_row("SELECT EXISTS(SELECT 1 FROM flow_remote_attempts WHERE ticket=? AND context_attempt=? AND node=? AND confirmation=? AND ceiling=?)",
             params![ticket.to_string(),context.attempt.to_string(),reference,confirm,ceiling],|r|r.get::<_,bool>(0)).map_err(|_|"internal")? {return Err("conflict");}
+        if inserted == 1
+            && let Some(name) = policy
+        {
+            tx.execute(
+                "INSERT INTO flow_remote_policies(ticket,policy) VALUES(?,?)",
+                params![ticket.to_string(), name],
+            )
+            .map_err(|_| "internal")?;
+        }
+        let existing = tx
+            .query_row(
+                "SELECT policy FROM flow_remote_policies WHERE ticket=?",
+                [ticket.to_string()],
+                |r| r.get::<_, String>(0),
+            )
+            .optional()
+            .map_err(|_| "internal")?;
+        if existing.as_deref() != policy {
+            return Err("conflict");
+        }
+        tx.commit().map_err(|_| "internal")?;
         Ok(())
     }
 
@@ -100,6 +136,15 @@ impl Store {
     }
     pub(crate) fn flow_remote(&self, ticket: Uuid) -> io::Result<Option<Remote>> {
         let row:Option<(String,String,String,String,String)>=self.conn.query_row("SELECT context_attempt,node,confirmation,ceiling,phase FROM flow_remote_attempts WHERE ticket=?",[ticket.to_string()],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?))).optional().map_err(db_err)?;
+        let preference: Option<(String, bool)> = self
+            .conn
+            .query_row(
+                "SELECT policy,local_owned FROM flow_remote_policies WHERE ticket=?",
+                [ticket.to_string()],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()
+            .map_err(db_err)?;
         row.map(|(attempt, node, confirmation, ceiling, phase)| {
             Ok(Remote {
                 context: self
@@ -110,6 +155,8 @@ impl Store {
                 confirmation,
                 ceiling,
                 phase,
+                policy: preference.as_ref().map(|p| p.0.clone()),
+                local: preference.is_some_and(|p| p.1),
             })
         })
         .transpose()
@@ -182,5 +229,35 @@ impl Store {
             self.conn.execute("DELETE FROM flow_remote_results WHERE context_attempt=?",[receipt.attempt_uid.to_string()]).map_err(db_err)?;
             self.mark_flow_remote(ticket,"finished",now)
         })
+    }
+}
+
+impl Store {
+    pub(crate) fn select_local_flow(&self, ticket: Uuid) -> io::Result<()> {
+        self.event_transaction(|| {
+            self.conn
+                .execute(
+                    "UPDATE flow_remote_policies SET local_owned=1 WHERE ticket=?",
+                    [ticket.to_string()],
+                )
+                .map_err(db_err)?;
+            self.conn.execute("UPDATE flow_tickets SET state='ready',reason=NULL WHERE attempt_uid=? AND state='started' AND EXISTS(SELECT 1 FROM flow_remote_attempts WHERE ticket=flow_tickets.attempt_uid AND phase='waiting')",[ticket.to_string()]).map_err(db_err)?;
+            self.mark_flow_remote(ticket, "finished", 0)?;
+            Ok(())
+        })
+    }
+    pub(crate) fn flow_policy_inputs(
+        &self,
+        attempt: Uuid,
+        policy: &str,
+    ) -> io::Result<(u64, bool, u32)> {
+        let (bytes,sensitive)=self.conn.query_row("SELECT coalesce(sum(length(content)),0),coalesce(max(
+            instr(lower(CAST(content AS TEXT)),'private key-----')>0 OR instr(lower(CAST(content AS TEXT)),'password=')>0 OR instr(lower(CAST(content AS TEXT)),'api_key=')>0 OR instr(lower(CAST(content AS TEXT)),'authorization: bearer ')>0 OR instr(lower(CAST(content AS TEXT)),'token=')>0),0) FROM context_inputs WHERE attempt=?",[attempt.to_string()],|r|Ok((r.get(0)?,r.get(1)?))).map_err(db_err)?;
+        let extra:u32=self.conn.query_row("SELECT count(*) FROM flow_remote_attempts d JOIN flow_remote_policies p USING(ticket) WHERE p.policy=? AND d.phase IN ('running','dispatching','uncertain','cancelling') AND d.context_attempt<>?",params![policy,attempt.to_string()],|r|r.get(0)).map_err(db_err)?;
+        Ok((
+            bytes,
+            sensitive,
+            self.active_capacity(policy, attempt)?.saturating_add(extra),
+        ))
     }
 }

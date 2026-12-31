@@ -104,6 +104,20 @@ fn advance(shared: &Shared) -> io::Result<bool> {
         return Ok(true);
     }
     if remote.phase == "waiting" && state == "running" {
+        if let Some(name) = &remote.policy {
+            match capacity_tasks::prefer_local_flow(shared, context, name) {
+                Ok(true) => {
+                    lock(&shared.store).select_local_flow(ticket)?;
+                    let _ = shared.flow_wake.try_send(());
+                    return Ok(true);
+                }
+                Err(why) => {
+                    lock(&shared.store).remote_wait_reason(ticket, why)?;
+                    return Ok(true);
+                }
+                Ok(false) => {}
+            }
+        }
         if let Err(why) = capacity_tasks::scoped_peer_available(
             shared,
             &context.machine,

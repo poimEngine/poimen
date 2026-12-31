@@ -37,6 +37,9 @@ pub struct WorkspaceGrant {
     /// A node can select a different local account than its workspace preference.
     #[serde(default)]
     pub accounts: BTreeMap<String, String>,
+    /// These nodes wait for an explicit scoped execution grant on another device.
+    #[serde(default)]
+    pub remote_nodes: std::collections::BTreeSet<String>,
     /// Optional friendly names, scoped to a provider. Targets must still exist in its native catalog.
     #[serde(default)]
     pub model_aliases: BTreeMap<String, BTreeMap<String, String>>,
@@ -122,6 +125,15 @@ impl BindingContext<'_> {
     pub fn resolve(
         &self,
         flow: &Flow,
+        models: impl FnMut(&Account) -> Result<Vec<String>, String>,
+    ) -> Result<BTreeMap<String, NodeBinding>, Vec<Diagnostic>> {
+        self.resolve_local(flow, &std::collections::BTreeSet::new(), models)
+    }
+
+    pub fn resolve_local(
+        &self,
+        flow: &Flow,
+        remote: &std::collections::BTreeSet<String>,
         mut models: impl FnMut(&Account) -> Result<Vec<String>, String>,
     ) -> Result<BTreeMap<String, NodeBinding>, Vec<Diagnostic>> {
         let mut errors = crate::patterns::validate_flow_with_config(flow, self.config);
@@ -132,6 +144,9 @@ impl BindingContext<'_> {
         }
         let mut plan = BTreeMap::new();
         for (i, node) in flow.nodes.iter().enumerate() {
+            if remote.contains(&node.id) {
+                continue;
+            }
             match self.bind(flow, node, &mut models) {
                 Ok(binding) => {
                     plan.insert(node.id.clone(), binding);

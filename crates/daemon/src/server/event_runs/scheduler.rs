@@ -158,8 +158,20 @@ fn spawn(shared: &std::sync::Arc<Shared>, t: &FlowTicket) -> Outcome<()> {
     let remote = lock(&shared.store)
         .flow_remote(t.attempt_uid)
         .map_err(internal)?;
-    if let Some(remote) = remote {
-        return super::remote::launch(shared, t, remote);
+    if let Some(remote) = remote
+        && !remote.local
+    {
+        if let Some(name) = &remote.policy {
+            match super::super::capacity_tasks::prefer_local_flow(shared, &remote.context, name) {
+                Ok(true) => lock(&shared.store)
+                    .select_local_flow(t.attempt_uid)
+                    .map_err(internal)?,
+                Ok(false) => return super::remote::launch(shared, t, remote),
+                Err(why) => return Err((ErrorCode::ResourceCapacity, why.into())),
+            }
+        } else {
+            return super::remote::launch(shared, t, remote);
+        }
     }
     let dir = Path::new(&run.cwd);
     let root = poimen_config::config_root(
@@ -197,7 +209,7 @@ fn spawn(shared: &std::sync::Arc<Shared>, t: &FlowTicket) -> Outcome<()> {
         (team, hash)
     } else {
         (
-            bindings::Team::new(),
+            bindings::Team::default(),
             binding_hash(
                 &cfg,
                 &root,
@@ -208,6 +220,12 @@ fn spawn(shared: &std::sync::Arc<Shared>, t: &FlowTicket) -> Outcome<()> {
             )?,
         )
     };
+    if team.deferred.contains_key(&t.node_id) {
+        return Err((
+            ErrorCode::ResourceCapacity,
+            format!("{}: awaiting a scoped remote execution grant", t.node_id),
+        ));
+    }
     if options.plan_hash != snapshot {
         return Err((
             ErrorCode::PermissionDenied,

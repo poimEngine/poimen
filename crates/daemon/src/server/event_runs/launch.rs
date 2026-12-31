@@ -151,7 +151,7 @@ pub(in crate::server) fn start(
     } else {
         (None, goal)
     };
-    let mut bindings = BTreeMap::new();
+    let mut bindings = bindings::Team::default();
     let mut binding_review = None;
     if reviewed_binding.is_some() && !flow.requires_bindings() {
         return Err(invalid("Reviewed bindings were removed from the pattern"));
@@ -163,6 +163,11 @@ pub(in crate::server) fn start(
             ));
         }
         bindings = bindings::preflight(&shared.cfg.runtime_dir, &config, &flow, &root, dir, &ws)?;
+        if confirm && origin.is_none() && !bindings.deferred.is_empty() {
+            return Err(invalid(
+                "Start remote nodes through an immutable library revision",
+            ));
+        }
         let task_info = task
             .map(|uid| lock(&shared.store).task_by_uid(&ws, uid))
             .transpose()

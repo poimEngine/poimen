@@ -523,6 +523,12 @@
                 "string",
                 "null"
               ]
+            },
+            "when_busy": {
+              "type": [
+                "string",
+                "null"
+              ]
             }
           },
           "required": [

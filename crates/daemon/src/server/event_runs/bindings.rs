@@ -15,7 +15,17 @@ use std::{
     time::{Duration, Instant},
 };
 
-pub(super) type Team = BTreeMap<String, NodeBinding>;
+#[derive(Default)]
+pub(super) struct Team {
+    local: BTreeMap<String, NodeBinding>,
+    pub deferred: BTreeMap<String, Value>,
+}
+
+impl Team {
+    pub fn get(&self, id: &str) -> Option<&NodeBinding> {
+        self.local.get(id)
+    }
+}
 
 /// Resolve every node with account metadata and model listing before reserving a worker.
 pub(super) fn preflight(
@@ -27,6 +37,52 @@ pub(super) fn preflight(
     workspace: &str,
 ) -> Outcome<Team> {
     let machine = MachineBindings::load(root).map_err(invalid)?;
+    let grant = machine.workspace.get(workspace).filter(|g| g.cwd == cwd);
+    let mut pending = std::collections::BTreeSet::new();
+    let mut deferred = BTreeMap::new();
+    for node in &flow.nodes {
+        if !grant.is_some_and(|g| g.remote_nodes.contains(&node.id)) {
+            continue;
+        }
+        if flow.version != poimen_domain::flow::VERSION_V3 {
+            return Err(invalid("Remote node grants require a relationship flow"));
+        }
+        let role = config
+            .roles
+            .get(&node.role)
+            .ok_or_else(|| invalid("Install the reviewed node role"))?;
+        let provider = node.vendor.as_ref().ok_or_else(|| {
+            invalid(format!(
+                "{}: select an explicit destination provider",
+                node.id
+            ))
+        })?;
+        let model = node.model.as_ref().ok_or_else(|| {
+            invalid(format!(
+                "{}: select an explicit destination model ID",
+                node.id
+            ))
+        })?;
+        let ceiling = grant
+            .and_then(|g| PermissionCeiling::parse_str(&g.ceiling))
+            .ok_or_else(|| invalid("Invalid workspace ceiling"))?
+            .min(config.threads.permission_ceiling)
+            .min(role.ceiling())
+            .min(
+                node.max_permission_ceiling
+                    .as_deref()
+                    .and_then(PermissionCeiling::parse_str)
+                    .unwrap_or(PermissionCeiling::Full),
+            );
+        let required = node
+            .requires
+            .as_ref()
+            .ok_or_else(|| invalid("Remote nodes require explicit binding requirements"))?;
+        pending.insert(node.id.clone());
+        deferred.insert(node.id.clone(),json!({"placement":"awaiting_remote_approval","provider":provider,
+            "model":model,"role":node.role,"ceiling":ceiling.as_str(),"billing":required.billing,
+            "skills":required.skills,"capabilities":required.capabilities,"account_id":null,"inputs":[]}));
+    }
     let accounts = accounts::load_accounts(&accounts::accounts_file(root)).map_err(invalid)?;
     let skills = poimen_config::load_skill_catalog(
         Some(&poimen_config::user_skills_dir(root)),
@@ -47,7 +103,7 @@ pub(super) fn preflight(
         accounts: &accounts,
         skills: &skills,
     }
-    .resolve(flow, |account| {
+    .resolve_local(flow, &pending, |account| {
         catalogs
             .entry(account.id.clone())
             .or_insert_with(|| native_models(&mut client, account, deadline))
@@ -90,26 +146,48 @@ pub(super) fn preflight(
     }
     if flow.version == poimen_domain::flow::VERSION_V3 {
         for route in super::relations::routes(flow.compile_relationships().map_err(invalid)?) {
-            let provider = team[&route.source.node].review.provider.clone();
-            let target = &mut team
-                .get_mut(&route.destination)
-                .ok_or_else(|| invalid("Missing route destination"))?
-                .review;
-            target.inputs.push(format!(
+            let id = &route.source.node;
+            let provider = team
+                .get(id)
+                .map(|b| b.review.provider.as_str())
+                .or_else(|| deferred.get(id).and_then(|d| d["provider"].as_str()))
+                .ok_or_else(|| invalid("Missing route producer"))?
+                .to_owned();
+            let target = team
+                .get(&route.destination)
+                .map(|b| b.review.provider.as_str())
+                .or_else(|| {
+                    deferred
+                        .get(&route.destination)
+                        .and_then(|d| d["provider"].as_str())
+                })
+                .ok_or_else(|| invalid("Missing route destination"))?;
+            let description = format!(
                 "{} ({}) -> {} ({}): {} {} to {}, {} ({:?})",
                 route.source.node,
                 provider,
                 route.destination,
-                target.provider,
+                target,
                 route.kind,
                 route.source.port,
                 route.input,
                 route.source.format,
                 route.source.channel
-            ));
+            );
+            if let Some(binding) = team.get_mut(&route.destination) {
+                binding.review.inputs.push(description);
+            } else if let Some(items) = deferred
+                .get_mut(&route.destination)
+                .and_then(|v| v["inputs"].as_array_mut())
+            {
+                items.push(json!(description));
+            }
         }
     }
-    Ok(team)
+    Ok(Team {
+        local: team,
+        deferred,
+    })
 }
 
 fn native_models(
@@ -159,13 +237,17 @@ fn native_models(
 /// Compare the host-local binding again at ticket admission, before reserving a holder.
 pub(super) fn snapshot_id(team: &Team) -> Outcome<String> {
     let snapshot: Vec<_> = team
+        .local
         .iter()
         .map(|(id, n)| (id, &n.review, &n.account.profile))
         .collect();
-    Ok(format!(
-        "{:x}",
-        Sha256::digest(serde_json::to_vec(&snapshot).map_err(invalid)?)
-    ))
+    let bytes = if team.deferred.is_empty() {
+        serde_json::to_vec(&snapshot)
+    } else {
+        serde_json::to_vec(&(&snapshot, &team.deferred))
+    }
+    .map_err(invalid)?;
+    Ok(format!("{:x}", Sha256::digest(bytes)))
 }
 
 pub(super) fn review(
@@ -177,9 +259,15 @@ pub(super) fn review(
     no_worktree: bool,
     schedule: &str,
 ) -> Outcome<Value> {
-    let nodes: BTreeMap<_, _> = team.iter().map(|(id, n)| (id, &n.review)).collect();
+    let mut nodes = team.deferred.clone();
+    for (id, b) in &team.local {
+        nodes.insert(
+            id.clone(),
+            serde_json::to_value(&b.review).map_err(invalid)?,
+        );
+    }
     // Include private profile identity in consent without returning it in the response.
-    let profiles: Vec<_> = team.values().map(|n| &n.account.profile).collect();
+    let profiles: Vec<_> = team.local.values().map(|n| &n.account.profile).collect();
     let bytes = serde_json::to_vec(&(
         flow,
         &nodes,
@@ -204,8 +292,20 @@ pub(super) fn review(
 /// Construct native provider arguments from daemon policy. Overrides and arbitrary
 /// vendor arguments were rejected in preflight; neither skill text nor persona can add tools.
 pub(super) fn native_args(binding: &NodeBinding) -> Vec<String> {
-    let read_only = binding.role.ceiling() == PermissionCeiling::Deny;
-    let args = match binding.vendor.name.as_str() {
+    terminal_args(
+        &binding.vendor.name,
+        binding.role.ceiling(),
+        binding.account.access,
+    )
+}
+
+pub(in crate::server) fn terminal_args(
+    provider: &str,
+    ceiling: PermissionCeiling,
+    billing: accounts::Access,
+) -> Vec<String> {
+    let read_only = ceiling == PermissionCeiling::Deny;
+    let args = match provider {
         "claude" => vec![
             "--restricted",
             "--no-chrome",
@@ -247,7 +347,7 @@ pub(super) fn native_args(binding: &NodeBinding) -> Vec<String> {
             "-c",
             "sandbox_workspace_write.network_access=false",
             "-c",
-            if binding.account.access == accounts::Access::Subscription {
+            if billing == accounts::Access::Subscription {
                 r#"forced_login_method="chatgpt""#
             } else {
                 r#"forced_login_method="api""#

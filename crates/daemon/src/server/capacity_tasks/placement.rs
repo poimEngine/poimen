@@ -303,3 +303,78 @@ pub(in crate::server) fn scoped_peer_available(
         Some(reason) => Err(reason),
     }
 }
+
+pub(in crate::server) fn prefer_local_flow(
+    shared: &Shared,
+    context: &poimen_protocol::v2::context::Scope,
+    name: &str,
+) -> Result<bool, &'static str> {
+    let cfg = report::config(shared).ok_or("invalid placement policy")?;
+    let rule = cfg
+        .autonomy
+        .get(name)
+        .filter(|r| r.enabled)
+        .ok_or("placement policy disabled")?;
+    let latch = rule
+        .pressure
+        .ok_or("placement policy has no pressure thresholds")?;
+    let sample = report::Sample::read(shared);
+    let req = poimen_protocol::capacity::Requirements {
+        provider: context.provider.clone(),
+        role: context.role.clone(),
+        cpu_millis: None,
+        disk_bytes: None,
+        gpu: false,
+    };
+    let db = lock(&shared.store);
+    let pressure = sample
+        .total
+        .zip(sample.available)
+        .and_then(|(total, available)| db.pressure(name, total, available, latch).ok().flatten());
+    let local = sample
+        .report(&db, "local", Some(report::provider(&cfg, &req)))
+        .ok();
+    let (transfer_bytes, contains_secrets, active_concurrent) = db
+        .flow_policy_inputs(context.attempt, name)
+        .map_err(|_| "invalid placement inputs")?;
+    drop(db);
+    let root = poimen_config::config_root(
+        std::env::var_os("XDG_CONFIG_HOME").as_deref(),
+        std::env::var_os("HOME").as_deref(),
+    )
+    .map_err(|_| "invalid configuration")?;
+    let account =
+        poimen_config::accounts::resolve(&root, &context.provider, None, Some(&context.workspace))
+            .ok()
+            .flatten();
+    if pressure == Some(false)
+        && account.is_some()
+        && local.is_some_and(|r| {
+            exclusion(
+                &r,
+                &req,
+                poimen_protocol::delegation::DEFAULT_REMOTE_MEMORY_MIB,
+            )
+            .is_none()
+        })
+    {
+        return Ok(true);
+    }
+    let request = poimen_config::AutonomyRequest {
+        host: context.machine.clone(),
+        is_local: false,
+        provider: context.provider.clone(),
+        transfer_bytes,
+        contains_secrets,
+        estimated_duration_secs: (context.expires_ms.saturating_sub(now()).max(0) as u64)
+            .div_ceil(1000),
+        estimated_cost_cents: None,
+        active_concurrent,
+    };
+    if poimen_config::evaluate_autonomy(rule, &request).outcome
+        != poimen_config::AutonomyOutcome::Authorized
+    {
+        return Err("remote placement exceeds the authorized policy");
+    }
+    Ok(false)
+}

@@ -32,6 +32,49 @@ impl Sandbox {
 }
 impl Drop for Sandbox {
     fn drop(&mut self) {
+        use poimen_protocol::{
+            holder::{HolderRequest, HolderRequestBody, HolderResponse, HolderResponseBody},
+            read_frame, write_frame,
+        };
+        if let Ok(entries) = fs::read_dir(self.0.join("run/sessions")) {
+            for entry in entries.flatten() {
+                let Ok(session) = entry.file_name().to_string_lossy().parse() else {
+                    continue;
+                };
+                let Ok(mut stream) =
+                    std::os::unix::net::UnixStream::connect(entry.path().join("holder.sock"))
+                else {
+                    continue;
+                };
+                let _ = stream.set_read_timeout(Some(Duration::from_millis(350)));
+                let _ = stream.set_write_timeout(Some(Duration::from_millis(350)));
+                let hello = HolderRequest {
+                    id: 1,
+                    body: HolderRequestBody::Hello {
+                        versions: vec![1],
+                        session,
+                    },
+                };
+                if poimen_local::write_request(&mut stream, &hello).is_ok()
+                    && matches!(
+                        read_frame::<_, HolderResponse>(&mut stream),
+                        Ok(HolderResponse {
+                            id: 1,
+                            body: HolderResponseBody::HelloOk { version: 1, .. }
+                        })
+                    )
+                {
+                    let _ = write_frame(
+                        &mut stream,
+                        &HolderRequest {
+                            id: 2,
+                            body: HolderRequestBody::Terminate,
+                        },
+                    );
+                    let _ = read_frame::<_, HolderResponse>(&mut stream);
+                }
+            }
+        }
         let _ = fs::remove_dir_all(&self.0);
     }
 }
@@ -486,32 +529,43 @@ fn delegated_context_is_pinned_authorized_incremental_and_projected_once() {
     let bin = b.0.join("bin");
     fs::create_dir(&bin).unwrap();
     let shim = bin.join("claude");
-    fs::write(&shim,r#"#!/bin/sh
-set -eu
-root=$(python3 -c 'import json,os;print(json.load(open(os.environ["POIMEN_SKILLS_DIR"]+"/TASK.json"))["objective"].split(" in ")[1].split(". Input")[0])')
-test "$(cat "$root/objective")" = check
-test "$(cat "$root/messages/3")" = selected
-test ! -e "$root/files/later"
-cat "$root/files/code" > "$HOME/next-seen"
-mv "$HOME/next-seen" "$HOME/seen"
-for i in $(seq 1 150); do
-    test -f "$HOME/release" && break
-    sleep .1
-done
-printf '%s' '{"deliveries":[{"topic":"report-1","format":"text","value":"scoped test result"}],"complete":"checks complete"}' > poimen-flow-result.json
-echo private-result
+    fs::write(&shim,r#"#!/usr/bin/env python3
+import json
+import os
+import time
+from pathlib import Path
+home=Path.home()
+objective=json.loads((Path(os.environ["POIMEN_SKILLS_DIR"])/"TASK.json").read_text())["objective"]
+root=Path(objective.split(" in ",1)[1].split(". Input",1)[0])
+assert (root/"objective").read_text()=="check"
+assert (root/"messages/3").read_text()=="selected"
+assert not (root/"files/later").exists()
+temp=home/"next-seen"
+temp.write_bytes((root/"files/code").read_bytes())
+temp.replace(home/"seen")
+for _ in range(150):
+    if (home/"release").exists():break
+    time.sleep(.1)
+if (home/"single-node").exists():
+    result={"deliveries":[],"complete":"destination-owned binding"}
+else:
+    result={"deliveries":[{"topic":"report-1","format":"text","value":"scoped test result"}],"complete":"checks complete"}
+Path("poimen-flow-result.json").write_text(json.dumps(result))
+print("private-result")
 "#).unwrap();
     fs::set_permissions(&shim, fs::Permissions::from_mode(0o700)).unwrap();
-    let local_shell = a.0.join("local-shell");
+    let local_bin = a.0.join("bin");
+    fs::create_dir(&local_bin).unwrap();
+    let local_shell = local_bin.join("claude");
     fs::write(&local_shell, "#!/bin/sh\nexec /bin/sh -i\n").unwrap();
     fs::set_permissions(&local_shell, fs::Permissions::from_mode(0o700)).unwrap();
     let cfg = a.0.join("config/poimen/config.toml");
     writeln!(
         fs::OpenOptions::new().append(true).open(cfg).unwrap(),
-        "\n[flow]\ndemand_driven=true\n[vendors.claude]\ncommand={local_shell:?}\nargs=[]\n"
+        "\n[flow]\ndemand_driven=true\n[vendors.claude]\ncommand=\"claude\"\nargs=[]\n"
     )
     .unwrap();
-    let _da = start_daemon(&a.0, None);
+    let _da = start_daemon(&a.0, Some(&local_bin));
     write_config(
         &b.0,
         &format!("{}[roles.tester]\nvendor = \"claude\"\n", bind()),
@@ -542,7 +596,16 @@ echo private-result
         );
         serde_json::from_slice(&out.stdout).unwrap()
     };
-    let call = |args: &[&str]| ok(run(&a.0, args));
+    let call = |args: &[&str]| {
+        let out = run(&a.0, args);
+        assert!(
+            out.status.success(),
+            "{}: {}",
+            args.iter().take(3).cloned().collect::<Vec<_>>().join(" "),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        ok(out)
+    };
     let made = call(&["thread", "create", "w1", "--cwd", work.to_str().unwrap()]);
     let t = made["thread"]["thread"].as_str().unwrap();
     let turn = uuid::Uuid::now_v7().to_string();
@@ -860,7 +923,16 @@ output="result"
             .status
             .success()
     );
-    for cancel_case in [true, false] {
+    let mut config = fs::OpenOptions::new()
+        .append(true)
+        .open(a.0.join("config/poimen/config.toml"))
+        .unwrap();
+    writeln!(config, "\n[roles.tester]\nvendor=\"claude\"").unwrap();
+    for (name, high, recovery) in [("high", 1, 0), ("low", 100, 99)] {
+        writeln!(config,"\n[autonomy.{name}]\nenabled=true\nallowed_hosts=[\"local\",\"{machine}\"]\nallowed_providers=[\"claude\"]\nmax_transfer_bytes=1048576\n[autonomy.{name}.pressure]\nhigh_percent={high}\nrecovery_percent={recovery}").unwrap();
+    }
+    drop(config);
+    for (cancel_case, policy) in [(true, "high"), (false, "high"), (false, "low")] {
         let run_id = uuid::Uuid::now_v7().to_string();
         call(&[
             "library",
@@ -907,6 +979,8 @@ output="result"
                     r,
                     "checks",
                     ticket,
+                    "--when-busy",
+                    policy,
                 ],
             )
         };
@@ -937,6 +1011,34 @@ output="result"
         );
         assert!(run(&a.0, &["pane", "run", pane, &publish]).status.success());
         wait_for_file(&out, "coordinator publication");
+        if policy == "low" {
+            let end = Instant::now() + Duration::from_secs(20);
+            loop {
+                let s = status();
+                if s["remote"][ticket]["phase"] == "local"
+                    && s["agents"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .any(|a| a["node_id"] == "checks")
+                {
+                    break;
+                }
+                assert!(
+                    Instant::now() < end,
+                    "local candidate did not run: {s}, {:?}",
+                    fs::read_to_string(&out)
+                );
+                thread::sleep(Duration::from_millis(100));
+            }
+            assert!(
+                !b.0.join("run/context")
+                    .join(plan["scope"]["attempt"].as_str().unwrap())
+                    .exists()
+            );
+            call(&["pattern", "stop", &run_id, "--workspace", "w1"]);
+            continue;
+        }
         let end = Instant::now() + Duration::from_secs(16);
         loop {
             let s = status();
@@ -1033,6 +1135,164 @@ output="result"
             thread::sleep(Duration::from_millis(100));
         }
         assert!(!attach(revision).status.success());
+    }
+    assert!(
+        run(&b.0, &["mesh", "quota", &origin, "1024", "3"])
+            .status
+            .success()
+    );
+    call(&["account", "unlink", "local", "--yes"]);
+    let grants = a.0.join("config/poimen/canvas-bindings.toml");
+    fs::write(
+        &grants,
+        format!("[workspace.w1]\ncwd={work:?}\nceiling=\"ask\"\nremote_nodes=[\"checks\"]\n"),
+    )
+    .unwrap();
+    fs::set_permissions(&grants, fs::Permissions::from_mode(0o600)).unwrap();
+    let src = a.0.join("remote-only.toml");
+    fs::write(
+        &src,
+        r#"version=3
+coordinator="checks"
+[[nodes]]
+id="checks"
+role="tester"
+vendor="claude"
+model="fixture"
+requires={billing="api_key",skills=["poimen-events"]}
+"#,
+    )
+    .unwrap();
+    let saved = call(&[
+        "library",
+        "w1",
+        "--user",
+        "save",
+        "remote-only",
+        src.to_str().unwrap(),
+    ]);
+    assert!(
+        run(&a.0, &["mesh", "library", "push", &machine, "user"])
+            .status
+            .success()
+    );
+    let run_id = uuid::Uuid::now_v7().to_string();
+    let args = [
+        "library",
+        "w1",
+        "--user",
+        "start",
+        saved["id"].as_str().unwrap(),
+        saved["revision"].as_str().unwrap(),
+        &run_id,
+        work.to_str().unwrap(),
+        "input",
+        "execute remotely",
+    ];
+    let review = call(&args);
+    let plan = &review["plan"];
+    assert_eq!(
+        plan["nodes"]["checks"]["placement"], "awaiting_remote_approval",
+        "{review}"
+    );
+    let mut confirmed = args.to_vec();
+    confirmed.extend(["--review", plan["review"].as_str().unwrap()]);
+    call(&confirmed);
+    let status = || call(&["pattern", "status", &run_id, "--workspace", "w1"]);
+    let state = status();
+    let ticket = state["tickets"][0]["attempt_uid"].as_str().unwrap();
+    assert!(
+        state["agents"].as_array().unwrap().is_empty()
+            && state["threads"].as_object().unwrap().is_empty()
+    );
+    let rejected = preview("claude");
+    let approve = |requested: &Value, extra: &[&str]| {
+        let mut args = vec![
+            "thread",
+            "context",
+            "approve-library",
+            t,
+            requested["scope"]["attempt"].as_str().unwrap(),
+            requested["confirm"].as_str().unwrap(),
+            "user",
+            saved["revision"].as_str().unwrap(),
+            "checks",
+        ];
+        args.extend_from_slice(extra);
+        run(&a.0, &args)
+    };
+    let denied = approve(&rejected, &[]);
+    assert!(
+        !denied.status.success()
+            && String::from_utf8_lossy(&denied.stderr).contains("billing_mismatch"),
+        "{}",
+        String::from_utf8_lossy(&denied.stderr)
+    );
+    assert!(
+        !b.0.join("run/context")
+            .join(rejected["scope"]["attempt"].as_str().unwrap())
+            .exists()
+    );
+    assert!(
+        run(&b.0, &["account", "unlink", "fixture", "--yes"])
+            .status
+            .success()
+    );
+    let profile = b.0.join("isolated-claude");
+    fs::DirBuilder::new().mode(0o700).create(&profile).unwrap();
+    ok(run(
+        &b.0,
+        &[
+            "account",
+            "add",
+            "claude",
+            "api",
+            "--access",
+            "api_key",
+            "--profile",
+            profile.to_str().unwrap(),
+        ],
+    ));
+    ok(run(
+        &b.0,
+        &["account", "authorize", "api", "--peer", &origin],
+    ));
+    writeln!(
+        fs::OpenOptions::new()
+            .append(true)
+            .open(b.0.join("config/poimen/config.toml"))
+            .unwrap(),
+        "\n[vendors.claude-api-acp]\ncommand={agent:?}\nargs=[\"flow_claude\"]"
+    )
+    .unwrap();
+    fs::write(b.0.join("single-node"), "").unwrap();
+    fs::write(b.0.join("release"), "").unwrap();
+    let authorized = preview("claude");
+    let end = Instant::now() + Duration::from_secs(15);
+    loop {
+        let outcome = approve(&authorized, &[ticket]);
+        if outcome.status.success() {
+            break;
+        }
+        assert!(
+            Instant::now() < end,
+            "grant failed: {}",
+            String::from_utf8_lossy(&outcome.stderr)
+        );
+        thread::sleep(Duration::from_millis(100));
+    }
+    let end = Instant::now() + Duration::from_secs(35);
+    loop {
+        let s = status();
+        if s["state"] == "done" {
+            assert!(s["agents"].as_array().unwrap().is_empty());
+            break;
+        }
+        assert!(
+            s["state"] != "stalled" && Instant::now() < end,
+            "missing bound remote completion: {s}"
+        );
+        thread::sleep(Duration::from_millis(150));
     }
     call(&["thread", "close", t]);
 }

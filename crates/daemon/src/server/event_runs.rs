@@ -1,6 +1,6 @@
 //! Flow v2 operator controls and authenticated agent context. The store is the
 //! authority for membership. No holder IPC while holding the writer lock.
-mod bindings;
+pub(in crate::server) mod bindings;
 pub(in crate::server) mod launch;
 mod native;
 pub(in crate::server) mod relations;
@@ -169,7 +169,7 @@ fn status(db: &Store, r: &EventRunRecord) -> Outcome<Value> {
     let mut remote = std::collections::BTreeMap::new();
     for ticket in &tickets {
         if let Some(d) = db.flow_remote(ticket.attempt_uid).map_err(internal)? {
-            remote.insert(ticket.attempt_uid,json!({"node":d.node.node,"machine":d.context.machine,"assignment":d.context.assignment,"attempt":d.context.attempt,"phase":d.phase}));
+            remote.insert(ticket.attempt_uid,json!({"node":d.node.node,"machine":d.context.machine,"assignment":d.context.assignment,"attempt":d.context.attempt,"phase":if d.local {"local"}else{d.phase.as_str()},"policy":d.policy}));
         }
         if let Some(uid) = db.native_thread_for(ticket.attempt_uid).map_err(internal)? {
             threads.insert(ticket.node_id.clone(), uid);
