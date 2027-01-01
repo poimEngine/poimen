@@ -1280,6 +1280,7 @@ fn examples() -> Vec<(Operation, Reply)> {
                     branch: "fanout-2".into(),
                     dirty: true,
                     unmerged: true,
+                    missing: false,
                 }],
                 confirm: "d".repeat(64),
             },

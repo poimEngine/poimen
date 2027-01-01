@@ -381,6 +381,37 @@ impl Store {
         Ok(changed == 1)
     }
 
+    /// Mark an ended attempt discarded, and its fan-out once all are. `false`
+    /// when the fan-out is running again, or there is no such attempt.
+    pub(crate) fn discard_attempt(&self, uid: Uuid, index: u8) -> io::Result<bool> {
+        let (uid, discarded) = (uid.to_string(), word(AttemptState::Discarded)?);
+        let tx = self.conn.unchecked_transaction().map_err(db_err)?;
+        let changed = tx
+            .execute(
+                "UPDATE fanout_attempts SET state=?3 WHERE fanout_uid=?1 AND idx=?2
+                 AND EXISTS (SELECT 1 FROM fanouts WHERE uid=?1 AND state<>?4)",
+                params![uid, index, discarded, word(FanoutState::Running)?],
+            )
+            .map_err(db_err)?;
+        if changed != 1 {
+            return Ok(false);
+        }
+        tx.execute(
+            "UPDATE fanouts SET updated_ms=?3, state=CASE WHEN EXISTS
+                 (SELECT 1 FROM fanout_attempts WHERE fanout_uid=?1 AND state<>?2)
+             THEN state ELSE ?4 END WHERE uid=?1",
+            params![
+                uid,
+                discarded,
+                now_ms() as i64,
+                word(FanoutState::Discarded)?
+            ],
+        )
+        .map_err(db_err)?;
+        tx.commit().map_err(db_err)?;
+        Ok(true)
+    }
+
     /// Record the winner and its pull request, only from done or cancelled.
     /// `true` also when it is already picked with the same ones, so a repeat
     /// is harmless; `false` in any other state.
@@ -544,6 +575,23 @@ mod tests {
         db.set_fanout(other, FanoutState::Discarded, None, None)
             .unwrap();
         assert!(!db.pick_fanout(other, 2, url).unwrap());
+    }
+
+    #[test]
+    fn fanouts_are_discarded_with_their_last_attempt() {
+        let db = store();
+        let uid = Uuid::from_u128(13);
+        db.create_fanout(&new(13, "w1")).unwrap();
+        // Still running: nothing moves.
+        assert!(!db.discard_attempt(uid, 1).unwrap());
+        db.set_fanout(uid, FanoutState::Done, None, None).unwrap();
+        assert!(!db.discard_attempt(uid, 3).unwrap());
+        assert!(db.discard_attempt(uid, 1).unwrap());
+        assert_eq!(db.fanout(uid).unwrap().unwrap().state, FanoutState::Done);
+        assert!(db.discard_attempt(uid, 2).unwrap());
+        let row = db.fanout(uid).unwrap().unwrap();
+        assert_eq!(row.state, FanoutState::Discarded);
+        assert_eq!(row.attempts[1].state, AttemptState::Discarded);
     }
 
     #[test]

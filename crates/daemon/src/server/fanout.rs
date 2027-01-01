@@ -21,15 +21,16 @@ use uuid::Uuid;
 // ponytail: one lock for every fan-out; per fan-out if passes ever get slow.
 pub(super) static DRIVE: Mutex<()> = Mutex::new(());
 
-/// Fan-outs a pick is committing and publishing. Lock order: `DRIVE`, then
-/// this, then the store; a pick never holds this while it waits for `DRIVE`.
+/// Fan-outs a pick is committing and publishing, or a discard is reading or
+/// removing. Lock order: `DRIVE`, then this, then the store; a claim never
+/// holds this while it waits for `DRIVE`.
 static PICKING: Mutex<BTreeSet<Uuid>> = Mutex::new(BTreeSet::new());
 
-/// One pick of the fan-out at a time, for as long as this value lives.
+/// One pick or discard of the fan-out at a time, for as long as this value lives.
 pub(in crate::server) struct Picking(Uuid);
 
 impl Picking {
-    /// `None` when another pick of the same fan-out is under way.
+    /// `None` when the same fan-out is already claimed.
     pub(in crate::server) fn claim(fanout: Uuid) -> Option<Self> {
         let claimed = lock(&PICKING).insert(fanout);
         // Lazily: a guard built and dropped here would free another's claim.
@@ -130,7 +131,8 @@ fn reopen(shared: &Shared, row: &FanoutRow) {
                 && a.thread.is_some_and(|t| continued(shared, a, t))
         })
         .collect();
-    // A pick under way keeps it done: it is publishing what it compared.
+    // A pick under way keeps it done: it is publishing what it compared. A
+    // discard keeps it done too: it is removing what it listed.
     let picking = lock(&PICKING);
     if again.is_empty()
         || picking.contains(&row.fanout)

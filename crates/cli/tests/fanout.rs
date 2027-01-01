@@ -1,7 +1,7 @@
 //! Fan-outs through the daemon with the offline ACP agent (#628).
 use poimen_local::write_request;
 use poimen_protocol::v2::fanout::{
-    AttemptSpec, AttemptState, ChecksState, FanoutInfo, FanoutState,
+    AttemptSpec, AttemptState, ChecksState, DiscardItem, FanoutInfo, FanoutState,
 };
 use poimen_protocol::v2::git::GitPath;
 use poimen_protocol::v2::threads::ThreadInfo;
@@ -218,6 +218,11 @@ impl Drop for Daemon {
         let _ = self.run(&["stop", "s1"]);
         let _ = self.child.kill();
         let _ = self.child.wait();
+        // `stop s1` ends one session; every conversation has its own holder.
+        let holders = format!("holder .*{}/", self.root.display());
+        let _ = Command::new("/usr/bin/pkill")
+            .args(["-f", &holders])
+            .status();
         let _ = fs::remove_dir_all(&self.root);
     }
 }
@@ -912,4 +917,190 @@ fn a_pick_cut_by_its_deadline_is_finished_by_repeating_it() {
         (FanoutState::Picked, Some(1))
     );
     assert_eq!(posts(&d), 1);
+}
+
+fn discard_op(fanout: Uuid, attempts: &[u8], confirm: Option<&str>) -> Operation {
+    Operation::FanoutDiscard {
+        fanout,
+        attempts: attempts.to_vec(),
+        confirm: confirm.map(Into::into),
+    }
+}
+
+fn listed(d: &Daemon, fanout: Uuid, attempts: &[u8]) -> (Vec<DiscardItem>, String) {
+    match d.call(discard_op(fanout, attempts, None)) {
+        Reply::FanoutDiscardPreview { items, confirm } => (items, confirm),
+        other => panic!("{other:?}"),
+    }
+}
+
+fn discard(d: &Daemon, fanout: Uuid, attempts: &[u8], confirm: &str) -> FanoutInfo {
+    match d.call(discard_op(fanout, attempts, Some(confirm))) {
+        Reply::Fanout { fanout } => *fanout,
+        other => panic!("{other:?}"),
+    }
+}
+
+fn worktree(info: &FanoutInfo, index: usize) -> PathBuf {
+    PathBuf::from(info.attempts[index].worktree.as_deref().unwrap())
+}
+
+fn has_branch(d: &Daemon, info: &FanoutInfo, index: usize) -> bool {
+    let branch = info.attempts[index].branch.as_deref().unwrap();
+    !git(&d.repo, &["branch", "--list", branch]).is_empty()
+}
+
+fn ended(name: &str, vendors: &[&str]) -> (Daemon, FanoutInfo) {
+    let d = Daemon::start(name);
+    let started = d.fanout_start(vendors);
+    let done = d.wait(started.fanout, "not done", |i| i.state == FanoutState::Done);
+    (d, done)
+}
+
+#[test]
+fn discard_removes_only_what_was_listed() {
+    let (d, done) = ended("discard", &["complete"; 3]);
+    fs::write(worktree(&done, 1).join("new"), "x").unwrap();
+    git(
+        &worktree(&done, 2),
+        &["commit", "-q", "--allow-empty", "-m", "work"],
+    );
+    let (items, token) = listed(&d, done.fanout, &[3, 2]);
+    let seen: Vec<_> = items
+        .iter()
+        .map(|i| (i.index, i.dirty, i.unmerged, i.missing))
+        .collect();
+    assert_eq!(seen, [(2, true, false, false), (3, false, true, false)]);
+    assert_eq!(items[0].worktree, worktree(&done, 1).to_str().unwrap());
+    assert_eq!(items[0].branch, done.attempts[1].branch.clone().unwrap());
+    // A preview removes nothing, and another list needs its own token.
+    assert!((0..3).all(|i| worktree(&done, i).is_dir() && has_branch(&d, &done, i)));
+    let other = d.try_call(discard_op(done.fanout, &[1], Some(&token)));
+    assert_eq!(other.unwrap_err(), "conflict");
+    let unknown = d.try_call(discard_op(done.fanout, &[9], None));
+    assert_eq!(unknown.unwrap_err(), "not_found");
+
+    let info = discard(&d, done.fanout, &[3, 2], &token);
+    use AttemptState::*;
+    assert_eq!(states(&info), [Finished, Discarded, Discarded]);
+    assert_eq!(info.state, FanoutState::Done);
+    assert!(worktree(&done, 0).is_dir() && has_branch(&d, &done, 0));
+    assert!((1..3).all(|i| !worktree(&done, i).exists() && !has_branch(&d, &done, i)));
+    // The threads stay in history.
+    assert_eq!(d.threads(), 3);
+
+    // No attempts means every one that was not picked, that is still there.
+    let (items, token) = listed(&d, done.fanout, &[]);
+    assert_eq!(items.iter().map(|i| i.index).collect::<Vec<_>>(), [1]);
+    let info = discard(&d, done.fanout, &[], &token);
+    assert_eq!(states(&info), [Discarded; 3]);
+    assert_eq!(info.state, FanoutState::Discarded);
+}
+
+#[test]
+fn discard_keeps_the_winners_branch() {
+    let (d, done) = picking("keep");
+    let (_, token) = preview(&d, done.fanout);
+    d.call(pick_op(&d, done.fanout, 1, Some(&token), true));
+    let (items, _) = listed(&d, done.fanout, &[]);
+    assert_eq!(items.iter().map(|i| i.index).collect::<Vec<_>>(), [2]);
+    let (_, token) = listed(&d, done.fanout, &[1]);
+    let info = discard(&d, done.fanout, &[1], &token);
+    assert!(!worktree(&done, 0).exists());
+    assert!(has_branch(&d, &done, 0));
+    let short = &done.fanout.simple().to_string()[..8];
+    let branch = done.attempts[0].branch.as_deref().unwrap();
+    assert_eq!(branch, format!("poimen/fanout-{short}-1"));
+    assert_eq!((info.state, info.winner), (FanoutState::Picked, Some(1)));
+}
+
+#[test]
+fn changes_after_preview_are_refused() {
+    let (d, done) = ended("changed", &["complete"; 2]);
+    let refused = |token: &str| {
+        let refused = d.try_call(discard_op(done.fanout, &[], Some(token)));
+        assert_eq!(refused.unwrap_err(), "conflict");
+        assert!((0..2).all(|i| worktree(&done, i).is_dir() && has_branch(&d, &done, i)));
+    };
+    let (_, clean) = listed(&d, done.fanout, &[]);
+    let file = worktree(&done, 1).join("later");
+    fs::write(&file, "one").unwrap();
+    refused(&clean);
+    // Already dirty, and dirtier now: the flags are the same, the work is not.
+    let (_, dirty) = listed(&d, done.fanout, &[]);
+    fs::write(&file, "two").unwrap();
+    refused(&dirty);
+}
+
+#[test]
+fn a_missing_worktree_is_skipped() {
+    let (d, done) = ended("gone", &["complete"; 2]);
+    fs::remove_dir_all(worktree(&done, 0)).unwrap();
+    let (items, token) = listed(&d, done.fanout, &[]);
+    let seen: Vec<_> = items
+        .iter()
+        .map(|i| (i.dirty, i.unmerged, i.missing))
+        .collect();
+    assert_eq!(seen, [(false, false, true), (false, false, false)]);
+    let info = discard(&d, done.fanout, &[], &token);
+    assert_eq!(info.state, FanoutState::Discarded);
+    assert!((0..2).all(|i| !has_branch(&d, &done, i)));
+}
+
+#[test]
+fn discard_waits_for_a_running_fanout_unless_cancelled() {
+    let d = Daemon::start("busy");
+    let started = d.fanout_start(&["complete", "cancel"]);
+    d.wait(started.fanout, "attempts did not run", |i| {
+        i.attempts[0].state == AttemptState::Finished && working(&d, i, 1)
+    });
+    let refused = d.try_call(discard_op(started.fanout, &[1], None));
+    assert_eq!(refused.unwrap_err(), "conflict");
+    d.call(Operation::FanoutCancel {
+        fanout: started.fanout,
+    });
+    let (_, token) = listed(&d, started.fanout, &[]);
+    let info = discard(&d, started.fanout, &[], &token);
+    assert_eq!(info.state, FanoutState::Discarded);
+    assert_eq!(d.worktrees(), 0);
+    let thread = info.attempts[1].thread.unwrap();
+    until("the turn did not stop", || d.thread(thread).phase == "idle");
+}
+
+#[test]
+fn an_attempt_continued_in_chat_is_not_discarded() {
+    let d = Daemon::start("chatting");
+    let started = d.fanout_start(&["complete", "cancel"]);
+    let info = d.wait(started.fanout, "attempts did not run", |i| {
+        working(&d, i, 1)
+    });
+    let thread = info.attempts[1].thread.unwrap();
+    d.interrupt(thread);
+    d.wait(started.fanout, "not done", |i| i.state == FanoutState::Done);
+    let (_, token) = listed(&d, started.fanout, &[]);
+    d.call(Operation::ThreadSend {
+        thread,
+        request_id: Uuid::now_v7(),
+        vendor: None,
+        text: "go on".into(),
+    });
+    let refused = d.try_call(discard_op(started.fanout, &[], Some(&token)));
+    assert_eq!(refused.unwrap_err(), "conflict");
+    assert!(worktree(&info, 1).is_dir());
+}
+
+#[test]
+fn discard_is_refused_while_a_pick_runs() {
+    let (d, done) = picking("pickdiscard");
+    let (_, pick_token) = preview(&d, done.fanout);
+    let (_, token) = listed(&d, done.fanout, &[2]);
+    fs::write(d.root.join("push-delay"), "2").unwrap();
+    thread::scope(|s| {
+        let pick = s.spawn(|| d.try_call(pick_op(&d, done.fanout, 1, Some(&pick_token), true)));
+        thread::sleep(Duration::from_millis(500));
+        let refused = d.try_call(discard_op(done.fanout, &[2], Some(&token)));
+        assert_eq!(refused.unwrap_err(), "conflict");
+        assert!(pick.join().unwrap().is_ok());
+    });
+    assert!(worktree(&done, 1).is_dir());
 }

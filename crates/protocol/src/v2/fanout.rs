@@ -105,7 +105,11 @@ pub struct DiscardItem {
     pub branch: String,
     /// It has uncommitted changes.
     pub dirty: bool,
+    /// It has commits the base revision does not.
     pub unmerged: bool,
+    /// Its worktree is already gone from disk.
+    #[serde(default)]
+    pub missing: bool,
 }
 
 #[cfg(test)]
@@ -237,6 +241,7 @@ mod tests {
                     branch: "fanout-2".into(),
                     dirty: true,
                     unmerged: false,
+                    missing: false,
                 }],
                 confirm: "token".into(),
             },

@@ -125,7 +125,7 @@ Merging the pull request stays with the normal review flow, outside Poimen.
 
 ### Discard
 
-- The **preview** lists, per attempt: the worktree path, the branch, whether it has uncommitted or unmerged work, and the thread, which is closed but stays in history. It returns a token bound to that list.
+- The **preview** lists, per attempt: the worktree path, the branch, whether it has uncommitted or unmerged work, and the thread, which is closed but stays in history. A worktree already gone from disk is listed as missing. It returns a token bound to that list and to the work in it. A running fan-out, or one being picked, answers `conflict`.
 - **Confirm with the token** removes the listed worktrees and branches. It may force-remove only what the preview listed, and marks them `discarded`. The winner's branch backs its pull request, so discarding the winner removes only its worktree, never its branch.
 - Without confirmation, nothing is removed. The existing `discard_unused_worktree` stays as the safe path for attempts with no changes.
 

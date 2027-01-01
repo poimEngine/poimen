@@ -1221,9 +1221,14 @@ impl Session<'_> {
                 last,
                 page,
             } => self.files_save(&workspace, root, &path, version, (data, last), page),
-            Operation::ArtifactManifest { .. }
-            | Operation::ArtifactChunk { .. }
-            | Operation::FanoutDiscard { .. } => Err("unsupported_capability"),
+            Operation::ArtifactManifest { .. } | Operation::ArtifactChunk { .. } => {
+                Err("unsupported_capability")
+            }
+            Operation::FanoutDiscard {
+                fanout,
+                attempts,
+                confirm,
+            } => self.fanout_discard(deadline, fanout, &attempts, confirm.as_deref()),
             Operation::FanoutPick {
                 fanout,
                 attempt,

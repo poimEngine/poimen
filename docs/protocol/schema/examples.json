@@ -877,6 +877,7 @@
             "branch": "fanout-2",
             "dirty": true,
             "index": 2,
+            "missing": false,
             "unmerged": true,
             "worktree": "/repo-worktrees/fanout-2"
           }

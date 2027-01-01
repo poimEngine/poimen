@@ -6,7 +6,7 @@ use super::*;
 use crate::server::fanout::Picking;
 use crate::store::fanouts::{FanoutRow, NewFanout};
 use poimen_protocol::v2::fanout::{
-    AttemptInfo, AttemptSpec, AttemptState, ChecksState, FanoutInfo, FanoutState,
+    AttemptInfo, AttemptSpec, AttemptState, ChecksState, DiscardItem, FanoutInfo, FanoutState,
 };
 use poimen_protocol::v2::git::{COMMIT_ENV, GitCommitPhase};
 use poimen_protocol::v2::pulls::PullPublicationPhase as Phase;
@@ -325,13 +325,75 @@ fn pending_tree(worktree: &Path) -> Outcome<String> {
     tree.filter(|t| !t.is_empty()).ok_or("git_failed")
 }
 
+/// What removing `a` would take, and a fingerprint of its work, so that the
+/// token changes with the work and not only with the flags.
+fn discardable(
+    base: &Path,
+    base_rev: &str,
+    a: &crate::store::fanouts::AttemptRow,
+) -> Outcome<(DiscardItem, [Option<String>; 4])> {
+    let worktree = a.worktree.clone().unwrap_or_default();
+    let branch = a.branch.clone().unwrap_or_default();
+    let root = Path::new(&worktree);
+    let missing = !worktree.is_empty() && !root.is_dir();
+    let since = |dir: &Path, rev: &str| {
+        let range = format!("{base_rev}..{rev}");
+        git(dir, &["rev-list", "-n1", &range, "--"])
+    };
+    let name = format!("refs/heads/{branch}");
+    let tip = git(base, &["rev-parse", "--verify", "-q", &name]);
+    let mut unmerged = match &tip {
+        Some(tip) => !since(base, tip).ok_or("git_failed")?.is_empty(),
+        None => false,
+    };
+    let (mut head, mut status, mut tree) = (None, None, None);
+    let present = !worktree.is_empty() && !missing;
+    if present {
+        head = git(root, &["rev-parse", "--verify", "-q", "HEAD"]);
+        // The agent may have left the branch: commits only `HEAD` has.
+        unmerged |= since(root, "HEAD").is_some_and(|s| !s.is_empty());
+        let args = ["status", "--porcelain", "--untracked-files=normal"];
+        status = git(root, &args);
+    }
+    // A worktree Git cannot read counts as dirty.
+    let dirty = present && status.as_deref() != Some("");
+    if dirty {
+        tree = pending_tree(root).ok();
+    }
+    let item = DiscardItem {
+        index: a.index,
+        worktree,
+        branch,
+        dirty,
+        unmerged,
+        missing,
+    };
+    Ok((item, [tip, head, status, tree]))
+}
+
+/// Run a Git command that removes something; `Some` is its complaint.
+fn remove(base: &Path, args: &[&str], path: &str) -> Outcome<Option<String>> {
+    let out = crate::git::git(base)
+        .args(args)
+        .arg(path)
+        .stdin(Stdio::null())
+        .output()
+        .map_err(|_| "git_failed")?;
+    let complaint = || String::from_utf8_lossy(&out.stderr).trim().to_owned();
+    Ok((!out.status.success()).then(complaint))
+}
+
 impl Session<'_> {
     /// The record, with what each attempt changed and spent. The changes need
     /// its worktree; the usage only its thread.
     fn compared(&self, row: FanoutRow) -> FanoutInfo {
         let mut info = info(row);
         for a in &mut info.attempts {
-            let worktree = a.worktree.as_deref();
+            // A discarded attempt's path may be another's by now.
+            let worktree = a
+                .worktree
+                .as_deref()
+                .filter(|_| a.state != AttemptState::Discarded);
             if let Some((files, added, removed)) =
                 worktree.and_then(|w| compare(Path::new(w), &info.base_rev))
             {
@@ -635,6 +697,110 @@ impl Session<'_> {
         self.shared.control.signal();
         let fanout = Box::new(self.compared(row.ok_or("internal")?));
         Ok(Reply::FanoutPicked { fanout, url })
+    }
+
+    /// Without `confirm`, what discarding those attempts would remove and a
+    /// token bound to it. With it, remove exactly that. No `attempts` means
+    /// every one that was not picked.
+    pub(super) fn fanout_discard(
+        &self,
+        deadline: u64,
+        fanout: Uuid,
+        attempts: &[u8],
+        confirm: Option<&str>,
+    ) -> Outcome<Reply> {
+        self.thread_operator()?;
+        // Not while a pick publishes; and the controller does not reopen it.
+        let _claim = Picking::claim(fanout).ok_or("conflict")?;
+        let row = lock(&self.shared.store).fanout(fanout);
+        let row = row.map_err(|_| "internal")?.ok_or("not_found")?;
+        self.operator(&row.workspace)?;
+        // The controller may still be making or checking a worktree.
+        if row.state == FanoutState::Running {
+            return Err("conflict");
+        }
+        if attempts
+            .iter()
+            .any(|i| row.attempts.iter().all(|a| a.index != *i))
+        {
+            return Err("not_found");
+        }
+        let listed = row.attempts.iter().filter(|a| {
+            a.state != AttemptState::Discarded
+                && match attempts.is_empty() {
+                    true => row.winner != Some(a.index),
+                    false => attempts.contains(&a.index),
+                }
+        });
+        let base = Path::new(&row.base_cwd);
+        let (mut items, mut seen, mut threads) = (Vec::new(), Vec::new(), Vec::new());
+        for a in listed {
+            // Continued in `:chat` and not yet noticed: it is at work.
+            let working = a.thread.is_some_and(|t| {
+                lock(&self.shared.store).thread(t).is_ok_and(|r| {
+                    matches!(
+                        r.resource.status.phase.as_str(),
+                        "working" | "cancel_pending"
+                    )
+                })
+            });
+            if working && row.state != FanoutState::Cancelled {
+                return Err("conflict");
+            }
+            let (item, work) = discardable(base, &row.base_rev, a)?;
+            items.push(item);
+            seen.push(work);
+            threads.push(a.thread);
+        }
+        let bytes = serde_json::to_vec(&(fanout, row.winner, &items, &seen));
+        let token = format!("{:x}", sha2::Sha256::digest(bytes.map_err(|_| "internal")?));
+        let Some(confirm) = confirm else {
+            return Ok(Reply::FanoutDiscardPreview {
+                items,
+                confirm: token,
+            });
+        };
+        if confirm != token {
+            return Err("conflict");
+        }
+        check(deadline)?;
+        let failed = |message| Reply::Error {
+            code: "git_failed".into(),
+            message,
+            decision: None,
+        };
+        for (item, thread) in items.iter().zip(threads) {
+            // Its agent stops first; the conversation stays in history.
+            if let Some(thread) = thread {
+                match self.thread_close(deadline, thread) {
+                    Ok(_) | Err("not_found") => {}
+                    Err(code) => return Err(code),
+                }
+            }
+            if !item.worktree.is_empty() {
+                let args = ["worktree", "remove", "--force", "--"];
+                // One already gone, and forgotten by Git, is no failure.
+                if let Some(complaint) = remove(base, &args, &item.worktree)?
+                    && Path::new(&item.worktree).exists()
+                {
+                    return Ok(failed(complaint));
+                }
+            }
+            // The winner's branch backs its pull request.
+            let name = format!("refs/heads/{}", item.branch);
+            if row.winner != Some(item.index)
+                && git(base, &["rev-parse", "--verify", "-q", &name]).is_some()
+                && let Some(complaint) = remove(base, &["branch", "-D", "--"], &item.branch)?
+            {
+                return Ok(failed(complaint));
+            }
+            let discarded = lock(&self.shared.store).discard_attempt(fanout, item.index);
+            if !discarded.map_err(|_| "internal")? {
+                return Err("conflict");
+            }
+            self.shared.control.signal();
+        }
+        self.fanout_get(fanout)
     }
 
     /// Commit exactly `tree` with `GitCommit`, unless `HEAD` already has it.

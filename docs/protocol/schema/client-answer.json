@@ -1065,7 +1065,13 @@
           "minimum": 0,
           "type": "integer"
         },
+        "missing": {
+          "default": false,
+          "description": "Its worktree is already gone from disk.",
+          "type": "boolean"
+        },
         "unmerged": {
+          "description": "It has commits the base revision does not.",
           "type": "boolean"
         },
         "worktree": {
