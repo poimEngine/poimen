@@ -1,0 +1,340 @@
+//! The fan-out controller (#628): it provisions each attempt, follows its
+//! thread and runs the checks, once a second. Everything it needs is in the
+//! store, so a restart picks up where it stopped. See
+//! `docs/architecture/fanout.md`.
+use super::control::Client;
+use super::conversation::wall_ms;
+use super::{Shared, checks, lock};
+use crate::store::fanouts::{AttemptChange, AttemptRow, FanoutRow};
+use poimen_protocol::v2::fanout::{AttemptState, ChecksState, FanoutState};
+use sha2::{Digest, Sha256};
+use std::io;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, Weak};
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
+use uuid::Uuid;
+
+/// Held while attempts are driven, and by cancel, so nothing is sent to an
+/// attempt after its fan-out was cancelled.
+// ponytail: one lock for every fan-out; per fan-out if passes ever get slow.
+pub(super) static DRIVE: Mutex<()> = Mutex::new(());
+
+/// The ids of one attempt's thread and of its first message, the same after
+/// a restart. A message cannot reuse its thread's id, and both must be UUIDv7:
+/// the fan-out's time, then a hash of the fan-out, the index and the part.
+fn attempt_request_id(fanout: Uuid, index: u8) -> (Uuid, Uuid) {
+    let ms = fanout.get_timestamp().map_or(0, |t| {
+        let (secs, nanos) = t.to_unix();
+        secs * 1000 + u64::from(nanos) / 1_000_000
+    });
+    let id = |part: &[u8]| {
+        let digest = Sha256::digest([fanout.as_bytes().as_slice(), &[index], part].concat());
+        let mut random = [0u8; 10];
+        random.copy_from_slice(&digest[..10]);
+        uuid::Builder::from_unix_timestamp_millis(ms, &random).into_uuid()
+    };
+    (id(b"thread"), id(b"message"))
+}
+
+pub(crate) fn start(shared: Weak<Shared>) -> io::Result<()> {
+    // A check that was running when the daemon stopped runs again.
+    if let Some(shared) = shared.upgrade() {
+        let store = lock(&shared.store);
+        for row in store.active_fanouts()? {
+            for a in row
+                .attempts
+                .iter()
+                .filter(|a| a.checks == ChecksState::Running)
+            {
+                store.update_attempt(row.fanout, a.index, no_checks())?;
+            }
+        }
+    }
+    thread::Builder::new()
+        .name("poimen-fanout".into())
+        .spawn(move || {
+            let mut checking: Option<JoinHandle<()>> = None;
+            loop {
+                let Some(shared) = shared.upgrade() else {
+                    return;
+                };
+                {
+                    let _drive = lock(&DRIVE);
+                    let active = lock(&shared.store).active_fanouts().unwrap_or_default();
+                    for row in active.iter().filter(|r| r.state == FanoutState::Running) {
+                        drive(&shared, row);
+                    }
+                }
+                // One check at a time across all fan-outs.
+                if checking.as_ref().is_none_or(|c| c.is_finished())
+                    && let Some((fanout, index, cwd, command)) = next_check(&shared)
+                {
+                    let s = shared.clone();
+                    checking = thread::Builder::new()
+                        .name("poimen-fanout-checks".into())
+                        .spawn(move || run_checks(&s, fanout, index, &cwd, command))
+                        .ok();
+                }
+                drop(shared);
+                thread::sleep(Duration::from_secs(1));
+            }
+        })
+        .map(|_| ())
+}
+
+fn no_checks() -> AttemptChange {
+    AttemptChange::Checks {
+        state: ChecksState::None,
+        exit: None,
+        duration_ms: None,
+    }
+}
+
+fn set(shared: &Shared, fanout: Uuid, index: u8, state: AttemptState, reason: &str) {
+    let change = AttemptChange::State {
+        state,
+        reason: reason.into(),
+        at_ms: wall_ms(),
+    };
+    let _ = lock(&shared.store).update_attempt(fanout, index, change);
+    shared.control.signal();
+}
+
+/// One pass over a running fan-out.
+fn drive(shared: &Arc<Shared>, row: &FanoutRow) {
+    let operator = Client::new(shared);
+    for attempt in &row.attempts {
+        match attempt.state {
+            AttemptState::Starting => provision(shared, &operator, row, attempt),
+            AttemptState::Running | AttemptState::Finished | AttemptState::Stopped => {
+                follow(shared, &operator, row, attempt)
+            }
+            // Only a failure of its own thread can come back.
+            AttemptState::Failed if attempt.reason != "worktree_missing" => {
+                follow(shared, &operator, row, attempt)
+            }
+            _ => {}
+        }
+    }
+    let Ok(Some(now)) = lock(&shared.store).fanout(row.fanout) else {
+        return;
+    };
+    let busy = now.attempts.iter().any(|a| {
+        matches!(a.state, AttemptState::Starting | AttemptState::Running) || pending_checks(&now, a)
+    });
+    if !busy {
+        let _ = lock(&shared.store).set_fanout(row.fanout, FanoutState::Done, None, None);
+        shared.control.signal();
+    }
+}
+
+fn pending_checks(row: &FanoutRow, a: &AttemptRow) -> bool {
+    !row.checks.is_empty()
+        && a.state == AttemptState::Finished
+        && matches!(a.checks, ChecksState::None | ChecksState::Running)
+}
+
+/// Worktree, thread, first message: each step is recorded or repeatable, so
+/// a restart never makes anything twice.
+fn provision(shared: &Shared, operator: &Client, row: &FanoutRow, attempt: &AttemptRow) {
+    let (fanout, index) = (row.fanout, attempt.index);
+    let (request, message) = attempt_request_id(fanout, index);
+    let worktree = match &attempt.worktree {
+        Some(path) => PathBuf::from(path),
+        None => {
+            let name = format!("fanout-{}-{index}", &fanout.simple().to_string()[..8]);
+            let made = crate::adapters::create_git_worktree_at(
+                Path::new(&row.base_cwd),
+                &name,
+                &row.base_rev,
+            );
+            let recorded = made.ok().and_then(|(path, branch)| {
+                let worktree = path.to_str()?.to_owned();
+                let change = AttemptChange::Provisioned {
+                    thread: request,
+                    worktree,
+                    branch,
+                };
+                lock(&shared.store)
+                    .update_attempt(fanout, index, change)
+                    .ok()?;
+                Some(path)
+            });
+            match recorded {
+                Some(path) => path,
+                None => {
+                    return set(
+                        shared,
+                        fanout,
+                        index,
+                        AttemptState::Failed,
+                        "worktree_failed",
+                    );
+                }
+            }
+        }
+    };
+    if !worktree.is_dir() {
+        return set(
+            shared,
+            fanout,
+            index,
+            AttemptState::Failed,
+            "worktree_missing",
+        );
+    }
+    let title = format!(
+        "fanout {}: attempt {index}",
+        &fanout.simple().to_string()[..8]
+    );
+    let spec = &attempt.spec;
+    let sent = operator
+        .attempt_thread(&row.workspace, request, &title, &worktree, spec)
+        .and_then(|()| operator.attempt_send(request, message, &spec.vendor, &row.task));
+    match sent {
+        Ok(()) => set(shared, fanout, index, AttemptState::Running, ""),
+        Err(code) => set(shared, fanout, index, AttemptState::Failed, code),
+    }
+}
+
+/// Map the thread's phase onto the attempt.
+fn follow(shared: &Shared, operator: &Client, row: &FanoutRow, attempt: &AttemptRow) {
+    let (fanout, index) = (row.fanout, attempt.index);
+    let Some(thread) = attempt.thread else { return };
+    let missing = attempt
+        .worktree
+        .as_ref()
+        .is_none_or(|w| !Path::new(w).is_dir());
+    if missing {
+        if attempt.state == AttemptState::Running {
+            operator.attempt_interrupt(thread);
+            set(
+                shared,
+                fanout,
+                index,
+                AttemptState::Failed,
+                "worktree_missing",
+            );
+        }
+        return;
+    }
+    let info = match operator.attempt_thread_info(thread) {
+        Ok(info) => info,
+        Err(code) => {
+            if attempt.state == AttemptState::Running {
+                set(shared, fanout, index, AttemptState::Failed, code);
+            }
+            return;
+        }
+    };
+    let next = match (info.phase.as_str(), info.reason.as_str()) {
+        ("working" | "cancel_pending", _) => AttemptState::Running,
+        ("idle", "done") => AttemptState::Finished,
+        ("idle", "cancelled") => AttemptState::Stopped,
+        ("idle", "failed") => AttemptState::Failed,
+        _ => return,
+    };
+    if next == attempt.state {
+        return;
+    }
+    // A running attempt only ends; an ended one only goes back to running,
+    // when someone keeps it going in `:chat`.
+    let ended = attempt.state != AttemptState::Running;
+    if ended != (next == AttemptState::Running) {
+        return;
+    }
+    if next == AttemptState::Running {
+        let _ = lock(&shared.store).update_attempt(fanout, index, no_checks());
+    }
+    let reason = if next == AttemptState::Running {
+        ""
+    } else {
+        &info.reason
+    };
+    set(shared, fanout, index, next, reason);
+}
+
+fn next_check(shared: &Shared) -> Option<(Uuid, u8, PathBuf, Vec<String>)> {
+    let store = lock(&shared.store);
+    let active = store.active_fanouts().ok()?;
+    let (row, a) = active
+        .iter()
+        .filter(|r| r.state == FanoutState::Running)
+        .flat_map(|r| r.attempts.iter().map(move |a| (r, a)))
+        .find(|(r, a)| pending_checks(r, a) && a.checks == ChecksState::None)?;
+    let change = AttemptChange::Checks {
+        state: ChecksState::Running,
+        exit: None,
+        duration_ms: None,
+    };
+    let cwd = PathBuf::from(a.worktree.clone()?);
+    store.update_attempt(row.fanout, a.index, change).ok()?;
+    shared.control.signal();
+    Some((row.fanout, a.index, cwd, row.checks.clone()))
+}
+
+fn run_checks(shared: &Shared, fanout: Uuid, index: u8, cwd: &Path, command: Vec<String>) {
+    let started = Instant::now();
+    let report = match cwd.is_dir() {
+        true => checks::run(
+            shared,
+            cwd,
+            command,
+            checks::MAX_TIMEOUT_MS,
+            checks::MIN_MAX_OUTPUT_BYTES,
+        )
+        .ok(),
+        false => None,
+    };
+    let state = match report.as_ref().and_then(|r| r["outcome"].as_str()) {
+        Some("passed") => ChecksState::Passed,
+        Some("failed") => ChecksState::Failed,
+        _ => ChecksState::Error,
+    };
+    let exit = report
+        .as_ref()
+        .and_then(|r| r["exit_code"].as_i64())
+        .map(|c| c as i32);
+    let duration_ms = report
+        .as_ref()
+        .and_then(|r| r["duration_ms"].as_u64())
+        .unwrap_or(started.elapsed().as_millis() as u64);
+    let change = AttemptChange::Checks {
+        state,
+        exit,
+        duration_ms: Some(duration_ms),
+    };
+    // The attempt may have gone back to running meanwhile: keep its reset.
+    let store = lock(&shared.store);
+    let still = store.fanout(fanout).ok().flatten().is_some_and(|row| {
+        row.attempts
+            .iter()
+            .any(|a| a.index == index && a.checks == ChecksState::Running)
+    });
+    if still {
+        let _ = store.update_attempt(fanout, index, change);
+    }
+    drop(store);
+    shared.control.signal();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn each_attempt_has_its_own_stable_request_id() {
+        let fanout = Uuid::now_v7();
+        assert_eq!(attempt_request_id(fanout, 1), attempt_request_id(fanout, 1));
+        assert_ne!(attempt_request_id(fanout, 1), attempt_request_id(fanout, 2));
+        assert_ne!(
+            attempt_request_id(fanout, 1),
+            attempt_request_id(Uuid::now_v7(), 1)
+        );
+        let (thread, message) = attempt_request_id(fanout, 1);
+        assert_ne!(thread, message);
+        assert_eq!(thread.get_version_num(), 7);
+        assert_eq!(message.get_version_num(), 7);
+    }
+}

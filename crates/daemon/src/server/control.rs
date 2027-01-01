@@ -24,6 +24,7 @@ use std::{
 };
 use uuid::Uuid;
 
+mod fanout;
 mod files;
 mod library;
 mod native;
@@ -1222,12 +1223,21 @@ impl Session<'_> {
             } => self.files_save(&workspace, root, &path, version, (data, last), page),
             Operation::ArtifactManifest { .. }
             | Operation::ArtifactChunk { .. }
-            | Operation::FanoutStart { .. }
-            | Operation::FanoutGet { .. }
-            | Operation::FanoutList { .. }
-            | Operation::FanoutCancel { .. }
             | Operation::FanoutPick { .. }
             | Operation::FanoutDiscard { .. } => Err("unsupported_capability"),
+            Operation::FanoutStart {
+                workspace,
+                request_id,
+                cwd,
+                task,
+                attempts,
+                checks,
+            } => self.fanout_start(
+                deadline, &workspace, request_id, &cwd, &task, attempts, checks,
+            ),
+            Operation::FanoutGet { fanout } => self.fanout_get(fanout),
+            Operation::FanoutList { workspace } => self.fanout_list(workspace.as_deref()),
+            Operation::FanoutCancel { fanout } => self.fanout_cancel(deadline, fanout),
             Operation::PullPrepare {
                 workspace,
                 worktree,
@@ -1578,6 +1588,11 @@ fn reason(code: &str) -> &str {
         "gh_signed_out" => "`gh` has no valid session for this host, run `gh auth login`",
         "gh_forbidden" => "your GitHub account cannot see this repository",
         "gh_failed" => "GitHub did not give a usable answer, try again later",
+        "fanout_attempts" => "a fan-out takes 2 to 8 attempts",
+        "fanout_base_dirty" => "commit or stash the changes of the repository first",
+        "fanout_base_detached" => "HEAD is not on a branch, check one out first",
+        "fanout_base_unborn" => "the repository has no commit yet",
+        "not_a_repository" => "this folder is not in a Git repository",
         _ => code,
     }
 }

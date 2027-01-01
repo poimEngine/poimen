@@ -1,0 +1,486 @@
+//! Fan-outs through the daemon with the offline ACP agent (#628).
+use poimen_local::write_request;
+use poimen_protocol::v2::fanout::{
+    AttemptSpec, AttemptState, ChecksState, FanoutInfo, FanoutState,
+};
+use poimen_protocol::v2::git::GitPath;
+use poimen_protocol::v2::threads::ThreadInfo;
+use poimen_protocol::{HelloResponse, Request, RequestBody, read_frame, v2, write_frame};
+use poimen_sdk::{ControlClient, control::*};
+use std::os::unix::fs::PermissionsExt;
+use std::os::unix::net::UnixStream;
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Output, Stdio};
+use std::time::{Duration, Instant};
+use std::{fs, thread};
+
+const TOOL_PATH: &str = "/usr/bin:/bin:/run/current-system/sw/bin";
+const BIN: &str = env!("CARGO_BIN_EXE_poimen");
+const AGENT: &str = concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/../../tests/fixtures/fake-agent/acp"
+);
+
+fn until(what: &str, mut done: impl FnMut() -> bool) {
+    let end = Instant::now() + Duration::from_secs(60);
+    while !done() {
+        assert!(Instant::now() < end, "{what}");
+        thread::sleep(Duration::from_millis(50));
+    }
+}
+
+fn config() -> String {
+    let mut out = "schema_version = 1\n".to_string();
+    for name in ["complete", "cancel", "exit_in_turn", "writes"] {
+        out += &format!(
+            "[vendors.{name}]\ncommand = {AGENT:?}\nargs = [{name:?}]\nacp_mode = \"ask\"\n"
+        );
+    }
+    out
+}
+
+fn git(dir: &Path, args: &[&str]) -> String {
+    let out = Command::new("git")
+        .env_clear()
+        .env("PATH", TOOL_PATH)
+        .env("HOME", dir)
+        .args(["-c", "user.name=t", "-c", "user.email=t@t", "-C"])
+        .arg(dir)
+        .args(args)
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "git {args:?}: {out:?}");
+    String::from_utf8(out.stdout).unwrap().trim().to_owned()
+}
+
+struct Daemon {
+    root: PathBuf,
+    repo: PathBuf,
+    child: Child,
+}
+
+impl Daemon {
+    fn start(name: &str) -> Self {
+        let root = std::env::temp_dir().join(format!("fanout-{name}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let folder = root.join(".config/poimen");
+        fs::create_dir_all(&folder).unwrap();
+        fs::write(folder.join("config.toml"), config()).unwrap();
+        fs::set_permissions(&folder, fs::Permissions::from_mode(0o700)).unwrap();
+        fs::set_permissions(
+            folder.join("config.toml"),
+            fs::Permissions::from_mode(0o600),
+        )
+        .unwrap();
+        let repo = root.join("repo");
+        fs::create_dir_all(&repo).unwrap();
+        git(&repo, &["init", "-q", "-b", "main"]);
+        fs::write(repo.join("README"), "hello\n").unwrap();
+        git(&repo, &["add", "README"]);
+        git(&repo, &["commit", "-q", "-m", "first"]);
+        let daemon = Self {
+            child: Self::spawn(&root),
+            root,
+            repo,
+        };
+        assert!(daemon.run(&["workspace", "new"]).status.success());
+        daemon
+    }
+    fn isolate<'a>(root: &Path, command: &'a mut Command) -> &'a mut Command {
+        command
+            .env_clear()
+            .env("PATH", TOOL_PATH)
+            .env("HOME", root)
+            .stdin(Stdio::null())
+    }
+    fn spawn(root: &Path) -> Child {
+        let child = Self::isolate(root, &mut Command::new(BIN))
+            .arg("--runtime-dir")
+            .arg(root.join("run"))
+            .arg("daemon")
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        until("the daemon did not start", || {
+            UnixStream::connect(root.join("run/daemon.sock")).is_ok()
+        });
+        child
+    }
+    fn crash(&mut self) {
+        self.child.kill().unwrap();
+        self.child.wait().unwrap();
+        self.child = Self::spawn(&self.root);
+    }
+    fn run(&self, args: &[&str]) -> Output {
+        Self::isolate(&self.root, &mut Command::new(BIN))
+            .arg("--runtime-dir")
+            .arg(self.root.join("run"))
+            .args(args)
+            .output()
+            .unwrap()
+    }
+    fn socket(&self) -> PathBuf {
+        self.root.join("run/daemon.sock")
+    }
+    fn raw_call(&self, op: Operation) -> Result<Reply, ControlError> {
+        let end = Instant::now() + Duration::from_secs(10);
+        ControlClient::connect_until(&self.socket(), end)
+            .unwrap()
+            .call_until(op, end)
+    }
+    fn try_call(&self, op: Operation) -> Result<Reply, String> {
+        self.raw_call(op).map_err(|e| match e {
+            ControlError::Rejected { code, .. } => code,
+            other => panic!("{other}"),
+        })
+    }
+    fn call(&self, op: Operation) -> Reply {
+        self.try_call(op).unwrap()
+    }
+    fn start_op(&self, id: Uuid, cwd: &Path, task: &str, vendors: &[&str]) -> Operation {
+        Operation::FanoutStart {
+            workspace: "w1".into(),
+            request_id: id,
+            cwd: GitPath::new(cwd.as_os_str().as_encoded_bytes()),
+            task: task.into(),
+            attempts: vendors
+                .iter()
+                .map(|v| AttemptSpec {
+                    vendor: (*v).into(),
+                    account: None,
+                    role: None,
+                    mode: None,
+                })
+                .collect(),
+            checks: vec![],
+        }
+    }
+    fn fanout_start(&self, vendors: &[&str]) -> FanoutInfo {
+        let op = self.start_op(Uuid::now_v7(), &self.repo, "do the task", vendors);
+        let Reply::Fanout { fanout } = self.call(op) else {
+            panic!()
+        };
+        *fanout
+    }
+    fn get(&self, fanout: Uuid) -> FanoutInfo {
+        let Reply::Fanout { fanout } = self.call(Operation::FanoutGet { fanout }) else {
+            panic!()
+        };
+        *fanout
+    }
+    fn wait(&self, fanout: Uuid, what: &str, done: impl Fn(&FanoutInfo) -> bool) -> FanoutInfo {
+        let mut last = None;
+        until(what, || {
+            let info = self.get(fanout);
+            let ok = done(&info);
+            last = Some(info);
+            ok
+        });
+        last.unwrap()
+    }
+    fn thread(&self, thread: Uuid) -> ThreadInfo {
+        let Reply::Thread { thread } = self.call(Operation::ThreadGet { thread }) else {
+            panic!()
+        };
+        thread
+    }
+    fn threads(&self) -> usize {
+        let list = Operation::ThreadList {
+            workspace: None,
+            before: None,
+        };
+        let Reply::Threads { page } = self.call(list) else {
+            panic!()
+        };
+        page.threads.len()
+    }
+    fn worktrees(&self) -> usize {
+        fs::read_dir(self.root.join("_worktrees")).map_or(0, |d| d.count())
+    }
+    /// Interrupt the turn the thread is working on.
+    fn interrupt(&self, thread: Uuid) {
+        let read = Operation::ThreadRead {
+            thread,
+            after: 0,
+            wait_ms: 0,
+        };
+        let Reply::ThreadEvents { page } = self.call(read) else {
+            panic!()
+        };
+        let turn = page.events[0].turn;
+        self.call(Operation::ThreadInterrupt { thread, turn });
+    }
+}
+
+impl Drop for Daemon {
+    fn drop(&mut self) {
+        let _ = self.run(&["stop", "s1"]);
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+        let _ = fs::remove_dir_all(&self.root);
+    }
+}
+
+fn states(info: &FanoutInfo) -> Vec<AttemptState> {
+    info.attempts.iter().map(|a| a.state).collect()
+}
+
+fn working(d: &Daemon, info: &FanoutInfo, index: usize) -> bool {
+    let a = &info.attempts[index];
+    a.state == AttemptState::Running && a.thread.is_some_and(|t| d.thread(t).phase == "working")
+}
+
+#[test]
+fn three_attempts_end_independently() {
+    let d = Daemon::start("three");
+    let started = d.fanout_start(&["complete", "cancel", "exit_in_turn"]);
+    assert_eq!(started.state, FanoutState::Running);
+    let info = d.wait(started.fanout, "attempts did not run", |i| {
+        i.attempts[0].state == AttemptState::Finished
+            && i.attempts[2].state == AttemptState::Failed
+            && working(&d, i, 1)
+    });
+    assert_eq!(info.state, FanoutState::Running);
+    d.interrupt(info.attempts[1].thread.unwrap());
+    let info = d.wait(started.fanout, "the fan-out did not end", |i| {
+        i.state == FanoutState::Done
+    });
+    use AttemptState::*;
+    assert_eq!(states(&info), [Finished, Stopped, Failed]);
+    for a in &info.attempts {
+        let worktree = Path::new(a.worktree.as_deref().unwrap());
+        assert_eq!(git(worktree, &["rev-parse", "HEAD"]), info.base_rev);
+        assert!(a.branch.as_deref().unwrap().starts_with("poimen/fanout-"));
+        assert!(a.started_ms.is_some() && a.finished_ms.is_some());
+    }
+    assert_eq!(info.base_rev, git(&d.repo, &["rev-parse", "HEAD"]));
+    assert_eq!(info.base_branch, "main");
+}
+
+#[test]
+fn same_vendor_twice_runs_both() {
+    let d = Daemon::start("twice");
+    let started = d.fanout_start(&["complete", "complete"]);
+    let info = d.wait(started.fanout, "not done", |i| i.state == FanoutState::Done);
+    assert_eq!(states(&info), [AttemptState::Finished; 2]);
+    assert_ne!(info.attempts[0].thread, info.attempts[1].thread);
+    assert_ne!(info.attempts[0].worktree, info.attempts[1].worktree);
+}
+
+#[test]
+fn checks_run_on_finished_attempts() {
+    let d = Daemon::start("checks");
+    let Operation::FanoutStart {
+        workspace,
+        request_id,
+        cwd,
+        task,
+        attempts,
+        ..
+    } = d.start_op(Uuid::now_v7(), &d.repo, "write", &["writes", "complete"])
+    else {
+        panic!()
+    };
+    let checks = ["sh", "-c", "test -f agent.txt"].map(String::from).to_vec();
+    d.call(Operation::FanoutStart {
+        workspace,
+        request_id,
+        cwd,
+        task,
+        attempts,
+        checks,
+    });
+    let info = d.wait(request_id, "not done", |i| i.state == FanoutState::Done);
+    assert_eq!(states(&info), [AttemptState::Finished; 2]);
+    let a = &info.attempts;
+    assert_eq!(
+        (a[0].checks, a[0].checks_exit),
+        (ChecksState::Passed, Some(0))
+    );
+    assert_eq!(
+        (a[1].checks, a[1].checks_exit),
+        (ChecksState::Failed, Some(1))
+    );
+    assert!(a.iter().all(|a| a.checks_ms.is_some()));
+}
+
+#[test]
+fn start_is_refused_before_anything_is_created() {
+    let d = Daemon::start("refused");
+    let refused = |cwd: &Path, task: &str, vendors: &[&str]| {
+        d.try_call(d.start_op(Uuid::now_v7(), cwd, task, vendors))
+            .unwrap_err()
+    };
+    let repo = &d.repo;
+    assert_eq!(refused(repo, "t", &["complete"]), "fanout_attempts");
+    assert_eq!(refused(repo, "t", &["complete"; 9]), "fanout_attempts");
+    assert_eq!(refused(repo, "", &["complete"; 2]), "invalid_request");
+    // Over 64 KiB does not even fit in one control frame.
+    let big = "x".repeat(64 * 1024 + 1);
+    assert!(
+        d.raw_call(d.start_op(Uuid::now_v7(), repo, &big, &["complete"; 2]))
+            .is_err()
+    );
+    assert_eq!(
+        refused(repo, "t", &["complete", "nobody"]),
+        "unknown_vendor"
+    );
+
+    fs::write(repo.join("new"), "").unwrap();
+    assert_eq!(refused(repo, "t", &["complete"; 2]), "fanout_base_dirty");
+    fs::remove_file(repo.join("new")).unwrap();
+
+    git(repo, &["checkout", "-q", "--detach"]);
+    assert_eq!(refused(repo, "t", &["complete"; 2]), "fanout_base_detached");
+    git(repo, &["checkout", "-q", "main"]);
+
+    let empty = d.root.join("empty");
+    fs::create_dir_all(&empty).unwrap();
+    git(&empty, &["init", "-q", "-b", "main"]);
+    assert_eq!(refused(&empty, "t", &["complete"; 2]), "fanout_base_unborn");
+
+    let list = Operation::FanoutList { workspace: None };
+    assert!(matches!(d.call(list), Reply::Fanouts { fanouts } if fanouts.is_empty()));
+    assert_eq!(d.worktrees(), 0);
+    assert_eq!(d.threads(), 0);
+}
+
+#[test]
+fn a_repeated_start_returns_the_same_fanout() {
+    let d = Daemon::start("repeated");
+    let id = Uuid::now_v7();
+    let start = || d.call(d.start_op(id, &d.repo, "t", &["complete"; 2]));
+    let Reply::Fanout { fanout } = start() else {
+        panic!()
+    };
+    assert_eq!(fanout.fanout, id);
+    d.wait(id, "not done", |i| i.state == FanoutState::Done);
+    let Reply::Fanout { fanout } = start() else {
+        panic!()
+    };
+    assert_eq!((fanout.fanout, fanout.state), (id, FanoutState::Done));
+    thread::sleep(Duration::from_millis(1500));
+    assert_eq!((d.worktrees(), d.threads()), (2, 2));
+}
+
+#[test]
+fn restart_mid_run_reconciles() {
+    let mut d = Daemon::start("restart");
+    let started = d.fanout_start(&["complete", "cancel"]);
+    // Most likely while the attempts are still starting.
+    d.crash();
+    let before = d.wait(started.fanout, "attempts did not run", |i| {
+        i.attempts[0].state == AttemptState::Finished && working(&d, i, 1)
+    });
+    // And again while one runs. Its agent outlives the daemon, so it is
+    // still followed: stopping it now ends the fan-out.
+    d.crash();
+    let thread = before.attempts[1].thread.unwrap();
+    until("the agent was lost", || d.thread(thread).phase == "working");
+    d.interrupt(thread);
+    let after = d.wait(started.fanout, "the fan-out did not end", |i| {
+        i.state == FanoutState::Done
+    });
+    let threads = |i: &FanoutInfo| i.attempts.iter().map(|a| a.thread).collect::<Vec<_>>();
+    assert_eq!(threads(&after), threads(&before));
+    assert_eq!(
+        states(&after),
+        [AttemptState::Finished, AttemptState::Stopped]
+    );
+    assert_eq!((d.worktrees(), d.threads()), (2, 2));
+}
+
+#[test]
+fn cancel_stops_running_attempts() {
+    let d = Daemon::start("cancel");
+    let started = d.fanout_start(&["complete", "cancel"]);
+    d.wait(started.fanout, "attempts did not run", |i| {
+        i.attempts[0].state == AttemptState::Finished && working(&d, i, 1)
+    });
+    let Reply::Fanout { fanout } = d.call(Operation::FanoutCancel {
+        fanout: started.fanout,
+    }) else {
+        panic!()
+    };
+    assert_eq!(fanout.state, FanoutState::Cancelled);
+    assert_eq!(
+        states(&fanout),
+        [AttemptState::Finished, AttemptState::Stopped]
+    );
+    let thread = fanout.attempts[1].thread.unwrap();
+    until("the turn did not stop", || d.thread(thread).phase == "idle");
+    assert_eq!(d.get(started.fanout).state, FanoutState::Cancelled);
+    assert!(
+        fanout
+            .attempts
+            .iter()
+            .all(|a| Path::new(a.worktree.as_deref().unwrap()).is_dir())
+    );
+}
+
+#[test]
+fn deleted_worktree_fails_only_that_attempt() {
+    let d = Daemon::start("deleted");
+    let started = d.fanout_start(&["cancel", "complete"]);
+    let info = d.wait(started.fanout, "attempts did not run", |i| {
+        working(&d, i, 0)
+    });
+    fs::remove_dir_all(info.attempts[0].worktree.as_deref().unwrap()).unwrap();
+    let info = d.wait(started.fanout, "the fan-out did not end", |i| {
+        i.state == FanoutState::Done
+    });
+    assert_eq!(
+        states(&info),
+        [AttemptState::Failed, AttemptState::Finished]
+    );
+    assert_eq!(info.attempts[0].reason, "worktree_missing");
+}
+
+#[test]
+fn agent_pane_cannot_start() {
+    let name = "agent_pane_cannot_start";
+    let Some(socket) = std::env::var_os("FANOUT_TEST_SOCKET") else {
+        let d = Daemon::start("pane");
+        let env = format!("FANOUT_TEST_SOCKET={}", d.socket().display());
+        let exe = std::env::current_exe().unwrap();
+        let exe = exe.to_str().unwrap();
+        let shell = ["start", "--workspace", "w1", "--", "/usr/bin/env"];
+        d.run(&[&shell[..], &[&env, exe, "--exact", name, "--nocapture"]].concat());
+        until("the agent did not finish", || {
+            d.root.join("agent-done").exists()
+        });
+        assert_eq!(
+            fs::read_to_string(d.root.join("agent-done")).unwrap(),
+            "unsupported_capability"
+        );
+        assert_eq!(d.worktrees(), 0);
+        return;
+    };
+    let path = Path::new(&socket);
+    let root = path.parent().unwrap().parent().unwrap();
+    let mut stream = UnixStream::connect(path).unwrap();
+    let hello = RequestBody::Hello { versions: vec![2] };
+    write_request(&mut stream, &Request { id: 1, body: hello }).unwrap();
+    let hello: HelloResponse = read_frame(&mut stream).unwrap();
+    assert!(!hello.capabilities.iter().any(|c| c.starts_with("fanout_")));
+    let request = v2::Request {
+        id: 2,
+        deadline_ms: poimen_local::deadline::monotonic_ms().unwrap() + 5000,
+        operation: Operation::FanoutStart {
+            workspace: "w1".into(),
+            request_id: Uuid::now_v7(),
+            cwd: GitPath::new(root.join("repo").as_os_str().as_encoded_bytes()),
+            task: "t".into(),
+            attempts: vec![],
+            checks: vec![],
+        },
+    };
+    write_frame(&mut stream, &request).unwrap();
+    let response: v2::Response = read_frame(&mut stream).unwrap();
+    let code = match response.result {
+        Reply::Error { code, .. } => code,
+        other => format!("{other:?}"),
+    };
+    fs::write(root.join("agent-done"), code).unwrap();
+}

@@ -2,9 +2,6 @@
 //! `docs/architecture/fanout.md`. Only what the controller must not lose across
 //! a restart is kept: file, line and usage counts are computed when read.
 
-// ponytail: nothing outside the tests calls this until the controller lands.
-#![cfg_attr(not(test), allow(dead_code))]
-
 use super::{Store, db_err, now_ms};
 use poimen_protocol::v2::fanout::{AttemptSpec, AttemptState, ChecksState, FanoutState};
 use rusqlite::{OptionalExtension, Row, params, types::Type};
