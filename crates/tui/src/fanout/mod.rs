@@ -6,6 +6,22 @@ use poimen_protocol::v2::fanout::{
 };
 use std::time::{SystemTime, UNIX_EPOCH};
 
+mod calls;
+mod studio;
+pub use calls::{FanoutUpdate, explain, publish, spawn};
+pub use studio::{FanoutEffect, FanoutStartForm, FanoutStudio};
+
+const ASCII_BORDER: ratatui::symbols::border::Set<'static> = ratatui::symbols::border::Set {
+    top_left: "+",
+    top_right: "+",
+    bottom_left: "+",
+    bottom_right: "+",
+    vertical_left: "|",
+    vertical_right: "|",
+    horizontal_top: "-",
+    horizontal_bottom: "-",
+};
+
 /// From this width on, each row also has the account, the reason and how
 /// long the check took.
 const WIDE: u16 = 140;

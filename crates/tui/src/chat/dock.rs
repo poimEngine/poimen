@@ -87,6 +87,17 @@ impl ChatDock {
         self.push(chat);
     }
 
+    /// Show `thread` in the focused conversation, or where it is already open.
+    pub(crate) fn enter(&mut self, thread: Uuid) {
+        let Some(i) = self.focus else {
+            return;
+        };
+        match self.existing_thread(&self.chats[i].workspace, thread, i) {
+            Some(existing) => self.show(Some(existing)),
+            None => self.chats[i].enter(thread, Mode::Read),
+        }
+    }
+
     fn push(&mut self, chat: Chat) {
         self.focus = Some(self.chats.len());
         self.chats.push(chat);

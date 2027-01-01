@@ -37,6 +37,7 @@ use poimen_local::write_request;
 use poimen_protocol::holder::{
     HolderRequest, HolderRequestBody, HolderResponse, HolderResponseBody, ScreenSnapshot,
 };
+use poimen_protocol::v2::Uuid;
 use poimen_protocol::{
     AgentInfo, FrameError, MessageKindInfo, Request, RequestBody, Response, ResponseBody,
     StateInfo, WaitInfo, read_frame,
@@ -46,6 +47,7 @@ use ratatui::backend::CrosstermBackend;
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::{self, Stdout};
 use std::net::Shutdown;
+use std::os::unix::ffi::OsStrExt;
 use std::os::unix::net::UnixStream;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
@@ -1534,11 +1536,16 @@ pub fn run_tui(runtime_dir: &Path, poimen_exe: &Path, ascii_only: bool) -> Resul
     let mut ops_studio: Option<crate::ops_studio::OpsStudio> = None;
     let mut accounts_studio: Option<crate::accounts_studio::AccountsStudio> = None;
     let (accounts_tx, accounts_rx) = mpsc::channel::<AccountsUpdate>();
+    let mut fanout: Option<crate::fanout::FanoutStudio> = None;
+    let (fanout_tx, fanout_rx) = mpsc::channel::<crate::fanout::FanoutUpdate>();
+    let mut fanout_refreshed = Instant::now();
     // It stays when it is closed, with the messages that were not sent.
     let mut chat_docks: BTreeMap<Option<WorkspaceId>, crate::chat::ChatDock> = BTreeMap::new();
+    // The workspace, the account, and a thread to open at once.
     let mut want_chat: Option<(
         Option<String>,
         Option<poimen_protocol::v2::threads::ThreadAccount>,
+        Option<Uuid>,
     )> = None;
     let mut notices = crate::plugins::Notices::default();
     notices.poll(&mut |r| daemon.call(r)); // from here on, everything is news
@@ -1842,7 +1849,7 @@ pub fn run_tui(runtime_dir: &Path, poimen_exe: &Path, ascii_only: bool) -> Resul
         } else if let Some(console) = &mut work {
             needs_draw |= console.tick(&mut state.work, &mut state.overlay_selected);
         }
-        if let Some((name, account)) = want_chat.take() {
+        if let Some((name, account, thread)) = want_chat.take() {
             needs_draw = true;
             let config = current_cfg.as_ref().map(|c| c.get().config.clone());
             let named = name.map(|n| n.parse::<WorkspaceId>());
@@ -1875,17 +1882,18 @@ pub fn run_tui(runtime_dir: &Path, poimen_exe: &Path, ascii_only: bool) -> Resul
                     }
                     let cwd = active_workspace_cwd(&state).or_else(|| std::env::current_dir().ok());
                     let socket = poimen_daemon::socket_path(&runtime_dir);
-                    chat_docks
-                        .entry(state.active_workspace)
-                        .or_insert_with(|| {
-                            crate::chat::ChatDock::new(socket, state.host_label.clone())
-                        })
-                        .browse(
-                            workspace.to_string(),
-                            cwd.unwrap_or_default(),
-                            &config.unwrap_or_default(),
-                            account,
-                        );
+                    let dock = chat_docks.entry(state.active_workspace).or_insert_with(|| {
+                        crate::chat::ChatDock::new(socket, state.host_label.clone())
+                    });
+                    dock.browse(
+                        workspace.to_string(),
+                        cwd.unwrap_or_default(),
+                        &config.unwrap_or_default(),
+                        account,
+                    );
+                    if let Some(thread) = thread {
+                        dock.enter(thread);
+                    }
                     router.focus = FocusMode::Pty;
                     router.prefix_armed = false;
                     state.overlay = OverlayMode::None;
@@ -1982,12 +1990,42 @@ pub fn run_tui(runtime_dir: &Path, poimen_exe: &Path, ascii_only: bool) -> Resul
         } else {
             for _ in accounts_rx.try_iter() {}
         }
+        if let Some(studio) = fanout.as_mut() {
+            for update in fanout_rx.try_iter() {
+                needs_draw = true;
+                studio.apply(update);
+            }
+            // No watch resource: look again every 2 s while it is open.
+            if let Some(id) = studio.shown().map(|f| f.fanout)
+                && fanout_refreshed.elapsed() >= Duration::from_secs(2)
+            {
+                fanout_refreshed = Instant::now();
+                crate::fanout::spawn(
+                    poimen_daemon::socket_path(&runtime_dir),
+                    fanout_tx.clone(),
+                    crate::fanout::FanoutUpdate::Info,
+                    move |c, until| poimen_sdk::fanout::get(c, id, until),
+                );
+            }
+        } else {
+            // A publication outlives the view: say how it ended.
+            for update in fanout_rx.try_iter() {
+                if let crate::fanout::FanoutUpdate::Picked(result) = update {
+                    needs_draw = true;
+                    state.status_message = Some(match result {
+                        Ok((_, url)) => format!("fan-out published {url}"),
+                        Err(e) => format!("fan-out pick: {e}"),
+                    });
+                }
+            }
+        }
         guard.set_paste(
             actions.is_some()
                 || closing.is_some()
                 || router.editing_label()
                 || state.overlay == OverlayMode::Machines
                 || accounts_studio.is_some()
+                || fanout.is_some()
                 || chat_docks
                     .get(&state.active_workspace)
                     .is_some_and(|dock| dock.focused()),
@@ -2052,7 +2090,10 @@ pub fn run_tui(runtime_dir: &Path, poimen_exe: &Path, ascii_only: bool) -> Resul
                         .get(&state.active_workspace)
                         .is_some_and(|dock| dock.active_thread());
                     let mut tool_area = || crate::layout::tool_area(f, &state, active_thread);
-                    if let Some(studio) = accounts_studio.as_mut() {
+                    if let Some(studio) = fanout.as_ref() {
+                        let area = tool_area();
+                        studio.render(f, area, ascii);
+                    } else if let Some(studio) = accounts_studio.as_mut() {
                         let area = tool_area();
                         studio.render(f, area, ascii);
                     } else if let Some(rs_studio) = roles_skills_studio.as_ref() {
@@ -2138,6 +2179,109 @@ pub fn run_tui(runtime_dir: &Path, poimen_exe: &Path, ascii_only: bool) -> Resul
                 }
                 continue;
             }
+            if let Some(studio) = fanout.as_mut()
+                && !matches!(event, Event::Resize(..))
+            {
+                use crate::fanout::{FanoutEffect as E, FanoutUpdate as U, spawn};
+                use poimen_sdk::fanout as call;
+                needs_draw = true;
+                let socket = poimen_daemon::socket_path(&runtime_dir);
+                let tx = fanout_tx.clone();
+                let effect = studio.handle_event(&event);
+                // After the key, which may have chosen another fan-out.
+                let shown = studio.shown().map(|f| (f.fanout, f.workspace.clone()));
+                let id = shown.as_ref().map(|(id, _)| *id).unwrap_or_default();
+                match effect {
+                    E::Stay => {}
+                    E::Close => {
+                        fanout = None;
+                        router.focus = FocusMode::Pty;
+                    }
+                    E::OpenChat(thread) => {
+                        want_chat = Some((shown.map(|(_, w)| w), None, Some(thread)));
+                        fanout = None;
+                        router.focus = FocusMode::Pty;
+                    }
+                    E::ShowDiff(n) => {
+                        let path = studio
+                            .shown()
+                            .and_then(|f| f.attempts.iter().find(|a| a.index == n))
+                            .and_then(|a| a.worktree.clone());
+                        if let Some(path) = path {
+                            fanout = None;
+                            show_worktree_changes(&runtime_dir, &mut state, Path::new(&path));
+                        }
+                    }
+                    E::PreviewPick(n) => spawn(socket, tx, U::PickPreview, move |c, until| {
+                        call::pick_preview(c, id, n, call::Wanted::default(), until)
+                    }),
+                    E::ConfirmPick(token) => {
+                        if let Some(&[n]) = studio.asked() {
+                            crate::fanout::publish(socket, tx, id, n, token);
+                        }
+                    }
+                    E::PreviewDiscard(attempts) => {
+                        spawn(socket, tx, U::DiscardPreview, move |c, until| {
+                            call::discard_preview(c, id, &attempts, until)
+                        })
+                    }
+                    E::ConfirmDiscard(token) => {
+                        let attempts = studio.asked().unwrap_or_default().to_vec();
+                        spawn(socket, tx, U::Done, move |c, until| {
+                            call::discard(c, id, &attempts, &token, until)
+                        })
+                    }
+                    E::Cancel => spawn(socket, tx, U::Done, move |c, until| {
+                        call::cancel(c, id, until)
+                    }),
+                    E::Refresh if shown.is_some() => {
+                        spawn(socket, tx, U::Info, move |c, until| call::get(c, id, until))
+                    }
+                    E::Refresh => {
+                        let workspace = state.active_workspace.map(|w| w.to_string());
+                        spawn(socket, tx, U::Listed, move |c, until| {
+                            call::list(c, workspace.as_deref(), until)
+                        })
+                    }
+                    E::Start(form) => {
+                        let workspace = state
+                            .active_workspace
+                            .or_else(|| state.active_session().and_then(|s| s.workspace));
+                        // Where new threads of the focused pane work; never a guess.
+                        let cwd = active_workspace_cwd(&state).and_then(|p| p.canonicalize().ok());
+                        match (workspace, cwd) {
+                            (None, _) => studio.apply(U::Started(Err(
+                                "no_workspace: open or focus a workspace first".into(),
+                            ))),
+                            (_, None) => studio.apply(U::Started(Err(
+                                "no_directory: focus a terminal pane inside the repository; \
+                                 the fan-out starts from its directory"
+                                    .into(),
+                            ))),
+                            (Some(workspace), Some(cwd)) => {
+                                let checks = form
+                                    .checks
+                                    .map(|c| vec!["sh".into(), "-c".into(), c])
+                                    .unwrap_or_default();
+                                let cwd = poimen_sdk::git::GitPath::new(cwd.as_os_str().as_bytes());
+                                spawn(socket, tx, U::Started, move |c, until| {
+                                    call::start(
+                                        c,
+                                        &workspace.to_string(),
+                                        Uuid::now_v7(),
+                                        cwd,
+                                        &form.task,
+                                        form.attempts,
+                                        checks,
+                                        until,
+                                    )
+                                })
+                            }
+                        }
+                    }
+                }
+                continue;
+            }
             if let Some(studio) = accounts_studio.as_mut()
                 && !matches!(event, Event::Resize(..))
             {
@@ -2160,7 +2304,7 @@ pub fn run_tui(runtime_dir: &Path, poimen_exe: &Path, ascii_only: bool) -> Resul
                                 continue;
                             }
                         } else {
-                            want_chat = Some((None, Some(account)));
+                            want_chat = Some((None, Some(account), None));
                         }
                         accounts_studio = None;
                         state.overlay = OverlayMode::None;
@@ -3679,7 +3823,7 @@ pub fn run_tui(runtime_dir: &Path, poimen_exe: &Path, ascii_only: bool) -> Resul
                             Action::None
                         }
                         Ok(PaletteCommand::Chat(workspace)) => {
-                            want_chat = Some((workspace, None));
+                            want_chat = Some((workspace, None, None));
                             Action::None
                         }
                         Ok(PaletteCommand::IssuePreview { issue_url, role }) => {
@@ -3748,6 +3892,7 @@ pub fn run_tui(runtime_dir: &Path, poimen_exe: &Path, ascii_only: bool) -> Resul
                         Ok(PaletteCommand::OpenPatternsOverlay) => Action::OpenPatternsOverlay,
                         Ok(PaletteCommand::OpenBacklogOverlay) => Action::OpenBacklogOverlay,
                         Ok(PaletteCommand::OpenAccountsOverlay) => Action::OpenAccountsOverlay,
+                        Ok(PaletteCommand::OpenFanout) => Action::OpenFanout,
                         Ok(PaletteCommand::OpenRunsOverlay) => Action::OpenRunsOverlay,
                         Ok(PaletteCommand::OpenEventsOverlay) => Action::OpenEventsOverlay,
                         Ok(PaletteCommand::RunPattern { name, task }) => {
@@ -4576,7 +4721,23 @@ pub fn run_tui(runtime_dir: &Path, poimen_exe: &Path, ascii_only: bool) -> Resul
                         state.overlay_selected = 0;
                         state.overlay = OverlayMode::Plugins;
                     }
-                    Action::OpenChat => want_chat = Some((None, None)),
+                    Action::OpenChat => want_chat = Some((None, None, None)),
+                    Action::OpenFanout => {
+                        if fanout.take().is_none() {
+                            let root = cfg_root.clone().unwrap_or_else(|| PathBuf::from("."));
+                            fanout = Some(crate::fanout::FanoutStudio::open(&root, &active_cfg));
+                            let workspace = state.active_workspace.map(|w| w.to_string());
+                            crate::fanout::spawn(
+                                poimen_daemon::socket_path(&runtime_dir),
+                                fanout_tx.clone(),
+                                crate::fanout::FanoutUpdate::Listed,
+                                move |c, until| {
+                                    poimen_sdk::fanout::list(c, workspace.as_deref(), until)
+                                },
+                            );
+                        }
+                        needs_draw = true;
+                    }
                     Action::OpenAccountsOverlay => {
                         if accounts_studio.is_some() {
                             accounts_studio = None;
@@ -5516,7 +5677,32 @@ fn git_workspace(state: &ViewState) -> String {
 
 fn refresh_changes_modal(runtime_dir: &Path, state: &mut ViewState, reset_selection: bool) {
     let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
-    let found = collect_worktree_changes(&socket_path(runtime_dir), &git_workspace(state), &cwd);
+    refresh_changes_in(runtime_dir, state, reset_selection, &cwd);
+}
+
+/// The Changes view of the repository around `worktree`, on its first file.
+fn show_worktree_changes(runtime_dir: &Path, state: &mut ViewState, worktree: &Path) {
+    refresh_changes_in(runtime_dir, state, true, worktree);
+    let items = flatten_change_items(&state.change_groups);
+    match items.iter().position(|i| i.worktree_path == worktree) {
+        Some(at) => {
+            state.overlay_selected = at;
+            refresh_selected_diff(runtime_dir, state);
+        }
+        None => {
+            state.status_message = Some(format!("no uncommitted changes in {}", worktree.display()))
+        }
+    }
+    state.overlay = OverlayMode::Changes;
+}
+
+fn refresh_changes_in(
+    runtime_dir: &Path,
+    state: &mut ViewState,
+    reset_selection: bool,
+    cwd: &Path,
+) {
+    let found = collect_worktree_changes(&socket_path(runtime_dir), &git_workspace(state), cwd);
     let error = found.as_ref().err().cloned();
     state.change_groups = found.unwrap_or_default();
     let total = flatten_change_items(&state.change_groups).len();

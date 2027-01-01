@@ -86,6 +86,8 @@ pub enum PaletteCommand {
     OpenRunsOverlay,
     OpenEventsOverlay,
     OpenAccountsOverlay,
+    /// `:fanout`: one task given to several agents, compared side by side.
+    OpenFanout,
     RunPattern {
         name: String,
         task: Option<String>,
@@ -330,6 +332,7 @@ pub fn parse_command(raw: &str) -> Result<PaletteCommand, String> {
         "accounts" | "account" | "cuentas" | "usage" | "uso" | "quota" => {
             Ok(PaletteCommand::OpenAccountsOverlay)
         }
+        "fanout" | "compare" | "race" => Ok(PaletteCommand::OpenFanout),
         "backlog" | "todo" => Ok(PaletteCommand::OpenBacklogOverlay),
         "runs" => Ok(PaletteCommand::OpenRunsOverlay),
         "events" | "topics" => Ok(PaletteCommand::OpenEventsOverlay),
@@ -386,6 +389,17 @@ pub fn parse_command(raw: &str) -> Result<PaletteCommand, String> {
 #[cfg(test)]
 mod tests {
     use super::{PaletteCommand, parse_command};
+
+    #[test]
+    fn palette_aliases_open_fanout() {
+        for name in [":fanout", "compare", ":race"] {
+            assert_eq!(
+                parse_command(name),
+                Ok(PaletteCommand::OpenFanout),
+                "{name}"
+            );
+        }
+    }
 
     #[test]
     fn find_keeps_the_pattern_spaces() {
