@@ -550,7 +550,21 @@ fn comparison_counts_changes_and_usage() {
     fs::write(path(1).join("blob"), b"\0\n\n").unwrap();
     std::os::unix::fs::symlink("/dev/zero", path(1).join("link")).unwrap();
 
+    // Reading must not run the program a repository names as its monitor.
+    let (monitor, marker) = (d.root.join("monitor"), d.root.join("monitor-ran"));
+    fs::write(
+        &monitor,
+        format!("#!/bin/sh\ntouch '{}'\n", marker.display()),
+    )
+    .unwrap();
+    fs::set_permissions(&monitor, fs::Permissions::from_mode(0o700)).unwrap();
+    git(
+        &path(0),
+        &["config", "core.fsmonitor", monitor.to_str().unwrap()],
+    );
+
     let info = d.get(started.fanout);
+    assert!(!marker.exists(), "the read ran core.fsmonitor");
     let changes = |i: &FanoutInfo, n: usize| {
         let a = &i.attempts[n];
         (a.files, a.added, a.removed)

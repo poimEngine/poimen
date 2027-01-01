@@ -159,7 +159,7 @@ pub(crate) fn relative(path: &GitPath) -> Outcome<PathBuf> {
     }
 }
 
-fn git(worktree: &Path) -> Command {
+pub(crate) fn git(worktree: &Path) -> Command {
     let mut command = plain(worktree);
     command
         // Reading must not run the program a repository names as its monitor.

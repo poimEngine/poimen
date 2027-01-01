@@ -13,7 +13,7 @@ use std::fs::File;
 use std::io::{BufRead, BufReader};
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 
 const MAX_TASK: usize = 64 * 1024;
 const MAX_CHECK_ARGS: usize = 128;
@@ -59,11 +59,10 @@ fn info(row: FanoutRow) -> FanoutInfo {
 
 /// Git's output in `dir`, or `None` when it fails.
 fn git_bytes(dir: &Path, args: &[&str]) -> Option<Vec<u8>> {
-    let out = Command::new("git")
+    // Agents write in these folders: read them as hardened as the Git view does.
+    let out = crate::git::git(dir)
         // A read must not take the index lock from an agent at work.
         .arg("--no-optional-locks")
-        .arg("-C")
-        .arg(dir)
         .args(args)
         .stdin(Stdio::null())
         .stderr(Stdio::null())
