@@ -370,9 +370,15 @@ impl FanoutStudio {
                 }
                 _ => FanoutEffect::Stay,
             },
-            KeyCode::Char('x') if self.busy.is_none() => {
-                self.asking(false, vec![], "Listing what would be removed...");
-                FanoutEffect::PreviewDiscard(vec![])
+            // `x` the selected attempt, `X` every one not picked.
+            KeyCode::Char(key @ ('x' | 'X')) if self.busy.is_none() => {
+                let attempts = match (key, index) {
+                    ('x', Some(n)) => vec![n],
+                    ('x', None) => return FanoutEffect::Stay,
+                    _ => vec![],
+                };
+                self.asking(false, attempts.clone(), "Listing what would be removed...");
+                FanoutEffect::PreviewDiscard(attempts)
             }
             KeyCode::Char('c') => FanoutEffect::Cancel,
             KeyCode::Char('r') => FanoutEffect::Refresh,
@@ -758,7 +764,8 @@ fn help(screen: Screen) -> Vec<String> {
             "  j/k      move               Enter  open the attempt in :chat",
             "  d        its changes        r      refresh",
             "  p        pick: preview the pull request, then y publishes it",
-            "  x        discard the attempts not picked: preview, then y",
+            "  x        discard this attempt: preview, then y",
+            "  X        discard every attempt not picked: preview, then y",
             "  c        cancel the running attempts",
             "  N        new fan-out        Esc    back to the list",
         ],
@@ -877,10 +884,6 @@ mod tests {
         );
         assert_eq!(key(&mut studio, KeyCode::Char('c')), FanoutEffect::Cancel);
         assert_eq!(key(&mut studio, KeyCode::Char('r')), FanoutEffect::Refresh);
-        assert_eq!(
-            key(&mut studio, KeyCode::Char('x')),
-            FanoutEffect::PreviewDiscard(vec![])
-        );
         let item = DiscardItem {
             index: 2,
             worktree: "/tmp/w2".into(),
@@ -889,6 +892,22 @@ mod tests {
             unmerged: false,
             missing: false,
         };
+        assert_eq!(
+            key(&mut studio, KeyCode::Char('X')),
+            FanoutEffect::PreviewDiscard(vec![])
+        );
+        studio.apply(FanoutUpdate::DiscardPreview(Ok((
+            vec![item.clone()],
+            "t".into(),
+        ))));
+        assert_eq!(key(&mut studio, KeyCode::Esc), FanoutEffect::Stay);
+        assert_eq!(key(&mut studio, KeyCode::Char('y')), FanoutEffect::Stay);
+        key(&mut studio, KeyCode::Char('j'));
+        assert_eq!(
+            key(&mut studio, KeyCode::Char('x')),
+            FanoutEffect::PreviewDiscard(vec![2])
+        );
+        assert_eq!(studio.asked(), Some(&[2][..]));
         studio.apply(FanoutUpdate::DiscardPreview(Ok((vec![item], "t".into()))));
         assert!(
             studio
@@ -970,6 +989,7 @@ mod tests {
             screens.push(text);
         }
         assert!(screens[0].contains("Enter open in :chat  d diff  p pick"));
+        assert!(screens[1].contains("X        discard every attempt not picked"));
         assert!(screens[3].contains("[ Start ]"));
     }
 }
