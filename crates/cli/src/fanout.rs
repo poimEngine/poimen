@@ -1,13 +1,14 @@
 //! `poimen fanout`: one task, several agents. The daemon owns every rule.
 use crate::{CliError, json_cli, pr, thread};
+use poimen_protocol::FrameError;
 use poimen_protocol::v2::Uuid;
 use poimen_protocol::v2::fanout::{AttemptSpec, DiscardItem, FanoutInfo};
 use poimen_protocol::v2::git::GitPath;
 use poimen_protocol::v2::pulls::PullDraft;
 use poimen_protocol::v2::threads::PermissionMode;
 use poimen_protocol::v2::{MAX_DEADLINE_MS, Reply};
-use poimen_sdk::{ControlClient, ControlError, fanout};
-use std::io::IsTerminal;
+use poimen_sdk::{ControlClient, ControlError, SdkError, fanout};
+use std::io::{ErrorKind, IsTerminal};
 use std::os::unix::ffi::OsStrExt;
 use std::path::Path;
 use std::time::{Duration, Instant};
@@ -221,6 +222,59 @@ fn discards(items: &[DiscardItem]) -> String {
     out
 }
 
+/// How long a confirmed pick is repeated while it is being published.
+const PICK_PATIENCE: Duration = Duration::from_secs(600);
+const PICK_PAUSE: Duration = Duration::from_secs(2);
+
+/// The request ran out of time, or the publication it started still runs.
+/// Nothing else is worth repeating: a stale token or a refusal stays so.
+fn unfinished(error: &ControlError) -> bool {
+    match error {
+        ControlError::DeadlineExpired => true,
+        ControlError::Rejected { code, .. } => code == "already_running",
+        ControlError::Transport(SdkError::Frame(FrameError::Io(e))) => {
+            matches!(e.kind(), ErrorKind::TimedOut | ErrorKind::WouldBlock)
+        }
+        _ => false,
+    }
+}
+
+/// A push can outlast one request, and the daemon goes on with it. Repeating
+/// the same confirmation finds the same pull request.
+fn publish(
+    runtime: &Path,
+    mut client: ControlClient,
+    (fan, attempt, token): (Uuid, u8, &str),
+    wanted: fanout::Wanted,
+    json: bool,
+) -> Result<(FanoutInfo, String), CliError> {
+    let end = Instant::now() + PICK_PATIENCE;
+    let mut said = json;
+    loop {
+        let error = match fanout::pick(&mut client, fan, attempt, token, wanted, deadline()) {
+            Ok(picked) => return Ok(picked),
+            Err(error) => error,
+        };
+        if !unfinished(&error) && !matches!(error, ControlError::Transport(_)) {
+            return Err(refused(json, error));
+        }
+        if !unfinished(&error) || Instant::now() + PICK_PAUSE >= end {
+            let again = format!(
+                "no answer yet, and publishing may go on. Repeat the same command with \
+                 --confirm {token}: it finds the pull request if it was created"
+            );
+            return Err(failed(json, "deadline_expired", again));
+        }
+        if !said {
+            eprintln!("Still publishing, waiting for it...");
+            said = true;
+        }
+        std::thread::sleep(PICK_PAUSE);
+        // A cut request leaves its connection unusable.
+        client = connect(runtime, json)?;
+    }
+}
+
 pub(crate) fn run(runtime: &Path, args: &[String]) -> Result<(), CliError> {
     let usage = || CliError::Usage {
         json: args.iter().any(|a| a == "--json"),
@@ -343,18 +397,7 @@ pub(crate) fn run(runtime: &Path, args: &[String]) -> Result<(), CliError> {
                     token
                 }
             };
-            let sent = fanout::pick(&mut client, fan, attempt, &token, wanted, deadline());
-            let (info, url) = sent.map_err(|e| match e {
-                ControlError::DeadlineExpired | ControlError::Transport(_) => failed(
-                    json,
-                    "deadline_expired",
-                    format!(
-                        "no answer in time, and publishing may go on. Repeat the same command \
-                         with --confirm {token}: it finds the pull request if it was created"
-                    ),
-                ),
-                other => refused(other),
-            })?;
+            let (info, url) = publish(runtime, client, (fan, attempt, &token), wanted, json)?;
             if json {
                 print_json(&Reply::FanoutPicked {
                     fanout: Box::new(info),

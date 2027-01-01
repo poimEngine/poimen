@@ -1279,3 +1279,26 @@ fn cli_discard_requires_confirm_outside_a_terminal() {
     assert!(removed.status.success(), "{removed:?}");
     assert!(!worktree(&done, 1).exists() && worktree(&done, 0).is_dir());
 }
+
+#[test]
+fn cli_pick_waits_for_a_push_longer_than_one_request() {
+    let (d, done) = picking("cliwait");
+    let (_, token) = preview(&d, done.fanout);
+    let id = done.fanout.to_string();
+    // One request lasts at most 60 s.
+    fs::write(d.root.join("push-delay"), "65").unwrap();
+    let picked = thread::scope(|s| {
+        let pick = s.spawn(|| cli(&d, &["fanout", "pick", &id, "1", "--confirm", &token]));
+        // Only the push under way is slow: a later one has nothing to send.
+        thread::sleep(Duration::from_secs(20));
+        fs::write(d.root.join("push-delay"), "0").unwrap();
+        pick.join().unwrap()
+    });
+    assert!(picked.status.success(), "{picked:?}");
+    let url = String::from_utf8(picked.stdout).unwrap();
+    assert_eq!(url.trim(), "https://github.com/acme/tool/pull/9");
+    let said = String::from_utf8(picked.stderr).unwrap();
+    assert_eq!(said.matches("Still publishing").count(), 1, "{said}");
+    assert_eq!(posts(&d), 1);
+    assert_eq!(d.get(done.fanout).state, FanoutState::Picked);
+}
