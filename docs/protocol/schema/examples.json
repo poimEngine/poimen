@@ -1100,6 +1100,7 @@
           "cargo",
           "test"
         ],
+        "cwd": "L3dvcmsvcmVwbw==",
         "method": "fanout_start",
         "principal": "untrusted",
         "request_id": "01990402-0000-7000-8000-000000000028",
@@ -1131,6 +1132,7 @@
           "cargo",
           "test"
         ],
+        "cwd": "L3dvcmsvcmVwbw==",
         "method": "fanout_start",
         "request_id": "01990402-0000-7000-8000-000000000028",
         "task": "add retry to fetch",

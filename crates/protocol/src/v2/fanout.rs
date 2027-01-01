@@ -135,6 +135,7 @@ mod tests {
             Operation::FanoutStart {
                 workspace: "w1".into(),
                 request_id: id,
+                cwd: crate::v2::git::GitPath::new(b"/repo"),
                 task: "add retry".into(),
                 attempts: vec![spec.clone()],
                 checks: vec!["cargo".into(), "test".into()],
@@ -163,7 +164,7 @@ mod tests {
 
         // What a client may leave out.
         let bare: Operation = serde_json::from_value(json!({
-            "method": "fanout_start", "workspace": "w1", "request_id": id,
+            "method": "fanout_start", "workspace": "w1", "request_id": id, "cwd": "L3JlcG8=",
             "task": "t", "attempts": [{"vendor": "claude"}],
         }))
         .unwrap();

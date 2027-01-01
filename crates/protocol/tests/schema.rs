@@ -1218,6 +1218,7 @@ fn examples() -> Vec<(Operation, Reply)> {
             Operation::FanoutStart {
                 workspace: "w1".into(),
                 request_id: uid(40),
+                cwd: git::GitPath::new(b"/work/repo"),
                 task: "add retry to fetch".into(),
                 attempts: vec![spec("claude"), spec("codex")],
                 checks: vec!["cargo".into(), "test".into()],

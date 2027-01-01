@@ -422,6 +422,8 @@ pub enum Operation {
     FanoutStart {
         workspace: String,
         request_id: Uuid,
+        /// A folder of the repository to fan out from, as in `ThreadCreate`.
+        cwd: GitPath,
         task: String,
         #[serde(default)]
         attempts: Vec<AttemptSpec>,
