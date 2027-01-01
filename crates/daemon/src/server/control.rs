@@ -1223,8 +1223,26 @@ impl Session<'_> {
             } => self.files_save(&workspace, root, &path, version, (data, last), page),
             Operation::ArtifactManifest { .. }
             | Operation::ArtifactChunk { .. }
-            | Operation::FanoutPick { .. }
             | Operation::FanoutDiscard { .. } => Err("unsupported_capability"),
+            Operation::FanoutPick {
+                fanout,
+                attempt,
+                confirm,
+                title,
+                description,
+                draft,
+                env,
+            } => self.fanout_pick(
+                conn,
+                deadline,
+                fanout,
+                attempt,
+                confirm.as_deref(),
+                title,
+                description,
+                draft,
+                env,
+            ),
             Operation::FanoutStart {
                 workspace,
                 request_id,
@@ -1256,6 +1274,7 @@ impl Session<'_> {
                     title,
                     description,
                     env,
+                    pending: false,
                 },
             ),
             Operation::PullPublish {
@@ -1280,6 +1299,7 @@ impl Session<'_> {
                     title: Some(title),
                     description: Some(description),
                     env,
+                    pending: false,
                 },
             ),
             Operation::PullPublishStatus {

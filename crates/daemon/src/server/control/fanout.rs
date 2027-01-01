@@ -5,9 +5,14 @@ use super::threads::{level, limits, resolve_account};
 use super::*;
 use crate::store::fanouts::{FanoutRow, NewFanout};
 use poimen_protocol::v2::fanout::{
-    AttemptInfo, AttemptSpec, AttemptState, FanoutInfo, FanoutState,
+    AttemptInfo, AttemptSpec, AttemptState, ChecksState, FanoutInfo, FanoutState,
 };
+use poimen_protocol::v2::git::{COMMIT_ENV, GitCommitPhase};
+use poimen_protocol::v2::pulls::PullPublicationPhase as Phase;
+use poimen_protocol::v2::pulls::{MAX_PULL_DESCRIPTION, MAX_PULL_TITLE, PULL_ENV};
 use poimen_protocol::v2::threads::{ThreadInfo, UsageTotal};
+use sha2::Digest;
+use std::collections::BTreeMap;
 use std::ffi::OsStr;
 use std::fs::File;
 use std::io::{BufRead, BufReader};
@@ -186,6 +191,127 @@ fn base(cwd: &git::GitPath) -> Outcome<(String, String, String)> {
     Ok((top, rev, branch))
 }
 
+/// `VENDOR[:ACCOUNT][@ROLE]`, as the attempt was asked for.
+fn provider(spec: &AttemptSpec) -> String {
+    let mut out = spec.vendor.clone();
+    if let Some(account) = &spec.account {
+        out = format!("{out}:{account}");
+    }
+    if let Some(role) = &spec.role {
+        out = format!("{out}@{role}");
+    }
+    out
+}
+
+/// One row of the comparison. Nothing here moves once the attempt ended.
+fn compared_line(a: &AttemptInfo) -> String {
+    let or_dash = |v: Option<String>| v.unwrap_or_else(|| "-".into());
+    let state = serde_json::to_value(a.state)
+        .ok()
+        .and_then(|v| v.as_str().map(str::to_owned));
+    let changes = a.added.zip(a.removed).map(|(p, m)| format!("+{p}/-{m}"));
+    let checks = match a.checks {
+        ChecksState::Passed => "pass",
+        ChecksState::Failed => "fail",
+        ChecksState::Error => "error",
+        ChecksState::None | ChecksState::Running => "-",
+    };
+    let ended = !matches!(a.state, AttemptState::Starting | AttemptState::Running);
+    let time = a
+        .started_ms
+        .zip(a.finished_ms)
+        .filter(|_| ended)
+        .map(|(from, to)| {
+            let secs = (to - from).max(0) / 1000;
+            format!("{}m{:02}s", secs / 60, secs % 60)
+        });
+    let cost = a.cost_micros.map(|c| format!("${:.2}", c as f64 / 1e6));
+    format!(
+        "| {} | {} | {} | {} | {} | {checks} | {} | {} |",
+        a.index,
+        provider(&a.spec),
+        or_dash(state),
+        or_dash(a.files.map(|f| f.to_string())),
+        or_dash(changes),
+        or_dash(time),
+        or_dash(cost),
+    )
+}
+
+/// The suggested title and description: the task's first line, then the task
+/// and every attempt side by side.
+fn suggested(info: &FanoutInfo, winner: &AttemptInfo) -> (String, String) {
+    let first = info.task.lines().map(str::trim).find(|l| !l.is_empty());
+    let title: String = first
+        .unwrap_or("fan-out")
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .take(MAX_PULL_TITLE)
+        .collect();
+    let mut table = String::from(
+        "\n\n| # | provider | state | files | +/- | checks | time | cost |\n\
+         |---|---|---|---|---|---|---|---|\n",
+    );
+    for a in &info.attempts {
+        table += &compared_line(a);
+        table.push('\n');
+    }
+    table += &format!(
+        "\nPicked attempt {} ({}) of fan-out {}.",
+        winner.index,
+        provider(&winner.spec),
+        info.fanout
+    );
+    // The table always fits; a long task is cut to make room for it.
+    let room = MAX_PULL_DESCRIPTION.saturating_sub(table.len() + 4);
+    let mut task = info.task.trim().to_owned();
+    if task.len() > room {
+        let mut end = room;
+        while !task.is_char_boundary(end) {
+            end -= 1;
+        }
+        task.truncate(end);
+        task.push_str("...");
+    }
+    (title.trim().to_owned(), task + &table)
+}
+
+/// Only the variables `names` lists.
+fn only(env: &BTreeMap<String, String>, names: &[&str]) -> BTreeMap<String, String> {
+    env.iter()
+        .filter(|(name, _)| names.contains(&name.as_str()))
+        .map(|(n, v)| (n.clone(), v.clone()))
+        .collect()
+}
+
+/// The tree a commit of everything in `worktree` would record, untracked
+/// files included. Built in a copy of the index, so the real one is untouched.
+fn pending_tree(worktree: &Path) -> Outcome<String> {
+    let index = git(worktree, &["rev-parse", "--git-path", "index"]).ok_or("git_failed")?;
+    // Beside the real one: Git's own folder, not a shared temporary one.
+    let index = worktree.join(index);
+    let copy = index.with_file_name(format!("index.poimen-pick-{}", Uuid::now_v7()));
+    match std::fs::copy(&index, &copy) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err("internal"),
+        _ => {}
+    }
+    let run = |args: &[&str]| {
+        let out = crate::git::git(worktree)
+            // After the builder, which clears what the daemon inherited.
+            .env("GIT_INDEX_FILE", &copy)
+            .args(args)
+            .stdin(Stdio::null())
+            .stderr(Stdio::null())
+            .output()
+            .ok()
+            .filter(|o| o.status.success())?;
+        Some(String::from_utf8_lossy(&out.stdout).trim().to_owned())
+    };
+    let tree = run(&["add", "-A"]).and_then(|_| run(&["write-tree"]));
+    let _ = std::fs::remove_file(&copy);
+    tree.filter(|t| !t.is_empty()).ok_or("git_failed")
+}
+
 impl Session<'_> {
     /// The record, with what each attempt changed and spent. The changes need
     /// its worktree; the usage only its thread.
@@ -337,6 +463,210 @@ impl Session<'_> {
             .map_err(|_| "internal")?;
         self.shared.control.signal();
         self.fanout_get(fanout)
+    }
+
+    /// Without `confirm`, the pull request the winner would open and a token
+    /// bound to its tree and text. With it, commit exactly that tree and
+    /// publish it through the `poimen pr` flow.
+    // The controller is not held while Git and GitHub work, which can take
+    // minutes: the token and `read-tree` pin what is published, and the
+    // store never reopens a picked fan-out. Only the last write holds it, so
+    // a pass that read the fan-out as running cannot overwrite `picked`.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn fanout_pick(
+        &self,
+        conn: &UnixStream,
+        deadline: u64,
+        fanout: Uuid,
+        attempt: u8,
+        confirm: Option<&str>,
+        title: Option<String>,
+        description: Option<String>,
+        unfinished: bool,
+        env: BTreeMap<String, String>,
+    ) -> Outcome<Reply> {
+        self.thread_operator()?;
+        let row = lock(&self.shared.store).fanout(fanout);
+        let row = row.map_err(|_| "internal")?.ok_or("not_found")?;
+        self.operator(&row.workspace)?;
+        match row.state {
+            FanoutState::Cancelled | FanoutState::Discarded => return Err("conflict"),
+            FanoutState::Picked if row.winner != Some(attempt) => return Err("conflict"),
+            FanoutState::Picked if confirm.is_some() => {
+                let url = row.pull_request.clone().ok_or("internal")?;
+                let fanout = Box::new(self.compared(row));
+                return Ok(Reply::FanoutPicked { fanout, url });
+            }
+            _ => {}
+        }
+        let info = self.compared(row);
+        let winner = info.attempts.iter().find(|a| a.index == attempt);
+        let winner = winner.ok_or("not_found")?;
+        if matches!(
+            winner.state,
+            AttemptState::Starting | AttemptState::Running | AttemptState::Discarded
+        ) {
+            return Err("conflict");
+        }
+        let root = winner.worktree.as_deref();
+        let root = root.filter(|_| winner.reason != "worktree_missing");
+        let root = Path::new(root.ok_or("not_found")?);
+        let workspace = info.workspace.clone();
+        let opened =
+            self.git_call(conn, deadline)?
+                .open(&self.principal, &workspace, root, true)?;
+        let worktree = opened.first().ok_or("not_found")?.worktree;
+        let (title_suggested, description_suggested) = suggested(&info, winner);
+        let mut asked = Asked {
+            remote: None,
+            base: Some(info.base_branch.clone()),
+            title: Some(title.unwrap_or(title_suggested)),
+            description: Some(description.unwrap_or(description_suggested)),
+            env: only(&env, &PULL_ENV),
+            pending: true,
+        };
+        let (shown, ..) = self.draft((conn, deadline), &workspace, worktree, &asked)?;
+        let tree = pending_tree(root)?;
+        let d = &shown;
+        let seen = (&tree, &d.title, &d.description, &d.base, &d.remote, fanout);
+        let bytes = serde_json::to_vec(&seen).map_err(|_| "internal")?;
+        let token = format!("{:x}", sha2::Sha256::digest(bytes));
+        let Some(confirm) = confirm else {
+            return Ok(Reply::FanoutPickPreview {
+                draft: Box::new(shown),
+                confirm: token,
+            });
+        };
+        if confirm != token {
+            return Err("conflict");
+        }
+        let message = format!(
+            "fanout {}: attempt {attempt} ({})",
+            &fanout.simple().to_string()[..8],
+            winner.spec.vendor
+        );
+        let commit = crate::git::Commit {
+            request: Uuid::now_v7(),
+            message,
+            env: only(&env, &COMMIT_ENV),
+        };
+        let wait = (conn, deadline);
+        if let Some(refused) =
+            self.commit_tree(wait, &workspace, (worktree, root), &tree, commit)?
+        {
+            return Ok(refused);
+        }
+        asked.remote = Some(shown.remote);
+        asked.pending = false;
+        let (ready, ..) = self.draft(wait, &workspace, worktree, &asked)?;
+        let request = Uuid::now_v7();
+        let publishing = (request, ready.version, unfinished);
+        let mut reply = self.pull_publish(wait, workspace.clone(), worktree, publishing, asked)?;
+        let until = Instant::now() + Duration::from_millis(deadline.saturating_sub(now()?));
+        while let Reply::PullPublication { publication } = &reply
+            && publication.phase == Phase::Running
+        {
+            check(deadline)?;
+            if poimen_local::disconnected(conn).unwrap_or(true) {
+                return Err("cancelled");
+            }
+            let known = self.publication_known(&workspace, request, None, (until, conn))?;
+            reply = known.ok_or("internal")?;
+        }
+        let Reply::PullPublication { publication } = reply else {
+            return Ok(reply);
+        };
+        let failed = |message: String| Reply::Error {
+            code: "publish_failed".into(),
+            message,
+            decision: None,
+        };
+        let url = match (publication.phase, publication.link) {
+            (Phase::Published, Some(link)) => link.url,
+            (Phase::Cancelled, _) => return Err("cancelled"),
+            (Phase::Unknown, _) => {
+                return Ok(failed(
+                    "it is not known whether the pull request was created: \
+                     pick again, it finds it if it exists"
+                        .into(),
+                ));
+            }
+            _ => return Ok(failed(publication.output.unwrap_or_default())),
+        };
+        let drive = lock(&crate::server::fanout::DRIVE);
+        let store = lock(&self.shared.store);
+        store
+            .set_fanout(fanout, FanoutState::Picked, Some(attempt), Some(&url))
+            .map_err(|_| "internal")?;
+        // So `poimen pr watch` brings CI feedback back to the winner's thread.
+        if let Some(thread) = winner.thread {
+            let every = crate::store::pr_feedback::DEFAULT_POLL_INTERVAL_SECS;
+            store
+                .watch_pr_feedback(thread, &url, every)
+                .map_err(|_| "internal")?;
+        }
+        let row = store.fanout(fanout).map_err(|_| "internal")?;
+        drop((store, drive));
+        self.shared.control.signal();
+        let fanout = Box::new(self.compared(row.ok_or("internal")?));
+        Ok(Reply::FanoutPicked { fanout, url })
+    }
+
+    /// Commit exactly `tree` with `GitCommit`, unless `HEAD` already has it.
+    /// `Some` is Git's refusal, for the operator to read.
+    fn commit_tree(
+        &self,
+        (conn, deadline): (&UnixStream, u64),
+        workspace: &str,
+        (worktree, root): (Uuid, &Path),
+        tree: &str,
+        commit: crate::git::Commit,
+    ) -> Outcome<Option<Reply>> {
+        if git(root, &["rev-parse", "HEAD^{tree}"]).as_deref() == Some(tree) {
+            return Ok(None);
+        }
+        let call = self.git_call(conn, deadline)?;
+        let seen = call.status(root)?.version;
+        {
+            let _writing = call.write(&self.shared.git, root, &seen)?;
+            // What was staged does not matter: the index becomes what was shown.
+            let read = crate::git::git(root)
+                .args(["read-tree", tree])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status();
+            if !read.is_ok_and(|s| s.success()) {
+                return Err("git_failed");
+            }
+        }
+        let version = call.status(root)?.version;
+        let request = commit.request;
+        let mut reply =
+            self.git_commit(conn, deadline, workspace.into(), worktree, version, commit)?;
+        let until = Instant::now() + Duration::from_millis(deadline.saturating_sub(now()?));
+        while let Reply::GitCommit { commit } = &reply
+            && commit.phase == GitCommitPhase::Running
+        {
+            check(deadline)?;
+            if poimen_local::disconnected(conn).unwrap_or(true) {
+                return Err("cancelled");
+            }
+            let known = self.git_commit_known(workspace, request, None, (until, conn))?;
+            reply = known.ok_or("internal")?;
+        }
+        let Reply::GitCommit { commit } = reply else {
+            return Ok(Some(reply));
+        };
+        match commit.phase {
+            GitCommitPhase::Committed => Ok(None),
+            GitCommitPhase::Cancelled => Err("cancelled"),
+            _ => Ok(Some(Reply::Error {
+                code: "git_failed".into(),
+                message: commit.output.unwrap_or_default(),
+                decision: None,
+            })),
+        }
     }
 
     /// Interrupt the turn the thread is in, if any.

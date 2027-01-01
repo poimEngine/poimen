@@ -592,3 +592,212 @@ fn comparison_counts_changes_and_usage() {
     assert_eq!(gone.attempts[0].cost_micros, None);
     assert_eq!(gone.attempts[1], info.attempts[1]);
 }
+
+/// A pretend `gh` that knows one repository and remembers what it opened.
+const GH: &str = r#"#!/bin/sh
+printf '%s\n' "$*" >> "$HOME/gh.log"
+say() { printf 'HTTP/2.0 %s\r\nServer: x\r\n\r\n%s' "$1" "$2"; }
+case "$*" in
+  *POST*)
+    cat > "$HOME/gh.body"
+    head=$(sed -n 's/.*"head":"\([^"]*\)".*/\1/p' "$HOME/gh.body")
+    printf '[{"number":9,"head":{"ref":"%s"}}]' "$head" > "$HOME/gh.pulls"
+    say '201 Created' '{"number":9}' ;;
+  *pulls*) say '200 OK' "$(cat "$HOME/gh.pulls" 2>/dev/null || echo '[]')" ;;
+  *repos/old/name*) say '200 OK' '{"full_name":"acme/tool","default_branch":"main"}' ;;
+  *) say '422 Unexpected' '{}'; exit 1 ;;
+esac
+"#;
+
+/// The repository pushes to `remote.git` through a pretend SSH, and `gh` is
+/// in `bin`, which only the caller's `PATH` names.
+fn github(d: &Daemon) {
+    let bin = d.root.join("bin");
+    fs::create_dir_all(&bin).unwrap();
+    fs::write(bin.join("gh"), GH).unwrap();
+    let remote = d.root.join("remote.git");
+    git(&d.root, &["init", "-q", "--bare", remote.to_str().unwrap()]);
+    let ssh = bin.join("pretend-ssh");
+    let body = format!(
+        "#!/bin/sh\nfor last; do :; done\nexec \"${{last%% *}}\" '{}'\n",
+        remote.display()
+    );
+    fs::write(&ssh, body).unwrap();
+    for file in [bin.join("gh"), ssh.clone()] {
+        fs::set_permissions(file, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let repo = &d.repo;
+    git(
+        repo,
+        &["remote", "add", "origin", "git@github.com:old/name.git"],
+    );
+    git(repo, &["config", "core.sshCommand", ssh.to_str().unwrap()]);
+    git(repo, &["config", "ssh.variant", "simple"]);
+    git(repo, &["update-ref", "refs/remotes/origin/main", "HEAD"]);
+}
+
+fn pick_op(d: &Daemon, fanout: Uuid, attempt: u8, confirm: Option<&str>, gh: bool) -> Operation {
+    let bin = d.root.join("bin");
+    // Git runs with the daemon's own `PATH`, `gh` with the caller's.
+    let path = if gh {
+        format!("{}:{TOOL_PATH}", bin.display())
+    } else {
+        d.root.join("empty").display().to_string()
+    };
+    let mut env: std::collections::BTreeMap<String, String> = [
+        ("GIT_AUTHOR_NAME", "t"),
+        ("GIT_AUTHOR_EMAIL", "t@t"),
+        ("GIT_COMMITTER_NAME", "t"),
+        ("GIT_COMMITTER_EMAIL", "t@t"),
+    ]
+    .map(|(k, v)| (k.to_owned(), v.to_owned()))
+    .into();
+    env.insert("PATH".into(), path);
+    Operation::FanoutPick {
+        fanout,
+        attempt,
+        confirm: confirm.map(Into::into),
+        title: None,
+        description: None,
+        draft: false,
+        env,
+    }
+}
+
+fn preview(d: &Daemon, fanout: Uuid) -> (v2::pulls::PullDraft, String) {
+    match d.call(pick_op(d, fanout, 1, None, true)) {
+        Reply::FanoutPickPreview { draft, confirm } => (*draft, confirm),
+        other => panic!("{other:?}"),
+    }
+}
+
+fn pushed(d: &Daemon) -> String {
+    let remote = d.root.join("remote.git");
+    git(&remote, &["for-each-ref", "--format=%(refname)"])
+}
+
+fn posts(d: &Daemon) -> usize {
+    let log = fs::read_to_string(d.root.join("gh.log")).unwrap_or_default();
+    log.lines().filter(|l| l.contains("POST")).count()
+}
+
+/// A done fan-out whose first attempt wrote a new file and changed another.
+fn picking(name: &str) -> (Daemon, FanoutInfo) {
+    let d = Daemon::start(name);
+    github(&d);
+    let started = d.fanout_start(&["writes", "complete"]);
+    let done = d.wait(started.fanout, "not done", |i| i.state == FanoutState::Done);
+    let winner = Path::new(done.attempts[0].worktree.as_deref().unwrap());
+    fs::write(winner.join("README"), "hello\nagain\n").unwrap();
+    (d, done)
+}
+
+#[test]
+fn pick_publishes_exactly_the_preview() {
+    let (d, done) = picking("pick");
+    let (draft, token) = preview(&d, done.fanout);
+    let branch = done.attempts[0].branch.clone().unwrap();
+    assert_eq!((&*draft.branch, &*draft.base), (&*branch, "main"));
+    assert_eq!(draft.title, "do the task");
+    assert!(draft.uncommitted, "{draft:?}");
+    for part in [
+        "do the task",
+        "| 1 | writes | finished | 2 | +2/-0 |",
+        "| 2 | complete |",
+    ] {
+        assert!(
+            draft.description.contains(part),
+            "{part}: {}",
+            draft.description
+        );
+    }
+    // A preview commits and publishes nothing.
+    let winner = Path::new(done.attempts[0].worktree.as_deref().unwrap());
+    assert_eq!(git(winner, &["rev-parse", "HEAD"]), done.base_rev);
+    assert_eq!((pushed(&d), posts(&d)), (String::new(), 0));
+
+    let Reply::FanoutPicked { fanout, url } =
+        d.call(pick_op(&d, done.fanout, 1, Some(&token), true))
+    else {
+        panic!()
+    };
+    assert_eq!(url, "https://github.com/acme/tool/pull/9");
+    assert_eq!(fanout.state, FanoutState::Picked);
+    assert_eq!(
+        (fanout.winner, fanout.pull_request.as_deref()),
+        (Some(1), Some(&*url))
+    );
+    assert_eq!(d.get(done.fanout).state, FanoutState::Picked);
+
+    let remote = d.root.join("remote.git");
+    assert_eq!(pushed(&d), format!("refs/heads/{branch}"));
+    let at = |path: &str| git(&remote, &["show", &format!("{branch}:{path}")]);
+    assert_eq!(at("agent.txt"), "do the task");
+    assert_eq!(at("README"), "hello\nagain");
+    let message = git(&remote, &["log", "-1", "--format=%s", &branch]);
+    let short = &done.fanout.simple().to_string()[..8];
+    assert_eq!(message, format!("fanout {short}: attempt 1 (writes)"));
+    assert_eq!(git(winner, &["status", "--porcelain"]), "");
+    assert_eq!(posts(&d), 1);
+    let body = fs::read_to_string(d.root.join("gh.body")).unwrap();
+    assert!(body.contains(r#""title":"do the task""#), "{body}");
+}
+
+#[test]
+fn a_stale_token_is_refused() {
+    let (d, done) = picking("stale");
+    let (_, token) = preview(&d, done.fanout);
+    let winner = Path::new(done.attempts[0].worktree.as_deref().unwrap());
+    fs::write(winner.join("later"), "not seen\n").unwrap();
+    let stale = d.try_call(pick_op(&d, done.fanout, 1, Some(&token), true));
+    assert_eq!(stale.unwrap_err(), "conflict");
+    assert_eq!(git(winner, &["rev-parse", "HEAD"]), done.base_rev);
+    assert_eq!((pushed(&d), posts(&d)), (String::new(), 0));
+    assert_eq!(d.get(done.fanout).state, FanoutState::Done);
+}
+
+#[test]
+fn a_repeated_pick_reuses_the_pull_request() {
+    let (d, done) = picking("again");
+    let (_, token) = preview(&d, done.fanout);
+    let urls: Vec<String> = (0..2)
+        .map(
+            |_| match d.call(pick_op(&d, done.fanout, 1, Some(&token), true)) {
+                Reply::FanoutPicked { url, .. } => url,
+                other => panic!("{other:?}"),
+            },
+        )
+        .collect();
+    assert_eq!(urls[0], urls[1]);
+    assert_eq!(posts(&d), 1);
+    // Another attempt cannot be picked any more.
+    let other = d.try_call(pick_op(&d, done.fanout, 2, None, true));
+    assert_eq!(other.unwrap_err(), "conflict");
+}
+
+#[test]
+fn pick_without_github_explains() {
+    let (d, done) = picking("nogh");
+    let refused = d.try_call(pick_op(&d, done.fanout, 1, None, false));
+    assert_eq!(refused.unwrap_err(), "gh_missing");
+    let winner = Path::new(done.attempts[0].worktree.as_deref().unwrap());
+    assert_eq!(git(winner, &["rev-parse", "HEAD"]), done.base_rev);
+    assert_ne!(git(winner, &["status", "--porcelain"]), "");
+    assert_eq!(pushed(&d), "");
+}
+
+#[test]
+fn pick_needs_an_ended_attempt_of_a_live_fanout() {
+    let d = Daemon::start("pickstate");
+    let started = d.fanout_start(&["cancel", "complete"]);
+    d.wait(started.fanout, "attempts did not run", |i| {
+        working(&d, i, 0)
+    });
+    let pick = |attempt| d.try_call(pick_op(&d, started.fanout, attempt, None, true));
+    assert_eq!(pick(1).unwrap_err(), "conflict");
+    assert_eq!(pick(9).unwrap_err(), "not_found");
+    d.call(Operation::FanoutCancel {
+        fanout: started.fanout,
+    });
+    assert_eq!(pick(2).unwrap_err(), "conflict");
+}
