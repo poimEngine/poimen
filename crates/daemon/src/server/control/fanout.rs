@@ -188,18 +188,17 @@ fn base(cwd: &git::GitPath) -> Outcome<(String, String, String)> {
 }
 
 impl Session<'_> {
-    /// The record, with what each attempt changed and spent. An attempt whose
-    /// worktree is gone or unreadable keeps those fields empty.
+    /// The record, with what each attempt changed and spent. The changes need
+    /// its worktree; the usage only its thread.
     fn compared(&self, row: FanoutRow) -> FanoutInfo {
         let mut info = info(row);
         for a in &mut info.attempts {
             let worktree = a.worktree.as_deref();
-            let Some((files, added, removed)) =
+            if let Some((files, added, removed)) =
                 worktree.and_then(|w| compare(Path::new(w), &info.base_rev))
-            else {
-                continue;
-            };
-            (a.files, a.added, a.removed) = (Some(files), Some(added), Some(removed));
+            {
+                (a.files, a.added, a.removed) = (Some(files), Some(added), Some(removed));
+            }
             let usage = a
                 .thread
                 .and_then(|t| lock(&self.shared.store).thread_usage(t).ok());

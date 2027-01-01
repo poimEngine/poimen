@@ -570,10 +570,11 @@ fn comparison_counts_changes_and_usage() {
     let list = Operation::FanoutList { workspace: None };
     assert!(matches!(d.call(list), Reply::Fanouts { fanouts } if fanouts == [info.clone()]));
 
-    // A deleted worktree leaves only its own attempt without numbers.
+    // A deleted worktree takes only its own changes: usage is the thread's.
     fs::remove_dir_all(path(0)).unwrap();
     let gone = d.get(started.fanout);
     assert_eq!(changes(&gone, 0), (None, None, None));
-    assert_eq!(gone.attempts[0].tokens, None);
+    assert_eq!(gone.attempts[0].tokens, info.attempts[0].tokens);
+    assert_eq!(gone.attempts[0].cost_micros, None);
     assert_eq!(gone.attempts[1], info.attempts[1]);
 }
