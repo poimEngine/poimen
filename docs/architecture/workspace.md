@@ -23,6 +23,7 @@ The core is a Cargo workspace under `crates/`.
 ## Process ownership
 
 - The **holder** is the only process that owns a PTY and its children. The `local` crate also uses `libc` for peer credentials, Unix session IDs, private file opens and stopping the process group of a short-lived tool such as Git. The `config` crate uses `libc` for no-follow, nonblocking file flags and the effective UID. PTY access stays inside `holder`.
+- On Linux the TUI requests only the `fs` feature of `rustix` for inotify notifications about gallery files. Other platforms use full reconciliation. The dependency check rejects additional requested features, including process and PTY APIs.
 - The **daemon** starts a holder as a separate process through an executable path and never links the `holder` crate, so a daemon restart does not end sessions.
 - The **`poimen` binary** (`cli`) links both `daemon` and `holder` solely to dispatch its `poimen daemon` and `poimen holder` subcommands from one executable; client subcommands (`start`, `list`, `inspect`, `attach`, `stop`) talk to the daemon and holder using `local` and `protocol`.
 - A **plugin** runs in its own process, `poimen plugin-host`, over a private socket pair. The supervisor in `daemon::plugins` measures time from outside and kills it. The process ends when the channel closes. `Subscription` gives it the session exits read from List and Watch. `daemon::server::plugins` runs the ones the operator approved, publishes the `Session` resources they follow and keeps their notices.

@@ -35,6 +35,10 @@ for p in meta["packages"]:
         dep = d["name"].removeprefix("poimen-")
         if d["name"].startswith("poimen-") and dep not in ALLOWED[name] and not (d["kind"] == "dev" and (name, dep) in TEST_EDGES):
             errors.append(f"{p['name']} -> {d['name']}: edge not allowed")
+        # The gallery uses Linux inotify. Reject process, PTY or other extra features.
+        if (name == "tui" and d["name"] == "rustix" and d["target"] == 'cfg(target_os = "linux")'
+                and d["features"] == ["fs"] and d["kind"] is None):
+            continue
         if d["name"] in PTY_CRATES and name != PTY_OWNER and (name, d["name"]) not in {("local", "libc"), ("config", "libc")}:
             errors.append(f"{p['name']} -> {d['name']}: only poimen-{PTY_OWNER} may depend on PTY or OS process crates")
 print("\n".join(errors) or "dependency layout ok")
