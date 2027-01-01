@@ -131,13 +131,7 @@ fn needs(op: &Operation) -> Option<&'static [Right]> {
         | O::GitCommit { .. }
         | O::GitCommitStatus { .. }
         | O::GitCommitCancel { .. } => &[Git],
-        O::ThreadDelete { .. }
-        | O::FanoutStart { .. }
-        | O::FanoutGet { .. }
-        | O::FanoutList { .. }
-        | O::FanoutCancel { .. }
-        | O::FanoutPick { .. }
-        | O::FanoutDiscard { .. } => &[Admin],
+        O::ThreadDelete { .. } => &[Admin],
         _ => return None,
     })
 }
@@ -540,5 +534,13 @@ mod tests {
             )),
             None
         );
+        // Fan-out is local to the operator, even where it names a workspace.
+        let start = r#""request_id":"00000000-0000-0000-0000-000000000000","task":"t""#;
+        for fanout in [
+            format!(r#"{{"method":"fanout_start","workspace":"w1",{start}}}"#),
+            r#"{"method":"fanout_list","workspace":"w1"}"#.into(),
+        ] {
+            assert_eq!(needs(&op(&fanout)), None);
+        }
     }
 }
