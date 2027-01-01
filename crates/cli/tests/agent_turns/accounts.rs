@@ -338,12 +338,14 @@ fn native_chat_split_routes_input_and_transfers_only_reviewed_context() {
     );
     assert!(d.changes(other).is_empty());
 
+    // The daemon can finish before the chat has painted the response.
+    tui.see("profile-a");
     tui.press(ACCOUNTS);
     tui.see("Cuentas y uso");
     tui.press("jx");
     tui.see("Transfer to id-b");
     tui.press("discarded text");
-    tui.escape("claude-api-acp@a");
+    tui.escape("chat-only-sent");
     assert_eq!(
         d.one(&["list", "w1"])["page"]["threads"]
             .as_array()
