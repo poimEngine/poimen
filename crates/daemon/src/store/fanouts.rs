@@ -381,6 +381,30 @@ impl Store {
         Ok(changed == 1)
     }
 
+    /// Record the winner and its pull request, only from done or cancelled.
+    /// `true` also when it is already picked with the same ones, so a repeat
+    /// is harmless; `false` in any other state.
+    pub(crate) fn pick_fanout(&self, uid: Uuid, winner: u8, url: &str) -> io::Result<bool> {
+        let changed = self
+            .conn
+            .execute(
+                "UPDATE fanouts SET state=?2, winner=?3, pull_request=?4, updated_ms=?7
+                 WHERE uid=?1 AND (state IN (?5,?6)
+                   OR (state=?2 AND winner=?3 AND pull_request=?4))",
+                params![
+                    uid.to_string(),
+                    word(FanoutState::Picked)?,
+                    winner,
+                    url,
+                    word(FanoutState::Done)?,
+                    word(FanoutState::Cancelled)?,
+                    now_ms() as i64
+                ],
+            )
+            .map_err(db_err)?;
+        Ok(changed == 1)
+    }
+
     /// A `None` winner or pull request keeps what is recorded.
     pub(crate) fn set_fanout(
         &self,
@@ -488,6 +512,38 @@ mod tests {
             (ChecksState::None, None, None)
         );
         assert_eq!((a.finished_ms, a.last_turn), (None, turn));
+    }
+
+    #[test]
+    fn fanouts_are_picked_once_and_only_when_ended() {
+        let db = store();
+        let uid = Uuid::from_u128(11);
+        db.create_fanout(&new(11, "w1")).unwrap();
+        let url = "https://github.com/o/r/pull/1";
+        assert!(!db.pick_fanout(uid, 1, url).unwrap(), "running");
+        db.set_fanout(uid, FanoutState::Done, None, None).unwrap();
+        assert!(db.pick_fanout(uid, 1, url).unwrap());
+        // The same pick again is fine, another winner or pull request is not.
+        assert!(db.pick_fanout(uid, 1, url).unwrap());
+        assert!(!db.pick_fanout(uid, 2, url).unwrap());
+        assert!(
+            !db.pick_fanout(uid, 1, "https://github.com/o/r/pull/2")
+                .unwrap()
+        );
+        let row = db.fanout(uid).unwrap().unwrap();
+        assert_eq!(row.state, FanoutState::Picked);
+        assert_eq!(
+            (row.winner, row.pull_request.as_deref()),
+            (Some(1), Some(url))
+        );
+        let other = Uuid::from_u128(12);
+        db.create_fanout(&new(12, "w1")).unwrap();
+        db.set_fanout(other, FanoutState::Cancelled, None, None)
+            .unwrap();
+        assert!(db.pick_fanout(other, 2, url).unwrap());
+        db.set_fanout(other, FanoutState::Discarded, None, None)
+            .unwrap();
+        assert!(!db.pick_fanout(other, 2, url).unwrap());
     }
 
     #[test]

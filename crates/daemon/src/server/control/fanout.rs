@@ -3,6 +3,7 @@
 //! See `docs/architecture/fanout.md`.
 use super::threads::{level, limits, resolve_account};
 use super::*;
+use crate::server::fanout::Picking;
 use crate::store::fanouts::{FanoutRow, NewFanout};
 use poimen_protocol::v2::fanout::{
     AttemptInfo, AttemptSpec, AttemptState, ChecksState, FanoutInfo, FanoutState,
@@ -482,8 +483,10 @@ impl Session<'_> {
     /// publish it through the `poimen pr` flow.
     // The controller is not held while Git and GitHub work, which can take
     // minutes: the token and `read-tree` pin what is published, and the
-    // store never reopens a picked fan-out. Only the last write holds it, so
-    // a pass that read the fan-out as running cannot overwrite `picked`.
+    // store never reopens a picked fan-out. A confirm claims the fan-out
+    // (`Picking`), so a second pick is refused before it commits and the
+    // controller does not reopen it meanwhile. The last write holds `DRIVE`
+    // and moves only a done or cancelled fan-out.
     #[allow(clippy::too_many_arguments)]
     pub(super) fn fanout_pick(
         &self,
@@ -498,6 +501,11 @@ impl Session<'_> {
         env: BTreeMap<String, String>,
     ) -> Outcome<Reply> {
         self.thread_operator()?;
+        // Before reading the state: the controller does not reopen it now.
+        let _picking = match confirm {
+            Some(_) => Some(Picking::claim(fanout).ok_or("conflict")?),
+            None => None,
+        };
         let row = lock(&self.shared.store).fanout(fanout);
         let row = row.map_err(|_| "internal")?.ok_or("not_found")?;
         self.operator(&row.workspace)?;
@@ -611,9 +619,10 @@ impl Session<'_> {
         };
         let drive = lock(&crate::server::fanout::DRIVE);
         let store = lock(&self.shared.store);
-        store
-            .set_fanout(fanout, FanoutState::Picked, Some(attempt), Some(&url))
-            .map_err(|_| "internal")?;
+        let picked = store.pick_fanout(fanout, attempt, &url);
+        if !picked.map_err(|_| "internal")? {
+            return Err("conflict");
+        }
         // So `poimen pr watch` brings CI feedback back to the winner's thread.
         if let Some(thread) = winner.thread {
             let every = crate::store::pr_feedback::DEFAULT_POLL_INTERVAL_SECS;
@@ -675,7 +684,18 @@ impl Session<'_> {
             return Ok(Some(reply));
         };
         match commit.phase {
-            GitCommitPhase::Committed => Ok(None),
+            GitCommitPhase::Committed
+                if git(root, &["rev-parse", "HEAD^{tree}"]).as_deref() == Some(tree) =>
+            {
+                Ok(None)
+            }
+            GitCommitPhase::Committed => Ok(Some(Reply::Error {
+                code: "conflict".into(),
+                message: "the commit differs from the preview, perhaps because a commit \
+                          hook changed files: nothing was published. Preview it again"
+                    .into(),
+                decision: None,
+            })),
             GitCommitPhase::Cancelled => Err("cancelled"),
             _ => Ok(Some(Reply::Error {
                 code: "git_failed".into(),

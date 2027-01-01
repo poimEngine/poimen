@@ -619,7 +619,9 @@ fn github(d: &Daemon) {
     git(&d.root, &["init", "-q", "--bare", remote.to_str().unwrap()]);
     let ssh = bin.join("pretend-ssh");
     let body = format!(
-        "#!/bin/sh\nfor last; do :; done\nexec \"${{last%% *}}\" '{}'\n",
+        "#!/bin/sh\nsleep \"$(cat '{}' 2>/dev/null || echo 0)\"\n\
+         for last; do :; done\nexec \"${{last%% *}}\" '{}'\n",
+        d.root.join("push-delay").display(),
         remote.display()
     );
     fs::write(&ssh, body).unwrap();
@@ -665,7 +667,11 @@ fn pick_op(d: &Daemon, fanout: Uuid, attempt: u8, confirm: Option<&str>, gh: boo
 }
 
 fn preview(d: &Daemon, fanout: Uuid) -> (v2::pulls::PullDraft, String) {
-    match d.call(pick_op(d, fanout, 1, None, true)) {
+    preview_of(d, fanout, 1)
+}
+
+fn preview_of(d: &Daemon, fanout: Uuid, attempt: u8) -> (v2::pulls::PullDraft, String) {
+    match d.call(pick_op(d, fanout, attempt, None, true)) {
         Reply::FanoutPickPreview { draft, confirm } => (*draft, confirm),
         other => panic!("{other:?}"),
     }
@@ -683,9 +689,13 @@ fn posts(d: &Daemon) -> usize {
 
 /// A done fan-out whose first attempt wrote a new file and changed another.
 fn picking(name: &str) -> (Daemon, FanoutInfo) {
+    picking_from(name, &["writes", "complete"])
+}
+
+fn picking_from(name: &str, vendors: &[&str]) -> (Daemon, FanoutInfo) {
     let d = Daemon::start(name);
     github(&d);
-    let started = d.fanout_start(&["writes", "complete"]);
+    let started = d.fanout_start(vendors);
     let done = d.wait(started.fanout, "not done", |i| i.state == FanoutState::Done);
     let winner = Path::new(done.attempts[0].worktree.as_deref().unwrap());
     fs::write(winner.join("README"), "hello\nagain\n").unwrap();
@@ -822,5 +832,84 @@ fn pick_waits_for_every_attempt_to_end() {
     );
     let branch = running.attempts[1].branch.clone().unwrap();
     assert_eq!(pushed(&d), format!("refs/heads/{branch}"));
+    assert_eq!(posts(&d), 1);
+}
+
+#[test]
+fn only_one_of_two_concurrent_picks_publishes() {
+    let (d, done) = picking_from("concurrent", &["writes", "writes"]);
+    let tokens = [1, 2].map(|n| preview_of(&d, done.fanout, n).1);
+    // The first push is slow, so the second pick arrives while it runs.
+    fs::write(d.root.join("push-delay"), "2").unwrap();
+    let results: Vec<_> = thread::scope(|s| {
+        let calls: Vec<_> = [1u8, 2]
+            .into_iter()
+            .zip(&tokens)
+            .map(|(n, token)| {
+                let d = &d;
+                let call = move || d.try_call(pick_op(d, done.fanout, n, Some(token), true));
+                let started = s.spawn(call);
+                thread::sleep(Duration::from_millis(500));
+                started
+            })
+            .collect();
+        calls.into_iter().map(|c| c.join().unwrap()).collect()
+    });
+    assert!(
+        matches!(results[0], Ok(Reply::FanoutPicked { .. })),
+        "{results:?}"
+    );
+    assert_eq!(results[1].as_ref().unwrap_err(), "conflict");
+    assert_eq!(posts(&d), 1);
+    let branch = done.attempts[0].branch.clone().unwrap();
+    assert_eq!(pushed(&d), format!("refs/heads/{branch}"));
+    let info = d.get(done.fanout);
+    assert_eq!((info.state, info.winner), (FanoutState::Picked, Some(1)));
+    // The loser committed nothing either.
+    let other = Path::new(done.attempts[1].worktree.as_deref().unwrap());
+    assert_eq!(git(other, &["rev-parse", "HEAD"]), done.base_rev);
+}
+
+#[test]
+fn a_commit_hook_that_changes_the_tree_stops_the_pick() {
+    let (d, done) = picking("hook");
+    let hook = d.repo.join(".git/hooks/pre-commit");
+    fs::write(
+        &hook,
+        "#!/bin/sh\necho reformatted > README\ngit add README\n",
+    )
+    .unwrap();
+    fs::set_permissions(&hook, fs::Permissions::from_mode(0o755)).unwrap();
+    let (_, token) = preview(&d, done.fanout);
+    let refused = d.try_call(pick_op(&d, done.fanout, 1, Some(&token), true));
+    assert_eq!(refused.unwrap_err(), "conflict");
+    assert_eq!((pushed(&d), posts(&d)), (String::new(), 0));
+    assert_eq!(d.get(done.fanout).state, FanoutState::Done);
+}
+
+#[test]
+fn a_pick_cut_by_its_deadline_is_finished_by_repeating_it() {
+    let (d, done) = picking("deadline");
+    let (_, token) = preview(&d, done.fanout);
+    fs::write(d.root.join("push-delay"), "6").unwrap();
+    let op = pick_op(&d, done.fanout, 1, Some(&token), true);
+    let end = Instant::now() + Duration::from_secs(3);
+    let cut = ControlClient::connect_until(&d.socket(), end)
+        .unwrap()
+        .call_until(op, end);
+    assert!(cut.is_err(), "{cut:?}");
+    assert_eq!(d.get(done.fanout).state, FanoutState::Done);
+    // The publication goes on without the client.
+    until("the pull request was not created", || posts(&d) == 1);
+    fs::write(d.root.join("push-delay"), "0").unwrap();
+    let again = pick_op(&d, done.fanout, 1, Some(&token), true);
+    let Reply::FanoutPicked { fanout, url } = d.call(again) else {
+        panic!()
+    };
+    assert_eq!(url, "https://github.com/acme/tool/pull/9");
+    assert_eq!(
+        (fanout.state, fanout.winner),
+        (FanoutState::Picked, Some(1))
+    );
     assert_eq!(posts(&d), 1);
 }

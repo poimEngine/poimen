@@ -8,6 +8,7 @@ use super::{Shared, checks, lock};
 use crate::store::fanouts::{AttemptChange, AttemptRow, FanoutRow};
 use poimen_protocol::v2::fanout::{AttemptState, ChecksState, FanoutState};
 use sha2::{Digest, Sha256};
+use std::collections::BTreeSet;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, Weak};
@@ -19,6 +20,28 @@ use uuid::Uuid;
 /// attempt after its fan-out was cancelled.
 // ponytail: one lock for every fan-out; per fan-out if passes ever get slow.
 pub(super) static DRIVE: Mutex<()> = Mutex::new(());
+
+/// Fan-outs a pick is committing and publishing. Lock order: `DRIVE`, then
+/// this, then the store; a pick never holds this while it waits for `DRIVE`.
+static PICKING: Mutex<BTreeSet<Uuid>> = Mutex::new(BTreeSet::new());
+
+/// One pick of the fan-out at a time, for as long as this value lives.
+pub(in crate::server) struct Picking(Uuid);
+
+impl Picking {
+    /// `None` when another pick of the same fan-out is under way.
+    pub(in crate::server) fn claim(fanout: Uuid) -> Option<Self> {
+        let claimed = lock(&PICKING).insert(fanout);
+        // Lazily: a guard built and dropped here would free another's claim.
+        claimed.then(|| Self(fanout))
+    }
+}
+
+impl Drop for Picking {
+    fn drop(&mut self) {
+        lock(&PICKING).remove(&self.0);
+    }
+}
 
 /// The ids of one attempt's thread and of its first message, the same after
 /// a restart. A message cannot reuse its thread's id, and both must be UUIDv7:
@@ -107,9 +130,15 @@ fn reopen(shared: &Shared, row: &FanoutRow) {
                 && a.thread.is_some_and(|t| continued(shared, a, t))
         })
         .collect();
-    if again.is_empty() || lock(&shared.store).reopen_fanout(row.fanout).ok() != Some(true) {
+    // A pick under way keeps it done: it is publishing what it compared.
+    let picking = lock(&PICKING);
+    if again.is_empty()
+        || picking.contains(&row.fanout)
+        || lock(&shared.store).reopen_fanout(row.fanout).ok() != Some(true)
+    {
         return;
     }
+    drop(picking);
     for a in again {
         let _ = lock(&shared.store).reopen_attempt(row.fanout, a.index);
     }
@@ -360,6 +389,17 @@ fn run_checks(shared: &Shared, fanout: Uuid, index: u8, cwd: &Path, command: Vec
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn fanouts_are_claimed_by_one_pick_at_a_time() {
+        let fanout = Uuid::now_v7();
+        let first = Picking::claim(fanout).unwrap();
+        // A refused claim must not free the one that holds it.
+        assert!(Picking::claim(fanout).is_none());
+        assert!(Picking::claim(fanout).is_none());
+        drop(first);
+        assert!(Picking::claim(fanout).is_some());
+    }
 
     #[test]
     fn each_attempt_has_its_own_stable_request_id() {
