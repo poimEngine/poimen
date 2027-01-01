@@ -146,6 +146,7 @@ mod tests {
                 title: None,
                 description: None,
                 draft: true,
+                env: [("GH_TOKEN".into(), "x".into())].into(),
             },
             Operation::FanoutDiscard {
                 fanout: id,

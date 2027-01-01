@@ -2468,6 +2468,13 @@
               "description": "Open it as a draft.",
               "type": "boolean"
             },
+            "env": {
+              "additionalProperties": {
+                "type": "string"
+              },
+              "default": {},
+              "type": "object"
+            },
             "fanout": {
               "format": "uuid",
               "type": "string"

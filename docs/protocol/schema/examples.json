@@ -1034,6 +1034,7 @@
       "operation": {
         "attempt": 1,
         "draft": false,
+        "env": {},
         "fanout": "01990402-0000-7000-8000-000000000028",
         "method": "fanout_pick",
         "principal": "untrusted"
@@ -1053,6 +1054,7 @@
       "operation": {
         "attempt": 1,
         "draft": false,
+        "env": {},
         "fanout": "01990402-0000-7000-8000-000000000028",
         "method": "fanout_pick"
       }

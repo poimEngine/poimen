@@ -1241,6 +1241,7 @@ fn examples() -> Vec<(Operation, Reply)> {
                 title: None,
                 description: None,
                 draft: false,
+                env: Default::default(),
             },
             Reply::FanoutPickPreview {
                 draft: Box::new(pulls::PullDraft {

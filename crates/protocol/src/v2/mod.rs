@@ -455,6 +455,8 @@ pub enum Operation {
         /// Open it as a draft.
         #[serde(default)]
         draft: bool,
+        #[serde(default)]
+        env: std::collections::BTreeMap<String, String>,
     },
     /// Without `confirm`, list what would be removed. No `attempts` means every
     /// attempt that was not picked.
