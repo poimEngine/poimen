@@ -1933,8 +1933,8 @@ impl Store {
         active_turn(&self.conn, thread)
     }
 
-    /// The newest turn of the thread, ended or not. Turn ids are UUIDv7, so
-    /// they sort by when the turn began.
+    /// The newest turn of the thread, ended or not, in the order the daemon
+    /// recorded them: a turn's id comes from a client and its clock.
     pub fn last_turn(&self, thread: Uuid) -> Result<Option<Uuid>> {
         let uid: Option<String> = self
             .conn
@@ -1942,7 +1942,7 @@ impl Store {
                 "SELECT uid FROM resources
                  WHERE kind='Turn' AND target=?1
                  AND json_extract(spec,'$.poimen_thread')='v1'
-                 ORDER BY uid DESC LIMIT 1",
+                 ORDER BY rowid DESC LIMIT 1",
                 [thread.to_string()],
                 |r| r.get(0),
             )

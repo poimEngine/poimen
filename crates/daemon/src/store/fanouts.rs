@@ -22,7 +22,7 @@ pub(crate) const SCHEMA: &str = "
         thread TEXT, worktree TEXT, branch TEXT,
         state TEXT NOT NULL, reason TEXT NOT NULL,
         checks_state TEXT NOT NULL, checks_exit INTEGER, checks_ms INTEGER,
-        started_ms INTEGER, finished_ms INTEGER,
+        started_ms INTEGER, finished_ms INTEGER, last_turn TEXT,
         PRIMARY KEY (fanout_uid, idx)
     ) STRICT;
 ";
@@ -67,6 +67,8 @@ pub(crate) struct AttemptRow {
     pub checks_ms: Option<u64>,
     pub started_ms: Option<i64>,
     pub finished_ms: Option<i64>,
+    /// The newest turn of its thread when it was last seen ending.
+    pub last_turn: Option<Uuid>,
 }
 
 pub(crate) enum AttemptChange {
@@ -85,6 +87,8 @@ pub(crate) enum AttemptChange {
         exit: Option<i32>,
         duration_ms: Option<u64>,
     },
+    /// The newest turn of its thread, recorded as it ends.
+    LastTurn(Option<Uuid>),
 }
 
 /// The wire spelling of a unit enum, which is also how it is stored.
@@ -132,6 +136,10 @@ fn attempt(r: &Row) -> rusqlite::Result<AttemptRow> {
         checks_ms: r.get("checks_ms")?,
         started_ms: r.get("started_ms")?,
         finished_ms: r.get("finished_ms")?,
+        last_turn: r
+            .get::<_, Option<String>>("last_turn")?
+            .map(|s| uuid(0, s))
+            .transpose()?,
     })
 }
 
@@ -316,6 +324,10 @@ impl Store {
                  WHERE fanout_uid=?1 AND idx=?2",
                 params![uid, index, word(state)?, exit, duration_ms],
             ),
+            AttemptChange::LastTurn(turn) => tx.execute(
+                "UPDATE fanout_attempts SET last_turn=?3 WHERE fanout_uid=?1 AND idx=?2",
+                params![uid, index, turn.map(|t| t.to_string())],
+            ),
         }
         .map_err(db_err)?;
         found(changed)?;
@@ -325,6 +337,48 @@ impl Store {
         )
         .map_err(db_err)?;
         tx.commit().map_err(db_err)
+    }
+
+    /// A done fan-out goes back to running, and only a done one: `false`
+    /// when it is in another state by now.
+    pub(crate) fn reopen_fanout(&self, uid: Uuid) -> io::Result<bool> {
+        let changed = self
+            .conn
+            .execute(
+                "UPDATE fanouts SET state=?2, updated_ms=?4 WHERE uid=?1 AND state=?3",
+                params![
+                    uid.to_string(),
+                    word(FanoutState::Running)?,
+                    word(FanoutState::Done)?,
+                    now_ms() as i64
+                ],
+            )
+            .map_err(db_err)?;
+        Ok(changed == 1)
+    }
+
+    /// An ended attempt of a running fan-out goes back to running, with its
+    /// checks and its end cleared. `false` when either is elsewhere by now.
+    pub(crate) fn reopen_attempt(&self, uid: Uuid, index: u8) -> io::Result<bool> {
+        let changed = self
+            .conn
+            .execute(
+                "UPDATE fanout_attempts SET state=?3, reason='', checks_state=?7,
+                 checks_exit=NULL, checks_ms=NULL, finished_ms=NULL
+                 WHERE fanout_uid=?1 AND idx=?2 AND state IN (?4,?5,?6)
+                 AND EXISTS (SELECT 1 FROM fanouts WHERE uid=?1 AND state=?3)",
+                params![
+                    uid.to_string(),
+                    index,
+                    word(AttemptState::Running)?,
+                    word(AttemptState::Finished)?,
+                    word(AttemptState::Failed)?,
+                    word(AttemptState::Stopped)?,
+                    word(ChecksState::None)?
+                ],
+            )
+            .map_err(db_err)?;
+        Ok(changed == 1)
     }
 
     /// A `None` winner or pull request keeps what is recorded.
@@ -389,6 +443,51 @@ mod tests {
                 },
             ],
         }
+    }
+
+    #[test]
+    fn fanouts_reopen_only_from_done_and_ended() {
+        let db = store();
+        let uid = Uuid::from_u128(9);
+        db.create_fanout(&new(9, "w1")).unwrap();
+        // Running, starting: neither goes anywhere.
+        assert!(!db.reopen_fanout(uid).unwrap());
+        assert!(!db.reopen_attempt(uid, 1).unwrap());
+        let ended = AttemptChange::State {
+            state: AttemptState::Finished,
+            reason: "done".into(),
+            at_ms: 5,
+        };
+        db.update_attempt(uid, 1, ended).unwrap();
+        let turn = Some(Uuid::from_u128(3));
+        db.update_attempt(uid, 1, AttemptChange::LastTurn(turn))
+            .unwrap();
+        let passed = AttemptChange::Checks {
+            state: ChecksState::Passed,
+            exit: Some(0),
+            duration_ms: Some(1),
+        };
+        db.update_attempt(uid, 1, passed).unwrap();
+        for state in [
+            FanoutState::Picked,
+            FanoutState::Cancelled,
+            FanoutState::Discarded,
+        ] {
+            db.set_fanout(uid, state, None, None).unwrap();
+            assert!(!db.reopen_fanout(uid).unwrap());
+            assert!(!db.reopen_attempt(uid, 1).unwrap());
+        }
+        db.set_fanout(uid, FanoutState::Done, None, None).unwrap();
+        assert!(db.reopen_fanout(uid).unwrap());
+        assert!(!db.reopen_fanout(uid).unwrap());
+        assert!(db.reopen_attempt(uid, 1).unwrap());
+        let a = &db.fanout(uid).unwrap().unwrap().attempts[0];
+        assert_eq!((a.state, a.reason.as_str()), (AttemptState::Running, ""));
+        assert_eq!(
+            (a.checks, a.checks_exit, a.checks_ms),
+            (ChecksState::None, None, None)
+        );
+        assert_eq!((a.finished_ms, a.last_turn), (None, turn));
     }
 
     #[test]

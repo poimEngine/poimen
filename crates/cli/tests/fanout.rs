@@ -460,6 +460,35 @@ fn continued_attempt_is_followed_again() {
 }
 
 #[test]
+fn a_client_clock_ahead_does_not_keep_an_attempt_going() {
+    let d = Daemon::start("clock");
+    let started = d.fanout_start(&["complete", "complete"]);
+    let done = d.wait(started.fanout, "not done", |i| i.state == FanoutState::Done);
+    let first = &done.attempts[0];
+    // Its turn's id comes from a clock a day ahead of the daemon's.
+    let ahead = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as u64
+        + 86_400_000;
+    d.call(Operation::ThreadSend {
+        thread: first.thread.unwrap(),
+        request_id: uuid::Builder::from_unix_timestamp_millis(ahead, &[7; 10]).into_uuid(),
+        vendor: None,
+        text: "go on".into(),
+    });
+    let again = d.wait(started.fanout, "not done again", |i| {
+        i.state == FanoutState::Done && i.attempts[0].finished_ms > first.finished_ms
+    });
+    // A few passes later it has not moved.
+    thread::sleep(Duration::from_secs(3));
+    let later = d.get(started.fanout);
+    assert_eq!(later.state, FanoutState::Done);
+    assert_eq!(states(&later), [AttemptState::Finished; 2]);
+    assert_eq!(later.attempts[0].finished_ms, again.attempts[0].finished_ms);
+}
+
+#[test]
 fn agent_pane_cannot_start() {
     let name = "agent_pane_cannot_start";
     let Some(socket) = std::env::var_os("FANOUT_TEST_SOCKET") else {

@@ -91,31 +91,29 @@ pub(crate) fn start(shared: Weak<Shared>) -> io::Result<()> {
 
 /// A done fan-out goes back to running when one of its ended attempts works
 /// again, because someone continued it in `:chat`. It then ends normally.
-/// `true` when it changed.
-pub(super) fn reopen(shared: &Shared, row: &FanoutRow) -> bool {
-    if row.state != FanoutState::Done {
-        return false;
+/// The store moves only a fan-out that is still done, so one picked,
+/// cancelled or discarded meanwhile stays as it is.
+fn reopen(shared: &Shared, row: &FanoutRow) {
+    let again: Vec<_> = row
+        .attempts
+        .iter()
+        .filter(|a| {
+            let ended = matches!(
+                a.state,
+                AttemptState::Finished | AttemptState::Stopped | AttemptState::Failed
+            );
+            ended
+                && a.reason != "worktree_missing"
+                && a.thread.is_some_and(|t| continued(shared, a, t))
+        })
+        .collect();
+    if again.is_empty() || lock(&shared.store).reopen_fanout(row.fanout).ok() != Some(true) {
+        return;
     }
-    let mut reopened = false;
-    for a in &row.attempts {
-        let ended = matches!(
-            a.state,
-            AttemptState::Finished | AttemptState::Stopped | AttemptState::Failed
-        );
-        let Some(thread) = a.thread.filter(|_| ended && a.reason != "worktree_missing") else {
-            continue;
-        };
-        if continued(shared, a, thread) {
-            let _ = lock(&shared.store).update_attempt(row.fanout, a.index, no_checks());
-            set(shared, row.fanout, a.index, AttemptState::Running, "");
-            reopened = true;
-        }
+    for a in again {
+        let _ = lock(&shared.store).reopen_attempt(row.fanout, a.index);
     }
-    if reopened {
-        let _ = lock(&shared.store).set_fanout(row.fanout, FanoutState::Running, None, None);
-        shared.control.signal();
-    }
-    reopened
+    shared.control.signal();
 }
 
 fn no_checks() -> AttemptChange {
@@ -256,11 +254,13 @@ fn follow(shared: &Shared, operator: &Client, row: &FanoutRow, attempt: &Attempt
     }
     if attempt.state != AttemptState::Running {
         if continued(shared, attempt, thread) {
-            let _ = lock(&shared.store).update_attempt(fanout, index, no_checks());
-            set(shared, fanout, index, AttemptState::Running, "");
+            let _ = lock(&shared.store).reopen_attempt(fanout, index);
+            shared.control.signal();
         }
         return;
     }
+    // Read before the phase: a turn that begins in between shows as working.
+    let last_turn = lock(&shared.store).last_turn(thread).ok().flatten();
     let info = match operator.attempt_thread_info(thread) {
         Ok(info) => info,
         Err(code) => return set(shared, fanout, index, AttemptState::Failed, code),
@@ -272,11 +272,13 @@ fn follow(shared: &Shared, operator: &Client, row: &FanoutRow, attempt: &Attempt
         ("idle", "failed") => AttemptState::Failed,
         _ => return,
     };
+    let seen = AttemptChange::LastTurn(last_turn);
+    let _ = lock(&shared.store).update_attempt(fanout, index, seen);
     set(shared, fanout, index, next, &info.reason);
 }
 
 /// Someone kept an ended attempt going in `:chat`: its thread works now, or
-/// began a turn after the attempt ended, however short that turn was.
+/// has another newest turn than when it ended, however short that turn was.
 fn continued(shared: &Shared, attempt: &AttemptRow, thread: Uuid) -> bool {
     let store = lock(&shared.store);
     let working = store.thread(thread).is_ok_and(|r| {
@@ -285,14 +287,10 @@ fn continued(shared: &Shared, attempt: &AttemptRow, thread: Uuid) -> bool {
             "working" | "cancel_pending"
         )
     });
-    let began_ms = store.last_turn(thread).ok().flatten().and_then(|t| {
-        let (secs, nanos) = t.get_timestamp()?.to_unix();
-        Some((secs * 1000 + u64::from(nanos) / 1_000_000) as i64)
-    });
     working
-        || began_ms
-            .zip(attempt.finished_ms)
-            .is_some_and(|(b, f)| b > f)
+        || store
+            .last_turn(thread)
+            .is_ok_and(|t| t != attempt.last_turn)
 }
 
 fn next_check(shared: &Shared) -> Option<(Uuid, u8, PathBuf, Vec<String>)> {
