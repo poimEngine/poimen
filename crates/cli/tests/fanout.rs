@@ -438,6 +438,28 @@ fn deleted_worktree_fails_only_that_attempt() {
 }
 
 #[test]
+fn continued_attempt_is_followed_again() {
+    let d = Daemon::start("continued");
+    let started = d.fanout_start(&["complete", "complete"]);
+    let done = d.wait(started.fanout, "not done", |i| i.state == FanoutState::Done);
+    let first = &done.attempts[0];
+    let thread = first.thread.unwrap();
+    d.call(Operation::ThreadSend {
+        thread,
+        request_id: Uuid::now_v7(),
+        vendor: None,
+        text: "go on".into(),
+    });
+    // The turn of `complete` is too short to see it running every time.
+    let again = d.wait(started.fanout, "not done again", |i| {
+        i.state == FanoutState::Done && i.attempts[0].finished_ms > first.finished_ms
+    });
+    assert_eq!(states(&again), [AttemptState::Finished; 2]);
+    assert_eq!(again.attempts[0].started_ms, first.started_ms);
+    assert_eq!(again.attempts[1].finished_ms, done.attempts[1].finished_ms);
+}
+
+#[test]
 fn agent_pane_cannot_start() {
     let name = "agent_pane_cannot_start";
     let Some(socket) = std::env::var_os("FANOUT_TEST_SOCKET") else {

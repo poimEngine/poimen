@@ -1933,6 +1933,24 @@ impl Store {
         active_turn(&self.conn, thread)
     }
 
+    /// The newest turn of the thread, ended or not. Turn ids are UUIDv7, so
+    /// they sort by when the turn began.
+    pub fn last_turn(&self, thread: Uuid) -> Result<Option<Uuid>> {
+        let uid: Option<String> = self
+            .conn
+            .query_row(
+                "SELECT uid FROM resources
+                 WHERE kind='Turn' AND target=?1
+                 AND json_extract(spec,'$.poimen_thread')='v1'
+                 ORDER BY uid DESC LIMIT 1",
+                [thread.to_string()],
+                |r| r.get(0),
+            )
+            .optional()?;
+        uid.map(|u| u.parse().map_err(|_| ThreadError::Invalid))
+            .transpose()
+    }
+
     /// The message of the turn in progress, unless it is being stopped.
     pub fn active_message(&self, thread: Uuid) -> Result<Option<String>> {
         let Some(turn) = active_turn(&self.conn, thread)? else {

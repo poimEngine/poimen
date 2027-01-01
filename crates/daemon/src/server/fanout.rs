@@ -61,6 +61,12 @@ pub(crate) fn start(shared: Weak<Shared>) -> io::Result<()> {
                 };
                 {
                     let _drive = lock(&DRIVE);
+                    // ponytail: reads every fan-out each second to see a done one
+                    // continued in `:chat`; a store query for done ones if many pile up.
+                    let all = lock(&shared.store).fanouts(None).unwrap_or_default();
+                    for row in all.iter().filter(|r| r.state == FanoutState::Done) {
+                        reopen(&shared, row);
+                    }
                     let active = lock(&shared.store).active_fanouts().unwrap_or_default();
                     for row in active.iter().filter(|r| r.state == FanoutState::Running) {
                         drive(&shared, row);
@@ -81,6 +87,35 @@ pub(crate) fn start(shared: Weak<Shared>) -> io::Result<()> {
             }
         })
         .map(|_| ())
+}
+
+/// A done fan-out goes back to running when one of its ended attempts works
+/// again, because someone continued it in `:chat`. It then ends normally.
+/// `true` when it changed.
+pub(super) fn reopen(shared: &Shared, row: &FanoutRow) -> bool {
+    if row.state != FanoutState::Done {
+        return false;
+    }
+    let mut reopened = false;
+    for a in &row.attempts {
+        let ended = matches!(
+            a.state,
+            AttemptState::Finished | AttemptState::Stopped | AttemptState::Failed
+        );
+        let Some(thread) = a.thread.filter(|_| ended && a.reason != "worktree_missing") else {
+            continue;
+        };
+        if continued(shared, a, thread) {
+            let _ = lock(&shared.store).update_attempt(row.fanout, a.index, no_checks());
+            set(shared, row.fanout, a.index, AttemptState::Running, "");
+            reopened = true;
+        }
+    }
+    if reopened {
+        let _ = lock(&shared.store).set_fanout(row.fanout, FanoutState::Running, None, None);
+        shared.control.signal();
+    }
+    reopened
 }
 
 fn no_checks() -> AttemptChange {
@@ -219,40 +254,45 @@ fn follow(shared: &Shared, operator: &Client, row: &FanoutRow, attempt: &Attempt
         }
         return;
     }
+    if attempt.state != AttemptState::Running {
+        if continued(shared, attempt, thread) {
+            let _ = lock(&shared.store).update_attempt(fanout, index, no_checks());
+            set(shared, fanout, index, AttemptState::Running, "");
+        }
+        return;
+    }
     let info = match operator.attempt_thread_info(thread) {
         Ok(info) => info,
-        Err(code) => {
-            if attempt.state == AttemptState::Running {
-                set(shared, fanout, index, AttemptState::Failed, code);
-            }
-            return;
-        }
+        Err(code) => return set(shared, fanout, index, AttemptState::Failed, code),
     };
+    // A running attempt only ends.
     let next = match (info.phase.as_str(), info.reason.as_str()) {
-        ("working" | "cancel_pending", _) => AttemptState::Running,
         ("idle", "done") => AttemptState::Finished,
         ("idle", "cancelled") => AttemptState::Stopped,
         ("idle", "failed") => AttemptState::Failed,
         _ => return,
     };
-    if next == attempt.state {
-        return;
-    }
-    // A running attempt only ends; an ended one only goes back to running,
-    // when someone keeps it going in `:chat`.
-    let ended = attempt.state != AttemptState::Running;
-    if ended != (next == AttemptState::Running) {
-        return;
-    }
-    if next == AttemptState::Running {
-        let _ = lock(&shared.store).update_attempt(fanout, index, no_checks());
-    }
-    let reason = if next == AttemptState::Running {
-        ""
-    } else {
-        &info.reason
-    };
-    set(shared, fanout, index, next, reason);
+    set(shared, fanout, index, next, &info.reason);
+}
+
+/// Someone kept an ended attempt going in `:chat`: its thread works now, or
+/// began a turn after the attempt ended, however short that turn was.
+fn continued(shared: &Shared, attempt: &AttemptRow, thread: Uuid) -> bool {
+    let store = lock(&shared.store);
+    let working = store.thread(thread).is_ok_and(|r| {
+        matches!(
+            r.resource.status.phase.as_str(),
+            "working" | "cancel_pending"
+        )
+    });
+    let began_ms = store.last_turn(thread).ok().flatten().and_then(|t| {
+        let (secs, nanos) = t.get_timestamp()?.to_unix();
+        Some((secs * 1000 + u64::from(nanos) / 1_000_000) as i64)
+    });
+    working
+        || began_ms
+            .zip(attempt.finished_ms)
+            .is_some_and(|(b, f)| b > f)
 }
 
 fn next_check(shared: &Shared) -> Option<(Uuid, u8, PathBuf, Vec<String>)> {

@@ -163,8 +163,11 @@ impl Session<'_> {
 
     pub(super) fn fanout_get(&self, fanout: Uuid) -> Outcome<Reply> {
         self.thread_operator()?;
-        let row = lock(&self.shared.store).fanout(fanout);
-        let row = row.map_err(|_| "internal")?.ok_or("not_found")?;
+        let read = || lock(&self.shared.store).fanout(fanout);
+        let mut row = read().map_err(|_| "internal")?.ok_or("not_found")?;
+        if crate::server::fanout::reopen(self.shared, &row) {
+            row = read().map_err(|_| "internal")?.ok_or("not_found")?;
+        }
         Ok(Reply::Fanout {
             fanout: Box::new(info(row)),
         })
@@ -172,8 +175,16 @@ impl Session<'_> {
 
     pub(super) fn fanout_list(&self, workspace: Option<&str>) -> Outcome<Reply> {
         self.thread_operator()?;
-        let rows = lock(&self.shared.store).fanouts(workspace);
-        let fanouts = rows.map_err(|_| "internal")?.into_iter().map(info);
+        let read = || lock(&self.shared.store).fanouts(workspace);
+        let mut rows = read().map_err(|_| "internal")?;
+        let mut reopened = false;
+        for row in &rows {
+            reopened |= crate::server::fanout::reopen(self.shared, row);
+        }
+        if reopened {
+            rows = read().map_err(|_| "internal")?;
+        }
+        let fanouts = rows.into_iter().map(info);
         Ok(Reply::Fanouts {
             fanouts: fanouts.collect(),
         })
