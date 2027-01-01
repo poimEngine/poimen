@@ -169,6 +169,61 @@
       "oneOf": [
         {
           "properties": {
+            "entry": {
+              "$ref": "#/$defs/Entry"
+            },
+            "result": {
+              "const": "head",
+              "type": "string"
+            }
+          },
+          "required": [
+            "result",
+            "entry"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "position": {
+              "format": "uint32",
+              "minimum": 0,
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
+            "result": {
+              "const": "gallery",
+              "type": "string"
+            },
+            "rows": {
+              "items": {
+                "$ref": "#/$defs/GalleryEntry"
+              },
+              "type": "array"
+            },
+            "snapshot": {
+              "format": "uint64",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "total": {
+              "format": "uint32",
+              "minimum": 0,
+              "type": "integer"
+            }
+          },
+          "required": [
+            "result",
+            "rows",
+            "total",
+            "snapshot"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
             "entries": {
               "items": {
                 "$ref": "#/$defs/Entry"
@@ -301,6 +356,53 @@
             "entries",
             "cursor",
             "more"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "details": {
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
+            "fingerprint": {
+              "type": "string"
+            },
+            "result": {
+              "const": "review",
+              "type": "string"
+            }
+          },
+          "required": [
+            "result",
+            "fingerprint",
+            "details"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "id": {
+              "format": "uuid",
+              "type": "string"
+            },
+            "plan": true,
+            "result": {
+              "const": "binding_review",
+              "type": "string"
+            },
+            "revision": {
+              "format": "uuid",
+              "type": "string"
+            }
+          },
+          "required": [
+            "result",
+            "id",
+            "revision",
+            "plan"
           ],
           "type": "object"
         },
@@ -1151,6 +1253,21 @@
       "required": [
         "cursor",
         "change"
+      ],
+      "type": "object"
+    },
+    "GalleryEntry": {
+      "properties": {
+        "entry": {
+          "$ref": "#/$defs/Entry"
+        },
+        "event_driven": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "entry",
+        "event_driven"
       ],
       "type": "object"
     },
@@ -3846,7 +3963,7 @@
           ]
         },
         "limited_by": {
-          "description": "Who sets the ceiling: `machine`, `role`, or `none` if it is `full`.",
+          "description": "Who sets the ceiling: `flow`, `machine`, `role`, or `none` for an unrestricted standalone chat.",
           "type": "string"
         },
         "mode": {

@@ -268,6 +268,35 @@ publishes = ["results"]
     let run_uid = started["run_uid"].as_str().unwrap().to_owned();
     assert_eq!(started["state"], "running");
 
+    // Each observation uses a new connection, as after closing and reopening the TUI.
+    let observe = |after| {
+        use poimen_protocol::{RequestBody, ResponseBody, coordination::EventRunAction};
+        let mut client = poimen_sdk::PoimenClient::connect(&socket_path(&runtime)).unwrap();
+        match client
+            .call(RequestBody::EventRun {
+                action: EventRunAction::Observe {
+                    workspace: ws_id.parse().unwrap(),
+                    run_uid: run_uid.clone(),
+                    after,
+                },
+            })
+            .unwrap()
+        {
+            ResponseBody::EventRun { data } => data,
+            other => panic!("unexpected observation: {other:?}"),
+        }
+    };
+    let snapshot = observe(0);
+    assert_eq!(snapshot["agents"].as_array().unwrap().len(), 3);
+    assert!(
+        snapshot["agents"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|a| a["attempt"].is_string())
+    );
+    let cursor = snapshot["cursor"].as_u64().unwrap();
+    assert_eq!(observe(cursor)["agents"], serde_json::json!([]));
     // Verify topic `tasks` auto-expanded to 2 partitions to match the 2-replica `workers` group.
     let topics = started["topics"].as_array().unwrap();
     let tasks_topic = topics.iter().find(|t| t["topic"] == "tasks").unwrap();
@@ -408,6 +437,31 @@ publishes = ["results"]
         "{st}"
     );
 
+    let delta = observe(cursor);
+    assert_eq!(delta["agents"].as_array().unwrap().len(), 1);
+    assert!(
+        delta["agents"][0]["blocked_reason"]
+            .as_str()
+            .unwrap()
+            .contains("missing schema")
+    );
+    let mut live = poimen_tui::ops_studio::OpsStudio::open(
+        poimen_tui::ops_studio::OpsTab::Runs,
+        ws_id.parse().unwrap(),
+        &config_home,
+        &workdir,
+        &Default::default(),
+    );
+    live.runs = vec![started.clone()];
+    live.apply_live_page(0, snapshot.clone()).unwrap();
+    live.apply_live_page(cursor, delta).unwrap();
+    let recovered = observe(0);
+    let sort = |map: &Value| {
+        let mut agents = map["agents"].as_array().unwrap().clone();
+        agents.sort_by_key(|a| a["agent_name"].to_string());
+        agents
+    };
+    assert_eq!(sort(&live.selected_run_detail), sort(&recovered));
     // 5. Pause -> Resume clears stalled state back to running.
     let (c, paused) = poimen(&["pattern", "pause", &run_uid, "--workspace", &ws_id]);
     assert_eq!(c, 0, "{paused}");
@@ -467,5 +521,82 @@ publishes = ["results"]
     let (c, stopped) = poimen(&["pattern", "stop", &run_uid, "--workspace", &ws_id]);
     assert_eq!(c, 0, "{stopped}");
 
+    let final_map = observe(0);
+    let attempts = |m: &Value| {
+        sort(m)
+            .into_iter()
+            .map(|a| (a["session"].clone(), a["attempt"].clone()))
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(attempts(&final_map), attempts(&snapshot));
+
+    // Start another isolated shell run and send the very request emitted by
+    // the graph's x/y confirmation. Observe the holders until all three exit.
+    use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+    use poimen_protocol::{RequestBody, ResponseBody, StateInfo};
+    let mut client = poimen_sdk::PoimenClient::connect(&socket_path(&runtime)).unwrap();
+    for session in client.list_sessions().unwrap() {
+        if matches!(session.state, StateInfo::Running | StateInfo::Starting) {
+            client
+                .call(RequestBody::Stop {
+                    session: session.id,
+                })
+                .unwrap();
+        }
+    }
+    let (code, second) = poimen(&[
+        "pattern",
+        "run",
+        "mini-team",
+        "Cancel from canvas",
+        "--workspace",
+        &ws_id,
+        "--cwd",
+        workdir.to_str().unwrap(),
+        "--no-worktree",
+        "--command",
+        "/bin/sh",
+        "--confirm",
+    ]);
+    assert_eq!(code, 0, "{second}");
+    live.set_runs(vec![second.clone()], second.clone());
+    let key = |c| KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE);
+    live.handle_key(key('x'));
+    let poimen_tui::ops_studio::OpsEffect::DaemonRequest(req) = live.handle_key(key('y')) else {
+        panic!("graph did not confirm stop")
+    };
+    let ResponseBody::EventRun { data } = client.call(*req).unwrap() else {
+        panic!("missing stop receipt")
+    };
+    assert_eq!(data["state"], "stopped");
+    let deadline = Instant::now() + Duration::from_secs(8);
+    let sessions = second["agents"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|a| a["session"].as_str().unwrap())
+        .collect::<Vec<_>>();
+    loop {
+        if client.list_sessions().unwrap().iter().all(|s| {
+            !sessions.contains(&s.id.to_string().as_str())
+                || matches!(
+                    s.state,
+                    StateInfo::Failed | StateInfo::Exited { .. } | StateInfo::Terminated { .. }
+                )
+        }) {
+            break;
+        }
+        assert!(Instant::now() < deadline, "run still owns a live holder");
+        thread::sleep(Duration::from_millis(20));
+    }
     let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn native_canvas_tracks_approval_evidence_and_reconnect() {
+    let status = std::process::Command::new("python3")
+        .args(["-B", "../../tests/flows/native_threads.py", BIN, "observe"])
+        .status()
+        .expect("run the offline native canvas scenario");
+    assert!(status.success());
 }

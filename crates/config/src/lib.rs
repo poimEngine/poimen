@@ -1,6 +1,7 @@
 //! Versioned TOML configuration and safe resolution of user and project settings.
 
 pub mod accounts;
+pub mod bindings;
 pub mod catalog;
 mod flow;
 pub mod limits;

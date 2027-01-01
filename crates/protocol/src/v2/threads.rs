@@ -139,7 +139,7 @@ pub struct ThreadAccess {
     pub chosen: Option<PermissionMode>,
     /// No mode goes over it.
     pub ceiling: PermissionMode,
-    /// Who sets the ceiling: `machine`, `role`, or `none` if it is `full`.
+    /// Who sets the ceiling: `flow`, `machine`, `role`, or `none` for an unrestricted standalone chat.
     pub limited_by: String,
     /// The modes that the vendor has under the ceiling.
     pub available: Vec<PermissionMode>,

@@ -1,6 +1,6 @@
 //! Turns of a conversation: one agent process on pipes for each thread that is
 //! in use. What the agent says is saved before it is confirmed or answered.
-use super::control::{level, limits};
+use super::control::{level, thread_limits};
 use super::{Shared, capacity, handle_stop, lock, start_reserved};
 use crate::ThreadError;
 use crate::agent_channel::{AgentChannel, Received};
@@ -127,6 +127,8 @@ struct AcpRole {
 
 struct Agent {
     billing: Option<poimen_providers::acp::NativeBilling>,
+    reviewed: Option<poimen_config::PermissionCeiling>,
+    deny_tools: bool,
     program: String,
     args: Vec<String>,
     mode: String,
@@ -245,10 +247,10 @@ pub(super) fn installed(thread: &ThreadRecord, vendor: &VendorSpec) -> Result<()
 /// Only the user's own files decide what runs. The mode is the one that the
 /// machine, the role and the conversation allow now.
 fn agent(shared: &Shared, thread: &ThreadRecord, vendor: &str) -> Result<Agent, &'static str> {
-    let limits = limits(shared.cfg.owner_uid, thread.role.as_deref(), &thread.cwd)?;
+    let limits = thread_limits(shared.cfg.owner_uid, thread)?;
     let vendor = limits.config.vendors.get(vendor).filter(|v| !v.disabled);
     let vendor = vendor.ok_or("unknown_vendor")?;
-    let (_, mode) = vendor.mode(thread.mode.map(level), limits.ceiling)?;
+    let (effective, mode) = vendor.mode(thread.mode.map(level), limits.ceiling)?;
     installed(thread, vendor)?;
     let allowed = vendor.acp_modes.range(..=limits.ceiling);
     let account = thread_account(thread, &vendor.name)?;
@@ -295,6 +297,8 @@ fn agent(shared: &Shared, thread: &ThreadRecord, vendor: &str) -> Result<Agent, 
     });
     Ok(Agent {
         billing,
+        reviewed: thread.flow_ceiling.map(|_| limits.ceiling),
+        deny_tools: effective == Some(poimen_config::PermissionCeiling::Deny),
         allowed,
         program,
         args,
@@ -390,6 +394,9 @@ fn fit(shared: &Shared, live: &Live, thread: Uuid, agent: &Agent) -> Result<(), 
         return Ok(());
     }
     let mut acp = talk.acp.clone();
+    if let Some(pin) = agent.reviewed {
+        acp.restrict_flow(pin.as_str(), agent.deny_tools);
+    }
     acp.allow(agent.allowed.clone());
     let line = acp.set_mode(&agent.mode).map_err(|_| "mode_unavailable")?;
     let state = talk.connection(&acp, line.as_slice());
@@ -661,6 +668,9 @@ fn run(
     if let Some(billing) = agent.billing {
         acp.require_billing(billing);
     }
+    if let Some(pin) = agent.reviewed {
+        acp.restrict_flow(pin.as_str(), agent.deny_tools);
+    }
     acp.allow(agent.allowed.clone());
     if continuation.summary.is_some() {
         acp.summarise();
@@ -700,7 +710,15 @@ pub(super) fn interrupt(
     let mut store = lock(&shared.store);
     let active = store.active_turn(thread).map_err(|e| e.code())? == Some(turn);
     let mut talk = guard.as_mut().filter(|_| active);
-    let unsent = talk.as_ref().is_some_and(|t| t.message.is_some());
+    let unsent = match &talk {
+        Some(talk) => talk.message.is_some(),
+        None => {
+            store
+                .undispatched_native_turn(thread)
+                .map_err(|_| "internal")?
+                == Some(turn)
+        }
+    };
     let next = talk.as_ref().map(|t| {
         let mut acp = t.acp.clone();
         let lines = acp.cancel();
@@ -1031,6 +1049,9 @@ fn listen(
         if saved.is_err() {
             return Some(failure("The conversation could not be saved."));
         }
+        if over {
+            let _ = shared.flow_wake.try_send(());
+        }
         shared.control.signal();
         talk.lines.extend(step.send);
         started |= talk.acp.ready();
@@ -1106,14 +1127,38 @@ fn stop(shared: &Shared, id: SessionId) {
 /// reader ends the turn.
 fn resume(shared: &Arc<Shared>, thread: Uuid, session: SessionId) -> bool {
     let store = lock(&shared.store);
-    let (saved, message) = (store.saved_connection(thread), store.active_message(thread));
+    let (saved, message, record) = (
+        store.saved_connection(thread),
+        store.active_message(thread),
+        store.thread(thread),
+    );
     drop(store);
     let (Ok(Some((attempt, seq, state))), Ok(message)) = (saved, message) else {
         return false;
     };
-    let Ok(connection) = serde_json::from_str::<Connection>(&state) else {
+    let Ok(mut connection) = serde_json::from_str::<Connection>(&state) else {
         return false;
     };
+    let Ok(record) = record else {
+        return false;
+    };
+    if record.flow_ceiling.is_some() {
+        let Some(vendor) = record.vendor.as_deref() else {
+            return false;
+        };
+        let Ok(agent) = agent(shared, &record, vendor) else {
+            return false;
+        };
+        if connection.acp.reviewed_ceiling() != agent.reviewed.map(|pin| pin.as_str())
+            || connection
+                .acp
+                .mode()
+                .is_some_and(|mode| !agent.allowed.iter().any(|allowed| allowed == mode))
+        {
+            return false;
+        }
+        connection.acp.allow(agent.allowed);
+    }
     // Without a turn in the agent, the message of this one never left.
     let message = message.filter(|_| !connection.acp.in_turn());
     let talk = Arc::new(Mutex::new(Talk {
@@ -1145,6 +1190,35 @@ fn resume(shared: &Arc<Shared>, thread: Uuid, session: SessionId) -> bool {
     true
 }
 
+/// The scheduler owns admission for paused and running flows. Use the already-charged
+/// message and its immutable grants when it admits a turn parked before its first process.
+pub(super) fn dispatch_parked(shared: &Arc<Shared>, thread: Uuid, turn: Uuid) -> io::Result<()> {
+    let live = lock(&shared.conversations);
+    if live.contains_key(&thread) {
+        return Ok(());
+    }
+    let store = lock(&shared.store);
+    if store.undispatched_native_turn(thread)? != Some(turn) {
+        return Ok(());
+    }
+    let record = store
+        .thread(thread)
+        .map_err(|e| io::Error::other(e.code()))?;
+    let message = store
+        .active_message(thread)
+        .map_err(|e| io::Error::other(e.code()))?;
+    drop(store);
+    if let Some(message) = message {
+        let agent = agent(
+            shared,
+            &record,
+            record.vendor.as_deref().unwrap_or_default(),
+        );
+        run(shared, live, thread, message, agent);
+    }
+    Ok(())
+}
+
 /// Go on with the agents that a previous daemon left. One that was being
 /// stopped, or without a state that can be read, is stopped here.
 pub(super) fn recover(shared: &Arc<Shared>) -> io::Result<()> {
@@ -1158,6 +1232,12 @@ pub(super) fn recover(shared: &Arc<Shared>) -> io::Result<()> {
     let why = || failure(RESTARTED);
     let (running, idle): (Vec<_>, Vec<_>) = left.into_iter().partition(|(_, s)| s.is_some());
     for (thread, _) in idle {
+        if lock(&shared.store)
+            .undispatched_native_turn(thread)?
+            .is_some()
+        {
+            continue;
+        }
         close(shared, thread, None, why());
     }
     for (thread, session) in running {

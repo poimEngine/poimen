@@ -2,6 +2,7 @@
 //! durable due times. A single controller owns dispatch, including across restart.
 mod dispatch;
 mod placement;
+pub(in crate::server) use placement::{prefer_local_flow, scoped_peer_available};
 pub(super) mod report;
 use super::*;
 use crate::store::capacity::Job;

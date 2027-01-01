@@ -84,6 +84,34 @@ impl PoimenClient {
         }
     }
 
+    /// Review an event run on its destination. It can query a provider catalog and never starts a worker.
+    /// The returned digest must accompany a separately confirmed start.
+    pub fn preflight_event_bindings(
+        &mut self,
+        mut action: poimen_protocol::coordination::EventRunAction,
+    ) -> Result<serde_json::Value, SdkError> {
+        use poimen_protocol::coordination::EventRunAction;
+        let EventRunAction::Start {
+            confirm,
+            reviewed_binding,
+            ..
+        } = &mut action
+        else {
+            return Err(SdkError::UnexpectedResponse(
+                "Expected an event run start request".into(),
+            ));
+        };
+        *confirm = false;
+        *reviewed_binding = None;
+        match self.call(RequestBody::EventRun { action })? {
+            ResponseBody::EventRun { data } if data["preview"] == true => Ok(data),
+            ResponseBody::Error { code, message } => Err(SdkError::Daemon { code, message }),
+            _ => Err(SdkError::UnexpectedResponse(
+                "Expected a binding preview".into(),
+            )),
+        }
+    }
+
     pub fn protocol_version(&self) -> u32 {
         self.negotiated_version
     }

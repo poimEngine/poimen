@@ -241,6 +241,10 @@ pub struct Acp {
     billing_confirmed: bool,
     #[serde(default)]
     pinned_model: Option<String>,
+    #[serde(default)]
+    reviewed_ceiling: Option<String>,
+    #[serde(default)]
+    deny_tool_requests: bool,
     cwd: String,
     mode: String,
     /// The mode for the next turn, chosen while the agent was changing to `mode`.
@@ -493,6 +497,8 @@ impl Acp {
             billing: None,
             billing_confirmed: false,
             pinned_model: None,
+            reviewed_ceiling: None,
+            deny_tool_requests: false,
             cwd: cwd.into(),
             mode: mode.into(),
             next_mode: None,
@@ -540,7 +546,17 @@ impl Acp {
         self.billing_confirmed = false;
     }
 
-    /// The modes to which the agent can change when the user accepts that.
+    /// The ceiling that was in force when this flow's adapter was launched.
+    pub fn restrict_flow(&mut self, ceiling: &str, deny_tools: bool) {
+        self.reviewed_ceiling = Some(ceiling.to_owned());
+        self.deny_tool_requests = deny_tools;
+    }
+
+    pub fn reviewed_ceiling(&self) -> Option<&str> {
+        self.reviewed_ceiling.as_deref()
+    }
+
+    /// The native modes that the operator may select.
     pub fn allow(&mut self, modes: Vec<String>) {
         self.allowed = modes;
     }
@@ -688,8 +704,14 @@ impl Acp {
                 }
                 let params = &message["params"];
                 if self.phase == (Phase::Prompt { cancelled: false }) {
+                    let flow_mode_switch = self.reviewed_ceiling.is_some()
+                        && params["toolCall"]["kind"] == "switch_mode";
                     let (of, ask) = match method {
-                        "session/request_permission" => self.permission(params)?,
+                        "session/request_permission"
+                            if !self.deny_tool_requests && !flow_mode_switch =>
+                        {
+                            self.permission(params)?
+                        }
                         "elicitation/create" if params["mode"] == "form" => {
                             self.question(params)?
                         }
@@ -1116,7 +1138,13 @@ impl Acp {
 
     fn permission(&self, params: &Value) -> Result<(Option<String>, Option<Ask>), Fault> {
         self.in_session(params)?;
-        let options = choices(&params["options"])?;
+        let mut options = choices(&params["options"])?;
+        if self.reviewed_ceiling.is_some() {
+            options.retain(|choice| choice.kind != ChoiceKind::AllowAlways);
+            if options.is_empty() {
+                return Ok((None, None));
+            }
+        }
         let tool = &params["toolCall"];
         let call = text(tool, "toolCallId")?;
         let known = self.turn.tools.get(call);
@@ -1557,6 +1585,35 @@ mod tests {
             Some(AgentEvent::Ask { item, ask, .. }) => (item.clone(), ask.clone()),
             other => panic!("{other:?}"),
         }
+    }
+
+    #[test]
+    fn flow_tools_cannot_broaden_the_review_or_persist_an_approval() {
+        let mut acp = prompted();
+        acp.restrict_flow("ask", false);
+        let options = json!([{"optionId":"once","name":"Allow once","kind":"allow_once"},
+                             {"optionId":"persist","name":"Always allow","kind":"allow_always"}]);
+        let switch = asks(
+            json!(1),
+            json!({"toolCallId":"c","kind":"switch_mode"}),
+            options.clone(),
+        );
+        assert_eq!(
+            serde_json::from_str::<Value>(&acp.receive(&switch).unwrap().send[0]).unwrap()["result"]
+                ["outcome"]["outcome"],
+            "cancelled"
+        );
+        let request = asks(json!(2), json!({"toolCallId":"c"}), options);
+        let (_, Ask::Permission { options, .. }) = asked(&mut acp, &request) else {
+            panic!("expected permission")
+        };
+        assert_eq!(
+            options
+                .iter()
+                .map(|choice| choice.id.as_str())
+                .collect::<Vec<_>>(),
+            ["once"]
+        );
     }
 
     #[test]

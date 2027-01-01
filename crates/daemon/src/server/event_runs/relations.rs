@@ -13,7 +13,7 @@ pub(in crate::server) struct Route {
     pub timeout_secs: Option<u64>,
 }
 
-pub(super) fn routes(plan: RelationshipPlan) -> Vec<Route> {
+pub(in crate::server) fn routes(plan: RelationshipPlan) -> Vec<Route> {
     let mut routes = Vec::new();
     for (node, activation) in plan.activation {
         if let Activation::Inputs(inputs) = activation {

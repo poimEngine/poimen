@@ -41,14 +41,18 @@ pub(crate) mod evidence;
 pub(crate) mod issue_threads;
 pub(crate) mod results;
 pub use effects::{Receipt, ResourceCommand};
+mod canvas;
 pub(crate) mod clients;
 pub(crate) mod event_runs;
+pub(crate) mod flow_native;
 pub(crate) mod flow_origins;
+pub(crate) mod flow_remote;
 mod flow_routes;
 pub(crate) mod flow_tickets;
 mod journal;
 pub(crate) mod ledger;
 pub(crate) mod library;
+pub mod library_mesh;
 mod lifecycle;
 pub(crate) mod partitions;
 pub(crate) mod patterns;
@@ -227,6 +231,8 @@ impl Store {
                     .map_err(db_err)?;
             }
         }
+        conn.execute_batch(include_str!("store/library_mesh.sql"))
+            .map_err(db_err)?;
         conn.execute_batch(peers::SCHEMA).map_err(db_err)?;
         conn.execute_batch(clients::SCHEMA).map_err(db_err)?;
         conn.execute_batch(assignments::SCHEMA).map_err(db_err)?;
@@ -237,7 +243,6 @@ impl Store {
         conn.execute_batch(partitions::SCHEMA).map_err(db_err)?;
         partitions::migrate(conn)?;
         conn.execute_batch(event_runs::SCHEMA).map_err(db_err)?;
-        conn.execute_batch(flow_tickets::SCHEMA).map_err(db_err)?;
         conn.execute_batch(backlog::SCHEMA).map_err(db_err)?;
         quota_history::init_schema(conn).map_err(db_err)?;
         conn.execute_batch(pulls::SCHEMA).map_err(db_err)?;
@@ -245,7 +250,17 @@ impl Store {
         conn.execute_batch(pr_feedback::SCHEMA).map_err(db_err)?;
         conn.execute_batch(issue_threads::SCHEMA).map_err(db_err)?;
         conn.execute_batch(schedules::SCHEMA).map_err(db_err)?;
+        let migrate_flow_grants = !conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name='flow_chat_grants' AND type='table')",
+            [], |row| row.get::<_,bool>(0)).map_err(db_err)?;
         conn.execute_batch(threads::SCHEMA).map_err(db_err)?;
+        conn.execute_batch(flow_tickets::SCHEMA).map_err(db_err)?;
+        conn.execute_batch(canvas::SCHEMA).map_err(db_err)?;
+        // Older flow threads can recover their grant only from the confirmed run's immutable review.
+        if migrate_flow_grants {
+            conn.execute_batch(include_str!("store/restore_flow_grants.sql"))
+                .map_err(db_err)?;
+        }
         conn.execute_batch(context::SCHEMA).map_err(db_err)?;
         conn.execute_batch(attachments::SCHEMA).map_err(db_err)?;
         attachments::expire(conn)?;
@@ -479,6 +494,7 @@ impl Store {
                 report.marked_ambiguous.push(req_id);
             }
         }
+        self.recover_library_dispatches().map_err(db_err)?;
         Ok(report)
     }
 

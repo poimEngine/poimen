@@ -35,6 +35,7 @@ pub struct Plan<'a> {
     adapter: Adapter,
     choices: BTreeMap<String, bool>,
     account: Option<poimen_config::accounts::Account>,
+    pinned_skills: Option<&'a [poimen_config::SkillDoc]>,
 }
 
 /// Private role and skills bundle prepared for an ACP thread process (#549).
@@ -59,32 +60,42 @@ fn write_role_bundle(
     effective_ceiling: PermissionCeiling,
     read_only: bool,
     choices: &BTreeMap<String, bool>,
+    pinned_skills: Option<&[poimen_config::SkillDoc]>,
     runtime: &Path,
     config_root: Option<&Path>,
     cwd: Option<&Path>,
     name: &str,
     objective: Option<&str>,
 ) -> io::Result<Bundle> {
-    let user = config_root.map(user_skills_dir);
-    let project = cwd.map(project_skills_dir);
-    let catalog = load_skill_catalog(user.as_deref(), project.as_deref(), &config.skills)
-        .map_err(io::Error::other)?;
-    let mut selected = explain_skills(role, &catalog, &config.skills, cwd);
-    for (skill_name, enabled) in choices {
-        let doc = catalog
-            .get(skill_name)
-            .ok_or_else(|| io::Error::other(format!("unknown skill {skill_name}")))?;
-        if !enabled || doc.is_disabled {
-            selected.retain(|(skill, _)| skill.name != *skill_name);
-        } else if let Some((_, reasons)) = selected
-            .iter_mut()
-            .find(|(skill, _)| skill.name == *skill_name)
-        {
-            reasons.push("agent");
-        } else {
-            selected.push((doc.clone(), vec!["agent"]));
+    let selected = if let Some(pinned) = pinned_skills {
+        pinned
+            .iter()
+            .cloned()
+            .map(|doc| (doc, vec!["launch"]))
+            .collect()
+    } else {
+        let user = config_root.map(user_skills_dir);
+        let project = cwd.map(project_skills_dir);
+        let catalog = load_skill_catalog(user.as_deref(), project.as_deref(), &config.skills)
+            .map_err(io::Error::other)?;
+        let mut selected = explain_skills(role, &catalog, &config.skills, cwd);
+        for (skill_name, enabled) in choices {
+            let doc = catalog
+                .get(skill_name)
+                .ok_or_else(|| io::Error::other(format!("unknown skill {skill_name}")))?;
+            if !enabled || doc.is_disabled {
+                selected.retain(|(skill, _)| skill.name != *skill_name);
+            } else if let Some((_, reasons)) = selected
+                .iter_mut()
+                .find(|(skill, _)| skill.name == *skill_name)
+            {
+                reasons.push("agent");
+            } else {
+                selected.push((doc.clone(), vec!["agent"]));
+            }
         }
-    }
+        selected
+    };
     let can_spawn = role.can_spawn && !read_only && effective_ceiling != PermissionCeiling::Deny;
     let mut skills = Vec::new();
     let mut docs = Vec::new();
@@ -193,6 +204,7 @@ pub fn prepare_acp(
         effective_ceiling,
         read_only,
         &BTreeMap::new(),
+        None,
         runtime,
         config_root,
         Some(cwd),
@@ -277,6 +289,7 @@ impl<'a> Plan<'a> {
             adapter,
             choices: BTreeMap::new(),
             account: None,
+            pinned_skills: None,
         })
     }
 
@@ -290,6 +303,12 @@ impl<'a> Plan<'a> {
     /// only to this process, and the policy records its id.
     pub fn with_account(mut self, account: Option<poimen_config::accounts::Account>) -> Self {
         self.account = account;
+        self
+    }
+
+    /// Use exactly the documents inspected in all-node preflight, including their original bytes.
+    pub fn with_pinned_skills(mut self, skills: &'a [poimen_config::SkillDoc]) -> Self {
+        self.pinned_skills = Some(skills);
         self
     }
 
@@ -323,6 +342,7 @@ impl<'a> Plan<'a> {
             role.permission_ceiling,
             role.read_only_default,
             &self.choices,
+            self.pinned_skills,
             runtime,
             config_root,
             cwd,

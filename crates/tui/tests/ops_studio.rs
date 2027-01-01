@@ -222,9 +222,14 @@ fn ops_studio_tasks_runs_live_diagram_and_events_at_80x24_and_140x40() {
         "reason": "waiting on API review",
         "agents": [
             {"node_id": "orchestrator", "role": "brain", "consumer_group": "orchestrator", "pane": "w1:p1", "blocked_reason": null},
-            {"node_id": "worker", "role": "coder", "consumer_group": "workers", "pane": "w1:p2", "blocked_reason": "waiting on API review"}
+            {"node_id": "worker", "agent_name":"worker-0", "role": "coder", "consumer_group": "workers",
+             "pane": null, "session": null, "thread":"01990502-0000-7000-8000-000000000615", "blocked_reason": "waiting on API review"}
         ]
     });
+    ops.pinned_graph = Some((
+        run_uid.into(),
+        poimen_config::builtin_typed_templates()["orchestrator-worker"].clone(),
+    ));
     ops.set_runs(vec![run_row], run_detail);
 
     let runs_140 = render_text(&ops, 140, 40, false);
@@ -239,6 +244,16 @@ fn ops_studio_tasks_runs_live_diagram_and_events_at_80x24_and_140x40() {
     assert!(
         runs_80_ascii.is_ascii(),
         "Runs 80x24 ASCII leak:\n{runs_80_ascii}"
+    );
+
+    ops.handle_key(key(KeyCode::Char(']')));
+    assert!(
+        matches!(ops.handle_key(key(KeyCode::Char('o'))), OpsEffect::InspectThread(uid)
+        if uid.to_string()=="01990502-0000-7000-8000-000000000615")
+    );
+    assert!(
+        matches!(ops.handle_key(key(KeyCode::Char('A'))), OpsEffect::ReadEvidence {agent_name, ..}
+        if agent_name=="worker-0")
     );
 
     // Pause, Resume, Stop all require explicit confirmation!

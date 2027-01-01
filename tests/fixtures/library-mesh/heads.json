@@ -1,0 +1,23 @@
+{
+  "type": "library_v1",
+  "answer": {
+    "type": "page",
+    "entries": [
+      {
+        "id": "01922222-2222-7222-8222-222222222222",
+        "revision": {
+          "pattern": "01911111-1111-7111-8111-111111111111",
+          "name": "review",
+          "parents": [],
+          "blob": "a0449bfd4431c76f1bc3ad6144ec4fb2a396a2df296e7485290026189633e28a",
+          "format": "json",
+          "deleted": false,
+          "tags": [],
+          "size": 727
+        },
+        "head": true
+      }
+    ],
+    "next": null
+  }
+}

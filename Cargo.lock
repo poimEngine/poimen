@@ -2641,6 +2641,7 @@ dependencies = [
 name = "poimen-cli"
 version = "0.0.0"
 dependencies = [
+ "crossterm",
  "poimen-config",
  "poimen-daemon",
  "poimen-domain",
@@ -2795,6 +2796,7 @@ dependencies = [
  "poimen-domain",
  "poimen-local",
  "poimen-protocol",
+ "serde_json",
  "sha2 0.10.9",
 ]
 
@@ -2811,7 +2813,12 @@ dependencies = [
  "poimen-sdk",
  "poimen-vt",
  "ratatui",
+ "rustix",
+ "serde",
  "serde_json",
+ "sha2 0.10.9",
+ "toml",
+ "toml_edit",
 ]
 
 [[package]]
@@ -4097,6 +4104,7 @@ dependencies = [
  "indexmap",
  "toml_datetime",
  "toml_parser",
+ "toml_writer",
  "winnow",
 ]
 

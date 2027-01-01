@@ -12,6 +12,9 @@ import time
 SECRET = "sk-synthetic-0123456789abcdef"
 SESSION = "fake-session"
 scenario = sys.argv[1] if len(sys.argv) > 1 else "complete"
+if scenario == "canvas_proposal":
+    with open("canvas-adapter-starts", "a") as log:
+        print(os.getpid(), file=log)
 if scenario.startswith("stubborn"):
     signal.signal(signal.SIGTERM, signal.SIG_IGN)
     signal.signal(signal.SIGHUP, signal.SIG_IGN)
@@ -106,9 +109,71 @@ def approve():
         print(reply["result"].get("code", reply["result"]["type"]))
 
 
+def flow_turn():
+    global flow_node, flow_routes
+    data=json.loads(prompt["params"]["prompt"][0]["text"])
+    if data["instructions"]:
+        instructions=json.loads(data["instructions"])
+        flow_node=instructions["node"]
+        flow_routes=instructions["routes"]
+    if data["instructions"] and flow_node in ("lead", "coder") and os.path.isfile(".canvas-observe"):
+        # Exercise a real ACP approval on two separate node threads.
+        ask("session/request_permission", **permission("inspect fixture"))
+    # Record only public policy metadata from this isolated test adapter.
+    profile = os.environ.get("CODEX_HOME") or os.environ["CLAUDE_CONFIG_DIR"]
+    guide = open(os.path.join(os.environ["POIMEN_SKILLS_DIR"], "INSTRUCTIONS.md")).read()
+    ceiling = os.environ["POIMEN_PERMISSION_CEILING"]
+    assert f"Permission ceiling {ceiling}." in guide, guide
+    with open(os.path.join(profile, "observed-grants.jsonl"), "a") as record:
+        record.write(json.dumps({"node": flow_node, "ceiling": ceiling, "mode": mode}) + "\n")
+    if ceiling == "deny":
+        answer = ask("session/request_permission", **permission("read-only fixture"))
+        assert answer["result"]["outcome"]["outcome"] == "cancelled", answer
+    outputs=[r for r in flow_routes if r["source"]["node"]==flow_node]
+    deliveries=[]
+    complete=None
+    def emit(r,reply=None):
+        output={"topic":r["topic"],"format":r["source"]["format"],"value":"fixture " + r["kind"]}
+        if reply: output["reply_to"]=reply
+        deliveries.append(output)
+    if flow_node=="lead" and data["instructions"]:
+        for r in outputs: emit(r)
+    elif flow_node=="lead" and data["all_children_completed"]:
+        complete="reviewed correction"
+    elif flow_node=="coder":
+        if any(m["route"]["kind"]=="reply" for m in data["deliveries"]):
+            emit(next(r for r in outputs if r["kind"]=="report"))
+            complete="committed correction"
+        elif data["instructions"]:
+            emit(next(r for r in outputs if r["kind"]=="request"))
+    elif flow_node=="review":
+        message=next((m for m in data["deliveries"] if m["route"]["kind"]=="request"),None)
+        if message:
+            emit(next(r for r in outputs if r["kind"]=="reply"),message["message_uid"])
+            emit(next(r for r in outputs if r["kind"]=="report"))
+            complete="asked for correction"
+    say(json.dumps({"deliveries":deliveries,"complete":complete}))
+    return "end_turn"
+
+
 def turn():
+    if scenario.startswith("flow_"):
+        return flow_turn()
     """Return the stop reason, or None after answering with an error."""
     global mode
+    if scenario == "canvas_proposal":
+        assert mode == "read-only", mode
+        text = prompt["params"]["prompt"][0]["text"]
+        base = next(line[6:] for line in text.splitlines() if line.startswith("Base: "))
+        assert "read-only Codex reviewer after implementation" in text
+        with open("canvas-proposal-received", "a") as log:
+            print(os.environ.get("CODEX_HOME"), base, file=log)
+        say(json.dumps({"base": base, "operations": [
+            {"op": "add_reader", "id": "second-review", "vendor": "codex",
+             "role": "reviewer", "output": "text"},
+            {"op": "feed", "from": "patch", "to": "second-review", "input": "changes"}
+        ]}))
+        return "end_turn"
     if scenario in ("profile_a", "profile_b"):
         account = {"active": True, "label": "account-" + scenario}
         send(method="auth/status_update", params={"accounts": [account]})
@@ -333,6 +398,20 @@ while True:
     method = prompt.get("method")
     if scenario == "exit_in_" + str(method).rpartition("/")[2]:
         sys.exit(0)
+    if scenario=="app-server" and not method.startswith("session/"):
+        if method=="initialize": send(id=prompt["id"],result={})
+        elif method=="account/read": send(id=prompt["id"],result={"account":{"type":"chatgpt"}})
+        elif method=="model/list": send(id=prompt["id"],result={"data":[{"model":"fixture"}],"nextCursor":None})
+        continue
+    if scenario=="flow_claude" and method=="initialize" and not prompt.get("params",{}).get("clientCapabilities"):
+        send(id=prompt["id"],result={"protocolVersion":1,"agentCapabilities":{"auth":{"status":{}},"sessionCapabilities":{"options":{}}}})
+        continue
+    if scenario=="flow_claude" and method=="auth/status":
+        send(id=prompt["id"],result={"state":"authenticated","accounts":[{"active":True,"_meta":{"claudeCode":{"kind":"api_key"}}}]})
+        continue
+    if scenario=="flow_claude" and method=="session/options":
+        send(id=prompt["id"],result={"models":{"availableModels":[{"modelId":"fixture"}]}})
+        continue
     if method == "initialize":
         while scenario in ("slow_start", "modes_slow") and not os.path.exists("start"):
             time.sleep(0.01)
@@ -373,10 +452,12 @@ while True:
     elif method == "auth/status" and scenario == "native_split":
         send(id=prompt["id"], result=status)
     elif method == "session/new":
-        result = {"sessionId": SESSION}
-        if scenario == "native_codex":
+        if scenario == "canvas_proposal":
             send(method="_auth/status_update", params={"authStatus": {"kind": "account"}})
-        elif scenario == "native_claude":
+        result = {"sessionId": SESSION}
+        if scenario in ("native_codex","flow_codex"):
+            send(method="_auth/status_update", params={"authStatus": {"kind": "account"}})
+        elif scenario in ("native_claude","flow_claude"):
             data = {"active": True, "label": "fixture", "_meta": {"claudeCode": {"kind": "api_key"}}}
             send(method="auth/status_update", params={"state": "authenticated", "accounts": [data]})
         elif scenario == "native_split":
@@ -384,8 +465,13 @@ while True:
             model = "other" if os.path.exists(os.path.join(profile, "unknown-model")) else "fixture-model"
             result["models"] = {"currentModelId": model, "availableModels": [{"modelId": model}]}
         if scenario != "no_modes":
-            if scenario.startswith("native_"):
+            if scenario.startswith("flow_"):
+                result["configOptions"]=[{"id":"model","name":"Model","category":"model","type":"select","currentValue":"fixture","options":[{"value":"fixture","name":"Fixture"}]}]
+                names=("read-only","default","ask","plan","restrict","workspace-write")
+            elif scenario.startswith("native_"):
                 names = ("read-only", "default", "ask")
+            elif scenario == "canvas_proposal":
+                names = ("read-only", "workspace-write", "agent-full-access")
             elif scenario == "role_delivery":
                 names = ("auto", "ask", "plan", "write", "full")
             elif scenario in ("modes", "modes_slow"):

@@ -32,6 +32,49 @@ impl Sandbox {
 }
 impl Drop for Sandbox {
     fn drop(&mut self) {
+        use poimen_protocol::{
+            holder::{HolderRequest, HolderRequestBody, HolderResponse, HolderResponseBody},
+            read_frame, write_frame,
+        };
+        if let Ok(entries) = fs::read_dir(self.0.join("run/sessions")) {
+            for entry in entries.flatten() {
+                let Ok(session) = entry.file_name().to_string_lossy().parse() else {
+                    continue;
+                };
+                let Ok(mut stream) =
+                    std::os::unix::net::UnixStream::connect(entry.path().join("holder.sock"))
+                else {
+                    continue;
+                };
+                let _ = stream.set_read_timeout(Some(Duration::from_millis(350)));
+                let _ = stream.set_write_timeout(Some(Duration::from_millis(350)));
+                let hello = HolderRequest {
+                    id: 1,
+                    body: HolderRequestBody::Hello {
+                        versions: vec![1],
+                        session,
+                    },
+                };
+                if poimen_local::write_request(&mut stream, &hello).is_ok()
+                    && matches!(
+                        read_frame::<_, HolderResponse>(&mut stream),
+                        Ok(HolderResponse {
+                            id: 1,
+                            body: HolderResponseBody::HelloOk { version: 1, .. }
+                        })
+                    )
+                {
+                    let _ = write_frame(
+                        &mut stream,
+                        &HolderRequest {
+                            id: 2,
+                            body: HolderRequestBody::Terminate,
+                        },
+                    );
+                    let _ = read_frame::<_, HolderResponse>(&mut stream);
+                }
+            }
+        }
         let _ = fs::remove_dir_all(&self.0);
     }
 }
@@ -479,29 +522,50 @@ fn delegated_context_is_pinned_authorized_incremental_and_projected_once() {
     write_config(
         &a.0,
         &format!(
-            "{}[vendors.complete]\ncommand = {agent:?}\nargs = [\"complete\"]\nacp_mode = \"ask\"\n",
+            "{}[vendors.complete]\ncommand = {agent:?}\nargs = [\"complete\"]\nacp_mode = \"ask\"\nacp_modes = {{ ask = \"ask\" }}\n",
             bind()
         ),
     );
     let bin = b.0.join("bin");
     fs::create_dir(&bin).unwrap();
     let shim = bin.join("claude");
-    fs::write(&shim,r#"#!/bin/sh
-set -eu
-root=$(python3 -c 'import json,os;print(json.load(open(os.environ["POIMEN_SKILLS_DIR"]+"/TASK.json"))["objective"].split(" in ")[1].split(". Input")[0])')
-test "$(cat "$root/objective")" = check
-test "$(cat "$root/messages/3")" = selected
-test ! -e "$root/files/later"
-cat "$root/files/code" > "$HOME/next-seen"
-mv "$HOME/next-seen" "$HOME/seen"
-for i in $(seq 1 150); do
-    test -f "$HOME/release" && break
-    sleep .1
-done
-echo private-result
+    fs::write(&shim,r#"#!/usr/bin/env python3
+import json
+import os
+import time
+from pathlib import Path
+home=Path.home()
+objective=json.loads((Path(os.environ["POIMEN_SKILLS_DIR"])/"TASK.json").read_text())["objective"]
+root=Path(objective.split(" in ",1)[1].split(". Input",1)[0])
+assert (root/"objective").read_text()=="check"
+assert (root/"messages/3").read_text()=="selected"
+assert not (root/"files/later").exists()
+temp=home/"next-seen"
+temp.write_bytes((root/"files/code").read_bytes())
+temp.replace(home/"seen")
+for _ in range(150):
+    if (home/"release").exists():break
+    time.sleep(.1)
+if (home/"single-node").exists():
+    result={"deliveries":[],"complete":"destination-owned binding"}
+else:
+    result={"deliveries":[{"topic":"report-1","format":"text","value":"scoped test result"}],"complete":"checks complete"}
+Path("poimen-flow-result.json").write_text(json.dumps(result))
+print("private-result")
 "#).unwrap();
     fs::set_permissions(&shim, fs::Permissions::from_mode(0o700)).unwrap();
-    let _da = start_daemon(&a.0, None);
+    let local_bin = a.0.join("bin");
+    fs::create_dir(&local_bin).unwrap();
+    let local_shell = local_bin.join("claude");
+    fs::write(&local_shell, "#!/bin/sh\nexec /bin/sh -i\n").unwrap();
+    fs::set_permissions(&local_shell, fs::Permissions::from_mode(0o700)).unwrap();
+    let cfg = a.0.join("config/poimen/config.toml");
+    writeln!(
+        fs::OpenOptions::new().append(true).open(cfg).unwrap(),
+        "\n[flow]\ndemand_driven=true\n[vendors.claude]\ncommand=\"claude\"\nargs=[]\n"
+    )
+    .unwrap();
+    let _da = start_daemon(&a.0, Some(&local_bin));
     write_config(
         &b.0,
         &format!("{}[roles.tester]\nvendor = \"claude\"\n", bind()),
@@ -532,7 +596,16 @@ echo private-result
         );
         serde_json::from_slice(&out.stdout).unwrap()
     };
-    let call = |args: &[&str]| ok(run(&a.0, args));
+    let call = |args: &[&str]| {
+        let out = run(&a.0, args);
+        assert!(
+            out.status.success(),
+            "{}: {}",
+            args.iter().take(3).cloned().collect::<Vec<_>>().join(" "),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        ok(out)
+    };
     let made = call(&["thread", "create", "w1", "--cwd", work.to_str().unwrap()]);
     let t = made["thread"]["thread"].as_str().unwrap();
     let turn = uuid::Uuid::now_v7().to_string();
@@ -677,5 +750,687 @@ echo private-result
     let history = call(&["thread", "read", t]).to_string();
     assert_eq!(history.matches("Remote result").count(), 2);
     assert!(!history.contains("private-result"));
+    // The saved tester node follows the same scoped context launch over the live mesh.
+    // All account records and the provider shim live in this fixture's destination.
+    assert!(run(&b.0, &["workspace", "new"]).status.success());
+    let source = b.0.join("review.json");
+    fs::write(
+        &source,
+        include_str!("../../../tests/fixtures/flows/review.json"),
+    )
+    .unwrap();
+    let saved = ok(run(
+        &b.0,
+        &[
+            "library",
+            "w1",
+            "--user",
+            "save",
+            "review",
+            source.to_str().unwrap(),
+        ],
+    ));
+    let revision = saved["revision"].as_str().unwrap();
+    let grant = |rights: &str| {
+        ok(run(
+            &b.0,
+            &["mesh", "library", "grant", &origin, "user", rights],
+        ))
+    };
+    let launch = |plan: &Value| {
+        run(
+            &a.0,
+            &[
+                "thread",
+                "context",
+                "approve-library",
+                t,
+                plan["scope"]["attempt"].as_str().unwrap(),
+                plan["confirm"].as_str().unwrap(),
+                "user",
+                revision,
+                "checks",
+            ],
+        )
+    };
+    grant("read");
+    assert!(!launch(&preview("claude")).status.success());
+    grant("execute,remote-account");
+    assert!(!launch(&preview("claude")).status.success());
+    ok(run(&b.0, &["account", "add", "claude", "fixture"]));
+    ok(run(
+        &b.0,
+        &["account", "authorize", "fixture", "--peer", &origin],
+    ));
+    grant("execute");
+    assert!(!launch(&preview("claude")).status.success());
+    grant("execute,remote-account");
+    fs::remove_file(b.0.join("release")).unwrap();
+    call(&["thread", "mode", t, "ask"]);
+    let plan = preview("claude");
+    let attempt = plan["scope"]["attempt"].as_str().unwrap();
+    ok(launch(&plan));
+    wait_for_file(&b.0.join("seen"), "pinned library node");
+    // Disconnect a peer stream after admission, then re-deliver the exact
+    // dispatch over a new authenticated connection without another start permit.
+    use poimen_protocol::{
+        RequestBody, ResponseBody,
+        delegation::{DelegationReply, DelegationRequest},
+        netd::{ClientHello, DoorKind},
+        read_frame, write_frame,
+    };
+    let scope: poimen_protocol::v2::context::Scope =
+        serde_json::from_value(plan["scope"].clone()).unwrap();
+    let request = DelegationRequest::LibraryContextLaunch {
+        node: poimen_protocol::library_mesh::NodeRef {
+            scope: poimen_protocol::library_mesh::Scope::User,
+            revision: revision.into(),
+            node: "checks".into(),
+        },
+        request_id: scope.attempt,
+        fence: 1,
+        name: format!("context-{attempt}"),
+        scope: Box::new(scope),
+        permission_ceiling: "ask".into(),
+    };
+    let redeliver = || {
+        let mut client =
+            poimen_sdk::PoimenClient::connect(&poimen_daemon::socket_path(&a.0.join("run")))
+                .unwrap();
+        let ResponseBody::TerminalTicket { path, ticket } = client
+            .call(RequestBody::TerminalTicket {
+                peer: machine.clone(),
+            })
+            .unwrap()
+        else {
+            panic!("missing peer ticket")
+        };
+        let mut stream = std::os::unix::net::UnixStream::connect(path).unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        write_frame(
+            &mut stream,
+            &ClientHello {
+                ticket,
+                kind: DoorKind::Delegation,
+            },
+        )
+        .unwrap();
+        write_frame(&mut stream, &request).unwrap();
+        stream
+    };
+    drop(redeliver());
+    let receipt = read_frame::<_, DelegationReply>(&mut redeliver()).unwrap();
+    assert!(
+        matches!(receipt, DelegationReply::Launched { .. }),
+        "{receipt:?}"
+    );
+    assert_eq!(
+        receipt,
+        read_frame::<_, DelegationReply>(&mut redeliver()).unwrap()
+    );
+    ok(launch(&plan));
+    call(&["thread", "context", "revoke", t, attempt]);
+    assert!(!launch(&plan).status.success());
+    assert!(
+        matches!(read_frame::<_,DelegationReply>(&mut redeliver()).unwrap(),DelegationReply::Refused{code,..} if code=="cancelled")
+    );
+    let final_status = call(&["thread", "context", "status", t, attempt]);
+    assert_eq!(final_status["context"]["state"], "revoked");
+    assert!(final_status["context"]["result"].is_null());
+    let source = a.0.join("dispatch.toml");
+    fs::write(
+        &source,
+        r#"version=3
+coordinator="lead"
+[[nodes]]
+id="lead"
+role="brain"
+vendor="claude"
+[[nodes]]
+id="checks"
+role="tester"
+vendor="claude"
+inputs=[{name="task",format="text"}]
+[[relations]]
+kind="delegates"
+from="lead"
+output="result"
+to="checks"
+input="task"
+[[relations]]
+kind="reports"
+from="checks"
+to="lead"
+output="result"
+"#,
+    )
+    .unwrap();
+    call(&["account", "add", "claude", "local", "--default"]);
+    let saved = call(&[
+        "library",
+        "w1",
+        "--user",
+        "save",
+        "dispatch",
+        source.to_str().unwrap(),
+    ]);
+    let revision = saved["revision"].as_str().unwrap();
+    grant("read,write,execute,remote-account");
+    assert!(
+        run(&a.0, &["mesh", "library", "push", &machine, "user"])
+            .status
+            .success()
+    );
+    let mut config = fs::OpenOptions::new()
+        .append(true)
+        .open(a.0.join("config/poimen/config.toml"))
+        .unwrap();
+    writeln!(config, "\n[roles.tester]\nvendor=\"claude\"").unwrap();
+    for (name, high, recovery) in [("high", 1, 0), ("low", 100, 99)] {
+        writeln!(config,"\n[autonomy.{name}]\nenabled=true\nallowed_hosts=[\"local\",\"{machine}\"]\nallowed_providers=[\"claude\"]\nmax_transfer_bytes=1048576\n[autonomy.{name}.pressure]\nhigh_percent={high}\nrecovery_percent={recovery}").unwrap();
+    }
+    drop(config);
+    for (cancel_case, policy) in [(true, "high"), (false, "high"), (false, "low")] {
+        let run_id = uuid::Uuid::now_v7().to_string();
+        call(&[
+            "library",
+            "w1",
+            "--user",
+            "start",
+            saved["id"].as_str().unwrap(),
+            revision,
+            &run_id,
+            work.to_str().unwrap(),
+            "approved-input",
+            "dispatch checks",
+        ]);
+        let status = || call(&["pattern", "status", &run_id, "--workspace", "w1"]);
+        let end = Instant::now() + Duration::from_secs(20);
+        let state = loop {
+            let s = status();
+            if !s["agents"].as_array().unwrap().is_empty() {
+                break s;
+            }
+            assert!(Instant::now() < end, "lead was not admitted: {s}");
+            thread::sleep(Duration::from_millis(100));
+        };
+        let ticket = state["tickets"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|t| t["node_id"] == "checks")
+            .unwrap()["attempt_uid"]
+            .as_str()
+            .unwrap();
+        let plan = preview("claude");
+        let attach = |r: &str| {
+            run(
+                &a.0,
+                &[
+                    "thread",
+                    "context",
+                    "approve-library",
+                    t,
+                    plan["scope"]["attempt"].as_str().unwrap(),
+                    plan["confirm"].as_str().unwrap(),
+                    "user",
+                    r,
+                    "checks",
+                    ticket,
+                    "--when-busy",
+                    policy,
+                ],
+            )
+        };
+        assert!(!attach(&uuid::Uuid::now_v7().to_string()).status.success());
+        ok(attach(revision));
+        let topic = state["routes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|r| r["destination"] == "checks")
+            .unwrap()["topic"]
+            .as_str()
+            .unwrap();
+        let pane = state["agents"][0]["pane"].as_str().unwrap();
+        let out = a.0.join(format!("published-{run_id}"));
+        let publish = format!(
+            r#"{} --runtime-dir {} agent coord topic-publish --topic {} --message-uid {} --payload '{{"format":"text","value":"check"}}' >{} 2>&1"#,
+            BIN,
+            a.0.join("run").display(),
+            topic,
+            uuid::Uuid::now_v7(),
+            out.display()
+        );
+        assert!(
+            run(&b.0, &["mesh", "quota", &origin, "1", "1"])
+                .status
+                .success()
+        );
+        assert!(run(&a.0, &["pane", "run", pane, &publish]).status.success());
+        wait_for_file(&out, "coordinator publication");
+        if policy == "low" {
+            let end = Instant::now() + Duration::from_secs(20);
+            loop {
+                let s = status();
+                if s["remote"][ticket]["phase"] == "local"
+                    && s["agents"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .any(|a| a["node_id"] == "checks")
+                {
+                    break;
+                }
+                assert!(
+                    Instant::now() < end,
+                    "local candidate did not run: {s}, {:?}",
+                    fs::read_to_string(&out)
+                );
+                thread::sleep(Duration::from_millis(100));
+            }
+            assert!(
+                !b.0.join("run/context")
+                    .join(plan["scope"]["attempt"].as_str().unwrap())
+                    .exists()
+            );
+            call(&["pattern", "stop", &run_id, "--workspace", "w1"]);
+            continue;
+        }
+        let end = Instant::now() + Duration::from_secs(16);
+        loop {
+            let s = status();
+            let reason = s["tickets"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|t| t["node_id"] == "checks")
+                .unwrap()["reason"]
+                .as_str();
+            if reason.is_some() {
+                break;
+            }
+            assert!(
+                Instant::now() < end,
+                "missing queue cause: {s}, {:?}",
+                fs::read_to_string(&out)
+            );
+            thread::sleep(Duration::from_millis(100));
+        }
+        assert!(
+            !b.0.join("run/context")
+                .join(plan["scope"]["attempt"].as_str().unwrap())
+                .exists()
+        );
+        assert!(
+            run(&b.0, &["mesh", "quota", &origin, "1024", "3"])
+                .status
+                .success()
+        );
+        let end = Instant::now() + Duration::from_secs(25);
+        loop {
+            let s = status();
+            if s["remote"][ticket]["phase"] == "running" {
+                break;
+            }
+            assert!(Instant::now() < end, "remote node not launched: {s}");
+            thread::sleep(Duration::from_millis(100));
+        }
+        assert!(
+            status()["agents"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|n| n["node_id"] != "checks")
+        );
+        if !cancel_case {
+            fs::write(b.0.join("release"), "").unwrap();
+            let end = Instant::now() + Duration::from_secs(25);
+            loop {
+                let s = status();
+                if s["remote"][ticket]["phase"] == "finished" {
+                    assert_eq!(s["state"], "running", "{s}");
+                    break;
+                }
+                assert!(Instant::now() < end, "missing remote output: {s}");
+                thread::sleep(Duration::from_millis(100));
+            }
+            let complete = format!(
+                "{} --runtime-dir {} agent coord report-done --summary 'checked remote output'",
+                BIN,
+                a.0.join("run").display()
+            );
+            assert!(
+                run(&a.0, &["pane", "run", pane, &complete])
+                    .status
+                    .success()
+            );
+            let end = Instant::now() + Duration::from_secs(12);
+            loop {
+                let s = status();
+                if s["state"] == "done" {
+                    break;
+                }
+                assert!(
+                    Instant::now() < end,
+                    "lead could not complete remote result: {s}"
+                );
+                thread::sleep(Duration::from_millis(100));
+            }
+            continue;
+        }
+        call(&["pattern", "stop", &run_id, "--workspace", "w1"]);
+        let end = Instant::now() + Duration::from_secs(20);
+        loop {
+            let s = status();
+            if s["remote"][ticket]["phase"] == "cancelled" {
+                break;
+            }
+            assert!(
+                Instant::now() < end,
+                "remote cancellation not acknowledged: {s}"
+            );
+            thread::sleep(Duration::from_millis(100));
+        }
+        assert!(!attach(revision).status.success());
+    }
+    assert!(
+        run(&b.0, &["mesh", "quota", &origin, "1024", "3"])
+            .status
+            .success()
+    );
+    call(&["account", "unlink", "local", "--yes"]);
+    let grants = a.0.join("config/poimen/canvas-bindings.toml");
+    fs::write(
+        &grants,
+        format!("[workspace.w1]\ncwd={work:?}\nceiling=\"ask\"\nremote_nodes=[\"checks\"]\n"),
+    )
+    .unwrap();
+    fs::set_permissions(&grants, fs::Permissions::from_mode(0o600)).unwrap();
+    let src = a.0.join("remote-only.toml");
+    fs::write(
+        &src,
+        r#"version=3
+coordinator="checks"
+[[nodes]]
+id="checks"
+role="tester"
+vendor="claude"
+model="fixture"
+requires={billing="api_key",skills=["poimen-events"]}
+"#,
+    )
+    .unwrap();
+    let saved = call(&[
+        "library",
+        "w1",
+        "--user",
+        "save",
+        "remote-only",
+        src.to_str().unwrap(),
+    ]);
+    assert!(
+        run(&a.0, &["mesh", "library", "push", &machine, "user"])
+            .status
+            .success()
+    );
+    let run_id = uuid::Uuid::now_v7().to_string();
+    let args = [
+        "library",
+        "w1",
+        "--user",
+        "start",
+        saved["id"].as_str().unwrap(),
+        saved["revision"].as_str().unwrap(),
+        &run_id,
+        work.to_str().unwrap(),
+        "input",
+        "execute remotely",
+    ];
+    let review = call(&args);
+    let plan = &review["plan"];
+    assert_eq!(
+        plan["nodes"]["checks"]["placement"], "awaiting_remote_approval",
+        "{review}"
+    );
+    let mut confirmed = args.to_vec();
+    confirmed.extend(["--review", plan["review"].as_str().unwrap()]);
+    call(&confirmed);
+    let status = || call(&["pattern", "status", &run_id, "--workspace", "w1"]);
+    let state = status();
+    let ticket = state["tickets"][0]["attempt_uid"].as_str().unwrap();
+    assert!(
+        state["agents"].as_array().unwrap().is_empty()
+            && state["threads"].as_object().unwrap().is_empty()
+    );
+    let rejected = preview("claude");
+    let approve = |requested: &Value, extra: &[&str]| {
+        let mut args = vec![
+            "thread",
+            "context",
+            "approve-library",
+            t,
+            requested["scope"]["attempt"].as_str().unwrap(),
+            requested["confirm"].as_str().unwrap(),
+            "user",
+            saved["revision"].as_str().unwrap(),
+            "checks",
+        ];
+        args.extend_from_slice(extra);
+        run(&a.0, &args)
+    };
+    let denied = approve(&rejected, &[]);
+    assert!(
+        !denied.status.success()
+            && String::from_utf8_lossy(&denied.stderr).contains("billing_mismatch"),
+        "{}",
+        String::from_utf8_lossy(&denied.stderr)
+    );
+    assert!(
+        !b.0.join("run/context")
+            .join(rejected["scope"]["attempt"].as_str().unwrap())
+            .exists()
+    );
+    assert!(
+        run(&b.0, &["account", "unlink", "fixture", "--yes"])
+            .status
+            .success()
+    );
+    let profile = b.0.join("isolated-claude");
+    fs::DirBuilder::new().mode(0o700).create(&profile).unwrap();
+    ok(run(
+        &b.0,
+        &[
+            "account",
+            "add",
+            "claude",
+            "api",
+            "--access",
+            "api_key",
+            "--profile",
+            profile.to_str().unwrap(),
+        ],
+    ));
+    ok(run(
+        &b.0,
+        &["account", "authorize", "api", "--peer", &origin],
+    ));
+    writeln!(
+        fs::OpenOptions::new()
+            .append(true)
+            .open(b.0.join("config/poimen/config.toml"))
+            .unwrap(),
+        "\n[vendors.claude-api-acp]\ncommand={agent:?}\nargs=[\"flow_claude\"]"
+    )
+    .unwrap();
+    fs::write(b.0.join("single-node"), "").unwrap();
+    fs::write(b.0.join("release"), "").unwrap();
+    let authorized = preview("claude");
+    let conditional = approve(&authorized, &[ticket, "--when-busy", "prefer-local"]);
+    assert!(
+        !conditional.status.success()
+            && String::from_utf8_lossy(&conditional.stderr).contains("invalid_request"),
+        "remote-only tickets cannot fall back to local execution: {}",
+        String::from_utf8_lossy(&conditional.stderr)
+    );
+    let end = Instant::now() + Duration::from_secs(15);
+    loop {
+        let outcome = approve(&authorized, &[ticket]);
+        if outcome.status.success() {
+            break;
+        }
+        assert!(
+            Instant::now() < end,
+            "grant failed: {}",
+            String::from_utf8_lossy(&outcome.stderr)
+        );
+        thread::sleep(Duration::from_millis(100));
+    }
+    let end = Instant::now() + Duration::from_secs(35);
+    loop {
+        let s = status();
+        if s["state"] == "done" {
+            assert!(s["agents"].as_array().unwrap().is_empty());
+            break;
+        }
+        assert!(
+            s["state"] != "stalled" && Instant::now() < end,
+            "missing bound remote completion: {s}"
+        );
+        thread::sleep(Duration::from_millis(150));
+    }
     call(&["thread", "close", t]);
+}
+
+#[test]
+fn mesh_library_keyboard_review_merges_the_previewed_bytes_and_restores_history() {
+    use poimen_sdk::{PoimenClient, library_mesh::*};
+    use uuid::Uuid;
+    let a = Sandbox::new("review");
+    let _daemon = start_daemon(&a.0, None);
+    let src = include_str!("../../../tests/fixtures/flows/review.json");
+    let scope = Scope::User;
+    let mut client = PoimenClient::connect(&poimen_daemon::socket_path(&a.0.join("run"))).unwrap();
+    let first = Uuid::now_v7().to_string();
+    let mut revision = Revision {
+        pattern: Uuid::now_v7(),
+        name: "review".into(),
+        parents: vec![],
+        blob: source_digest(src.as_bytes()),
+        format: Format::Json,
+        deleted: false,
+        tags: vec![],
+        size: src.len() as u32,
+    };
+    client
+        .save_mesh_revision(&scope, &first, revision.clone(), src.as_bytes())
+        .unwrap();
+    let left = Uuid::now_v7().to_string();
+    revision.parents = vec![first];
+    revision.name = "renamed".into();
+    client
+        .save_mesh_revision(&scope, &left, revision.clone(), src.as_bytes())
+        .unwrap();
+    let right = Uuid::now_v7().to_string();
+    revision.name = "review".into();
+    revision.deleted = true;
+    client
+        .library_mesh(poimen_sdk::library_mesh::Command::Local {
+            request: PeerRequest::Transfer {
+                scope: scope.clone(),
+                action: Transfer::Offer {
+                    id: right.clone(),
+                    revision,
+                },
+            },
+        })
+        .unwrap();
+    let merged = src.replace("\"x\":0", "\"x\":9");
+    let file = a.0.join("merged.json");
+    fs::write(&file, &merged).unwrap();
+
+    // A real controlling PTY drives Crossterm and inspects the rendered choices.
+    let script = r#"
+import os, pty, sys, fcntl, termios, struct, select, time
+pid, fd=pty.fork()
+if pid==0:
+    fcntl.ioctl(0,termios.TIOCSWINSZ,struct.pack('HHHH',25,120,0,0))
+    os.execv(sys.argv[1],sys.argv[1:])
+def see(needle):
+    data=b''
+    deadline=time.monotonic()+10
+    while needle not in data:
+        if time.monotonic()>=deadline: raise RuntimeError((needle,data[-1000:]))
+        if select.select([fd],[],[],0.1)[0]: data+=os.read(fd,65536)
+try:
+    see(b'merge')
+    os.write(fd,b'm')
+    see(b'confirms')
+    os.write(fd,b'\r')
+    deadline=time.monotonic()+10
+    while True:
+        done,status=os.waitpid(pid,os.WNOHANG)
+        if done: break
+        if time.monotonic()>=deadline: raise TimeoutError("merge confirmation")
+        time.sleep(.02)
+    pid=0
+    assert os.waitstatus_to_exitcode(status)==0
+finally:
+    if pid:
+        os.kill(pid,9)
+        os.waitpid(pid,0)
+    os.close(fd)
+"#;
+    let out = std::process::Command::new("python3")
+        .args([
+            "-c",
+            script,
+            BIN,
+            "--runtime-dir",
+            a.0.join("run").to_str().unwrap(),
+            "mesh",
+            "library",
+            "review",
+            "user",
+            &left,
+            &right,
+            file.to_str().unwrap(),
+        ])
+        .env("XDG_CONFIG_HOME", a.0.join("config"))
+        .env("XDG_STATE_HOME", a.0.join("state"))
+        .env("HOME", &a.0)
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let heads = client.library_heads(&scope).unwrap();
+    assert_eq!(heads.len(), 1);
+    let mut parents = vec![left, right.clone()];
+    parents.sort();
+    assert_eq!(heads[0].revision.parents, parents);
+    assert_eq!(heads[0].revision.name, "renamed");
+    assert_eq!(
+        client.library_source(&scope, &heads[0]).unwrap(),
+        merged.as_bytes()
+    );
+    let restored = run(
+        &a.0,
+        &["mesh", "library", "restore", "user", &heads[0].id, &right],
+    );
+    assert!(
+        restored.status.success(),
+        "{}",
+        String::from_utf8_lossy(&restored.stderr)
+    );
+    let heads = client.library_heads(&scope).unwrap();
+    assert!(!heads[0].revision.deleted);
+    assert_eq!(
+        client.library_source(&scope, &heads[0]).unwrap(),
+        src.as_bytes()
+    );
 }

@@ -1,7 +1,79 @@
 {
   "$defs": {
+    "BindingRequirements": {
+      "additionalProperties": false,
+      "description": "Portable launch dependencies. Local accounts, model catalogs and host grants\nbelong to the executing machine and cannot be deserialized into this type.",
+      "properties": {
+        "billing": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "capabilities": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "skills": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        }
+      },
+      "type": "object"
+    },
     "Command": {
       "oneOf": [
+        {
+          "additionalProperties": false,
+          "properties": {
+            "action": {
+              "const": "lookup",
+              "type": "string"
+            },
+            "name": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "action",
+            "name"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "description": "Current heads in Studio order. A page never contains document bodies.",
+          "properties": {
+            "action": {
+              "const": "gallery",
+              "type": "string"
+            },
+            "anchor": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "offset": {
+              "format": "uint32",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "query": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "action",
+            "query",
+            "offset"
+          ],
+          "type": "object"
+        },
         {
           "additionalProperties": false,
           "properties": {
@@ -270,6 +342,54 @@
           "additionalProperties": false,
           "properties": {
             "action": {
+              "const": "review",
+              "type": "string"
+            },
+            "cwd": {
+              "type": "string"
+            },
+            "goal": {
+              "type": "string"
+            },
+            "id": {
+              "format": "uuid",
+              "type": "string"
+            },
+            "input_revision": {
+              "type": "string"
+            },
+            "options": {
+              "$ref": "#/$defs/LaunchOptions",
+              "default": {
+                "command_override": null,
+                "no_worktree": false
+              }
+            },
+            "revision": {
+              "format": "uuid",
+              "type": "string"
+            },
+            "task_uid": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
+          "required": [
+            "action",
+            "id",
+            "revision",
+            "cwd",
+            "input_revision",
+            "goal"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "action": {
               "const": "start",
               "type": "string"
             },
@@ -291,6 +411,13 @@
             },
             "input_revision": {
               "type": "string"
+            },
+            "options": {
+              "$ref": "#/$defs/LaunchOptions",
+              "default": {
+                "command_override": null,
+                "no_worktree": false
+              }
             },
             "request_id": {
               "format": "uuid",
@@ -400,6 +527,45 @@
           "required": [
             "action",
             "selection"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "action": {
+              "const": "approve_library",
+              "type": "string"
+            },
+            "attempt": {
+              "format": "uuid",
+              "type": "string"
+            },
+            "confirm": {
+              "type": "string"
+            },
+            "node": {
+              "$ref": "#/$defs/NodeRef"
+            },
+            "ticket": {
+              "format": "uuid",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "when_busy": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
+          "required": [
+            "action",
+            "attempt",
+            "confirm",
+            "node"
           ],
           "type": "object"
         },
@@ -826,6 +992,23 @@
         }
       ]
     },
+    "LaunchOptions": {
+      "additionalProperties": false,
+      "properties": {
+        "command_override": {
+          "default": null,
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "no_worktree": {
+          "default": false,
+          "type": "boolean"
+        }
+      },
+      "type": "object"
+    },
     "Manage": {
       "oneOf": [
         {
@@ -1010,6 +1193,16 @@
             "null"
           ]
         },
+        "requires": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/BindingRequirements"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
         "role": {
           "type": "string"
         },
@@ -1036,6 +1229,27 @@
       "required": [
         "id",
         "role"
+      ],
+      "type": "object"
+    },
+    "NodeRef": {
+      "additionalProperties": false,
+      "description": "Local project roots and account identifiers are excluded from the run reference.",
+      "properties": {
+        "node": {
+          "type": "string"
+        },
+        "revision": {
+          "type": "string"
+        },
+        "scope": {
+          "$ref": "#/$defs/Scope2"
+        }
+      },
+      "required": [
+        "scope",
+        "revision",
+        "node"
       ],
       "type": "object"
     },
@@ -3655,6 +3869,19 @@
         {
           "additionalProperties": false,
           "properties": {
+            "scope": {
+              "const": "bundled",
+              "type": "string"
+            }
+          },
+          "required": [
+            "scope"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
             "root": {
               "type": "string"
             },
@@ -3666,6 +3893,28 @@
           "required": [
             "scope",
             "root"
+          ],
+          "type": "object"
+        }
+      ]
+    },
+    "Scope2": {
+      "oneOf": [
+        {
+          "enum": [
+            "user"
+          ],
+          "type": "string"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "project": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "project"
           ],
           "type": "object"
         }

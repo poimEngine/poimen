@@ -1,7 +1,10 @@
 //! Flow v2 operator controls and authenticated agent context. The store is the
 //! authority for membership. No holder IPC while holding the writer lock.
+pub(in crate::server) mod bindings;
 pub(in crate::server) mod launch;
-mod relations;
+mod native;
+pub(in crate::server) mod relations;
+mod remote;
 mod scheduler;
 use super::{Shared, Store, err, handle_stop, lock, probe_with_timeout, session_dir};
 use crate::store::event_runs::{EventAgentRecord, EventRunRecord, EventRunState as State};
@@ -10,6 +13,7 @@ use poimen_protocol::{
     ErrorCode, ResponseBody,
     coordination::{Coordination, EventRunAction as Action},
 };
+pub(super) use remote::start as start_remote_scheduler;
 pub(super) use scheduler::start_scheduler;
 use serde_json::{Value, json};
 use std::{io, os::unix::net::UnixStream, time::Duration};
@@ -54,7 +58,10 @@ fn execute(shared: &Shared, conn: &UnixStream, action: Action) -> Outcome<Value>
             return Ok(json!({"ok":true,"runs":rows}));
         }
         Start { .. } => return launch::start(shared, Some(conn), action, None),
-        Status { run_uid, .. }
+        Graph { run_uid, .. }
+        | Evidence { run_uid, .. }
+        | Observe { run_uid, .. }
+        | Status { run_uid, .. }
         | Pause { run_uid, .. }
         | Resume { run_uid, .. }
         | Stop { run_uid, .. } => Uuid::parse_str(run_uid).map_err(invalid)?,
@@ -67,6 +74,30 @@ fn execute(shared: &Shared, conn: &UnixStream, action: Action) -> Outcome<Value>
             .filter(|r| Some(&r.workspace) == ws.as_ref())
             .ok_or_else(denied)?;
         let next = match action {
+            Graph { offset, .. } => {
+                let start = offset as usize;
+                let text = run
+                    .flow_json
+                    .get(start..)
+                    .ok_or_else(|| invalid("Invalid graph offset"))?;
+                let mut end = text.len().min(4096);
+                while !text.is_char_boundary(end) {
+                    end -= 1;
+                }
+                return Ok(json!({"text":&text[..end],"more":end<text.len()}));
+            }
+            Evidence { ref agent_name, .. } => {
+                return db.canvas_evidence(id, agent_name).map_err(internal);
+            }
+            Observe { after, .. } => {
+                let (cursor, agents) = db
+                    .canvas_members(id, i64::try_from(after).map_err(invalid)?)
+                    .map_err(internal)?;
+                return Ok(
+                    json!({"run_uid":id,"pattern":run.pattern_name,"state":run.state,
+                    "reason":run.reason,"cursor":cursor,"more":agents.len()==12,"agents":agents}),
+                );
+            }
             Status { .. } => return status(&db, &run),
             Pause { .. }
                 if matches!(run.state, State::Running | State::Stalled | State::Degraded) =>
@@ -126,15 +157,31 @@ fn status(db: &Store, r: &EventRunRecord) -> Outcome<Value> {
         "start":a.is_starter,"consumer_group":a.consumer_group,"blocked_reason":a.blocked_reason})
         })
         .collect();
+    let bindings: Option<Value> = db
+        .event_bindings(r.run_uid)
+        .map_err(internal)?
+        .map(|raw| serde_json::from_str(&raw))
+        .transpose()
+        .map_err(internal)?;
     let scheduled = db.schedule(r.run_uid).map_err(internal)?.is_some();
     let tickets = db.flow_tickets(r.run_uid).map_err(internal)?;
+    let mut threads = std::collections::BTreeMap::new();
+    let mut remote = std::collections::BTreeMap::new();
+    for ticket in &tickets {
+        if let Some(d) = db.flow_remote(ticket.attempt_uid).map_err(internal)? {
+            remote.insert(ticket.attempt_uid,json!({"node":d.node.node,"machine":d.context.machine,"assignment":d.context.assignment,"attempt":d.context.attempt,"phase":if d.local {"local"}else{d.phase.as_str()},"policy":d.policy}));
+        }
+        if let Some(uid) = db.native_thread_for(ticket.attempt_uid).map_err(internal)? {
+            threads.insert(ticket.node_id.clone(), uid);
+        }
+    }
     let topics = db
         .list_bus_topics(Some(&r.workspace), Some(r.run_uid))
         .map_err(internal)?;
     Ok(
         json!({"ok":true,"run_uid":r.run_uid,"workspace":r.workspace,"pattern":r.pattern_name,"goal":r.goal,
-        "state":r.state,"reason":r.reason,"task_uid":r.task_uid,"agents":rows,"topics":topics,
-        "origin":db.flow_origin_ids(r.run_uid).map_err(internal)?, "routes":db.flow_route_descriptors(r.run_uid).map_err(internal)?, "schedule":if scheduled {"on_demand"} else {"eager"}, "tickets":tickets}),
+        "state":r.state,"reason":r.reason,"task_uid":r.task_uid,"bindings":bindings,"remote":remote,"agents":rows,"topics":topics,
+        "origin":db.flow_origin_ids(r.run_uid).map_err(internal)?, "routes":db.flow_route_descriptors(r.run_uid).map_err(internal)?, "threads":threads,"schedule":if scheduled {"on_demand"} else {"eager"}, "tickets":tickets}),
     )
 }
 

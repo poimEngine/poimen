@@ -89,7 +89,7 @@ fn denied_binding(node: &str, vendor: &str) -> Failure {
     )
 }
 
-fn step(shared: &Shared) -> io::Result<bool> {
+fn step(shared: &std::sync::Arc<Shared>) -> io::Result<bool> {
     lock(&shared.store).expire_flow_consultations(now())?;
     let retiring = lock(&shared.store).retiring_flow_holder(now())?;
     if let Some((attempt, session)) = retiring {
@@ -103,8 +103,9 @@ fn step(shared: &Shared) -> io::Result<bool> {
         }
         lock(&shared.store).defer_flow_cleanup(attempt, now() + 2000)?;
     }
+    let native_advanced = super::native::advance(shared)?;
     let Some(ticket) = lock(&shared.store).claim_flow_ticket(now())? else {
-        return Ok(false);
+        return Ok(native_advanced);
     };
     let attempt = ticket.attempt_uid;
     let run = ticket.run_uid;
@@ -136,7 +137,7 @@ fn step(shared: &Shared) -> io::Result<bool> {
     Ok(true)
 }
 
-fn spawn(shared: &Shared, t: &FlowTicket) -> Outcome<()> {
+fn spawn(shared: &std::sync::Arc<Shared>, t: &FlowTicket) -> Outcome<()> {
     let (run, options) = {
         let db = lock(&shared.store);
         if !db
@@ -154,6 +155,24 @@ fn spawn(shared: &Shared, t: &FlowTicket) -> Outcome<()> {
                 .ok_or_else(denied)?,
         )
     };
+    let remote = lock(&shared.store)
+        .flow_remote(t.attempt_uid)
+        .map_err(internal)?;
+    if let Some(remote) = remote
+        && !remote.local
+    {
+        if let Some(name) = &remote.policy {
+            match super::super::capacity_tasks::prefer_local_flow(shared, &remote.context, name) {
+                Ok(true) => lock(&shared.store)
+                    .select_local_flow(t.attempt_uid)
+                    .map_err(internal)?,
+                Ok(false) => return super::remote::launch(shared, t, remote),
+                Err(why) => return Err((ErrorCode::ResourceCapacity, why.into())),
+            }
+        } else {
+            return super::remote::launch(shared, t, remote);
+        }
+    }
     let dir = Path::new(&run.cwd);
     let root = poimen_config::config_root(
         std::env::var_os("XDG_CONFIG_HOME").as_deref(),
@@ -177,16 +196,37 @@ fn spawn(shared: &Shared, t: &FlowTicket) -> Outcome<()> {
         ));
     }
     let flow = Flow::from_json(run.flow_json.as_bytes()).map_err(invalid)?;
-    if options.plan_hash
-        != binding_hash(
+    let (team, snapshot) = if flow.requires_bindings() {
+        let team = bindings::preflight(
+            &shared.cfg.runtime_dir,
             &cfg,
+            &flow,
             &root,
             dir,
-            &flow,
             &run.workspace,
-            options.command.is_some(),
-        )?
-    {
+        )?;
+        let hash = bindings::snapshot_id(&team)?;
+        (team, hash)
+    } else {
+        (
+            bindings::Team::default(),
+            binding_hash(
+                &cfg,
+                &root,
+                dir,
+                &flow,
+                &run.workspace,
+                options.command.is_some(),
+            )?,
+        )
+    };
+    if team.deferred.contains_key(&t.node_id) {
+        return Err((
+            ErrorCode::ResourceCapacity,
+            format!("{}: awaiting a scoped remote execution grant", t.node_id),
+        ));
+    }
+    if options.plan_hash != snapshot {
         return Err((
             ErrorCode::PermissionDenied,
             "configuration, skill or account binding changed after confirmation".into(),
@@ -202,6 +242,12 @@ fn spawn(shared: &Shared, t: &FlowTicket) -> Outcome<()> {
         let routes = super::relations::routes(flow.compile_relationships().map_err(invalid)?);
         super::relations::connect(&mut node, &flow.coordinator, &routes);
     }
+    if flow.version == poimen_domain::flow::VERSION_V3
+        && options.command.is_none()
+        && let Some(bound) = team.get(&node.id)
+    {
+        return super::native::open(shared, t, &run, &node, &cfg, options.no_worktree, bound);
+    }
     let workspace = run.workspace.parse().map_err(invalid)?;
     launch::Launch {
         shared,
@@ -212,6 +258,7 @@ fn spawn(shared: &Shared, t: &FlowTicket) -> Outcome<()> {
         },
         workspace,
         config: &cfg,
+        bindings: &team,
         root: &root,
         run: &run,
         no_worktree: options.no_worktree,

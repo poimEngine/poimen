@@ -1,0 +1,51 @@
+version = 3
+coordinator = "lead"
+
+[[nodes]]
+id = "lead"
+role = "brain"
+vendor = "claude"
+requires = {billing = "api_key"}
+model = "fixture"
+output = "text"
+
+[[nodes]]
+id = "coder"
+role = "coder"
+vendor = "codex"
+requires = {billing = "subscription"}
+model = "fixture"
+inputs = [{name="brief", format="text"}]
+output = "text"
+
+[[nodes]]
+id = "review"
+role = "reviewer"
+vendor = "codex"
+requires = {billing = "subscription"}
+model = "fixture"
+inputs = [{name="brief", format="text"}]
+output = "text"
+
+[[relations]]
+kind="delegates"
+from="lead"
+output="result"
+to="coder"
+input="brief"
+
+[[relations]]
+kind="delegates"
+from="lead"
+output="result"
+to="review"
+input="brief"
+
+[[relations]]
+kind="consults"
+from="coder"
+to="review"
+request_output="result"
+reply_output="result"
+max_iterations=1
+timeout_secs=120

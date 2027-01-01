@@ -6,6 +6,7 @@ mod backend;
 pub mod capacity;
 mod chat;
 pub mod commands;
+mod display_metrics;
 pub mod focus;
 pub mod git_changes;
 pub mod layout;
@@ -23,3 +24,5 @@ pub mod work;
 pub mod workspace_tree;
 
 pub use backend::run_tui;
+
+pub mod library_conflict;

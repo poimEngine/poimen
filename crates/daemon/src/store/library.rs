@@ -1,4 +1,5 @@
 //! The SQLite head, immutable source and file projection intent change atomically.
+mod gallery;
 pub(super) mod outputs;
 use super::{Store, now_ms};
 use crate::controllers::patterns::result_hash;
@@ -39,7 +40,7 @@ fn row(r: &Row<'_>) -> rusqlite::Result<Entry> {
             .map_err(|_| rusqlite::Error::InvalidQuery)?,
     })
 }
-fn find(c: &Connection, scope: &str, id: Uuid, rev: Option<Uuid>) -> Result<Entry> {
+pub(super) fn find(c: &Connection, scope: &str, id: Uuid, rev: Option<Uuid>) -> Result<Entry> {
     let sql = format!(
         "SELECT {COLUMNS} FROM flow_revisions r WHERE scope=? AND id=? AND (?3 IS NULL OR rev=?3) ORDER BY seq DESC LIMIT 1"
     );
@@ -70,6 +71,8 @@ pub(crate) fn valid_edit(edit: &Edit) -> Result<()> {
     }
     poimen_config::validate_slug(&edit.name).map_err(|_| "invalid_request")
 }
+pub(crate) const BUNDLED_SCOPE: &str = "bundled";
+
 fn projection(
     tx: &Transaction<'_>,
     scope: &str,
@@ -77,6 +80,9 @@ fn projection(
     prior: Option<&str>,
     target: Option<&str>,
 ) -> Result<()> {
+    if scope == BUNDLED_SCOPE {
+        return Ok(());
+    }
     db(tx.execute(
         "INSERT INTO flow_projections(scope,name,format,prior,target) VALUES (?,?,?,?,?)
         ON CONFLICT(scope,name,format) DO UPDATE SET target=excluded.target",
@@ -86,16 +92,17 @@ fn projection(
 }
 
 #[derive(Clone)]
-struct Details {
-    schema: u32,
-    roles: String,
+pub(super) struct Details {
+    pub(super) schema: u32,
+    pub(super) roles: String,
 }
 
-fn append(
+pub(super) fn append(
     tx: &Transaction<'_>,
     scope: &str,
     previous: Option<&Entry>,
     entry: &mut Entry,
+    revision: Uuid,
     details: &Details,
 ) -> Result<()> {
     if db(tx.query_row(
@@ -107,7 +114,7 @@ fn append(
         return Err("name_conflict");
     }
     entry.parent = previous.map(|e| e.revision);
-    entry.revision = Uuid::now_v7();
+    entry.revision = revision;
     db(tx.execute("INSERT INTO flow_revisions(scope,id,rev,parent,name,format,digest,length,deleted,tags,roles,schema_version,created_ms)
         VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)",params![scope,entry.id.to_string(),entry.revision.to_string(),entry.parent.map(|v|v.to_string()),entry.name,entry.format.extension(),entry.digest,entry.length,entry.deleted,serde_json::to_string(&entry.tags).map_err(|_|"internal")?,details.roles,details.schema,now_ms()]))?;
     entry.sequence = tx.last_insert_rowid() as u64;
@@ -197,7 +204,15 @@ impl Store {
             "INSERT OR IGNORE INTO flow_sources VALUES(?,?,?)",
             params![entry.digest, source, entry.length],
         ))?;
-        append(&tx, scope, previous.as_ref(), &mut entry, &details)?;
+        gallery::index_source(&tx, &entry.digest, entry.format, &flow)?;
+        append(
+            &tx,
+            scope,
+            previous.as_ref(),
+            &mut entry,
+            Uuid::now_v7(),
+            &details,
+        )?;
         db(tx.commit())?;
         Ok(entry)
     }
@@ -253,6 +268,7 @@ impl Store {
             scope,
             (!duplicate).then_some(&head),
             &mut entry,
+            Uuid::now_v7(),
             &details,
         )?;
         db(tx.commit())?;
@@ -379,7 +395,7 @@ fn page_size(limit: u8) -> Result<usize> {
 }
 
 impl Store {
-    fn library_named(&self, scope: &str, name: &str) -> Result<Option<Entry>> {
+    pub(crate) fn library_named(&self, scope: &str, name: &str) -> Result<Option<Entry>> {
         let sql = format!(
             "SELECT {COLUMNS} FROM flow_heads h JOIN flow_revisions r ON r.rev=h.rev WHERE h.scope=? AND h.name=? AND h.deleted=0"
         );
@@ -395,6 +411,54 @@ impl Store {
         revision: Uuid,
     ) -> Result<String> {
         Ok(find(&self.conn, scope, id, Some(revision))?.name)
+    }
+
+    pub(crate) fn library_bundled(&mut self) -> Result<()> {
+        use std::sync::OnceLock;
+        type Catalog = (String, Vec<(&'static str, String)>);
+        static CATALOG: OnceLock<Catalog> = OnceLock::new();
+        if CATALOG.get().is_none() {
+            let mut sources = Vec::new();
+            let mut index = String::new();
+            for (&name, flow) in poimen_config::builtin_typed_templates() {
+                let source =
+                    poimen_config::patterns::preview_toml(flow).map_err(|_| "invalid_graph")?;
+                index.push_str(name);
+                index.push(':');
+                index.push_str(&result_hash(&source));
+                index.push('\n');
+                sources.push((name, source));
+            }
+            let _ = CATALOG.set((result_hash(&index), sources));
+        }
+        let (digest, sources) = CATALOG.get().ok_or("internal")?;
+        let installed: bool = db(self.conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM flow_bundled_catalog WHERE digest=?)",
+            [digest],
+            |r| r.get(0),
+        ))?;
+        if installed {
+            return Ok(());
+        }
+        for (name, source) in sources {
+            self.import_file(BUNDLED_SCOPE, name, Format::Toml, source)?;
+        }
+        let entries = {
+            let mut q = db(self
+                .conn
+                .prepare("SELECT id,rev,name FROM flow_heads WHERE scope=? AND deleted=0"))?;
+            db(db(q.query_map([BUNDLED_SCOPE], |r| {
+                Ok((uuid_at(r, 0)?, uuid_at(r, 1)?, r.get::<_, String>(2)?))
+            }))?
+            .collect::<rusqlite::Result<Vec<_>>>())?
+        };
+        for (id, revision, name) in entries {
+            if !poimen_config::builtin_typed_templates().contains_key(name.as_str()) {
+                self.library_change(BUNDLED_SCOPE, id, revision, Change::Delete)?;
+            }
+        }
+        db(self.conn.execute("INSERT INTO flow_bundled_catalog(singleton,digest) VALUES (1,?) ON CONFLICT(singleton) DO UPDATE SET digest=excluded.digest",[digest]))?;
+        Ok(())
     }
 
     pub(crate) fn library_check_files(
@@ -436,6 +500,18 @@ impl Store {
     }
     fn import_file(&mut self, scope: &str, name: &str, format: Format, source: &str) -> Result<()> {
         let head = self.library_named(scope, name)?;
+        if head.is_none()
+            && super::library_mesh::retired_file(
+                &self.conn,
+                scope,
+                name,
+                format.extension(),
+                &result_hash(source),
+            )
+            .map_err(|_| "storage_error")?
+        {
+            return Ok(());
+        }
         if head.as_ref().is_some_and(|e| e.format != format) {
             return Err("name_conflict");
         }
@@ -595,8 +671,8 @@ fn limits(c: &Connection, scope: &str) -> Result<(u32, u64)> {
         (f.retention_days, f.artifact_quota_bytes)
     }))
 }
-fn charged(c: &Connection, scope: &str) -> Result<u64> {
-    db(c.query_row("SELECT (SELECT coalesce(sum(length),0) FROM flow_sources WHERE digest IN (SELECT digest FROM flow_revisions WHERE scope=?1)) + (SELECT coalesce(sum(length),0) FROM flow_output_blobs WHERE scope=?1)",[scope],|r|r.get(0)))
+pub(super) fn charged(c: &Connection, scope: &str) -> Result<u64> {
+    db(c.query_row("SELECT (SELECT coalesce(sum(length),0) FROM flow_sources WHERE digest IN (SELECT digest FROM flow_revisions WHERE scope=?1 UNION SELECT b.digest FROM library_mesh_blobs b WHERE b.scope=coalesce((SELECT scope FROM library_mesh_bindings WHERE local_scope=?1),CASE WHEN ?1='user' THEN 'user' END))) + (SELECT coalesce(sum(length),0) FROM flow_output_blobs WHERE scope=?1) + (SELECT coalesce(sum(reserved),0) FROM library_mesh_pending WHERE scope=coalesce((SELECT scope FROM library_mesh_bindings WHERE local_scope=?1),CASE WHEN ?1='user' THEN 'user' END))",[scope],|r|r.get(0)))
 }
 impl Store {
     pub(crate) fn library_configure(
@@ -615,6 +691,12 @@ impl Store {
         Ok(())
     }
     pub(crate) fn library_storage(&mut self, scope: &str, collect: bool) -> Result<Answer> {
+        if collect {
+            super::library_mesh::before_collection(&self.conn, scope).map_err(|e| match e {
+                super::library_mesh::Error::Quota => "quota_exceeded",
+                _ => "storage_error",
+            })?;
+        }
         let tx = db(self.conn.transaction())?;
         let (days, _) = limits(&tx, scope)?;
         let now = now_ms();

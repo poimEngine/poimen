@@ -3,7 +3,7 @@
 //! Topics are visually distinguished by frame shape (`╔═══╗` double-line in Unicode,
 //! `====` / `< ... >` angled frame in ASCII) and `#` prefix without relying on color.
 
-use poimen_domain::flow::Flow;
+use poimen_domain::flow::{Connection, Flow, Relation, VERSION_V3};
 
 /// Total selectable items in the diagram: agents `0..nodes.len()`, then topics `nodes.len()..`.
 pub fn len(flow: &Flow) -> usize {
@@ -22,6 +22,37 @@ pub fn label(flow: &Flow, idx: usize) -> String {
         format!("#{}", t.name)
     } else {
         String::new()
+    }
+}
+
+fn relation_route(relation: &Relation) -> (&str, &str, String) {
+    match relation {
+        Relation::Feeds(c) | Relation::Delegates(c) => {
+            let kind = if matches!(relation, Relation::Feeds(_)) {
+                "feeds"
+            } else {
+                "delegates"
+            };
+            (
+                &c.from,
+                &c.to,
+                format!("{kind}: {}.{} -> {}.{}", c.from, c.output, c.to, c.input),
+            )
+        }
+        Relation::Reports { from, to, output } => {
+            (from, to, format!("reports: {from}.{output} -> {to}"))
+        }
+        Relation::Consults {
+            from,
+            to,
+            request_output,
+            reply_output,
+            ..
+        } => (
+            from,
+            to,
+            format!("consults: {from}.{request_output} <-> {to}.{reply_output}"),
+        ),
     }
 }
 
@@ -97,6 +128,10 @@ pub fn remove(flow: &mut Flow, idx: usize) -> Option<String> {
         let removed = flow.nodes.remove(idx);
         flow.edges
             .retain(|e| e.from != removed.id && e.to != removed.id);
+        flow.relations.retain(|r| {
+            let (from, to, _) = relation_route(r);
+            from != removed.id && to != removed.id
+        });
         if flow.coordinator == removed.id {
             flow.coordinator = flow.nodes.first().map(|n| n.id.clone()).unwrap_or_default();
         }
@@ -127,6 +162,19 @@ pub fn rename(flow: &mut Flow, idx: usize, new_name: &str) -> Result<(), String>
         let old = std::mem::replace(&mut flow.nodes[idx].id, new_name.to_owned());
         if flow.coordinator == old {
             flow.coordinator = new_name.to_owned();
+        }
+        for r in &mut flow.relations {
+            let (from, to) = match r {
+                Relation::Delegates(c) | Relation::Feeds(c) => (&mut c.from, &mut c.to),
+                Relation::Reports { from, to, .. } | Relation::Consults { from, to, .. } => {
+                    (from, to)
+                }
+            };
+            for endpoint in [from, to] {
+                if *endpoint == old {
+                    *endpoint = new_name.to_owned();
+                }
+            }
         }
         for edge in &mut flow.edges {
             if edge.from == old {
@@ -188,6 +236,11 @@ pub fn routes(flow: &Flow) -> Vec<[Option<usize>; 3]> {
     for e in &flow.edges {
         let idx = |id: &str| flow.nodes.iter().position(|n| n.id == id);
         rows.push([idx(&e.from), None, idx(&e.to)]);
+    }
+    for r in &flow.relations {
+        let (from, to, _) = relation_route(r);
+        let index = |id: &str| flow.nodes.iter().position(|n| n.id == id);
+        rows.push([index(from), None, index(to)]);
     }
     for i in 0..flow.nodes.len() {
         if !rows.iter().any(|r| r.contains(&Some(i))) {
@@ -569,6 +622,18 @@ pub fn render_tree(
             n.effective_replicas(),
             n.effective_consumer_group()
         ));
+        for edge in flow.edges.iter().filter(|e| e.from == n.id) {
+            lines.push(format!(
+                "     {}.out -> {}.{}",
+                edge.from, edge.to, edge.input
+            ));
+        }
+        for r in &flow.relations {
+            let (from, _, label) = relation_route(r);
+            if from == n.id {
+                lines.push(format!("     {label}"));
+            }
+        }
         if !n.publishes.is_empty() {
             let arrow = if ascii { "pub ->" } else { "pub →" };
             lines.push(format!(
@@ -691,5 +756,342 @@ mod tests {
         assert_eq!(f.nodes[1].consumes, ["jobs"]);
         remove(&mut f, 2);
         assert!(f.nodes[0].publishes.is_empty());
+    }
+}
+
+use poimen_domain::flow::{Edge, Input, Position};
+use std::collections::BTreeMap;
+
+/// A node has one typed output. A dependency addresses one named target input.
+pub fn wire_port(flow: &mut Flow, from: usize, to: usize, port: &str) -> Result<String, String> {
+    wire_output(flow, from, to, "result", port)
+}
+
+pub fn wire_output(
+    flow: &mut Flow,
+    from: usize,
+    to: usize,
+    output: &str,
+    port: &str,
+) -> Result<String, String> {
+    if from == to {
+        return Err("Select a different target".into());
+    }
+    poimen_config::validate_slug(port)?;
+    let src = flow.nodes.get(from).ok_or("Missing source")?;
+    let dst = flow.nodes.get(to).ok_or("Missing target")?;
+    if flow.version == VERSION_V3 {
+        let format = if output == "result" {
+            &src.output
+        } else {
+            &src.outputs
+                .iter()
+                .find(|p| p.name == output)
+                .ok_or("Unknown output port")?
+                .format
+        }
+        .clone();
+        let feed = Connection {
+            from: src.id.clone(),
+            output: output.into(),
+            to: dst.id.clone(),
+            input: port.into(),
+        };
+        let label = format!("{}.{} -> {}.{}", src.id, output, dst.id, port);
+        if let Some(i) = flow
+            .relations
+            .iter()
+            .position(|r| matches!(r, Relation::Feeds(c) | Relation::Delegates(c) if c == &feed))
+        {
+            flow.relations.remove(i);
+            return Ok(format!("Disconnected {label}"));
+        }
+        if flow.relations.iter().any(|r| matches!(r, Relation::Feeds(c) | Relation::Delegates(c) if c.to==dst.id && c.input==port)) {
+            return Err("Input already has a producer".into());
+        }
+        if let Some(input) = dst.inputs.iter().find(|i| i.name == port) {
+            if input.format != format {
+                return Err(format!(
+                    "Port expects {}, source produces {format}",
+                    input.format
+                ));
+            }
+        } else {
+            flow.nodes[to].inputs.push(Input {
+                name: port.into(),
+                format,
+            });
+        }
+        flow.relations.push(Relation::Feeds(feed));
+        return Ok(format!("Connected {label}"));
+    }
+    let edge = Edge {
+        from: src.id.clone(),
+        to: dst.id.clone(),
+        input: port.to_owned(),
+    };
+    let route = format!("{}.out -> {}.{}", src.id, dst.id, port);
+    if let Some(i) = flow.edges.iter().position(|e| e == &edge) {
+        flow.edges.remove(i);
+        return Ok(format!("Disconnected {route}"));
+    }
+    if flow
+        .edges
+        .iter()
+        .any(|e| e.to == dst.id && (e.input == port || e.from == src.id))
+    {
+        return Err("Input or dependency is already connected".into());
+    }
+    let format = src.output.clone();
+    if let Some(input) = dst.inputs.iter().find(|i| i.name == port) {
+        if input.format != format {
+            return Err(format!(
+                "Port expects {}, source produces {format}",
+                input.format
+            ));
+        }
+    } else {
+        flow.nodes[to].inputs.push(Input {
+            name: port.to_owned(),
+            format,
+        });
+    }
+    flow.edges.push(edge);
+    Ok(format!("Connected {route}"))
+}
+
+pub fn position(flow: &Flow, index: usize) -> Position {
+    flow.nodes
+        .get(index)
+        .and_then(|n| n.position.clone())
+        .unwrap_or(Position {
+            x: 2 + (index as i32 % 3) * 24,
+            y: 2 + (index as i32 / 3) * 6,
+        })
+}
+
+struct CanvasLink {
+    from: usize,
+    to: usize,
+    label: String,
+}
+
+/// Retained graph coordinates and incidence lists. Selection and panning reuse this layout.
+#[derive(Default)]
+pub struct CanvasLayout {
+    points: Vec<Position>,
+    labels: Vec<String>,
+    links: Vec<CanvasLink>,
+    incident: Vec<Vec<usize>>,
+}
+
+impl CanvasLayout {
+    pub fn new(flow: &Flow) -> Self {
+        let count = len(flow);
+        let mut layout = Self {
+            points: (0..count).map(|i| position(flow, i)).collect(),
+            labels: flow
+                .nodes
+                .iter()
+                .map(|n| n.id.clone())
+                .chain(flow.topics.iter().map(|t| format!("#{}", t.name)))
+                .collect(),
+            links: Vec::new(),
+            incident: vec![Vec::new(); count],
+        };
+        let nodes: BTreeMap<_, _> = flow
+            .nodes
+            .iter()
+            .enumerate()
+            .map(|(i, n)| (n.id.as_str(), i))
+            .collect();
+        let topics: BTreeMap<_, _> = flow
+            .topics
+            .iter()
+            .enumerate()
+            .map(|(i, t)| (t.name.as_str(), flow.nodes.len() + i))
+            .collect();
+        let mut link = |from: usize, to: usize, label: String| {
+            let idx = layout.links.len();
+            layout.incident[from].push(idx);
+            layout.incident[to].push(idx);
+            layout.links.push(CanvasLink { from, to, label });
+        };
+        for r in &flow.relations {
+            let (from, to, label) = relation_route(r);
+            if let (Some(&a), Some(&b)) = (nodes.get(from), nodes.get(to)) {
+                link(a, b, label);
+            }
+        }
+        for e in &flow.edges {
+            if let (Some(&a), Some(&b)) = (nodes.get(e.from.as_str()), nodes.get(e.to.as_str())) {
+                link(a, b, format!("{}.out -> {}.{}", e.from, e.to, e.input));
+            }
+        }
+        for (i, n) in flow.nodes.iter().enumerate() {
+            for t in &n.publishes {
+                if let Some(&j) = topics.get(t.as_str()) {
+                    link(i, j, format!("{}.pub -> #{t}", n.id));
+                }
+            }
+            for t in &n.consumes {
+                if let Some(&j) = topics.get(t.as_str()) {
+                    link(j, i, format!("#{t} -> {}.sub", n.id));
+                }
+            }
+        }
+        layout
+    }
+
+    pub fn ports(&self, index: usize) -> impl Iterator<Item = &str> {
+        self.incident
+            .get(index)
+            .into_iter()
+            .flatten()
+            .map(|i| self.links[*i].label.as_str())
+    }
+}
+
+pub struct Viewport {
+    origin: (f64, f64),
+    scale: f64,
+    size: (u16, u16),
+    background: Option<Vec<String>>,
+}
+
+impl Default for Viewport {
+    fn default() -> Self {
+        Self {
+            origin: (0., 0.),
+            scale: 1.,
+            size: (80, 16),
+            background: None,
+        }
+    }
+}
+
+impl Viewport {
+    pub fn invalidate(&mut self) {
+        self.background = None;
+    }
+    pub fn pan(&mut self, dx: i32, dy: i32) {
+        self.origin.0 += f64::from(dx) / self.scale;
+        self.origin.1 += f64::from(dy) / self.scale;
+        self.invalidate();
+    }
+    pub fn zoom(&mut self, factor: f64) {
+        self.scale = (self.scale * factor).clamp(1e-10, 8.);
+        self.invalidate();
+    }
+    pub fn fit(&mut self, layout: &CanvasLayout) {
+        let Some(first) = layout.points.first() else {
+            return;
+        };
+        let (mut min_x, mut max_x, mut min_y, mut max_y) = (first.x, first.x, first.y, first.y);
+        for p in &layout.points {
+            min_x = min_x.min(p.x);
+            max_x = max_x.max(p.x);
+            min_y = min_y.min(p.y);
+            max_y = max_y.max(p.y);
+        }
+        self.scale = (f64::from(self.size.0.saturating_sub(18).max(1))
+            / (f64::from(max_x) - f64::from(min_x)).max(1.))
+        .min(
+            f64::from(self.size.1.saturating_sub(3).max(1))
+                / (f64::from(max_y) - f64::from(min_y)).max(1.),
+        )
+        .min(1.);
+        self.origin = (
+            f64::from(min_x) - 1. / self.scale,
+            f64::from(min_y) - 1. / self.scale,
+        );
+        self.invalidate();
+    }
+
+    fn screen(&self, p: &Position) -> (i64, i64) {
+        (
+            ((f64::from(p.x) - self.origin.0) * self.scale).round() as i64,
+            ((f64::from(p.y) - self.origin.1) * self.scale).round() as i64,
+        )
+    }
+
+    pub fn paint(
+        &mut self,
+        frame: &mut ratatui::Frame<'_>,
+        area: ratatui::layout::Rect,
+        layout: &CanvasLayout,
+        selected: usize,
+        source: Option<usize>,
+    ) {
+        use ratatui::style::{Modifier, Style};
+        if self.size != (area.width, area.height) {
+            self.size = (area.width, area.height);
+            self.invalidate();
+        }
+        let w = i64::from(area.width);
+        let h = i64::from(area.height);
+        if self.background.is_none() {
+            let mut grid: Vec<Vec<u8>> = (0..h)
+                .map(|y| {
+                    (0..w)
+                        .map(|x| if x % 3 == 0 && y % 2 == 0 { b'.' } else { b' ' })
+                        .collect()
+                })
+                .collect();
+            let mut put = |x: i64, y: i64, b: u8| {
+                if (0..w).contains(&x) && (0..h).contains(&y) {
+                    grid[y as usize][x as usize] = b;
+                }
+            };
+            for link in &layout.links {
+                let (x, y) = self.screen(&layout.points[link.from]);
+                let (tx, ty) = self.screen(&layout.points[link.to]);
+                // Clip before iterating. Coordinates in imported documents can span all of i32.
+                if (0..h).contains(&y) {
+                    for cx in x.min(tx).max(0)..=x.max(tx).min(w - 1) {
+                        put(cx, y, b'-');
+                    }
+                }
+                if (0..w).contains(&tx) {
+                    for cy in y.min(ty).max(0)..=y.max(ty).min(h - 1) {
+                        put(tx, cy, b'|');
+                    }
+                }
+                if y == ty {
+                    put(tx - (tx - x).signum(), ty, if tx > x { b'>' } else { b'<' });
+                } else {
+                    put(tx, ty - (ty - y).signum(), if ty > y { b'v' } else { b'^' });
+                }
+            }
+            for (i, label) in layout.labels.iter().enumerate() {
+                let (x, y) = self.screen(&layout.points[i]);
+                for (j, b) in format!("[{label}]").bytes().take(18).enumerate() {
+                    put(x + j as i64, y, b);
+                }
+            }
+            self.background = Some(
+                grid.into_iter()
+                    .map(|row| String::from_utf8_lossy(&row).into_owned())
+                    .collect(),
+            );
+        }
+        for (y, row) in self.background.as_ref().unwrap().iter().enumerate() {
+            frame
+                .buffer_mut()
+                .set_string(area.x, area.y + y as u16, row, Style::default());
+        }
+        for (idx, mark) in [(source, "+"), (Some(selected), ">")] {
+            if let Some(p) = idx.and_then(|i| layout.points.get(i)) {
+                let (x, y) = self.screen(p);
+                if (0..w).contains(&x) && (0..h).contains(&y) {
+                    frame.buffer_mut().set_string(
+                        area.x + x as u16,
+                        area.y + y as u16,
+                        mark,
+                        Style::default().add_modifier(Modifier::REVERSED),
+                    );
+                }
+            }
+        }
     }
 }

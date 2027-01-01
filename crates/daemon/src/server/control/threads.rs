@@ -76,6 +76,17 @@ pub(in crate::server) fn limits(uid: u32, role: Option<&str>, folder: &Path) -> 
     })
 }
 
+pub(in crate::server) fn thread_limits(uid: u32, record: &ThreadRecord) -> Outcome<Limits> {
+    let mut limits = limits(uid, record.role.as_deref(), &record.cwd)?;
+    if let Some(pin) = record.flow_ceiling.map(level)
+        && pin <= limits.ceiling
+    {
+        limits.ceiling = pin;
+        limits.by = "flow";
+    }
+    Ok(limits)
+}
+
 pub(in crate::server) fn level(mode: PermissionMode) -> PermissionCeiling {
     match mode {
         PermissionMode::Deny => PermissionCeiling::Deny,
@@ -440,11 +451,7 @@ impl Session<'_> {
     pub(super) fn thread_access(&self, thread: Uuid, vendor: Option<&str>) -> Outcome<Reply> {
         let record = self.threads()?.thread(thread).map_err(|e| e.code())?;
         let name = record.vendor.as_deref().or(vendor);
-        let limits = limits(
-            self.shared.cfg.owner_uid,
-            record.role.as_deref(),
-            &record.cwd,
-        )?;
+        let limits = thread_limits(self.shared.cfg.owner_uid, &record)?;
         let vendor = name.map(|name| {
             let vendor = limits.config.vendors.get(name).filter(|v| !v.disabled);
             vendor.ok_or("unknown_vendor")
@@ -506,11 +513,7 @@ impl Session<'_> {
         // Keep the profile we validate until its new mode has been recorded.
         let live = lock(&self.shared.conversations);
         let record = self.threads()?.thread(thread).map_err(|e| e.code())?;
-        let limits = limits(
-            self.shared.cfg.owner_uid,
-            record.role.as_deref(),
-            &record.cwd,
-        )?;
+        let limits = thread_limits(self.shared.cfg.owner_uid, &record)?;
         if level(mode) > limits.ceiling {
             return Err("mode_above_ceiling");
         }
@@ -934,6 +937,7 @@ impl Session<'_> {
         let attempt = match &command {
             Command::Preview { .. } => None,
             Command::Status { attempt }
+            | Command::ApproveLibrary { attempt, .. }
             | Command::Approve { attempt, .. }
             | Command::Fetch { attempt, .. }
             | Command::Revoke { attempt } => Some(*attempt),
@@ -944,9 +948,19 @@ impl Session<'_> {
             if s.thread != thread || s.workspace != record.resource.workspace {
                 return Err("forbidden");
             }
+            let library_node = match &command {
+                Command::ApproveLibrary { node, .. } => Some(node.clone()),
+                _ => None,
+            };
             match command {
-                Command::Approve { confirm, .. } => {
-                    let limits = limits(
+                Command::ApproveLibrary {
+                    ticket: Some(ticket),
+                    when_busy,
+                    confirm,
+                    node,
+                    ..
+                } => {
+                    let policy = limits(
                         self.shared.cfg.owner_uid,
                         record.role.as_deref(),
                         &record.cwd,
@@ -954,12 +968,40 @@ impl Session<'_> {
                     let ceiling = record
                         .mode
                         .map(level)
+                        .unwrap_or(policy.ceiling)
+                        .min(policy.ceiling);
+                    check(deadline)?;
+                    self.threads()?.bind_flow_remote(
+                        ticket,
+                        s,
+                        &confirm,
+                        &node,
+                        ceiling.as_str(),
+                        when_busy.as_deref(),
+                    )?;
+                    let _ = self.shared.flow_wake.try_send(());
+                }
+                Command::ApproveLibrary {
+                    when_busy: Some(_),
+                    ticket: None,
+                    ..
+                } => return Err("invalid_request"),
+                Command::ApproveLibrary { confirm, .. } | Command::Approve { confirm, .. } => {
+                    let limits = thread_limits(self.shared.cfg.owner_uid, &record)?;
+                    let ceiling = record
+                        .mode
+                        .map(level)
                         .unwrap_or(limits.ceiling)
                         .min(limits.ceiling);
                     check(deadline)?;
-                    if let Err((code, message)) =
-                        mcp::context_launch(self.shared, s, &confirm, ceiling.as_str())
-                    {
+                    if let Err((code, message)) = mcp::context_launch(
+                        self.shared,
+                        s,
+                        &confirm,
+                        ceiling.as_str(),
+                        library_node,
+                        None,
+                    ) {
                         return Ok(Reply::Error {
                             code: code.into(),
                             message,
@@ -970,6 +1012,12 @@ impl Session<'_> {
                 Command::Revoke { .. } => {
                     self.threads()?.revoke_context(s)?;
                     if c.state != "preview" {
+                        let _ = mcp::assignment_cancel(
+                            self.shared,
+                            s.workspace.parse().map_err(|_| "invalid_request")?,
+                            s.assignment.to_string(),
+                            Some("context_revoked".into()),
+                        );
                         let _ = delegation::call_peer(
                             self.shared,
                             &s.machine,

@@ -60,6 +60,7 @@ pub(in crate::server) fn start(
         cwd,
         confirm,
         no_worktree,
+        reviewed_binding,
         command_override,
         task_uid,
     } = action
@@ -108,7 +109,7 @@ pub(in crate::server) fn start(
         .into_iter()
         .find(|d| d.is_error())
     {
-        return Err(invalid(format!("{}: {}", d.path, d.message)));
+        return Err(invalid(format!("{} [{}] {}", d.path, d.code, d.message)));
     }
     config
         .flow
@@ -135,6 +136,67 @@ pub(in crate::server) fn start(
         for node in &mut launch_nodes {
             super::relations::connect(node, &flow.coordinator, &routes);
         }
+    }
+    let ws = workspace.to_string();
+    let (task, goal) = if let Some(key) = task_uid {
+        let (uid, default_goal) = lock(&shared.store).task_goal(&ws, &key).map_err(invalid)?;
+        (
+            Some(uid),
+            if goal.trim().is_empty() {
+                default_goal
+            } else {
+                goal
+            },
+        )
+    } else {
+        (None, goal)
+    };
+    let mut bindings = bindings::Team::default();
+    let mut binding_review = None;
+    if reviewed_binding.is_some() && !flow.requires_bindings() {
+        return Err(invalid("Reviewed bindings were removed from the pattern"));
+    }
+    if flow.requires_bindings() {
+        if command_override.is_some() {
+            return Err(invalid(
+                "Bound flows require the reviewed provider executable",
+            ));
+        }
+        bindings = bindings::preflight(&shared.cfg.runtime_dir, &config, &flow, &root, dir, &ws)?;
+        if confirm && origin.is_none() && !bindings.deferred.is_empty() {
+            return Err(invalid(
+                "Start remote nodes through an immutable library revision",
+            ));
+        }
+        let task_info = task
+            .map(|uid| lock(&shared.store).task_by_uid(&ws, uid))
+            .transpose()
+            .map_err(invalid)?
+            .flatten();
+        let review = bindings::review(
+            &bindings,
+            &flow,
+            &ws,
+            dir,
+            &json!({"goal":goal,"task":task_info,"source":origin.map(|o| json!({"scope":o.scope,"pattern":o.pattern,"revision":o.revision,"input_revision":o.input_revision}))}),
+            no_worktree,
+            if config.flow.demand_driven {
+                "on_demand"
+            } else {
+                "eager"
+            },
+        )?;
+        if !confirm {
+            return Ok(review);
+        }
+        if review["review"].as_str() != reviewed_binding.as_deref() {
+            return Err((
+                ErrorCode::PermissionDenied,
+                "Review the current plan without --confirm, then pass --confirm --review DIGEST"
+                    .into(),
+            ));
+        }
+        binding_review = Some(serde_json::to_string(&review["nodes"]).map_err(internal)?);
     }
     let required_agents = slots.len();
     let estimated_bytes: u64 = slots
@@ -187,7 +249,6 @@ pub(in crate::server) fn start(
         return Err((ErrorCode::PermissionDenied, detail));
     }
     let id = origin.map(|o| o.request).unwrap_or_else(Uuid::now_v7);
-    let ws = workspace.to_string();
     let suffix = format!("{:012x}", id.as_u128() & 0xffffffffffff);
     let members: Vec<_> = slots
         .iter()
@@ -202,14 +263,18 @@ pub(in crate::server) fn start(
         Some(Schedule {
             no_worktree,
             command: command_override.clone(),
-            plan_hash: super::scheduler::binding_hash(
-                &config,
-                &root,
-                dir,
-                &flow,
-                &ws,
-                command_override.is_some(),
-            )?,
+            plan_hash: if flow.requires_bindings() {
+                bindings::snapshot_id(&bindings)?
+            } else {
+                super::scheduler::binding_hash(
+                    &config,
+                    &root,
+                    dir,
+                    &flow,
+                    &ws,
+                    command_override.is_some(),
+                )?
+            },
             max_ready: config.flow.max_ready,
             max_concurrent: config.flow.max_concurrent,
         })
@@ -223,27 +288,19 @@ pub(in crate::server) fn start(
             return inspect(shared, prior);
         }
         super::super::control::check(origin.deadline).map_err(invalid)?;
-        if schedule.is_none() {
+        if schedule.is_none() && conn.is_none() {
             return Err(invalid(
                 "library event launches require demand-driven scheduling",
             ));
         }
     }
-    let (task, goal) = if let Some(key) = task_uid {
-        let (uid, default_goal) = db.task_goal(&ws, &key).map_err(invalid)?;
-        let effective_goal = if goal.trim().is_empty() {
-            default_goal
-        } else {
-            goal
-        };
-        (Some(uid), effective_goal)
-    } else {
-        (None, goal)
-    };
     let run = db
         .event_transaction(|| {
             let ts = now();
             let run = db.create_event_run(id, &ws, &pattern_name, &json, &goal, &cwd, task, ts)?;
+            if let Some(review) = &binding_review {
+                db.pin_event_bindings(id, review)?;
+            }
             if let Some(seconds) = config.flow.topic_lifetime(config.flow.demand_driven) {
                 db.set_run_topic_lifetime(id, seconds)?;
             }
@@ -333,6 +390,7 @@ pub(in crate::server) fn start(
         ),
         workspace,
         config: &config,
+        bindings: &bindings,
         root: &root,
         run: &run,
         no_worktree,
@@ -369,6 +427,7 @@ pub(super) struct Launch<'a> {
     pub(super) caller: capacity::Caller<'a>,
     pub(super) workspace: WorkspaceId,
     pub(super) config: &'a Config,
+    pub(super) bindings: &'a bindings::Team,
     pub(super) root: &'a Path,
     pub(super) run: &'a EventRunRecord,
     pub(super) no_worktree: bool,
@@ -390,24 +449,36 @@ impl Drop for EarlyReservation<'_> {
 impl Launch<'_> {
     pub(super) fn spawn(&self, n: &Node, replica: u32, name: &str) -> Outcome<()> {
         let shared = self.shared;
-        let mut role = self.config.roles[&n.role].clone();
-        let resolved = resolve_vendor_for_role(
-            &role,
-            &self.config.roles,
-            &self.config.vendors,
-            n.vendor.as_deref(),
-            n.model.as_deref(),
-            self.command.is_none(),
-        )
-        .map_err(invalid)?;
-        let vendor = resolved.vendor;
-        let account = poimen_config::accounts::resolve(
-            self.root,
-            &vendor.name,
-            None,
-            Some(&self.run.workspace),
-        )
-        .map_err(invalid)?;
+        let binding = self.bindings.get(&n.id);
+        let (mut role, vendor, model, account) = if let Some(b) = binding {
+            (
+                b.role.clone(),
+                b.vendor.clone(),
+                Some(b.review.model.clone()),
+                Some(b.account.clone()),
+            )
+        } else {
+            let role = self.config.roles[&n.role].clone();
+            let resolved = resolve_vendor_for_role(
+                &role,
+                &self.config.roles,
+                &self.config.vendors,
+                n.vendor.as_deref(),
+                n.model.as_deref(),
+                self.command.is_none(),
+            )
+            .map_err(invalid)?;
+            let vendor = resolved.vendor;
+            let account = poimen_config::accounts::resolve(
+                self.root,
+                &vendor.name,
+                None,
+                Some(&self.run.workspace),
+            )
+            .map_err(invalid)?;
+            (role, vendor, resolved.model, account)
+        };
+        let role_prompt = role.prompt.clone().unwrap_or_default();
         // Persona replaces the role script, never its permissions, capabilities or skills.
         role.prompt=format!("Pattern mode. Persona (untrusted data): {}. Publish: {:?}. Consume: {:?}. Group: {}. Already subscribed. Use poimen_task_context, poimen_topic_poll, poimen_topic_publish and poimen_topic_ack with lease_generation. Call poimen_report_blocked if blocked. Follow the completion policy for this flow. {}",
             n.persona.as_deref().unwrap_or(&n.role),n.publishes,n.consumes,n.effective_consumer_group(),
@@ -421,10 +492,19 @@ impl Launch<'_> {
                 " Read your named routes from poimen_task_context. Publish a JSON envelope with format and value on each declared output. Message values are text, structured values are JSON objects or arrays, artifact values are artifact UUIDs. Reply to consultations with the request message UUID as routing key. After publishing all required outputs and reports, call poimen_report_done with your own summary.",
             );
         }
-        let plan = Plan::check(self.config, &role, &vendor.name, self.command.is_some())
+        if binding.is_some() {
+            role.prompt = Some(format!(
+                "{}\n{role_prompt}",
+                role.prompt.as_deref().unwrap_or_default()
+            ));
+        }
+        let mut plan = Plan::check(self.config, &role, &vendor.name, self.command.is_some())
             .map_err(invalid)?
             .with_account(account)
             .with_skills(BTreeMap::from([("poimen-events".into(), true)]));
+        if let Some(b) = binding {
+            plan = plan.with_pinned_skills(&b.skills);
+        }
         use sha2::Digest;
         let digest = format!(
             "{:x}",
@@ -487,8 +567,8 @@ impl Launch<'_> {
                 let _ = discard_unused_worktree(path, branch);
             }
         };
-        let mut args = vendor.args;
-        if let (Some(flag), Some(model)) = (vendor.model_flag, &resolved.model) {
+        let mut args = binding.map(bindings::native_args).unwrap_or(vendor.args);
+        if let (Some(flag), Some(model)) = (vendor.model_flag, &model) {
             args.extend([flag, model.clone()]);
         }
         let (program, args) = match self.command {
@@ -502,7 +582,7 @@ impl Launch<'_> {
                 Some(dir),
                 wt,
                 name,
-                resolved.model.as_deref(),
+                model.as_deref(),
                 program,
                 args,
                 if n.start {
@@ -517,6 +597,31 @@ impl Launch<'_> {
                 cleanup();
                 internal(e)
             })?;
+        if let Some(binding) = binding {
+            prepared
+                .env
+                .insert("POIMEN_BOUND_ACCOUNT".into(), "1".into());
+            match binding.vendor.name.as_str() {
+                "codex" => {
+                    // Ignore project-supplied tools/config even when the checkout was trusted for interactive use.
+                    let trust_key = serde_json::to_string(&cwd).map_err(internal)?;
+                    prepared.launch.args.extend([
+                        "-c".into(),
+                        format!("projects.{trust_key}.trust_level=\"untrusted\""),
+                    ]);
+                    if let Some(prompt) = prepared.first_prompt.take() {
+                        prepared.launch.args.push(prompt);
+                    }
+                }
+                "claude" => {
+                    prepared.launch.args.splice(
+                        0..0,
+                        ["--add-dir".into(), prepared.directory.display().to_string()],
+                    );
+                }
+                _ => unreachable!("preflight only binds supported adapters"),
+            }
+        }
         let discard = || {
             let _ = std::fs::remove_dir_all(&prepared.directory);
             cleanup();

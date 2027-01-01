@@ -162,6 +162,8 @@ pub enum EventRunAction {
         #[serde(default)]
         no_worktree: bool,
         #[serde(default, skip_serializing_if = "Option::is_none")]
+        reviewed_binding: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
         command_override: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         task_uid: Option<String>,
@@ -173,6 +175,24 @@ pub enum EventRunAction {
             with = "opt_workspace_id"
         )]
         workspace: Option<WorkspaceId>,
+    },
+    Graph {
+        #[serde(with = "workspace_id")]
+        workspace: WorkspaceId,
+        run_uid: String,
+        offset: u32,
+    },
+    Evidence {
+        #[serde(with = "workspace_id")]
+        workspace: WorkspaceId,
+        run_uid: String,
+        agent_name: String,
+    },
+    Observe {
+        #[serde(with = "workspace_id")]
+        workspace: WorkspaceId,
+        run_uid: String,
+        after: u64,
     },
     Status {
         #[serde(with = "workspace_id")]
@@ -201,6 +221,9 @@ impl EventRunAction {
         match self {
             Self::List { workspace } => *workspace,
             Self::Start { workspace, .. }
+            | Self::Graph { workspace, .. }
+            | Self::Evidence { workspace, .. }
+            | Self::Observe { workspace, .. }
             | Self::Status { workspace, .. }
             | Self::Pause { workspace, .. }
             | Self::Resume { workspace, .. }
@@ -449,6 +472,11 @@ impl Coordination {
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
 pub enum TaskAction {
+    /// Select the library name to resolve when opening Patterns Studio for this task.
+    SelectPattern {
+        id: String,
+        name: String,
+    },
     List {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         state: Option<String>,

@@ -100,9 +100,14 @@ pub fn parse_toml(source: &str) -> Result<Flow, String> {
     Ok(flow)
 }
 
+/// Read an authoring document with the same file and size checks as the resolver.
+pub fn read_pattern_source(path: &Path) -> Result<String, String> {
+    read_limited(path, MAX_DOCUMENT_BYTES as u64, None)
+        .map_err(|e| format!("{}: {e}", path.display()))
+}
+
 pub fn load_unchecked(path: &Path) -> Result<Flow, String> {
-    let source = read_limited(path, MAX_DOCUMENT_BYTES as u64, None)
-        .map_err(|e| format!("{}: {e}", path.display()))?;
+    let source = read_pattern_source(path)?;
     match path.extension().and_then(|ext| ext.to_str()) {
         Some("json") => parse_json_unchecked(source.as_bytes()),
         Some("toml") => parse_toml_unchecked(&source),
@@ -244,6 +249,18 @@ pub fn resolve_pattern(
     })
 }
 
+/// Only a genuinely absent typed pattern may fall through to the ordered-role launcher.
+pub fn resolve_for_launch(
+    root: &Path,
+    cwd: &Path,
+    name: &str,
+) -> Result<Option<ResolvedPattern>, String> {
+    if validate_slug(name).is_ok() && pattern_layers(root, cwd, name)?.is_empty() {
+        return Ok(None);
+    }
+    resolve_pattern(root, cwd, name).map(Some)
+}
+
 /// List every typed pattern visible across `project > user > built-in`, returning the winning layer.
 pub fn resolve_all_patterns(
     config_root: &Path,
@@ -301,8 +318,27 @@ pub fn save_pattern(
     flow: &Flow,
     overwrite: bool,
 ) -> Result<PathBuf, String> {
+    save_pattern_text(
+        config_root,
+        cwd,
+        scope,
+        name,
+        &preview_toml(flow)?,
+        overwrite,
+    )
+}
+
+/// Save validated authoring text verbatim, including comments and layout.
+pub fn save_pattern_text(
+    config_root: &Path,
+    cwd: &Path,
+    scope: PatternScope,
+    name: &str,
+    content: &str,
+    overwrite: bool,
+) -> Result<PathBuf, String> {
     validate_slug(name)?;
-    flow.validate()?;
+    parse_toml(content)?;
     let dir = scope.dir(config_root, cwd);
     check_root(&dir).map_err(|e| e.to_string())?;
     let path = dir.join(format!("{name}.toml"));
@@ -311,10 +347,6 @@ pub fn save_pattern(
             "pattern '{name}' already exists in {} scope (pass --force to overwrite)",
             scope.as_str()
         ));
-    }
-    let content = toml::to_string_pretty(flow).map_err(|e| e.to_string())?;
-    if content.len() > MAX_DOCUMENT_BYTES {
-        return Err("pattern exceeds 1 MiB".into());
     }
     write_private(&path, content.as_bytes(), overwrite).map_err(|e| e.to_string())?;
     Ok(path)
@@ -620,6 +652,7 @@ pub fn compile_relationship_plan(flow: &Flow, config: &Config) -> Result<Relatio
 }
 
 fn validate_role_bindings(flow: &Flow, config: &Config, diags: &mut Vec<Diagnostic>) {
+    let native = flow.version == poimen_domain::flow::VERSION_V3 && flow.requires_bindings();
     if flow.version == VERSION_V3 {
         let agents: BTreeMap<_, _> = flow.nodes.iter().map(|n| (n.id.as_str(), n)).collect();
         for (i, relation) in flow.relations.iter().enumerate() {
@@ -667,6 +700,7 @@ fn validate_role_bindings(flow: &Flow, config: &Config, diags: &mut Vec<Diagnost
         }
         if let Some(declared) = node.max_permission_ceiling.as_deref()
             && let Some(declared_ceiling) = PermissionCeiling::parse_str(declared)
+            && node.requires.is_none()
             && role.ceiling() > declared_ceiling
         {
             diags.push(Diagnostic::error(
@@ -707,12 +741,20 @@ fn validate_role_bindings(flow: &Flow, config: &Config, diags: &mut Vec<Diagnost
                     ));
                 }
                 Some(vspec) => {
-                    let adapter = vspec.adapter();
+                    let execution_vendor = if native {
+                        crate::bindings::native_backend(req_vendor)
+                            .and_then(|name| config.vendors.get(name))
+                    } else {
+                        Some(vspec)
+                    };
                     let missing: Vec<_> = role
                         .required_capabilities
                         .iter()
                         .copied()
-                        .filter(|cap| !adapter.capabilities().contains(cap))
+                        .filter(|cap| {
+                            !execution_vendor
+                                .is_some_and(|v| v.adapter().capabilities().contains(cap))
+                        })
                         .collect();
                     if !missing.is_empty() {
                         diags.push(Diagnostic::error(
@@ -724,7 +766,8 @@ fn validate_role_bindings(flow: &Flow, config: &Config, diags: &mut Vec<Diagnost
                             ),
                         ));
                     }
-                    if vspec.acp_mode.is_some()
+                    if !native
+                        && vspec.acp_mode.is_some()
                         && let Err(reason) = vspec.mode(None, role.ceiling())
                     {
                         diags.push(Diagnostic::error(
@@ -752,6 +795,22 @@ fn validate_role_bindings(flow: &Flow, config: &Config, diags: &mut Vec<Diagnost
                         ));
                     }
                 }
+            }
+        }
+
+        if let Some(req) = &node.requires
+            && let Some(vendor) = config.vendors.get(effective_vendor_name)
+        {
+            for name in &req.capabilities {
+                let cap = serde::de::value::StrDeserializer::<serde::de::value::Error>::new(name);
+                let code =
+                    match <poimen_providers::Capability as serde::Deserialize>::deserialize(cap) {
+                        Ok(cap) if vendor.adapter().require(&[cap]).is_ok() => continue,
+                        Ok(_) => "missing_capability",
+                        Err(_) => "unknown_capability",
+                    };
+                diags.push(Diagnostic::error(format!("{base}.requires.capabilities"), code,
+                    format!("Select a supported adapter capability; {effective_vendor_name} cannot provide {name}")));
             }
         }
 
@@ -927,6 +986,15 @@ pub fn preview_toml(flow: &Flow) -> Result<String, String> {
 /// A directory selected by a local operator for standalone pattern sources.
 pub fn check_library_dir(dir: &Path) -> std::io::Result<bool> {
     check_root(dir)
+}
+
+/// A recovery record contains at most one raw document and its last graph, JSON escaped.
+pub fn read_private_canvas_draft(path: &Path) -> std::io::Result<String> {
+    read_limited(
+        path,
+        16 * MAX_DOCUMENT_BYTES as u64,
+        Some(crate::load::euid()),
+    )
 }
 
 pub fn read_library_source(path: &Path) -> std::io::Result<String> {

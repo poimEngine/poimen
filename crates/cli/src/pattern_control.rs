@@ -3,7 +3,10 @@
 use crate::json_cli::{CliError, control_error};
 use poimen_daemon::{adapters::read_bundle, controllers::patterns::result_hash};
 use poimen_protocol::v2::{Operation, Reply};
-use poimen_sdk::ControlClient;
+use poimen_sdk::{
+    ControlClient,
+    library::{FlowLaunch, LaunchOptions, Scope},
+};
 use serde_json::{Value, json};
 use std::{
     io::Read,
@@ -13,7 +16,7 @@ use std::{
 use uuid::Uuid;
 
 fn usage() -> CliError {
-    CliError::Usage{json:true,message:"usage: poimen pattern start FILE --workspace W --revision REV [--request-id UUIDv7] -- GOAL... | status W RUN | cancel/resume W RUN [--request-id UUIDv7] | output W RUN NODE | submit | consult REF [--request-id UUIDv7]".into()}
+    CliError::Usage{json:true,message:"usage: poimen pattern start FILE|@NAME --workspace W --revision REV [--request-id UUIDv7] [--task UID] [--source-revision UUID] [--preview | --review DIGEST] -- GOAL... | status W RUN | cancel/resume W RUN [--request-id UUIDv7] | output W RUN NODE | submit | consult REF [--request-id UUIDv7]".into()}
 }
 fn input(message: impl ToString) -> CliError {
     CliError::JsonRuntime {
@@ -65,27 +68,101 @@ pub(crate) fn simulate(runtime: &Path) -> Result<(), CliError> {
     send(runtime, submit(&job, payload)?)
 }
 
+pub(crate) struct StoredRun {
+    pub workspace: String,
+    pub cwd: String,
+    pub goal: String,
+    pub task_uid: Option<String>,
+    pub input_revision: String,
+    pub revision: Option<Uuid>,
+    pub request_id: Uuid,
+    pub options: LaunchOptions,
+}
+
+impl StoredRun {
+    pub(crate) fn plan(
+        self,
+        runtime: &Path,
+        pattern: &poimen_config::patterns::ResolvedPattern,
+    ) -> Result<(FlowLaunch, ControlClient), CliError> {
+        use poimen_config::patterns::PatternTier;
+        let scope = match pattern.tier {
+            PatternTier::Project => Scope::Project {
+                root: self.cwd.clone(),
+            },
+            PatternTier::User => Scope::User,
+            PatternTier::Builtin => Scope::Bundled,
+        };
+        let deadline = Instant::now() + Duration::from_secs(30);
+        let mut client =
+            ControlClient::connect_until(&poimen_daemon::socket_path(runtime), deadline)
+                .map_err(control_error)?;
+        let head = client
+            .flow_head_until(&self.workspace, &scope, &pattern.name, deadline)
+            .map_err(control_error)?;
+        Ok((
+            FlowLaunch {
+                workspace: self.workspace,
+                cwd: self.cwd,
+                revision: self.revision.unwrap_or(head.revision),
+                id: head.id,
+                scope,
+                request_id: self.request_id,
+                options: self.options,
+                goal: self.goal,
+                task_uid: self.task_uid,
+                input_revision: self.input_revision,
+            },
+            client,
+        ))
+    }
+}
+
+pub(crate) fn print_review(plan: &FlowLaunch, client: &mut ControlClient) -> Result<(), CliError> {
+    let mut review = plan
+        .review(client, Instant::now() + Duration::from_secs(30))
+        .map_err(control_error)?;
+    let meta = json!({"workspace":plan.workspace,"scope":plan.scope,"id":plan.id,
+        "revision":plan.revision,"request_id":plan.request_id,"input_revision":plan.input_revision,"task_uid":plan.task_uid,"goal":plan.goal,"cwd":plan.cwd,"options":plan.options});
+    let details = review.as_object_mut().ok_or_else(usage)?;
+    details.extend(meta.as_object().expect("JSON object").clone());
+    println!("{review}");
+    Ok(())
+}
+
 pub(crate) fn run(runtime: &Path, args: &[String]) -> Result<(), CliError> {
     let op = match args {
         [cmd, file, rest @ ..] if cmd == "start" => {
             let split = rest.iter().position(|v| v == "--").ok_or_else(usage)?;
             let goal = rest[split + 1..].join(" ");
-            if goal.trim().is_empty() {
-                return Err(usage());
-            }
+
             let flags = &rest[..split];
             let mut workspace: Option<String> = None;
             let mut revision: Option<String> = None;
             let mut req_args: Vec<String> = Vec::new();
+            let mut preview = false;
+            let mut reviewed = None;
+            let mut source_revision = None;
+            let mut task = None;
             let mut idx = 0;
             while idx < flags.len() {
                 let flag = flags[idx].as_str();
+                if flag == "--preview" && !preview {
+                    preview = true;
+                    idx += 1;
+                    continue;
+                }
                 if idx + 1 >= flags.len() {
                     return Err(usage());
                 }
                 let val = &flags[idx + 1];
                 match flag {
                     "--workspace" if workspace.is_none() => workspace = Some(val.clone()),
+                    "--task" if task.is_none() => task = Some(val.clone()),
+                    "--review" if reviewed.is_none() => reviewed = Some(val.clone()),
+                    "--source-revision" if source_revision.is_none() => {
+                        source_revision = Some(val.parse().map_err(|_| usage())?)
+                    }
                     "--revision" if revision.is_none() => revision = Some(val.clone()),
                     "--request-id" if req_args.is_empty() => {
                         req_args.push(flags[idx].clone());
@@ -103,7 +180,58 @@ pub(crate) fn run(runtime: &Path, args: &[String]) -> Result<(), CliError> {
                 .into_os_string()
                 .into_string()
                 .map_err(|_| input("invalid cwd"))?;
-            let flow = poimen_config::catalog::load_reference(file).map_err(input)?;
+            if goal.trim().is_empty() && task.is_none() {
+                return Err(usage());
+            }
+            let root = poimen_config::config_root(
+                std::env::var_os("XDG_CONFIG_HOME").as_deref(),
+                std::env::var_os("HOME").as_deref(),
+            )
+            .map_err(input)?;
+            let pattern = poimen_config::patterns::resolve_pattern(&root, Path::new(&cwd), file)
+                .map_err(input)?;
+            if !pattern.layers.is_empty() {
+                let (plan, mut client) = StoredRun {
+                    workspace,
+                    cwd,
+                    goal,
+                    task_uid: task,
+                    revision: source_revision,
+                    input_revision: revision,
+                    request_id: request(&req_args)?,
+                    options: Default::default(),
+                }
+                .plan(runtime, &pattern)?;
+                if preview {
+                    return print_review(&plan, &mut client);
+                }
+                if reviewed.is_none()
+                    && (pattern.flow.is_event_driven()
+                        || pattern.flow.version == poimen_domain::flow::VERSION_V3)
+                {
+                    return Err(input(
+                        "preview the flow with --preview and supply --review DIGEST",
+                    ));
+                }
+                let (uid, resource_version, generation) = plan
+                    .start(
+                        &mut client,
+                        reviewed,
+                        Instant::now() + Duration::from_secs(60),
+                    )
+                    .map_err(control_error)?;
+                println!(
+                    "{}",
+                    json!({"type":"committed","uid":uid,"resource_version":resource_version,"generation":generation})
+                );
+                return Ok(());
+            }
+            if preview || task.is_some() || reviewed.is_some() || source_revision.is_some() {
+                return Err(input(
+                    "review and task options require a saved pattern name",
+                ));
+            }
+            let flow = pattern.flow;
             flow.require_supported_version(poimen_domain::flow::VERSION_V2)
                 .map_err(input)?;
             Operation::PatternStart {

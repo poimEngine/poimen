@@ -75,15 +75,25 @@
       "type": "object",
       "additionalProperties": false,
       "required": ["id", "role"],
+      "if": {"properties": {"requires": {"type": "object"}}, "required": ["requires"]},
+      "else": {"properties": {"model": {"$ref": "#/$defs/model"}}},
       "properties": {
         "id": {"$ref": "#/$defs/name"},
         "role": {"$ref": "#/$defs/name"},
+        "requires": {
+          "type": ["object", "null"], "additionalProperties": false,
+          "properties": {
+            "billing": {"enum": ["subscription", "api_key", "cloud", null]},
+            "capabilities": {"type": "array", "uniqueItems": true, "maxItems": 64, "items": {"$ref": "#/$defs/name"}},
+            "skills": {"type": "array", "uniqueItems": true, "maxItems": 64, "items": {"$ref": "#/$defs/name"}}
+          }
+        },
         "persona": {"type": ["string", "null"], "minLength": 1, "maxLength": 16384},
         "replicas": {"type": ["integer", "null"], "minimum": 1, "maximum": 32},
         "consumer_group": {"oneOf": [{"$ref": "#/$defs/name"}, {"type": "null"}]},
         "start": {"type": "boolean", "default": false},
         "vendor": {"oneOf": [{"$ref": "#/$defs/name"}, {"type": "null"}]},
-        "model": {"$ref": "#/$defs/model"},
+        "model": {"type": ["string", "null"], "minLength": 1, "maxLength": 128},
         "publishes": {"type": "array", "items": {"$ref": "#/$defs/name"}},
         "consumes": {"type": "array", "items": {"$ref": "#/$defs/name"}},
         "output": {"$ref": "#/$defs/format", "default": "text"},

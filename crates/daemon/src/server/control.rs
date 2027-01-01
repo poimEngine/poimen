@@ -27,10 +27,11 @@ use uuid::Uuid;
 mod files;
 mod library;
 mod native;
+pub(super) use native::account_models;
 mod pulls;
 mod threads;
 use crate::git::Asked;
-pub(super) use threads::{level, limits, threads_quota, user_config};
+pub(super) use threads::{level, thread_limits, threads_quota, user_config};
 
 type Key = (String, String, Uuid);
 #[derive(Default)]
@@ -658,6 +659,7 @@ impl Session<'_> {
         input_revision: String,
         goal: String,
         source_revision: Option<Uuid>,
+        backlog_task: Option<Uuid>,
         deadline: u64,
     ) -> Outcome<Reply> {
         let shared = self.shared;
@@ -681,6 +683,7 @@ impl Session<'_> {
         compiled.enable(request_id, profile);
         if let Some(revision) = source_revision {
             compiled.pin_source(revision);
+            compiled.pin_backlog_task(backlog_task);
         }
         self.authorize(&workspace)?;
         let receipt = lock(&shared.store)
@@ -713,7 +716,7 @@ impl Session<'_> {
                 workspace,
                 scope,
                 command,
-            } => self.library(&workspace, scope, command, deadline),
+            } => self.library(conn, &workspace, scope, command, deadline),
             Operation::ClientManage { workspace, command } => {
                 self.operator(&workspace)?;
                 super::clients::manage(shared, workspace, command)
@@ -732,6 +735,7 @@ impl Session<'_> {
                 flow,
                 input_revision,
                 goal,
+                None,
                 None,
                 deadline,
             ),
@@ -1594,6 +1598,17 @@ pub(super) fn serve(shared: &Arc<Shared>, conn: &mut UnixStream, lineage: &[u32]
         );
         return;
     };
+    if pane.is_some_and(|p| lock(&shared.store).is_bound_pane(p).unwrap_or(true)) {
+        let _ = super::send(
+            conn,
+            id,
+            super::err(
+                ErrorCode::PermissionDenied,
+                "Use reviewed coordination tools",
+            ),
+        );
+        return;
+    }
     let capabilities: Vec<String> = v2::CAPABILITIES
         .iter()
         .copied()

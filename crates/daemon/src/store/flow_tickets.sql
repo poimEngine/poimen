@@ -65,3 +65,64 @@ CREATE TABLE IF NOT EXISTS flow_observed_limits (
     run_uid TEXT PRIMARY KEY REFERENCES flow_schedules(run_uid),
     max_ready INTEGER NOT NULL CHECK(max_ready>0)
 ) STRICT;
+CREATE TABLE IF NOT EXISTS flow_native_attempts (
+    attempt_uid TEXT PRIMARY KEY REFERENCES flow_tickets(attempt_uid),
+    thread_uid TEXT NOT NULL UNIQUE REFERENCES threads(uid), backend TEXT NOT NULL,
+    seed TEXT NOT NULL, closed INTEGER NOT NULL DEFAULT 0, next_poll_ms INTEGER NOT NULL DEFAULT 0
+) STRICT;
+CREATE TABLE IF NOT EXISTS flow_native_turns (
+    request_uid TEXT PRIMARY KEY, attempt_uid TEXT NOT NULL REFERENCES flow_native_attempts(attempt_uid),
+    prompt TEXT NOT NULL,
+    phase TEXT NOT NULL CHECK(phase IN ('offered','sent','applied','failed'))
+) STRICT;
+CREATE UNIQUE INDEX IF NOT EXISTS flow_native_active_turn ON flow_native_turns(attempt_uid) WHERE phase IN ('offered','sent');
+CREATE TABLE IF NOT EXISTS flow_native_output_refs (
+    message_uid TEXT PRIMARY KEY REFERENCES bus_partition_messages(message_uid) ON DELETE CASCADE,
+    attempt_uid TEXT NOT NULL REFERENCES flow_native_attempts(attempt_uid),
+    turn_uid TEXT NOT NULL REFERENCES flow_native_turns(request_uid),
+    sha256 TEXT NOT NULL
+) STRICT;
+CREATE INDEX IF NOT EXISTS native_outputs_by_attempt ON flow_native_output_refs(attempt_uid);
+CREATE TABLE IF NOT EXISTS flow_native_seen (
+    attempt_uid TEXT NOT NULL REFERENCES flow_native_attempts(attempt_uid),
+    message_uid TEXT NOT NULL REFERENCES bus_partition_messages(message_uid),
+    PRIMARY KEY(attempt_uid,message_uid)
+) STRICT;
+CREATE TABLE IF NOT EXISTS flow_native_paths (
+    attempt_uid TEXT PRIMARY KEY REFERENCES flow_tickets(attempt_uid), cwd TEXT
+) STRICT;
+CREATE TABLE IF NOT EXISTS flow_native_final_review (
+    attempt_uid TEXT PRIMARY KEY REFERENCES flow_native_attempts(attempt_uid),
+    notified INTEGER NOT NULL DEFAULT 0
+) STRICT;
+CREATE TRIGGER IF NOT EXISTS wake_native_turn AFTER INSERT ON thread_events
+WHEN json_extract(NEW.change,'$.op')='turn_ended'
+BEGIN
+    UPDATE flow_native_attempts SET next_poll_ms=0 WHERE thread_uid=NEW.thread_uid AND closed=0;
+END;
+CREATE TRIGGER IF NOT EXISTS wake_native_delivery AFTER INSERT ON bus_partition_messages
+BEGIN
+    UPDATE flow_native_attempts SET next_poll_ms=0 WHERE attempt_uid IN (
+        SELECT t.attempt_uid FROM flow_routes f JOIN flow_tickets t ON t.run_uid=f.run_uid AND t.node_id=f.destination
+        WHERE f.topic=NEW.topic
+    ) AND closed=0;
+END;
+
+CREATE TABLE IF NOT EXISTS flow_remote_attempts (
+    ticket TEXT PRIMARY KEY REFERENCES flow_tickets(attempt_uid),
+    context_attempt TEXT NOT NULL UNIQUE, assignment TEXT NOT NULL UNIQUE,
+    node TEXT NOT NULL, confirmation TEXT NOT NULL, ceiling TEXT NOT NULL,
+    phase TEXT NOT NULL DEFAULT 'waiting' CHECK(phase IN ('waiting','dispatching','running','cancelling','cancelled','finished','uncertain')),
+    due INTEGER NOT NULL DEFAULT 0
+) STRICT;
+CREATE INDEX IF NOT EXISTS idx_flow_remote_due ON flow_remote_attempts(phase,due);
+
+CREATE TABLE IF NOT EXISTS flow_remote_results (
+    context_attempt TEXT PRIMARY KEY REFERENCES flow_remote_attempts(context_attempt),
+    result_uid TEXT NOT NULL UNIQUE, body TEXT NOT NULL
+) STRICT;
+
+CREATE TABLE IF NOT EXISTS flow_remote_policies(
+    ticket TEXT PRIMARY KEY REFERENCES flow_remote_attempts(ticket), policy TEXT NOT NULL,
+    local_owned INTEGER NOT NULL DEFAULT 0
+) STRICT;

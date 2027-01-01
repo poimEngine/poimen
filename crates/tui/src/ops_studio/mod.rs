@@ -6,6 +6,8 @@
 //! - `Events`: Run topics, live messages, per-group consumer lag, replay from offset, text filter,
 //!   and publish note.
 
+mod live;
+
 use crate::patterns_studio::diagram::render_diagram;
 use crate::patterns_studio::forms::{FormAction, FormField, FormKind, NEW_ROLE_OPTION, StudioForm};
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind};
@@ -71,6 +73,21 @@ pub enum OpsEffect {
     Stay,
     Close,
     Refresh,
+    OpenPatterns {
+        name: Option<String>,
+        task: Option<crate::patterns_studio::BacklogTaskChoice>,
+    },
+    EditAfterRun {
+        run: String,
+        name: String,
+        graph: Box<Flow>,
+    },
+    InspectThread(poimen_sdk::control::Uuid),
+    ReadEvidence {
+        run_uid: String,
+        agent_name: String,
+    },
+    InspectSession(poimen_domain::session::SessionId),
     DaemonRequest(Box<RequestBody>),
     RunPatternForTask {
         pattern_name: String,
@@ -162,6 +179,9 @@ pub struct OpsStudio {
     // Runs state
     pub runs: Vec<Value>,
     pub selected_run: usize,
+    pub selected_member: usize,
+    pub pinned_graph: Option<(String, Flow)>,
+    pub evidence: Option<String>,
     pub selected_run_detail: Value,
     // Events state
     pub events_run_filter: Option<String>,
@@ -204,6 +224,9 @@ impl OpsStudio {
             board_row: 0,
             runs: Vec::new(),
             selected_run: 0,
+            selected_member: 0,
+            pinned_graph: None,
+            evidence: None,
             selected_run_detail: Value::Null,
             events_run_filter: None,
             topics: Vec::new(),
@@ -302,6 +325,18 @@ impl OpsStudio {
             return self.handle_dialog_key(key);
         }
 
+        if self.evidence.is_some() {
+            match key.code {
+                KeyCode::Esc | KeyCode::Char('q') => {
+                    self.evidence = None;
+                    self.scroll_y = 0;
+                }
+                KeyCode::Down => self.scroll_y = self.scroll_y.saturating_add(1),
+                KeyCode::Up => self.scroll_y = self.scroll_y.saturating_sub(1),
+                _ => {}
+            }
+            return OpsEffect::Stay;
+        }
         match key.code {
             KeyCode::Esc | KeyCode::Char('q') => return OpsEffect::Close,
             KeyCode::Char('1') => {
@@ -474,6 +509,25 @@ impl OpsStudio {
                     });
                 }
             }
+            KeyCode::Char('P') => {
+                if let Some(t) = self.current_task()
+                    && let (Some(id), Some(uid), Some(title)) =
+                        (t["id"].as_u64(), t["uid"].as_str(), t["title"].as_str())
+                {
+                    return OpsEffect::OpenPatterns {
+                        name: t["selected_pattern"]
+                            .as_str()
+                            .or(t["pattern"].as_str())
+                            .map(str::to_owned),
+                        task: Some(crate::patterns_studio::BacklogTaskChoice {
+                            id,
+                            uid: uid.into(),
+                            title: title.into(),
+                            state: t["state"].as_str().unwrap_or("").into(),
+                        }),
+                    };
+                }
+            }
             KeyCode::Char('p') => {
                 if let Some(t) = self.current_task().cloned() {
                     let uid = t["uid"]
@@ -524,6 +578,57 @@ impl OpsStudio {
                     self.scroll_y = 0;
                     return OpsEffect::Refresh;
                 }
+            }
+            KeyCode::Char('[') => self.selected_member = self.selected_member.saturating_sub(1),
+            KeyCode::Char(']') => {
+                let count = self.selected_run_detail["agents"]
+                    .as_array()
+                    .map_or(0, Vec::len);
+                self.selected_member = (self.selected_member + 1).min(count.saturating_sub(1));
+            }
+            KeyCode::Char('A') => {
+                let d = &self.selected_run_detail;
+                if let (Some(run), Some(agent)) = (
+                    d["run_uid"].as_str(),
+                    d["agents"][self.selected_member]["agent_name"].as_str(),
+                ) {
+                    return OpsEffect::ReadEvidence {
+                        run_uid: run.into(),
+                        agent_name: agent.into(),
+                    };
+                }
+            }
+            KeyCode::Char('o') => {
+                if let Some(thread) =
+                    self.selected_run_detail["agents"][self.selected_member]["thread"]
+                        .as_str()
+                        .and_then(|s| s.parse().ok())
+                {
+                    return OpsEffect::InspectThread(thread);
+                }
+                if let Some(sid) =
+                    self.selected_run_detail["agents"][self.selected_member]["session"]
+                        .as_str()
+                        .and_then(|s| s.parse().ok())
+                {
+                    return OpsEffect::InspectSession(sid);
+                }
+                self.notice = "No owning session for this member".into();
+            }
+            KeyCode::Char('P') => {
+                if let Some((uid, graph)) = &self.pinned_graph
+                    && let Some(r) = self
+                        .current_run()
+                        .filter(|r| r["run_uid"].as_str() == Some(uid.as_str()))
+                    && let Some(name) = r["pattern_name"].as_str().or(r["pattern"].as_str())
+                {
+                    return OpsEffect::EditAfterRun {
+                        run: uid.clone(),
+                        name: name.into(),
+                        graph: Box::new(graph.clone()),
+                    };
+                }
+                self.notice = "Refresh to load the pinned run graph".into();
             }
             KeyCode::Char(op @ ('p' | 'r' | 'x')) => {
                 if let Some(run) = self.current_run().cloned() {
@@ -759,11 +864,7 @@ impl OpsStudio {
                 pattern_idx,
                 error,
             } => {
-                let event_pats: Vec<&ResolvedPattern> = self
-                    .patterns
-                    .iter()
-                    .filter(|p| p.flow.is_event_driven())
-                    .collect();
+                let event_pats: Vec<&ResolvedPattern> = self.patterns.iter().collect();
                 match key.code {
                     KeyCode::Esc => return OpsEffect::Stay,
                     KeyCode::Left | KeyCode::Char('h') | KeyCode::Up | KeyCode::Char('k') => {
@@ -787,7 +888,7 @@ impl OpsStudio {
                                 goal: task_title.clone(),
                             };
                         } else {
-                            *error = Some("No event patterns available".into());
+                            *error = Some("No patterns available".into());
                             self.dialog = Some(dialog);
                         }
                     }
@@ -992,9 +1093,11 @@ impl OpsStudio {
 
         let keys = match self.tab {
             OpsTab::Tasks => {
-                "b:board/list n:new e:edit i:import a:archive p:run-pattern s:run-agent x:archived"
+                "P:edit pattern p:run pattern b:board n:new e:edit i:import a:archive s:agent"
             }
-            OpsTab::Runs => "j/k:select p:pause r:resume x:stop e/Enter:events u:refresh",
+            OpsTab::Runs => {
+                "j/k:run [ ]:member o:chat A:evidence P:draft x:stop e:events u:refresh"
+            }
             OpsTab::Events => {
                 "j/k:topic /:filter R:replay n/s:publish-note c:clear-filter u:refresh"
             }
@@ -1231,33 +1334,77 @@ impl OpsStudio {
             if let Some(reason) = d["reason"].as_str().filter(|s| !s.is_empty()) {
                 lines.push(Line::from(format!("Reason: {reason}")));
             }
-            // Build per-node live status map from agents array.
-            let mut node_states = BTreeMap::new();
-            if let Some(agents) = d["agents"].as_array() {
-                for a in agents {
-                    if let Some(nid) = a["node_id"].as_str() {
-                        let status = if a["blocked_reason"].as_str().is_some() {
-                            "blocked"
-                        } else {
-                            st
-                        };
-                        node_states.insert(nid.to_owned(), status.to_owned());
-                    }
+            if let Some(evidence) = &self.evidence {
+                frame.render_widget(
+                    Paragraph::new(evidence.as_str())
+                        .wrap(Wrap { trim: false })
+                        .scroll((self.scroll_y.min(u16::MAX.into()) as u16, 0)),
+                    right_inner,
+                );
+                return;
+            }
+            // Always show the member and attempt from the pinned run, even when a
+            // same-named working pattern has been edited, renamed or deleted.
+            if let Some(member) = d["agents"].get(self.selected_member) {
+                let role = member["role"].as_str().or_else(|| {
+                    let (_, graph) = self.pinned_graph.as_ref().filter(|(id, _)| id == uid)?;
+                    let id = member["node_id"].as_str()?;
+                    graph
+                        .nodes
+                        .iter()
+                        .find(|n| n.id == id)
+                        .map(|n| n.role.as_str())
+                });
+                let state = live::member_state(member, st);
+                lines.push(Line::from(format!(
+                    "Member: {} / {} ({state})",
+                    member["agent_name"].as_str().unwrap_or("?"),
+                    role.unwrap_or("?")
+                )));
+                if let Some(reason) = member["blocked_reason"]
+                    .as_str()
+                    .filter(|_| state == "blocked")
+                {
+                    lines.push(Line::from(format!("Waiting: {reason}")));
+                }
+                if let Some(attempt) = member["attempt"].as_str() {
+                    lines.push(Line::from(format!("Attempt: {attempt}")));
                 }
             }
-            // Render the real pattern diagram with live node status badges!
-            if let Some(resolved) = self.patterns.iter().find(|p| p.name == pat) {
-                let diag = render_diagram(
-                    &resolved.flow,
-                    0,
-                    None,
-                    right_inner.width as usize,
-                    ascii,
-                    &node_states,
-                );
-                for dl in diag.lines {
-                    lines.push(Line::from(dl));
+            if let Some((run, graph)) = &self.pinned_graph
+                && run == uid
+            {
+                let mut states = BTreeMap::new();
+                for member in d["agents"].as_array().into_iter().flatten() {
+                    if let Some(node) = member["node_id"].as_str() {
+                        let state = live::member_state(member, st);
+                        let status = states
+                            .entry(node.into())
+                            .or_insert_with(|| state.to_owned());
+                        if state == "blocked" || (state == "started" && *status == "dormant") {
+                            *status = state.into();
+                        }
+                    }
                 }
+                let id = d["agents"][self.selected_member]["node_id"].as_str();
+                let selected = graph
+                    .nodes
+                    .iter()
+                    .position(|n| Some(n.id.as_str()) == id)
+                    .unwrap_or(0);
+                lines.extend(
+                    render_diagram(
+                        graph,
+                        selected,
+                        None,
+                        right_inner.width.into(),
+                        ascii,
+                        &states,
+                    )
+                    .lines
+                    .into_iter()
+                    .map(Line::from),
+                );
             }
             if let Some(agents) = d["agents"].as_array() {
                 lines.push(Line::from("Agents:"));
@@ -1500,16 +1647,12 @@ impl OpsStudio {
                 error,
                 ..
             } => {
-                let event_pats: Vec<&ResolvedPattern> = self
-                    .patterns
-                    .iter()
-                    .filter(|p| p.flow.is_event_driven())
-                    .collect();
+                let event_pats: Vec<&ResolvedPattern> = self.patterns.iter().collect();
                 lines.push(Line::from(format!("Task: {task_title}")));
                 if let Some(p) = event_pats.get(*pattern_idx) {
                     lines.push(Line::from(Span::styled(
                         format!(
-                            "Pattern (h/l): < {} > ({} agents) — Enter to launch",
+                            "Pattern (h/l): < {} > ({} agents) — Enter to review",
                             p.name,
                             p.flow.nodes.len()
                         ),

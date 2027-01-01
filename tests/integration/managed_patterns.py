@@ -11,6 +11,8 @@ import tempfile
 import time
 import unittest
 
+from terminal_screen import terminal_screen
+
 BINARY = os.path.abspath(sys.argv.pop())
 FLOW = Path(__file__).resolve().parents[1] / "fixtures/flows/review.toml"
 RID = "01990502-0000-7000-8000-000000000033"
@@ -85,6 +87,7 @@ class Managed(unittest.TestCase):
         self.cfg = home/"config/poimen/config.toml"
         self.cfg.parent.mkdir(parents=True, mode=0o700)
         self.configure("claude")
+        (home/"python3").symlink_to(sys.executable)
         fixture = home/"claude"
         fixture.write_text(PROVIDER)
         fixture.chmod(0o700)
@@ -212,6 +215,63 @@ Path(os.environ['HOME'],'peer').write_text(json.loads(p.stderr)['error']['code']
         value=self.cli("pattern","output","w1",RID,"review")
         self.assertEqual(json.loads(value["payload"])["inputs"],["code","tests"])
         self.assertEqual(self.rows("SELECT count(*) FROM session_attempts WHERE state='released'"),[(4,)])
+
+    def saved_review_flow(self):
+        self.configure("simulator")
+        path = self.home / ".poimen/patterns/journey.toml"
+        path.parent.mkdir(parents=True, mode=0o700)
+        path.write_bytes(FLOW.read_bytes())
+        path.chmod(0o600)
+        return self.cli("task", "new", "Check the login flow", "--workspace", "w1")["uid"]
+
+    def test_reviewed_cli_pins_the_source_and_rejects_changed_bindings(self):
+        task = self.saved_review_flow()
+        args = ["pattern", "start", "@journey", "--workspace", "w1", "--revision", "input42",
+                "--request-id", RID, "--task", task]
+        first = self.cli(*args, "--preview", "--")
+        self.assertEqual((first["cwd"], first["task_uid"]), (str(self.home), task))
+        self.assertEqual(len(first["nodes"]), 4)
+        self.assertFalse(self.rows("SELECT 1 FROM session_attempts"))
+        self.configure("claude")
+        self.cli(*args, "--source-revision", first["revision"], "--review", first["review"], "--", ok=False)
+        self.assertFalse(self.rows("SELECT 1 FROM session_attempts"))
+        self.configure("simulator")
+        confirmed = [*args, "--source-revision", first["revision"], "--review", first["review"], "--"]
+        receipt = self.cli(*confirmed)
+        self.assertEqual(self.cli(*confirmed), receipt)
+        self.until(lambda: self.phase() == "done")
+        self.assertEqual(self.rows("SELECT owner,revision FROM flow_pins"), [(RID, first["revision"])])
+        self.assertEqual(self.rows("SELECT json_extract(document, '$.spec.pattern.backlog_task') FROM resources WHERE kind='Run'"), [(task,)])
+        self.assertEqual(json.loads(self.cli("pattern", "output", "w1", RID, "review")["payload"])["inputs"], ["code", "tests"])
+
+    def test_tui_palette_reviews_backlog_task_before_launching_graph(self):
+        task = self.saved_review_flow()
+        other = self.home / "other"
+        other.mkdir()
+        # Start the TUI outside the project, as when reattaching from another shell.
+        sp.run([BINARY, "start", "--workspace", "w1", "--", sys.executable, "-c", "import time; time.sleep(90)"],
+               check=True, capture_output=True, cwd=self.home, env=self.env, timeout=10)
+        with terminal_screen([BINARY, "tui", "--ascii"], other, self.env) as screen:
+            screen.expect("Workspaces")
+            screen.send(b"\x1c:pattern run journey\r")
+            screen.expect("Backlog task")
+            screen.send(b"\x1b[C\x13")
+            screen.expect("Review flow launch")
+            self.assertFalse(self.rows("SELECT 1 FROM flow_pins"))
+            screen.send(b"\x1b")
+            screen.expect("Launch cancelled")
+            self.assertFalse(self.rows("SELECT 1 FROM flow_pins"))
+            screen.send(b"r")
+            screen.expect("Backlog task")
+            screen.send(b"\x1b[C\x13")
+            screen.expect("Review flow launch")
+            screen.send(b"\r")
+            self.until(lambda: bool(self.rows("SELECT owner FROM flow_pins")))
+            run, = self.rows("SELECT owner FROM flow_pins")[0]
+            self.until(lambda: self.cli("pattern", "status", "w1", run)["phase"] == "done")
+            self.assertEqual(self.rows("SELECT json_extract(document, '$.spec.pattern.backlog_task') FROM resources WHERE kind='Run'"), [(task,)])
+            output = self.cli("pattern", "output", "w1", run, "review")["payload"]
+            self.assertEqual(json.loads(output)["inputs"], ["code", "tests"])
 
     def test_simulator_runs_hierarchy_blackboard_proposal_selection_and_shepherd_recipes(self):
         self.configure("simulator")

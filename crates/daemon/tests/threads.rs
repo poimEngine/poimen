@@ -1337,14 +1337,23 @@ fn a_new_turn_withdraws_what_the_last_one_said() {
 
 #[test]
 fn flow_turn_limits_survive_restart_and_do_not_count_idempotent_replays() {
+    use poimen_protocol::v2::threads::PermissionMode;
     let fixture = Fixture::new();
     let mut store = fixture.open();
     let chat = thread(&mut store, "flow reviewer");
     let run = Uuid::now_v7();
     let first = Uuid::now_v7();
     store
-        .bind_flow_chat(chat, run, 2, 2048, "model-one")
+        .bind_flow_chat(chat, run, 2, 2048, "model-one", PermissionMode::Ask)
         .unwrap();
+    assert!(matches!(
+        store.bind_flow_chat(chat, run, 2, 2048, "model-one", PermissionMode::Full),
+        Err(ThreadError::Conflict)
+    ));
+    assert!(matches!(
+        store.set_thread_mode(&me(), chat, PermissionMode::Full),
+        Err(ThreadError::AboveFlowCeiling)
+    ));
     let accept = |store: &mut Store, id, text| {
         store.send_to_thread(&me(), chat, id, text, Some("fake"), true, QUOTA)
     };
@@ -1355,20 +1364,27 @@ fn flow_turn_limits_survive_restart_and_do_not_count_idempotent_replays() {
         Some("model-one")
     );
     assert!(matches!(
-        store.bind_flow_chat(chat, run, 2, 2048, "other"),
+        store.bind_flow_chat(chat, run, 2, 2048, "other", PermissionMode::Ask),
         Err(ThreadError::Conflict)
     ));
     drop(store);
     let mut store = fixture.open();
     store
-        .bind_flow_chat(chat, run, 2, 2048, "model-one")
+        .bind_flow_chat(chat, run, 2, 2048, "model-one", PermissionMode::Ask)
         .unwrap();
     assert!(matches!(
-        store.bind_flow_chat(chat, run, 3, 2048, "model-one"),
+        store.bind_flow_chat(chat, run, 3, 2048, "model-one", PermissionMode::Ask),
         Err(ThreadError::Conflict)
     ));
     assert!(matches!(
-        store.bind_flow_chat(chat, Uuid::now_v7(), 2, 2048, "model-one"),
+        store.bind_flow_chat(
+            chat,
+            Uuid::now_v7(),
+            2,
+            2048,
+            "model-one",
+            PermissionMode::Ask
+        ),
         Err(ThreadError::Conflict)
     ));
     assert!(!accept(&mut store, Uuid::now_v7(), "correct").unwrap().1);
@@ -1392,7 +1408,7 @@ fn flow_turn_limits_survive_restart_and_do_not_count_idempotent_replays() {
         )
         .unwrap();
     assert!(matches!(
-        store.bind_flow_chat(other, run, 2, 2048, "model-one"),
+        store.bind_flow_chat(other, run, 2, 2048, "model-one", PermissionMode::Ask),
         Err(ThreadError::Conflict)
     ));
 }

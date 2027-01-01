@@ -992,6 +992,64 @@
       }
     }
   },
+  "flow_gallery": {
+    "invalid_request": {
+      "deadline_ms": 800000,
+      "id": 75,
+      "operation": {
+        "command": {
+          "action": "gallery",
+          "anchor": null,
+          "offset": 0,
+          "query": "review"
+        },
+        "method": "flow_library",
+        "principal": "untrusted",
+        "scope": {
+          "scope": "user"
+        },
+        "workspace": "w1"
+      }
+    },
+    "rejection": {
+      "id": 75,
+      "result": {
+        "code": "invalid_request",
+        "message": "invalid_request",
+        "type": "error"
+      }
+    },
+    "request": {
+      "deadline_ms": 800000,
+      "id": 75,
+      "operation": {
+        "command": {
+          "action": "gallery",
+          "anchor": null,
+          "offset": 0,
+          "query": "review"
+        },
+        "method": "flow_library",
+        "scope": {
+          "scope": "user"
+        },
+        "workspace": "w1"
+      }
+    },
+    "response": {
+      "id": 75,
+      "result": {
+        "result": {
+          "position": null,
+          "result": "gallery",
+          "rows": [],
+          "snapshot": 0,
+          "total": 0
+        },
+        "type": "flow_library"
+      }
+    }
+  },
   "flow_library": {
     "invalid_request": {
       "deadline_ms": 800000,

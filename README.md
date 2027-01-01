@@ -68,6 +68,7 @@ Detaching closes the view. The holder continues running, so the next client can 
 | Area | Documentation |
 | --- | --- |
 | Using Poimen | [Wiki](https://github.com/poimEngine/poimen/wiki), [installation](https://github.com/poimEngine/poimen/wiki/Instalar-Poimen), [agent setup](https://github.com/poimEngine/poimen/wiki/Agentes), [messaging](https://github.com/poimEngine/poimen/wiki/Mensajes), [CLI commands](https://github.com/poimEngine/poimen/wiki/Comandos) and [technical manual](docs/manual/README.md) |
+| Agent workflows | [Edit and run a flow in the terminal](docs/manual/orchestration-canvas.md) |
 | Design and crate ownership | [Architecture and behavior diagrams](docs/architecture/v1.md) and [workspace boundaries](docs/architecture/workspace.md) |
 | TOML and Lua configuration | [Configuration schema](docs/configuration/schema.md) and [scope resolution](docs/configuration/resolution.md) |
 | Client and holder communication | [Local protocol](docs/protocol/local.md) and [daemon–holder protocol](docs/protocol/holder.md) |

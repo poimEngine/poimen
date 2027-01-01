@@ -2,7 +2,18 @@
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
+pub const GALLERY_CAPABILITY: &str = "flow_gallery";
 pub const CAPABILITY: &str = "flow_library";
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(deny_unknown_fields)]
+pub struct LaunchOptions {
+    #[serde(default)]
+    pub no_worktree: bool,
+    #[serde(default)]
+    pub command_override: Option<String>,
+}
+
 /// Small enough for JSON escaping inside a 64 KiB control frame.
 pub const CHUNK_BYTES: usize = 4096;
 pub const MAX_PAGE: usize = 16;
@@ -12,6 +23,7 @@ pub const MAX_PAGE: usize = 16;
 #[serde(tag = "scope", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Scope {
     User,
+    Bundled,
     Project { root: String },
 }
 
@@ -49,6 +61,13 @@ pub struct Entry {
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct GalleryEntry {
+    pub entry: Entry,
+    pub event_driven: bool,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]
 pub struct Edit {
     /// None for a new pattern. Updates require both fields.
@@ -64,6 +83,15 @@ pub struct Edit {
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Command {
+    Lookup {
+        name: String,
+    },
+    /// Current heads in Studio order. A page never contains document bodies.
+    Gallery {
+        query: String,
+        offset: u32,
+        anchor: Option<String>,
+    },
     List {
         query: String,
         cursor: Option<Cursor>,
@@ -111,7 +139,20 @@ pub enum Command {
         after: u64,
         limit: u8,
     },
+    Review {
+        #[serde(default)]
+        options: LaunchOptions,
+        id: Uuid,
+        revision: Uuid,
+        cwd: String,
+        input_revision: String,
+        goal: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        task_uid: Option<String>,
+    },
     Start {
+        #[serde(default)]
+        options: LaunchOptions,
         id: Uuid,
         revision: Uuid,
         request_id: Uuid,
@@ -144,6 +185,15 @@ pub struct Cursor {
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(tag = "result", rename_all = "snake_case")]
 pub enum Answer {
+    Head {
+        entry: Entry,
+    },
+    Gallery {
+        rows: Vec<GalleryEntry>,
+        total: u32,
+        position: Option<u32>,
+        snapshot: u64,
+    },
     Page {
         entries: Vec<Entry>,
         next: Option<Cursor>,
@@ -166,6 +216,15 @@ pub enum Answer {
         entries: Vec<Entry>,
         cursor: u64,
         more: bool,
+    },
+    Review {
+        fingerprint: String,
+        details: Vec<String>,
+    },
+    BindingReview {
+        id: Uuid,
+        revision: Uuid,
+        plan: serde_json::Value,
     },
     Started {
         uid: Uuid,

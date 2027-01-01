@@ -92,6 +92,14 @@ impl Pty {
             })
             .map_err(io_err)?;
         let mut cmd = CommandBuilder::new(program);
+        if extra_env.contains_key("POIMEN_BOUND_ACCOUNT") {
+            // Provider-specific auth, endpoint and profile overrides from the daemon's
+            // environment must not supersede an operator-reviewed local account.
+            cmd.env_clear();
+            for (key, value) in poimen_domain::session::bound_process_environment() {
+                cmd.env(key, value);
+            }
+        }
         cmd.args(args);
         if let Some(dir) = cwd {
             cmd.cwd(dir);

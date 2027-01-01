@@ -16,6 +16,7 @@ use std::time::{Duration, Instant};
 const USAGE: &str = "usage: poimen thread create W [--cwd DIR] [--title TEXT] [--role ROLE] [--mode MODE] [--account ALIAS|ID] [--request-id UUIDv7]
   list [W] [--before THREAD] | show/close/usage/checkpoints THREAD | rename THREAD TITLE | delete THREAD --yes
   context preview THREAD < selection.json | context approve THREAD ATTEMPT CONFIRM
+  context approve-library THREAD ATTEMPT CONFIRM SCOPE REVISION NODE [FLOW_TICKET [--when-busy POLICY]]
   context status|revoke THREAD ATTEMPT | context fetch THREAD ATTEMPT PATH
   diff THREAD TURN
   restore THREAD SOURCE start|end|undo [--path FILE] [--confirm TOKEN]
@@ -187,6 +188,22 @@ pub(crate) fn run(runtime: &Path, args: &[String]) -> Result<(), CliError> {
                 ("preview", []) if !std::io::stdin().is_terminal() => Command::Preview {
                     selection: serde_json::from_str(&stdin()?).map_err(|_| usage())?,
                 },
+                ("approve-library", [id, confirm, scope, revision, node, tail @ ..])
+                    if tail.len() <= 1 || (tail.len() == 3 && tail[1] == "--when-busy") =>
+                {
+                    Command::ApproveLibrary {
+                        attempt: number(id)?,
+                        confirm: confirm.clone(),
+                        ticket: tail.first().map(|id| number(id)).transpose()?,
+                        when_busy: tail.get(2).cloned(),
+                        node: poimen_protocol::library_mesh::NodeRef {
+                            scope: poimen_protocol::library_mesh::Scope::parse(scope)
+                                .map_err(|_| usage())?,
+                            revision: revision.clone(),
+                            node: node.clone(),
+                        },
+                    }
+                }
                 ("approve", [id, confirm]) => Command::Approve {
                     attempt: number(id)?,
                     confirm: confirm.clone(),
