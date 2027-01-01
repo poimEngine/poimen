@@ -19,7 +19,7 @@
 - 2 to 8 attempts per fan-out. The task text is at most 64 KiB.
 - The attempt syntax is `VENDOR[:ACCOUNT][@ROLE]`.
 - Worktrees are named `fanout-<last 8 hex of uid>-<index>`, under the existing `<repo_parent>/_worktrees/`. Branches are `poimen/fanout-<last 8 hex of uid>-<index>`.
-- The winner's commit message is `fanout <first 8 hex of uid>: attempt <n> (<vendor>)`.
+- The winner's commit message is `fanout <last 8 hex of uid>: attempt <n> (<vendor>)`.
 - Every `Fanout*` operation goes through `thread_operator()`. A managed agent pane gets `forbidden`.
 - Error codes:
   - `fanout_attempts`

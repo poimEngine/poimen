@@ -1,6 +1,6 @@
 # Fan-out: one task, several agents, keep the best (#628)
 
-Status: design approved by the owner on 2027-01-01 (approach A; pick opens a pull request). Epic #634.
+Status: implemented (see "Changes during implementation"); design approved by the owner on 2027-01-01 (approach A; pick opens a pull request). Epic #634.
 
 ## Intent
 
@@ -185,6 +185,20 @@ The attempt syntax is `VENDOR[:ACCOUNT][@ROLE]`. Every command supports `--json`
 - the existing `poimen pr` codes (no `gh` session, remote not on GitHub, branch advanced remotely, and the rest)
 - `forbidden`
 - `not_found`
+
+## Changes during implementation
+
+Where these differ from the design above, these are what shipped.
+
+- A missing or disabled vendor is `unknown_vendor` (not `fanout_vendor_unsupported`); a vendor without a structured adapter is `not_structured`.
+- There is no `fanout` watch resource: the TUI refreshes the shown fan-out every 2 s.
+- `FanoutStart` carries `cwd`; the base is that directory's repository.
+- Worktree, branch and commit-message names use the last 8 hex digits of the uid (the random part).
+- A pick is allowed only after every attempt ended (the fan-out is done or cancelled).
+- Agent panes get `unsupported_capability`; remote clients get `client_forbidden`.
+- `publish_failed` is a new error code.
+- `DiscardItem` has `missing`.
+- Attempts record the duration of their checks in `checks_ms`.
 
 ## Testing
 
