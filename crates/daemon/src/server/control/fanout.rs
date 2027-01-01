@@ -7,15 +7,18 @@ use crate::store::fanouts::{FanoutRow, NewFanout};
 use poimen_protocol::v2::fanout::{
     AttemptInfo, AttemptSpec, AttemptState, FanoutInfo, FanoutState,
 };
-use poimen_protocol::v2::threads::ThreadInfo;
-use std::os::unix::ffi::OsStringExt;
+use poimen_protocol::v2::threads::{ThreadInfo, UsageTotal};
+use std::ffi::OsStr;
+use std::fs::File;
+use std::io::{BufRead, BufReader};
+use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
 const MAX_TASK: usize = 64 * 1024;
 const MAX_CHECK_ARGS: usize = 128;
 
-/// What the record says. File, line and usage counts come later (Task 5).
+/// What the record says. A read adds the comparison, see `Session::compared`.
 fn info(row: FanoutRow) -> FanoutInfo {
     FanoutInfo {
         fanout: row.fanout,
@@ -54,9 +57,11 @@ fn info(row: FanoutRow) -> FanoutInfo {
     }
 }
 
-/// Git's trimmed output in `dir`, or `None` when it fails.
-fn git(dir: &Path, args: &[&str]) -> Option<String> {
+/// Git's output in `dir`, or `None` when it fails.
+fn git_bytes(dir: &Path, args: &[&str]) -> Option<Vec<u8>> {
     let out = Command::new("git")
+        // A read must not take the index lock from an agent at work.
+        .arg("--no-optional-locks")
         .arg("-C")
         .arg(dir)
         .args(args)
@@ -65,7 +70,100 @@ fn git(dir: &Path, args: &[&str]) -> Option<String> {
         .output()
         .ok()
         .filter(|o| o.status.success())?;
-    Some(String::from_utf8_lossy(&out.stdout).trim_end().to_owned())
+    Some(out.stdout)
+}
+
+/// Git's trimmed output in `dir`, or `None` when it fails.
+fn git(dir: &Path, args: &[&str]) -> Option<String> {
+    let out = git_bytes(dir, args)?;
+    Some(String::from_utf8_lossy(&out).trim_end().to_owned())
+}
+
+/// Files changed, lines added and lines removed in `worktree` since `base_rev`,
+/// untracked files included. `None` when Git cannot say.
+// ponytail: runs Git and reads the untracked files on every read; cache the
+// counts of ended attempts if listing many fan-outs gets slow.
+fn compare(worktree: &Path, base_rev: &str) -> Option<(u32, u64, u64)> {
+    let tracked = [
+        "diff",
+        "--numstat",
+        "--no-ext-diff",
+        "--no-textconv",
+        base_rev,
+        "--",
+    ];
+    let (mut files, mut added, mut removed) = (0, 0, 0);
+    for line in git(worktree, &tracked)?.lines() {
+        // A binary file has `-` for both counts.
+        let mut counts = line.split('\t').map(|n| n.parse().unwrap_or(0));
+        files += 1;
+        added += counts.next().unwrap_or(0);
+        removed += counts.next().unwrap_or(0);
+    }
+    let untracked = ["ls-files", "-z", "--others", "--exclude-standard"];
+    for name in git_bytes(worktree, &untracked)?.split(|b| *b == 0) {
+        if !name.is_empty() {
+            files += 1;
+            added += new_lines(&worktree.join(OsStr::from_bytes(name)));
+        }
+    }
+    Some((files, added, removed))
+}
+
+/// The lines Git would count in a new file: none in a binary one, one in a link.
+fn new_lines(path: &Path) -> u64 {
+    // Never follow a link or open something that could block.
+    match path.symlink_metadata() {
+        Ok(meta) if meta.is_symlink() => return 1,
+        Ok(meta) if meta.is_file() => {}
+        _ => return 0,
+    }
+    let Ok(file) = File::open(path) else {
+        return 0;
+    };
+    let mut reader = BufReader::new(file);
+    let (mut lines, mut seen, mut last) = (0, 0, b'\n');
+    loop {
+        let Ok(chunk) = reader.fill_buf() else {
+            return 0;
+        };
+        let Some(&end) = chunk.last() else {
+            return lines + u64::from(last != b'\n');
+        };
+        // Like Git, a NUL near the start makes it binary.
+        if chunk
+            .iter()
+            .take(8000_usize.saturating_sub(seen))
+            .any(|b| *b == 0)
+        {
+            return 0;
+        }
+        lines += chunk.iter().filter(|b| **b == b'\n').count() as u64;
+        last = end;
+        let read = chunk.len();
+        seen += read;
+        reader.consume(read);
+    }
+}
+
+/// The tokens and the USD cost of a thread; `None` for what no provider said.
+fn spent(totals: &[UsageTotal]) -> (Option<u64>, Option<u64>) {
+    let tokens = totals.iter().filter_map(|t| t.usage.total_tokens);
+    let costs = totals.iter().filter_map(|t| {
+        let usage = &t.usage;
+        let cost = usage.session_cost.as_deref()?;
+        // Another currency has no micros to give: the whole cost is unknown.
+        Some(
+            (usage.currency.as_deref() == Some("USD"))
+                .then(|| cost.parse::<f64>().ok())
+                .flatten(),
+        )
+    });
+    let cost = costs
+        .collect::<Option<Vec<_>>>()
+        .filter(|costs| !costs.is_empty())
+        .map(|costs| (costs.iter().sum::<f64>() * 1e6).round() as u64);
+    (tokens.reduce(u64::saturating_add), cost)
 }
 
 /// The repository top level, its branch and the full SHA of its `HEAD`.
@@ -90,6 +188,28 @@ fn base(cwd: &git::GitPath) -> Outcome<(String, String, String)> {
 }
 
 impl Session<'_> {
+    /// The record, with what each attempt changed and spent. An attempt whose
+    /// worktree is gone or unreadable keeps those fields empty.
+    fn compared(&self, row: FanoutRow) -> FanoutInfo {
+        let mut info = info(row);
+        for a in &mut info.attempts {
+            let worktree = a.worktree.as_deref();
+            let Some((files, added, removed)) =
+                worktree.and_then(|w| compare(Path::new(w), &info.base_rev))
+            else {
+                continue;
+            };
+            (a.files, a.added, a.removed) = (Some(files), Some(added), Some(removed));
+            let usage = a
+                .thread
+                .and_then(|t| lock(&self.shared.store).thread_usage(t).ok());
+            if let Some(usage) = usage {
+                (a.tokens, a.cost_micros) = spent(&usage.totals);
+            }
+        }
+        info
+    }
+
     /// Every check runs before anything is created.
     #[allow(clippy::too_many_arguments)]
     pub(super) fn fanout_start(
@@ -166,14 +286,15 @@ impl Session<'_> {
         let row = lock(&self.shared.store).fanout(fanout);
         let row = row.map_err(|_| "internal")?.ok_or("not_found")?;
         Ok(Reply::Fanout {
-            fanout: Box::new(info(row)),
+            fanout: Box::new(self.compared(row)),
         })
     }
 
     pub(super) fn fanout_list(&self, workspace: Option<&str>) -> Outcome<Reply> {
         self.thread_operator()?;
         let rows = lock(&self.shared.store).fanouts(workspace);
-        let fanouts = rows.map_err(|_| "internal")?.into_iter().map(info);
+        let rows = rows.map_err(|_| "internal")?.into_iter();
+        let fanouts = rows.map(|row| self.compared(row));
         Ok(Reply::Fanouts {
             fanouts: fanouts.collect(),
         })
@@ -283,5 +404,28 @@ impl Client<'_> {
 
     pub(in crate::server) fn attempt_interrupt(&self, thread: Uuid) {
         self.0.interrupt_active(thread);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cost_is_only_what_was_reported_in_usd() {
+        let total = |cost: Option<&str>, currency: &str| UsageTotal {
+            vendor: None,
+            turns: 1,
+            usage: poimen_domain::thread::Usage {
+                session_cost: cost.map(Into::into),
+                currency: cost.map(|_| currency.into()),
+                ..Default::default()
+            },
+        };
+        let usd = [total(Some("0.5"), "USD"), total(None, "")];
+        assert_eq!(spent(&usd), (None, Some(500_000)));
+        let mixed = [total(Some("0.5"), "USD"), total(Some("1"), "EUR")];
+        assert_eq!(spent(&mixed), (None, None));
+        assert_eq!(spent(&[]), (None, None));
     }
 }

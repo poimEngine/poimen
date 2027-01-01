@@ -535,3 +535,45 @@ fn agent_pane_cannot_start() {
     };
     fs::write(root.join("agent-done"), code).unwrap();
 }
+
+#[test]
+fn comparison_counts_changes_and_usage() {
+    let d = Daemon::start("compare");
+    let started = d.fanout_start(&["complete", "complete"]);
+    let done = d.wait(started.fanout, "not done", |i| i.state == FanoutState::Done);
+    let path = |i: usize| PathBuf::from(done.attempts[i].worktree.as_deref().unwrap());
+
+    // One tracked file +2/-1 and one new file of 3 lines.
+    fs::write(path(0).join("README"), "one\ntwo\n").unwrap();
+    fs::write(path(0).join("new.txt"), "a\nb\nc\n").unwrap();
+    // A binary file has no lines, and a link counts as Git would, unfollowed.
+    fs::write(path(1).join("blob"), b"\0\n\n").unwrap();
+    std::os::unix::fs::symlink("/dev/zero", path(1).join("link")).unwrap();
+
+    let info = d.get(started.fanout);
+    let changes = |i: &FanoutInfo, n: usize| {
+        let a = &i.attempts[n];
+        (a.files, a.added, a.removed)
+    };
+    assert_eq!(changes(&info, 0), (Some(2), Some(5), Some(1)));
+    assert_eq!(changes(&info, 1), (Some(2), Some(1), Some(0)));
+    for a in &info.attempts {
+        let thread = a.thread.unwrap();
+        let Reply::ThreadUsage { usage } = d.call(Operation::ThreadUsage { thread }) else {
+            panic!()
+        };
+        let tokens = usage.totals.iter().filter_map(|t| t.usage.total_tokens);
+        assert_eq!(a.tokens, tokens.reduce(|a, b| a + b));
+        assert!(a.tokens.is_some());
+        assert_eq!(a.cost_micros, None);
+    }
+    let list = Operation::FanoutList { workspace: None };
+    assert!(matches!(d.call(list), Reply::Fanouts { fanouts } if fanouts == [info.clone()]));
+
+    // A deleted worktree leaves only its own attempt without numbers.
+    fs::remove_dir_all(path(0)).unwrap();
+    let gone = d.get(started.fanout);
+    assert_eq!(changes(&gone, 0), (None, None, None));
+    assert_eq!(gone.attempts[0].tokens, None);
+    assert_eq!(gone.attempts[1], info.attempts[1]);
+}
