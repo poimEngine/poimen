@@ -14,11 +14,11 @@
 │                    ││                                                        │
 │                    ││                                                        │
 │                    ││                                                        │
-│                    ││                                                        │
 ╰────────────────────╯│                                                        │
 ╭ Agents (2/3) ──────╮│                                                        │
 │! worker-1   blocked││                                                        │
 │● lead       working││                                                        │
 │○ reviewer      idle││                                                        │
 ╰────────────────────╯╰────────────────────────────────────────────────────────╯
+ All PTYs  |  Sessions 3  |  PIDs 3  |  RAM 50.0 MiB
  NAV: [F1 Actions] [F2 Rename] [Del Close] [: Cmd] [? Help] [b Side] [d Detach]

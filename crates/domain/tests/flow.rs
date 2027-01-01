@@ -84,6 +84,8 @@ fn disconnected_islands_and_excessive_node_counts_are_rejected() {
 
     let mut huge = Flow {
         version: 1,
+        relations: Vec::new(),
+        notes: Vec::new(),
         kind: None,
         coordinator: "n0".into(),
         description: None,
@@ -193,6 +195,8 @@ fn flow_v2_fields_round_trip_and_v1_rejects_v2_only_fields() {
 
     let flow = Flow {
         version: VERSION_V2,
+        relations: Vec::new(),
+        notes: Vec::new(),
         kind: Some(FlowKind::OrchestratorWorker),
         coordinator: "orchestrator".into(),
         description: Some("Parallel worker pool".into()),
@@ -271,6 +275,8 @@ fn flow_v2_topology_rules_validate_all_five_kinds() {
     // Under-partitioned replicas produce a warning on nodes[1].replicas.
     let mut ow = Flow {
         version: VERSION_V2,
+        relations: Vec::new(),
+        notes: Vec::new(),
         kind: Some(FlowKind::OrchestratorWorker),
         coordinator: "orch".into(),
         description: None,
@@ -314,6 +320,8 @@ fn flow_v2_topology_rules_validate_all_five_kinds() {
     // Hierarchical without 2-tier topic chain is rejected.
     let bad_hier = Flow {
         version: VERSION_V2,
+        relations: Vec::new(),
+        notes: Vec::new(),
         kind: Some(FlowKind::Hierarchical),
         coordinator: "dir".into(),
         description: None,
@@ -363,6 +371,8 @@ fn flow_v2_topology_rules_validate_all_five_kinds() {
     // Blackboard with only 1 publisher is rejected.
     let bad_bb = Flow {
         version: VERSION_V2,
+        relations: Vec::new(),
+        notes: Vec::new(),
         kind: Some(FlowKind::Blackboard),
         coordinator: "lead".into(),
         description: None,
@@ -400,6 +410,8 @@ fn flow_v2_topology_rules_validate_all_five_kinds() {
     // Market with < 3 instances is rejected.
     let bad_mkt = Flow {
         version: VERSION_V2,
+        relations: Vec::new(),
+        notes: Vec::new(),
         kind: Some(FlowKind::Market),
         coordinator: "maker".into(),
         description: None,

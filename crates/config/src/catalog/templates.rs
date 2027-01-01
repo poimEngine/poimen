@@ -73,6 +73,8 @@ fn v2_node(
         publishes: publishes.iter().map(|s| (*s).into()).collect(),
         consumes: consumes.iter().map(|s| (*s).into()).collect(),
         inputs: Vec::new(),
+        outputs: Vec::new(),
+        join: None,
         output: "text".into(),
         position: None,
         max_attempts: Some(max_attempts),
@@ -96,6 +98,8 @@ fn v2_flow(
 ) -> Flow {
     Flow {
         version: VERSION_V2,
+        relations: Vec::new(),
+        notes: Vec::new(),
         kind: Some(kind),
         coordinator: coordinator.into(),
         description: Some(description.into()),
@@ -873,6 +877,8 @@ fn build() -> BTreeMap<&'static str, Flow> {
                        steps: &[(&str, &str, &[&str])]| {
         let mut flow = Flow {
             version: VERSION,
+            relations: Vec::new(),
+            notes: Vec::new(),
             kind: None,
             coordinator: "plan".into(),
             description: Some(description.into()),

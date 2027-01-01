@@ -85,6 +85,7 @@ pub enum PaletteCommand {
     OpenBacklogOverlay,
     OpenRunsOverlay,
     OpenEventsOverlay,
+    OpenAccountsOverlay,
     RunPattern {
         name: String,
         task: Option<String>,
@@ -326,6 +327,9 @@ pub fn parse_command(raw: &str) -> Result<PaletteCommand, String> {
             parts[1..].iter().map(|s| s.to_string()).collect(),
         )),
         "patterns" => Ok(PaletteCommand::OpenPatternsOverlay),
+        "accounts" | "account" | "cuentas" | "usage" | "uso" | "quota" => {
+            Ok(PaletteCommand::OpenAccountsOverlay)
+        }
         "backlog" | "todo" => Ok(PaletteCommand::OpenBacklogOverlay),
         "runs" => Ok(PaletteCommand::OpenRunsOverlay),
         "events" | "topics" => Ok(PaletteCommand::OpenEventsOverlay),

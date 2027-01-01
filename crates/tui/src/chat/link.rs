@@ -56,6 +56,9 @@ impl Link {
                 }
                 let (read, result) = match reply {
                     Ok(Reply::ThreadAccess { access }) => (Some(Update::Access(access)), Ok(())),
+                    Ok(Reply::ThreadUsage { usage }) => {
+                        (Some(Update::Usage(Box::new(usage))), Ok(()))
+                    }
                     Ok(Reply::ThreadCheckpoints { checkpoints }) => {
                         (Some(Update::Checkpoints(Box::new(checkpoints))), Ok(()))
                     }
@@ -88,15 +91,17 @@ impl Link {
         }
     }
 
-    pub fn watch(&mut self, what: Watch) {
+    pub fn source(&self, thread: Uuid) -> Option<Uuid> {
+        super::backlink::source(&self.socket, thread)
+    }
+
+    pub fn watch(&mut self, what: Watch, mut after: Option<u64>) {
         self.rest();
         self.stop = Arc::default();
-        self.watcher += 1;
         let (id, tx) = (self.watcher, self.tx.clone());
         let (stop, socket) = (self.stop.clone(), self.socket.clone());
         thread::spawn(move || {
             let mut tell = |update| !stop.load(Relaxed) && tx.send((id, update)).is_ok();
-            let mut after = None;
             let mut offline = false;
             while !stop.load(Relaxed) {
                 let result =
@@ -131,6 +136,7 @@ impl Link {
     /// Watch nothing.
     pub fn rest(&mut self) {
         self.stop.store(true, Relaxed);
+        self.watcher += 1;
     }
 
     pub fn next(&self) -> Option<Update> {
@@ -156,8 +162,36 @@ fn soon() -> Instant {
 fn send(socket: &Path, order: &Order) -> Result<Reply, String> {
     let end = Instant::now() + RETRY;
     loop {
-        let result = ControlClient::connect_until(socket, soon())
-            .and_then(|mut client| client.call_until(order.clone().operation(), soon()));
+        let result = ControlClient::connect_until(socket, soon()).and_then(|mut client| {
+            super::native::verify(&mut client, order, soon())?;
+            if let Order::Create {
+                id,
+                source: Some(parent),
+                ..
+            } = order
+            {
+                super::backlink::record(socket, *id, *parent).map_err(|e| {
+                    ControlError::Rejected {
+                        code: format!("Cannot save source thread reference: {e}"),
+                        message: e.to_string(),
+                    }
+                })?;
+            }
+            let operation = order.clone().operation(|id, files| {
+                if !client.supports("thread_send_attached") {
+                    return Err(ControlError::MissingCapability("thread_send_attached"));
+                }
+                let deadline = soon();
+                files
+                    .iter()
+                    .enumerate()
+                    .map(|(index, file)| {
+                        client.upload_attachment_until(id, index as u32, &file.bytes, deadline)
+                    })
+                    .collect()
+            })?;
+            client.call_until(operation, soon())
+        });
         match result {
             Err(ControlError::Transport(_)) if Instant::now() < end => {
                 thread::sleep(Duration::from_millis(300));
@@ -222,6 +256,8 @@ fn events(
         }
     };
     let mut wait_ms = 0;
+    let mut usage_fetched = false;
+    let mut owner = None;
     loop {
         let read = Operation::ThreadRead {
             thread,
@@ -232,6 +268,15 @@ fn events(
             return Err(ControlError::InvalidReply);
         };
         let info = info(client)?;
+        if let Some(account) = &info.account
+            && owner.as_ref() != Some(account)
+        {
+            let native = super::native::account(client, account, soon()).map_err(|e| e.to_string());
+            if !tell(Update::Native(thread, native)) {
+                return Ok(());
+            }
+            owner = Some(account.clone());
+        }
         let mut requests = vec![];
         if info.requests > 0 {
             let pending = Operation::ThreadRequests {
@@ -259,11 +304,23 @@ fn events(
                 _ => return Err(ControlError::InvalidReply),
             };
         }
-        // ponytail: read with every page; only after a turn ends if it ever costs something.
-        let usage = match client.call_until(Operation::ThreadUsage { thread }, soon()) {
-            Ok(Reply::ThreadUsage { usage }) => Some(Box::new(usage)),
-            // An older daemon does not know it: the chat goes on without it.
-            _ => None,
+        // Refresh thread usage only on initial open or when a turn finishes,
+        // never re-reading full history on every plain event page (#481).
+        let turn_ended = page.events.iter().any(|e| {
+            matches!(
+                e.change,
+                poimen_domain::thread::ThreadChange::TurnEnded { .. }
+            )
+        });
+        let usage = if !usage_fetched || turn_ended {
+            usage_fetched = true;
+            match client.call_until(Operation::ThreadUsage { thread }, soon()) {
+                Ok(Reply::ThreadUsage { usage }) => Some(Box::new(usage)),
+                // An older daemon does not know it: the chat goes on without it.
+                _ => None,
+            }
+        } else {
+            None
         };
         let cut = place.is_none() && after > 0;
         after = page.events.last().map_or(after, |e| e.seq);
