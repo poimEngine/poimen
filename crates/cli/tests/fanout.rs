@@ -1121,3 +1121,161 @@ fn discard_is_refused_while_a_pick_runs() {
     });
     assert!(worktree(&done, 1).is_dir());
 }
+
+/// The CLI as a person runs it inside the repository, with the fake `gh`.
+fn cli(d: &Daemon, args: &[&str]) -> Output {
+    let path = format!("{}:{TOOL_PATH}", d.root.join("bin").display());
+    let mut command = Command::new(BIN);
+    Daemon::isolate(&d.root, &mut command)
+        .current_dir(&d.repo)
+        .env("PATH", path)
+        .envs(["GIT_AUTHOR_NAME", "GIT_COMMITTER_NAME"].map(|k| (k, "t")))
+        .envs(["GIT_AUTHOR_EMAIL", "GIT_COMMITTER_EMAIL"].map(|k| (k, "t@t")))
+        .arg("--runtime-dir")
+        .arg(d.root.join("run"))
+        .args(args)
+        .output()
+        .unwrap()
+}
+
+fn json_of(out: &Output) -> serde_json::Value {
+    serde_json::from_slice(&out.stdout).unwrap_or_else(|_| panic!("{out:?}"))
+}
+
+const START: [&str; 9] = [
+    "fanout",
+    "start",
+    "w1",
+    "--attempt",
+    "complete",
+    "--attempt",
+    "complete",
+    "--json",
+    "--",
+];
+
+#[test]
+fn cli_start_show_cancel_json() {
+    let d = Daemon::start("clijson");
+    let started = cli(&d, &[&START[..], &["do", "the task"]].concat());
+    assert!(started.status.success(), "{started:?}");
+    let started = json_of(&started);
+    assert_eq!(started["type"], "fanout", "{started}");
+    assert_eq!(started["fanout"]["task"], "do the task");
+    let id = started["fanout"]["fanout"].as_str().unwrap().to_owned();
+    d.wait(id.parse().unwrap(), "not done", |i| {
+        i.state == FanoutState::Done
+    });
+
+    let shown = json_of(&cli(&d, &["fanout", "show", &id, "--json"]));
+    assert_eq!(shown["fanout"]["attempts"].as_array().unwrap().len(), 2);
+    let text = cli(&d, &["fanout", "list", "w1"]);
+    let text = String::from_utf8(text.stdout).unwrap();
+    assert!(text.contains(&id) && text.contains("#  provider"), "{text}");
+
+    // A finished fan-out has nothing to cancel: the code reaches the caller.
+    let refused = cli(&d, &["fanout", "cancel", &id, "--json"]);
+    assert_eq!(refused.status.code(), Some(1), "{refused:?}");
+    let error: serde_json::Value = serde_json::from_slice(&refused.stderr).unwrap();
+    assert_eq!(error["error"]["code"], "conflict");
+
+    let running = cli(
+        &d,
+        &[
+            "fanout",
+            "start",
+            "w1",
+            "--attempt",
+            "cancel",
+            "--attempt",
+            "cancel",
+            "--checks",
+            "true",
+            "--json",
+            "--",
+            "wait",
+        ],
+    );
+    assert!(running.status.success(), "{running:?}");
+    let running = json_of(&running);
+    assert_eq!(
+        running["fanout"]["checks"],
+        serde_json::json!(["sh", "-c", "true"])
+    );
+    let id = running["fanout"]["fanout"].as_str().unwrap();
+    let cancelled = json_of(&cli(&d, &["fanout", "cancel", id, "--json"]));
+    assert_eq!(cancelled["fanout"]["state"], "cancelled");
+
+    fs::write(d.repo.join("untracked"), "").unwrap();
+    let dirty = cli(&d, &[&START[..], &["t"]].concat());
+    let said = String::from_utf8_lossy(&dirty.stderr).into_owned();
+    assert!(
+        said.contains("fanout_base_dirty") && said.contains("untracked"),
+        "{said}"
+    );
+    fs::remove_file(d.repo.join("untracked")).unwrap();
+    // The mode reaches the daemon: the fake agent has no such mode.
+    let moded = cli(
+        &d,
+        &[
+            &["fanout", "start", "w1", "--mode", "ask"],
+            &START[3..],
+            &["t"],
+        ]
+        .concat(),
+    );
+    let said = String::from_utf8_lossy(&moded.stderr).into_owned();
+    assert!(said.contains("mode_unavailable"), "{said}");
+    assert_eq!(cli(&d, &["fanout", "start", "w1"]).status.code(), Some(2));
+}
+
+#[test]
+fn cli_pick_requires_confirm_outside_a_terminal() {
+    let (d, done) = picking("clipick");
+    let id = done.fanout.to_string();
+    let preview = cli(&d, &["fanout", "pick", &id, "1", "--title", "mine"]);
+    assert_eq!(preview.status.code(), Some(1), "{preview:?}");
+    let text = String::from_utf8(preview.stdout).unwrap();
+    assert!(text.contains("Title        mine"), "{text}");
+    assert!(!text.contains("not included"), "{text}");
+    let token = text.split("--confirm ").nth(1).unwrap().trim();
+    assert_eq!((pushed(&d), posts(&d)), (String::new(), 0));
+
+    let picked = cli(
+        &d,
+        &[
+            "fanout",
+            "pick",
+            &id,
+            "1",
+            "--title",
+            "mine",
+            "--confirm",
+            token,
+        ],
+    );
+    assert!(picked.status.success(), "{picked:?}");
+    let text = String::from_utf8(picked.stdout).unwrap();
+    assert_eq!(text.trim(), "https://github.com/acme/tool/pull/9");
+    assert_eq!(posts(&d), 1);
+}
+
+#[test]
+fn cli_discard_requires_confirm_outside_a_terminal() {
+    let (d, done) = ended("clidiscard", &["complete"; 2]);
+    let id = done.fanout.to_string();
+    let preview = cli(&d, &["fanout", "discard", &id, "2", "--json"]);
+    assert_eq!(preview.status.code(), Some(1), "{preview:?}");
+    let token = json_of(&preview)["confirm"].as_str().unwrap().to_owned();
+    assert!(worktree(&done, 1).is_dir());
+    let stale = cli(&d, &["fanout", "discard", &id, "--confirm", &token]);
+    let said = String::from_utf8_lossy(&stale.stderr).into_owned();
+    assert!(said.contains("without --confirm"), "{said}");
+    let missing = Uuid::now_v7().to_string();
+    let missing = cli(&d, &["fanout", "show", &missing]);
+    let said = String::from_utf8_lossy(&missing.stderr).into_owned();
+    assert!(said.contains("no such fan-out"), "{said}");
+    let removed = cli(&d, &["fanout", "discard", &id, "2", "--confirm", &token]);
+    assert!(removed.status.success(), "{removed:?}");
+    assert!(!worktree(&done, 1).exists() && worktree(&done, 0).is_dir());
+}

@@ -7,6 +7,7 @@ pub use poimen_local::history;
 pub mod capacity;
 pub mod client;
 pub mod control;
+pub mod fanout;
 pub mod files;
 pub mod git;
 pub mod library;
