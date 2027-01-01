@@ -84,7 +84,7 @@ The records hold what the controller must not lose across a restart. File counts
 1. **Start.** The controller:
    - validates every attempt (vendor has an adapter, account resolves, role exists), the base (clean, not unborn) and the limits (2 to 8 attempts, task size);
    - records the fan-out;
-   - for each attempt, creates a worktree from `base_rev`, not from a moving `HEAD`. `maybe_create_git_worktree` gains a revision argument and uses the name `fanout-<short uid>-<index>`;
+   - for each attempt, creates a worktree from `base_rev`, not from a moving `HEAD`. `maybe_create_git_worktree` gains a revision argument and uses the name `fanout-<short uid>-<index>`, where the short uid is the last 8 hex digits of the fan-out uid (the first 8 are its timestamp);
    - creates the thread with `ThreadCreate`, `cwd` set to the worktree, and its request id derived from (fan-out uid, index), so a retry after a crash creates nothing twice;
    - sends the task with `ThreadSend`, `vendor` as given and the same derived request id.
 

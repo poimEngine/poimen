@@ -96,6 +96,11 @@ pub struct FanoutInfo {
     pub attempts: Vec<AttemptInfo>,
 }
 
+/// The 8 hex digits that name a fan-out's worktrees, branches and commits.
+pub fn short_id(fanout: Uuid) -> String {
+    fanout.simple().to_string()[24..].to_owned()
+}
+
 /// What discarding one attempt would remove.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]

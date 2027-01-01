@@ -1,7 +1,7 @@
 //! Fan-outs through the daemon with the offline ACP agent (#628).
 use poimen_local::write_request;
 use poimen_protocol::v2::fanout::{
-    AttemptSpec, AttemptState, ChecksState, DiscardItem, FanoutInfo, FanoutState,
+    AttemptSpec, AttemptState, ChecksState, DiscardItem, FanoutInfo, FanoutState, short_id,
 };
 use poimen_protocol::v2::git::GitPath;
 use poimen_protocol::v2::threads::ThreadInfo;
@@ -271,6 +271,23 @@ fn same_vendor_twice_runs_both() {
     assert_eq!(states(&info), [AttemptState::Finished; 2]);
     assert_ne!(info.attempts[0].thread, info.attempts[1].thread);
     assert_ne!(info.attempts[0].worktree, info.attempts[1].worktree);
+}
+
+#[test]
+fn back_to_back_fanouts_have_their_own_names() {
+    let d = Daemon::start("names");
+    let started = [(); 2].map(|_| d.fanout_start(&["complete", "complete"]));
+    let done = started.map(|f| d.wait(f.fanout, "not done", |i| i.state == FanoutState::Done));
+    for info in &done {
+        assert_eq!(states(info), [AttemptState::Finished; 2]);
+        for a in &info.attempts {
+            let name = format!("fanout-{}-{}", short_id(info.fanout), a.index);
+            assert_eq!(a.branch.as_deref(), Some(&*format!("poimen/{name}")));
+            let dir = Path::new(a.worktree.as_deref().unwrap());
+            assert!(dir.ends_with(format!("poimen-{name}")) && dir.is_dir());
+        }
+    }
+    assert_eq!(d.worktrees(), 4);
 }
 
 #[test]
@@ -750,7 +767,7 @@ fn pick_publishes_exactly_the_preview() {
     assert_eq!(at("agent.txt"), "do the task");
     assert_eq!(at("README"), "hello\nagain");
     let message = git(&remote, &["log", "-1", "--format=%s", &branch]);
-    let short = &done.fanout.simple().to_string()[..8];
+    let short = short_id(done.fanout);
     assert_eq!(message, format!("fanout {short}: attempt 1 (writes)"));
     assert_eq!(git(winner, &["status", "--porcelain"]), "");
     assert_eq!(posts(&d), 1);
@@ -1008,7 +1025,7 @@ fn discard_keeps_the_winners_branch() {
     let info = discard(&d, done.fanout, &[1], &token);
     assert!(!worktree(&done, 0).exists());
     assert!(has_branch(&d, &done, 0));
-    let short = &done.fanout.simple().to_string()[..8];
+    let short = short_id(done.fanout);
     let branch = done.attempts[0].branch.as_deref().unwrap();
     assert_eq!(branch, format!("poimen/fanout-{short}-1"));
     assert_eq!((info.state, info.winner), (FanoutState::Picked, Some(1)));

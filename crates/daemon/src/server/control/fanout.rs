@@ -7,6 +7,7 @@ use crate::server::fanout::Picking;
 use crate::store::fanouts::{FanoutRow, NewFanout};
 use poimen_protocol::v2::fanout::{
     AttemptInfo, AttemptSpec, AttemptState, ChecksState, DiscardItem, FanoutInfo, FanoutState,
+    short_id,
 };
 use poimen_protocol::v2::git::{COMMIT_ENV, GitCommitPhase};
 use poimen_protocol::v2::pulls::PullPublicationPhase as Phase;
@@ -628,7 +629,7 @@ impl Session<'_> {
         }
         let message = format!(
             "fanout {}: attempt {attempt} ({})",
-            &fanout.simple().to_string()[..8],
+            short_id(fanout),
             winner.spec.vendor
         );
         let commit = crate::git::Commit {

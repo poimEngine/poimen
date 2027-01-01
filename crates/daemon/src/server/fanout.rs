@@ -6,7 +6,7 @@ use super::control::Client;
 use super::conversation::wall_ms;
 use super::{Shared, checks, lock};
 use crate::store::fanouts::{AttemptChange, AttemptRow, FanoutRow};
-use poimen_protocol::v2::fanout::{AttemptState, ChecksState, FanoutState};
+use poimen_protocol::v2::fanout::{AttemptState, ChecksState, FanoutState, short_id};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeSet;
 use std::io;
@@ -207,7 +207,7 @@ fn provision(shared: &Shared, operator: &Client, row: &FanoutRow, attempt: &Atte
     let worktree = match &attempt.worktree {
         Some(path) => PathBuf::from(path),
         None => {
-            let name = format!("fanout-{}-{index}", &fanout.simple().to_string()[..8]);
+            let name = format!("fanout-{}-{index}", short_id(fanout));
             let made = crate::adapters::create_git_worktree_at(
                 Path::new(&row.base_cwd),
                 &name,
@@ -248,10 +248,7 @@ fn provision(shared: &Shared, operator: &Client, row: &FanoutRow, attempt: &Atte
             "worktree_missing",
         );
     }
-    let title = format!(
-        "fanout {}: attempt {index}",
-        &fanout.simple().to_string()[..8]
-    );
+    let title = format!("fanout {}: attempt {index}", short_id(fanout));
     let spec = &attempt.spec;
     let sent = operator
         .attempt_thread(&row.workspace, request, &title, &worktree, spec)
