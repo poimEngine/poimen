@@ -9,6 +9,7 @@ pub mod coordination;
 pub mod delegation;
 mod frame;
 pub mod holder;
+pub mod library_mesh;
 mod message;
 pub mod netd;
 mod pages;

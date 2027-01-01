@@ -39,7 +39,7 @@ fn row(r: &Row<'_>) -> rusqlite::Result<Entry> {
             .map_err(|_| rusqlite::Error::InvalidQuery)?,
     })
 }
-fn find(c: &Connection, scope: &str, id: Uuid, rev: Option<Uuid>) -> Result<Entry> {
+pub(super) fn find(c: &Connection, scope: &str, id: Uuid, rev: Option<Uuid>) -> Result<Entry> {
     let sql = format!(
         "SELECT {COLUMNS} FROM flow_revisions r WHERE scope=? AND id=? AND (?3 IS NULL OR rev=?3) ORDER BY seq DESC LIMIT 1"
     );
@@ -86,16 +86,17 @@ fn projection(
 }
 
 #[derive(Clone)]
-struct Details {
-    schema: u32,
-    roles: String,
+pub(super) struct Details {
+    pub(super) schema: u32,
+    pub(super) roles: String,
 }
 
-fn append(
+pub(super) fn append(
     tx: &Transaction<'_>,
     scope: &str,
     previous: Option<&Entry>,
     entry: &mut Entry,
+    revision: Uuid,
     details: &Details,
 ) -> Result<()> {
     if db(tx.query_row(
@@ -107,7 +108,7 @@ fn append(
         return Err("name_conflict");
     }
     entry.parent = previous.map(|e| e.revision);
-    entry.revision = Uuid::now_v7();
+    entry.revision = revision;
     db(tx.execute("INSERT INTO flow_revisions(scope,id,rev,parent,name,format,digest,length,deleted,tags,roles,schema_version,created_ms)
         VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)",params![scope,entry.id.to_string(),entry.revision.to_string(),entry.parent.map(|v|v.to_string()),entry.name,entry.format.extension(),entry.digest,entry.length,entry.deleted,serde_json::to_string(&entry.tags).map_err(|_|"internal")?,details.roles,details.schema,now_ms()]))?;
     entry.sequence = tx.last_insert_rowid() as u64;
@@ -197,7 +198,14 @@ impl Store {
             "INSERT OR IGNORE INTO flow_sources VALUES(?,?,?)",
             params![entry.digest, source, entry.length],
         ))?;
-        append(&tx, scope, previous.as_ref(), &mut entry, &details)?;
+        append(
+            &tx,
+            scope,
+            previous.as_ref(),
+            &mut entry,
+            Uuid::now_v7(),
+            &details,
+        )?;
         db(tx.commit())?;
         Ok(entry)
     }
@@ -253,6 +261,7 @@ impl Store {
             scope,
             (!duplicate).then_some(&head),
             &mut entry,
+            Uuid::now_v7(),
             &details,
         )?;
         db(tx.commit())?;
@@ -436,6 +445,18 @@ impl Store {
     }
     fn import_file(&mut self, scope: &str, name: &str, format: Format, source: &str) -> Result<()> {
         let head = self.library_named(scope, name)?;
+        if head.is_none()
+            && super::library_mesh::retired_file(
+                &self.conn,
+                scope,
+                name,
+                format.extension(),
+                &result_hash(source),
+            )
+            .map_err(|_| "storage_error")?
+        {
+            return Ok(());
+        }
         if head.as_ref().is_some_and(|e| e.format != format) {
             return Err("name_conflict");
         }
@@ -595,8 +616,8 @@ fn limits(c: &Connection, scope: &str) -> Result<(u32, u64)> {
         (f.retention_days, f.artifact_quota_bytes)
     }))
 }
-fn charged(c: &Connection, scope: &str) -> Result<u64> {
-    db(c.query_row("SELECT (SELECT coalesce(sum(length),0) FROM flow_sources WHERE digest IN (SELECT digest FROM flow_revisions WHERE scope=?1)) + (SELECT coalesce(sum(length),0) FROM flow_output_blobs WHERE scope=?1)",[scope],|r|r.get(0)))
+pub(super) fn charged(c: &Connection, scope: &str) -> Result<u64> {
+    db(c.query_row("SELECT (SELECT coalesce(sum(length),0) FROM flow_sources WHERE digest IN (SELECT digest FROM flow_revisions WHERE scope=?1 UNION SELECT b.digest FROM library_mesh_blobs b WHERE b.scope=coalesce((SELECT scope FROM library_mesh_bindings WHERE local_scope=?1),CASE WHEN ?1='user' THEN 'user' END))) + (SELECT coalesce(sum(length),0) FROM flow_output_blobs WHERE scope=?1) + (SELECT coalesce(sum(reserved),0) FROM library_mesh_pending WHERE scope=coalesce((SELECT scope FROM library_mesh_bindings WHERE local_scope=?1),CASE WHEN ?1='user' THEN 'user' END))",[scope],|r|r.get(0)))
 }
 impl Store {
     pub(crate) fn library_configure(
@@ -615,6 +636,12 @@ impl Store {
         Ok(())
     }
     pub(crate) fn library_storage(&mut self, scope: &str, collect: bool) -> Result<Answer> {
+        if collect {
+            super::library_mesh::before_collection(&self.conn, scope).map_err(|e| match e {
+                super::library_mesh::Error::Quota => "quota_exceeded",
+                _ => "storage_error",
+            })?;
+        }
         let tx = db(self.conn.transaction())?;
         let (days, _) = limits(&tx, scope)?;
         let now = now_ms();

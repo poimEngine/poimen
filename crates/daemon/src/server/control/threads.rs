@@ -934,6 +934,7 @@ impl Session<'_> {
         let attempt = match &command {
             Command::Preview { .. } => None,
             Command::Status { attempt }
+            | Command::ApproveLibrary { attempt, .. }
             | Command::Approve { attempt, .. }
             | Command::Fetch { attempt, .. }
             | Command::Revoke { attempt } => Some(*attempt),
@@ -944,8 +945,12 @@ impl Session<'_> {
             if s.thread != thread || s.workspace != record.resource.workspace {
                 return Err("forbidden");
             }
+            let library_node = match &command {
+                Command::ApproveLibrary { node, .. } => Some(node.clone()),
+                _ => None,
+            };
             match command {
-                Command::Approve { confirm, .. } => {
+                Command::ApproveLibrary { confirm, .. } | Command::Approve { confirm, .. } => {
                     let limits = limits(
                         self.shared.cfg.owner_uid,
                         record.role.as_deref(),
@@ -957,9 +962,13 @@ impl Session<'_> {
                         .unwrap_or(limits.ceiling)
                         .min(limits.ceiling);
                     check(deadline)?;
-                    if let Err((code, message)) =
-                        mcp::context_launch(self.shared, s, &confirm, ceiling.as_str())
-                    {
+                    if let Err((code, message)) = mcp::context_launch(
+                        self.shared,
+                        s,
+                        &confirm,
+                        ceiling.as_str(),
+                        library_node,
+                    ) {
                         return Ok(Reply::Error {
                             code: code.into(),
                             message,
@@ -970,6 +979,12 @@ impl Session<'_> {
                 Command::Revoke { .. } => {
                     self.threads()?.revoke_context(s)?;
                     if c.state != "preview" {
+                        let _ = mcp::assignment_cancel(
+                            self.shared,
+                            s.workspace.parse().map_err(|_| "invalid_request")?,
+                            s.assignment.to_string(),
+                            Some("context_revoked".into()),
+                        );
                         let _ = delegation::call_peer(
                             self.shared,
                             &s.machine,
