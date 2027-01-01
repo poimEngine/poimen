@@ -619,6 +619,15 @@
             "null"
           ]
         },
+        "checks_ms": {
+          "description": "Milliseconds the check command took; `None` until it has run.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
         "cost_micros": {
           "description": "`None` means the provider did not report it.",
           "format": "uint64",

@@ -79,6 +79,7 @@ fn examples() -> Vec<(Operation, Reply)> {
             reason: String::new(),
             checks: fanout::ChecksState::None,
             checks_exit: None,
+            checks_ms: None,
             started_ms: Some(1_800_000_000_000),
             finished_ms: None,
             files: Some(0),

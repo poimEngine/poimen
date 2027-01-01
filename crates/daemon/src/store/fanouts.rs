@@ -24,7 +24,7 @@ pub(crate) const SCHEMA: &str = "
         vendor TEXT NOT NULL, account TEXT, role TEXT, mode TEXT,
         thread TEXT, worktree TEXT, branch TEXT,
         state TEXT NOT NULL, reason TEXT NOT NULL,
-        checks_state TEXT NOT NULL, checks_exit INTEGER,
+        checks_state TEXT NOT NULL, checks_exit INTEGER, checks_ms INTEGER,
         started_ms INTEGER, finished_ms INTEGER,
         PRIMARY KEY (fanout_uid, idx)
     ) STRICT;
@@ -67,6 +67,7 @@ pub(crate) struct AttemptRow {
     pub reason: String,
     pub checks: ChecksState,
     pub checks_exit: Option<i32>,
+    pub checks_ms: Option<u64>,
     pub started_ms: Option<i64>,
     pub finished_ms: Option<i64>,
 }
@@ -85,6 +86,7 @@ pub(crate) enum AttemptChange {
     Checks {
         state: ChecksState,
         exit: Option<i32>,
+        duration_ms: Option<u64>,
     },
 }
 
@@ -130,6 +132,7 @@ fn attempt(r: &Row) -> rusqlite::Result<AttemptRow> {
         reason: r.get("reason")?,
         checks: unword(0, r.get("checks_state")?)?,
         checks_exit: r.get("checks_exit")?,
+        checks_ms: r.get("checks_ms")?,
         started_ms: r.get("started_ms")?,
         finished_ms: r.get("finished_ms")?,
     })
@@ -307,10 +310,14 @@ impl Store {
                     word(AttemptState::Starting)?
                 ],
             ),
-            AttemptChange::Checks { state, exit } => tx.execute(
-                "UPDATE fanout_attempts SET checks_state=?3, checks_exit=?4
+            AttemptChange::Checks {
+                state,
+                exit,
+                duration_ms,
+            } => tx.execute(
+                "UPDATE fanout_attempts SET checks_state=?3, checks_exit=?4, checks_ms=?5
                  WHERE fanout_uid=?1 AND idx=?2",
-                params![uid, index, word(state)?, exit],
+                params![uid, index, word(state)?, exit, duration_ms],
             ),
         }
         .map_err(db_err)?;
@@ -450,6 +457,7 @@ mod tests {
         change(AttemptChange::Checks {
             state: ChecksState::Passed,
             exit: Some(0),
+            duration_ms: Some(1500),
         });
         let a = read();
         assert_eq!(a.thread, Some(thread));
@@ -460,6 +468,7 @@ mod tests {
             (AttemptState::Finished, "ended")
         );
         assert_eq!((a.checks, a.checks_exit), (ChecksState::Passed, Some(0)));
+        assert_eq!(a.checks_ms, Some(1500));
         assert_eq!((a.started_ms, a.finished_ms), (Some(10), Some(20)));
 
         // Continued in `:chat`: the first start stays, the end is open again.
@@ -512,6 +521,7 @@ mod tests {
                 AttemptChange::Checks {
                     state: ChecksState::Running,
                     exit: None,
+                    duration_ms: None,
                 },
             )
             .unwrap();

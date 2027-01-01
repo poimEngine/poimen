@@ -66,6 +66,9 @@ pub struct AttemptInfo {
     pub reason: String,
     pub checks: ChecksState,
     pub checks_exit: Option<i32>,
+    /// Milliseconds the check command took; `None` until it has run.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub checks_ms: Option<u64>,
     pub started_ms: Option<i64>,
     pub finished_ms: Option<i64>,
     /// Changed files and lines against the base revision.
@@ -187,6 +190,7 @@ mod tests {
                 reason: String::new(),
                 checks: ChecksState::Passed,
                 checks_exit: Some(0),
+                checks_ms: Some(1500),
                 started_ms: Some(1),
                 finished_ms: Some(2),
                 files: Some(1),
