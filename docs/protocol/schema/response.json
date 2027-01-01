@@ -593,6 +593,165 @@
         }
       ]
     },
+    "AttemptInfo": {
+      "properties": {
+        "added": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "branch": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "checks": {
+          "$ref": "#/$defs/ChecksState"
+        },
+        "checks_exit": {
+          "format": "int32",
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "cost_micros": {
+          "description": "`None` means the provider did not report it.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "files": {
+          "description": "Changed files and lines against the base revision.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "finished_ms": {
+          "format": "int64",
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "index": {
+          "format": "uint8",
+          "maximum": 255,
+          "minimum": 0,
+          "type": "integer"
+        },
+        "reason": {
+          "description": "A short code.",
+          "type": "string"
+        },
+        "removed": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "spec": {
+          "$ref": "#/$defs/AttemptSpec"
+        },
+        "started_ms": {
+          "format": "int64",
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "state": {
+          "$ref": "#/$defs/AttemptState"
+        },
+        "thread": {
+          "format": "uuid",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "tokens": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "worktree": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "index",
+        "spec",
+        "state",
+        "reason",
+        "checks"
+      ],
+      "type": "object"
+    },
+    "AttemptSpec": {
+      "additionalProperties": false,
+      "description": "Who makes one attempt.",
+      "properties": {
+        "account": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "mode": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/PermissionMode"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "role": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "vendor": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "vendor"
+      ],
+      "type": "object"
+    },
+    "AttemptState": {
+      "enum": [
+        "starting",
+        "running",
+        "finished",
+        "failed",
+        "stopped",
+        "discarded"
+      ],
+      "type": "string"
+    },
     "Billing": {
       "enum": [
         "subscription",
@@ -694,6 +853,16 @@
         "cancel",
         "resume",
         "usage"
+      ],
+      "type": "string"
+    },
+    "ChecksState": {
+      "enum": [
+        "none",
+        "running",
+        "passed",
+        "failed",
+        "error"
       ],
       "type": "string"
     },
@@ -871,6 +1040,38 @@
       ],
       "type": "object"
     },
+    "DiscardItem": {
+      "description": "What discarding one attempt would remove.",
+      "properties": {
+        "branch": {
+          "type": "string"
+        },
+        "dirty": {
+          "description": "It has uncommitted changes.",
+          "type": "boolean"
+        },
+        "index": {
+          "format": "uint8",
+          "maximum": 255,
+          "minimum": 0,
+          "type": "integer"
+        },
+        "unmerged": {
+          "type": "boolean"
+        },
+        "worktree": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "index",
+        "worktree",
+        "branch",
+        "dirty",
+        "unmerged"
+      ],
+      "type": "object"
+    },
     "Ending": {
       "enum": [
         "done",
@@ -938,6 +1139,82 @@
         "tags"
       ],
       "type": "object"
+    },
+    "FanoutInfo": {
+      "properties": {
+        "attempts": {
+          "items": {
+            "$ref": "#/$defs/AttemptInfo"
+          },
+          "type": "array"
+        },
+        "base_branch": {
+          "type": "string"
+        },
+        "base_rev": {
+          "type": "string"
+        },
+        "checks": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "created_ms": {
+          "format": "int64",
+          "type": "integer"
+        },
+        "fanout": {
+          "format": "uuid",
+          "type": "string"
+        },
+        "pull_request": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "state": {
+          "$ref": "#/$defs/FanoutState"
+        },
+        "task": {
+          "type": "string"
+        },
+        "winner": {
+          "format": "uint8",
+          "maximum": 255,
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "workspace": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "fanout",
+        "workspace",
+        "base_rev",
+        "base_branch",
+        "task",
+        "checks",
+        "state",
+        "created_ms",
+        "attempts"
+      ],
+      "type": "object"
+    },
+    "FanoutState": {
+      "enum": [
+        "running",
+        "done",
+        "picked",
+        "cancelled",
+        "discarded"
+      ],
+      "type": "string"
     },
     "FileContent": {
       "properties": {
@@ -2958,6 +3235,104 @@
           "required": [
             "type",
             "publication"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "fanout": {
+              "$ref": "#/$defs/FanoutInfo"
+            },
+            "type": {
+              "const": "fanout",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "fanout"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "fanouts": {
+              "items": {
+                "$ref": "#/$defs/FanoutInfo"
+              },
+              "type": "array"
+            },
+            "type": {
+              "const": "fanouts",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "fanouts"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "confirm": {
+              "type": "string"
+            },
+            "draft": {
+              "$ref": "#/$defs/PullDraft"
+            },
+            "type": {
+              "const": "fanout_pick_preview",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "draft",
+            "confirm"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "confirm": {
+              "type": "string"
+            },
+            "items": {
+              "items": {
+                "$ref": "#/$defs/DiscardItem"
+              },
+              "type": "array"
+            },
+            "type": {
+              "const": "fanout_discard_preview",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "items",
+            "confirm"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "fanout": {
+              "$ref": "#/$defs/FanoutInfo"
+            },
+            "type": {
+              "const": "fanout_picked",
+              "type": "string"
+            },
+            "url": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "fanout",
+            "url"
           ],
           "type": "object"
         },

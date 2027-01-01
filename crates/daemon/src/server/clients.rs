@@ -131,7 +131,13 @@ fn needs(op: &Operation) -> Option<&'static [Right]> {
         | O::GitCommit { .. }
         | O::GitCommitStatus { .. }
         | O::GitCommitCancel { .. } => &[Git],
-        O::ThreadDelete { .. } => &[Admin],
+        O::ThreadDelete { .. }
+        | O::FanoutStart { .. }
+        | O::FanoutGet { .. }
+        | O::FanoutList { .. }
+        | O::FanoutCancel { .. }
+        | O::FanoutPick { .. }
+        | O::FanoutDiscard { .. } => &[Admin],
         _ => return None,
     })
 }

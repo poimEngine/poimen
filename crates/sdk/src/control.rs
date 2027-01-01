@@ -429,6 +429,34 @@ fn matches_request(op: &Operation, reply: &Reply) -> bool {
             | Operation::PullPublishCancel { request_id, .. },
             Reply::PullPublication { publication },
         ) => *request_id == publication.request_id,
+        (Operation::FanoutStart { request_id, .. }, Reply::Fanout { fanout }) => {
+            *request_id == fanout.fanout
+        }
+        (
+            Operation::FanoutGet { fanout }
+            | Operation::FanoutCancel { fanout }
+            | Operation::FanoutDiscard {
+                fanout,
+                confirm: Some(_),
+                ..
+            },
+            Reply::Fanout { fanout: info },
+        ) => *fanout == info.fanout,
+        (Operation::FanoutList { workspace }, Reply::Fanouts { fanouts }) => workspace
+            .as_ref()
+            .is_none_or(|w| fanouts.iter().all(|f| f.workspace == *w)),
+        (Operation::FanoutPick { confirm: None, .. }, Reply::FanoutPickPreview { .. })
+        | (Operation::FanoutDiscard { confirm: None, .. }, Reply::FanoutDiscardPreview { .. }) => {
+            true
+        }
+        (
+            Operation::FanoutPick {
+                fanout,
+                confirm: Some(_),
+                ..
+            },
+            Reply::FanoutPicked { fanout: info, .. },
+        ) => *fanout == info.fanout,
         (Operation::ThreadCreate { request_id, .. }, Reply::Thread { thread }) => {
             *request_id == thread.thread
         }

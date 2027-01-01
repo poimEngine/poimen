@@ -3,6 +3,7 @@
 use crate::watch::{Frame, Page};
 pub mod artifacts;
 pub mod context;
+pub mod fanout;
 pub mod files;
 pub mod git;
 pub mod history;
@@ -12,6 +13,7 @@ pub mod pulls;
 pub mod quota;
 pub mod threads;
 use artifacts::{ArtifactChunk, ArtifactManifest};
+use fanout::{AttemptSpec, DiscardItem, FanoutInfo};
 use files::{FileContent, FileList, FileMatches, FileSaved};
 use git::{GitCommitState, GitDiff, GitPage, GitPath, GitSection, GitStatus, GitWorktree};
 pub use poimen_domain::{
@@ -65,6 +67,12 @@ pub const CAPABILITIES: &[&str] = &[
     "pull_publish",
     "pull_publish_status",
     "pull_publish_cancel",
+    "fanout_start",
+    "fanout_get",
+    "fanout_list",
+    "fanout_cancel",
+    "fanout_pick",
+    "fanout_discard",
     "thread_create",
     "thread_get",
     "thread_list",
@@ -408,6 +416,55 @@ pub enum Operation {
         workspace: String,
         request_id: Uuid,
     },
+    /// Give one task to several agents, each in its own worktree.
+    /// `request_id` is also the UID of the fan-out, so a repeated request
+    /// returns the same one.
+    FanoutStart {
+        workspace: String,
+        request_id: Uuid,
+        task: String,
+        #[serde(default)]
+        attempts: Vec<AttemptSpec>,
+        /// The command and its arguments, run on each finished attempt.
+        #[serde(default)]
+        checks: Vec<String>,
+    },
+    FanoutGet {
+        fanout: Uuid,
+    },
+    FanoutList {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        workspace: Option<String>,
+    },
+    /// Stop every running attempt.
+    FanoutCancel {
+        fanout: Uuid,
+    },
+    /// Without `confirm`, preview the pull request of one attempt. With it,
+    /// commit and publish.
+    FanoutPick {
+        fanout: Uuid,
+        attempt: u8,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        confirm: Option<String>,
+        /// Use this text instead of the suggested one.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        title: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        description: Option<String>,
+        /// Open it as a draft.
+        #[serde(default)]
+        draft: bool,
+    },
+    /// Without `confirm`, list what would be removed. No `attempts` means every
+    /// attempt that was not picked.
+    FanoutDiscard {
+        fanout: Uuid,
+        #[serde(default)]
+        attempts: Vec<u8>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        confirm: Option<String>,
+    },
     /// Open an empty conversation. `request_id` is also its UID, so a repeated
     /// request returns the same one.
     ThreadCreate {
@@ -715,6 +772,12 @@ impl Operation {
             Self::PullPublish { .. } => "pull_publish",
             Self::PullPublishStatus { .. } => "pull_publish_status",
             Self::PullPublishCancel { .. } => "pull_publish_cancel",
+            Self::FanoutStart { .. } => "fanout_start",
+            Self::FanoutGet { .. } => "fanout_get",
+            Self::FanoutList { .. } => "fanout_list",
+            Self::FanoutCancel { .. } => "fanout_cancel",
+            Self::FanoutPick { .. } => "fanout_pick",
+            Self::FanoutDiscard { .. } => "fanout_discard",
             Self::ThreadCreate { .. } => "thread_create",
             Self::ThreadGet { .. } => "thread_get",
             Self::ThreadList { .. } => "thread_list",
@@ -866,6 +929,24 @@ pub enum Reply {
     },
     PullPublication {
         publication: PullPublication,
+    },
+    Fanout {
+        fanout: Box<FanoutInfo>,
+    },
+    Fanouts {
+        fanouts: Vec<FanoutInfo>,
+    },
+    FanoutPickPreview {
+        draft: Box<PullDraft>,
+        confirm: String,
+    },
+    FanoutDiscardPreview {
+        items: Vec<DiscardItem>,
+        confirm: String,
+    },
+    FanoutPicked {
+        fanout: Box<FanoutInfo>,
+        url: String,
     },
     Thread {
         thread: ThreadInfo,

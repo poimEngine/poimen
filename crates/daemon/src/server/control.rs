@@ -1220,9 +1220,14 @@ impl Session<'_> {
                 last,
                 page,
             } => self.files_save(&workspace, root, &path, version, (data, last), page),
-            Operation::ArtifactManifest { .. } | Operation::ArtifactChunk { .. } => {
-                Err("unsupported_capability")
-            }
+            Operation::ArtifactManifest { .. }
+            | Operation::ArtifactChunk { .. }
+            | Operation::FanoutStart { .. }
+            | Operation::FanoutGet { .. }
+            | Operation::FanoutList { .. }
+            | Operation::FanoutCancel { .. }
+            | Operation::FanoutPick { .. }
+            | Operation::FanoutDiscard { .. } => Err("unsupported_capability"),
             Operation::PullPrepare {
                 workspace,
                 worktree,
@@ -1602,6 +1607,7 @@ pub(super) fn serve(shared: &Arc<Shared>, conn: &mut UnixStream, lineage: &[u32]
                 || !m.starts_with("thread_")
                     && !m.starts_with("attachment_")
                     && !m.starts_with("attention_")
+                    && !m.starts_with("fanout_")
                     && !matches!(
                         *m,
                         "apply"

@@ -1,5 +1,40 @@
 {
   "$defs": {
+    "AttemptSpec": {
+      "additionalProperties": false,
+      "description": "Who makes one attempt.",
+      "properties": {
+        "account": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "mode": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/PermissionMode"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "role": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "vendor": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "vendor"
+      ],
+      "type": "object"
+    },
     "Command": {
       "oneOf": [
         {
@@ -2305,6 +2340,189 @@
             "method",
             "workspace",
             "request_id"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "description": "Give one task to several agents, each in its own worktree.\n`request_id` is also the UID of the fan-out, so a repeated request\nreturns the same one.",
+          "properties": {
+            "attempts": {
+              "default": [],
+              "items": {
+                "$ref": "#/$defs/AttemptSpec"
+              },
+              "type": "array"
+            },
+            "checks": {
+              "default": [],
+              "description": "The command and its arguments, run on each finished attempt.",
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
+            "method": {
+              "const": "fanout_start",
+              "type": "string"
+            },
+            "request_id": {
+              "format": "uuid",
+              "type": "string"
+            },
+            "task": {
+              "type": "string"
+            },
+            "workspace": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "method",
+            "workspace",
+            "request_id",
+            "task"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "fanout": {
+              "format": "uuid",
+              "type": "string"
+            },
+            "method": {
+              "const": "fanout_get",
+              "type": "string"
+            }
+          },
+          "required": [
+            "method",
+            "fanout"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "method": {
+              "const": "fanout_list",
+              "type": "string"
+            },
+            "workspace": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
+          "required": [
+            "method"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "description": "Stop every running attempt.",
+          "properties": {
+            "fanout": {
+              "format": "uuid",
+              "type": "string"
+            },
+            "method": {
+              "const": "fanout_cancel",
+              "type": "string"
+            }
+          },
+          "required": [
+            "method",
+            "fanout"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "description": "Without `confirm`, preview the pull request of one attempt. With it,\ncommit and publish.",
+          "properties": {
+            "attempt": {
+              "format": "uint8",
+              "maximum": 255,
+              "minimum": 0,
+              "type": "integer"
+            },
+            "confirm": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "description": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "draft": {
+              "default": false,
+              "description": "Open it as a draft.",
+              "type": "boolean"
+            },
+            "fanout": {
+              "format": "uuid",
+              "type": "string"
+            },
+            "method": {
+              "const": "fanout_pick",
+              "type": "string"
+            },
+            "title": {
+              "description": "Use this text instead of the suggested one.",
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
+          "required": [
+            "method",
+            "fanout",
+            "attempt"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "description": "Without `confirm`, list what would be removed. No `attempts` means every\nattempt that was not picked.",
+          "properties": {
+            "attempts": {
+              "default": [],
+              "items": {
+                "format": "uint8",
+                "maximum": 255,
+                "minimum": 0,
+                "type": "integer"
+              },
+              "type": "array"
+            },
+            "confirm": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "fanout": {
+              "format": "uuid",
+              "type": "string"
+            },
+            "method": {
+              "const": "fanout_discard",
+              "type": "string"
+            }
+          },
+          "required": [
+            "method",
+            "fanout"
           ],
           "type": "object"
         },
