@@ -43,6 +43,7 @@ pub(crate) mod results;
 pub use effects::{Receipt, ResourceCommand};
 pub(crate) mod clients;
 pub(crate) mod event_runs;
+pub(crate) mod fanouts;
 pub(crate) mod flow_origins;
 mod flow_routes;
 pub(crate) mod flow_tickets;
@@ -231,6 +232,7 @@ impl Store {
         conn.execute_batch(clients::SCHEMA).map_err(db_err)?;
         conn.execute_batch(assignments::SCHEMA).map_err(db_err)?;
         conn.execute_batch(capacity::SCHEMA).map_err(db_err)?;
+        conn.execute_batch(fanouts::SCHEMA).map_err(db_err)?;
         conn.execute_batch(autonomy::SCHEMA).map_err(db_err)?;
         conn.execute_batch(results::SCHEMA).map_err(db_err)?;
         conn.execute_batch(ledger::SCHEMA).map_err(db_err)?;
