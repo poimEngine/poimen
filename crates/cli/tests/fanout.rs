@@ -787,17 +787,40 @@ fn pick_without_github_explains() {
 }
 
 #[test]
-fn pick_needs_an_ended_attempt_of_a_live_fanout() {
+fn pick_waits_for_every_attempt_to_end() {
     let d = Daemon::start("pickstate");
-    let started = d.fanout_start(&["cancel", "complete"]);
-    d.wait(started.fanout, "attempts did not run", |i| {
-        working(&d, i, 0)
+    github(&d);
+    let started = d.fanout_start(&["cancel", "writes"]);
+    let running = d.wait(started.fanout, "attempts did not run", |i| {
+        i.attempts[1].state == AttemptState::Finished && working(&d, i, 0)
     });
-    let pick = |attempt| d.try_call(pick_op(&d, started.fanout, attempt, None, true));
-    assert_eq!(pick(1).unwrap_err(), "conflict");
-    assert_eq!(pick(9).unwrap_err(), "not_found");
+    let pick = |attempt, confirm: Option<&str>| {
+        d.try_call(pick_op(&d, started.fanout, attempt, confirm, true))
+    };
+    // The winner ended, but another attempt still runs.
+    assert_eq!(pick(2, None).unwrap_err(), "conflict");
+    assert_eq!(pick(2, Some("token")).unwrap_err(), "conflict");
+    let winner = Path::new(running.attempts[1].worktree.as_deref().unwrap());
+    assert_eq!(git(winner, &["rev-parse", "HEAD"]), running.base_rev);
+    assert_eq!((pushed(&d), posts(&d)), (String::new(), 0));
+
+    // Cancel the slow one, then pick.
     d.call(Operation::FanoutCancel {
         fanout: started.fanout,
     });
-    assert_eq!(pick(2).unwrap_err(), "conflict");
+    assert_eq!(pick(9, None).unwrap_err(), "not_found");
+    assert_eq!(pick(1, None).unwrap_err(), "nothing_to_publish");
+    let Ok(Reply::FanoutPickPreview { confirm, .. }) = pick(2, None) else {
+        panic!()
+    };
+    let Ok(Reply::FanoutPicked { fanout, .. }) = pick(2, Some(&confirm)) else {
+        panic!()
+    };
+    assert_eq!(
+        (fanout.state, fanout.winner),
+        (FanoutState::Picked, Some(2))
+    );
+    let branch = running.attempts[1].branch.clone().unwrap();
+    assert_eq!(pushed(&d), format!("refs/heads/{branch}"));
+    assert_eq!(posts(&d), 1);
 }

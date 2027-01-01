@@ -276,6 +276,18 @@ fn suggested(info: &FanoutInfo, winner: &AttemptInfo) -> (String, String) {
     (title.trim().to_owned(), task + &table)
 }
 
+/// A pick compares ended attempts only, so the comparison cannot change
+/// under the operator's eyes.
+fn still_running() -> Reply {
+    Reply::Error {
+        code: "conflict".into(),
+        message: "attempts are still running: wait for them to end, or cancel the fan-out \
+                  to stop them, then pick"
+            .into(),
+        decision: None,
+    }
+}
+
 /// Only the variables `names` lists.
 fn only(env: &BTreeMap<String, String>, names: &[&str]) -> BTreeMap<String, String> {
     env.iter()
@@ -490,22 +502,26 @@ impl Session<'_> {
         let row = row.map_err(|_| "internal")?.ok_or("not_found")?;
         self.operator(&row.workspace)?;
         match row.state {
-            FanoutState::Cancelled | FanoutState::Discarded => return Err("conflict"),
+            FanoutState::Discarded => return Err("conflict"),
             FanoutState::Picked if row.winner != Some(attempt) => return Err("conflict"),
             FanoutState::Picked if confirm.is_some() => {
                 let url = row.pull_request.clone().ok_or("internal")?;
                 let fanout = Box::new(self.compared(row));
                 return Ok(Reply::FanoutPicked { fanout, url });
             }
-            _ => {}
+            FanoutState::Picked | FanoutState::Done | FanoutState::Cancelled => {}
+            FanoutState::Running => return Ok(still_running()),
+        }
+        let busy = |a: &crate::store::fanouts::AttemptRow| {
+            matches!(a.state, AttemptState::Starting | AttemptState::Running)
+        };
+        if row.attempts.iter().any(busy) {
+            return Ok(still_running());
         }
         let info = self.compared(row);
         let winner = info.attempts.iter().find(|a| a.index == attempt);
         let winner = winner.ok_or("not_found")?;
-        if matches!(
-            winner.state,
-            AttemptState::Starting | AttemptState::Running | AttemptState::Discarded
-        ) {
+        if winner.state == AttemptState::Discarded {
             return Err("conflict");
         }
         let root = winner.worktree.as_deref();
