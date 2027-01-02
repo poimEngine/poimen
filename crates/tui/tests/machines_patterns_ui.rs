@@ -200,6 +200,7 @@ fn hosts() -> ViewState {
         catalog_lines: Vec::new(),
         catalog_pending: None,
         history: None,
+        selection: None,
         pattern_rows: builtin_patterns().values().cloned().collect(),
     }
 }
