@@ -19,6 +19,7 @@ pub mod plugins;
 pub mod remote;
 pub mod remote_tree;
 pub mod roles_skills_studio;
+pub mod selection;
 pub mod split;
 pub mod work;
 pub mod workspace_tree;

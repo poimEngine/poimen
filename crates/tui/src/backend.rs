@@ -15,11 +15,13 @@ use crate::layout::{
 };
 use crate::mouse::encode_pty_mouse;
 use crate::network::{self, Effect, Screen, Tab, Update};
+use crate::selection::{CellPos, PaneSelection};
 use crate::split::{PaneLayout, SplitAxis};
 use crate::workspace_tree::{Directory, TreeRow, build_tab_bar};
 use crossterm::event::{
     self, DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, EnableMouseCapture,
-    Event, KeyCode, KeyEventKind, MouseButton, MouseEventKind,
+    Event, KeyCode, KeyEventKind, KeyModifiers, KeyboardEnhancementFlags, MouseButton,
+    MouseEventKind, PopKeyboardEnhancementFlags, PushKeyboardEnhancementFlags,
 };
 use crossterm::execute;
 use crossterm::terminal::{
@@ -486,11 +488,52 @@ fn holder_call(
     }
 }
 
+/// Non-blocking heuristic for terminals known to support the Kitty keyboard enhancement
+/// protocol (`CSI > 1 u` / `CSI < u`). Avoids synchronous CSI queries that can stall inside
+/// headless/E2E PTY harnesses (#639).
+fn supports_kitty_keyboard_env() -> bool {
+    if std::env::var("POIMEN_NO_KITTY_KEYBOARD")
+        .ok()
+        .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+    {
+        return false;
+    }
+    if std::env::var_os("KITTY_WINDOW_ID").is_some_and(|v| !v.is_empty())
+        || std::env::var_os("GHOSTTY_RESOURCES_DIR").is_some_and(|v| !v.is_empty())
+        || std::env::var_os("WEZTERM_EXECUTABLE").is_some_and(|v| !v.is_empty())
+    {
+        return true;
+    }
+    if let Ok(tp) = std::env::var("TERM_PROGRAM") {
+        let low = tp.to_ascii_lowercase();
+        if matches!(
+            low.as_str(),
+            "ghostty" | "wezterm" | "iterm.app" | "rio" | "alacritty" | "kitty" | "foot"
+        ) {
+            return true;
+        }
+    }
+    if let Ok(term) = std::env::var("TERM") {
+        let low = term.to_ascii_lowercase();
+        if low.contains("kitty")
+            || low.contains("ghostty")
+            || low.contains("foot")
+            || low.contains("wezterm")
+            || low.contains("alacritty")
+        {
+            return true;
+        }
+    }
+    false
+}
+
 struct TerminalGuard {
     terminal: Terminal<CrosstermBackend<Stdout>>,
     mouse_enabled: bool,
     /// Whether pasted text comes whole instead of as keys. Only the chat uses it.
     paste: bool,
+    /// Whether Kitty keyboard enhancement (`DISAMBIGUATE_ESCAPE_CODES`) is currently pushed (#639).
+    keyboard_enhanced: bool,
 }
 
 impl TerminalGuard {
@@ -506,10 +549,22 @@ impl TerminalGuard {
             let _ = disable_raw_mode();
             return Err(format!("enable mouse capture: {e}"));
         }
+        let keyboard_enhanced = if supports_kitty_keyboard_env() {
+            execute!(
+                stdout,
+                PushKeyboardEnhancementFlags(KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES)
+            )
+            .is_ok()
+        } else {
+            false
+        };
         let backend = CrosstermBackend::new(stdout);
         let terminal = match Terminal::new(backend) {
             Ok(t) => t,
             Err(e) => {
+                if keyboard_enhanced {
+                    let _ = execute!(io::stdout(), PopKeyboardEnhancementFlags);
+                }
                 if mouse_enabled {
                     let _ = execute!(io::stdout(), DisableMouseCapture);
                 }
@@ -522,6 +577,7 @@ impl TerminalGuard {
             terminal,
             mouse_enabled,
             paste: false,
+            keyboard_enhanced,
         })
     }
 
@@ -610,7 +666,12 @@ impl TerminalGuard {
 
         let had_paste = self.paste;
         let had_mouse = self.mouse_enabled;
+        let had_keyboard = self.keyboard_enhanced;
         self.set_paste(false);
+        if had_keyboard {
+            let _ = execute!(self.terminal.backend_mut(), PopKeyboardEnhancementFlags);
+            self.keyboard_enhanced = false;
+        }
         if had_mouse {
             let _ = execute!(self.terminal.backend_mut(), DisableMouseCapture);
         }
@@ -627,6 +688,13 @@ impl TerminalGuard {
         let _ = execute!(self.terminal.backend_mut(), EnterAlternateScreen);
         if had_mouse {
             let _ = execute!(self.terminal.backend_mut(), EnableMouseCapture);
+        }
+        if had_keyboard {
+            self.keyboard_enhanced = execute!(
+                self.terminal.backend_mut(),
+                PushKeyboardEnhancementFlags(KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES)
+            )
+            .is_ok();
         }
         if had_paste {
             self.set_paste(true);
@@ -648,6 +716,10 @@ impl TerminalGuard {
 impl Drop for TerminalGuard {
     fn drop(&mut self) {
         self.set_paste(false);
+        if self.keyboard_enhanced {
+            let _ = execute!(self.terminal.backend_mut(), PopKeyboardEnhancementFlags);
+            self.keyboard_enhanced = false;
+        }
         if self.mouse_enabled {
             let _ = execute!(self.terminal.backend_mut(), DisableMouseCapture);
         }
@@ -802,10 +874,60 @@ fn load_pending(daemon: &mut DaemonConn) -> Vec<poimen_protocol::PendingJoinInfo
     }
 }
 
+/// Best-effort non-blocking write to the local OS clipboard (`pbcopy`, `wl-copy`, `xclip`/`xsel`)
+/// so copying works even in terminals that disable OSC 52 (#640).
+fn spawn_local_clipboard_copy(text: String) {
+    if std::env::var("POIMEN_NO_SYSTEM_CLIPBOARD")
+        .ok()
+        .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+    {
+        return;
+    }
+    let candidate: Option<(&'static str, &'static [&'static str])> = if cfg!(target_os = "macos") {
+        Some(("pbcopy", &[]))
+    } else if std::env::var_os("WAYLAND_DISPLAY").is_some_and(|v| !v.is_empty())
+        && is_command_on_path("wl-copy")
+    {
+        Some(("wl-copy", &[]))
+    } else if std::env::var_os("DISPLAY").is_some_and(|v| !v.is_empty()) {
+        if is_command_on_path("xclip") {
+            Some(("xclip", &["-selection", "clipboard"]))
+        } else if is_command_on_path("xsel") {
+            Some(("xsel", &["--clipboard", "--input"]))
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+    let Some((prog, args)) = candidate else {
+        return;
+    };
+    let _ = thread::Builder::new()
+        .name("poimen-clipboard".into())
+        .spawn(move || {
+            use std::io::Write;
+            if let Ok(mut child) = Command::new(prog)
+                .args(args)
+                .stdin(Stdio::piped())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+            {
+                if let Some(mut stdin) = child.stdin.take() {
+                    let _ = stdin.write_all(text.as_bytes());
+                }
+                let _ = child.wait();
+            }
+        });
+}
+
 fn copy_to_terminal(output: &mut impl io::Write, text: String) -> String {
     use crossterm::clipboard::CopyToClipboard;
+    let chars = text.chars().count();
+    spawn_local_clipboard_copy(text.clone());
     match execute!(output, CopyToClipboard::to_clipboard_from(text)) {
-        Ok(()) => "Copy requested (requires terminal OSC 52 support).".into(),
+        Ok(()) => format!("Copied {chars} chars to clipboard (OSC 52)."),
         Err(e) => e.to_string(),
     }
 }
@@ -1515,6 +1637,7 @@ pub fn run_tui(runtime_dir: &Path, poimen_exe: &Path, ascii_only: bool) -> Resul
         catalog_lines: Vec::new(),
         catalog_pending: None,
         history: None,
+        selection: None,
         pattern_rows: Vec::new(),
     };
     refresh_roles_and_skills_rows(&mut state, &initial_cfg, cfg_root.as_deref());
@@ -3436,6 +3559,53 @@ pub fn run_tui(runtime_dir: &Path, poimen_exe: &Path, ascii_only: bool) -> Resul
                             MouseEventKind::Up(MouseButton::Left) => pane_drag = None,
                             _ => {}
                         }
+                        // PTY mouse-drag text selection (#640). Active whenever a left drag
+                        // started inside a pane without app mouse-reporting (or with Shift held).
+                        match mouse.kind {
+                            MouseEventKind::Drag(MouseButton::Left)
+                                if state.selection.as_ref().is_some_and(|s| s.active_drag) =>
+                            {
+                                if let Some(sel) = state.selection.as_mut()
+                                    && let Some(inner) = last_layout.pane_inner_rect(sel.session)
+                                    && inner.width > 0
+                                    && inner.height > 0
+                                {
+                                    let clamped_col =
+                                        col.clamp(inner.x, inner.x.saturating_add(inner.width - 1));
+                                    let clamped_row = row
+                                        .clamp(inner.y, inner.y.saturating_add(inner.height - 1));
+                                    sel.cursor = CellPos {
+                                        row: usize::from(clamped_row - inner.y),
+                                        col: usize::from(clamped_col - inner.x),
+                                    };
+                                    needs_draw = true;
+                                }
+                                continue;
+                            }
+                            MouseEventKind::Up(MouseButton::Left)
+                                if state.selection.as_ref().is_some_and(|s| s.active_drag) =>
+                            {
+                                if let Some(mut sel) = state.selection.take() {
+                                    sel.active_drag = false;
+                                    if sel.is_non_empty_drag() {
+                                        if let Some(snap) = state.screens.get(&sel.session) {
+                                            let text = crate::selection::extract_text(snap, &sel);
+                                            if !text.is_empty() {
+                                                let msg = copy_to_terminal(
+                                                    guard.terminal.backend_mut(),
+                                                    text,
+                                                );
+                                                state.status_message = Some(msg);
+                                            }
+                                        }
+                                        state.selection = Some(sel);
+                                    }
+                                    needs_draw = true;
+                                }
+                                continue;
+                            }
+                            _ => {}
+                        }
                     }
                     match mouse.kind {
                         MouseEventKind::Down(MouseButton::Left) => {
@@ -3579,8 +3749,46 @@ pub fn run_tui(runtime_dir: &Path, poimen_exe: &Path, ascii_only: bool) -> Resul
                                 }
                                 Some(HitAction::FocusPane(sid)) => {
                                     let already_focused = state.panes.focused() == Some(sid)
-                                        && router.focus == FocusMode::Pty;
-                                    if !already_focused {
+                                        && matches!(
+                                            router.focus,
+                                            FocusMode::Pty | FocusMode::History
+                                        );
+                                    let forward_mouse =
+                                        !mouse.modifiers.contains(KeyModifiers::SHIFT)
+                                            && router.focus != FocusMode::History
+                                            && state
+                                                .screens
+                                                .get(&sid)
+                                                .is_some_and(|s| s.mouse_reporting);
+                                    if !forward_mouse
+                                        && pane_drag.is_none()
+                                        && let Some(inner) = last_layout.pane_inner_rect(sid)
+                                        && col >= inner.x
+                                        && col < inner.x.saturating_add(inner.width)
+                                        && row >= inner.y
+                                        && row < inner.y.saturating_add(inner.height)
+                                    {
+                                        if !already_focused {
+                                            focus_session_anywhere(
+                                                &mut state,
+                                                &mut tab_layouts,
+                                                sid,
+                                                &mut tracker,
+                                            );
+                                            router.focus = FocusMode::Pty;
+                                            state.status_message = None;
+                                        }
+                                        state.selection = Some(PaneSelection::start_drag(
+                                            sid,
+                                            CellPos {
+                                                row: usize::from(row - inner.y),
+                                                col: usize::from(col - inner.x),
+                                            },
+                                        ));
+                                        needs_draw = true;
+                                        None
+                                    } else if !already_focused {
+                                        state.selection = None;
                                         focus_session_anywhere(
                                             &mut state,
                                             &mut tab_layouts,
@@ -3592,6 +3800,7 @@ pub fn run_tui(runtime_dir: &Path, poimen_exe: &Path, ascii_only: bool) -> Resul
                                         needs_draw = true;
                                         None
                                     } else {
+                                        state.selection = None;
                                         forward_mouse_to_pane(
                                             &state,
                                             &last_layout,
@@ -4617,6 +4826,7 @@ pub fn run_tui(runtime_dir: &Path, poimen_exe: &Path, ascii_only: bool) -> Resul
                         }
                     }
                     Action::SendPty(bytes) => {
+                        state.selection = None;
                         if let Some(fid) = state.panes.focused() {
                             if state.read_only_panes.contains(&fid) {
                                 state.status_message = Some(
@@ -5111,8 +5321,90 @@ pub fn run_tui(runtime_dir: &Path, poimen_exe: &Path, ascii_only: bool) -> Resul
                             view.query = query;
                         }
                     }
+                    Action::HistoryVisual(mode) => {
+                        state.status_message = None;
+                        match mode {
+                            None => {
+                                state.selection = None;
+                                router.set_history_visual(false);
+                            }
+                            Some(sel_mode) => {
+                                if let Some(view) = state.history.as_ref() {
+                                    let sid = view.sid;
+                                    match state.selection.as_mut() {
+                                        Some(sel) if sel.session == sid && sel.mode == sel_mode => {
+                                            state.selection = None;
+                                            router.set_history_visual(false);
+                                        }
+                                        Some(sel) if sel.session == sid => {
+                                            sel.mode = sel_mode;
+                                            sel.active_drag = false;
+                                        }
+                                        _ => {
+                                            let start_pos = state
+                                                .screens
+                                                .get(&sid)
+                                                .map(|s| CellPos {
+                                                    row: usize::from(s.cursor_row)
+                                                        .min(usize::from(s.rows).saturating_sub(1)),
+                                                    col: usize::from(s.cursor_col)
+                                                        .min(usize::from(s.cols).saturating_sub(1)),
+                                                })
+                                                .unwrap_or_default();
+                                            state.selection = Some(PaneSelection::start_visual(
+                                                sid, sel_mode, start_pos,
+                                            ));
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    Action::HistoryCursor(motion) => {
+                        state.status_message = None;
+                        if let Some(view) = state.history.as_mut() {
+                            let sid = view.sid;
+                            if let Some(snap) = state.screens.get(&sid)
+                                && let Some(sel) =
+                                    state.selection.as_mut().filter(|s| s.session == sid)
+                            {
+                                let (new_pos, scroll_delta) =
+                                    crate::selection::move_cursor(snap, sel.cursor, motion);
+                                sel.cursor = new_pos;
+                                if scroll_delta != 0 {
+                                    let prev_scroll = view.scroll;
+                                    view.scroll = view.scroll.saturating_add_signed(scroll_delta);
+                                    if view.scroll != prev_scroll {
+                                        let max_row = usize::from(snap.rows).saturating_sub(1);
+                                        sel.anchor.row = if scroll_delta > 0 {
+                                            sel.anchor.row.saturating_add(1).min(max_row)
+                                        } else {
+                                            sel.anchor.row.saturating_sub(1)
+                                        };
+                                        dirty_panes.insert(sid);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    Action::HistoryYank => {
+                        if let Some(sel) = state.selection.take()
+                            && let Some(snap) = state.screens.get(&sel.session)
+                        {
+                            let text = crate::selection::extract_text(snap, &sel);
+                            if text.is_empty() {
+                                state.status_message = Some("Selection is empty.".into());
+                            } else {
+                                let msg = copy_to_terminal(guard.terminal.backend_mut(), text);
+                                state.status_message = Some(msg);
+                            }
+                        }
+                        router.set_history_visual(false);
+                    }
                     Action::ExitHistory => {
                         state.status_message = None;
+                        state.selection = None;
+                        router.set_history_visual(false);
                         if let Some(view) = state.history.take() {
                             dirty_panes.insert(view.sid);
                         }
