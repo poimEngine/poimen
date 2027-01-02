@@ -142,6 +142,7 @@ fn sample_state(ascii_only: bool) -> ViewState {
         catalog_lines: Vec::new(),
         catalog_pending: None,
         history: None,
+        selection: None,
         pattern_rows: Vec::new(),
     }
 }

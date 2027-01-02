@@ -231,6 +231,8 @@ pub struct ViewState {
     pub catalog_pending: Option<(Vec<String>, String)>,
     /// The focused pane's history view (`Ctrl-b /`, #461), while it is open.
     pub history: Option<HistoryView>,
+    /// Active mouse-drag or keyboard visual copy selection on a terminal pane (#640).
+    pub selection: Option<crate::selection::PaneSelection>,
 }
 
 /// Scrolled view of one pane's history, with the last search.
@@ -272,6 +274,11 @@ impl HistoryView {
 
     /// One-line summary for the footer.
     pub fn summary(&self) -> String {
+        self.summary_with_selection(None)
+    }
+
+    /// One-line summary for the footer, including active visual copy-mode hints (#640).
+    pub fn summary_with_selection(&self, mode: Option<crate::selection::SelectionMode>) -> String {
         let place = if self.scroll == 0 {
             "bottom".to_string()
         } else {
@@ -282,14 +289,25 @@ impl HistoryView {
             (false, Some(i)) => format!(" | /{} {}/{}", self.pattern, i + 1, self.matches.len()),
             (false, None) => format!(" | /{} no matches", self.pattern),
         };
-        format!(" HIST {place}{found} | PgUp/PgDn j/k g/G | / search n/N | Esc exit")
+        match mode {
+            Some(crate::selection::SelectionMode::Char) => format!(
+                " HIST VISUAL {place}{found} | h/j/k/l w/b 0/$ | V line | y copy | Esc clear"
+            ),
+            Some(crate::selection::SelectionMode::Line) => {
+                format!(" HIST V-LINE {place}{found} | j/k lines | v char | y copy | Esc clear")
+            }
+            None => format!(
+                " HIST {place}{found} | v/V select | PgUp/PgDn j/k g/G | / search n/N | Esc exit"
+            ),
+        }
     }
 }
 
 const HELP_ROWS: &[&str] = &[
     "  Actions    Prefix Space or F1 in NAV | :actions | Search in English or Spanish",
     "PTY Escape Hatch (10 §3.5) & Read-Only Lock (06.8/06.10):",
-    "  Ctrl-b / or PgUp     Pane history: PgUp/PgDn j/k g/G, / search, n older N newer, Esc",
+    "  Ctrl-b / or PgUp     Pane history: v/V visual copy (y yank), PgUp/PgDn j/k g/G, / search, Esc",
+    "  Mouse drag (or Shift+drag)  Select text in PTY pane and copy to clipboard (OSC 52 + local)",
     "  Ctrl-b < > + - =     Narrower, wider, taller, shorter, equal panes (or drag a border)",
     "  Ctrl-\\               Exit PTY to NAV (keeps Esc & Ctrl-C for vim/k9s)",
     "  :send-sigquit        Send literal Ctrl-\\ (0x1c) to focused PTY",
@@ -1766,9 +1784,38 @@ fn render_terminal_pane(
     let inner = block.inner(area);
 
     if let Some(snap) = state.screens.get(&session_id) {
+        let active_sel = state.selection.as_ref().filter(|s| s.session == session_id);
+        let visual_cursor = if focused && state.focus == FocusMode::History {
+            active_sel.map(|s| s.cursor)
+        } else {
+            None
+        };
+        let selection_style = if ascii {
+            Style::default().add_modifier(Modifier::REVERSED)
+        } else {
+            Style::default()
+                .bg(palette.selection_bg)
+                .fg(palette.selection_fg)
+        };
         let mut lines = Vec::with_capacity(inner.height as usize);
-        for row in snap.lines.iter().take(inner.height as usize) {
-            if row.runs.is_empty() {
+        for (row_idx, row) in snap.lines.iter().take(inner.height as usize).enumerate() {
+            if active_sel.is_some() || visual_cursor.is_some() {
+                let spans = crate::selection::styled_row_spans(
+                    row,
+                    row_idx,
+                    active_sel,
+                    visual_cursor,
+                    |r| {
+                        if ascii {
+                            ascii_style(r.flags)
+                        } else {
+                            vt_style(r.fg, r.bg, r.flags)
+                        }
+                    },
+                    selection_style,
+                );
+                lines.push(Line::from(spans));
+            } else if row.runs.is_empty() {
                 lines.push(Line::default());
             } else {
                 let spans: Vec<Span<'_>> = row
@@ -1788,7 +1835,12 @@ fn render_terminal_pane(
         }
         frame.render_widget(Paragraph::new(lines).block(block), area);
 
-        if focused && snap.cursor_visible && inner.width > 0 && inner.height > 0 {
+        if focused
+            && visual_cursor.is_none()
+            && snap.cursor_visible
+            && inner.width > 0
+            && inner.height > 0
+        {
             let cx = inner
                 .x
                 .saturating_add(snap.cursor_col.min(inner.width.saturating_sub(1)));
@@ -1945,10 +1997,15 @@ fn render_footer(
                 frame.set_cursor_position(Position::new(cx, area.y));
             }
         } else {
+            let sel_mode = state
+                .selection
+                .as_ref()
+                .filter(|s| s.session == view.sid)
+                .map(|s| s.mode);
             let text = state
                 .status_message
                 .clone()
-                .unwrap_or_else(|| view.summary());
+                .unwrap_or_else(|| view.summary_with_selection(sel_mode));
             frame.render_widget(Paragraph::new(text).style(style), area);
         }
         return;

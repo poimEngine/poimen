@@ -2,6 +2,7 @@
 
 use crate::activity::{ActivityTracker, AgentActivity, pane_has_pending_wait};
 use crate::commands::{PaletteCommand, RenameLevel, parse_command};
+use crate::event_loop::{FrameScheduler, IDLE_TIMER_INTERVAL, UiWakeup, WakeResult, WakeupSender};
 use crate::focus::{Action, FocusMode, InputRouter};
 use crate::git_changes::{
     ChangesLoader, ChangesRequest, collect_worktree_changes, commit_worktree, flatten_change_items,
@@ -15,11 +16,13 @@ use crate::layout::{
 };
 use crate::mouse::encode_pty_mouse;
 use crate::network::{self, Effect, Screen, Tab, Update};
+use crate::selection::{CellPos, PaneSelection};
 use crate::split::{PaneLayout, SplitAxis};
 use crate::workspace_tree::{Directory, TreeRow, build_tab_bar};
 use crossterm::event::{
     self, DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, EnableMouseCapture,
-    Event, KeyCode, KeyEventKind, MouseButton, MouseEventKind,
+    Event, KeyCode, KeyEventKind, KeyModifiers, KeyboardEnhancementFlags, MouseButton,
+    MouseEventKind, PopKeyboardEnhancementFlags, PushKeyboardEnhancementFlags,
 };
 use crossterm::execute;
 use crossterm::terminal::{
@@ -200,7 +203,11 @@ struct ActiveHolder {
 }
 
 impl ActiveHolder {
-    fn connect(runtime_dir: &Path, session: SessionId) -> Result<Self, String> {
+    fn connect(
+        runtime_dir: &Path,
+        session: SessionId,
+        wakeup: Option<WakeupSender>,
+    ) -> Result<Self, String> {
         let sock_path = session_dir(runtime_dir, session).join("holder.sock");
         let mut ctrl = UnixStream::connect(&sock_path)
             .map_err(|e| format!("cannot connect to holder {session}: {e}"))?;
@@ -243,23 +250,30 @@ impl ActiveHolder {
                     Ok(HolderResponse {
                         body: HolderResponseBody::Output { .. },
                         ..
-                    }) => {
-                        if let Err(mpsc::TrySendError::Disconnected(_)) =
-                            tx.try_send(HolderSignal::Dirty)
-                        {
-                            break;
+                    }) => match tx.try_send(HolderSignal::Dirty) {
+                        Ok(()) | Err(mpsc::TrySendError::Full(_)) => {
+                            if let Some(w) = &wakeup {
+                                w.wake();
+                            }
                         }
-                    }
+                        Err(mpsc::TrySendError::Disconnected(_)) => break,
+                    },
                     Ok(HolderResponse {
                         body: HolderResponseBody::Exited { .. },
                         ..
                     }) => {
                         let _ = tx.send(HolderSignal::Exited);
+                        if let Some(w) = &wakeup {
+                            w.wake();
+                        }
                         break;
                     }
                     Ok(_) => {}
                     Err(_) => {
                         let _ = tx.send(HolderSignal::Disconnected);
+                        if let Some(w) = &wakeup {
+                            w.wake();
+                        }
                         break;
                     }
                 }
@@ -489,11 +503,52 @@ fn holder_call(
     }
 }
 
+/// Non-blocking heuristic for terminals known to support the Kitty keyboard enhancement
+/// protocol (`CSI > 1 u` / `CSI < u`). Avoids synchronous CSI queries that can stall inside
+/// headless/E2E PTY harnesses (#639).
+fn supports_kitty_keyboard_env() -> bool {
+    if std::env::var("POIMEN_NO_KITTY_KEYBOARD")
+        .ok()
+        .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+    {
+        return false;
+    }
+    if std::env::var_os("KITTY_WINDOW_ID").is_some_and(|v| !v.is_empty())
+        || std::env::var_os("GHOSTTY_RESOURCES_DIR").is_some_and(|v| !v.is_empty())
+        || std::env::var_os("WEZTERM_EXECUTABLE").is_some_and(|v| !v.is_empty())
+    {
+        return true;
+    }
+    if let Ok(tp) = std::env::var("TERM_PROGRAM") {
+        let low = tp.to_ascii_lowercase();
+        if matches!(
+            low.as_str(),
+            "ghostty" | "wezterm" | "iterm.app" | "rio" | "alacritty" | "kitty" | "foot"
+        ) {
+            return true;
+        }
+    }
+    if let Ok(term) = std::env::var("TERM") {
+        let low = term.to_ascii_lowercase();
+        if low.contains("kitty")
+            || low.contains("ghostty")
+            || low.contains("foot")
+            || low.contains("wezterm")
+            || low.contains("alacritty")
+        {
+            return true;
+        }
+    }
+    false
+}
+
 struct TerminalGuard {
     terminal: Terminal<CrosstermBackend<Stdout>>,
     mouse_enabled: bool,
     /// Whether pasted text comes whole instead of as keys. Only the chat uses it.
     paste: bool,
+    /// Whether Kitty keyboard enhancement (`DISAMBIGUATE_ESCAPE_CODES`) is currently pushed (#639).
+    keyboard_enhanced: bool,
 }
 
 impl TerminalGuard {
@@ -509,10 +564,22 @@ impl TerminalGuard {
             let _ = disable_raw_mode();
             return Err(format!("enable mouse capture: {e}"));
         }
+        let keyboard_enhanced = if supports_kitty_keyboard_env() {
+            execute!(
+                stdout,
+                PushKeyboardEnhancementFlags(KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES)
+            )
+            .is_ok()
+        } else {
+            false
+        };
         let backend = CrosstermBackend::new(stdout);
         let terminal = match Terminal::new(backend) {
             Ok(t) => t,
             Err(e) => {
+                if keyboard_enhanced {
+                    let _ = execute!(io::stdout(), PopKeyboardEnhancementFlags);
+                }
                 if mouse_enabled {
                     let _ = execute!(io::stdout(), DisableMouseCapture);
                 }
@@ -525,6 +592,7 @@ impl TerminalGuard {
             terminal,
             mouse_enabled,
             paste: false,
+            keyboard_enhanced,
         })
     }
 
@@ -613,7 +681,12 @@ impl TerminalGuard {
 
         let had_paste = self.paste;
         let had_mouse = self.mouse_enabled;
+        let had_keyboard = self.keyboard_enhanced;
         self.set_paste(false);
+        if had_keyboard {
+            let _ = execute!(self.terminal.backend_mut(), PopKeyboardEnhancementFlags);
+            self.keyboard_enhanced = false;
+        }
         if had_mouse {
             let _ = execute!(self.terminal.backend_mut(), DisableMouseCapture);
         }
@@ -630,6 +703,13 @@ impl TerminalGuard {
         let _ = execute!(self.terminal.backend_mut(), EnterAlternateScreen);
         if had_mouse {
             let _ = execute!(self.terminal.backend_mut(), EnableMouseCapture);
+        }
+        if had_keyboard {
+            self.keyboard_enhanced = execute!(
+                self.terminal.backend_mut(),
+                PushKeyboardEnhancementFlags(KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES)
+            )
+            .is_ok();
         }
         if had_paste {
             self.set_paste(true);
@@ -651,6 +731,10 @@ impl TerminalGuard {
 impl Drop for TerminalGuard {
     fn drop(&mut self) {
         self.set_paste(false);
+        if self.keyboard_enhanced {
+            let _ = execute!(self.terminal.backend_mut(), PopKeyboardEnhancementFlags);
+            self.keyboard_enhanced = false;
+        }
         if self.mouse_enabled {
             let _ = execute!(self.terminal.backend_mut(), DisableMouseCapture);
         }
@@ -665,6 +749,158 @@ fn default_shell() -> String {
         .ok()
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| "sh".to_string())
+}
+
+enum MetaCommand {
+    SyncGen(u64),
+    MarkSeen(SessionId),
+    Shutdown,
+}
+
+struct MetaSnapshot {
+    generation: u64,
+    sessions: Vec<SessionSummary>,
+    directory: Option<Directory>,
+    seen: BTreeMap<SessionId, u64>,
+    waits: Vec<WaitInfo>,
+}
+
+/// Runs periodic daemon metadata refreshes (`load_sessions`, `read_proc_table`, `load_waits`,
+/// `MarkSeen`) on a dedicated background thread so the UI render loop never stalls on socket or
+/// `/proc` I/O (#641).
+struct MetaPoller {
+    cmd_tx: mpsc::Sender<MetaCommand>,
+    snap_rx: Receiver<MetaSnapshot>,
+    generation: u64,
+}
+
+impl MetaPoller {
+    fn spawn(runtime_dir: PathBuf, wakeup: WakeupSender) -> Self {
+        let (cmd_tx, cmd_rx) = mpsc::channel::<MetaCommand>();
+        let (snap_tx, snap_rx) = mpsc::channel::<MetaSnapshot>();
+        let _ = thread::Builder::new()
+            .name("poimen-tui-meta".into())
+            .spawn(move || {
+                let sock = socket_path(&runtime_dir);
+                let mut bg_daemon: Option<DaemonConn> = DaemonConn::connect(&sock).ok();
+                let mut cached_sessions: Vec<SessionSummary> = Vec::new();
+                let mut current_gen: u64 = 0;
+                let mut next_poll = Instant::now() + IDLE_TIMER_INTERVAL;
+
+                loop {
+                    let wait = next_poll.saturating_duration_since(Instant::now());
+                    match cmd_rx.recv_timeout(wait) {
+                        Ok(MetaCommand::Shutdown) | Err(mpsc::RecvTimeoutError::Disconnected) => {
+                            break;
+                        }
+                        Ok(MetaCommand::SyncGen(generation)) => {
+                            current_gen = current_gen.max(generation);
+                            continue;
+                        }
+                        Ok(MetaCommand::MarkSeen(session)) => {
+                            if bg_daemon.is_none() {
+                                bg_daemon = DaemonConn::connect(&sock).ok();
+                            }
+                            if let Some(conn) = bg_daemon.as_mut()
+                                && conn.call(RequestBody::MarkSeen { session }).is_err()
+                            {
+                                bg_daemon = None;
+                            }
+                            continue;
+                        }
+                        Err(mpsc::RecvTimeoutError::Timeout) => {}
+                    }
+
+                    // Drain any commands queued right before we start polling so `current_gen`
+                    // reflects the latest local UI mutation.
+                    let mut stop = false;
+                    while let Ok(cmd) = cmd_rx.try_recv() {
+                        match cmd {
+                            MetaCommand::Shutdown => {
+                                stop = true;
+                                break;
+                            }
+                            MetaCommand::SyncGen(generation) => {
+                                current_gen = current_gen.max(generation);
+                            }
+                            MetaCommand::MarkSeen(session) => {
+                                if bg_daemon.is_none() {
+                                    bg_daemon = DaemonConn::connect(&sock).ok();
+                                }
+                                if let Some(conn) = bg_daemon.as_mut()
+                                    && conn.call(RequestBody::MarkSeen { session }).is_err()
+                                {
+                                    bg_daemon = None;
+                                }
+                            }
+                        }
+                    }
+                    if stop {
+                        break;
+                    }
+
+                    next_poll = Instant::now() + IDLE_TIMER_INTERVAL;
+                    if bg_daemon.is_none() {
+                        bg_daemon = DaemonConn::connect(&sock).ok();
+                    }
+                    let Some(conn) = bg_daemon.as_mut() else {
+                        continue;
+                    };
+                    match load_sessions(conn, &runtime_dir, &cached_sessions) {
+                        Ok(sessions) => {
+                            let waits = load_waits(conn, &sessions);
+                            let directory = conn.pending_directory.take();
+                            let seen = conn.seen.clone();
+                            cached_sessions = sessions.clone();
+                            if snap_tx
+                                .send(MetaSnapshot {
+                                    generation: current_gen,
+                                    sessions,
+                                    directory,
+                                    seen,
+                                    waits,
+                                })
+                                .is_err()
+                            {
+                                break;
+                            }
+                            wakeup.wake();
+                        }
+                        Err(_) => {
+                            bg_daemon = None;
+                        }
+                    }
+                }
+            });
+        Self {
+            cmd_tx,
+            snap_rx,
+            generation: 0,
+        }
+    }
+
+    fn generation(&self) -> u64 {
+        self.generation
+    }
+
+    fn invalidate(&mut self) {
+        self.generation = self.generation.wrapping_add(1);
+        let _ = self.cmd_tx.send(MetaCommand::SyncGen(self.generation));
+    }
+
+    fn mark_seen(&self, session: SessionId) {
+        let _ = self.cmd_tx.send(MetaCommand::MarkSeen(session));
+    }
+
+    fn try_recv(&self) -> Option<MetaSnapshot> {
+        self.snap_rx.try_recv().ok()
+    }
+}
+
+impl Drop for MetaPoller {
+    fn drop(&mut self) {
+        let _ = self.cmd_tx.send(MetaCommand::Shutdown);
+    }
 }
 
 fn host_label() -> String {
@@ -813,10 +1049,60 @@ fn load_pending(daemon: &mut DaemonConn) -> Vec<poimen_protocol::PendingJoinInfo
     }
 }
 
+/// Best-effort non-blocking write to the local OS clipboard (`pbcopy`, `wl-copy`, `xclip`/`xsel`)
+/// so copying works even in terminals that disable OSC 52 (#640).
+fn spawn_local_clipboard_copy(text: String) {
+    if std::env::var("POIMEN_NO_SYSTEM_CLIPBOARD")
+        .ok()
+        .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+    {
+        return;
+    }
+    let candidate: Option<(&'static str, &'static [&'static str])> = if cfg!(target_os = "macos") {
+        Some(("pbcopy", &[]))
+    } else if std::env::var_os("WAYLAND_DISPLAY").is_some_and(|v| !v.is_empty())
+        && is_command_on_path("wl-copy")
+    {
+        Some(("wl-copy", &[]))
+    } else if std::env::var_os("DISPLAY").is_some_and(|v| !v.is_empty()) {
+        if is_command_on_path("xclip") {
+            Some(("xclip", &["-selection", "clipboard"]))
+        } else if is_command_on_path("xsel") {
+            Some(("xsel", &["--clipboard", "--input"]))
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+    let Some((prog, args)) = candidate else {
+        return;
+    };
+    let _ = thread::Builder::new()
+        .name("poimen-clipboard".into())
+        .spawn(move || {
+            use std::io::Write;
+            if let Ok(mut child) = Command::new(prog)
+                .args(args)
+                .stdin(Stdio::piped())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+            {
+                if let Some(mut stdin) = child.stdin.take() {
+                    let _ = stdin.write_all(text.as_bytes());
+                }
+                let _ = child.wait();
+            }
+        });
+}
+
 fn copy_to_terminal(output: &mut impl io::Write, text: String) -> String {
     use crossterm::clipboard::CopyToClipboard;
+    let chars = text.chars().count();
+    spawn_local_clipboard_copy(text.clone());
     match execute!(output, CopyToClipboard::to_clipboard_from(text)) {
-        Ok(()) => "Copy requested (requires terminal OSC 52 support).".into(),
+        Ok(()) => format!("Copied {chars} chars to clipboard (OSC 52)."),
         Err(e) => e.to_string(),
     }
 }
@@ -1526,6 +1812,7 @@ pub fn run_tui(runtime_dir: &Path, poimen_exe: &Path, ascii_only: bool) -> Resul
         catalog_lines: Vec::new(),
         catalog_pending: None,
         history: None,
+        selection: None,
         pattern_rows: Vec::new(),
     };
     refresh_roles_and_skills_rows(&mut state, &initial_cfg, cfg_root.as_deref());
@@ -1552,7 +1839,13 @@ pub fn run_tui(runtime_dir: &Path, poimen_exe: &Path, ascii_only: bool) -> Resul
     let mut fanout: Option<crate::fanout::FanoutStudio> = None;
     let (fanout_tx, fanout_rx) = mpsc::channel::<crate::fanout::FanoutUpdate>();
     let mut fanout_refreshed = Instant::now();
+    let ui_wakeup = UiWakeup::new().map_err(|e| format!("init ui wakeup: {e}"))?;
+    let wakeup_tx = ui_wakeup.sender();
     let mut changes_loader = ChangesLoader::new();
+    changes_loader.set_wakeup(wakeup_tx.clone());
+    let mut meta_poller = MetaPoller::spawn(runtime_dir.clone(), wakeup_tx.clone());
+    let mut frame_sched = FrameScheduler::new(Instant::now());
+    let mut pending_rpc_check: Option<u64> = None;
     // It stays when it is closed, with the messages that were not sent.
     let mut chat_docks: BTreeMap<Option<WorkspaceId>, crate::chat::ChatDock> = BTreeMap::new();
     // The workspace, the account, and a thread to open at once.
@@ -1572,12 +1865,16 @@ pub fn run_tui(runtime_dir: &Path, poimen_exe: &Path, ascii_only: bool) -> Resul
         None;
     let mut needs_draw = true;
     let mut committing: Option<Receiver<Result<String, String>>> = None;
-    let mut last_refresh = Instant::now() - Duration::from_secs(1);
     let mut last_meta_refresh = Instant::now();
     let mut last_history_focus = None;
     let mut pane_drag: Option<Vec<bool>> = None;
 
     loop {
+        if let Some(before) = pending_rpc_check.take()
+            && daemon.next_id != before
+        {
+            meta_poller.invalidate();
+        }
         // Reconcile connected holders with the set of sessions visible in the active tab's pane layout.
         let desired_panes: BTreeSet<SessionId> = if chat_docks
             .get(&state.active_workspace)
@@ -1610,7 +1907,7 @@ pub fn run_tui(runtime_dir: &Path, poimen_exe: &Path, ascii_only: bool) -> Resul
                 {
                     continue;
                 }
-                match ActiveHolder::connect(&runtime_dir, id) {
+                match ActiveHolder::connect(&runtime_dir, id, Some(wakeup_tx.clone())) {
                     Ok(mut h) => {
                         if let Some(&(rows, cols)) = last_pane_sizes.get(&id)
                             && rows > 0
@@ -1749,6 +2046,7 @@ pub fn run_tui(runtime_dir: &Path, poimen_exe: &Path, ascii_only: bool) -> Resul
             }
             if let Ok(fresh) = load_sessions(&mut daemon, &runtime_dir, &state.sessions) {
                 state.sessions = fresh;
+                meta_poller.invalidate();
                 if state.panes.pane_count() == 0
                     && let Some(first) = state.sessions.first().cloned()
                 {
@@ -1762,7 +2060,7 @@ pub fn run_tui(runtime_dir: &Path, poimen_exe: &Path, ascii_only: bool) -> Resul
             }
             state.status_message = Some("session exited".to_string());
             needs_draw = true;
-        } else if !dirty_panes.is_empty() && last_refresh.elapsed() >= Duration::from_millis(16) {
+        } else if frame_sched.should_refresh_dirty(!dirty_panes.is_empty(), Instant::now()) {
             let to_refresh: Vec<SessionId> = dirty_panes.iter().copied().collect();
             dirty_panes.clear();
             for sid in to_refresh {
@@ -1777,61 +2075,52 @@ pub fn run_tui(runtime_dir: &Path, poimen_exe: &Path, ascii_only: bool) -> Resul
                 }
             }
             needs_draw = true;
-            last_refresh = Instant::now();
+            frame_sched.mark_refreshed(Instant::now());
         }
 
-        // Periodic lightweight telemetry + agent activity refresh (every 1.5s).
-        if last_meta_refresh.elapsed() >= Duration::from_millis(1500) {
+        // Apply completed background daemon metadata snapshots without blocking the render thread (#641).
+        while let Some(mut snap) = meta_poller.try_recv() {
+            if snap.generation < meta_poller.generation() {
+                continue;
+            }
             let now = Instant::now();
-            if let Some(fid) = state.panes.focused()
-                && let Some(h) = holders.get_mut(&fid)
-            {
-                let mem = h.refresh_memory_bytes();
-                if let Some(s) = state.sessions.iter_mut().find(|s| s.id == fid)
-                    && s.memory_bytes != mem
-                {
+            let prev_local: BTreeMap<SessionId, (Option<u64>, AgentActivity)> = state
+                .sessions
+                .iter()
+                .map(|s| (s.id, (s.memory_bytes, s.activity)))
+                .collect();
+            for s in &mut snap.sessions {
+                if let Some(&(mem, act)) = prev_local.get(&s.id) {
                     s.memory_bytes = mem;
-                    needs_draw = true;
+                    s.activity = act;
                 }
             }
-            if let Ok(fresh) = load_sessions(&mut daemon, &runtime_dir, &state.sessions)
-                && (fresh.len() != state.sessions.len()
-                    || fresh.iter().zip(&state.sessions).any(|(a, b)| {
-                        a.id != b.id
-                            || a.state != b.state
-                            || a.child_pid != b.child_pid
-                            || a.agent_name != b.agent_name
-                            || a.mark != b.mark
-                            || a.names != b.names
-                    }))
+            if snap.sessions.len() != state.sessions.len()
+                || snap.sessions.iter().zip(&state.sessions).any(|(a, b)| {
+                    a.id != b.id
+                        || a.state != b.state
+                        || a.child_pid != b.child_pid
+                        || a.agent_name != b.agent_name
+                        || a.mark != b.mark
+                        || a.names != b.names
+                })
             {
-                state.sessions = fresh;
+                state.sessions = snap.sessions;
                 needs_draw = true;
             }
-            needs_draw |= remote_poller.tick(&mut daemon, &mut state);
-            // Presence and age move on their own: keep the open Hosts modal current.
-            if state.overlay == OverlayMode::Machines {
-                needs_draw |= refresh_network(&mut daemon, &mut state);
-                if state.network.tab == network::Tab::Clients {
-                    let socket = poimen_daemon::socket_path(&runtime_dir);
-                    needs_draw |= refresh_clients(&socket, &mut state);
-                }
-            }
-            if state.overlay == OverlayMode::Plugins {
-                let before = state.plugins.clone();
-                state.plugins.refresh(&mut |r| daemon.call(r));
-                needs_draw |= before != state.plugins;
-            }
-            if let Some(notice) = notices.poll(&mut |r| daemon.call(r)) {
-                state.status_message = Some(notice);
+            if let Some(directory) = snap.directory
+                && state.directory != directory
+            {
+                state.directory = directory;
                 needs_draw = true;
             }
-            let waits = load_waits(&mut daemon, &state.sessions);
+            daemon.seen = snap.seen;
+
             let focused_id = state.panes.focused();
             let live_ids: BTreeSet<SessionId> = state.sessions.iter().map(|s| s.id).collect();
             tracker.prune(&live_ids);
             for s in &mut state.sessions {
-                let has_wait = pane_has_pending_wait(s.pane_id.as_deref(), &waits);
+                let has_wait = pane_has_pending_wait(s.pane_id.as_deref(), &snap.waits);
                 // A pane outside the active tab keeps its last screen, but it is frozen, not evidence.
                 let screen = holders
                     .contains_key(&s.id)
@@ -1859,7 +2148,7 @@ pub fn run_tui(runtime_dir: &Path, poimen_exe: &Path, ascii_only: bool) -> Resul
                 }
             }
             for session in tracker.take_seen_here() {
-                let _ = daemon.call(RequestBody::MarkSeen { session });
+                meta_poller.mark_seen(session);
             }
             let entered = tracker.take_entered();
             // The first look at the sessions is not news: only what starts waiting afterwards is.
@@ -1876,6 +2165,40 @@ pub fn run_tui(runtime_dir: &Path, poimen_exe: &Path, ascii_only: bool) -> Resul
             let new_unseen = tracker.unseen_sessions().clone();
             if state.unseen_attention != new_unseen {
                 state.unseen_attention = new_unseen;
+                needs_draw = true;
+            }
+        }
+
+        // Periodic lightweight local UI checks (every 1.5s): focused holder memory + active overlays.
+        if last_meta_refresh.elapsed() >= IDLE_TIMER_INTERVAL {
+            let now = Instant::now();
+            if let Some(fid) = state.panes.focused()
+                && let Some(h) = holders.get_mut(&fid)
+            {
+                let mem = h.refresh_memory_bytes();
+                if let Some(s) = state.sessions.iter_mut().find(|s| s.id == fid)
+                    && s.memory_bytes != mem
+                {
+                    s.memory_bytes = mem;
+                    needs_draw = true;
+                }
+            }
+            needs_draw |= remote_poller.tick(&mut daemon, &mut state);
+            // Presence and age move on their own: keep the open Hosts modal current.
+            if state.overlay == OverlayMode::Machines {
+                needs_draw |= refresh_network(&mut daemon, &mut state);
+                if state.network.tab == network::Tab::Clients {
+                    let socket = poimen_daemon::socket_path(&runtime_dir);
+                    needs_draw |= refresh_clients(&socket, &mut state);
+                }
+            }
+            if state.overlay == OverlayMode::Plugins {
+                let before = state.plugins.clone();
+                state.plugins.refresh(&mut |r| daemon.call(r));
+                needs_draw |= before != state.plugins;
+            }
+            if let Some(notice) = notices.poll(&mut |r| daemon.call(r)) {
+                state.status_message = Some(notice);
                 needs_draw = true;
             }
             last_meta_refresh = now;
@@ -2198,7 +2521,32 @@ pub fn run_tui(runtime_dir: &Path, poimen_exe: &Path, ascii_only: bool) -> Resul
             last_layout = layout_metrics;
         }
 
-        if event::poll(Duration::from_millis(20)).map_err(|e| format!("poll error: {e}"))? {
+        let has_active_polled_surface = work.is_some()
+            || remote_term.is_some()
+            || remote_pending.is_some()
+            || host_probes.is_some()
+            || committing.is_some()
+            || accounts_studio.is_some()
+            || fanout.is_some()
+            || network_job.is_some()
+            || chat_docks.contains_key(&state.active_workspace);
+        let wait_timeout = if needs_draw {
+            Duration::ZERO
+        } else {
+            frame_sched.next_timeout(
+                !dirty_panes.is_empty(),
+                has_active_polled_surface,
+                last_meta_refresh + IDLE_TIMER_INTERVAL,
+                Instant::now(),
+            )
+        };
+        let wake = ui_wakeup
+            .wait_for_input_or_wake(wait_timeout)
+            .map_err(|e| format!("poll error: {e}"))?;
+        if wake == WakeResult::Terminal
+            && event::poll(Duration::from_millis(5)).map_err(|e| format!("poll error: {e}"))?
+        {
+            pending_rpc_check = Some(daemon.next_id);
             let mut event = event::read().map_err(|e| format!("read event: {e}"))?;
             if closing.is_some() && !matches!(event, Event::Resize(..)) {
                 if let Some(confirm) = close_decision(&event, &last_layout, state.tui.mouse)
@@ -3449,6 +3797,53 @@ pub fn run_tui(runtime_dir: &Path, poimen_exe: &Path, ascii_only: bool) -> Resul
                             MouseEventKind::Up(MouseButton::Left) => pane_drag = None,
                             _ => {}
                         }
+                        // PTY mouse-drag text selection (#640). Active whenever a left drag
+                        // started inside a pane without app mouse-reporting (or with Shift held).
+                        match mouse.kind {
+                            MouseEventKind::Drag(MouseButton::Left)
+                                if state.selection.as_ref().is_some_and(|s| s.active_drag) =>
+                            {
+                                if let Some(sel) = state.selection.as_mut()
+                                    && let Some(inner) = last_layout.pane_inner_rect(sel.session)
+                                    && inner.width > 0
+                                    && inner.height > 0
+                                {
+                                    let clamped_col =
+                                        col.clamp(inner.x, inner.x.saturating_add(inner.width - 1));
+                                    let clamped_row = row
+                                        .clamp(inner.y, inner.y.saturating_add(inner.height - 1));
+                                    sel.cursor = CellPos {
+                                        row: usize::from(clamped_row - inner.y),
+                                        col: usize::from(clamped_col - inner.x),
+                                    };
+                                    needs_draw = true;
+                                }
+                                continue;
+                            }
+                            MouseEventKind::Up(MouseButton::Left)
+                                if state.selection.as_ref().is_some_and(|s| s.active_drag) =>
+                            {
+                                if let Some(mut sel) = state.selection.take() {
+                                    sel.active_drag = false;
+                                    if sel.is_non_empty_drag() {
+                                        if let Some(snap) = state.screens.get(&sel.session) {
+                                            let text = crate::selection::extract_text(snap, &sel);
+                                            if !text.is_empty() {
+                                                let msg = copy_to_terminal(
+                                                    guard.terminal.backend_mut(),
+                                                    text,
+                                                );
+                                                state.status_message = Some(msg);
+                                            }
+                                        }
+                                        state.selection = Some(sel);
+                                    }
+                                    needs_draw = true;
+                                }
+                                continue;
+                            }
+                            _ => {}
+                        }
                     }
                     match mouse.kind {
                         MouseEventKind::Down(MouseButton::Left) => {
@@ -3592,8 +3987,46 @@ pub fn run_tui(runtime_dir: &Path, poimen_exe: &Path, ascii_only: bool) -> Resul
                                 }
                                 Some(HitAction::FocusPane(sid)) => {
                                     let already_focused = state.panes.focused() == Some(sid)
-                                        && router.focus == FocusMode::Pty;
-                                    if !already_focused {
+                                        && matches!(
+                                            router.focus,
+                                            FocusMode::Pty | FocusMode::History
+                                        );
+                                    let forward_mouse =
+                                        !mouse.modifiers.contains(KeyModifiers::SHIFT)
+                                            && router.focus != FocusMode::History
+                                            && state
+                                                .screens
+                                                .get(&sid)
+                                                .is_some_and(|s| s.mouse_reporting);
+                                    if !forward_mouse
+                                        && pane_drag.is_none()
+                                        && let Some(inner) = last_layout.pane_inner_rect(sid)
+                                        && col >= inner.x
+                                        && col < inner.x.saturating_add(inner.width)
+                                        && row >= inner.y
+                                        && row < inner.y.saturating_add(inner.height)
+                                    {
+                                        if !already_focused {
+                                            focus_session_anywhere(
+                                                &mut state,
+                                                &mut tab_layouts,
+                                                sid,
+                                                &mut tracker,
+                                            );
+                                            router.focus = FocusMode::Pty;
+                                            state.status_message = None;
+                                        }
+                                        state.selection = Some(PaneSelection::start_drag(
+                                            sid,
+                                            CellPos {
+                                                row: usize::from(row - inner.y),
+                                                col: usize::from(col - inner.x),
+                                            },
+                                        ));
+                                        needs_draw = true;
+                                        None
+                                    } else if !already_focused {
+                                        state.selection = None;
                                         focus_session_anywhere(
                                             &mut state,
                                             &mut tab_layouts,
@@ -3605,6 +4038,7 @@ pub fn run_tui(runtime_dir: &Path, poimen_exe: &Path, ascii_only: bool) -> Resul
                                         needs_draw = true;
                                         None
                                     } else {
+                                        state.selection = None;
                                         forward_mouse_to_pane(
                                             &state,
                                             &last_layout,
@@ -4630,6 +5064,7 @@ pub fn run_tui(runtime_dir: &Path, poimen_exe: &Path, ascii_only: bool) -> Resul
                         }
                     }
                     Action::SendPty(bytes) => {
+                        state.selection = None;
                         if let Some(fid) = state.panes.focused() {
                             if state.read_only_panes.contains(&fid) {
                                 state.status_message = Some(
@@ -5124,8 +5559,90 @@ pub fn run_tui(runtime_dir: &Path, poimen_exe: &Path, ascii_only: bool) -> Resul
                             view.query = query;
                         }
                     }
+                    Action::HistoryVisual(mode) => {
+                        state.status_message = None;
+                        match mode {
+                            None => {
+                                state.selection = None;
+                                router.set_history_visual(false);
+                            }
+                            Some(sel_mode) => {
+                                if let Some(view) = state.history.as_ref() {
+                                    let sid = view.sid;
+                                    match state.selection.as_mut() {
+                                        Some(sel) if sel.session == sid && sel.mode == sel_mode => {
+                                            state.selection = None;
+                                            router.set_history_visual(false);
+                                        }
+                                        Some(sel) if sel.session == sid => {
+                                            sel.mode = sel_mode;
+                                            sel.active_drag = false;
+                                        }
+                                        _ => {
+                                            let start_pos = state
+                                                .screens
+                                                .get(&sid)
+                                                .map(|s| CellPos {
+                                                    row: usize::from(s.cursor_row)
+                                                        .min(usize::from(s.rows).saturating_sub(1)),
+                                                    col: usize::from(s.cursor_col)
+                                                        .min(usize::from(s.cols).saturating_sub(1)),
+                                                })
+                                                .unwrap_or_default();
+                                            state.selection = Some(PaneSelection::start_visual(
+                                                sid, sel_mode, start_pos,
+                                            ));
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    Action::HistoryCursor(motion) => {
+                        state.status_message = None;
+                        if let Some(view) = state.history.as_mut() {
+                            let sid = view.sid;
+                            if let Some(snap) = state.screens.get(&sid)
+                                && let Some(sel) =
+                                    state.selection.as_mut().filter(|s| s.session == sid)
+                            {
+                                let (new_pos, scroll_delta) =
+                                    crate::selection::move_cursor(snap, sel.cursor, motion);
+                                sel.cursor = new_pos;
+                                if scroll_delta != 0 {
+                                    let prev_scroll = view.scroll;
+                                    view.scroll = view.scroll.saturating_add_signed(scroll_delta);
+                                    if view.scroll != prev_scroll {
+                                        let max_row = usize::from(snap.rows).saturating_sub(1);
+                                        sel.anchor.row = if scroll_delta > 0 {
+                                            sel.anchor.row.saturating_add(1).min(max_row)
+                                        } else {
+                                            sel.anchor.row.saturating_sub(1)
+                                        };
+                                        dirty_panes.insert(sid);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    Action::HistoryYank => {
+                        if let Some(sel) = state.selection.take()
+                            && let Some(snap) = state.screens.get(&sel.session)
+                        {
+                            let text = crate::selection::extract_text(snap, &sel);
+                            if text.is_empty() {
+                                state.status_message = Some("Selection is empty.".into());
+                            } else {
+                                let msg = copy_to_terminal(guard.terminal.backend_mut(), text);
+                                state.status_message = Some(msg);
+                            }
+                        }
+                        router.set_history_visual(false);
+                    }
                     Action::ExitHistory => {
                         state.status_message = None;
+                        state.selection = None;
+                        router.set_history_visual(false);
                         if let Some(view) = state.history.take() {
                             dirty_panes.insert(view.sid);
                         }
@@ -6516,7 +7033,7 @@ fn spawn_role_in_tui(
         Ok((sid, _, _, pane_opt)) => {
             if note.is_none()
                 && let Some(prompt_text) = prepared.first_prompt.as_deref()
-                && let Ok(mut h) = ActiveHolder::connect(runtime_dir, sid)
+                && let Ok(mut h) = ActiveHolder::connect(runtime_dir, sid, None)
             {
                 thread::sleep(Duration::from_millis(60));
                 let payload = poimen_local::bracketed_paste(prompt_text);

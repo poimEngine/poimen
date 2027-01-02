@@ -13,6 +13,7 @@ pub mod process;
 mod replace;
 mod runtime;
 pub mod stop;
+pub mod wakeup;
 pub use paste::bracketed_paste;
 pub use paths::{
     directory_names, ensure_owned_dir, entry_at, open_beneath, open_dir, open_regular_beneath,
