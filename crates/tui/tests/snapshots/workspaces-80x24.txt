@@ -1,6 +1,5 @@
- poimen apolo / api w1:t1 s1  NAV  [RW] !1 16.0 MiB  [SSH] [Hosts] [Network] [?]
- [w1]  1:build:lead* ×  2:t2:worker-1! ×               [Rename tab] [+Tab] [+WS]
-╭ Workspaces ──[v][g]╮╭ s1 @lead [w1:p1] (pid 1001) ────────────────────────[×]╮
+ poimen apolo / api / lead  NAV  [RW] !1         [SSH] [Hosts] [Network] [i] [?]
+╭ Workspaces ──[v][g]╮╭ @lead · claude ─────────────────────────────────────[×]╮
 │▾ api w1 !       [×]││lead running...                                         │
 │  ▾ build t1 (1)*[×]││                                                        │
 │   >lead (s1)      ●││                                                        │
@@ -14,11 +13,12 @@
 │                    ││                                                        │
 │                    ││                                                        │
 │                    ││                                                        │
+│                    ││                                                        │
+│                    ││                                                        │
 ╰────────────────────╯│                                                        │
 ╭ Agents (2/3) ──────╮│                                                        │
 │worker-1  waiting* !││                                                        │
 │lead       working ●││                                                        │
 │reviewer   ongoing ○││                                                        │
 ╰────────────────────╯╰────────────────────────────────────────────────────────╯
- All PTYs  |  Sessions 3  |  PIDs 3  |  RAM 50.0 MiB
- NAV: [F1 Actions] [F2 Rename] [Del Close] [: Cmd] [? Help] [b Side] [d Detach]
+ NAV: [F1 Actions] [: Cmd] [d Detach]         Sessions 3 | PIDs 3 | RAM 50.0 MiB

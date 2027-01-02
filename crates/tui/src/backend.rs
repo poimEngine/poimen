@@ -1989,6 +1989,7 @@ pub fn run_tui(runtime_dir: &Path, poimen_exe: &Path, ascii_only: bool) -> Resul
         selection: None,
         attention: Default::default(),
         sidebar: Default::default(),
+        summary: Default::default(),
         pattern_rows: Vec::new(),
     };
     sync_selected_to_focused(&mut state);
@@ -2001,6 +2002,7 @@ pub fn run_tui(runtime_dir: &Path, poimen_exe: &Path, ascii_only: bool) -> Resul
     // False until the first look at the sessions, so a launch does not notify about old news.
     let mut attention_ready = false;
     let mut last_layout = LayoutMetrics::default();
+    let mut last_terminal_area = ratatui::layout::Rect::default();
     let mut actions: Option<crate::layout::actions::Menu> = None;
     let mut closing: Option<ClosePrompt> = None;
     let mut rename_error: Option<String> = None;
@@ -2667,6 +2669,7 @@ pub fn run_tui(runtime_dir: &Path, poimen_exe: &Path, ascii_only: bool) -> Resul
             guard
                 .terminal
                 .draw(|f| {
+                    last_terminal_area = f.area();
                     let ascii = state.effective_ascii();
                     let active_thread = chat_docks
                         .get(&state.active_workspace)
@@ -2694,7 +2697,11 @@ pub fn run_tui(runtime_dir: &Path, poimen_exe: &Path, ascii_only: bool) -> Resul
                             && state.overlay == OverlayMode::None
                             && let Some(dock) = chat_docks.get_mut(&state.active_workspace)
                         {
-                            dock.draw(f, &state)
+                            let mut m = dock.draw(f, &state);
+                            if state.summary.open && !dock.shell_visible() {
+                                crate::layout::render_summary_overlay(f, f.area(), &state, &mut m);
+                            }
+                            m
                         } else {
                             render_with_layout(f, &state)
                         };
@@ -2993,8 +3000,101 @@ pub fn run_tui(runtime_dir: &Path, poimen_exe: &Path, ascii_only: bool) -> Resul
                 &event,
                 Event::Key(k) if k.kind != KeyEventKind::Release && router.matches_prefix(*k)
             );
+            let is_summary_key = matches!(
+                &event,
+                Event::Key(k)
+                    if k.kind != KeyEventKind::Release
+                        && k.modifiers.contains(KeyModifiers::CONTROL)
+                        && matches!(k.code, KeyCode::Char('i' | 'I'))
+            );
+            let chat_has_focus = chat_docks
+                .get(&state.active_workspace)
+                .is_some_and(|d| d.focused());
+            let summary_modal_active = state.summary.open
+                && state.overlay == OverlayMode::None
+                && actions.is_none()
+                && closing.is_none()
+                && !router.editing_label()
+                && (!state
+                    .summary
+                    .is_docked(last_terminal_area, state.panes.pane_count())
+                    || chat_has_focus);
+
+            if is_summary_key
+                && state.overlay == OverlayMode::None
+                && actions.is_none()
+                && closing.is_none()
+                && !router.editing_label()
+                && patterns_studio.is_none()
+                && roles_skills_studio.is_none()
+                && ops_studio.is_none()
+                && accounts_studio.is_none()
+                && fanout.is_none()
+            {
+                state.summary.toggle();
+                if state.summary.open {
+                    state.summary.cwd =
+                        active_workspace_cwd(&state).map(|p| p.display().to_string());
+                }
+                needs_draw = true;
+                continue;
+            }
+
+            if summary_modal_active {
+                match &event {
+                    Event::Key(k) if k.kind != KeyEventKind::Release => {
+                        match k.code {
+                            KeyCode::Esc | KeyCode::Char('q') => state.summary.close(),
+                            KeyCode::Char('z') => state.summary.toggle_zoom(),
+                            KeyCode::Down | KeyCode::Char('j') => state.summary.scroll_by(1),
+                            KeyCode::Up | KeyCode::Char('k') => state.summary.scroll_by(-1),
+                            KeyCode::PageDown => state.summary.scroll_by(10),
+                            KeyCode::PageUp => state.summary.scroll_by(-10),
+                            KeyCode::Home | KeyCode::Char('g') => state.summary.scroll = 0,
+                            KeyCode::End | KeyCode::Char('G') => {
+                                state.summary.scroll = usize::MAX / 2;
+                            }
+                            _ => {}
+                        }
+                        needs_draw = true;
+                        continue;
+                    }
+                    Event::Mouse(m) if state.tui.mouse => match m.kind {
+                        MouseEventKind::ScrollDown => {
+                            state.summary.scroll_by(3);
+                            needs_draw = true;
+                            continue;
+                        }
+                        MouseEventKind::ScrollUp => {
+                            state.summary.scroll_by(-3);
+                            needs_draw = true;
+                            continue;
+                        }
+                        MouseEventKind::Down(MouseButton::Left) => {
+                            match last_layout.hit_test(m.column, m.row) {
+                                Some(HitAction::ToggleSummary) => {
+                                    state.summary.close();
+                                    needs_draw = true;
+                                    continue;
+                                }
+                                Some(HitAction::OpenChangesOverlay)
+                                | Some(HitAction::FocusAgent(_))
+                                | Some(HitAction::FocusThread(_)) => {
+                                    state.summary.close();
+                                }
+                                _ => continue,
+                            }
+                        }
+                        _ => continue,
+                    },
+                    _ => {}
+                }
+            }
+
             if !matches!(event, Event::Resize(..))
                 && !is_prefix_key
+                && !is_summary_key
+                && !summary_modal_active
                 && actions.is_none()
                 && !router.editing_label()
                 && patterns_studio.is_none()
@@ -4737,6 +4837,10 @@ pub fn run_tui(runtime_dir: &Path, poimen_exe: &Path, ascii_only: bool) -> Resul
                                     needs_draw = true;
                                     Some(Action::OpenHelpOverlay)
                                 }
+                                Some(HitAction::ToggleSummary) => {
+                                    needs_draw = true;
+                                    Some(Action::ToggleSummary)
+                                }
                                 Some(HitAction::CloseOverlay) => {
                                     state.overlay = OverlayMode::None;
                                     router.focus = FocusMode::Pty;
@@ -4934,6 +5038,7 @@ pub fn run_tui(runtime_dir: &Path, poimen_exe: &Path, ascii_only: bool) -> Resul
                         Ok(PaletteCommand::JumpNextAttention) => Action::JumpNextAttention,
                         Ok(PaletteCommand::ToggleZoom) => Action::ToggleZoom,
                         Ok(PaletteCommand::ToggleSidebar) => Action::ToggleSidebar,
+                        Ok(PaletteCommand::ToggleSummary) => Action::ToggleSummary,
                         Ok(PaletteCommand::ReloadConfig) => Action::ReloadConfig,
                         Ok(PaletteCommand::StopSession) => Action::StopSession,
                         Ok(PaletteCommand::Detach) => Action::QuitDetach,
@@ -6352,6 +6457,13 @@ pub fn run_tui(runtime_dir: &Path, poimen_exe: &Path, ascii_only: bool) -> Resul
                         } else {
                             OverlayMode::Help
                         };
+                    }
+                    Action::ToggleSummary => {
+                        state.summary.toggle();
+                        if state.summary.open {
+                            state.summary.cwd =
+                                active_workspace_cwd(&state).map(|p| p.display().to_string());
+                        }
                     }
                     Action::SplitVertical => {
                         let (ws, tab) = state

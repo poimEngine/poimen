@@ -1655,7 +1655,7 @@ fn empty_tab_and_modal_mouse_routing_at_80x24() {
     cli(&["start", "--tab", "w1:t1", "--", "/bin/sh"]);
     write_private(
         &root.join("poimen/config.toml"),
-        "schema_version = 1\n[tui]\nmouse = true\n",
+        "schema_version = 1\n[tui]\nmouse = true\nshow_tab_bar = true\n",
     );
     let (mut tui, rx, mut writer) = ascii_tui(&root, &runtime, path);
     let mut screen = MiniVtScreen::new(24, 80);
@@ -1704,7 +1704,8 @@ fn empty_tab_and_modal_mouse_routing_at_80x24() {
     send(format!("\x1b[<0;14;{}M", y + 1).as_bytes());
     wait_screen_contains(&rx, &mut screen, &format!("skill {skill:?}"));
     send(b"q\x1cjjjj\r");
-    wait_screen_contains(&rx, &mut screen, "w2:t2 s2");
+    wait_screen_contains(&rx, &mut screen, "opened s2 in w2:t2");
+    assert!(screen.text().lines().next().unwrap_or("").contains("Later"));
     let tabs: Value = serde_json::from_str(&cli(&["tab", "list", "--workspace", "w2"])).unwrap();
     assert_eq!(tabs["tabs"][0]["panes"][0], "w2:p2");
     send(b"\x02d");
@@ -1736,7 +1737,7 @@ fn rename_and_close_from_the_explorer_at_80x24() {
     cli(&["start", "--tab", "w1:t1", "--", "/bin/sh"]);
     write_private(
         &root.join("poimen/config.toml"),
-        "schema_version = 1\n[tui]\nmouse = true\n",
+        "schema_version = 1\n[tui]\nmouse = true\nshow_tab_bar = true\n",
     );
     let (mut tui, rx, mut writer) = ascii_tui(&root, &runtime, path);
     let mut screen = MiniVtScreen::new(24, 80);
@@ -1849,14 +1850,14 @@ fn rename_selection_and_live_process_marks_at_80x24() {
         writer.write_all(keys).unwrap();
         writer.flush().unwrap();
     };
-    wait_screen_contains(&rx, &mut screen, "[Py] s1");
+    wait_screen_contains(&rx, &mut screen, "[Py] w1:p1");
     wait_screen_contains(&rx, &mut screen, "[Cx] dev");
     // F2 on a different pane must leave the live Python terminal focused.
     send(b"\x1cjjjj\x1bOQ");
     wait_screen_contains(&rx, &mut screen, ":rename w1:p2 ");
     send(b"Review\r");
     wait_screen_contains(&rx, &mut screen, "[Cx] Review");
-    assert!(screen.text().contains("[Py] s1"));
+    assert!(screen.text().contains("[Py] w1:p1"));
     let panes: Value = serde_json::from_str(&cli(&["pane", "list"])).unwrap();
     let name = |id: &str| {
         panes["panes"]

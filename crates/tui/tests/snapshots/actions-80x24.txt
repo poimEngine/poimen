@@ -1,6 +1,6 @@
- poimen apolo / w1:t1 s1  NAV  [RW] !1 16.0 MiB      [SSH] [Hosts] [Network] [?]
- [w1]  1:t1:lead* x  2:t2:worker-1! x                  [Rename tab] [+Tab] [+WS]
-+ Actions --------------------------------------------------------------- 1/37 +
+ poimen apolo / lead  NAV  [RW] !1               [SSH] [Hosts] [Network] [i] [?]
++ Workspaces --[v][g]++ @lead - claude -------------------------------------[x]+
++ Actions --------------------------------------------------------------- 1/38 +
 | / Search actions...   Try chat, backlog or help                              |
 |                                                                              |
 | > Workspace   New workspace                                          :ws new |
@@ -20,5 +20,5 @@
 | Start a shell in a separate workspace.                                       |
 | Up/Down select   Ctrl-u clear                       [Enter Open]  [Esc Back] |
 +------------------------------------------------------------------------------+
- All PTYs  |  Sessions 3  |  PIDs 3  |  RAM 50.0 MiB
- NAV: [F1 Actions] [F2 Rename] [Del Close] [: Cmd] [? Help] [b Side] [d Detach]
++--------------------++--------------------------------------------------------+
+ NAV: [F1 Actions] [: Cmd] [d Detach]         Sessions 3 | PIDs 3 | RAM 50.0 MiB

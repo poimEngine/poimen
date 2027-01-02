@@ -100,6 +100,7 @@ pub enum PaletteCommand {
     JumpNextAttention,
     ToggleZoom,
     ToggleSidebar,
+    ToggleSummary,
     ReloadConfig,
     StopSession,
     Detach,
@@ -378,6 +379,7 @@ pub fn parse_command(raw: &str) -> Result<PaletteCommand, String> {
         }
         "zoom" | "z" => Ok(PaletteCommand::ToggleZoom),
         "neotree" | "explorer" | "tree" | "sidebar" => Ok(PaletteCommand::ToggleSidebar),
+        "summary" | "info" | "inspect" | "session" => Ok(PaletteCommand::ToggleSummary),
         "reload" | "source" => Ok(PaletteCommand::ReloadConfig),
         "stop" | "bd" | "close" => Ok(PaletteCommand::StopSession),
         "q" | "qa" | "quit" | "detach" => Ok(PaletteCommand::Detach),
