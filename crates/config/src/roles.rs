@@ -288,6 +288,11 @@ pub fn builtin_vendors() -> BTreeMap<String, VendorSpec> {
             },
         );
     }
+    if let Some(mut api) = map.get("claude-acp").cloned() {
+        api.name = "claude-api-acp".into();
+        api.args.push("--hide-claude-auth".into());
+        map.insert(api.name.clone(), api);
+    }
     map
 }
 

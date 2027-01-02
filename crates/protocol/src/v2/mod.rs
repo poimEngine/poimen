@@ -3,11 +3,17 @@
 use crate::watch::{Frame, Page};
 pub mod artifacts;
 pub mod context;
+pub mod fanout;
 pub mod files;
 pub mod git;
+pub mod history;
+pub mod library;
+pub mod native;
 pub mod pulls;
+pub mod quota;
 pub mod threads;
 use artifacts::{ArtifactChunk, ArtifactManifest};
+use fanout::{AttemptSpec, DiscardItem, FanoutInfo};
 use files::{FileContent, FileList, FileMatches, FileSaved};
 use git::{GitCommitState, GitDiff, GitPage, GitPath, GitSection, GitStatus, GitWorktree};
 pub use poimen_domain::{
@@ -26,6 +32,7 @@ pub use uuid::Uuid;
 pub const VERSIONS: &[u32] = &[2, 1];
 pub const CAPABILITIES: &[&str] = &[
     "client_manage",
+    library::CAPABILITY,
     "list_resources",
     "get_resource",
     "watch",
@@ -60,6 +67,12 @@ pub const CAPABILITIES: &[&str] = &[
     "pull_publish",
     "pull_publish_status",
     "pull_publish_cancel",
+    "fanout_start",
+    "fanout_get",
+    "fanout_list",
+    "fanout_cancel",
+    "fanout_pick",
+    "fanout_discard",
     "thread_create",
     "thread_get",
     "thread_list",
@@ -86,6 +99,11 @@ pub const CAPABILITIES: &[&str] = &[
     "thread_handoff",
     "thread_context",
     "thread_usage",
+    "native_accounts",
+    "native_models",
+    "account_quota",
+    "account_usage_history",
+    "account_quota_history_clear",
     "thread_fork",
     "thread_checkpoints",
     "thread_diff",
@@ -126,6 +144,11 @@ pub struct Request {
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(tag = "method", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Operation {
+    FlowLibrary {
+        workspace: String,
+        scope: library::Scope,
+        command: library::Command,
+    },
     /// Only the local operator can issue, inspect or withdraw client grants.
     ClientManage {
         workspace: String,
@@ -223,6 +246,8 @@ pub enum Operation {
         workspace: String,
         worktree: Uuid,
         #[serde(default, skip_serializing_if = "Option::is_none")]
+        base_rev: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
         page: Option<GitPage>,
     },
     /// `max_bytes` bounds the work, not only the reply.
@@ -233,6 +258,8 @@ pub enum Operation {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         renamed_from: Option<GitPath>,
         section: GitSection,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        base_rev: Option<String>,
         max_bytes: u32,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         page: Option<GitPage>,
@@ -392,6 +419,59 @@ pub enum Operation {
     PullPublishCancel {
         workspace: String,
         request_id: Uuid,
+    },
+    /// Give one task to several agents, each in its own worktree.
+    /// `request_id` is also the UID of the fan-out, so a repeated request
+    /// returns the same one.
+    FanoutStart {
+        workspace: String,
+        request_id: Uuid,
+        /// A folder of the repository to fan out from, as in `ThreadCreate`.
+        cwd: GitPath,
+        task: String,
+        #[serde(default)]
+        attempts: Vec<AttemptSpec>,
+        /// The command and its arguments, run on each finished attempt.
+        #[serde(default)]
+        checks: Vec<String>,
+    },
+    FanoutGet {
+        fanout: Uuid,
+    },
+    FanoutList {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        workspace: Option<String>,
+    },
+    /// Stop every running attempt.
+    FanoutCancel {
+        fanout: Uuid,
+    },
+    /// Without `confirm`, preview the pull request of one attempt. With it,
+    /// commit and publish.
+    FanoutPick {
+        fanout: Uuid,
+        attempt: u8,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        confirm: Option<String>,
+        /// Use this text instead of the suggested one.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        title: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        description: Option<String>,
+        /// Open it as a draft.
+        #[serde(default)]
+        draft: bool,
+        #[serde(default)]
+        env: std::collections::BTreeMap<String, String>,
+    },
+    /// Without `confirm`, list what would be removed. No `attempts` means every
+    /// attempt that was not picked.
+    FanoutDiscard {
+        fanout: Uuid,
+        #[serde(default)]
+        attempts: Vec<u8>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        confirm: Option<String>,
     },
     /// Open an empty conversation. `request_id` is also its UID, so a repeated
     /// request returns the same one.
@@ -623,6 +703,42 @@ pub enum Operation {
         workspace: String,
         uid: Uuid,
     },
+    NativeAccounts {
+        account: Option<String>,
+    },
+    NativeModels {
+        account: String,
+    },
+    /// Query plan quota percentages, windows, resets, credits and spend per account (#475).
+    /// Works even when an account has no threads; separate from `thread_usage`.
+    AccountQuota {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        provider: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        account: Option<String>,
+        /// Request an on-demand refresh (deduplicated across concurrent clients).
+        #[serde(default)]
+        refresh: bool,
+    },
+    /// Query historical account quota samples and local Poimen activity by hour/day/week/month (#476).
+    AccountUsageHistory {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        provider: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        account: Option<String>,
+        range: history::HistoryRange,
+        group_by: history::HistoryGranularity,
+        #[serde(default)]
+        tz_offset_mins: i32,
+        /// Optional reference clock timestamp in epoch ms (defaults to daemon wall clock).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        as_of_ms: Option<i64>,
+    },
+    /// Delete locally stored dated quota samples (for one account or all accounts) (#476).
+    AccountQuotaHistoryClear {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        account: Option<String>,
+    },
 }
 
 impl Operation {
@@ -664,6 +780,12 @@ impl Operation {
             Self::PullPublish { .. } => "pull_publish",
             Self::PullPublishStatus { .. } => "pull_publish_status",
             Self::PullPublishCancel { .. } => "pull_publish_cancel",
+            Self::FanoutStart { .. } => "fanout_start",
+            Self::FanoutGet { .. } => "fanout_get",
+            Self::FanoutList { .. } => "fanout_list",
+            Self::FanoutCancel { .. } => "fanout_cancel",
+            Self::FanoutPick { .. } => "fanout_pick",
+            Self::FanoutDiscard { .. } => "fanout_discard",
             Self::ThreadCreate { .. } => "thread_create",
             Self::ThreadGet { .. } => "thread_get",
             Self::ThreadList { .. } => "thread_list",
@@ -684,6 +806,7 @@ impl Operation {
             Self::ThreadSteer { .. } => "thread_steer",
             Self::ThreadRequests { .. } => "thread_requests",
             Self::ThreadAnswer { .. } => "thread_answer",
+            Self::FlowLibrary { .. } => library::CAPABILITY,
             Self::ClientManage { .. } => "client_manage",
             Self::ThreadHandoff { .. } => "thread_handoff",
             Self::ThreadContext { .. } => "thread_context",
@@ -696,6 +819,11 @@ impl Operation {
             Self::ThreadAccess { .. } => "thread_access",
             Self::ThreadSetMode { .. } => "thread_set_mode",
             Self::AttentionRead { .. } => "attention_read",
+            Self::NativeAccounts { .. } => "native_accounts",
+            Self::NativeModels { .. } => "native_models",
+            Self::AccountQuota { .. } => "account_quota",
+            Self::AccountUsageHistory { .. } => "account_usage_history",
+            Self::AccountQuotaHistoryClear { .. } => "account_quota_history_clear",
         }
     }
 }
@@ -711,6 +839,9 @@ pub struct Response {
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum Reply {
+    FlowLibrary {
+        result: library::Answer,
+    },
     Clients {
         workspace: String,
         host: Option<String>,
@@ -807,6 +938,24 @@ pub enum Reply {
     PullPublication {
         publication: PullPublication,
     },
+    Fanout {
+        fanout: Box<FanoutInfo>,
+    },
+    Fanouts {
+        fanouts: Vec<FanoutInfo>,
+    },
+    FanoutPickPreview {
+        draft: Box<PullDraft>,
+        confirm: String,
+    },
+    FanoutDiscardPreview {
+        items: Vec<DiscardItem>,
+        confirm: String,
+    },
+    FanoutPicked {
+        fanout: Box<FanoutInfo>,
+        url: String,
+    },
     Thread {
         thread: ThreadInfo,
     },
@@ -855,6 +1004,22 @@ pub enum Reply {
     },
     ThreadAccess {
         access: Box<ThreadAccess>,
+    },
+    NativeAccounts {
+        accounts: Vec<native::NativeAccount>,
+    },
+    NativeModels {
+        account: String,
+        models: Vec<String>,
+    },
+    AccountQuota {
+        accounts: Vec<quota::AccountQuotaReport>,
+    },
+    AccountUsageHistory {
+        history: Box<history::AccountUsageHistoryReport>,
+    },
+    AccountQuotaHistoryCleared {
+        deleted: u64,
     },
     Error {
         code: String,

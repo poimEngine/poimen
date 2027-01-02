@@ -23,6 +23,21 @@ CREATE TABLE IF NOT EXISTS event_pattern_runs (
     finished_at_ms INTEGER
 ) STRICT;
 
+CREATE TABLE IF NOT EXISTS flow_topic_retention (
+    run_uid TEXT PRIMARY KEY REFERENCES event_pattern_runs(run_uid),
+    ttl_ms INTEGER NOT NULL CHECK(ttl_ms > 0),
+    collect_after_ms INTEGER
+) STRICT;
+CREATE INDEX IF NOT EXISTS idx_flow_topic_collection ON flow_topic_retention(collect_after_ms) WHERE collect_after_ms IS NOT NULL;
+
+CREATE TRIGGER IF NOT EXISTS schedule_topic_collection AFTER UPDATE OF state ON event_pattern_runs
+WHEN NEW.state <> OLD.state
+BEGIN
+    UPDATE flow_topic_retention SET collect_after_ms = CASE
+        WHEN NEW.state IN ('done','failed','stopped') THEN NEW.finished_at_ms + ttl_ms
+        ELSE NULL END WHERE run_uid = NEW.run_uid;
+END;
+
 CREATE INDEX IF NOT EXISTS idx_event_runs_ws ON event_pattern_runs(workspace, created_at_ms);
 
 CREATE TABLE IF NOT EXISTS event_pattern_agents (
@@ -220,6 +235,48 @@ impl Store {
             .map_err(db_err)?;
         self.get_event_run(run_uid)?
             .ok_or_else(|| io::Error::other("inserted event run missing"))
+    }
+
+    pub(crate) fn set_run_topic_lifetime(&self, run: Uuid, seconds: u64) -> io::Result<()> {
+        let millis = i64::try_from(seconds)
+            .ok()
+            .and_then(|s| s.checked_mul(1000))
+            .filter(|n| *n > 0)
+            .ok_or_else(|| io::Error::other("invalid topic lifetime"))?;
+        self.conn
+            .execute(
+                "INSERT INTO flow_topic_retention(run_uid,ttl_ms) VALUES(?1,?2)",
+                params![run.to_string(), millis],
+            )
+            .map_err(db_err)?;
+        Ok(())
+    }
+
+    pub(crate) fn collect_expired_run_messages(&self, now_ms: i64) -> io::Result<usize> {
+        self.event_transaction(|| {
+            let run: Option<String> = self.conn.query_row(
+                "SELECT p.run_uid FROM flow_topic_retention p JOIN event_pattern_runs r USING(run_uid)
+                 WHERE p.collect_after_ms <= ?1 AND r.state IN ('done','failed','stopped')
+                 ORDER BY p.collect_after_ms, p.run_uid LIMIT 1",
+                [now_ms], |r| r.get(0)).optional().map_err(db_err)?;
+            let Some(run) = run else {return Ok(0)};
+            let count = self.conn.execute(
+                "DELETE FROM bus_partition_messages WHERE rowid IN (
+                    SELECT m.rowid FROM bus_topics t JOIN bus_partition_messages m ON m.topic=t.topic
+                    WHERE t.run_uid=?1 AND NOT EXISTS (
+                        SELECT 1 FROM bus_group_leases l WHERE l.topic=m.topic AND l.partition=m.partition AND l.committed_offset < m.offset
+                    ) LIMIT 128
+                 )", [&run]).map_err(db_err)?;
+            if count < 128 {
+                let remains: bool = self.conn.query_row("SELECT EXISTS(SELECT 1 FROM bus_topics t JOIN bus_partition_messages m ON m.topic=t.topic WHERE t.run_uid=?1)", [&run], |r|r.get(0)).map_err(db_err)?;
+                if remains {
+                    self.conn.execute("UPDATE flow_topic_retention SET collect_after_ms=?2 WHERE run_uid=?1",params![run,now_ms.saturating_add(60_000)]).map_err(db_err)?;
+                } else {
+                    self.conn.execute("DELETE FROM flow_topic_retention WHERE run_uid=?1",[run]).map_err(db_err)?;
+                }
+            }
+            Ok(count)
+        })
     }
 
     pub fn register_event_agent(&self, agent: &EventAgentRecord) -> Result<(), io::Error> {
@@ -429,6 +486,51 @@ impl Store {
 mod tests {
     use super::*;
     use std::os::unix::fs::DirBuilderExt;
+
+    #[test]
+    fn expiry_only_collects_finished_run_messages_after_all_consumers_release_them() {
+        let dir = std::env::temp_dir().join(format!("ttl-{}", Uuid::now_v7()));
+        std::fs::DirBuilder::new().mode(0o700).create(&dir).unwrap();
+        let run = Uuid::now_v7();
+        let db = Store::open(&dir).unwrap();
+        db.create_event_run(run, "w1", "ttl", "{}", "goal", "/tmp", None, 0)
+            .unwrap();
+        db.set_run_topic_lifetime(run, 1).unwrap();
+        for name in ["consumed", "pending"] {
+            db.create_scoped_bus_topic(name, "w1", Some(run), "lead", 1, None, false, 1)
+                .unwrap();
+            db.publish_scoped_message(
+                name,
+                "w1",
+                Some(run),
+                "lead",
+                Uuid::now_v7(),
+                None,
+                "data",
+                2,
+            )
+            .unwrap();
+        }
+        db.subscribe_group_member("pending", "w1", Some(run), "reader", Some("review"), 3)
+            .unwrap();
+        assert_eq!(db.collect_expired_run_messages(5000).unwrap(), 0);
+        db.set_event_run_state(run, EventRunState::Stopped, None, 10)
+            .unwrap();
+        assert_eq!(db.collect_expired_run_messages(1009).unwrap(), 0);
+        drop(db);
+        let db = Store::open(&dir).unwrap();
+        assert_eq!(db.collect_expired_run_messages(1010).unwrap(), 1);
+        assert_eq!(db.collect_expired_run_messages(120000).unwrap(), 0);
+        let pending: i64 = db
+            .conn
+            .query_row("SELECT COUNT(*) FROM bus_partition_messages", [], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        assert_eq!(pending, 1);
+        drop(db);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 
     #[test]
     fn run_isolation_journal_and_limit_state() {

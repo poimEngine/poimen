@@ -32,7 +32,10 @@ pub mod watch;
 pub use holder_client::{HolderMeta, probe_holder, query_status, read_meta};
 pub use reconcile::{ReconcileReport, reconcile};
 pub use server::serve_until_with_net;
-pub use server::{Config, serve, serve_until, serve_until_with_governor};
+pub use server::{
+    Config, install_claude_statusline_bridge, remove_claude_statusline_bridge, serve, serve_until,
+    serve_until_with_governor,
+};
 pub use store::assignments::{
     ASSIGNMENT_KIND, AckAssignmentStop, AssignmentClaimRecord, AssignmentOffer, AssignmentPhase,
     AssignmentSpec, CancelAssignment, CancelOutcome, ClaimAssignment, ClaimReceipt, CommitStart,

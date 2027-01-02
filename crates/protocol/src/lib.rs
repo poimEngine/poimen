@@ -3,6 +3,7 @@
 //! Wire format: a 4-byte big-endian length followed by that many bytes of UTF-8 JSON.
 //! See `docs/protocol/local.md`.
 
+pub mod activity;
 pub mod capacity;
 pub mod clients;
 pub mod coordination;
@@ -19,6 +20,7 @@ pub mod terminal;
 pub mod v2;
 pub mod watch;
 
+pub use activity::SessionActivity;
 pub use frame::{FrameError, MAX_FRAME_LEN, read_frame, write_frame};
 pub use message::*;
 

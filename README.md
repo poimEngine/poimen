@@ -41,6 +41,7 @@ The simulator demonstrates how Poimen launches and tracks a role. Inspect the la
 
 | When you want to… | What to use |
 | --- | --- |
+| Resume an agent conversation | In the TUI, press `Ctrl-\` then `C`. Open a [thread](docs/manual/tui-threads.md), use `F1` to find actions, `Tab` to switch between Terminal and Chat, or `Ctrl-O` to attach files. |
 | See which agent needs attention | Open the TUI’s Agents panel. Use `Ctrl-b` then `!` to jump to an agent that needs attention. |
 | Keep two editing tasks independent | Launch a role configured for a Git worktree. Each checkout starts from the repository’s committed state. |
 | Coordinate a repeatable workflow | Inspect the available patterns with `poimen pattern list` and `poimen pattern show feature-flow`. |

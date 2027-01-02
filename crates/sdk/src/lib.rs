@@ -7,8 +7,10 @@ pub use poimen_local::history;
 pub mod capacity;
 pub mod client;
 pub mod control;
+pub mod fanout;
 pub mod files;
 pub mod git;
+pub mod library;
 pub mod pulls;
 pub use control::{ControlClient, ControlError};
 pub mod output;
@@ -30,7 +32,7 @@ pub use poimen_protocol::{
 pub use policy::{
     AdmissionDecision, AdmissionQueue, AdmissionRequest, CapacityRequest, CleanupCapability,
     CleanupReport, CommunityGovernor, HostMemorySnapshot, ReclaimAction, ResourceGovernor,
-    ResourceRole, SessionResourceSnapshot,
+    ResourceRole, SessionResourceSnapshot, WorkloadClass,
 };
 pub mod validation;
 pub use validation::{

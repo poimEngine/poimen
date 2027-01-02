@@ -7,8 +7,10 @@ mod capacity;
 mod client;
 mod clients;
 mod commands;
+mod fanout;
 mod issue;
 pub mod json_cli;
+mod library;
 mod mesh_help;
 mod pattern_control;
 mod plugin;
@@ -35,7 +37,9 @@ use poimen_daemon::{
 use poimen_domain::session::SessionId;
 use poimen_domain::topology::{MachineId, PaneContext, PaneId, TabId, WorkspaceId};
 use poimen_holder::pty::Size;
-use poimen_holder::{Config as HolderConfig, serve_frames, serve_with_history as serve_holder};
+use poimen_holder::{
+    Config as HolderConfig, serve_frames_with_budget, serve_with_history as serve_holder,
+};
 use poimen_protocol::{ExitInfo, RequestBody, ResponseBody, StateInfo};
 use poimen_sdk::{CommunityGovernor, ResourceGovernor};
 use std::path::{Path, PathBuf};
@@ -114,6 +118,8 @@ COMMANDS:
                                Push this branch and open its pull request, after you confirm
   pr propose --title TEXT [--description-file FILE|-]   Suggest its text (agents can do this)
   pr link [URL | --remove URL] [--json]   Link pull requests and issues to this branch
+  fanout start W --attempt VENDOR[:ACCOUNT][@ROLE]... -- TASK...   Give one task to several agents
+  fanout list [W] | show/cancel ID | pick ID N | discard ID [N...]   Compare, publish or remove attempts
   work submit FILE|@NAME --workspace W --revision REV [--request-id UUIDv7] -- GOAL...
   work list W | show/cancel/resume W RUN | wait W RUN [--timeout-ms N]
   work ask [--request-id UUIDv7] -- QUESTION... | question W UID [--wait-ms N]
@@ -126,6 +132,8 @@ COMMANDS:
                                Talk with an agent whose vendor has `acp_mode` (JSON)
   pattern <list|show|new|duplicate|validate|delete|plan|run>
                                Manage, validate, preview or launch patterns (project > user > built-in)
+  library WORKSPACE (--user | --project ROOT) ACTION
+                               Read, edit and restore immutable flow revisions
   pattern start FILE|@NAME --workspace W --revision REV [--request-id UUIDv7] -- GOAL...
   pattern <status|cancel|resume> W RUN
   pattern output W RUN NODE    Read a verified node result
@@ -361,7 +369,11 @@ where
                 extract_runtime_dir(runtime_override, rest).map_err(CliError::Message)?;
             issue::run(&runtime, &rest).map_err(CliError::Message)
         }
-        "account" => accounts::run(&rest),
+        "account" => {
+            let (runtime, rest) =
+                extract_runtime_dir(runtime_override, rest).map_err(CliError::Message)?;
+            accounts::run(&runtime, &rest)
+        }
         "vendor" => roles_cli::run_vendor(&rest),
         "role" => roles_cli::run_role(&rest),
         "skill" => roles_cli::run_skill(&rest),
@@ -370,6 +382,11 @@ where
             let (runtime, rest) =
                 extract_runtime_dir(runtime_override, rest).map_err(CliError::Message)?;
             pr::run(&runtime, &rest)
+        }
+        "fanout" => {
+            let (runtime, rest) =
+                extract_runtime_dir(runtime_override, rest).map_err(CliError::Message)?;
+            fanout::run(&runtime, &rest)
         }
         "work" => {
             let (runtime, rest) =
@@ -387,6 +404,14 @@ where
                 })?;
             thread::run(&runtime, &rest)
         }
+        "library" => {
+            let (runtime, rest) =
+                extract_runtime_dir(runtime_override, rest).map_err(|message| CliError::Usage {
+                    json: true,
+                    message,
+                })?;
+            library::run(&runtime, &rest)
+        }
         "pattern"
             if matches!(
                 rest.first().map(String::as_str),
@@ -396,7 +421,8 @@ where
             if rest[0] == "plan" {
                 roles_cli::plan_pattern(&rest[1..])
             } else {
-                roles_cli::run_pattern(Path::new(""), &rest)
+                let runtime = resolve_runtime_dir(runtime_override, &[]).unwrap_or_default();
+                roles_cli::run_pattern(&runtime, &rest)
             }
         }
         "pattern" => {
@@ -530,6 +556,7 @@ fn run_holder(args: &[String], governor: &dyn ResourceGovernor) -> Result<(), St
     let mut linger_ms: u64 = 2000;
     let mut env_stdin = false;
     let mut frames = false;
+    let mut frame_budget = None;
     let mut cmd_slice: &[String] = &[];
 
     let mut i = 0;
@@ -623,6 +650,15 @@ fn run_holder(args: &[String], governor: &dyn ResourceGovernor) -> Result<(), St
                 frames = true;
                 i += 1;
             }
+            "--frame-buffer-bytes" if frame_budget.is_none() => {
+                let bytes = args
+                    .get(i + 1)
+                    .and_then(|s| s.parse::<u64>().ok())
+                    .filter(|v| (1024..=16 * 1024 * 1024).contains(v))
+                    .ok_or("invalid frame buffer budget")?;
+                frame_budget = Some(bytes);
+                i += 2;
+            }
             "--env-stdin" if !env_stdin => {
                 env_stdin = true;
                 i += 1;
@@ -635,6 +671,9 @@ fn run_holder(args: &[String], governor: &dyn ResourceGovernor) -> Result<(), St
         }
     }
 
+    if frame_budget.is_some() && !frames {
+        return Err("frame buffer requires --frames".into());
+    }
     let extra_env = if env_stdin {
         poimen_protocol::read_frame(&mut std::io::stdin().lock())
             .map_err(|_| "invalid session environment frame".to_string())?
@@ -684,7 +723,7 @@ fn run_holder(args: &[String], governor: &dyn ResourceGovernor) -> Result<(), St
         let journal = state("frames").ok_or("holder --frames needs a session directory")?;
         poimen_daemon::current_uid()
             .and_then(|uid| poimen_daemon::ensure_owned_dir(&journal, uid))
-            .and_then(|()| serve_frames(config, &journal))
+            .and_then(|()| serve_frames_with_budget(config, &journal, frame_budget))
     } else {
         let history = state("history").and_then(|path| governor.history_store(&path, session));
         serve_holder(config, history)
@@ -1077,6 +1116,10 @@ fn run_config(args: &[String]) -> Result<(), String> {
             );
             println!("terminal.scrollback_lines: {}", c.terminal.scrollback_lines);
             println!("terminal.max_paste_bytes: {}", c.terminal.max_paste_bytes);
+            for key in poimen_config::FlowLimits::KEYS {
+                let (value, _) = explain_key(&resolved, key)?;
+                println!("{key}: {value}");
+            }
             println!("tui.sidebar_open: {}", c.tui.sidebar_open);
             println!(
                 "tui.sidebar_width: {}",

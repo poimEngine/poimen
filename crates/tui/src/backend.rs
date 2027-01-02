@@ -2,9 +2,11 @@
 
 use crate::activity::{ActivityTracker, AgentActivity, pane_has_pending_wait};
 use crate::commands::{PaletteCommand, RenameLevel, parse_command};
+use crate::event_loop::{FrameScheduler, IDLE_TIMER_INTERVAL, UiWakeup, WakeResult, WakeupSender};
 use crate::focus::{Action, FocusMode, InputRouter};
 use crate::git_changes::{
-    change_file, collect_worktree_changes, commit_worktree, flatten_change_items, load_file_diff,
+    ChangesLoader, ChangesRequest, collect_worktree_changes, commit_worktree, flatten_change_items,
+    next_hunk_line, prev_hunk_line,
 };
 use crate::layout::close::ClosePrompt;
 use crate::layout::dialog;
@@ -14,11 +16,13 @@ use crate::layout::{
 };
 use crate::mouse::encode_pty_mouse;
 use crate::network::{self, Effect, Screen, Tab, Update};
+use crate::selection::{CellPos, PaneSelection};
 use crate::split::{PaneLayout, SplitAxis};
 use crate::workspace_tree::{Directory, TreeRow, build_tab_bar};
 use crossterm::event::{
     self, DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, EnableMouseCapture,
-    Event, KeyCode, KeyEventKind, MouseButton, MouseEventKind,
+    Event, KeyCode, KeyEventKind, KeyModifiers, KeyboardEnhancementFlags, MouseButton,
+    MouseEventKind, PopKeyboardEnhancementFlags, PushKeyboardEnhancementFlags,
 };
 use crossterm::execute;
 use crossterm::terminal::{
@@ -37,6 +41,7 @@ use poimen_local::write_request;
 use poimen_protocol::holder::{
     HolderRequest, HolderRequestBody, HolderResponse, HolderResponseBody, ScreenSnapshot,
 };
+use poimen_protocol::v2::Uuid;
 use poimen_protocol::{
     AgentInfo, FrameError, MessageKindInfo, Request, RequestBody, Response, ResponseBody,
     StateInfo, WaitInfo, read_frame,
@@ -46,6 +51,7 @@ use ratatui::backend::CrosstermBackend;
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::{self, Stdout};
 use std::net::Shutdown;
+use std::os::unix::ffi::OsStrExt;
 use std::os::unix::net::UnixStream;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
@@ -60,6 +66,8 @@ struct DaemonConn {
     pending_directory: Option<Directory>,
     /// When any client last looked at each session (#71), from the latest list.
     seen: BTreeMap<SessionId, u64>,
+    /// Background canonical activity last reported by each session's holder via the daemon (#642).
+    reported_activity: BTreeMap<SessionId, poimen_protocol::SessionActivity>,
     coordination: bool,
     close_empty: bool,
 }
@@ -97,6 +105,7 @@ impl DaemonConn {
             next_id: 1,
             pending_directory: None,
             seen: BTreeMap::new(),
+            reported_activity: BTreeMap::new(),
             coordination: false,
             close_empty: false,
         };
@@ -194,7 +203,11 @@ struct ActiveHolder {
 }
 
 impl ActiveHolder {
-    fn connect(runtime_dir: &Path, session: SessionId) -> Result<Self, String> {
+    fn connect(
+        runtime_dir: &Path,
+        session: SessionId,
+        wakeup: Option<WakeupSender>,
+    ) -> Result<Self, String> {
         let sock_path = session_dir(runtime_dir, session).join("holder.sock");
         let mut ctrl = UnixStream::connect(&sock_path)
             .map_err(|e| format!("cannot connect to holder {session}: {e}"))?;
@@ -237,23 +250,30 @@ impl ActiveHolder {
                     Ok(HolderResponse {
                         body: HolderResponseBody::Output { .. },
                         ..
-                    }) => {
-                        if let Err(mpsc::TrySendError::Disconnected(_)) =
-                            tx.try_send(HolderSignal::Dirty)
-                        {
-                            break;
+                    }) => match tx.try_send(HolderSignal::Dirty) {
+                        Ok(()) | Err(mpsc::TrySendError::Full(_)) => {
+                            if let Some(w) = &wakeup {
+                                w.wake();
+                            }
                         }
-                    }
+                        Err(mpsc::TrySendError::Disconnected(_)) => break,
+                    },
                     Ok(HolderResponse {
                         body: HolderResponseBody::Exited { .. },
                         ..
                     }) => {
                         let _ = tx.send(HolderSignal::Exited);
+                        if let Some(w) = &wakeup {
+                            w.wake();
+                        }
                         break;
                     }
                     Ok(_) => {}
                     Err(_) => {
                         let _ = tx.send(HolderSignal::Disconnected);
+                        if let Some(w) = &wakeup {
+                            w.wake();
+                        }
                         break;
                     }
                 }
@@ -483,11 +503,52 @@ fn holder_call(
     }
 }
 
+/// Non-blocking heuristic for terminals known to support the Kitty keyboard enhancement
+/// protocol (`CSI > 1 u` / `CSI < u`). Avoids synchronous CSI queries that can stall inside
+/// headless/E2E PTY harnesses (#639).
+fn supports_kitty_keyboard_env() -> bool {
+    if std::env::var("POIMEN_NO_KITTY_KEYBOARD")
+        .ok()
+        .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+    {
+        return false;
+    }
+    if std::env::var_os("KITTY_WINDOW_ID").is_some_and(|v| !v.is_empty())
+        || std::env::var_os("GHOSTTY_RESOURCES_DIR").is_some_and(|v| !v.is_empty())
+        || std::env::var_os("WEZTERM_EXECUTABLE").is_some_and(|v| !v.is_empty())
+    {
+        return true;
+    }
+    if let Ok(tp) = std::env::var("TERM_PROGRAM") {
+        let low = tp.to_ascii_lowercase();
+        if matches!(
+            low.as_str(),
+            "ghostty" | "wezterm" | "iterm.app" | "rio" | "alacritty" | "kitty" | "foot"
+        ) {
+            return true;
+        }
+    }
+    if let Ok(term) = std::env::var("TERM") {
+        let low = term.to_ascii_lowercase();
+        if low.contains("kitty")
+            || low.contains("ghostty")
+            || low.contains("foot")
+            || low.contains("wezterm")
+            || low.contains("alacritty")
+        {
+            return true;
+        }
+    }
+    false
+}
+
 struct TerminalGuard {
     terminal: Terminal<CrosstermBackend<Stdout>>,
     mouse_enabled: bool,
     /// Whether pasted text comes whole instead of as keys. Only the chat uses it.
     paste: bool,
+    /// Whether Kitty keyboard enhancement (`DISAMBIGUATE_ESCAPE_CODES`) is currently pushed (#639).
+    keyboard_enhanced: bool,
 }
 
 impl TerminalGuard {
@@ -503,10 +564,22 @@ impl TerminalGuard {
             let _ = disable_raw_mode();
             return Err(format!("enable mouse capture: {e}"));
         }
+        let keyboard_enhanced = if supports_kitty_keyboard_env() {
+            execute!(
+                stdout,
+                PushKeyboardEnhancementFlags(KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES)
+            )
+            .is_ok()
+        } else {
+            false
+        };
         let backend = CrosstermBackend::new(stdout);
         let terminal = match Terminal::new(backend) {
             Ok(t) => t,
             Err(e) => {
+                if keyboard_enhanced {
+                    let _ = execute!(io::stdout(), PopKeyboardEnhancementFlags);
+                }
                 if mouse_enabled {
                     let _ = execute!(io::stdout(), DisableMouseCapture);
                 }
@@ -519,6 +592,7 @@ impl TerminalGuard {
             terminal,
             mouse_enabled,
             paste: false,
+            keyboard_enhanced,
         })
     }
 
@@ -607,7 +681,12 @@ impl TerminalGuard {
 
         let had_paste = self.paste;
         let had_mouse = self.mouse_enabled;
+        let had_keyboard = self.keyboard_enhanced;
         self.set_paste(false);
+        if had_keyboard {
+            let _ = execute!(self.terminal.backend_mut(), PopKeyboardEnhancementFlags);
+            self.keyboard_enhanced = false;
+        }
         if had_mouse {
             let _ = execute!(self.terminal.backend_mut(), DisableMouseCapture);
         }
@@ -624,6 +703,13 @@ impl TerminalGuard {
         let _ = execute!(self.terminal.backend_mut(), EnterAlternateScreen);
         if had_mouse {
             let _ = execute!(self.terminal.backend_mut(), EnableMouseCapture);
+        }
+        if had_keyboard {
+            self.keyboard_enhanced = execute!(
+                self.terminal.backend_mut(),
+                PushKeyboardEnhancementFlags(KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES)
+            )
+            .is_ok();
         }
         if had_paste {
             self.set_paste(true);
@@ -645,6 +731,10 @@ impl TerminalGuard {
 impl Drop for TerminalGuard {
     fn drop(&mut self) {
         self.set_paste(false);
+        if self.keyboard_enhanced {
+            let _ = execute!(self.terminal.backend_mut(), PopKeyboardEnhancementFlags);
+            self.keyboard_enhanced = false;
+        }
         if self.mouse_enabled {
             let _ = execute!(self.terminal.backend_mut(), DisableMouseCapture);
         }
@@ -659,6 +749,161 @@ fn default_shell() -> String {
         .ok()
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| "sh".to_string())
+}
+
+enum MetaCommand {
+    SyncGen(u64),
+    MarkSeen(SessionId),
+    Shutdown,
+}
+
+struct MetaSnapshot {
+    generation: u64,
+    sessions: Vec<SessionSummary>,
+    directory: Option<Directory>,
+    seen: BTreeMap<SessionId, u64>,
+    reported_activity: BTreeMap<SessionId, poimen_protocol::SessionActivity>,
+    waits: Vec<WaitInfo>,
+}
+
+/// Runs periodic daemon metadata refreshes (`load_sessions`, `read_proc_table`, `load_waits`,
+/// `MarkSeen`) on a dedicated background thread so the UI render loop never stalls on socket or
+/// `/proc` I/O (#641).
+struct MetaPoller {
+    cmd_tx: mpsc::Sender<MetaCommand>,
+    snap_rx: Receiver<MetaSnapshot>,
+    generation: u64,
+}
+
+impl MetaPoller {
+    fn spawn(runtime_dir: PathBuf, wakeup: WakeupSender) -> Self {
+        let (cmd_tx, cmd_rx) = mpsc::channel::<MetaCommand>();
+        let (snap_tx, snap_rx) = mpsc::channel::<MetaSnapshot>();
+        let _ = thread::Builder::new()
+            .name("poimen-tui-meta".into())
+            .spawn(move || {
+                let sock = socket_path(&runtime_dir);
+                let mut bg_daemon: Option<DaemonConn> = DaemonConn::connect(&sock).ok();
+                let mut cached_sessions: Vec<SessionSummary> = Vec::new();
+                let mut current_gen: u64 = 0;
+                let mut next_poll = Instant::now() + IDLE_TIMER_INTERVAL;
+
+                loop {
+                    let wait = next_poll.saturating_duration_since(Instant::now());
+                    match cmd_rx.recv_timeout(wait) {
+                        Ok(MetaCommand::Shutdown) | Err(mpsc::RecvTimeoutError::Disconnected) => {
+                            break;
+                        }
+                        Ok(MetaCommand::SyncGen(generation)) => {
+                            current_gen = current_gen.max(generation);
+                            continue;
+                        }
+                        Ok(MetaCommand::MarkSeen(session)) => {
+                            if bg_daemon.is_none() {
+                                bg_daemon = DaemonConn::connect(&sock).ok();
+                            }
+                            if let Some(conn) = bg_daemon.as_mut()
+                                && conn.call(RequestBody::MarkSeen { session }).is_err()
+                            {
+                                bg_daemon = None;
+                            }
+                            continue;
+                        }
+                        Err(mpsc::RecvTimeoutError::Timeout) => {}
+                    }
+
+                    // Drain any commands queued right before we start polling so `current_gen`
+                    // reflects the latest local UI mutation.
+                    let mut stop = false;
+                    while let Ok(cmd) = cmd_rx.try_recv() {
+                        match cmd {
+                            MetaCommand::Shutdown => {
+                                stop = true;
+                                break;
+                            }
+                            MetaCommand::SyncGen(generation) => {
+                                current_gen = current_gen.max(generation);
+                            }
+                            MetaCommand::MarkSeen(session) => {
+                                if bg_daemon.is_none() {
+                                    bg_daemon = DaemonConn::connect(&sock).ok();
+                                }
+                                if let Some(conn) = bg_daemon.as_mut()
+                                    && conn.call(RequestBody::MarkSeen { session }).is_err()
+                                {
+                                    bg_daemon = None;
+                                }
+                            }
+                        }
+                    }
+                    if stop {
+                        break;
+                    }
+
+                    next_poll = Instant::now() + IDLE_TIMER_INTERVAL;
+                    if bg_daemon.is_none() {
+                        bg_daemon = DaemonConn::connect(&sock).ok();
+                    }
+                    let Some(conn) = bg_daemon.as_mut() else {
+                        continue;
+                    };
+                    match load_sessions(conn, &runtime_dir, &cached_sessions) {
+                        Ok(sessions) => {
+                            let waits = load_waits(conn, &sessions);
+                            let directory = conn.pending_directory.take();
+                            let seen = conn.seen.clone();
+                            let reported_activity = conn.reported_activity.clone();
+                            cached_sessions = sessions.clone();
+                            if snap_tx
+                                .send(MetaSnapshot {
+                                    generation: current_gen,
+                                    sessions,
+                                    directory,
+                                    seen,
+                                    reported_activity,
+                                    waits,
+                                })
+                                .is_err()
+                            {
+                                break;
+                            }
+                            wakeup.wake();
+                        }
+                        Err(_) => {
+                            bg_daemon = None;
+                        }
+                    }
+                }
+            });
+        Self {
+            cmd_tx,
+            snap_rx,
+            generation: 0,
+        }
+    }
+
+    fn generation(&self) -> u64 {
+        self.generation
+    }
+
+    fn invalidate(&mut self) {
+        self.generation = self.generation.wrapping_add(1);
+        let _ = self.cmd_tx.send(MetaCommand::SyncGen(self.generation));
+    }
+
+    fn mark_seen(&self, session: SessionId) {
+        let _ = self.cmd_tx.send(MetaCommand::MarkSeen(session));
+    }
+
+    fn try_recv(&self) -> Option<MetaSnapshot> {
+        self.snap_rx.try_recv().ok()
+    }
+}
+
+impl Drop for MetaPoller {
+    fn drop(&mut self) {
+        let _ = self.cmd_tx.send(MetaCommand::Shutdown);
+    }
 }
 
 fn host_label() -> String {
@@ -713,6 +958,10 @@ fn load_sessions(
                 .iter()
                 .filter_map(|s| Some((s.id, s.seen_at_ms?)))
                 .collect();
+            daemon.reported_activity = sessions
+                .iter()
+                .filter_map(|s| Some((s.id, s.activity?)))
+                .collect();
             sessions
                 .into_iter()
                 .filter(|s| {
@@ -733,10 +982,14 @@ fn load_sessions(
                         Some(t) => (Some(t.workspace), Some(t.tab), Some(t.pane.to_string())),
                         None => (None, None, None),
                     };
+                    let initial_activity = s
+                        .activity
+                        .map(AgentActivity::from)
+                        .unwrap_or(AgentActivity::UnknownStale);
                     let (memory_bytes, activity) = prev_map
                         .get(&s.id)
                         .copied()
-                        .unwrap_or((None, AgentActivity::Unknown));
+                        .unwrap_or((None, initial_activity));
                     let agent = agent_by_session.get(&s.id).copied();
                     let names = SessionNames {
                         workspace: workspace.and_then(|w| labels.get(&w.to_string()).cloned()),
@@ -796,6 +1049,64 @@ fn load_pending(daemon: &mut DaemonConn) -> Vec<poimen_protocol::PendingJoinInfo
     match daemon.call(RequestBody::MeshPending) {
         Ok(ResponseBody::MeshPending { rows }) => rows,
         _ => Vec::new(),
+    }
+}
+
+/// Best-effort non-blocking write to the local OS clipboard (`pbcopy`, `wl-copy`, `xclip`/`xsel`)
+/// so copying works even in terminals that disable OSC 52 (#640).
+fn spawn_local_clipboard_copy(text: String) {
+    if std::env::var("POIMEN_NO_SYSTEM_CLIPBOARD")
+        .ok()
+        .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+    {
+        return;
+    }
+    let candidate: Option<(&'static str, &'static [&'static str])> = if cfg!(target_os = "macos") {
+        Some(("pbcopy", &[]))
+    } else if std::env::var_os("WAYLAND_DISPLAY").is_some_and(|v| !v.is_empty())
+        && is_command_on_path("wl-copy")
+    {
+        Some(("wl-copy", &[]))
+    } else if std::env::var_os("DISPLAY").is_some_and(|v| !v.is_empty()) {
+        if is_command_on_path("xclip") {
+            Some(("xclip", &["-selection", "clipboard"]))
+        } else if is_command_on_path("xsel") {
+            Some(("xsel", &["--clipboard", "--input"]))
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+    let Some((prog, args)) = candidate else {
+        return;
+    };
+    let _ = thread::Builder::new()
+        .name("poimen-clipboard".into())
+        .spawn(move || {
+            use std::io::Write;
+            if let Ok(mut child) = Command::new(prog)
+                .args(args)
+                .stdin(Stdio::piped())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+            {
+                if let Some(mut stdin) = child.stdin.take() {
+                    let _ = stdin.write_all(text.as_bytes());
+                }
+                let _ = child.wait();
+            }
+        });
+}
+
+fn copy_to_terminal(output: &mut impl io::Write, text: String) -> String {
+    use crossterm::clipboard::CopyToClipboard;
+    let chars = text.chars().count();
+    spawn_local_clipboard_copy(text.clone());
+    match execute!(output, CopyToClipboard::to_clipboard_from(text)) {
+        Ok(()) => format!("Copied {chars} chars to clipboard (OSC 52)."),
+        Err(e) => e.to_string(),
     }
 }
 
@@ -1307,6 +1618,138 @@ fn notify_attention(s: &SessionSummary) {
     let _ = out.flush();
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AttentionActionKind {
+    Open,
+    Approve,
+    Reply,
+}
+
+fn refresh_attention_inbox(
+    state: &mut ViewState,
+    chat_docks: &BTreeMap<Option<WorkspaceId>, crate::chat::ChatDock>,
+) {
+    let chat_signals: Vec<crate::attention::ChatAttentionSignal> = chat_docks
+        .values()
+        .flat_map(crate::chat::ChatDock::pending_attention_items)
+        .collect();
+    let work_waiting = if !state.work.workspace.is_empty()
+        && state.work.title.to_ascii_lowercase().contains("question")
+    {
+        Some((state.work.workspace.as_str(), state.work.title.as_str()))
+    } else {
+        None
+    };
+    let mut threads = Vec::new();
+    for (&ws, dock) in chat_docks {
+        threads.extend(dock.thread_summaries(ws));
+    }
+    state.sidebar.chat_threads = threads;
+    state
+        .sidebar
+        .prune_and_wake(&state.sessions, Instant::now());
+    state.attention.rebuild(
+        &state.sessions,
+        &state.unseen_attention,
+        &chat_signals,
+        work_waiting,
+        &state.pending,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn activate_attention_item(
+    daemon: &mut DaemonConn,
+    state: &mut ViewState,
+    tab_layouts: &mut BTreeMap<TabId, PaneLayout>,
+    tracker: &mut ActivityTracker,
+    router: &mut InputRouter,
+    want_chat: &mut Option<(
+        Option<String>,
+        Option<poimen_protocol::v2::threads::ThreadAccount>,
+        Option<Uuid>,
+    )>,
+    work: &mut Option<crate::work::Console>,
+    runtime_dir: &Path,
+    active_cfg: &Config,
+    visible_index: usize,
+    kind: AttentionActionKind,
+) {
+    let Some(item) = state
+        .attention
+        .visible_items()
+        .get(visible_index)
+        .cloned()
+        .cloned()
+    else {
+        return;
+    };
+    match item.target {
+        crate::attention::AttentionTarget::PtySession(sid) => {
+            state.overlay = OverlayMode::None;
+            focus_session_anywhere(state, tab_layouts, sid, tracker);
+            router.focus = FocusMode::Pty;
+            state.status_message = Some(match kind {
+                AttentionActionKind::Approve => {
+                    format!("focused {sid} to review and approve prompt")
+                }
+                AttentionActionKind::Reply => format!("focused {sid} to reply"),
+                AttentionActionKind::Open => format!("jumped to attention {sid}"),
+            });
+        }
+        crate::attention::AttentionTarget::ChatThread {
+            workspace,
+            thread,
+            is_permission,
+        } => {
+            state.overlay = OverlayMode::None;
+            *want_chat = Some((Some(workspace), None, Some(thread)));
+            router.focus = FocusMode::Pty;
+            state.status_message = Some(match (kind, is_permission) {
+                (AttentionActionKind::Approve, true) => {
+                    "opened permission preview in chat to confirm".into()
+                }
+                (AttentionActionKind::Reply, _) => "opened chat thread to reply".into(),
+                _ => format!("opened chat thread {}", item.source),
+            });
+        }
+        crate::attention::AttentionTarget::WorkWorkspace { workspace } => {
+            let active_cwd = active_workspace_cwd(state);
+            let target_ws = workspace.parse().ok().or(state.active_workspace);
+            match crate::work::Console::open(
+                runtime_dir,
+                target_ws,
+                active_cwd,
+                active_cfg,
+                &[],
+                &mut state.work,
+            ) {
+                Ok(console) => {
+                    *work = Some(console);
+                    state.overlay = OverlayMode::Work;
+                    state.overlay_selected = 0;
+                }
+                Err(e) => {
+                    state.status_message = Some(e);
+                }
+            }
+        }
+        crate::attention::AttentionTarget::NetworkJoin { who } => {
+            state.overlay = OverlayMode::Machines;
+            state.network.tab = network::Tab::Requests;
+            refresh_network(daemon, state);
+            state.pending_confirm = Some(who);
+            state.overlay_selected = state.network.initial_row();
+            state.status_message = Some(match kind {
+                AttentionActionKind::Approve => {
+                    "review comparison code and confirm approval in Network".into()
+                }
+                _ => "opened pending network join request".into(),
+            });
+        }
+    }
+}
+
 fn focus_session_anywhere(
     state: &mut ViewState,
     tab_layouts: &mut BTreeMap<TabId, PaneLayout>,
@@ -1448,15 +1891,54 @@ pub fn run_tui(runtime_dir: &Path, poimen_exe: &Path, ascii_only: bool) -> Resul
         sessions = load_sessions(&mut daemon, &runtime_dir, &[])?;
     }
 
-    let initial_ws = sessions.first().and_then(|s| s.workspace);
-    let initial_tab = sessions.first().and_then(|s| s.tab);
+    let state_path = crate::persistence::state_path_for(&runtime_dir);
+    let mut restored_state = state_path
+        .as_deref()
+        .and_then(crate::persistence::load_state);
+    if let Some(saved) = restored_state.as_mut() {
+        saved.reconcile_for_live_sessions(&sessions);
+    }
+
+    let initial_tab = restored_state
+        .as_ref()
+        .and_then(|s| s.active_tab)
+        .or_else(|| sessions.first().and_then(|s| s.tab));
+    let initial_ws = restored_state
+        .as_ref()
+        .and_then(|s| s.active_workspace)
+        .or_else(|| initial_tab.map(|t| t.workspace()))
+        .or_else(|| sessions.first().and_then(|s| s.workspace));
+    let mut tab_layouts: BTreeMap<TabId, PaneLayout> = restored_state
+        .as_ref()
+        .map(|s| s.tab_layouts.clone())
+        .unwrap_or_default();
     let initial_panes = match initial_tab {
-        Some(tab) => build_tab_layout_from_sessions(&sessions, tab),
-        None => sessions
-            .first()
-            .map(|s| PaneLayout::single(s.id))
+        Some(tab) => tab_layouts
+            .remove(&tab)
+            .unwrap_or_else(|| build_tab_layout_from_sessions(&sessions, tab)),
+        None => restored_state
+            .as_ref()
+            .and_then(|s| s.active_panes.clone())
+            .or_else(|| sessions.first().map(|s| PaneLayout::single(s.id)))
             .unwrap_or_else(PaneLayout::empty),
     };
+    let initial_sidebar_open = restored_state
+        .as_ref()
+        .map(|s| s.sidebar_open)
+        .unwrap_or(initial_cfg.tui.sidebar_open);
+    let initial_collapsed_ws = restored_state
+        .as_ref()
+        .map(|s| s.collapsed_workspaces.clone())
+        .unwrap_or_default();
+    let initial_collapsed_tabs = restored_state
+        .as_ref()
+        .map(|s| s.collapsed_tabs.clone())
+        .unwrap_or_default();
+    let initial_ro_panes = restored_state
+        .as_ref()
+        .map(|s| s.read_only_panes.clone())
+        .unwrap_or_default();
+    let restored_chats = restored_state.take().map(|s| s.chats).unwrap_or_default();
 
     let mut router = InputRouter::from_keymap(initial_cfg.keymap.clone());
     let mut state = ViewState {
@@ -1466,7 +1948,7 @@ pub fn run_tui(runtime_dir: &Path, poimen_exe: &Path, ascii_only: bool) -> Resul
         panes: initial_panes,
         focus: router.focus,
         prefix_armed: router.prefix_armed,
-        sidebar_open: initial_cfg.tui.sidebar_open,
+        sidebar_open: initial_sidebar_open,
         screens: BTreeMap::new(),
         status_message: startup_cfg_err,
         ascii_only,
@@ -1479,8 +1961,8 @@ pub fn run_tui(runtime_dir: &Path, poimen_exe: &Path, ascii_only: bool) -> Resul
         agent_offset: None,
         tree_selected: 0,
         remote_tree: Default::default(),
-        collapsed_workspaces: BTreeSet::new(),
-        collapsed_tabs: BTreeSet::new(),
+        collapsed_workspaces: initial_collapsed_ws,
+        collapsed_tabs: initial_collapsed_tabs,
         unseen_attention: BTreeSet::new(),
         leader_seq: String::new(),
         command_input: String::new(),
@@ -1489,9 +1971,10 @@ pub fn run_tui(runtime_dir: &Path, poimen_exe: &Path, ascii_only: bool) -> Resul
         overlay_selected: 0,
         role_rows: Vec::new(),
         skill_rows: Vec::new(),
-        read_only_panes: BTreeSet::new(),
+        read_only_panes: initial_ro_panes,
         change_groups: Vec::new(),
         selected_diff_lines: Vec::new(),
+        changes: Default::default(),
         fleet: Default::default(),
         pending: Vec::new(),
         pending_confirm: None,
@@ -1503,11 +1986,14 @@ pub fn run_tui(runtime_dir: &Path, poimen_exe: &Path, ascii_only: bool) -> Resul
         catalog_lines: Vec::new(),
         catalog_pending: None,
         history: None,
+        selection: None,
+        attention: Default::default(),
+        sidebar: Default::default(),
         pattern_rows: Vec::new(),
     };
+    sync_selected_to_focused(&mut state);
     refresh_roles_and_skills_rows(&mut state, &initial_cfg, cfg_root.as_deref());
 
-    let mut tab_layouts: BTreeMap<TabId, PaneLayout> = BTreeMap::new();
     let mut holders: BTreeMap<SessionId, ActiveHolder> = BTreeMap::new();
     let mut last_pane_sizes: BTreeMap<SessionId, (u16, u16)> = BTreeMap::new();
     let mut dirty_panes: BTreeSet<SessionId> = BTreeSet::new();
@@ -1524,9 +2010,41 @@ pub fn run_tui(runtime_dir: &Path, poimen_exe: &Path, ascii_only: bool) -> Resul
     let mut patterns_studio: Option<crate::patterns_studio::PatternsStudio> = None;
     let mut roles_skills_studio: Option<crate::roles_skills_studio::RolesSkillsStudio> = None;
     let mut ops_studio: Option<crate::ops_studio::OpsStudio> = None;
+    let mut accounts_studio: Option<crate::accounts_studio::AccountsStudio> = None;
+    let (accounts_tx, accounts_rx) = mpsc::channel::<AccountsUpdate>();
+    let mut fanout: Option<crate::fanout::FanoutStudio> = None;
+    let (fanout_tx, fanout_rx) = mpsc::channel::<crate::fanout::FanoutUpdate>();
+    let mut fanout_refreshed = Instant::now();
+    let ui_wakeup = UiWakeup::new().map_err(|e| format!("init ui wakeup: {e}"))?;
+    let wakeup_tx = ui_wakeup.sender();
+    let mut changes_loader = ChangesLoader::new();
+    changes_loader.set_wakeup(wakeup_tx.clone());
+    let mut meta_poller = MetaPoller::spawn(runtime_dir.clone(), wakeup_tx.clone());
+    let mut frame_sched = FrameScheduler::new(Instant::now());
+    let mut pending_rpc_check: Option<u64> = None;
     // It stays when it is closed, with the messages that were not sent.
-    let mut chat: Option<crate::chat::Chat> = None;
-    let mut want_chat: Option<Option<String>> = None;
+    let mut chat_docks: BTreeMap<Option<WorkspaceId>, crate::chat::ChatDock> = BTreeMap::new();
+    if !restored_chats.is_empty() {
+        let socket = poimen_daemon::socket_path(&runtime_dir);
+        let fallback_cwd = active_workspace_cwd(&state)
+            .or_else(|| std::env::current_dir().ok())
+            .unwrap_or_default();
+        for saved_chat in restored_chats {
+            let ws_key = saved_chat.workspace.parse::<WorkspaceId>().ok();
+            let dock = chat_docks.entry(ws_key).or_insert_with(|| {
+                crate::chat::ChatDock::new(socket.clone(), state.host_label.clone())
+            });
+            dock.restore_persisted(&saved_chat, fallback_cwd.clone(), &initial_cfg);
+        }
+    }
+    let mut last_persisted_snapshot: Option<crate::persistence::TuiPersistedState> = None;
+    let mut last_persist_at = Instant::now();
+    // The workspace, the account, and a thread to open at once.
+    let mut want_chat: Option<(
+        Option<String>,
+        Option<poimen_protocol::v2::threads::ThreadAccount>,
+        Option<Uuid>,
+    )> = None;
     let mut notices = crate::plugins::Notices::default();
     notices.poll(&mut |r| daemon.call(r)); // from here on, everything is news
     let mut remote_term: Option<crate::remote::RemoteTerm> = None;
@@ -1537,15 +2055,28 @@ pub fn run_tui(runtime_dir: &Path, poimen_exe: &Path, ascii_only: bool) -> Resul
     let mut remote_pending: Option<mpsc::Receiver<Result<crate::remote::RemoteTerm, String>>> =
         None;
     let mut needs_draw = true;
+    let mut drain_input = false;
     let mut committing: Option<Receiver<Result<String, String>>> = None;
-    let mut last_refresh = Instant::now() - Duration::from_secs(1);
     let mut last_meta_refresh = Instant::now();
     let mut last_history_focus = None;
     let mut pane_drag: Option<Vec<bool>> = None;
+    let mut dock_drag: Option<Vec<bool>> = None;
 
     loop {
+        if let Some(before) = pending_rpc_check.take()
+            && daemon.next_id != before
+        {
+            meta_poller.invalidate();
+        }
         // Reconcile connected holders with the set of sessions visible in the active tab's pane layout.
-        let desired_panes: BTreeSet<SessionId> = state.panes.leaves().into_iter().collect();
+        let desired_panes: BTreeSet<SessionId> = if chat_docks
+            .get(&state.active_workspace)
+            .is_none_or(|d| d.has_shell())
+        {
+            state.panes.leaves().into_iter().collect()
+        } else {
+            BTreeSet::new()
+        };
         let stale_holders: Vec<SessionId> = holders
             .keys()
             .copied()
@@ -1569,7 +2100,7 @@ pub fn run_tui(runtime_dir: &Path, poimen_exe: &Path, ascii_only: bool) -> Resul
                 {
                     continue;
                 }
-                match ActiveHolder::connect(&runtime_dir, id) {
+                match ActiveHolder::connect(&runtime_dir, id, Some(wakeup_tx.clone())) {
                     Ok(mut h) => {
                         if let Some(&(rows, cols)) = last_pane_sizes.get(&id)
                             && rows > 0
@@ -1624,12 +2155,41 @@ pub fn run_tui(runtime_dir: &Path, poimen_exe: &Path, ascii_only: bool) -> Resul
         let committed = committing.as_ref().and_then(|end| end.try_recv().ok());
         if let Some(end) = committed {
             committing = None;
-            refresh_changes_modal(&runtime_dir, &mut state, false);
+            refresh_changes_modal(&runtime_dir, &mut state, &mut changes_loader, false);
             state.status_message = Some(match end {
                 Ok(summary) => format!("git commit: {summary}"),
                 Err(e) => format!("commit failed: {e}"),
             });
             needs_draw = true;
+        }
+        while let Some(update) = changes_loader.try_recv() {
+            let (changed, want_diff, want_list, msg) = changes_loader.apply_update(
+                update,
+                &mut state.change_groups,
+                &mut state.selected_diff_lines,
+                &mut state.overlay_selected,
+                &mut state.changes,
+            );
+            if let Some(msg) = msg {
+                state.status_message = Some(msg);
+            }
+            if want_diff {
+                refresh_selected_diff(&runtime_dir, &mut state, &mut changes_loader);
+            }
+            if want_list {
+                let cwd = changes_loader.last_cwd().to_path_buf();
+                let base = changes_loader.last_base_rev().map(str::to_owned);
+                refresh_changes_in(
+                    &runtime_dir,
+                    &mut state,
+                    &mut changes_loader,
+                    false,
+                    &cwd,
+                    base,
+                    None,
+                );
+            }
+            needs_draw |= changed;
         }
 
         // Drain holder dirty/exit signals across ALL visible panes so unfocused splits stay live.
@@ -1679,6 +2239,7 @@ pub fn run_tui(runtime_dir: &Path, poimen_exe: &Path, ascii_only: bool) -> Resul
             }
             if let Ok(fresh) = load_sessions(&mut daemon, &runtime_dir, &state.sessions) {
                 state.sessions = fresh;
+                meta_poller.invalidate();
                 if state.panes.pane_count() == 0
                     && let Some(first) = state.sessions.first().cloned()
                 {
@@ -1692,7 +2253,7 @@ pub fn run_tui(runtime_dir: &Path, poimen_exe: &Path, ascii_only: bool) -> Resul
             }
             state.status_message = Some("session exited".to_string());
             needs_draw = true;
-        } else if !dirty_panes.is_empty() && last_refresh.elapsed() >= Duration::from_millis(16) {
+        } else if frame_sched.should_refresh_dirty(!dirty_panes.is_empty(), Instant::now()) {
             let to_refresh: Vec<SessionId> = dirty_panes.iter().copied().collect();
             dirty_panes.clear();
             for sid in to_refresh {
@@ -1707,11 +2268,103 @@ pub fn run_tui(runtime_dir: &Path, poimen_exe: &Path, ascii_only: bool) -> Resul
                 }
             }
             needs_draw = true;
-            last_refresh = Instant::now();
+            frame_sched.mark_refreshed(Instant::now());
         }
 
-        // Periodic lightweight telemetry + agent activity refresh (every 1.5s).
-        if last_meta_refresh.elapsed() >= Duration::from_millis(1500) {
+        // Apply completed background daemon metadata snapshots without blocking the render thread (#641).
+        while let Some(mut snap) = meta_poller.try_recv() {
+            if snap.generation < meta_poller.generation() {
+                continue;
+            }
+            let now = Instant::now();
+            let prev_local: BTreeMap<SessionId, (Option<u64>, AgentActivity)> = state
+                .sessions
+                .iter()
+                .map(|s| (s.id, (s.memory_bytes, s.activity)))
+                .collect();
+            for s in &mut snap.sessions {
+                if let Some(&(mem, act)) = prev_local.get(&s.id) {
+                    s.memory_bytes = mem;
+                    s.activity = act;
+                }
+            }
+            if snap.sessions.len() != state.sessions.len()
+                || snap.sessions.iter().zip(&state.sessions).any(|(a, b)| {
+                    a.id != b.id
+                        || a.state != b.state
+                        || a.child_pid != b.child_pid
+                        || a.agent_name != b.agent_name
+                        || a.mark != b.mark
+                        || a.names != b.names
+                })
+            {
+                state.sessions = snap.sessions;
+                needs_draw = true;
+            }
+            if let Some(directory) = snap.directory
+                && state.directory != directory
+            {
+                state.directory = directory;
+                needs_draw = true;
+            }
+            daemon.seen = snap.seen;
+            daemon.reported_activity = snap.reported_activity;
+
+            let focused_id = state.panes.focused();
+            let live_ids: BTreeSet<SessionId> = state.sessions.iter().map(|s| s.id).collect();
+            tracker.prune(&live_ids);
+            for s in &mut state.sessions {
+                let has_wait = pane_has_pending_wait(s.pane_id.as_deref(), &snap.waits);
+                // A pane outside the active tab keeps its last screen, but it is frozen, not evidence.
+                let screen = holders
+                    .contains_key(&s.id)
+                    .then(|| state.screens.get(&s.id))
+                    .flatten();
+                let reported = daemon.reported_activity.get(&s.id).copied();
+                let act = tracker.observe_with_reported(
+                    s.id,
+                    &s.state,
+                    screen,
+                    reported,
+                    has_wait,
+                    focused_id == Some(s.id),
+                    now,
+                );
+                if s.activity != act {
+                    s.activity = act;
+                    needs_draw = true;
+                }
+            }
+            // What another client already looked at is not new here either (#71).
+            for s in &state.sessions {
+                if let Some(&at) = daemon.seen.get(&s.id) {
+                    tracker.apply_seen(s.id, at);
+                }
+            }
+            for session in tracker.take_seen_here() {
+                meta_poller.mark_seen(session);
+            }
+            let entered = tracker.take_entered();
+            // The first look at the sessions is not news: only what starts waiting afterwards is.
+            if attention_ready && state.tui.attention_notify {
+                for sid in entered {
+                    if let Some(s) = state.session_by_id(sid)
+                        && tracker.unseen_sessions().contains(&sid)
+                    {
+                        notify_attention(s);
+                    }
+                }
+            }
+            attention_ready = true;
+            let new_unseen = tracker.unseen_sessions().clone();
+            if state.unseen_attention != new_unseen {
+                state.unseen_attention = new_unseen;
+                needs_draw = true;
+            }
+        }
+
+        // Periodic lightweight local UI checks (every 1.5s): focused holder memory + active overlays.
+        if last_meta_refresh.elapsed() >= IDLE_TIMER_INTERVAL {
             let now = Instant::now();
             if let Some(fid) = state.panes.focused()
                 && let Some(h) = holders.get_mut(&fid)
@@ -1723,20 +2376,6 @@ pub fn run_tui(runtime_dir: &Path, poimen_exe: &Path, ascii_only: bool) -> Resul
                     s.memory_bytes = mem;
                     needs_draw = true;
                 }
-            }
-            if let Ok(fresh) = load_sessions(&mut daemon, &runtime_dir, &state.sessions)
-                && (fresh.len() != state.sessions.len()
-                    || fresh.iter().zip(&state.sessions).any(|(a, b)| {
-                        a.id != b.id
-                            || a.state != b.state
-                            || a.child_pid != b.child_pid
-                            || a.agent_name != b.agent_name
-                            || a.mark != b.mark
-                            || a.names != b.names
-                    }))
-            {
-                state.sessions = fresh;
-                needs_draw = true;
             }
             needs_draw |= remote_poller.tick(&mut daemon, &mut state);
             // Presence and age move on their own: keep the open Hosts modal current.
@@ -1756,55 +2395,15 @@ pub fn run_tui(runtime_dir: &Path, poimen_exe: &Path, ascii_only: bool) -> Resul
                 state.status_message = Some(notice);
                 needs_draw = true;
             }
-            let waits = load_waits(&mut daemon, &state.sessions);
-            let focused_id = state.panes.focused();
-            let live_ids: BTreeSet<SessionId> = state.sessions.iter().map(|s| s.id).collect();
-            tracker.prune(&live_ids);
-            for s in &mut state.sessions {
-                let has_wait = pane_has_pending_wait(s.pane_id.as_deref(), &waits);
-                // A pane outside the active tab keeps its last screen, but it is frozen, not evidence.
-                let screen = holders
-                    .contains_key(&s.id)
-                    .then(|| state.screens.get(&s.id))
-                    .flatten();
-                let act = tracker.observe(
-                    s.id,
-                    &s.state,
-                    screen,
-                    has_wait,
-                    focused_id == Some(s.id),
-                    now,
-                );
-                if s.activity != act {
-                    s.activity = act;
-                    needs_draw = true;
+            if let Some(path) = state_path.as_deref()
+                && last_persist_at.elapsed() >= Duration::from_secs(5)
+            {
+                let snap = snapshot_tui_state(&state, &tab_layouts, &chat_docks);
+                if last_persisted_snapshot.as_ref() != Some(&snap) {
+                    let _ = crate::persistence::save_state_atomic(path, &snap);
+                    last_persisted_snapshot = Some(snap);
                 }
-            }
-            // What another client already looked at is not new here either (#71).
-            for s in &state.sessions {
-                if let Some(&at) = daemon.seen.get(&s.id) {
-                    tracker.apply_seen(s.id, at);
-                }
-            }
-            for session in tracker.take_seen_here() {
-                let _ = daemon.call(RequestBody::MarkSeen { session });
-            }
-            let entered = tracker.take_entered();
-            // The first look at the sessions is not news: only what starts waiting afterwards is.
-            if attention_ready && state.tui.attention_notify {
-                for sid in entered {
-                    if let Some(s) = state.session_by_id(sid)
-                        && tracker.unseen_sessions().contains(&sid)
-                    {
-                        notify_attention(s);
-                    }
-                }
-            }
-            attention_ready = true;
-            let new_unseen = tracker.unseen_sessions().clone();
-            if state.unseen_attention != new_unseen {
-                state.unseen_attention = new_unseen;
-                needs_draw = true;
+                last_persist_at = now;
             }
             last_meta_refresh = now;
         }
@@ -1822,7 +2421,7 @@ pub fn run_tui(runtime_dir: &Path, poimen_exe: &Path, ascii_only: bool) -> Resul
         } else if let Some(console) = &mut work {
             needs_draw |= console.tick(&mut state.work, &mut state.overlay_selected);
         }
-        if let Some(name) = want_chat.take() {
+        if let Some((name, account, thread)) = want_chat.take() {
             needs_draw = true;
             let config = current_cfg.as_ref().map(|c| c.get().config.clone());
             let named = name.map(|n| n.parse::<WorkspaceId>());
@@ -1830,24 +2429,52 @@ pub fn run_tui(runtime_dir: &Path, poimen_exe: &Path, ascii_only: bool) -> Resul
                 Err(_) => state.status_message = Some("usage: :chat [workspace]".into()),
                 Ok(None) => state.status_message = Some("no workspace, use :chat w1".into()),
                 Ok(Some(workspace)) => {
-                    let here = (Some(workspace) == state.active_workspace)
-                        .then(|| active_workspace_cwd(&state))
-                        .flatten();
-                    let cwd = here.or_else(|| std::env::current_dir().ok());
+                    if Some(workspace) != state.active_workspace {
+                        let tab = state
+                            .sessions
+                            .iter()
+                            .filter(|s| s.workspace == Some(workspace))
+                            .find_map(|s| s.tab)
+                            .or_else(|| {
+                                state
+                                    .directory
+                                    .keys()
+                                    .filter(|entry| entry.workspace == workspace)
+                                    .find_map(|e| e.tab)
+                            });
+                        if let Some(tab) = tab {
+                            switch_to_tab(&mut state, &mut tab_layouts, tab, None);
+                        } else {
+                            if let Some(tab) = state.active_tab.take() {
+                                tab_layouts.insert(tab, std::mem::take(&mut state.panes));
+                            }
+                            state.panes = PaneLayout::default();
+                            state.active_workspace = Some(workspace);
+                        }
+                    }
+                    let cwd = active_workspace_cwd(&state).or_else(|| std::env::current_dir().ok());
                     let socket = poimen_daemon::socket_path(&runtime_dir);
-                    chat.get_or_insert_with(|| crate::chat::Chat::new(&socket))
-                        .open(
-                            workspace.to_string(),
-                            cwd.unwrap_or_default(),
-                            &config.unwrap_or_default(),
-                        );
+                    let dock = chat_docks.entry(state.active_workspace).or_insert_with(|| {
+                        crate::chat::ChatDock::new(socket, state.host_label.clone())
+                    });
+                    dock.browse(
+                        workspace.to_string(),
+                        cwd.unwrap_or_default(),
+                        &config.unwrap_or_default(),
+                        account,
+                    );
+                    if let Some(thread) = thread {
+                        dock.enter(thread);
+                    }
+                    router.focus = FocusMode::Pty;
+                    router.prefix_armed = false;
                     state.overlay = OverlayMode::None;
                     guard.set_paste(true);
                 }
             }
         }
-        if let Some(chat) = chat.as_mut().filter(|c| c.is_open()) {
-            needs_draw |= chat.tick();
+        for (workspace, dock) in &mut chat_docks {
+            needs_draw |= dock.tick() && *workspace == state.active_workspace;
         }
         if let Some((machine, target, write)) = want_remote.take() {
             begin_remote(
@@ -1919,12 +2546,61 @@ pub fn run_tui(runtime_dir: &Path, poimen_exe: &Path, ascii_only: bool) -> Resul
                 }
             }
         }
+        if let Some(studio) = accounts_studio.as_mut() {
+            needs_draw |= studio.poll_login();
+            for upd in accounts_rx.try_iter() {
+                needs_draw = true;
+                match upd {
+                    AccountsUpdate::Quota(Ok(reports)) => studio.apply_quota_reports(reports),
+                    AccountsUpdate::Quota(Err(e)) => studio.apply_quota_error(e),
+                    AccountsUpdate::History(period, Ok(history)) => {
+                        studio.apply_history_report(period, history)
+                    }
+                    AccountsUpdate::History(_, Err(e)) => studio.apply_history_error(e),
+                }
+            }
+        } else {
+            for _ in accounts_rx.try_iter() {}
+        }
+        if let Some(studio) = fanout.as_mut() {
+            for update in fanout_rx.try_iter() {
+                needs_draw = true;
+                studio.apply(update);
+            }
+            // No watch resource: look again every 2 s while it is open.
+            if let Some(id) = studio.shown().map(|f| f.fanout)
+                && fanout_refreshed.elapsed() >= Duration::from_secs(2)
+            {
+                fanout_refreshed = Instant::now();
+                crate::fanout::spawn(
+                    poimen_daemon::socket_path(&runtime_dir),
+                    fanout_tx.clone(),
+                    crate::fanout::FanoutUpdate::Info,
+                    move |c, until| poimen_sdk::fanout::get(c, id, until),
+                );
+            }
+        } else {
+            // A publication outlives the view: say how it ended.
+            for update in fanout_rx.try_iter() {
+                if let crate::fanout::FanoutUpdate::Picked(_, result) = update {
+                    needs_draw = true;
+                    state.status_message = Some(match result {
+                        Ok((_, url)) => format!("fan-out published {url}"),
+                        Err(e) => format!("fan-out pick: {e}"),
+                    });
+                }
+            }
+        }
         guard.set_paste(
             actions.is_some()
                 || closing.is_some()
                 || router.editing_label()
                 || state.overlay == OverlayMode::Machines
-                || chat.as_ref().is_some_and(|c| c.is_open()),
+                || accounts_studio.is_some()
+                || fanout.is_some()
+                || chat_docks
+                    .get(&state.active_workspace)
+                    .is_some_and(|dock| dock.focused()),
         );
         if let Some(job) = &network_job {
             let update = match job.try_recv() {
@@ -1966,6 +2642,16 @@ pub fn run_tui(runtime_dir: &Path, poimen_exe: &Path, ascii_only: bool) -> Resul
         state.leader_seq = router.leader_seq.clone();
         state.command_input = router.command_line();
         state.filter_input = router.filter_input.clone();
+        {
+            let before_count = state.attention.active_count();
+            let before_threads = state.sidebar.chat_threads.clone();
+            refresh_attention_inbox(&mut state, &chat_docks);
+            if state.attention.active_count() != before_count
+                || state.sidebar.chat_threads != before_threads
+            {
+                needs_draw = true;
+            }
+        }
 
         if needs_draw {
             if state.tree_selected > 0 && matches!(router.focus, FocusMode::Nav | FocusMode::Filter)
@@ -1980,41 +2666,55 @@ pub fn run_tui(runtime_dir: &Path, poimen_exe: &Path, ascii_only: bool) -> Resul
             let mut layout_metrics = LayoutMetrics::default();
             guard
                 .terminal
-                .draw(|f| match chat.as_mut().filter(|c| c.is_open()) {
-                    Some(chat) => {
-                        let ascii = state.effective_ascii();
-                        crate::chat::draw(f, chat, ascii, crate::layout::accent(&state));
-                    }
-                    None => {
-                        if let Some(rs_studio) = roles_skills_studio.as_ref() {
-                            let ascii = state.effective_ascii();
-                            rs_studio.render(f, f.area(), ascii);
-                        } else if let Some(ops) = ops_studio.as_ref() {
-                            let ascii = state.effective_ascii();
-                            ops.render(f, f.area(), ascii);
-                        } else if let Some(studio) = patterns_studio.as_mut() {
-                            let ascii = state.effective_ascii();
-                            studio.render(f, f.area(), ascii);
+                .draw(|f| {
+                    let ascii = state.effective_ascii();
+                    let active_thread = chat_docks
+                        .get(&state.active_workspace)
+                        .is_some_and(|dock| dock.active_thread());
+                    let mut tool_area = || crate::layout::tool_area(f, &state, active_thread);
+                    if let Some(studio) = fanout.as_ref() {
+                        let area = tool_area();
+                        studio.render(f, area, ascii);
+                    } else if let Some(studio) = accounts_studio.as_mut() {
+                        let area = tool_area();
+                        studio.render(f, area, ascii);
+                    } else if let Some(rs_studio) = roles_skills_studio.as_ref() {
+                        let area = tool_area();
+                        rs_studio.render(f, area, ascii);
+                    } else if let Some(ops) = ops_studio.as_ref() {
+                        let area = tool_area();
+                        ops.render(f, area, ascii);
+                    } else if let Some(studio) = patterns_studio.as_mut() {
+                        let area = tool_area();
+                        studio.render(f, area, ascii);
+                    } else {
+                        layout_metrics = if actions.is_none()
+                            && closing.is_none()
+                            && !router.editing_label()
+                            && state.overlay == OverlayMode::None
+                            && let Some(dock) = chat_docks.get_mut(&state.active_workspace)
+                        {
+                            dock.draw(f, &state)
                         } else {
-                            layout_metrics = render_with_layout(f, &state);
-                            if let Some(menu) = &actions {
-                                menu.render(f, &state, &mut layout_metrics);
-                            } else if let Some(prompt) = &closing {
-                                if daemon.close_empty {
-                                    prompt.render(f, &state, &mut layout_metrics);
-                                } else {
-                                    dialog::unavailable(f, &state, &mut layout_metrics);
-                                }
-                            } else if let Some(target) = router.rename_target() {
-                                dialog::rename(
-                                    f,
-                                    &state,
-                                    &mut layout_metrics,
-                                    target,
-                                    &router.command_input,
-                                    rename_error.as_deref(),
-                                );
+                            render_with_layout(f, &state)
+                        };
+                        if let Some(menu) = &actions {
+                            menu.render(f, &state, &mut layout_metrics);
+                        } else if let Some(prompt) = &closing {
+                            if daemon.close_empty {
+                                prompt.render(f, &state, &mut layout_metrics);
+                            } else {
+                                dialog::unavailable(f, &state, &mut layout_metrics);
                             }
+                        } else if let Some(target) = router.rename_target() {
+                            dialog::rename(
+                                f,
+                                &state,
+                                &mut layout_metrics,
+                                target,
+                                &router.command_input,
+                                rename_error.as_deref(),
+                            );
                         }
                     }
                 })
@@ -2035,7 +2735,45 @@ pub fn run_tui(runtime_dir: &Path, poimen_exe: &Path, ascii_only: bool) -> Resul
             last_layout = layout_metrics;
         }
 
-        if event::poll(Duration::from_millis(20)).map_err(|e| format!("poll error: {e}"))? {
+        let has_active_polled_surface = work.is_some()
+            || remote_term.is_some()
+            || remote_pending.is_some()
+            || host_probes.is_some()
+            || committing.is_some()
+            || accounts_studio.is_some()
+            || fanout.is_some()
+            || network_job.is_some()
+            || chat_docks.contains_key(&state.active_workspace);
+        let wait_timeout = if needs_draw {
+            Duration::ZERO
+        } else {
+            frame_sched.next_timeout(
+                !dirty_panes.is_empty(),
+                has_active_polled_surface,
+                last_meta_refresh + IDLE_TIMER_INTERVAL,
+                Instant::now(),
+            )
+        };
+        let has_event = if drain_input {
+            // Drain any remaining events already buffered inside crossterm's userspace queue from
+            // a multi-key burst before going back to OS `poll(2)`, while still giving an in-flight
+            // escape sequence (e.g. `F9` `\x1b[20~`) enough time to assemble completely.
+            let ready =
+                event::poll(Duration::from_millis(15)).map_err(|e| format!("poll error: {e}"))?;
+            if !ready {
+                drain_input = false;
+            }
+            ready
+        } else {
+            let wake = ui_wakeup
+                .wait_for_input_or_wake(wait_timeout)
+                .map_err(|e| format!("poll error: {e}"))?;
+            wake == WakeResult::Terminal
+                && event::poll(Duration::from_millis(15)).map_err(|e| format!("poll error: {e}"))?
+        };
+        if has_event {
+            drain_input = true;
+            pending_rpc_check = Some(daemon.next_id);
             let mut event = event::read().map_err(|e| format!("read event: {e}"))?;
             if closing.is_some() && !matches!(event, Event::Resize(..)) {
                 if let Some(confirm) = close_decision(&event, &last_layout, state.tui.mouse)
@@ -2061,20 +2799,257 @@ pub fn run_tui(runtime_dir: &Path, poimen_exe: &Path, ascii_only: bool) -> Resul
                 }
                 continue;
             }
-            if let Some(chat) = chat.as_mut().filter(|c| c.is_open()) {
-                needs_draw = true;
-                let after = chat.event(&event);
-                if after != crate::chat::After::Stay {
-                    chat.close();
-                    guard.set_paste(false);
-                    router.focus = match after {
-                        crate::chat::After::Navigation => FocusMode::Nav,
-                        _ => FocusMode::Pty,
-                    };
+            if let Some(studio) = fanout.as_mut()
+                && !matches!(event, Event::Resize(..))
+            {
+                if matches!(event, Event::Mouse(..)) && !state.tui.mouse {
+                    continue;
                 }
-                // Nothing behind it sees more than a change of size.
-                if !matches!(event, Event::Resize(..)) {
-                    event = Event::FocusLost;
+                use crate::fanout::{FanoutEffect as E, FanoutUpdate as U, spawn};
+                use poimen_sdk::fanout as call;
+                needs_draw = true;
+                let socket = poimen_daemon::socket_path(&runtime_dir);
+                let tx = fanout_tx.clone();
+                let effect = studio.handle_event(&event);
+                // After the key, which may have chosen another fan-out.
+                let shown = studio.shown().map(|f| (f.fanout, f.workspace.clone()));
+                let id = shown.as_ref().map(|(id, _)| *id).unwrap_or_default();
+                // The answers of a pick or discard come back to this ask only.
+                let ask = studio.ask_id();
+                match effect {
+                    E::Stay => {}
+                    E::Close => {
+                        fanout = None;
+                        router.focus = FocusMode::Pty;
+                    }
+                    E::OpenChat(thread) => {
+                        want_chat = Some((shown.map(|(_, w)| w), None, Some(thread)));
+                        fanout = None;
+                        router.focus = FocusMode::Pty;
+                    }
+                    E::ShowDiff(n) => {
+                        let found = studio.shown().and_then(|f| {
+                            let path = f
+                                .attempts
+                                .iter()
+                                .find(|a| a.index == n)
+                                .and_then(|a| a.worktree.clone())?;
+                            Some((path, f.base_rev.clone()))
+                        });
+                        if let Some((path, base_rev)) = found {
+                            fanout = None;
+                            show_worktree_changes(
+                                &runtime_dir,
+                                &mut state,
+                                &mut changes_loader,
+                                Path::new(&path),
+                                Some(base_rev),
+                            );
+                        }
+                    }
+                    E::PreviewPick(n) => spawn(
+                        socket,
+                        tx,
+                        move |r| U::PickPreview(ask, r),
+                        move |c, until| {
+                            call::pick_preview(c, id, n, call::Wanted::default(), until)
+                        },
+                    ),
+                    E::ConfirmPick(token) => {
+                        if let Some(&[n]) = studio.asked() {
+                            crate::fanout::publish(socket, tx, id, n, (ask, token));
+                        }
+                    }
+                    E::PreviewDiscard(attempts) => spawn(
+                        socket,
+                        tx,
+                        move |r| U::DiscardPreview(ask, r),
+                        move |c, until| call::discard_preview(c, id, &attempts, until),
+                    ),
+                    E::ConfirmDiscard(token) => {
+                        let attempts = studio.asked().unwrap_or_default().to_vec();
+                        spawn(
+                            socket,
+                            tx,
+                            move |r| U::Discarded(ask, r),
+                            move |c, until| call::discard(c, id, &attempts, &token, until),
+                        )
+                    }
+                    E::Cancel => spawn(socket, tx, U::Done, move |c, until| {
+                        call::cancel(c, id, until)
+                    }),
+                    E::Refresh if shown.is_some() => {
+                        spawn(socket, tx, U::Info, move |c, until| call::get(c, id, until))
+                    }
+                    E::Refresh => {
+                        let workspace = state.active_workspace.map(|w| w.to_string());
+                        spawn(socket, tx, U::Listed, move |c, until| {
+                            call::list(c, workspace.as_deref(), until)
+                        })
+                    }
+                    E::Start(form) => {
+                        let workspace = state
+                            .active_workspace
+                            .or_else(|| state.active_session().and_then(|s| s.workspace));
+                        // Where new threads of the focused pane work; never a guess.
+                        let cwd = active_workspace_cwd(&state).and_then(|p| p.canonicalize().ok());
+                        match (workspace, cwd) {
+                            (None, _) => studio.apply(U::Started(Err(
+                                "no_workspace: open or focus a workspace first".into(),
+                            ))),
+                            (_, None) => studio.apply(U::Started(Err(
+                                "no_directory: focus a terminal pane inside the repository; \
+                                 the fan-out starts from its directory"
+                                    .into(),
+                            ))),
+                            (Some(workspace), Some(cwd)) => {
+                                let checks = form
+                                    .checks
+                                    .map(|c| vec!["sh".into(), "-c".into(), c])
+                                    .unwrap_or_default();
+                                let cwd = poimen_sdk::git::GitPath::new(cwd.as_os_str().as_bytes());
+                                spawn(socket, tx, U::Started, move |c, until| {
+                                    call::start(
+                                        c,
+                                        &workspace.to_string(),
+                                        Uuid::now_v7(),
+                                        cwd,
+                                        &form.task,
+                                        form.attempts,
+                                        checks,
+                                        until,
+                                    )
+                                })
+                            }
+                        }
+                    }
+                }
+                continue;
+            }
+            if let Some(studio) = accounts_studio.as_mut()
+                && !matches!(event, Event::Resize(..))
+            {
+                needs_draw = true;
+                match studio.handle_event(&event, state.tui.mouse) {
+                    crate::accounts_studio::AccountsEffect::Stay => {}
+                    crate::accounts_studio::AccountsEffect::Close => {
+                        accounts_studio = None;
+                        state.overlay = OverlayMode::None;
+                        router.focus = FocusMode::Pty;
+                    }
+                    crate::accounts_studio::AccountsEffect::OpenThreads { account, transfer } => {
+                        if transfer {
+                            let result = chat_docks
+                                .get_mut(&state.active_workspace)
+                                .ok_or("Focus a source conversation first.")
+                                .and_then(|dock| dock.transfer(account));
+                            if let Err(message) = result {
+                                studio.notice = message.to_owned();
+                                continue;
+                            }
+                        } else {
+                            want_chat = Some((None, Some(account), None));
+                        }
+                        accounts_studio = None;
+                        state.overlay = OverlayMode::None;
+                        router.focus = FocusMode::Pty;
+                    }
+                    crate::accounts_studio::AccountsEffect::RefreshQuota { account, refresh } => {
+                        spawn_accounts_quota_fetch(
+                            poimen_daemon::socket_path(&runtime_dir),
+                            account,
+                            refresh,
+                            accounts_tx.clone(),
+                        );
+                    }
+                    crate::accounts_studio::AccountsEffect::LoadHistory {
+                        account,
+                        range,
+                        granularity,
+                    } => {
+                        spawn_accounts_history_fetch(
+                            poimen_daemon::socket_path(&runtime_dir),
+                            account,
+                            studio.period,
+                            range,
+                            granularity,
+                            accounts_tx.clone(),
+                        );
+                    }
+                    crate::accounts_studio::AccountsEffect::AccountsChanged { message } => {
+                        state.status_message = Some(message);
+                        spawn_accounts_quota_fetch(
+                            poimen_daemon::socket_path(&runtime_dir),
+                            None,
+                            false,
+                            accounts_tx.clone(),
+                        );
+                    }
+                }
+                continue;
+            }
+            let mut dock_accounts = false;
+            let is_prefix_key = matches!(
+                &event,
+                Event::Key(k) if k.kind != KeyEventKind::Release && router.matches_prefix(*k)
+            );
+            if !matches!(event, Event::Resize(..))
+                && !is_prefix_key
+                && actions.is_none()
+                && !router.editing_label()
+                && patterns_studio.is_none()
+                && roles_skills_studio.is_none()
+                && ops_studio.is_none()
+                && state.overlay == OverlayMode::None
+                && !matches!(router.focus, FocusMode::Command | FocusMode::Filter)
+                && !router.prefix_armed
+                && router.leader_seq.is_empty()
+                && let Some(dock) = chat_docks.get_mut(&state.active_workspace)
+            {
+                if state.tui.mouse
+                    && let Event::Mouse(m) = event
+                {
+                    match m.kind {
+                        MouseEventKind::Down(MouseButton::Left) => {
+                            dock_drag = dock.border_at(m.column, m.row);
+                        }
+                        MouseEventKind::Drag(MouseButton::Left) if dock_drag.is_some() => {
+                            if let Some(path) = dock_drag.as_deref() {
+                                dock.drag_border(path, m.column, m.row);
+                                needs_draw = true;
+                                continue;
+                            }
+                        }
+                        MouseEventKind::Up(MouseButton::Left) if dock_drag.is_some() => {
+                            dock_drag = None;
+                            continue;
+                        }
+                        _ => {}
+                    }
+                }
+                use crate::chat::DockEvent;
+                let was_chat = dock.focused();
+                let outcome = dock.event(&event, state.tui.mouse);
+                if was_chat != dock.focused() && router.focus == FocusMode::Nav {
+                    router.focus = FocusMode::Pty;
+                }
+                match outcome {
+                    DockEvent::Shell => {}
+                    DockEvent::Consumed => {
+                        needs_draw = true;
+                        continue;
+                    }
+                    DockEvent::Navigation => {
+                        router.focus = FocusMode::Nav;
+                        needs_draw = true;
+                        continue;
+                    }
+                    DockEvent::Accounts => dock_accounts = true,
+                    DockEvent::Copy(text) => {
+                        dock.clipboard_note(copy_to_terminal(guard.terminal.backend_mut(), text));
+                        needs_draw = true;
+                        continue;
+                    }
                 }
             }
             if state.overlay == OverlayMode::Machines {
@@ -2154,16 +3129,8 @@ pub fn run_tui(runtime_dir: &Path, poimen_exe: &Path, ascii_only: bool) -> Resul
                             remote_poller.last = None;
                         }
                         Effect::Copy(text) => {
-                            use crossterm::clipboard::CopyToClipboard;
-                            state.network.note = match execute!(
-                                guard.terminal.backend_mut(),
-                                CopyToClipboard::to_clipboard_from(text)
-                            ) {
-                                Ok(()) => {
-                                    "Copy requested (requires terminal OSC 52 support).".into()
-                                }
-                                Err(e) => e.to_string(),
-                            };
+                            state.network.note =
+                                copy_to_terminal(guard.terminal.backend_mut(), text);
                         }
                         Effect::Save(edit) => {
                             let saved = cfg_root
@@ -2215,6 +3182,7 @@ pub fn run_tui(runtime_dir: &Path, poimen_exe: &Path, ascii_only: bool) -> Resul
             }
 
             let pending_action: Option<Action> = match event {
+                _ if dock_accounts => Some(Action::OpenAccountsOverlay),
                 ref input if actions.is_some() && !matches!(input, Event::Resize(..)) => {
                     let result = actions
                         .as_mut()
@@ -2238,7 +3206,25 @@ pub fn run_tui(runtime_dir: &Path, poimen_exe: &Path, ascii_only: bool) -> Resul
                         None
                     } else if let Some(rs_studio) = roles_skills_studio.as_mut() {
                         needs_draw = true;
-                        match rs_studio.handle_key(key) {
+                        let jump = if rs_studio.accepts_nav_switch() {
+                            match key.code {
+                                KeyCode::Char('M') => Some(Action::OpenMachinesOverlay),
+                                KeyCode::Char('N') => Some(Action::OpenNetwork),
+                                KeyCode::Char('P') => Some(Action::OpenPatternsOverlay),
+                                KeyCode::Char('T') => Some(Action::OpenTasksOverlay),
+                                KeyCode::Char('G') => Some(Action::OpenChangesOverlay),
+                                KeyCode::Char('?') => Some(Action::OpenHelpOverlay),
+                                _ => None,
+                            }
+                        } else {
+                            None
+                        };
+                        if let Some(next_action) = jump {
+                            roles_skills_studio = None;
+                            state.overlay = OverlayMode::None;
+                            Some(next_action)
+                        } else {
+                            match rs_studio.handle_key(key) {
                             crate::roles_skills_studio::RolesSkillsEffect::Stay => {}
                             crate::roles_skills_studio::RolesSkillsEffect::Close => {
                                 roles_skills_studio = None;
@@ -2342,7 +3328,8 @@ pub fn run_tui(runtime_dir: &Path, poimen_exe: &Path, ascii_only: bool) -> Resul
                                 );
                             }
                         }
-                        None
+                            None
+                        }
                     } else if let Some(ops) = ops_studio.as_mut() {
                         needs_draw = true;
                         match ops.handle_key(key) {
@@ -2464,47 +3451,66 @@ pub fn run_tui(runtime_dir: &Path, poimen_exe: &Path, ascii_only: bool) -> Resul
                         None
                     } else if let Some(studio) = patterns_studio.as_mut() {
                         needs_draw = true;
-                        match studio.handle_key(key) {
-                            crate::patterns_studio::StudioEffect::Stay => {}
-                            crate::patterns_studio::StudioEffect::Close => {
-                                patterns_studio = None;
-                                state.overlay = OverlayMode::None;
-                                router.focus = FocusMode::Pty;
+                        let jump = if studio.accepts_nav_switch() {
+                            match key.code {
+                                KeyCode::Char('R') => Some(Action::OpenRolesOverlay),
+                                KeyCode::Char('S') => Some(Action::OpenSkillsOverlay),
+                                KeyCode::Char('M') => Some(Action::OpenMachinesOverlay),
+                                KeyCode::Char('N') => Some(Action::OpenNetwork),
+                                KeyCode::Char('T') => Some(Action::OpenTasksOverlay),
+                                KeyCode::Char('G') => Some(Action::OpenChangesOverlay),
+                                KeyCode::Char('?') => Some(Action::OpenHelpOverlay),
+                                _ => None,
                             }
-                            crate::patterns_studio::StudioEffect::OpenEditor {
-                                initial,
-                                suffix,
-                            } => match guard.edit_in_external_editor(&initial, suffix) {
-                                Ok(edited) => studio.apply_editor_result(edited),
-                                Err(e) => studio.notice = e,
-                            },
-                            crate::patterns_studio::StudioEffect::PatternsChanged => {
-                                if let Some(root) = cfg_root.as_deref() {
-                                    project_cfg = detect_project_config();
-                                    reload_config_quiet(
-                                        &mut state,
-                                        &mut current_cfg,
-                                        &mut router,
-                                        &mut guard,
-                                        root,
-                                        project_cfg.as_deref(),
-                                        euid,
-                                    );
+                        } else {
+                            None
+                        };
+                        if let Some(next_action) = jump {
+                            patterns_studio = None;
+                            state.overlay = OverlayMode::None;
+                            Some(next_action)
+                        } else {
+                            match studio.handle_key(key) {
+                                crate::patterns_studio::StudioEffect::Stay => {}
+                                crate::patterns_studio::StudioEffect::Close => {
+                                    patterns_studio = None;
+                                    state.overlay = OverlayMode::None;
+                                    router.focus = FocusMode::Pty;
                                 }
-                            }
-                            crate::patterns_studio::StudioEffect::RunEventPattern {
-                                pattern_name,
-                                flow,
-                                goal,
-                                task_uid,
-                            } => {
-                                if let Some(ws) = state.active_workspace {
-                                    let cwd = std::env::current_dir()
-                                        .map(|p| p.display().to_string())
-                                        .unwrap_or_else(|_| ".".into());
-                                    match serde_json::to_string(&flow) {
-                                        Ok(flow_json) => {
-                                            let req = RequestBody::EventRun {
+                                crate::patterns_studio::StudioEffect::OpenEditor {
+                                    initial,
+                                    suffix,
+                                } => match guard.edit_in_external_editor(&initial, suffix) {
+                                    Ok(edited) => studio.apply_editor_result(edited),
+                                    Err(e) => studio.notice = e,
+                                },
+                                crate::patterns_studio::StudioEffect::PatternsChanged => {
+                                    if let Some(root) = cfg_root.as_deref() {
+                                        project_cfg = detect_project_config();
+                                        reload_config_quiet(
+                                            &mut state,
+                                            &mut current_cfg,
+                                            &mut router,
+                                            &mut guard,
+                                            root,
+                                            project_cfg.as_deref(),
+                                            euid,
+                                        );
+                                    }
+                                }
+                                crate::patterns_studio::StudioEffect::RunEventPattern {
+                                    pattern_name,
+                                    flow,
+                                    goal,
+                                    task_uid,
+                                } => {
+                                    if let Some(ws) = state.active_workspace {
+                                        let cwd = std::env::current_dir()
+                                            .map(|p| p.display().to_string())
+                                            .unwrap_or_else(|_| ".".into());
+                                        match serde_json::to_string(&flow) {
+                                            Ok(flow_json) => {
+                                                let req = RequestBody::EventRun {
                                                 action: poimen_protocol::coordination::EventRunAction::Start {
                                                     workspace: ws,
                                                     pattern_name: pattern_name.clone(),
@@ -2517,77 +3523,78 @@ pub fn run_tui(runtime_dir: &Path, poimen_exe: &Path, ascii_only: bool) -> Resul
                                                     task_uid,
                                                 },
                                             };
-                                            match daemon.call(req) {
-                                                Ok(ResponseBody::EventRun { data }) => {
-                                                    let uid =
-                                                        data["run_uid"].as_str().unwrap_or("?");
-                                                    state.status_message = Some(format!(
-                                                        "Started pattern '{pattern_name}' (run {uid})"
-                                                    ));
-                                                    patterns_studio = None;
-                                                    state.overlay = OverlayMode::None;
-                                                    router.focus = FocusMode::Pty;
+                                                match daemon.call(req) {
+                                                    Ok(ResponseBody::EventRun { data }) => {
+                                                        let uid =
+                                                            data["run_uid"].as_str().unwrap_or("?");
+                                                        state.status_message = Some(format!(
+                                                            "Started pattern '{pattern_name}' (run {uid})"
+                                                        ));
+                                                        patterns_studio = None;
+                                                        state.overlay = OverlayMode::None;
+                                                        router.focus = FocusMode::Pty;
+                                                    }
+                                                    Ok(ResponseBody::Error { message, .. }) => {
+                                                        studio.notice = message;
+                                                    }
+                                                    Ok(_) => {
+                                                        studio.notice =
+                                                            "Unexpected daemon response".into();
+                                                    }
+                                                    Err(e) => studio.notice = e,
                                                 }
-                                                Ok(ResponseBody::Error { message, .. }) => {
-                                                    studio.notice = message;
-                                                }
-                                                Ok(_) => {
-                                                    studio.notice =
-                                                        "Unexpected daemon response".into();
-                                                }
-                                                Err(e) => studio.notice = e,
                                             }
+                                            Err(e) => studio.notice = e.to_string(),
                                         }
-                                        Err(e) => studio.notice = e.to_string(),
+                                    } else {
+                                        studio.notice = "Select a workspace first".into();
                                     }
-                                } else {
-                                    studio.notice = "Select a workspace first".into();
                                 }
-                            }
-                            crate::patterns_studio::StudioEffect::RunClassicPattern {
-                                name,
-                                goal,
-                            } => {
-                                let active_cfg = current_cfg
-                                    .as_ref()
-                                    .map(|c| c.get().config.clone())
-                                    .unwrap_or_default();
-                                patterns_studio = None;
-                                state.overlay = OverlayMode::None;
-                                run_pattern_in_tui(
-                                    &mut daemon,
-                                    &runtime_dir,
-                                    &mut state,
-                                    &mut tab_layouts,
-                                    &mut router,
-                                    &active_cfg,
-                                    cfg_root.as_deref(),
-                                    &name,
-                                    (!goal.is_empty()).then_some(goal.as_str()),
-                                );
-                            }
-                            crate::patterns_studio::StudioEffect::RequestNewRole => {
-                                let root = cfg_root.clone().unwrap_or_else(|| PathBuf::from("."));
-                                let cwd =
-                                    std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
-                                let active_cfg = current_cfg
-                                    .as_ref()
-                                    .map(|c| c.get().config.clone())
-                                    .unwrap_or_default();
-                                let live: Vec<_> = state
-                                    .sessions
-                                    .iter()
-                                    .filter_map(|s| {
-                                        Some(crate::roles_skills_studio::LiveAgentRef {
-                                            name: s
-                                                .agent_name
-                                                .clone()
-                                                .unwrap_or_else(|| s.id.to_string()),
-                                            role: s.agent_role.clone()?,
+                                crate::patterns_studio::StudioEffect::RunClassicPattern {
+                                    name,
+                                    goal,
+                                } => {
+                                    let active_cfg = current_cfg
+                                        .as_ref()
+                                        .map(|c| c.get().config.clone())
+                                        .unwrap_or_default();
+                                    patterns_studio = None;
+                                    state.overlay = OverlayMode::None;
+                                    run_pattern_in_tui(
+                                        &mut daemon,
+                                        &runtime_dir,
+                                        &mut state,
+                                        &mut tab_layouts,
+                                        &mut router,
+                                        &active_cfg,
+                                        cfg_root.as_deref(),
+                                        &name,
+                                        (!goal.is_empty()).then_some(goal.as_str()),
+                                    );
+                                }
+                                crate::patterns_studio::StudioEffect::RequestNewRole => {
+                                    let root =
+                                        cfg_root.clone().unwrap_or_else(|| PathBuf::from("."));
+                                    let cwd = std::env::current_dir()
+                                        .unwrap_or_else(|_| PathBuf::from("."));
+                                    let active_cfg = current_cfg
+                                        .as_ref()
+                                        .map(|c| c.get().config.clone())
+                                        .unwrap_or_default();
+                                    let live: Vec<_> = state
+                                        .sessions
+                                        .iter()
+                                        .filter_map(|s| {
+                                            Some(crate::roles_skills_studio::LiveAgentRef {
+                                                name: s
+                                                    .agent_name
+                                                    .clone()
+                                                    .unwrap_or_else(|| s.id.to_string()),
+                                                role: s.agent_role.clone()?,
+                                            })
                                         })
-                                    })
-                                    .collect();
-                                match crate::roles_skills_studio::RolesSkillsStudio::open_new_role_modal(
+                                        .collect();
+                                    match crate::roles_skills_studio::RolesSkillsStudio::open_new_role_modal(
                                     &root,
                                     &cwd,
                                     &active_cfg,
@@ -2596,9 +3603,10 @@ pub fn run_tui(runtime_dir: &Path, poimen_exe: &Path, ascii_only: bool) -> Resul
                                     Ok(modal) => roles_skills_studio = Some(modal),
                                     Err(e) => studio.notice = e,
                                 }
+                                }
                             }
+                            None
                         }
-                        None
                     } else if state.overlay == OverlayMode::Work {
                         needs_draw = true;
                         if work.as_mut().is_none_or(|console| {
@@ -2672,28 +3680,28 @@ pub fn run_tui(runtime_dir: &Path, poimen_exe: &Path, ascii_only: bool) -> Resul
                                 router.focus = FocusMode::Pty;
                                 None
                             }
-                            KeyCode::Char('R') => {
-                                state.overlay = OverlayMode::Roles;
+                            KeyCode::Char('R') => Some(Action::OpenRolesOverlay),
+                            KeyCode::Char('S') if state.overlay == OverlayMode::Attention => {
+                                state.attention.toggle_show_snoozed();
                                 state.overlay_selected = 0;
-                                refresh_roles_and_skills_rows(
-                                    &mut state,
-                                    &active_cfg,
-                                    cfg_root.as_deref(),
-                                );
                                 None
                             }
-                            KeyCode::Char('S') => {
-                                state.overlay = OverlayMode::Skills;
-                                state.overlay_selected = 0;
-                                refresh_roles_and_skills_rows(
-                                    &mut state,
-                                    &active_cfg,
-                                    cfg_root.as_deref(),
-                                );
+                            KeyCode::Char('S') => Some(Action::OpenSkillsOverlay),
+                            KeyCode::Char('G')
+                                if state.overlay == OverlayMode::Changes
+                                    && state.changes.diff_focused =>
+                            {
+                                state.changes.diff_scroll =
+                                    state.selected_diff_lines.len().saturating_sub(1);
                                 None
                             }
                             KeyCode::Char('G') => {
-                                refresh_changes_modal(&runtime_dir, &mut state, true);
+                                refresh_changes_modal(
+                                    &runtime_dir,
+                                    &mut state,
+                                    &mut changes_loader,
+                                    true,
+                                );
                                 state.overlay = OverlayMode::Changes;
                                 None
                             }
@@ -2705,13 +3713,7 @@ pub fn run_tui(runtime_dir: &Path, poimen_exe: &Path, ascii_only: bool) -> Resul
                             }
                             KeyCode::Char('M') => Some(Action::OpenMachinesOverlay),
                             KeyCode::Char('N') => Some(Action::OpenNetwork),
-                            KeyCode::Char('P') => {
-                                state.pattern_rows =
-                                    load_tui_pattern_rows(cfg_root.as_deref(), &active_cfg);
-                                state.overlay = OverlayMode::Patterns;
-                                state.overlay_selected = 0;
-                                None
-                            }
+                            KeyCode::Char('P') => Some(Action::OpenPatternsOverlay),
                             KeyCode::Char('?') => {
                                 state.overlay_selected = 0;
                                 state.overlay = if state.overlay == OverlayMode::Help {
@@ -2721,38 +3723,212 @@ pub fn run_tui(runtime_dir: &Path, poimen_exe: &Path, ascii_only: bool) -> Resul
                                 };
                                 None
                             }
+                            KeyCode::Tab if state.overlay == OverlayMode::Changes => {
+                                state.changes.diff_focused = !state.changes.diff_focused;
+                                None
+                            }
+                            KeyCode::PageDown if state.overlay == OverlayMode::Changes => {
+                                scroll_changes_diff(&mut state, 10);
+                                None
+                            }
+                            KeyCode::PageUp if state.overlay == OverlayMode::Changes => {
+                                scroll_changes_diff(&mut state, -10);
+                                None
+                            }
+                            KeyCode::Char('d')
+                                if state.overlay == OverlayMode::Changes
+                                    && key
+                                        .modifiers
+                                        .contains(crossterm::event::KeyModifiers::CONTROL) =>
+                            {
+                                scroll_changes_diff(&mut state, 10);
+                                None
+                            }
+                            KeyCode::Char('u')
+                                if state.overlay == OverlayMode::Changes
+                                    && key
+                                        .modifiers
+                                        .contains(crossterm::event::KeyModifiers::CONTROL) =>
+                            {
+                                scroll_changes_diff(&mut state, -10);
+                                None
+                            }
+                            KeyCode::Home
+                                if state.overlay == OverlayMode::Changes
+                                    && state.changes.diff_focused =>
+                            {
+                                state.changes.diff_scroll = 0;
+                                None
+                            }
+                            KeyCode::Char('g')
+                                if state.overlay == OverlayMode::Changes
+                                    && state.changes.diff_focused =>
+                            {
+                                state.changes.diff_scroll = 0;
+                                None
+                            }
+                            KeyCode::End
+                                if state.overlay == OverlayMode::Changes
+                                    && state.changes.diff_focused =>
+                            {
+                                state.changes.diff_scroll =
+                                    state.selected_diff_lines.len().saturating_sub(1);
+                                None
+                            }
+                            KeyCode::Char(']') if state.overlay == OverlayMode::Changes => {
+                                if let Some(next) = next_hunk_line(
+                                    &state.selected_diff_lines,
+                                    state.changes.diff_scroll,
+                                ) {
+                                    state.changes.diff_scroll = next;
+                                }
+                                None
+                            }
+                            KeyCode::Char('[') if state.overlay == OverlayMode::Changes => {
+                                if let Some(prev) = prev_hunk_line(
+                                    &state.selected_diff_lines,
+                                    state.changes.diff_scroll,
+                                ) {
+                                    state.changes.diff_scroll = prev;
+                                }
+                                None
+                            }
                             KeyCode::Char('j')
                             | KeyCode::Down
                             | KeyCode::Char('k')
                             | KeyCode::Up => {
-                                move_overlay(
-                                    &runtime_dir,
-                                    &mut state,
-                                    matches!(key.code, KeyCode::Down | KeyCode::Char('j')),
-                                    true,
-                                );
+                                let down = matches!(key.code, KeyCode::Down | KeyCode::Char('j'));
+                                if state.overlay == OverlayMode::Changes
+                                    && state.changes.diff_focused
+                                {
+                                    scroll_changes_diff(&mut state, if down { 1 } else { -1 });
+                                } else {
+                                    move_overlay(
+                                        &runtime_dir,
+                                        &mut state,
+                                        &mut changes_loader,
+                                        down,
+                                        true,
+                                    );
+                                }
                                 None
                             }
                             KeyCode::Char(key @ ('s' | 'u'))
                                 if state.overlay == OverlayMode::Changes =>
                             {
-                                change_selected_file(&runtime_dir, &mut state, key == 's');
+                                if state.changes.base_rev.is_some() {
+                                    state.status_message = Some(
+                                        "comparing against base revision; press G for working-tree changes to stage or commit".into(),
+                                    );
+                                } else {
+                                    change_selected_file(
+                                        &runtime_dir,
+                                        &mut state,
+                                        &mut changes_loader,
+                                        key == 's',
+                                    );
+                                }
                                 None
                             }
                             KeyCode::Char('r') if state.overlay == OverlayMode::Changes => {
-                                refresh_changes_modal(&runtime_dir, &mut state, false);
-                                state.status_message = Some("refreshed git changes".into());
+                                let cwd = changes_loader.last_cwd().to_path_buf();
+                                let base = changes_loader.last_base_rev().map(str::to_owned);
+                                refresh_changes_in(
+                                    &runtime_dir,
+                                    &mut state,
+                                    &mut changes_loader,
+                                    false,
+                                    &cwd,
+                                    base,
+                                    None,
+                                );
+                                state.status_message = Some("refreshing git changes...".into());
                                 None
                             }
                             KeyCode::Char('c') if state.overlay == OverlayMode::Changes => {
-                                state.overlay = OverlayMode::None;
-                                router.command_input = "commit ".to_string();
-                                router.focus = FocusMode::Command;
-                                Some(Action::OpenCommandPalette)
+                                if state.changes.base_rev.is_some() {
+                                    state.status_message = Some(
+                                        "comparing against base revision; press G for working-tree changes to commit".into(),
+                                    );
+                                    None
+                                } else {
+                                    state.overlay = OverlayMode::None;
+                                    router.command_input = "commit ".to_string();
+                                    router.focus = FocusMode::Command;
+                                    Some(Action::OpenCommandPalette)
+                                }
                             }
                             KeyCode::Char('r') if state.overlay == OverlayMode::Tasks => {
                                 refresh_all_sessions_memory(&runtime_dir, &mut state, &mut holders);
                                 state.status_message = Some("refreshed tasks telemetry".into());
+                                None
+                            }
+                            KeyCode::Enter if state.overlay == OverlayMode::Attention => {
+                                let idx = state.overlay_selected;
+                                activate_attention_item(
+                                    &mut daemon,
+                                    &mut state,
+                                    &mut tab_layouts,
+                                    &mut tracker,
+                                    &mut router,
+                                    &mut want_chat,
+                                    &mut work,
+                                    &runtime_dir,
+                                    &active_cfg,
+                                    idx,
+                                    AttentionActionKind::Open,
+                                );
+                                None
+                            }
+                            KeyCode::Char('a') if state.overlay == OverlayMode::Attention => {
+                                let idx = state.overlay_selected;
+                                activate_attention_item(
+                                    &mut daemon,
+                                    &mut state,
+                                    &mut tab_layouts,
+                                    &mut tracker,
+                                    &mut router,
+                                    &mut want_chat,
+                                    &mut work,
+                                    &runtime_dir,
+                                    &active_cfg,
+                                    idx,
+                                    AttentionActionKind::Approve,
+                                );
+                                None
+                            }
+                            KeyCode::Char('r') if state.overlay == OverlayMode::Attention => {
+                                let idx = state.overlay_selected;
+                                activate_attention_item(
+                                    &mut daemon,
+                                    &mut state,
+                                    &mut tab_layouts,
+                                    &mut tracker,
+                                    &mut router,
+                                    &mut want_chat,
+                                    &mut work,
+                                    &runtime_dir,
+                                    &active_cfg,
+                                    idx,
+                                    AttentionActionKind::Reply,
+                                );
+                                None
+                            }
+                            KeyCode::Char('s') if state.overlay == OverlayMode::Attention => {
+                                if let Some((verb, who)) =
+                                    state.attention.toggle_snooze(state.overlay_selected)
+                                {
+                                    state.status_message = Some(format!("{verb}: {who}"));
+                                    let len = state.attention.visible_items().len();
+                                    if state.overlay_selected >= len && len > 0 {
+                                        state.overlay_selected = len - 1;
+                                    }
+                                }
+                                None
+                            }
+                            KeyCode::Char('!') if state.overlay == OverlayMode::Attention => {
+                                state.overlay = OverlayMode::None;
+                                router.focus = FocusMode::Pty;
                                 None
                             }
                             KeyCode::Enter if state.overlay == OverlayMode::Tasks => {
@@ -2932,6 +4108,33 @@ pub fn run_tui(runtime_dir: &Path, poimen_exe: &Path, ascii_only: bool) -> Resul
                         needs_draw = true;
                         continue;
                     }
+                    if let Some(ops) = ops_studio.as_mut() {
+                        match ops.handle_mouse(mouse) {
+                            crate::ops_studio::OpsEffect::Stay => {}
+                            crate::ops_studio::OpsEffect::Close => {
+                                ops_studio = None;
+                                state.overlay = OverlayMode::None;
+                                router.focus = FocusMode::Pty;
+                            }
+                            crate::ops_studio::OpsEffect::Refresh => {
+                                refresh_ops_studio(ops, &mut daemon);
+                            }
+                            _ => {}
+                        }
+                        needs_draw = true;
+                        continue;
+                    }
+                    if let Some(studio) = patterns_studio.as_mut() {
+                        if let crate::patterns_studio::StudioEffect::Close =
+                            studio.handle_mouse(mouse)
+                        {
+                            patterns_studio = None;
+                            state.overlay = OverlayMode::None;
+                            router.focus = FocusMode::Pty;
+                        }
+                        needs_draw = true;
+                        continue;
+                    }
                     let col = mouse.column;
                     let row = mouse.row;
                     if state.overlay == OverlayMode::None
@@ -2964,6 +4167,53 @@ pub fn run_tui(runtime_dir: &Path, poimen_exe: &Path, ascii_only: bool) -> Resul
                                 continue;
                             }
                             MouseEventKind::Up(MouseButton::Left) => pane_drag = None,
+                            _ => {}
+                        }
+                        // PTY mouse-drag text selection (#640). Active whenever a left drag
+                        // started inside a pane without app mouse-reporting (or with Shift held).
+                        match mouse.kind {
+                            MouseEventKind::Drag(MouseButton::Left)
+                                if state.selection.as_ref().is_some_and(|s| s.active_drag) =>
+                            {
+                                if let Some(sel) = state.selection.as_mut()
+                                    && let Some(inner) = last_layout.pane_inner_rect(sel.session)
+                                    && inner.width > 0
+                                    && inner.height > 0
+                                {
+                                    let clamped_col =
+                                        col.clamp(inner.x, inner.x.saturating_add(inner.width - 1));
+                                    let clamped_row = row
+                                        .clamp(inner.y, inner.y.saturating_add(inner.height - 1));
+                                    sel.cursor = CellPos {
+                                        row: usize::from(clamped_row - inner.y),
+                                        col: usize::from(clamped_col - inner.x),
+                                    };
+                                    needs_draw = true;
+                                }
+                                continue;
+                            }
+                            MouseEventKind::Up(MouseButton::Left)
+                                if state.selection.as_ref().is_some_and(|s| s.active_drag) =>
+                            {
+                                if let Some(mut sel) = state.selection.take() {
+                                    sel.active_drag = false;
+                                    if sel.is_non_empty_drag() {
+                                        if let Some(snap) = state.screens.get(&sel.session) {
+                                            let text = crate::selection::extract_text(snap, &sel);
+                                            if !text.is_empty() {
+                                                let msg = copy_to_terminal(
+                                                    guard.terminal.backend_mut(),
+                                                    text,
+                                                );
+                                                state.status_message = Some(msg);
+                                            }
+                                        }
+                                        state.selection = Some(sel);
+                                    }
+                                    needs_draw = true;
+                                }
+                                continue;
+                            }
                             _ => {}
                         }
                     }
@@ -3010,6 +4260,51 @@ pub fn run_tui(runtime_dir: &Path, poimen_exe: &Path, ascii_only: bool) -> Resul
                                     ) {
                                         state.tree_selected = index;
                                     }
+                                    needs_draw = true;
+                                    None
+                                }
+                                Some(HitAction::ToggleGroupHeader(idx)) => {
+                                    if let Some(TreeRow::GroupHeader { key, .. }) =
+                                        state.tree_rows().get(idx).cloned()
+                                    {
+                                        if !state.sidebar.collapsed_groups.remove(&key) {
+                                            state.sidebar.collapsed_groups.insert(key);
+                                        }
+                                        state.tree_selected = idx;
+                                        router.focus = FocusMode::Nav;
+                                    }
+                                    needs_draw = true;
+                                    None
+                                }
+                                Some(HitAction::CycleSidebarPresentation) => {
+                                    Some(Action::SidebarCyclePresentation)
+                                }
+                                Some(HitAction::CycleSidebarGrouping) => {
+                                    Some(Action::SidebarCycleGrouping)
+                                }
+                                Some(HitAction::CycleSidebarHostFilter) => {
+                                    Some(Action::SidebarCycleHostFilter)
+                                }
+                                Some(HitAction::ToggleHideSettled) => {
+                                    Some(Action::SidebarToggleHideSettled)
+                                }
+                                Some(HitAction::ToggleHideSnoozed) => {
+                                    Some(Action::SidebarToggleHideSnoozed)
+                                }
+                                Some(HitAction::SelectRailWorkspace(ws)) => {
+                                    state.active_workspace = Some(ws);
+                                    if let Some(s) =
+                                        state.sessions.iter().find(|s| s.workspace == Some(ws))
+                                    {
+                                        let sid = s.id;
+                                        focus_session_anywhere(
+                                            &mut state,
+                                            &mut tab_layouts,
+                                            sid,
+                                            &mut tracker,
+                                        );
+                                    }
+                                    state.tree_selected = 0;
                                     needs_draw = true;
                                     None
                                 }
@@ -3082,12 +4377,37 @@ pub fn run_tui(runtime_dir: &Path, poimen_exe: &Path, ascii_only: bool) -> Resul
                                     None
                                 }
                                 Some(HitAction::FocusAgent(sid)) => {
+                                    if let Some(dock) = chat_docks.get_mut(&state.active_workspace)
+                                    {
+                                        dock.focus_shell();
+                                    }
                                     focus_session_anywhere(
                                         &mut state,
                                         &mut tab_layouts,
                                         sid,
                                         &mut tracker,
                                     );
+                                    router.focus = FocusMode::Pty;
+                                    state.status_message = None;
+                                    needs_draw = true;
+                                    None
+                                }
+                                Some(HitAction::FocusThread(thread)) => {
+                                    let focused_existing = chat_docks
+                                        .get_mut(&state.active_workspace)
+                                        .is_some_and(|d| d.focus_thread(thread))
+                                        || chat_docks.values_mut().any(|d| d.focus_thread(thread));
+                                    if !focused_existing {
+                                        let ws = state
+                                            .sidebar
+                                            .chat_threads
+                                            .iter()
+                                            .find(|t| t.thread == thread)
+                                            .and_then(|t| t.workspace)
+                                            .or(state.active_workspace)
+                                            .map(|w| w.to_string());
+                                        want_chat = Some((ws, None, Some(thread)));
+                                    }
                                     router.focus = FocusMode::Pty;
                                     state.status_message = None;
                                     needs_draw = true;
@@ -3109,8 +4429,46 @@ pub fn run_tui(runtime_dir: &Path, poimen_exe: &Path, ascii_only: bool) -> Resul
                                 }
                                 Some(HitAction::FocusPane(sid)) => {
                                     let already_focused = state.panes.focused() == Some(sid)
-                                        && router.focus == FocusMode::Pty;
-                                    if !already_focused {
+                                        && matches!(
+                                            router.focus,
+                                            FocusMode::Pty | FocusMode::History
+                                        );
+                                    let forward_mouse =
+                                        !mouse.modifiers.contains(KeyModifiers::SHIFT)
+                                            && router.focus != FocusMode::History
+                                            && state
+                                                .screens
+                                                .get(&sid)
+                                                .is_some_and(|s| s.mouse_reporting);
+                                    if !forward_mouse
+                                        && pane_drag.is_none()
+                                        && let Some(inner) = last_layout.pane_inner_rect(sid)
+                                        && col >= inner.x
+                                        && col < inner.x.saturating_add(inner.width)
+                                        && row >= inner.y
+                                        && row < inner.y.saturating_add(inner.height)
+                                    {
+                                        if !already_focused {
+                                            focus_session_anywhere(
+                                                &mut state,
+                                                &mut tab_layouts,
+                                                sid,
+                                                &mut tracker,
+                                            );
+                                            router.focus = FocusMode::Pty;
+                                            state.status_message = None;
+                                        }
+                                        state.selection = Some(PaneSelection::start_drag(
+                                            sid,
+                                            CellPos {
+                                                row: usize::from(row - inner.y),
+                                                col: usize::from(col - inner.x),
+                                            },
+                                        ));
+                                        needs_draw = true;
+                                        None
+                                    } else if !already_focused {
+                                        state.selection = None;
                                         focus_session_anywhere(
                                             &mut state,
                                             &mut tab_layouts,
@@ -3122,6 +4480,7 @@ pub fn run_tui(runtime_dir: &Path, poimen_exe: &Path, ascii_only: bool) -> Resul
                                         needs_draw = true;
                                         None
                                     } else {
+                                        state.selection = None;
                                         forward_mouse_to_pane(
                                             &state,
                                             &last_layout,
@@ -3165,6 +4524,91 @@ pub fn run_tui(runtime_dir: &Path, poimen_exe: &Path, ascii_only: bool) -> Resul
                                 Some(HitAction::ToggleSidebar) => {
                                     needs_draw = true;
                                     Some(Action::ToggleSidebar)
+                                }
+                                Some(HitAction::SelectAttentionRow(idx)) => {
+                                    let active_cfg = current_cfg
+                                        .as_ref()
+                                        .map(|c| c.get().config.clone())
+                                        .unwrap_or_default();
+                                    state.overlay_selected = idx;
+                                    activate_attention_item(
+                                        &mut daemon,
+                                        &mut state,
+                                        &mut tab_layouts,
+                                        &mut tracker,
+                                        &mut router,
+                                        &mut want_chat,
+                                        &mut work,
+                                        &runtime_dir,
+                                        &active_cfg,
+                                        idx,
+                                        AttentionActionKind::Open,
+                                    );
+                                    needs_draw = true;
+                                    None
+                                }
+                                Some(HitAction::AttentionApprove) => {
+                                    let active_cfg = current_cfg
+                                        .as_ref()
+                                        .map(|c| c.get().config.clone())
+                                        .unwrap_or_default();
+                                    let idx = state.overlay_selected;
+                                    activate_attention_item(
+                                        &mut daemon,
+                                        &mut state,
+                                        &mut tab_layouts,
+                                        &mut tracker,
+                                        &mut router,
+                                        &mut want_chat,
+                                        &mut work,
+                                        &runtime_dir,
+                                        &active_cfg,
+                                        idx,
+                                        AttentionActionKind::Approve,
+                                    );
+                                    needs_draw = true;
+                                    None
+                                }
+                                Some(HitAction::AttentionReply) => {
+                                    let active_cfg = current_cfg
+                                        .as_ref()
+                                        .map(|c| c.get().config.clone())
+                                        .unwrap_or_default();
+                                    let idx = state.overlay_selected;
+                                    activate_attention_item(
+                                        &mut daemon,
+                                        &mut state,
+                                        &mut tab_layouts,
+                                        &mut tracker,
+                                        &mut router,
+                                        &mut want_chat,
+                                        &mut work,
+                                        &runtime_dir,
+                                        &active_cfg,
+                                        idx,
+                                        AttentionActionKind::Reply,
+                                    );
+                                    needs_draw = true;
+                                    None
+                                }
+                                Some(HitAction::AttentionSnooze) => {
+                                    if let Some((verb, who)) =
+                                        state.attention.toggle_snooze(state.overlay_selected)
+                                    {
+                                        state.status_message = Some(format!("{verb}: {who}"));
+                                        let len = state.attention.visible_items().len();
+                                        if state.overlay_selected >= len && len > 0 {
+                                            state.overlay_selected = len - 1;
+                                        }
+                                    }
+                                    needs_draw = true;
+                                    None
+                                }
+                                Some(HitAction::AttentionToggleSnoozed) => {
+                                    state.attention.toggle_show_snoozed();
+                                    state.overlay_selected = 0;
+                                    needs_draw = true;
+                                    None
                                 }
                                 Some(HitAction::JumpNextAttention) => {
                                     needs_draw = true;
@@ -3248,8 +4692,18 @@ pub fn run_tui(runtime_dir: &Path, poimen_exe: &Path, ascii_only: bool) -> Resul
                                     None
                                 }
                                 Some(HitAction::SelectChangeIndex(idx)) => {
+                                    state.changes.diff_focused = false;
                                     state.overlay_selected = idx;
-                                    refresh_selected_diff(&runtime_dir, &mut state);
+                                    refresh_selected_diff(
+                                        &runtime_dir,
+                                        &mut state,
+                                        &mut changes_loader,
+                                    );
+                                    needs_draw = true;
+                                    None
+                                }
+                                Some(HitAction::FocusChangesDiff) => {
+                                    state.changes.diff_focused = true;
                                     needs_draw = true;
                                     None
                                 }
@@ -3355,12 +4809,22 @@ pub fn run_tui(runtime_dir: &Path, poimen_exe: &Path, ascii_only: bool) -> Resul
                         MouseEventKind::ScrollUp | MouseEventKind::ScrollDown
                             if state.overlay != OverlayMode::None =>
                         {
-                            move_overlay(
-                                &runtime_dir,
-                                &mut state,
-                                mouse.kind == MouseEventKind::ScrollDown,
-                                false,
-                            );
+                            let down = mouse.kind == MouseEventKind::ScrollDown;
+                            if state.overlay == OverlayMode::Changes
+                                && last_layout.diff_rect.is_some_and(|r| {
+                                    r.contains(ratatui::layout::Position::new(col, row))
+                                })
+                            {
+                                scroll_changes_diff(&mut state, if down { 3 } else { -3 });
+                            } else {
+                                move_overlay(
+                                    &runtime_dir,
+                                    &mut state,
+                                    &mut changes_loader,
+                                    down,
+                                    false,
+                                );
+                            }
                             needs_draw = true;
                             None
                         }
@@ -3525,7 +4989,7 @@ pub fn run_tui(runtime_dir: &Path, poimen_exe: &Path, ascii_only: bool) -> Resul
                             Action::None
                         }
                         Ok(PaletteCommand::Chat(workspace)) => {
-                            want_chat = Some(workspace);
+                            want_chat = Some((workspace, None, None));
                             Action::None
                         }
                         Ok(PaletteCommand::IssuePreview { issue_url, role }) => {
@@ -3593,6 +5057,8 @@ pub fn run_tui(runtime_dir: &Path, poimen_exe: &Path, ascii_only: bool) -> Resul
                         }
                         Ok(PaletteCommand::OpenPatternsOverlay) => Action::OpenPatternsOverlay,
                         Ok(PaletteCommand::OpenBacklogOverlay) => Action::OpenBacklogOverlay,
+                        Ok(PaletteCommand::OpenAccountsOverlay) => Action::OpenAccountsOverlay,
+                        Ok(PaletteCommand::OpenFanout) => Action::OpenFanout,
                         Ok(PaletteCommand::OpenRunsOverlay) => Action::OpenRunsOverlay,
                         Ok(PaletteCommand::OpenEventsOverlay) => Action::OpenEventsOverlay,
                         Ok(PaletteCommand::RunPattern { name, task }) => {
@@ -3890,6 +5356,11 @@ pub fn run_tui(runtime_dir: &Path, poimen_exe: &Path, ascii_only: bool) -> Resul
                             let rows = state.tree_rows();
                             if let Some(row) = rows.get(state.tree_selected).cloned() {
                                 match row {
+                                    TreeRow::GroupHeader { key, .. } => {
+                                        if !state.sidebar.collapsed_groups.remove(&key) {
+                                            state.sidebar.collapsed_groups.insert(key);
+                                        }
+                                    }
                                     TreeRow::Workspace { id, .. } => {
                                         state.collapsed_workspaces.remove(&id);
                                         if let Some(s) =
@@ -3911,12 +5382,34 @@ pub fn run_tui(runtime_dir: &Path, poimen_exe: &Path, ascii_only: bool) -> Resul
                                     }
                                     TreeRow::Tab { .. } => {}
                                     TreeRow::Pane { session, .. } => {
+                                        if let Some(dock) =
+                                            chat_docks.get_mut(&state.active_workspace)
+                                        {
+                                            dock.focus_shell();
+                                        }
                                         focus_session_anywhere(
                                             &mut state,
                                             &mut tab_layouts,
                                             session,
                                             &mut tracker,
                                         );
+                                    }
+                                    TreeRow::Thread {
+                                        thread, workspace, ..
+                                    } => {
+                                        let focused_existing = chat_docks
+                                            .get_mut(&state.active_workspace)
+                                            .is_some_and(|d| d.focus_thread(thread))
+                                            || chat_docks
+                                                .values_mut()
+                                                .any(|d| d.focus_thread(thread));
+                                        if !focused_existing {
+                                            want_chat = Some((
+                                                workspace.map(|w| w.to_string()),
+                                                None,
+                                                Some(thread),
+                                            ));
+                                        }
                                     }
                                     row
                                     @ (TreeRow::Machine { .. } | TreeRow::RemotePane { .. }) => {
@@ -3930,6 +5423,9 @@ pub fn run_tui(runtime_dir: &Path, poimen_exe: &Path, ascii_only: bool) -> Resul
                         let rows = state.tree_rows();
                         if let Some(row) = rows.get(state.tree_selected).cloned() {
                             match row {
+                                TreeRow::GroupHeader { key, .. } => {
+                                    state.sidebar.collapsed_groups.insert(key);
+                                }
                                 TreeRow::Workspace { id, .. } => {
                                     state.collapsed_workspaces.insert(id);
                                 }
@@ -3955,6 +5451,13 @@ pub fn run_tui(runtime_dir: &Path, poimen_exe: &Path, ascii_only: bool) -> Resul
                         let rows = state.tree_rows();
                         if let Some(row) = rows.get(state.tree_selected).cloned() {
                             match row {
+                                TreeRow::GroupHeader { key, collapsed, .. } => {
+                                    if collapsed {
+                                        state.sidebar.collapsed_groups.remove(&key);
+                                    } else {
+                                        state.sidebar.collapsed_groups.insert(key);
+                                    }
+                                }
                                 TreeRow::Workspace { id, collapsed, .. } => {
                                     if collapsed {
                                         state.collapsed_workspaces.remove(&id);
@@ -3980,12 +5483,32 @@ pub fn run_tui(runtime_dir: &Path, poimen_exe: &Path, ascii_only: bool) -> Resul
                                     }
                                 }
                                 TreeRow::Pane { session, .. } => {
+                                    if let Some(dock) = chat_docks.get_mut(&state.active_workspace)
+                                    {
+                                        dock.focus_shell();
+                                    }
                                     focus_session_anywhere(
                                         &mut state,
                                         &mut tab_layouts,
                                         session,
                                         &mut tracker,
                                     );
+                                    router.focus = FocusMode::Pty;
+                                }
+                                TreeRow::Thread {
+                                    thread, workspace, ..
+                                } => {
+                                    let focused_existing = chat_docks
+                                        .get_mut(&state.active_workspace)
+                                        .is_some_and(|d| d.focus_thread(thread))
+                                        || chat_docks.values_mut().any(|d| d.focus_thread(thread));
+                                    if !focused_existing {
+                                        want_chat = Some((
+                                            workspace.map(|w| w.to_string()),
+                                            None,
+                                            Some(thread),
+                                        ));
+                                    }
                                     router.focus = FocusMode::Pty;
                                 }
                                 row @ (TreeRow::Machine { .. } | TreeRow::RemotePane { .. }) => {
@@ -4125,6 +5648,7 @@ pub fn run_tui(runtime_dir: &Path, poimen_exe: &Path, ascii_only: bool) -> Resul
                         }
                     }
                     Action::SendPty(bytes) => {
+                        state.selection = None;
                         if let Some(fid) = state.panes.focused() {
                             if state.read_only_panes.contains(&fid) {
                                 state.status_message = Some(
@@ -4186,6 +5710,98 @@ pub fn run_tui(runtime_dir: &Path, poimen_exe: &Path, ascii_only: bool) -> Resul
                     }
                     Action::ToggleSidebar => {
                         state.sidebar_open = !state.sidebar_open;
+                    }
+                    Action::SidebarToggleSettle => {
+                        let target = state
+                            .tree_rows()
+                            .get(state.tree_selected)
+                            .and_then(|row| match row {
+                                TreeRow::Pane { session, .. } => Some(*session),
+                                _ => None,
+                            })
+                            .or_else(|| state.panes.focused());
+                        if let Some(sid) = target {
+                            let settled = state.sidebar.toggle_settle(sid);
+                            state.status_message = Some(if settled {
+                                format!("Settled {sid}")
+                            } else {
+                                format!("Unsettled {sid}")
+                            });
+                        }
+                    }
+                    Action::SidebarToggleSnooze => {
+                        let target = state
+                            .tree_rows()
+                            .get(state.tree_selected)
+                            .and_then(|row| match row {
+                                TreeRow::Pane { session, .. } => Some(*session),
+                                _ => None,
+                            })
+                            .or_else(|| state.panes.focused());
+                        if let Some(sid) = target {
+                            let snoozed = state.sidebar.toggle_snooze(
+                                sid,
+                                Instant::now(),
+                                crate::workspace_tree::DEFAULT_SIDEBAR_SNOOZE,
+                            );
+                            state.status_message = Some(if snoozed {
+                                format!("Snoozed {sid} (1h; auto-wakes on waiting)")
+                            } else {
+                                format!("Unsnoozed {sid}")
+                            });
+                        }
+                    }
+                    Action::SidebarCyclePresentation => {
+                        state.sidebar.cycle_presentation();
+                        state.tree_selected = 0;
+                        state.status_message = Some(format!(
+                            "Sidebar: {} · {}",
+                            state.sidebar.presentation.label(),
+                            state.sidebar.grouping.label()
+                        ));
+                    }
+                    Action::SidebarSetPresentation(p) => {
+                        state.sidebar.set_presentation(p);
+                        state.tree_selected = 0;
+                        state.status_message = Some(format!(
+                            "Sidebar: {} · {}",
+                            state.sidebar.presentation.label(),
+                            state.sidebar.grouping.label()
+                        ));
+                    }
+                    Action::SidebarCycleGrouping => {
+                        state.sidebar.cycle_grouping();
+                        state.tree_selected = 0;
+                        state.status_message = Some(format!(
+                            "Sidebar grouping: {}",
+                            state.sidebar.grouping.label()
+                        ));
+                    }
+                    Action::SidebarToggleHideSettled => {
+                        state.sidebar.hide_settled = !state.sidebar.hide_settled;
+                        state.tree_selected = 0;
+                        state.status_message = Some(if state.sidebar.hide_settled {
+                            "Sidebar: hiding settled".into()
+                        } else {
+                            "Sidebar: showing settled".into()
+                        });
+                    }
+                    Action::SidebarToggleHideSnoozed => {
+                        state.sidebar.hide_snoozed = !state.sidebar.hide_snoozed;
+                        state.tree_selected = 0;
+                        state.status_message = Some(if state.sidebar.hide_snoozed {
+                            "Sidebar: hiding snoozed (waiting still wakes)".into()
+                        } else {
+                            "Sidebar: showing snoozed".into()
+                        });
+                    }
+                    Action::SidebarCycleHostFilter => {
+                        state.sidebar.cycle_host_filter();
+                        state.tree_selected = 0;
+                        state.status_message = Some(format!(
+                            "Sidebar host filter: {}",
+                            state.sidebar.host_filter.label()
+                        ));
                     }
                     Action::NewSession | Action::NewTab => {
                         let ws = state
@@ -4276,12 +5892,14 @@ pub fn run_tui(runtime_dir: &Path, poimen_exe: &Path, ascii_only: bool) -> Resul
                         }
                     }
                     Action::JumpNextAttention => {
-                        if let Some(sid) = tracker.next_attention_session(state.panes.focused()) {
-                            focus_session_anywhere(&mut state, &mut tab_layouts, sid, &mut tracker);
+                        if state.overlay == OverlayMode::Attention {
+                            state.overlay = OverlayMode::None;
                             router.focus = FocusMode::Pty;
-                            state.status_message = Some(format!("jumped to attention {sid}"));
                         } else {
-                            state.status_message = Some("no blocked/attention agents".to_string());
+                            state.pending = load_pending(&mut daemon);
+                            refresh_attention_inbox(&mut state, &chat_docks);
+                            state.overlay_selected = 0;
+                            state.overlay = OverlayMode::Attention;
                         }
                     }
                     Action::OpenRolesOverlay => {
@@ -4382,9 +6000,15 @@ pub fn run_tui(runtime_dir: &Path, poimen_exe: &Path, ascii_only: bool) -> Resul
                     }
                     Action::OpenChangesOverlay => {
                         if state.overlay == OverlayMode::Changes {
+                            changes_loader.cancel_all();
                             state.overlay = OverlayMode::None;
                         } else {
-                            refresh_changes_modal(&runtime_dir, &mut state, true);
+                            refresh_changes_modal(
+                                &runtime_dir,
+                                &mut state,
+                                &mut changes_loader,
+                                true,
+                            );
                             state.overlay = OverlayMode::Changes;
                         }
                     }
@@ -4421,7 +6045,44 @@ pub fn run_tui(runtime_dir: &Path, poimen_exe: &Path, ascii_only: bool) -> Resul
                         state.overlay_selected = 0;
                         state.overlay = OverlayMode::Plugins;
                     }
-                    Action::OpenChat => want_chat = Some(None),
+                    Action::OpenChat => want_chat = Some((None, None, None)),
+                    Action::OpenFanout => {
+                        if fanout.take().is_none() {
+                            let root = cfg_root.clone().unwrap_or_else(|| PathBuf::from("."));
+                            fanout = Some(crate::fanout::FanoutStudio::open(&root, &active_cfg));
+                            let workspace = state.active_workspace.map(|w| w.to_string());
+                            crate::fanout::spawn(
+                                poimen_daemon::socket_path(&runtime_dir),
+                                fanout_tx.clone(),
+                                crate::fanout::FanoutUpdate::Listed,
+                                move |c, until| {
+                                    poimen_sdk::fanout::list(c, workspace.as_deref(), until)
+                                },
+                            );
+                        }
+                        needs_draw = true;
+                    }
+                    Action::OpenAccountsOverlay => {
+                        if accounts_studio.is_some() {
+                            accounts_studio = None;
+                        } else {
+                            let root = cfg_root.clone().unwrap_or_else(|| PathBuf::from("."));
+                            let ws = state.active_workspace.map(|w| w.to_string());
+                            let studio = crate::accounts_studio::AccountsStudio::open(
+                                &root,
+                                ws,
+                                std::collections::BTreeSet::new(),
+                            );
+                            accounts_studio = Some(studio);
+                            spawn_accounts_quota_fetch(
+                                poimen_daemon::socket_path(&runtime_dir),
+                                None,
+                                false,
+                                accounts_tx.clone(),
+                            );
+                        }
+                        needs_draw = true;
+                    }
                     ops_action @ (Action::OpenBacklogOverlay
                     | Action::OpenRunsOverlay
                     | Action::OpenEventsOverlay) => {
@@ -4576,20 +6237,114 @@ pub fn run_tui(runtime_dir: &Path, poimen_exe: &Path, ascii_only: bool) -> Resul
                             view.query = query;
                         }
                     }
+                    Action::HistoryVisual(mode) => {
+                        state.status_message = None;
+                        match mode {
+                            None => {
+                                state.selection = None;
+                                router.set_history_visual(false);
+                            }
+                            Some(sel_mode) => {
+                                if let Some(view) = state.history.as_ref() {
+                                    let sid = view.sid;
+                                    match state.selection.as_mut() {
+                                        Some(sel) if sel.session == sid && sel.mode == sel_mode => {
+                                            state.selection = None;
+                                            router.set_history_visual(false);
+                                        }
+                                        Some(sel) if sel.session == sid => {
+                                            sel.mode = sel_mode;
+                                            sel.active_drag = false;
+                                        }
+                                        _ => {
+                                            let start_pos = state
+                                                .screens
+                                                .get(&sid)
+                                                .map(|s| CellPos {
+                                                    row: usize::from(s.cursor_row)
+                                                        .min(usize::from(s.rows).saturating_sub(1)),
+                                                    col: usize::from(s.cursor_col)
+                                                        .min(usize::from(s.cols).saturating_sub(1)),
+                                                })
+                                                .unwrap_or_default();
+                                            state.selection = Some(PaneSelection::start_visual(
+                                                sid, sel_mode, start_pos,
+                                            ));
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    Action::HistoryCursor(motion) => {
+                        state.status_message = None;
+                        if let Some(view) = state.history.as_mut() {
+                            let sid = view.sid;
+                            if let Some(snap) = state.screens.get(&sid)
+                                && let Some(sel) =
+                                    state.selection.as_mut().filter(|s| s.session == sid)
+                            {
+                                let (new_pos, scroll_delta) =
+                                    crate::selection::move_cursor(snap, sel.cursor, motion);
+                                sel.cursor = new_pos;
+                                if scroll_delta != 0 {
+                                    let prev_scroll = view.scroll;
+                                    view.scroll = view.scroll.saturating_add_signed(scroll_delta);
+                                    if view.scroll != prev_scroll {
+                                        let max_row = usize::from(snap.rows).saturating_sub(1);
+                                        sel.anchor.row = if scroll_delta > 0 {
+                                            sel.anchor.row.saturating_add(1).min(max_row)
+                                        } else {
+                                            sel.anchor.row.saturating_sub(1)
+                                        };
+                                        dirty_panes.insert(sid);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    Action::HistoryYank => {
+                        if let Some(sel) = state.selection.take()
+                            && let Some(snap) = state.screens.get(&sel.session)
+                        {
+                            let text = crate::selection::extract_text(snap, &sel);
+                            if text.is_empty() {
+                                state.status_message = Some("Selection is empty.".into());
+                            } else {
+                                let msg = copy_to_terminal(guard.terminal.backend_mut(), text);
+                                state.status_message = Some(msg);
+                            }
+                        }
+                        router.set_history_visual(false);
+                    }
                     Action::ExitHistory => {
                         state.status_message = None;
+                        state.selection = None;
+                        router.set_history_visual(false);
                         if let Some(view) = state.history.take() {
                             dirty_panes.insert(view.sid);
                         }
                     }
                     Action::ResizePane(axis, grow) => {
-                        if !state.panes.resize_focused(axis, grow) {
+                        let dock_resized = chat_docks
+                            .get_mut(&state.active_workspace)
+                            .filter(|d| {
+                                d.has_multiple_panes()
+                                    && (d.focused() || state.panes.pane_count() <= 1)
+                            })
+                            .is_some_and(|d| d.resize_focused(axis, grow));
+                        if !dock_resized && !state.panes.resize_focused(axis, grow) {
                             state.status_message = Some(
                                 "no split on that side of this pane (Ctrl-b v / s splits)".into(),
                             );
                         }
                     }
-                    Action::EqualizePanes => state.panes.equalize(),
+                    Action::EqualizePanes => {
+                        state.panes.equalize();
+                        if let Some(dock) = chat_docks.get_mut(&state.active_workspace) {
+                            dock.equalize();
+                        }
+                    }
                     Action::OpenHelpOverlay => {
                         state.overlay_selected = 0;
                         state.overlay = if state.overlay == OverlayMode::Help {
@@ -4641,14 +6396,32 @@ pub fn run_tui(runtime_dir: &Path, poimen_exe: &Path, ascii_only: bool) -> Resul
                         }
                     }
                     Action::NextPane => {
-                        if let Some(next_id) = state.panes.focus_next_pane() {
+                        let dock_cycled = chat_docks
+                            .get_mut(&state.active_workspace)
+                            .filter(|d| {
+                                d.has_multiple_panes()
+                                    && (d.focused() || state.panes.pane_count() <= 1)
+                            })
+                            .is_some_and(|d| d.next_pane());
+                        if dock_cycled {
+                            router.focus = FocusMode::Pty;
+                            state.status_message = None;
+                        } else if let Some(next_id) = state.panes.focus_next_pane() {
                             sync_selected_to_focused(&mut state);
                             router.focus = FocusMode::Pty;
                             state.status_message = Some(format!("focused {next_id}"));
                         }
                     }
                     Action::ToggleZoom => {
-                        let zoomed = state.panes.toggle_zoom();
+                        let zoomed = if let Some(dock) =
+                            chat_docks.get_mut(&state.active_workspace).filter(|d| {
+                                d.has_multiple_panes()
+                                    && (d.focused() || state.panes.pane_count() <= 1)
+                            }) {
+                            dock.toggle_zoom()
+                        } else {
+                            state.panes.toggle_zoom()
+                        };
                         state.status_message = Some(if zoomed {
                             "zoomed pane".to_string()
                         } else {
@@ -4716,6 +6489,10 @@ pub fn run_tui(runtime_dir: &Path, poimen_exe: &Path, ascii_only: bool) -> Resul
                         }
                     }
                     Action::QuitDetach => {
+                        if let Some(path) = state_path.as_deref() {
+                            let snap = snapshot_tui_state(&state, &tab_layouts, &chat_docks);
+                            let _ = crate::persistence::save_state_atomic(path, &snap);
+                        }
                         for id in holders.keys().copied().collect::<Vec<_>>() {
                             let _ = daemon.call(RequestBody::Detach { session: id });
                         }
@@ -4727,8 +6504,41 @@ pub fn run_tui(runtime_dir: &Path, poimen_exe: &Path, ascii_only: bool) -> Resul
         }
     }
 
+    if let Some(path) = state_path.as_deref() {
+        let snap = snapshot_tui_state(&state, &tab_layouts, &chat_docks);
+        let _ = crate::persistence::save_state_atomic(path, &snap);
+    }
     drop(guard);
     Ok(())
+}
+
+fn snapshot_tui_state(
+    state: &ViewState,
+    tab_layouts: &BTreeMap<TabId, PaneLayout>,
+    chat_docks: &BTreeMap<Option<WorkspaceId>, crate::chat::ChatDock>,
+) -> crate::persistence::TuiPersistedState {
+    let mut tabs = tab_layouts.clone();
+    if let Some(active_tab) = state.active_tab
+        && state.panes.pane_count() > 0
+    {
+        tabs.insert(active_tab, state.panes.clone());
+    }
+    let chats = chat_docks
+        .values()
+        .flat_map(crate::chat::ChatDock::export_persisted)
+        .collect();
+    crate::persistence::TuiPersistedState {
+        version: crate::persistence::SCHEMA_VERSION,
+        active_workspace: state.active_workspace,
+        active_tab: state.active_tab,
+        sidebar_open: state.sidebar_open,
+        collapsed_workspaces: state.collapsed_workspaces.clone(),
+        collapsed_tabs: state.collapsed_tabs.clone(),
+        read_only_panes: state.read_only_panes.clone(),
+        tab_layouts: tabs,
+        active_panes: (state.panes.pane_count() > 0).then(|| state.panes.clone()),
+        chats,
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -5338,44 +7148,109 @@ fn git_workspace(state: &ViewState) -> String {
         .unwrap_or_default()
 }
 
-fn refresh_changes_modal(runtime_dir: &Path, state: &mut ViewState, reset_selection: bool) {
+fn refresh_changes_modal(
+    runtime_dir: &Path,
+    state: &mut ViewState,
+    loader: &mut ChangesLoader,
+    reset_selection: bool,
+) {
     let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
-    let found = collect_worktree_changes(&socket_path(runtime_dir), &git_workspace(state), &cwd);
-    let error = found.as_ref().err().cloned();
-    state.change_groups = found.unwrap_or_default();
-    let total = flatten_change_items(&state.change_groups).len();
-    if reset_selection || total == 0 {
-        state.overlay_selected = 0;
-    } else if state.overlay_selected >= total {
-        state.overlay_selected = total - 1;
-    }
-    refresh_selected_diff(runtime_dir, state);
-    if let Some(error) = error {
-        state.selected_diff_lines = vec![error];
-    }
+    refresh_changes_in(
+        runtime_dir,
+        state,
+        loader,
+        reset_selection,
+        &cwd,
+        None,
+        None,
+    );
 }
 
-fn change_selected_file(runtime_dir: &Path, state: &mut ViewState, stage: bool) {
+/// The Changes view of the repository around `worktree`, on its first file.
+/// When `base_rev` is `Some`, compares `worktree` against that base revision (read-only).
+fn show_worktree_changes(
+    runtime_dir: &Path,
+    state: &mut ViewState,
+    loader: &mut ChangesLoader,
+    worktree: &Path,
+    base_rev: Option<String>,
+) {
+    state.change_groups.clear();
+    state.selected_diff_lines.clear();
+    state.overlay_selected = 0;
+    refresh_changes_in(
+        runtime_dir,
+        state,
+        loader,
+        true,
+        worktree,
+        base_rev,
+        Some(worktree.to_path_buf()),
+    );
+    state.overlay = OverlayMode::Changes;
+}
+
+fn refresh_changes_in(
+    runtime_dir: &Path,
+    state: &mut ViewState,
+    loader: &mut ChangesLoader,
+    reset_selection: bool,
+    cwd: &Path,
+    base_rev: Option<String>,
+    worktree_focus: Option<PathBuf>,
+) {
+    loader.request_list(
+        ChangesRequest {
+            socket: socket_path(runtime_dir),
+            workspace: git_workspace(state),
+            cwd: cwd.to_path_buf(),
+            base_rev,
+            worktree_focus,
+            reset_selection,
+        },
+        &mut state.changes,
+    );
+}
+
+fn change_selected_file(
+    runtime_dir: &Path,
+    state: &mut ViewState,
+    loader: &mut ChangesLoader,
+    stage: bool,
+) {
     let items = flatten_change_items(&state.change_groups);
-    let Some(item) = items.get(state.overlay_selected) else {
+    let Some(item) = items.get(state.overlay_selected).copied().cloned() else {
         return;
     };
     let label = item.display_path();
-    let socket = socket_path(runtime_dir);
-    let done = change_file(
-        &socket,
-        &git_workspace(state),
-        &state.change_groups,
+    state.status_message = Some(if stage {
+        format!("staging {label}...")
+    } else {
+        format!("unstaging {label}...")
+    });
+    loader.request_change(
+        socket_path(runtime_dir),
+        git_workspace(state),
+        state.change_groups.clone(),
         item,
         stage,
     );
-    // After a refusal too: the list on screen may be the outdated part.
-    refresh_changes_modal(runtime_dir, state, false);
-    state.status_message = Some(match done {
-        Ok(()) if stage => format!("staged {label}"),
-        Ok(()) => format!("unstaged {label}"),
-        Err(e) => e,
-    });
+}
+
+fn scroll_changes_diff(state: &mut ViewState, delta: isize) {
+    let max = state.selected_diff_lines.len().saturating_sub(1);
+    if delta >= 0 {
+        state.changes.diff_scroll = state
+            .changes
+            .diff_scroll
+            .saturating_add(delta as usize)
+            .min(max);
+    } else {
+        state.changes.diff_scroll = state
+            .changes
+            .diff_scroll
+            .saturating_sub(delta.unsigned_abs());
+    }
 }
 
 /// Hooks can take minutes, so the commit runs beside the UI loop.
@@ -5388,32 +7263,42 @@ fn start_commit(
     let shown = flatten_change_items(&state.change_groups)
         .get(state.overlay_selected)
         .map(|i| i.worktree);
-    let group = if state.change_groups.is_empty() {
-        // `:commit` without opening the view: use the worktree we are in.
-        refresh_changes_modal(runtime_dir, state, true);
-        let around = state.change_groups.iter();
-        around
-            .filter(|g| cwd.starts_with(&g.worktree_path))
-            .max_by_key(|g| g.worktree_path.as_os_str().len())
+    let existing_group = if state.changes.base_rev.is_some() {
+        None
     } else {
-        let mut groups = state.change_groups.iter();
-        groups.find(|g| shown.is_none_or(|id| g.worktree == id))
-    };
-    let Some(group) = group.cloned() else {
-        let error = state.selected_diff_lines.first().cloned();
-        state.status_message = Some(error.unwrap_or_else(|| "no git worktree found".into()));
-        return None;
+        state
+            .change_groups
+            .iter()
+            .find(|g| shown.is_none_or(|id| g.worktree == id))
+            .cloned()
     };
     let (socket, workspace) = (socket_path(runtime_dir), git_workspace(state));
     let (tx, rx) = mpsc::sync_channel(1);
     thread::spawn(move || {
-        let _ = tx.send(commit_worktree(&socket, &workspace, &group, &message));
+        let group = match existing_group {
+            Some(group) => Ok(group),
+            None => collect_worktree_changes(&socket, &workspace, &cwd).and_then(|groups| {
+                groups
+                    .into_iter()
+                    .filter(|g| cwd.starts_with(&g.worktree_path))
+                    .max_by_key(|g| g.worktree_path.as_os_str().len())
+                    .ok_or_else(|| "no git worktree found".to_string())
+            }),
+        };
+        let result = group.and_then(|g| commit_worktree(&socket, &workspace, &g, &message));
+        let _ = tx.send(result);
     });
     state.status_message = Some("committing...".into());
     Some(rx)
 }
 
-fn move_overlay(runtime_dir: &Path, state: &mut ViewState, down: bool, wrap: bool) {
+fn move_overlay(
+    runtime_dir: &Path,
+    state: &mut ViewState,
+    loader: &mut ChangesLoader,
+    down: bool,
+    wrap: bool,
+) {
     let len = state.overlay_len();
     if len == 0 {
         return;
@@ -5430,17 +7315,25 @@ fn move_overlay(runtime_dir: &Path, state: &mut ViewState, down: bool, wrap: boo
         state.network.note.clear();
     }
     if old != state.overlay_selected && state.overlay == OverlayMode::Changes {
-        refresh_selected_diff(runtime_dir, state);
+        refresh_selected_diff(runtime_dir, state, loader);
     }
 }
 
-fn refresh_selected_diff(runtime_dir: &Path, state: &mut ViewState) {
+fn refresh_selected_diff(runtime_dir: &Path, state: &mut ViewState, loader: &mut ChangesLoader) {
     let items = flatten_change_items(&state.change_groups);
-    if let Some(item) = items.get(state.overlay_selected) {
-        state.selected_diff_lines =
-            load_file_diff(&socket_path(runtime_dir), &git_workspace(state), item);
+    if let Some(item) = items.get(state.overlay_selected).copied().cloned() {
+        loader.request_diff(
+            socket_path(runtime_dir),
+            git_workspace(state),
+            &state.change_groups,
+            &item,
+            &mut state.changes,
+            &mut state.selected_diff_lines,
+        );
     } else {
         state.selected_diff_lines.clear();
+        state.changes.diff_loading = false;
+        state.changes.diff_scroll = 0;
     }
 }
 
@@ -5678,6 +7571,56 @@ fn refresh_ops_studio(ops: &mut crate::ops_studio::OpsStudio, daemon: &mut Daemo
     }
 }
 
+enum AccountsUpdate {
+    Quota(Result<Vec<poimen_protocol::v2::quota::AccountQuotaReport>, String>),
+    History(
+        crate::accounts_studio::HistoryPeriodTab,
+        Result<poimen_protocol::v2::history::AccountUsageHistoryReport, String>,
+    ),
+}
+
+fn spawn_accounts_quota_fetch(
+    socket: PathBuf,
+    account: Option<String>,
+    refresh: bool,
+    tx: mpsc::Sender<AccountsUpdate>,
+) {
+    std::thread::spawn(move || {
+        let deadline = Instant::now() + Duration::from_secs(12);
+        let res = poimen_sdk::ControlClient::connect_until(&socket, deadline)
+            .and_then(|mut c| c.account_quota_until(None, account, refresh, deadline))
+            .map_err(|e| e.to_string());
+        let _ = tx.send(AccountsUpdate::Quota(res));
+    });
+}
+
+fn spawn_accounts_history_fetch(
+    socket: PathBuf,
+    account: String,
+    period: crate::accounts_studio::HistoryPeriodTab,
+    range: poimen_protocol::v2::history::HistoryRange,
+    granularity: poimen_protocol::v2::history::HistoryGranularity,
+    tx: mpsc::Sender<AccountsUpdate>,
+) {
+    std::thread::spawn(move || {
+        let deadline = Instant::now() + Duration::from_secs(12);
+        let res = poimen_sdk::ControlClient::connect_until(&socket, deadline)
+            .and_then(|mut c| {
+                c.account_usage_history_until(
+                    None,
+                    Some(account),
+                    range,
+                    granularity,
+                    0,
+                    None,
+                    deadline,
+                )
+            })
+            .map_err(|e| e.to_string());
+        let _ = tx.send(AccountsUpdate::History(period, res));
+    });
+}
+
 #[allow(clippy::too_many_arguments)]
 fn spawn_role_in_tui(
     daemon: &mut DaemonConn,
@@ -5835,7 +7778,7 @@ fn spawn_role_in_tui(
         Ok((sid, _, _, pane_opt)) => {
             if note.is_none()
                 && let Some(prompt_text) = prepared.first_prompt.as_deref()
-                && let Ok(mut h) = ActiveHolder::connect(runtime_dir, sid)
+                && let Ok(mut h) = ActiveHolder::connect(runtime_dir, sid, None)
             {
                 thread::sleep(Duration::from_millis(60));
                 let payload = poimen_local::bracketed_paste(prompt_text);
@@ -6019,6 +7962,7 @@ mod tests {
             next_id: 1,
             pending_directory: None,
             seen: BTreeMap::new(),
+            reported_activity: BTreeMap::new(),
             coordination: false,
             close_empty: false,
         };
@@ -6081,6 +8025,7 @@ mod tests {
                 next_id: 1,
                 pending_directory: None,
                 seen: BTreeMap::new(),
+                reported_activity: BTreeMap::new(),
                 coordination: false,
                 close_empty: false,
             };
