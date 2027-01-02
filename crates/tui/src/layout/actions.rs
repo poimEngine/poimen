@@ -32,6 +32,7 @@ const ENTRIES: &[Entry] = &[
     entry("Workspace", "New workspace", "ws new", "crear abrir nuevo espacio trabajo", "Start a shell in a separate workspace."),
     entry("Workspace", "Rename workspace", "ws rename", "renombrar cambiar nombre espacio trabajo", "Edit the name of the active workspace."),
     entry("Workspace", "Close workspace...", "ws close", "cerrar espacio trabajo", "Review all tabs and running sessions before closing."),
+    entry("Threads", "Chat with an agent", "chat", "agente conversacion mensajes threads attach files permissions turns", "Open a thread. F1 shows actions, Tab switches Terminal / Chat."),
     entry("Tabs", "New tab", "tab new", "nueva crear abrir pestanas terminal", "Start a shell in the current workspace."),
     entry("Tabs", "Rename tab", "tab rename", "renombrar cambiar nombre pestanas", "Edit the name of the active tab."),
     entry("Tabs", "Close tab...", "tab close", "cerrar pestanas", "Review the sessions in this tab before closing."),
@@ -39,24 +40,35 @@ const ENTRIES: &[Entry] = &[
     entry("Panes", "Split top and bottom", "split", "horizontal dividir panel abajo", "Open a new shell below this pane."),
     entry("Panes", "Focus next pane", "pane next", "siguiente panel cambiar foco", "Move keyboard input to the next pane in this tab."),
     entry("Panes", "Toggle zoom", "zoom", "ampliar restaurar panel", "Expand this pane or restore the split layout."),
+    entry("Panes", "Search terminal history", "find", "search output scrollback", "Search this pane's output. Use / to enter a query."),
     entry("Connect", "Open SSH terminal", "ssh", "abrir conectar servidor remoto", "Connect to a host, an SSH alias or a Poimen peer."),
     entry("Connect", "Manage network", "network", "mesh gestionar red emparejar permisos", "Pair machines, review access and change network settings."),
     entry("Connect", "Remote machines", "hosts", "wireguard equipos maquinas remotas", "Open Poimen on a configured WireGuard machine."),
-    entry("Agents", "Chat with an agent", "chat", "agente conversacion mensajes", "Read conversations and respond to agent requests."),
     entry("Agents", "Browse roles", "roles", "agentes lanzar rol", "Choose a role to start an agent."),
     entry("Agents", "Manage skills", "skills", "agentes habilidades", "Review skills and toggle global availability."),
     entry("Agents", "Browse patterns", "patterns", "agentes patrones", "Inspect a team pattern before starting it."),
+    entry("Agents", "Compare agents (fan-out)", "fanout", "agentes fanout compare comparar race paralelo multiagente", "Run one task on several agents in separate worktrees and compare results."),
+    entry("Agents", "Attention inbox", "attention", "inbox bandeja atencion next blocked waiting approvals", "Review approvals, questions, errors and finished agents across all workspaces."),
+    entry("Agents", "Browse backlog", "backlog", "pending tasks todo", "Review pending work."),
+    entry("Agents", "Inspect runs", "runs", "executions results", "Check execution status and results."),
+    entry("Agents", "Browse events", "events", "topics activity", "Inspect events by topic."),
     entry("Agents", "Follow workflows", "work", "agentes flujos ejecuciones", "Inspect runs, review results and answer questions."),
+    entry("Accounts", "Accounts and usage", "accounts", "cuentas uso limites cuota claude codex antigravity gemini perfiles historial", "Manage provider accounts and inspect quota percentages, resets and history."),
     entry("Tools", "Git changes", "diff", "cambios archivos commit", "Review files, stage changes and create commits."),
     entry("Tools", "Tasks and memory", "tasks", "tareas memoria procesos ram", "Inspect running sessions and their memory usage."),
     entry("Tools", "Manage plugins", "plugins", "complementos extensiones", "Review, enable or reload local plugins."),
+    entry("Resize", "Widen pane", "resize >", "increase width", "Give this pane more columns."),
+    entry("Resize", "Narrow pane", "resize <", "decrease width", "Give this pane fewer columns."),
+    entry("Resize", "Make pane taller", "resize +", "increase height", "Give this pane more rows."),
+    entry("Resize", "Make pane shorter", "resize -", "decrease height", "Give this pane fewer rows."),
+    entry("Resize", "Equalize panes", "resize =", "balance reset proportions", "Reset the split proportions."),
     entry("View", "Toggle sidebar", "sidebar", "explorador barra lateral ocultar mostrar", "Show or hide the workspace explorer."),
     entry("View", "Reload configuration", "reload", "recargar configuracion ajustes", "Apply changes to your local configuration."),
     entry("View", "Keyboard shortcuts", "help", "ayuda teclado atajos", "View navigation keys and command examples."),
     entry("View", "Detach from Poimen", "detach", "salir desconectar", "Leave this interface and keep your sessions running."),
 ];
 
-fn normalize(s: &str) -> String {
+pub(crate) fn normalize(s: &str) -> String {
     s.to_lowercase()
         .chars()
         .map(|c| match c {
@@ -100,7 +112,16 @@ impl Menu {
             })
             .collect();
         // Prefer an exact command, e.g. "work" over "workspace" or "split" over "vsplit".
-        if let Some(i) = self.matches.iter().position(|e| e.command == query) {
+        if let Some(i) = self
+            .matches
+            .iter()
+            .position(|e| e.command == query)
+            .or_else(|| {
+                self.matches
+                    .iter()
+                    .position(|e| e.aliases.split_whitespace().any(|a| a == query))
+            })
+        {
             self.matches[..=i].rotate_right(1);
         }
     }
@@ -185,7 +206,7 @@ impl Menu {
         metrics.sidebar_rect = None;
         metrics.agents_rect = None;
         let w = area.width.min(80);
-        let h = area.height.saturating_sub(3).clamp(8, 21).min(area.height);
+        let h = area.height.saturating_sub(4).clamp(8, 21).min(area.height);
         let rect = Rect::new(
             area.x + (area.width - w) / 2,
             area.y + (area.height - h).div_ceil(2),
@@ -226,7 +247,7 @@ impl Menu {
         let len = Span::raw(&self.query).width() as u16;
         let scroll = len.saturating_sub(width - 1);
         let search = if self.query.is_empty() {
-            "Search actions...   Try ssh, split or cerrar"
+            "Search actions...   Try chat, backlog or help"
         } else {
             self.query.as_str()
         };
@@ -247,7 +268,7 @@ impl Menu {
         let rows = inner.height - 5;
         if count == 0 {
             frame.render_widget(
-                Paragraph::new(" No results. Try ssh, tab or cerrar."),
+                Paragraph::new(" No results. Try ssh, tab or close."),
                 line(start),
             );
         }
@@ -352,6 +373,15 @@ mod tests {
             ("split", PaletteCommand::SplitHorizontal),
             (":work", PaletteCommand::Work(Vec::new())),
             ("siguiente panel", PaletteCommand::NextPane),
+            ("pending tasks", PaletteCommand::OpenBacklogOverlay),
+            ("executions", PaletteCommand::OpenRunsOverlay),
+            ("events", PaletteCommand::OpenEventsOverlay),
+            ("attention", PaletteCommand::JumpNextAttention),
+            ("fanout", PaletteCommand::OpenFanout),
+            ("comparar", PaletteCommand::OpenFanout),
+            ("race", PaletteCommand::OpenFanout),
+            ("search history", PaletteCommand::Find(None)),
+            ("equalize panes", PaletteCommand::Resize(None)),
             ("configuración", PaletteCommand::ReloadConfig),
         ] {
             let mut menu = Menu::default();

@@ -94,7 +94,7 @@ fn multi_workspace_state() -> (ViewState, WorkspaceId, WorkspaceId, TabId, TabId
                 agent_provider: Some("codex".to_string()),
                 names: Default::default(),
                 mark: None,
-                activity: AgentActivity::Blocked,
+                activity: AgentActivity::Waiting,
             },
             SessionSummary {
                 id: s3,
@@ -110,7 +110,7 @@ fn multi_workspace_state() -> (ViewState, WorkspaceId, WorkspaceId, TabId, TabId
                 agent_provider: None,
                 names: Default::default(),
                 mark: None,
-                activity: AgentActivity::Idle,
+                activity: AgentActivity::Ongoing,
             },
         ],
         selected: 0,
@@ -143,6 +143,7 @@ fn multi_workspace_state() -> (ViewState, WorkspaceId, WorkspaceId, TabId, TabId
         read_only_panes: Default::default(),
         change_groups: Vec::new(),
         selected_diff_lines: Vec::new(),
+        changes: Default::default(),
         fleet: Default::default(),
         pending: Vec::new(),
         pending_confirm: None,
@@ -154,6 +155,8 @@ fn multi_workspace_state() -> (ViewState, WorkspaceId, WorkspaceId, TabId, TabId
         catalog_lines: Vec::new(),
         catalog_pending: None,
         history: None,
+        selection: None,
+        attention: Default::default(),
         pattern_rows: Vec::new(),
     };
     (state, w1, w2, t1, t2, t3)
@@ -277,18 +280,18 @@ fn renders_clickable_tab_bar_neotree_workspaces_and_herdr_agents_panel() {
             .any(|r| r.action == HitAction::JumpNextAttention)
     );
 
-    // Agents panel sorts Blocked before Working before Idle.
+    // Agents panel sorts Waiting before Working before Ongoing.
     let panel = build_agents_panel(
         &state.sessions,
         Some(SessionId::new(1)),
         &state.unseen_attention,
     );
     assert_eq!(panel[0].display_name, "worker-1");
-    assert_eq!(panel[0].activity, AgentActivity::Blocked);
+    assert_eq!(panel[0].activity, AgentActivity::Waiting);
     assert_eq!(panel[1].display_name, "lead");
     assert_eq!(panel[1].activity, AgentActivity::Working);
     assert_eq!(panel[2].display_name, "reviewer");
-    assert_eq!(panel[2].activity, AgentActivity::Idle);
+    assert_eq!(panel[2].activity, AgentActivity::Ongoing);
 
     // Collapsing workspace w1 hides its child tabs t1/t2 from the Neo-tree rows.
     state.collapsed_workspaces.insert(w1);
@@ -426,7 +429,7 @@ fn activity_tracker_detects_working_blocked_and_unseen_attention() {
     let sc1 = snap("$ ", 10);
     assert_eq!(
         tracker.observe(s1, &StateInfo::Running, Some(&sc1), false, false, t0),
-        AgentActivity::Idle
+        AgentActivity::Ongoing
     );
 
     // Output offset increases -> Working.
@@ -443,7 +446,7 @@ fn activity_tracker_detects_working_blocked_and_unseen_attention() {
         AgentActivity::Working
     );
 
-    // Approval prompt detected -> Blocked + unseen attention badge.
+    // Approval prompt detected -> Waiting + unseen attention badge.
     let sc3 = snap("Do you want to proceed? [y/N]", 300);
     assert!(looks_blocked_prompt(&sc3));
     assert_eq!(
@@ -455,12 +458,12 @@ fn activity_tracker_detects_working_blocked_and_unseen_attention() {
             false,
             t0 + Duration::from_secs(1),
         ),
-        AgentActivity::Blocked
+        AgentActivity::Waiting
     );
     assert_eq!(tracker.unseen_count(), 1);
     assert_eq!(tracker.next_attention_session(None), Some(s1));
 
-    // Focusing the blocked session clears its unseen badge.
+    // Focusing the waiting session clears its unseen badge.
     tracker.mark_seen(s1);
     assert_eq!(tracker.unseen_count(), 0);
 }
@@ -475,28 +478,28 @@ fn approval_never_reads_done_and_missing_evidence_reads_unknown() {
     let s1 = SessionId::new(1);
     assert_eq!(
         tracker.observe(s1, &StateInfo::Running, None, false, false, t0),
-        AgentActivity::Unknown
+        AgentActivity::UnknownStale
     );
-    assert!(!AgentActivity::Unknown.needs_attention());
+    assert!(!AgentActivity::UnknownStale.needs_attention());
     assert_eq!(tracker.unseen_count(), 0);
     // A pending wait is evidence even without a screen.
     assert_eq!(
         tracker.observe(s1, &StateInfo::Running, None, true, false, t0),
-        AgentActivity::Blocked
+        AgentActivity::Waiting
     );
 
-    // A live approval prompt is blocked, and a clean exit with it still on screen is not done.
+    // A live approval prompt is waiting, and a clean exit with it still on screen is not done.
     let s2 = SessionId::new(2);
     assert_eq!(
         tracker.observe(s2, &StateInfo::Running, Some(&ask), false, false, t0),
-        AgentActivity::Blocked
+        AgentActivity::Waiting
     );
     let exited = StateInfo::Exited {
         status: ExitInfo::Code(0),
     };
     assert_eq!(
         tracker.observe(s2, &exited, Some(&ask), false, false, t0),
-        AgentActivity::Exited
+        AgentActivity::Error
     );
     assert_eq!(
         tracker.observe(
@@ -510,7 +513,7 @@ fn approval_never_reads_done_and_missing_evidence_reads_unknown() {
         AgentActivity::Done
     );
 
-    // An agent suspended with Ctrl+Z leaves the shell quiet: idle, never done.
+    // An agent suspended with Ctrl+Z leaves the shell quiet: ongoing, never done.
     let s3 = SessionId::new(3);
     let suspended = snap("zsh: suspended  claude", 70);
     tracker.observe(s3, &StateInfo::Running, Some(&suspended), false, false, t0);
@@ -523,8 +526,102 @@ fn approval_never_reads_done_and_missing_evidence_reads_unknown() {
             false,
             t0 + Duration::from_secs(10),
         ),
-        AgentActivity::Idle
+        AgentActivity::Ongoing
     );
+}
+
+#[test]
+fn background_holder_activity_and_canonical_8_states_work_without_visible_screen() {
+    use poimen_protocol::SessionActivity;
+    let mut tracker = ActivityTracker::default();
+    let t0 = Instant::now();
+    let bg = SessionId::new(42);
+
+    // A session in another tab (screen = None) reporting Waiting via holder/daemon triggers
+    // canonical Waiting state and unseen attention without switching tabs.
+    assert_eq!(
+        tracker.observe_with_reported(
+            bg,
+            &StateInfo::Running,
+            None,
+            Some(SessionActivity::Waiting),
+            false,
+            false,
+            t0,
+        ),
+        AgentActivity::Waiting
+    );
+    assert!(tracker.unseen_sessions().contains(&bg));
+    assert_eq!(tracker.take_entered(), vec![bg]);
+
+    // Queued while starting preserves Queued.
+    let q = SessionId::new(43);
+    assert_eq!(
+        tracker.observe_with_reported(
+            q,
+            &StateInfo::Starting,
+            None,
+            Some(SessionActivity::Queued),
+            false,
+            false,
+            t0,
+        ),
+        AgentActivity::Queued
+    );
+
+    // Settled reported from background stays Settled and raises no attention.
+    let settled = SessionId::new(44);
+    assert_eq!(
+        tracker.observe_with_reported(
+            settled,
+            &StateInfo::Running,
+            None,
+            Some(SessionActivity::Settled),
+            false,
+            false,
+            t0,
+        ),
+        AgentActivity::Settled
+    );
+    assert!(!AgentActivity::Settled.needs_attention());
+
+    // Clock/spinner redraw on a quiet screen (offset changes, content fingerprint unchanged)
+    // must NOT flip Ongoing to Working.
+    let clock_sid = SessionId::new(45);
+    let sc_a = snap("opencode > ready  14:32:01 ⠋", 100);
+    assert_eq!(
+        tracker.observe(
+            clock_sid,
+            &StateInfo::Running,
+            Some(&sc_a),
+            false,
+            false,
+            t0
+        ),
+        AgentActivity::Ongoing
+    );
+    let sc_b = snap("opencode > ready  14:32:02 ⠙", 140);
+    assert_eq!(
+        tracker.observe(
+            clock_sid,
+            &StateInfo::Running,
+            Some(&sc_b),
+            false,
+            false,
+            t0 + Duration::from_secs(10),
+        ),
+        AgentActivity::Ongoing
+    );
+
+    // All 8 canonical labels match contract 00 §3 verbatim.
+    assert_eq!(AgentActivity::Working.label(), "working");
+    assert_eq!(AgentActivity::Queued.label(), "queued");
+    assert_eq!(AgentActivity::Waiting.label(), "waiting");
+    assert_eq!(AgentActivity::Done.label(), "done");
+    assert_eq!(AgentActivity::Settled.label(), "settled");
+    assert_eq!(AgentActivity::Ongoing.label(), "ongoing");
+    assert_eq!(AgentActivity::Error.label(), "error");
+    assert_eq!(AgentActivity::UnknownStale.label(), "unknown_stale");
 }
 
 #[test]
@@ -619,7 +716,7 @@ fn empty_targets_and_scrolled_agent_rows_keep_their_ids_at_80x24() {
         state.sessions.push(SessionSummary {
             id: SessionId::new(n),
             agent_name: Some(format!("agent-{n}")),
-            activity: AgentActivity::Idle,
+            activity: AgentActivity::Ongoing,
             ..template.clone()
         });
     }

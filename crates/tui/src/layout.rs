@@ -6,7 +6,7 @@ pub mod close;
 pub mod dialog;
 use crate::activity::AgentActivity;
 use crate::focus::FocusMode;
-use crate::git_changes::{WorktreeChangesGroup, flatten_change_items};
+use crate::git_changes::{ChangesView, WorktreeChangesGroup, flatten_change_items};
 use crate::split::PaneLayout;
 use crate::workspace_tree::{
     Directory, TreeRow, build_agents_panel, build_tab_bar, workspace_tree,
@@ -46,6 +46,7 @@ pub enum OverlayMode {
     Patterns,
     Catalog,
     Work,
+    Attention,
     Help,
     /// A terminal on another machine of the network (`:remote`).
     Remote,
@@ -209,6 +210,8 @@ pub struct ViewState {
     pub change_groups: Vec<WorktreeChangesGroup>,
     /// Unified diff lines for the currently selected file in `OverlayMode::Changes`.
     pub selected_diff_lines: Vec<String>,
+    /// Interactive focus, scroll, loading and base comparison state for `OverlayMode::Changes`.
+    pub changes: ChangesView,
     /// Local + configured private WireGuard machines for `OverlayMode::Machines` (`12`).
     pub machine_rows: Vec<MachineOverlayRow>,
     /// The other machines of the poimen network, shown under the WireGuard ones (`12`, #158).
@@ -229,6 +232,10 @@ pub struct ViewState {
     pub catalog_pending: Option<(Vec<String>, String)>,
     /// The focused pane's history view (`Ctrl-b /`, #461), while it is open.
     pub history: Option<HistoryView>,
+    /// Active mouse-drag or keyboard visual copy selection on a terminal pane (#640).
+    pub selection: Option<crate::selection::PaneSelection>,
+    /// Unified Global Attention Inbox (`!`, `Ctrl-b !`, `:inbox`, #643).
+    pub attention: crate::attention::AttentionInbox,
 }
 
 /// Scrolled view of one pane's history, with the last search.
@@ -270,6 +277,11 @@ impl HistoryView {
 
     /// One-line summary for the footer.
     pub fn summary(&self) -> String {
+        self.summary_with_selection(None)
+    }
+
+    /// One-line summary for the footer, including active visual copy-mode hints (#640).
+    pub fn summary_with_selection(&self, mode: Option<crate::selection::SelectionMode>) -> String {
         let place = if self.scroll == 0 {
             "bottom".to_string()
         } else {
@@ -280,14 +292,25 @@ impl HistoryView {
             (false, Some(i)) => format!(" | /{} {}/{}", self.pattern, i + 1, self.matches.len()),
             (false, None) => format!(" | /{} no matches", self.pattern),
         };
-        format!(" HIST {place}{found} | PgUp/PgDn j/k g/G | / search n/N | Esc exit")
+        match mode {
+            Some(crate::selection::SelectionMode::Char) => format!(
+                " HIST VISUAL {place}{found} | h/j/k/l w/b 0/$ | V line | y copy | Esc clear"
+            ),
+            Some(crate::selection::SelectionMode::Line) => {
+                format!(" HIST V-LINE {place}{found} | j/k lines | v char | y copy | Esc clear")
+            }
+            None => format!(
+                " HIST {place}{found} | v/V select | PgUp/PgDn j/k g/G | / search n/N | Esc exit"
+            ),
+        }
     }
 }
 
 const HELP_ROWS: &[&str] = &[
     "  Actions    Prefix Space or F1 in NAV | :actions | Search in English or Spanish",
     "PTY Escape Hatch (10 §3.5) & Read-Only Lock (06.8/06.10):",
-    "  Ctrl-b / or PgUp     Pane history: PgUp/PgDn j/k g/G, / search, n older N newer, Esc",
+    "  Ctrl-b / or PgUp     Pane history: v/V visual copy (y yank), PgUp/PgDn j/k g/G, / search, Esc",
+    "  Mouse drag (or Shift+drag)  Select text in PTY pane and copy to clipboard (OSC 52 + local)",
     "  Ctrl-b < > + - =     Narrower, wider, taller, shorter, equal panes (or drag a border)",
     "  Ctrl-\\               Exit PTY to NAV (keeps Esc & Ctrl-C for vim/k9s)",
     "  :send-sigquit        Send literal Ctrl-\\ (0x1c) to focused PTY",
@@ -309,7 +332,7 @@ const HELP_ROWS: &[&str] = &[
     "  :plugins       Local Lua plugins: e approve | r reload | d stop",
     "  Space p        Multi-Role Patterns (:patterns / :pattern run <name> [task])",
     "  :work [workspace] | :work submit FILE REV GOAL  Follow runs and answer",
-    "  C / :chat [workspace]   Talk with an agent and answer what it asks (? there for its keys)",
+    "  C / :chat      Thread | F1 actions | Tab Terminal/Chat | Ctrl-O files | ? help",
     "  :catalog list | show KIND NAME | import | copy | assign | export",
     "Command Palette (:):",
     "  :spawn <role> | :role new | :skill new | :diff | :commit <msg> | :tasks",
@@ -345,6 +368,7 @@ impl ViewState {
             OverlayMode::Changes => self.change_groups.iter().map(|g| g.items.len()).sum(),
             OverlayMode::Patterns => self.pattern_rows.len(),
             OverlayMode::Work => self.work.lines.len(),
+            OverlayMode::Attention => self.attention.visible_items().len(),
             OverlayMode::Remote => 0,
             OverlayMode::Catalog => self.catalog_lines.len(),
             OverlayMode::Machines => crate::network::len(self),
@@ -562,8 +586,14 @@ pub enum HitAction {
     SpawnRoleIndex(usize),
     ToggleSkillIndex(usize),
     SelectChangeIndex(usize),
+    FocusChangesDiff,
     FocusTaskSession(SessionId),
     StopTaskSession(SessionId),
+    SelectAttentionRow(usize),
+    AttentionApprove,
+    AttentionReply,
+    AttentionSnooze,
+    AttentionToggleSnoozed,
     AttachMachineIndex(usize),
     NetworkTab(crate::network::Tab),
     NetworkRow(usize),
@@ -600,6 +630,7 @@ pub struct LayoutMetrics {
     pub pane_area: Rect,
     pub sidebar_rect: Option<Rect>,
     pub agents_rect: Option<Rect>,
+    pub diff_rect: Option<Rect>,
     pub agent_start: usize,
     pub regions: Vec<HitRegion>,
 }
@@ -637,7 +668,15 @@ pub fn render(frame: &mut Frame<'_>, state: &ViewState) -> Vec<(SessionId, Rect)
 
 /// Render the full workspace shell and return both inner pane rects and exact clickable hit regions.
 pub fn render_with_layout(frame: &mut Frame<'_>, state: &ViewState) -> LayoutMetrics {
-    let area = frame.area();
+    render_within(frame, frame.area(), state, true)
+}
+
+pub(crate) fn render_within(
+    frame: &mut Frame<'_>,
+    area: Rect,
+    state: &ViewState,
+    shell_focused: bool,
+) -> LayoutMetrics {
     let palette = resolve_palette(&state.theme);
     let mut metrics = LayoutMetrics::default();
 
@@ -649,12 +688,14 @@ pub fn render_with_layout(frame: &mut Frame<'_>, state: &ViewState) -> LayoutMet
             || state.status_message.is_some()
             || matches!(state.focus, FocusMode::Command | FocusMode::Filter),
     );
+    let stats_h = summary_height(area, state);
     let vertical = Layout::default()
         .direction(Direction::Vertical)
         .constraints([
             Constraint::Length(top_h),
             Constraint::Length(tab_h),
             Constraint::Min(3),
+            Constraint::Length(stats_h),
             Constraint::Length(foot_h),
         ])
         .split(area);
@@ -689,9 +730,19 @@ pub fn render_with_layout(frame: &mut Frame<'_>, state: &ViewState) -> LayoutMet
     };
 
     metrics.pane_area = pane_area;
-    metrics.panes = render_panes(frame, pane_area, state, &palette, &mut metrics.regions);
+    metrics.panes = render_panes(
+        frame,
+        pane_area,
+        state,
+        &palette,
+        &mut metrics.regions,
+        shell_focused,
+    );
+    if stats_h > 0 {
+        render_summary(frame, vertical[3], state, false);
+    }
     if foot_h > 0 {
-        render_footer(frame, vertical[3], state, &palette, &mut metrics.regions);
+        render_footer(frame, vertical[4], state, &palette, &mut metrics.regions);
     }
     if state.overlay != OverlayMode::None {
         // Preserve pane geometry for PTY resizes, but only expose modal actions.
@@ -701,7 +752,8 @@ pub fn render_with_layout(frame: &mut Frame<'_>, state: &ViewState) -> LayoutMet
         metrics.regions.clear();
         metrics.sidebar_rect = None;
         metrics.agents_rect = None;
-        render_modal_overlay(frame, area, state, &palette, &mut metrics.regions);
+        metrics.diff_rect = None;
+        render_modal_overlay(frame, area, state, &palette, &mut metrics);
     }
     metrics
 }
@@ -860,8 +912,12 @@ fn render_top_bar(
         ));
     }
 
-    if !state.unseen_attention.is_empty() {
-        let badge = format!(" !{}", state.unseen_attention.len());
+    let attention_count = state
+        .attention
+        .active_count()
+        .max(state.unseen_attention.len());
+    if attention_count > 0 {
+        let badge = format!(" !{attention_count}");
         let badge_w = badge.chars().count() as u16;
         if area.height > 0 && cursor_x < area_right {
             regions.push(HitRegion {
@@ -1373,7 +1429,12 @@ fn render_agents_panel(
     );
     let active_count = entries
         .iter()
-        .filter(|e| matches!(e.activity, AgentActivity::Working | AgentActivity::Blocked))
+        .filter(|e| {
+            matches!(
+                e.activity,
+                AgentActivity::Working | AgentActivity::Queued | AgentActivity::Waiting
+            )
+        })
         .count();
     let title = format!(" Agents ({active_count}/{}) ", entries.len());
     let border_style = if ascii {
@@ -1468,19 +1529,23 @@ fn render_agents_panel(
 fn activity_style(activity: AgentActivity, ascii: bool, palette: &Palette) -> Style {
     if ascii {
         return match activity {
-            AgentActivity::Blocked => Style::default().add_modifier(Modifier::BOLD),
+            AgentActivity::Waiting | AgentActivity::Error => {
+                Style::default().add_modifier(Modifier::BOLD)
+            }
             _ => Style::default(),
         };
     }
     match activity {
-        AgentActivity::Blocked => Style::default()
+        AgentActivity::Waiting => Style::default()
             .fg(palette.accent_prefix)
             .add_modifier(Modifier::BOLD),
+        AgentActivity::Error => Style::default().fg(Color::Red).add_modifier(Modifier::BOLD),
         AgentActivity::Working => Style::default()
             .fg(palette.accent_pty)
             .add_modifier(Modifier::BOLD),
+        AgentActivity::Queued => Style::default().fg(palette.accent_pty),
         AgentActivity::Done => Style::default().fg(palette.accent_nav),
-        AgentActivity::Idle | AgentActivity::Exited | AgentActivity::Unknown => {
+        AgentActivity::Ongoing | AgentActivity::Settled | AgentActivity::UnknownStale => {
             Style::default().fg(palette.border_inactive)
         }
     }
@@ -1596,6 +1661,7 @@ fn render_panes(
     state: &ViewState,
     palette: &Palette,
     regions: &mut Vec<HitRegion>,
+    shell_focused: bool,
 ) -> Vec<(SessionId, Rect)> {
     let visible = state.panes.visible_rects(area);
     if visible.is_empty() {
@@ -1634,7 +1700,7 @@ fn render_panes(
     let focused_id = state.panes.focused();
     let mut inner_rects = Vec::with_capacity(visible.len());
     for (sid, rect) in visible {
-        let is_focused = focused_id == Some(sid);
+        let is_focused = shell_focused && focused_id == Some(sid);
         regions.push(HitRegion {
             rect,
             action: HitAction::FocusPane(sid),
@@ -1731,9 +1797,38 @@ fn render_terminal_pane(
     let inner = block.inner(area);
 
     if let Some(snap) = state.screens.get(&session_id) {
+        let active_sel = state.selection.as_ref().filter(|s| s.session == session_id);
+        let visual_cursor = if focused && state.focus == FocusMode::History {
+            active_sel.map(|s| s.cursor)
+        } else {
+            None
+        };
+        let selection_style = if ascii {
+            Style::default().add_modifier(Modifier::REVERSED)
+        } else {
+            Style::default()
+                .bg(palette.selection_bg)
+                .fg(palette.selection_fg)
+        };
         let mut lines = Vec::with_capacity(inner.height as usize);
-        for row in snap.lines.iter().take(inner.height as usize) {
-            if row.runs.is_empty() {
+        for (row_idx, row) in snap.lines.iter().take(inner.height as usize).enumerate() {
+            if active_sel.is_some() || visual_cursor.is_some() {
+                let spans = crate::selection::styled_row_spans(
+                    row,
+                    row_idx,
+                    active_sel,
+                    visual_cursor,
+                    |r| {
+                        if ascii {
+                            ascii_style(r.flags)
+                        } else {
+                            vt_style(r.fg, r.bg, r.flags)
+                        }
+                    },
+                    selection_style,
+                );
+                lines.push(Line::from(spans));
+            } else if row.runs.is_empty() {
                 lines.push(Line::default());
             } else {
                 let spans: Vec<Span<'_>> = row
@@ -1753,7 +1848,12 @@ fn render_terminal_pane(
         }
         frame.render_widget(Paragraph::new(lines).block(block), area);
 
-        if focused && snap.cursor_visible && inner.width > 0 && inner.height > 0 {
+        if focused
+            && visual_cursor.is_none()
+            && snap.cursor_visible
+            && inner.width > 0
+            && inner.height > 0
+        {
             let cx = inner
                 .x
                 .saturating_add(snap.cursor_col.min(inner.width.saturating_sub(1)));
@@ -1768,6 +1868,87 @@ fn render_terminal_pane(
     }
 
     inner
+}
+
+fn summary_height(area: Rect, state: &ViewState) -> u16 {
+    u16::from(state.tui.show_footer && area.height >= 20 && area.width >= 40)
+}
+
+/// Full-screen tools have their own shortcut row. Keep the same session
+/// summary outside their content, without changing the underlying PTY size.
+pub(crate) fn tool_area(frame: &mut Frame<'_>, state: &ViewState, active_thread: bool) -> Rect {
+    tool_area_within(frame, frame.area(), state, active_thread)
+}
+
+pub(crate) fn tool_area_within(
+    frame: &mut Frame<'_>,
+    mut area: Rect,
+    state: &ViewState,
+    active_thread: bool,
+) -> Rect {
+    if summary_height(area, state) > 0 {
+        area.height -= 1;
+        render_summary(
+            frame,
+            Rect::new(area.x, area.bottom(), area.width, 1),
+            state,
+            active_thread,
+        );
+    }
+    area
+}
+
+fn render_summary(frame: &mut Frame<'_>, area: Rect, state: &ViewState, active_thread: bool) {
+    // The daemon supplies one row per live terminal session, independent of
+    // the selected workspace, panes and the presentation of a conversation.
+    let mut sessions = BTreeSet::new();
+    let mut pids = BTreeSet::new();
+    let mut missing_pid = false;
+    let mut memory = 0u64;
+    let mut reported = 0;
+    for session in &state.sessions {
+        if !matches!(
+            session.state,
+            StateInfo::Starting | StateInfo::Running | StateInfo::Stopping
+        ) || !sessions.insert(session.id)
+        {
+            continue;
+        }
+        match session.child_pid.filter(|pid| *pid != 0) {
+            Some(pid) => {
+                pids.insert(pid);
+            }
+            None => missing_pid = true,
+        }
+        if let Some(bytes) = session.memory_bytes {
+            memory = memory.saturating_add(bytes);
+            reported += 1;
+        }
+    }
+    let count = sessions.len();
+    let processes = match (pids.len(), missing_pid) {
+        (0, true) => "?".into(),
+        (n, true) => format!("{n}+?"),
+        (n, false) => n.to_string(),
+    };
+    let ram = match reported {
+        0 => "?".into(),
+        n if n < count => format!("{} + ?", format_bytes_human(memory)),
+        _ => format_bytes_human(memory),
+    };
+    let text = if active_thread && area.width >= 64 {
+        format!(" Open thread 1  |  PTY sessions {count}  |  PIDs {processes}  |  RAM {ram}")
+    } else if area.width >= 64 {
+        format!(" All PTYs  |  Sessions {count}  |  PIDs {processes}  |  RAM {ram}")
+    } else if active_thread {
+        format!(" 1 thread PTY {count} PID {processes} RAM {ram}")
+    } else {
+        format!(" PTY {count} | PID {processes} | RAM {ram}")
+    };
+    frame.render_widget(
+        Paragraph::new(text).style(Style::default().add_modifier(Modifier::BOLD)),
+        area,
+    );
 }
 
 fn render_footer(
@@ -1829,10 +2010,15 @@ fn render_footer(
                 frame.set_cursor_position(Position::new(cx, area.y));
             }
         } else {
+            let sel_mode = state
+                .selection
+                .as_ref()
+                .filter(|s| s.session == view.sid)
+                .map(|s| s.mode);
             let text = state
                 .status_message
                 .clone()
-                .unwrap_or_else(|| view.summary());
+                .unwrap_or_else(|| view.summary_with_selection(sel_mode));
             frame.render_widget(Paragraph::new(text).style(style), area);
         }
         return;
@@ -2222,8 +2408,9 @@ fn render_modal_overlay(
     area: Rect,
     state: &ViewState,
     palette: &Palette,
-    regions: &mut Vec<HitRegion>,
+    metrics: &mut LayoutMetrics,
 ) {
+    let regions = &mut metrics.regions;
     let ascii = state.effective_ascii();
     let border_set = active_border_set(state);
     let modal_w = area.width.saturating_sub(4).clamp(40, 112).min(area.width);
@@ -2249,7 +2436,13 @@ fn render_modal_overlay(
         ),
         OverlayMode::Changes => {
             let count = flatten_change_items(&state.change_groups).len();
-            format!(" Git Changes ({count}) — s stage | u unstage | r refresh | :commit <msg> ")
+            let sep = if ascii { "-" } else { "—" };
+            if let Some(rev) = state.changes.base_rev.as_deref() {
+                let short = rev.get(..7).unwrap_or(rev);
+                format!(" Git Changes vs {short} ({count}) {sep} Tab diff | ]/[ hunk | Esc ")
+            } else {
+                format!(" Git Changes ({count}) {sep} Tab diff | ]/[ | s/u | r | :commit ")
+            }
         }
         OverlayMode::Tasks => {
             let total_mem: u64 = state.sessions.iter().filter_map(|s| s.memory_bytes).sum();
@@ -2296,6 +2489,15 @@ fn render_modal_overlay(
             state.pattern_rows.len()
         ),
         OverlayMode::Work => format!(" Work {} | {} ", state.work.workspace, state.work.title),
+        OverlayMode::Attention => {
+            let active = state.attention.active_count();
+            let snoozed = state.attention.snoozed_count();
+            if snoozed > 0 {
+                format!(" Attention Inbox ({active} pending, {snoozed} snoozed) ")
+            } else {
+                format!(" Attention Inbox ({active} pending) ")
+            }
+        }
         OverlayMode::Remote => format!(" {} ", state.remote.title),
         OverlayMode::Catalog if state.catalog_pending.is_some() => {
             " Catalog review | y save | Esc cancel ".into()
@@ -2541,7 +2743,7 @@ fn render_modal_overlay(
             }
         }
         OverlayMode::Changes => {
-            render_changes_modal_body(frame, body_area, state, palette, ascii, regions);
+            render_changes_modal_body(frame, body_area, state, palette, ascii, metrics);
             return;
         }
         OverlayMode::Tasks => {
@@ -2554,6 +2756,10 @@ fn render_modal_overlay(
             return;
         }
         OverlayMode::Work | OverlayMode::Remote => unreachable!(),
+        OverlayMode::Attention => {
+            render_attention_modal_body(frame, body_area, state, palette, ascii, regions);
+            return;
+        }
         OverlayMode::Plugins => {
             let (text, selected) = state.plugins.lines(
                 state.overlay_selected,
@@ -2594,8 +2800,9 @@ fn render_changes_modal_body(
     state: &ViewState,
     palette: &Palette,
     ascii: bool,
-    regions: &mut Vec<HitRegion>,
+    metrics: &mut LayoutMetrics,
 ) {
+    let regions = &mut metrics.regions;
     let split_horiz = area.width >= 96;
     let chunks = if split_horiz {
         Layout::default()
@@ -2611,6 +2818,11 @@ fn render_changes_modal_body(
 
     let list_area = chunks[0];
     let diff_area = chunks[1];
+    metrics.diff_rect = Some(diff_area);
+    regions.push(HitRegion {
+        rect: diff_area,
+        action: HitAction::FocusChangesDiff,
+    });
 
     let mut list_lines: Vec<Line<'_>> = Vec::new();
     let mut flat_idx: usize = 0;
@@ -2630,7 +2842,9 @@ fn render_changes_modal_body(
     let mut skip = window_start(total_rows, selected_row, list_area.height);
     let mut row_y: u16 = 0;
     if state.change_groups.is_empty() {
-        list_lines.push(Line::from(if state.selected_diff_lines.is_empty() {
+        list_lines.push(Line::from(if state.changes.loading {
+            " (loading Git changes...)"
+        } else if state.selected_diff_lines.is_empty() {
             " (not inside a git repository)"
         } else {
             " (cannot read Git changes)"
@@ -2642,13 +2856,18 @@ fn render_changes_modal_body(
             }
             let partial = if grp.truncated { "[partial] " } else { "" };
             let detached = if grp.detached_head { " [detached]" } else { "" };
+            let base = grp
+                .base_rev
+                .as_deref()
+                .map(|r| format!(" vs {}", r.get(..7).unwrap_or(r)))
+                .unwrap_or_default();
             let wt_dir = grp
                 .worktree_path
                 .file_name()
                 .and_then(|s| s.to_str())
                 .unwrap_or(".");
             let hdr = format!(
-                "{partial}{} / {} ({}{detached}) [{}]",
+                "{partial}{} / {} ({}{detached}{base}) [{}]",
                 grp.repo_name,
                 wt_dir,
                 grp.branch,
@@ -2673,7 +2892,12 @@ fn render_changes_modal_body(
                     skip -= 1;
                     continue;
                 }
-                list_lines.push(Line::from("   (clean worktree)"));
+                let empty_msg = if grp.base_rev.is_some() {
+                    "   (no changes from base)"
+                } else {
+                    "   (clean worktree)"
+                };
+                list_lines.push(Line::from(empty_msg));
                 row_y += 1;
                 continue;
             }
@@ -2689,10 +2913,17 @@ fn render_changes_modal_body(
                 let selected = flat_idx == state.overlay_selected;
                 let marker = if selected { ">" } else { " " };
                 let bin_tag = if item.binary { " [bin]" } else { "" };
+                let tag = if item.base_rev.is_some()
+                    && item.section != crate::git_changes::ChangeSection::Untracked
+                {
+                    "changed"
+                } else {
+                    item.section.short_tag()
+                };
                 let row_text = format!(
                     " {marker}[{}] {:<9} {}{bin_tag}",
                     item.status_letter,
-                    item.section.short_tag(),
+                    tag,
                     item.display_path()
                 );
                 let st = if selected {
@@ -2721,14 +2952,53 @@ fn render_changes_modal_body(
     }
     frame.render_widget(Paragraph::new(list_lines), list_area);
 
+    let total_diff = state.selected_diff_lines.len();
+    let diff_border_style = if ascii {
+        if state.changes.diff_focused {
+            Style::default().add_modifier(Modifier::BOLD)
+        } else {
+            Style::default()
+        }
+    } else if state.changes.diff_focused {
+        Style::default()
+            .fg(palette.accent_nav)
+            .add_modifier(Modifier::BOLD)
+    } else {
+        Style::default().fg(palette.border_inactive)
+    };
+    let diff_inner_h = diff_area
+        .height
+        .saturating_sub(if split_horiz { 0 } else { 1 }) as usize;
+    let max_scroll = total_diff.saturating_sub(diff_inner_h.max(1));
+    let scroll = state.changes.diff_scroll.min(max_scroll);
+    let diff_title = if state.changes.diff_loading {
+        " Unified Diff (loading...) ".to_string()
+    } else if total_diff > 0 {
+        let start = scroll + 1;
+        let end = (scroll + diff_inner_h.max(1)).min(total_diff);
+        let focus = if state.changes.diff_focused {
+            " [FOCUS]"
+        } else {
+            ""
+        };
+        format!(" Unified Diff ({start}-{end}/{total_diff}){focus} ")
+    } else if state.changes.diff_focused {
+        " Unified Diff [FOCUS] ".to_string()
+    } else {
+        " Unified Diff ".to_string()
+    };
+
     let mut diff_lines: Vec<Line<'_>> = Vec::new();
-    if state.selected_diff_lines.is_empty() {
+    if state.changes.diff_loading && state.selected_diff_lines.is_empty() {
+        diff_lines.push(Line::from(" Loading diff..."));
+    } else if state.selected_diff_lines.is_empty() {
         diff_lines.push(Line::from(" Select a changed file to view unified diff."));
     } else {
         for raw in state
             .selected_diff_lines
             .iter()
-            .take(diff_area.height as usize)
+            .skip(scroll)
+            .take(diff_inner_h.max(1))
         {
             let st = if ascii {
                 Style::default()
@@ -2753,8 +3023,133 @@ fn render_changes_modal_body(
             Borders::TOP
         })
         .border_set(active_border_set(state))
-        .title(" Unified Diff ");
+        .border_style(diff_border_style)
+        .title(diff_title);
     frame.render_widget(Paragraph::new(diff_lines).block(diff_block), diff_area);
+}
+
+fn render_attention_modal_body(
+    frame: &mut Frame<'_>,
+    area: Rect,
+    state: &ViewState,
+    palette: &Palette,
+    ascii: bool,
+    regions: &mut Vec<HitRegion>,
+) {
+    if area.height == 0 || area.width == 0 {
+        return;
+    }
+    let footer_h = u16::from(area.height >= 3);
+    let list_area = Rect::new(
+        area.x,
+        area.y,
+        area.width,
+        area.height.saturating_sub(footer_h),
+    );
+    let visible = state.attention.visible_items();
+    let selected_idx = state.overlay_selected.min(visible.len().saturating_sub(1));
+
+    let mut lines = Vec::new();
+    if visible.is_empty() {
+        let msg = if state.attention.snoozed_count() > 0 && !state.attention.show_snoozed {
+            format!(
+                " No active attention items ({} snoozed; press S to show).",
+                state.attention.snoozed_count()
+            )
+        } else {
+            " All clear: no agents, chats, workflows, or joins waiting for attention.".to_string()
+        };
+        lines.push(Line::from(msg));
+    } else {
+        for (idx, row_y, item) in visible_rows(&visible, selected_idx, list_area.height) {
+            let is_sel = idx == selected_idx;
+            let (left, trailing) = crate::attention::format_attention_row(
+                item,
+                is_sel,
+                list_area.width as usize,
+                ascii,
+            );
+            let left_w = Span::raw(&left).width();
+            let trailing_w = Span::raw(&trailing).width();
+            let pad = (list_area.width as usize).saturating_sub(left_w + trailing_w);
+            let row_style = if is_sel {
+                if ascii {
+                    Style::default().add_modifier(Modifier::BOLD | Modifier::REVERSED)
+                } else {
+                    Style::default()
+                        .bg(palette.selection_bg)
+                        .fg(palette.selection_fg)
+                        .add_modifier(Modifier::BOLD)
+                }
+            } else {
+                Style::default()
+            };
+            let status_style = if is_sel {
+                row_style
+            } else {
+                activity_style(item.status, ascii, palette)
+            };
+            let row_rect = Rect::new(list_area.x, list_area.y + row_y, list_area.width, 1);
+            regions.push(HitRegion {
+                rect: row_rect,
+                action: HitAction::SelectAttentionRow(idx),
+            });
+            lines.push(Line::from(vec![
+                Span::styled(left, row_style),
+                Span::styled(" ".repeat(pad), row_style),
+                Span::styled(trailing, status_style),
+            ]));
+        }
+    }
+    frame.render_widget(Paragraph::new(lines), list_area);
+
+    if footer_h > 0 {
+        let foot_y = list_area.y + list_area.height;
+        let snooze_toggle_lbl = if state.attention.show_snoozed {
+            "[S Hide snoozed]"
+        } else {
+            "[S Show snoozed]"
+        };
+        let buttons: &[(&str, HitAction)] = &[
+            ("[Enter Open]", HitAction::SelectAttentionRow(selected_idx)),
+            ("[a Approve]", HitAction::AttentionApprove),
+            ("[r Reply]", HitAction::AttentionReply),
+            ("[s Snooze]", HitAction::AttentionSnooze),
+            (snooze_toggle_lbl, HitAction::AttentionToggleSnoozed),
+        ];
+        let mut x = area.x;
+        let mut spans = Vec::new();
+        let btn_style = if ascii {
+            Style::default().add_modifier(Modifier::BOLD)
+        } else {
+            Style::default()
+                .fg(palette.accent_pty)
+                .add_modifier(Modifier::BOLD)
+        };
+        for (i, &(label, action)) in buttons.iter().enumerate() {
+            let w = label.chars().count() as u16;
+            if x.saturating_add(w) > area.right() {
+                break;
+            }
+            if i > 0 {
+                spans.push(Span::raw(" "));
+                x = x.saturating_add(1);
+                if x.saturating_add(w) > area.right() {
+                    break;
+                }
+            }
+            regions.push(HitRegion {
+                rect: Rect::new(x, foot_y, w, 1),
+                action,
+            });
+            spans.push(Span::styled(label, btn_style));
+            x = x.saturating_add(w);
+        }
+        frame.render_widget(
+            Paragraph::new(Line::from(spans)),
+            Rect::new(area.x, foot_y, area.width, 1),
+        );
+    }
 }
 
 fn render_tasks_modal_body(

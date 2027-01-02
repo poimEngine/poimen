@@ -67,6 +67,8 @@ pub enum Action {
     OpenBacklogOverlay,
     OpenRunsOverlay,
     OpenEventsOverlay,
+    OpenAccountsOverlay,
+    OpenFanout,
     OpenChat,
     OpenHelpOverlay,
     EnterHistory,
@@ -78,6 +80,12 @@ pub enum Action {
     HistorySearch(String),
     /// `true` moves to the next older match.
     HistoryJump(bool),
+    /// Enter, switch, or clear visual selection in `FocusMode::History` (`v`/`V`/`Esc`).
+    HistoryVisual(Option<crate::selection::SelectionMode>),
+    /// Move the visual copy-mode cursor inside `FocusMode::History`.
+    HistoryCursor(crate::selection::HistoryCursorMove),
+    /// Copy the active visual selection in `FocusMode::History` (`y` / `Enter`).
+    HistoryYank,
     ExitHistory,
     StopSession,
     StopPane(poimen_domain::session::SessionId),
@@ -106,6 +114,8 @@ pub struct InputRouter {
     rename_target: Option<String>,
     /// The search typed after `/` in `FocusMode::History`.
     history_query: Option<String>,
+    /// Whether visual copy-mode (`v`/`V`) is active inside `FocusMode::History`.
+    history_visual: bool,
     keymap: KeymapConfig,
 }
 
@@ -125,6 +135,7 @@ impl InputRouter {
             filter_input: String::new(),
             rename_target: None,
             history_query: None,
+            history_visual: false,
             keymap,
         }
     }
@@ -183,11 +194,17 @@ impl InputRouter {
     pub fn enter_history(&mut self) -> Action {
         self.prefix_armed = false;
         self.history_query = None;
+        self.history_visual = false;
         self.focus = FocusMode::History;
         Action::EnterHistory
     }
 
+    pub fn set_history_visual(&mut self, active: bool) {
+        self.history_visual = active;
+    }
+
     fn handle_history_key(&mut self, key: KeyEvent) -> Action {
+        use crate::selection::{HistoryCursorMove, SelectionMode};
         if let Some(query) = &mut self.history_query {
             match key.code {
                 KeyCode::Esc => self.history_query = None,
@@ -211,10 +228,54 @@ impl InputRouter {
             return Action::HistoryQuery(self.history_query.clone());
         }
         let page = 10;
+        if self.history_visual {
+            match key.code {
+                KeyCode::Esc => {
+                    self.history_visual = false;
+                    return Action::HistoryVisual(None);
+                }
+                KeyCode::Char('y') | KeyCode::Enter => {
+                    self.history_visual = false;
+                    return Action::HistoryYank;
+                }
+                KeyCode::Char('v') => return Action::HistoryVisual(Some(SelectionMode::Char)),
+                KeyCode::Char('V') => return Action::HistoryVisual(Some(SelectionMode::Line)),
+                KeyCode::Left | KeyCode::Char('h') => {
+                    return Action::HistoryCursor(HistoryCursorMove::Left);
+                }
+                KeyCode::Right | KeyCode::Char('l') => {
+                    return Action::HistoryCursor(HistoryCursorMove::Right);
+                }
+                KeyCode::Up | KeyCode::Char('k') => {
+                    return Action::HistoryCursor(HistoryCursorMove::Up);
+                }
+                KeyCode::Down | KeyCode::Char('j') => {
+                    return Action::HistoryCursor(HistoryCursorMove::Down);
+                }
+                KeyCode::Char('0') | KeyCode::Home => {
+                    return Action::HistoryCursor(HistoryCursorMove::LineStart);
+                }
+                KeyCode::Char('$') | KeyCode::End => {
+                    return Action::HistoryCursor(HistoryCursorMove::LineEnd);
+                }
+                KeyCode::Char('w') => return Action::HistoryCursor(HistoryCursorMove::WordForward),
+                KeyCode::Char('b') => return Action::HistoryCursor(HistoryCursorMove::WordBack),
+                _ => {}
+            }
+        }
         match key.code {
             KeyCode::Esc | KeyCode::Char('q') => {
+                self.history_visual = false;
                 self.focus = FocusMode::Pty;
                 Action::ExitHistory
+            }
+            KeyCode::Char('v') => {
+                self.history_visual = true;
+                Action::HistoryVisual(Some(SelectionMode::Char))
+            }
+            KeyCode::Char('V') => {
+                self.history_visual = true;
+                Action::HistoryVisual(Some(SelectionMode::Line))
             }
             KeyCode::PageUp => Action::HistoryScroll(page),
             KeyCode::PageDown => Action::HistoryScroll(-page),
@@ -725,10 +786,47 @@ fn matches_binding(code: KeyCode, spec: &str) -> bool {
     }
 }
 
-/// Encode a crossterm `KeyEvent` into VT/xterm input bytes for the PTY.
+/// Standard xterm modifier parameter (`1 + shift(1) + alt(2) + ctrl(4)`), or `None` when unmodified.
+fn xterm_modifier_param(modifiers: KeyModifiers) -> Option<u8> {
+    let mut bits = 0u8;
+    if modifiers.contains(KeyModifiers::SHIFT) {
+        bits |= 1;
+    }
+    if modifiers.contains(KeyModifiers::ALT) {
+        bits |= 2;
+    }
+    if modifiers.contains(KeyModifiers::CONTROL) {
+        bits |= 4;
+    }
+    (bits != 0).then_some(bits + 1)
+}
+
+fn push_csi_final(out: &mut Vec<u8>, modifiers: KeyModifiers, final_byte: u8) {
+    match xterm_modifier_param(modifiers) {
+        Some(m) => out.extend_from_slice(format!("\x1b[1;{m}{}", final_byte as char).as_bytes()),
+        None => out.extend_from_slice(&[0x1b, b'[', final_byte]),
+    }
+}
+
+fn push_csi_tilde(out: &mut Vec<u8>, modifiers: KeyModifiers, code: u8) {
+    match xterm_modifier_param(modifiers) {
+        Some(m) => out.extend_from_slice(format!("\x1b[{code};{m}~").as_bytes()),
+        None => out.extend_from_slice(format!("\x1b[{code}~").as_bytes()),
+    }
+}
+
+fn push_ss3_or_csi(out: &mut Vec<u8>, modifiers: KeyModifiers, final_byte: u8) {
+    match xterm_modifier_param(modifiers) {
+        Some(m) => out.extend_from_slice(format!("\x1b[1;{m}{}", final_byte as char).as_bytes()),
+        None => out.extend_from_slice(&[0x1b, b'O', final_byte]),
+    }
+}
+
+/// Encode a crossterm `KeyEvent` into VT/xterm/CSI-u input bytes for the PTY (#639).
 pub fn encode_key_event(key: KeyEvent) -> Vec<u8> {
     let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
     let alt = key.modifiers.contains(KeyModifiers::ALT);
+    let shift = key.modifiers.contains(KeyModifiers::SHIFT);
     let mut out = Vec::new();
     match key.code {
         KeyCode::Char(c) => {
@@ -738,6 +836,8 @@ pub fn encode_key_event(key: KeyEvent) -> Vec<u8> {
             if ctrl {
                 if let Some(b) = ctrl_byte(c) {
                     out.push(b);
+                } else if let Some(m) = xterm_modifier_param(key.modifiers) {
+                    out.extend_from_slice(format!("\x1b[{};{m}u", c as u32).as_bytes());
                 }
             } else {
                 let mut buf = [0u8; 4];
@@ -745,48 +845,89 @@ pub fn encode_key_event(key: KeyEvent) -> Vec<u8> {
             }
         }
         KeyCode::Enter => {
-            if alt {
-                out.push(0x1b);
+            if shift || ctrl {
+                if let Some(m) = xterm_modifier_param(key.modifiers) {
+                    out.extend_from_slice(format!("\x1b[13;{m}u").as_bytes());
+                } else {
+                    out.push(b'\r');
+                }
+            } else {
+                if alt {
+                    out.push(0x1b);
+                }
+                out.push(b'\r');
             }
-            out.push(b'\r');
         }
         KeyCode::Backspace => {
-            if alt {
+            if ctrl && !alt && !shift {
+                out.push(0x08);
+            } else if ctrl || shift {
+                if let Some(m) = xterm_modifier_param(key.modifiers) {
+                    out.extend_from_slice(format!("\x1b[127;{m}u").as_bytes());
+                } else {
+                    out.push(0x7f);
+                }
+            } else {
+                if alt {
+                    out.push(0x1b);
+                }
+                out.push(0x7f);
+            }
+        }
+        KeyCode::Tab => {
+            if ctrl || alt {
+                if let Some(m) = xterm_modifier_param(key.modifiers) {
+                    out.extend_from_slice(format!("\x1b[9;{m}u").as_bytes());
+                }
+            } else if shift {
+                out.extend_from_slice(b"\x1b[Z");
+            } else {
+                out.push(b'\t');
+            }
+        }
+        KeyCode::BackTab => {
+            if ctrl || alt {
+                if let Some(m) = xterm_modifier_param(key.modifiers | KeyModifiers::SHIFT) {
+                    out.extend_from_slice(format!("\x1b[9;{m}u").as_bytes());
+                }
+            } else {
+                out.extend_from_slice(b"\x1b[Z");
+            }
+        }
+        KeyCode::Esc => {
+            if ctrl || alt || shift {
+                if let Some(m) = xterm_modifier_param(key.modifiers) {
+                    out.extend_from_slice(format!("\x1b[27;{m}u").as_bytes());
+                }
+            } else {
                 out.push(0x1b);
             }
-            out.push(0x7f);
         }
-        KeyCode::Tab => out.push(b'\t'),
-        KeyCode::BackTab => out.extend_from_slice(b"\x1b[Z"),
-        KeyCode::Esc => out.push(0x1b),
-        KeyCode::Up => out.extend_from_slice(b"\x1b[A"),
-        KeyCode::Down => out.extend_from_slice(b"\x1b[B"),
-        KeyCode::Right => out.extend_from_slice(b"\x1b[C"),
-        KeyCode::Left => out.extend_from_slice(b"\x1b[D"),
-        KeyCode::Home => out.extend_from_slice(b"\x1b[H"),
-        KeyCode::End => out.extend_from_slice(b"\x1b[F"),
-        KeyCode::Insert => out.extend_from_slice(b"\x1b[2~"),
-        KeyCode::Delete => out.extend_from_slice(b"\x1b[3~"),
-        KeyCode::PageUp => out.extend_from_slice(b"\x1b[5~"),
-        KeyCode::PageDown => out.extend_from_slice(b"\x1b[6~"),
-        KeyCode::F(n) => {
-            let seq: &[u8] = match n {
-                1 => b"\x1bOP",
-                2 => b"\x1bOQ",
-                3 => b"\x1bOR",
-                4 => b"\x1bOS",
-                5 => b"\x1b[15~",
-                6 => b"\x1b[17~",
-                7 => b"\x1b[18~",
-                8 => b"\x1b[19~",
-                9 => b"\x1b[20~",
-                10 => b"\x1b[21~",
-                11 => b"\x1b[23~",
-                12 => b"\x1b[24~",
-                _ => b"",
-            };
-            out.extend_from_slice(seq);
-        }
+        KeyCode::Up => push_csi_final(&mut out, key.modifiers, b'A'),
+        KeyCode::Down => push_csi_final(&mut out, key.modifiers, b'B'),
+        KeyCode::Right => push_csi_final(&mut out, key.modifiers, b'C'),
+        KeyCode::Left => push_csi_final(&mut out, key.modifiers, b'D'),
+        KeyCode::Home => push_csi_final(&mut out, key.modifiers, b'H'),
+        KeyCode::End => push_csi_final(&mut out, key.modifiers, b'F'),
+        KeyCode::Insert => push_csi_tilde(&mut out, key.modifiers, 2),
+        KeyCode::Delete => push_csi_tilde(&mut out, key.modifiers, 3),
+        KeyCode::PageUp => push_csi_tilde(&mut out, key.modifiers, 5),
+        KeyCode::PageDown => push_csi_tilde(&mut out, key.modifiers, 6),
+        KeyCode::F(n) => match n {
+            1 => push_ss3_or_csi(&mut out, key.modifiers, b'P'),
+            2 => push_ss3_or_csi(&mut out, key.modifiers, b'Q'),
+            3 => push_ss3_or_csi(&mut out, key.modifiers, b'R'),
+            4 => push_ss3_or_csi(&mut out, key.modifiers, b'S'),
+            5 => push_csi_tilde(&mut out, key.modifiers, 15),
+            6 => push_csi_tilde(&mut out, key.modifiers, 17),
+            7 => push_csi_tilde(&mut out, key.modifiers, 18),
+            8 => push_csi_tilde(&mut out, key.modifiers, 19),
+            9 => push_csi_tilde(&mut out, key.modifiers, 20),
+            10 => push_csi_tilde(&mut out, key.modifiers, 21),
+            11 => push_csi_tilde(&mut out, key.modifiers, 23),
+            12 => push_csi_tilde(&mut out, key.modifiers, 24),
+            _ => {}
+        },
         _ => {}
     }
     out
@@ -801,7 +942,7 @@ fn ctrl_byte(c: char) -> Option<u8> {
         '\\' => Some(0x1c),
         ']' => Some(0x1d),
         '^' => Some(0x1e),
-        '_' => Some(0x1f),
+        '_' | '/' => Some(0x1f),
         '?' => Some(0x7f),
         _ => None,
     }
@@ -928,5 +1069,84 @@ mod tests {
             assert_eq!(got, want, "{c}");
             assert_eq!(router.focus, FocusMode::Pty);
         }
+    }
+
+    #[test]
+    fn encode_key_event_preserves_xterm_modifiers_and_csi_u_enter() {
+        let enc = |code, mods| encode_key_event(KeyEvent::new(code, mods));
+        // Unmodified keys stay backward compatible.
+        assert_eq!(enc(KeyCode::Enter, KeyModifiers::NONE), b"\r");
+        assert_eq!(enc(KeyCode::Enter, KeyModifiers::ALT), b"\x1b\r");
+        assert_eq!(enc(KeyCode::Up, KeyModifiers::NONE), b"\x1b[A");
+        assert_eq!(enc(KeyCode::F(1), KeyModifiers::NONE), b"\x1bOP");
+        assert_eq!(enc(KeyCode::Delete, KeyModifiers::NONE), b"\x1b[3~");
+
+        // Modified Enter uses CSI-u so Claude Code / OpenCode / Codex / Neovim see Shift+Enter.
+        assert_eq!(enc(KeyCode::Enter, KeyModifiers::SHIFT), b"\x1b[13;2u");
+        assert_eq!(enc(KeyCode::Enter, KeyModifiers::CONTROL), b"\x1b[13;5u");
+        assert_eq!(
+            enc(KeyCode::Enter, KeyModifiers::CONTROL | KeyModifiers::SHIFT),
+            b"\x1b[13;6u"
+        );
+
+        // Modified arrows, Home/End, Delete, PageUp, F-keys emit xterm modifier codes.
+        assert_eq!(enc(KeyCode::Left, KeyModifiers::CONTROL), b"\x1b[1;5D");
+        assert_eq!(enc(KeyCode::Right, KeyModifiers::CONTROL), b"\x1b[1;5C");
+        assert_eq!(enc(KeyCode::Up, KeyModifiers::SHIFT), b"\x1b[1;2A");
+        assert_eq!(enc(KeyCode::Down, KeyModifiers::ALT), b"\x1b[1;3B");
+        assert_eq!(enc(KeyCode::Home, KeyModifiers::CONTROL), b"\x1b[1;5H");
+        assert_eq!(enc(KeyCode::End, KeyModifiers::SHIFT), b"\x1b[1;2F");
+        assert_eq!(enc(KeyCode::Delete, KeyModifiers::CONTROL), b"\x1b[3;5~");
+        assert_eq!(enc(KeyCode::PageUp, KeyModifiers::SHIFT), b"\x1b[5;2~");
+        assert_eq!(enc(KeyCode::F(1), KeyModifiers::SHIFT), b"\x1b[1;2P");
+        assert_eq!(enc(KeyCode::F(5), KeyModifiers::CONTROL), b"\x1b[15;5~");
+        assert_eq!(enc(KeyCode::Tab, KeyModifiers::CONTROL), b"\x1b[9;5u");
+        assert_eq!(enc(KeyCode::Backspace, KeyModifiers::CONTROL), b"\x08");
+        assert_eq!(enc(KeyCode::Char('/'), KeyModifiers::CONTROL), b"\x1f");
+    }
+
+    #[test]
+    fn history_visual_mode_supports_char_line_motion_yank_and_two_step_escape() {
+        use crate::selection::{HistoryCursorMove, SelectionMode};
+        let mut router = InputRouter::default();
+        let key = |code| KeyEvent::new(code, KeyModifiers::NONE);
+        router.enter_history();
+        assert_eq!(
+            router.handle_key(key(KeyCode::Char('v'))),
+            Action::HistoryVisual(Some(SelectionMode::Char))
+        );
+        assert_eq!(
+            router.handle_key(key(KeyCode::Char('l'))),
+            Action::HistoryCursor(HistoryCursorMove::Right)
+        );
+        assert_eq!(
+            router.handle_key(key(KeyCode::Char('w'))),
+            Action::HistoryCursor(HistoryCursorMove::WordForward)
+        );
+        assert_eq!(
+            router.handle_key(key(KeyCode::Char('V'))),
+            Action::HistoryVisual(Some(SelectionMode::Line))
+        );
+        // First Esc cancels visual mode while staying in History.
+        assert_eq!(
+            router.handle_key(key(KeyCode::Esc)),
+            Action::HistoryVisual(None)
+        );
+        assert_eq!(router.focus, FocusMode::History);
+        // Second Esc exits History to Pty.
+        assert_eq!(router.handle_key(key(KeyCode::Esc)), Action::ExitHistory);
+        assert_eq!(router.focus, FocusMode::Pty);
+
+        // Enter visual mode again and yank with `y`.
+        router.enter_history();
+        assert_eq!(
+            router.handle_key(key(KeyCode::Char('v'))),
+            Action::HistoryVisual(Some(SelectionMode::Char))
+        );
+        assert_eq!(
+            router.handle_key(key(KeyCode::Char('y'))),
+            Action::HistoryYank
+        );
+        assert_eq!(router.focus, FocusMode::History);
     }
 }

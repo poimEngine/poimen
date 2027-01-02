@@ -45,7 +45,7 @@ impl Output {
 }
 
 fn lookup(conn: &Connection, run: Uuid, attempt: Uuid) -> Result<Option<Output>> {
-    let val = conn
+    let mut val = conn
         .query_row(
             "SELECT input_revision,format,payload,sha256 FROM pattern_outputs
          WHERE run_uid=?1 AND attempt_uid=?2",
@@ -61,7 +61,19 @@ fn lookup(conn: &Connection, run: Uuid, attempt: Uuid) -> Result<Option<Output>>
             },
         )
         .optional()?;
-    if let Some(output) = &val {
+    if let Some(output) = &mut val {
+        if output.payload.is_empty()
+            && let Some(scope) = conn
+                .query_row(
+                    "SELECT scope FROM flow_output_refs WHERE attempt=? AND run=? AND digest=?",
+                    params![attempt.to_string(), run.to_string(), output.sha256],
+                    |r| r.get::<_, String>(0),
+                )
+                .optional()?
+        {
+            output.payload = super::library::outputs::read(conn, &scope, &output.sha256)?;
+        }
+
         output.validate()?;
     }
     Ok(val)
@@ -242,7 +254,20 @@ impl Store {
             }
             return Ok(());
         }
-        self.conn.execute(
+        let scope = super::library::outputs::stage(&self.conn, run, output)?;
+        let tx = self.conn.unchecked_transaction()?;
+        if let Some(scope) = &scope {
+            tx.execute(
+                "INSERT INTO flow_output_refs VALUES(?,?,?,?)",
+                params![
+                    output.attempt_uid.to_string(),
+                    scope,
+                    output.sha256,
+                    run.to_string()
+                ],
+            )?;
+        }
+        tx.execute(
             "INSERT INTO pattern_outputs(attempt_uid,run_uid,format,input_revision,payload,sha256)
              VALUES(?1,?2,?3,?4,?5,?6)",
             params![
@@ -250,10 +275,15 @@ impl Store {
                 run.to_string(),
                 output.format,
                 output.input_revision,
-                output.payload,
+                if scope.is_some() {
+                    ""
+                } else {
+                    output.payload.as_str()
+                },
                 output.sha256
             ],
         )?;
+        tx.commit()?;
         Ok(())
     }
 

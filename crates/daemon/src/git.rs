@@ -141,6 +141,23 @@ fn identity(path: &Path) -> Option<(u64, u64)> {
         .map(|m| (m.dev(), m.ino()))
 }
 
+/// Accept only a safe Git revision token that cannot be parsed as an option or range.
+pub(crate) fn validate_base_rev(rev: &str) -> Outcome<&str> {
+    if rev.is_empty()
+        || rev.len() > 128
+        || rev.starts_with('-')
+        || rev.contains("..")
+        || rev.contains("@{")
+        || rev.contains("//")
+        || !rev.bytes().all(|b| {
+            b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-' | b'/' | b'~' | b'^')
+        })
+    {
+        return Err("invalid_request");
+    }
+    Ok(rev)
+}
+
 /// Accept only a plain relative path that cannot reach Git's own directory.
 pub(crate) fn relative(path: &GitPath) -> Outcome<PathBuf> {
     let bytes = path.bytes().ok_or("invalid_request")?;
@@ -159,7 +176,7 @@ pub(crate) fn relative(path: &GitPath) -> Outcome<PathBuf> {
     }
 }
 
-fn git(worktree: &Path) -> Command {
+pub(crate) fn git(worktree: &Path) -> Command {
     let mut command = plain(worktree);
     command
         // Reading must not run the program a repository names as its monitor.
@@ -367,6 +384,154 @@ impl Call<'_> {
         Ok(hash.finalize().iter().map(|b| format!("{b:02x}")).collect())
     }
 
+    fn resolve_base_commit(&self, worktree: &Path, rev: &str) -> Outcome<String> {
+        let rev = validate_base_rev(rev)?;
+        let spec = format!("{rev}^{{commit}}");
+        let (out, truncated) = self
+            .output(
+                git(worktree).args(["rev-parse", "--verify", "--end-of-options", &spec]),
+                128,
+            )?
+            .ok_or("invalid_request")?;
+        if truncated {
+            return Err("invalid_request");
+        }
+        let oid = String::from_utf8_lossy(&out).trim().to_string();
+        if oid.len() < 4 || !oid.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err("invalid_request");
+        }
+        Ok(oid)
+    }
+
+    fn branch_head(&self, worktree: &Path) -> Outcome<(String, bool)> {
+        if let Some((out, _)) = self.output(
+            git(worktree).args(["symbolic-ref", "--short", "-q", "HEAD"]),
+            1024,
+        )? {
+            let name = String::from_utf8_lossy(&out).trim().to_string();
+            if !name.is_empty() {
+                return Ok((printable(&name), false));
+            }
+        }
+        Ok(("HEAD (detached)".into(), true))
+    }
+
+    pub(crate) fn status_since(&self, worktree: &Path, base_rev: Option<&str>) -> Outcome<Status> {
+        let Some(rev) = base_rev else {
+            return self.status(worktree);
+        };
+        let commit = self.resolve_base_commit(worktree, rev)?;
+        let version = self.version(worktree)?;
+        let (branch, detached) = self.branch_head(worktree)?;
+        let (out, mut truncated) = self
+            .output(
+                git(worktree).args([
+                    "diff",
+                    "--name-status",
+                    "-z",
+                    "-M",
+                    "--no-ext-diff",
+                    &commit,
+                    "--",
+                ]),
+                STATUS_BYTES,
+            )?
+            .ok_or("git_failed")?;
+        let mut entries: Vec<(GitSection, Vec<u8>, GitEntry)> = Vec::new();
+        let mut fields = out
+            .split_inclusive(|&b| b == 0)
+            .filter_map(|f| f.strip_suffix(&[0]));
+        while let Some(code) = fields.next() {
+            let Some(&first) = code.first() else {
+                continue;
+            };
+            let letter = first as char;
+            let (old_path, path) = if matches!(letter, 'R' | 'C') {
+                let (Some(old), Some(new)) = (fields.next(), fields.next()) else {
+                    truncated = true;
+                    break;
+                };
+                (Some(old), new)
+            } else {
+                let Some(path) = fields.next() else {
+                    truncated = true;
+                    break;
+                };
+                (None, path)
+            };
+            if path.is_empty() {
+                continue;
+            }
+            if path.len() > MAX_PATH || old_path.is_some_and(|p| p.len() > MAX_PATH) {
+                truncated = true;
+                continue;
+            }
+            if entries.len() >= MAX_ENTRIES {
+                truncated = true;
+                break;
+            }
+            entries.push((
+                GitSection::Unstaged,
+                path.to_vec(),
+                GitEntry {
+                    path: GitPath::new(path),
+                    renamed_from: old_path.filter(|_| letter == 'R').map(GitPath::new),
+                    section: GitSection::Unstaged,
+                    letter,
+                    binary: false,
+                },
+            ));
+        }
+
+        // Include untracked non-ignored files created in the worktree too.
+        if !truncated {
+            let (others, others_cut) = self
+                .output(
+                    git(worktree).args(["ls-files", "--others", "--exclude-standard", "-z"]),
+                    STATUS_BYTES,
+                )?
+                .ok_or("git_failed")?;
+            truncated |= others_cut;
+            for path in others
+                .split_inclusive(|&b| b == 0)
+                .filter_map(|f| f.strip_suffix(&[0]))
+            {
+                if path.is_empty() {
+                    continue;
+                }
+                if path.len() > MAX_PATH {
+                    truncated = true;
+                    continue;
+                }
+                if entries.len() >= MAX_ENTRIES {
+                    truncated = true;
+                    break;
+                }
+                let binary = prefix(worktree, Path::new(OsStr::from_bytes(path)), BINARY_BYTES)
+                    .is_ok_and(|(bytes, _)| bytes.contains(&0));
+                entries.push((
+                    GitSection::Untracked,
+                    path.to_vec(),
+                    GitEntry {
+                        path: GitPath::new(path),
+                        renamed_from: None,
+                        section: GitSection::Untracked,
+                        letter: 'U',
+                        binary,
+                    },
+                ));
+            }
+        }
+        entries.sort_by(|a, b| (a.0, &a.1).cmp(&(b.0, &b.1)));
+        Ok(Status {
+            branch,
+            detached,
+            version,
+            truncated,
+            entries: entries.into_iter().map(|(_, _, e)| e).collect(),
+        })
+    }
+
     pub(crate) fn status(&self, worktree: &Path) -> Outcome<Status> {
         // Read first: a change in between makes a later write conflict.
         let version = self.version(worktree)?;
@@ -472,6 +637,7 @@ impl Call<'_> {
         path: &Path,
         renamed_from: Option<&Path>,
         section: GitSection,
+        base_rev: Option<&str>,
         limit: usize,
     ) -> Outcome<Diff> {
         let binary = || Diff {
@@ -513,7 +679,10 @@ impl Call<'_> {
             "--no-ext-diff",
             "--no-textconv",
         ]);
-        if section == GitSection::Staged {
+        if let Some(rev) = base_rev {
+            let commit = self.resolve_base_commit(worktree, rev)?;
+            command.arg(commit);
+        } else if section == GitSection::Staged {
             command.arg("--cached");
         }
         command.arg("--").arg(path).args(renamed_from);
@@ -656,5 +825,32 @@ mod tests {
         std::fs::create_dir(&path).unwrap();
         assert_eq!(service.locate("operator", "w1", id), Err("not_found"));
         std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn base_rev_rejects_flags_ranges_and_control_bytes() {
+        for bad in [
+            "",
+            "-a",
+            "--all",
+            "HEAD..main",
+            "HEAD@{1}",
+            "a//b",
+            "HEAD\n",
+            "HEAD main",
+            &"a".repeat(129),
+        ] {
+            assert!(validate_base_rev(bad).is_err(), "{bad:?}");
+        }
+        for good in [
+            "HEAD",
+            "main",
+            "origin/main",
+            "3f2c1a0",
+            "HEAD~1",
+            "v1.0-beta.1",
+        ] {
+            assert_eq!(validate_base_rev(good), Ok(good));
+        }
     }
 }

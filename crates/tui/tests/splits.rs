@@ -135,7 +135,7 @@ fn multi_pane_layout_and_zoom_render_cleanly_at_80x24_and_140x40() {
                 agent_provider: None,
                 names: Default::default(),
                 mark: None,
-                activity: AgentActivity::Idle,
+                activity: AgentActivity::Ongoing,
             },
             SessionSummary {
                 id: s2,
@@ -151,7 +151,7 @@ fn multi_pane_layout_and_zoom_render_cleanly_at_80x24_and_140x40() {
                 agent_provider: None,
                 names: Default::default(),
                 mark: None,
-                activity: AgentActivity::Idle,
+                activity: AgentActivity::Ongoing,
             },
         ],
         selected: 1,
@@ -184,6 +184,7 @@ fn multi_pane_layout_and_zoom_render_cleanly_at_80x24_and_140x40() {
         read_only_panes: Default::default(),
         change_groups: Vec::new(),
         selected_diff_lines: Vec::new(),
+        changes: Default::default(),
         fleet: Default::default(),
         pending: Vec::new(),
         pending_confirm: None,
@@ -195,6 +196,8 @@ fn multi_pane_layout_and_zoom_render_cleanly_at_80x24_and_140x40() {
         catalog_lines: Vec::new(),
         catalog_pending: None,
         history: None,
+        selection: None,
+        attention: Default::default(),
         pattern_rows: Vec::new(),
     };
 
