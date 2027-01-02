@@ -63,6 +63,8 @@ struct DaemonConn {
     pending_directory: Option<Directory>,
     /// When any client last looked at each session (#71), from the latest list.
     seen: BTreeMap<SessionId, u64>,
+    /// Background canonical activity last reported by each session's holder via the daemon (#642).
+    reported_activity: BTreeMap<SessionId, poimen_protocol::SessionActivity>,
     coordination: bool,
     close_empty: bool,
 }
@@ -100,6 +102,7 @@ impl DaemonConn {
             next_id: 1,
             pending_directory: None,
             seen: BTreeMap::new(),
+            reported_activity: BTreeMap::new(),
             coordination: false,
             close_empty: false,
         };
@@ -716,6 +719,10 @@ fn load_sessions(
                 .iter()
                 .filter_map(|s| Some((s.id, s.seen_at_ms?)))
                 .collect();
+            daemon.reported_activity = sessions
+                .iter()
+                .filter_map(|s| Some((s.id, s.activity?)))
+                .collect();
             sessions
                 .into_iter()
                 .filter(|s| {
@@ -736,10 +743,14 @@ fn load_sessions(
                         Some(t) => (Some(t.workspace), Some(t.tab), Some(t.pane.to_string())),
                         None => (None, None, None),
                     };
+                    let initial_activity = s
+                        .activity
+                        .map(AgentActivity::from)
+                        .unwrap_or(AgentActivity::UnknownStale);
                     let (memory_bytes, activity) = prev_map
                         .get(&s.id)
                         .copied()
-                        .unwrap_or((None, AgentActivity::Unknown));
+                        .unwrap_or((None, initial_activity));
                     let agent = agent_by_session.get(&s.id).copied();
                     let names = SessionNames {
                         workspace: workspace.and_then(|w| labels.get(&w.to_string()).cloned()),
@@ -1826,10 +1837,12 @@ pub fn run_tui(runtime_dir: &Path, poimen_exe: &Path, ascii_only: bool) -> Resul
                     .contains_key(&s.id)
                     .then(|| state.screens.get(&s.id))
                     .flatten();
-                let act = tracker.observe(
+                let reported = daemon.reported_activity.get(&s.id).copied();
+                let act = tracker.observe_with_reported(
                     s.id,
                     &s.state,
                     screen,
+                    reported,
                     has_wait,
                     focused_id == Some(s.id),
                     now,
@@ -6687,6 +6700,7 @@ mod tests {
             next_id: 1,
             pending_directory: None,
             seen: BTreeMap::new(),
+            reported_activity: BTreeMap::new(),
             coordination: false,
             close_empty: false,
         };
@@ -6749,6 +6763,7 @@ mod tests {
                 next_id: 1,
                 pending_directory: None,
                 seen: BTreeMap::new(),
+                reported_activity: BTreeMap::new(),
                 coordination: false,
                 close_empty: false,
             };

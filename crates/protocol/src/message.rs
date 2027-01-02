@@ -1094,6 +1094,9 @@ pub struct SessionInfo {
     /// How the holder finished reading the terminal after the exit, when the daemon saw it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub drain: Option<crate::holder::DrainInfo>,
+    /// Canonical background session activity reported by the holder (`00 §3`, #642).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub activity: Option<crate::SessionActivity>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

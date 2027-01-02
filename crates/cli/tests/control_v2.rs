@@ -409,6 +409,7 @@ fn older_daemon_or_missing_capability_receives_no_incompatible_request() {
                     }),
                     seen_at_ms: None,
                     drain: None,
+                    activity: None,
                 };
                 write_frame(
                     &mut stream,

@@ -11,6 +11,11 @@ pub fn provider_mark(provider: &str) -> &'static str {
         "claude" => "Cl",
         "codex" => "Cx",
         "gemini" => "Gm",
+        "opencode" => "Oc",
+        "copilot" | "github-copilot" => "Cp",
+        "cursor" | "cursor-agent" => "Cu",
+        "aider" => "Ai",
+        "pi" => "Pi",
         _ => "AI",
     }
 }
@@ -21,6 +26,11 @@ pub fn process_mark(comm: &str) -> Option<&'static str> {
         "claude" => "Cl",
         "codex" => "Cx",
         "gemini" => "Gm",
+        "opencode" => "Oc",
+        "copilot" | "github-copilot" => "Cp",
+        "cursor-agent" | "cursor" => "Cu",
+        "aider" => "Ai",
+        "pi" => "Pi",
         "go" | "gopls" | "dlv" => "Go",
         "cargo" | "rustc" | "rustup" | "rust-analyzer" => "Rs",
         "python" | "Python" | "python3" | "pypy3" | "uv" | "pip" => "Py",
@@ -35,7 +45,7 @@ pub fn process_mark(comm: &str) -> Option<&'static str> {
 }
 
 fn is_agent(mark: &str) -> bool {
-    matches!(mark, "Cl" | "Cx" | "Gm")
+    matches!(mark, "Cl" | "Cx" | "Gm" | "Oc" | "Cp" | "Cu" | "Ai" | "Pi")
 }
 
 fn is_shell(comm: &str) -> bool {
@@ -101,15 +111,24 @@ mod tests {
         assert_eq!(provider_mark("Claude"), "Cl");
         assert_eq!(provider_mark("codex"), "Cx");
         assert_eq!(provider_mark("gemini"), "Gm");
+        assert_eq!(provider_mark("opencode"), "Oc");
+        assert_eq!(provider_mark("copilot"), "Cp");
+        assert_eq!(provider_mark("cursor-agent"), "Cu");
+        assert_eq!(provider_mark("aider"), "Ai");
+        assert_eq!(provider_mark("pi"), "Pi");
         assert_eq!(provider_mark("acme"), "AI");
         assert_eq!(process_mark("go"), Some("Go"));
         assert_eq!(process_mark("rustc"), Some("Rs"));
         assert_eq!(process_mark("claude"), Some("Cl"));
+        assert_eq!(process_mark("opencode"), Some("Oc"));
+        assert_eq!(process_mark("cursor-agent"), Some("Cu"));
+        assert_eq!(process_mark("aider"), Some("Ai"));
+        assert_eq!(process_mark("pi"), Some("Pi"));
         assert_eq!(process_mark("htop-unknown"), None);
         assert!(
             [
-                "Cl", "Cx", "Gm", "AI", "Go", "Rs", "Py", "Js", "vi", "git", "ssh", "dk", "mk",
-                "sh"
+                "Cl", "Cx", "Gm", "Oc", "Cp", "Cu", "Ai", "Pi", "AI", "Go", "Rs", "Py", "Js", "vi",
+                "git", "ssh", "dk", "mk", "sh"
             ]
             .iter()
             .all(|m| m.is_ascii() && m.len() <= 3)

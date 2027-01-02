@@ -1,6 +1,7 @@
 //! The only crate that owns a PTY or an agent's pipes, and their child processes. Runs as a separate process from the daemon.
 
 pub mod access;
+pub mod activity;
 pub mod env;
 mod history;
 pub mod input;

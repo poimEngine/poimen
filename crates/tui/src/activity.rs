@@ -1,107 +1,129 @@
-//! Lightweight heuristic agent activity detector and unseen attention tracker (#70, #71).
+//! Canonical 8-state agent activity detector (`00 §3`) and unseen attention tracker (#70, #71, #642).
 
 use poimen_domain::session::SessionId;
+use poimen_protocol::activity::{
+    SessionActivity, looks_actively_working, looks_waiting_prompt, screen_content_fingerprint,
+};
 use poimen_protocol::holder::ScreenSnapshot;
 use poimen_protocol::{ExitInfo, StateInfo, WaitInfo, WaitStatusInfo};
 use std::collections::{BTreeMap, BTreeSet};
 use std::time::{Duration, Instant};
 
-/// Live operational status of a pane or coding agent shown in the Herdr-style Agents panel.
+/// Canonical 8-state operational status (`00 §3`) shown in the Agents panel and Workspace tree.
+///
+/// Ordering reflects attention urgency (`Waiting` and `Error` first).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum AgentActivity {
-    /// Needs user or lead attention (approval prompt, password, or active durable wait).
-    Blocked,
-    /// Actively producing terminal output.
+    /// Waiting for approval, user input, or provider limit (`--status-waiting`).
+    Waiting,
+    /// Known failure; inspect before retry (`--status-error`).
+    Error,
+    /// Actively executing (`--status-working`).
     Working,
-    /// Running and quiet (e.g. waiting at prompt).
-    Idle,
-    /// Running, but there is no screen or wait to judge from: shown instead of a guess.
-    Unknown,
-    /// Exited cleanly (code 0).
+    /// Waiting for concurrency or RAM capacity (`--status-queued`).
+    Queued,
+    /// Finished; awaiting review (`--status-done`).
     Done,
-    /// Exited with non-zero code, signal, or terminated.
-    Exited,
+    /// Open session or thread; quiet / not streaming (`--status-ongoing`).
+    Ongoing,
+    /// Acknowledged and removed from active work (`--status-settled`).
+    Settled,
+    /// Runtime state needs reconciliation / missing evidence (`--status-stale`).
+    UnknownStale,
+}
+
+impl From<SessionActivity> for AgentActivity {
+    fn from(value: SessionActivity) -> Self {
+        match value {
+            SessionActivity::Waiting => Self::Waiting,
+            SessionActivity::Error => Self::Error,
+            SessionActivity::Working => Self::Working,
+            SessionActivity::Queued => Self::Queued,
+            SessionActivity::Done => Self::Done,
+            SessionActivity::Ongoing => Self::Ongoing,
+            SessionActivity::Settled => Self::Settled,
+            SessionActivity::UnknownStale => Self::UnknownStale,
+        }
+    }
+}
+
+impl From<AgentActivity> for SessionActivity {
+    fn from(value: AgentActivity) -> Self {
+        match value {
+            AgentActivity::Waiting => Self::Waiting,
+            AgentActivity::Error => Self::Error,
+            AgentActivity::Working => Self::Working,
+            AgentActivity::Queued => Self::Queued,
+            AgentActivity::Done => Self::Done,
+            AgentActivity::Ongoing => Self::Ongoing,
+            AgentActivity::Settled => Self::Settled,
+            AgentActivity::UnknownStale => Self::UnknownStale,
+        }
+    }
 }
 
 impl AgentActivity {
     pub fn icon(self, ascii: bool) -> &'static str {
         if ascii {
             match self {
-                Self::Blocked => "!",
+                Self::Waiting => "!",
+                Self::Error => "x",
                 Self::Working => "*",
-                Self::Idle => ".",
+                Self::Queued => "~",
                 Self::Done => "+",
-                Self::Exited => "x",
-                Self::Unknown => "?",
+                Self::Ongoing => ".",
+                Self::Settled => "-",
+                Self::UnknownStale => "?",
             }
         } else {
             match self {
-                Self::Blocked => "!",
+                Self::Waiting => "!",
+                Self::Error => "✗",
                 Self::Working => "●",
-                Self::Idle => "○",
+                Self::Queued => "◷",
                 Self::Done => "✓",
-                Self::Exited => "✗",
-                Self::Unknown => "?",
+                Self::Ongoing => "○",
+                Self::Settled => "·",
+                Self::UnknownStale => "?",
             }
         }
     }
 
     pub fn label(self) -> &'static str {
-        match self {
-            Self::Blocked => "blocked",
-            Self::Working => "working",
-            Self::Idle => "idle",
-            Self::Done => "done",
-            Self::Exited => "exited",
-            Self::Unknown => "unknown",
-        }
+        SessionActivity::from(self).as_str()
     }
 
     pub fn needs_attention(self) -> bool {
-        matches!(self, Self::Blocked | Self::Done)
+        matches!(self, Self::Waiting | Self::Done)
     }
 }
 
-/// Detect whether visible terminal text ends with a common approval or interactive block prompt.
-pub fn looks_blocked_prompt(screen: &ScreenSnapshot) -> bool {
-    let mut non_empty = Vec::new();
-    for row in &screen.lines {
-        let mut text = String::new();
-        for run in &row.runs {
-            text.push_str(&run.text);
-        }
-        let trimmed = text.trim();
-        if !trimmed.is_empty() {
-            non_empty.push(trimmed.to_ascii_lowercase());
-        }
-    }
-    let tail_start = non_empty.len().saturating_sub(4);
-    for line in &non_empty[tail_start..] {
-        for pat in [
-            "[y/n]",
-            "(y/n)",
-            "approve?",
-            "allow once",
-            "allow always",
-            "do you want to proceed",
-            "press enter to continue",
-            "waiting for approval",
-            "waiting for input",
-            "password:",
-            "continue? [",
-        ] {
-            if line.contains(pat) {
-                return true;
+/// Extract plain-text lines from a rendered `ScreenSnapshot`.
+pub fn screen_plain_lines(screen: &ScreenSnapshot) -> Vec<String> {
+    screen
+        .lines
+        .iter()
+        .map(|row| {
+            let mut text = String::new();
+            for run in &row.runs {
+                text.push_str(&run.text);
             }
-        }
-    }
-    false
+            text
+        })
+        .collect()
 }
 
-/// Tracks per-session output recency and unseen attention notifications.
+/// Detect whether visible terminal text ends with an approval, permission, quota, or input prompt.
+pub fn looks_blocked_prompt(screen: &ScreenSnapshot) -> bool {
+    let lines = screen_plain_lines(screen);
+    looks_waiting_prompt(&lines)
+}
+
+/// Tracks per-session normalized output recency and unseen attention notifications.
 #[derive(Debug, Default)]
 pub struct ActivityTracker {
-    last_offsets: BTreeMap<SessionId, (u64, Instant)>,
+    /// `(output_offset, normalized_fingerprint, last_meaningful_change)` per session.
+    last_fingerprints: BTreeMap<SessionId, (u64, u64, Instant)>,
     unseen_attention: BTreeSet<SessionId>,
     last_states: BTreeMap<SessionId, AgentActivity>,
     /// When each unseen session started needing attention, in Unix ms, less `SEEN_GRACE_MS`.
@@ -112,7 +134,8 @@ pub struct ActivityTracker {
     seen_here: Vec<SessionId>,
 }
 
-const WORKING_WINDOW: Duration = Duration::from_secs(3);
+/// Keep `working` across short LLM thinking pauses without dropping prematurely to `ongoing`.
+const WORKING_WINDOW: Duration = Duration::from_secs(6);
 /// Each client notices a state on its own refresh. A look this close before it still counts,
 /// so a state seen in one client is not shown as new in another that noticed it a moment later.
 const SEEN_GRACE_MS: u64 = 3_000;
@@ -133,38 +156,92 @@ impl ActivityTracker {
         is_focused: bool,
         now: Instant,
     ) -> AgentActivity {
+        self.observe_with_reported(
+            session,
+            state,
+            screen,
+            None,
+            has_pending_wait,
+            is_focused,
+            now,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn observe_with_reported(
+        &mut self,
+        session: SessionId,
+        state: &StateInfo,
+        screen: Option<&ScreenSnapshot>,
+        reported_activity: Option<SessionActivity>,
+        has_pending_wait: bool,
+        is_focused: bool,
+        now: Instant,
+    ) -> AgentActivity {
+        let plain_lines = screen.map(screen_plain_lines);
+        let screen_waiting = plain_lines.as_deref().is_some_and(looks_waiting_prompt);
+
         let activity = match state {
             // A clean exit with a question still on screen did not finish its work.
             StateInfo::Exited {
                 status: ExitInfo::Code(0),
-            } if !screen.is_some_and(looks_blocked_prompt) => AgentActivity::Done,
-            StateInfo::Exited { .. } | StateInfo::Terminated { .. } | StateInfo::Failed => {
-                AgentActivity::Exited
+            } if !screen_waiting && reported_activity != Some(SessionActivity::Waiting) => {
+                AgentActivity::Done
             }
-            StateInfo::Starting => AgentActivity::Working,
+            StateInfo::Exited { .. } | StateInfo::Terminated { .. } | StateInfo::Failed => {
+                AgentActivity::Error
+            }
+            StateInfo::Starting => match reported_activity {
+                Some(SessionActivity::Queued) => AgentActivity::Queued,
+                _ => AgentActivity::Working,
+            },
             StateInfo::Running | StateInfo::Stopping => {
                 let mut recently_active = false;
-                if let Some(sc) = screen {
-                    let prev = self.last_offsets.get(&session).copied();
+                if let (Some(sc), Some(lines)) = (screen, plain_lines.as_deref()) {
+                    let fp = screen_content_fingerprint(lines);
+                    let prev = self.last_fingerprints.get(&session).copied();
                     match prev {
-                        Some((off, ts)) if off == sc.output_offset => {
+                        Some((prev_off, prev_fp, ts))
+                            if prev_off == sc.output_offset || prev_fp == fp =>
+                        {
+                            // Pure clock/spinner redraws keep `fp` unchanged and never refresh `ts`.
+                            if prev_off != sc.output_offset {
+                                self.last_fingerprints
+                                    .insert(session, (sc.output_offset, fp, ts));
+                            }
                             recently_active = now.saturating_duration_since(ts) <= WORKING_WINDOW;
                         }
-                        _ => {
-                            self.last_offsets.insert(session, (sc.output_offset, now));
-                            // Treat newly observed non-zero output as active.
-                            recently_active = sc.output_offset > 0 && prev.is_some();
+                        Some(_) => {
+                            self.last_fingerprints
+                                .insert(session, (sc.output_offset, fp, now));
+                            recently_active = sc.output_offset > 0;
+                        }
+                        None => {
+                            self.last_fingerprints
+                                .insert(session, (sc.output_offset, fp, now));
+                            recently_active = false;
                         }
                     }
                 }
-                if has_pending_wait || screen.is_some_and(looks_blocked_prompt) {
-                    AgentActivity::Blocked
-                } else if recently_active {
+                if has_pending_wait || screen_waiting {
+                    AgentActivity::Waiting
+                } else if reported_activity == Some(SessionActivity::Waiting) {
+                    // Structured OSC/background signal from the holder (even in hidden tabs).
+                    AgentActivity::Waiting
+                } else if plain_lines.as_deref().is_some_and(looks_actively_working)
+                    || recently_active
+                {
                     AgentActivity::Working
+                } else if let Some(reported) = reported_activity {
+                    if screen.is_none() || reported != SessionActivity::UnknownStale {
+                        AgentActivity::from(reported)
+                    } else {
+                        AgentActivity::Ongoing
+                    }
                 } else if screen.is_none() {
-                    AgentActivity::Unknown
+                    AgentActivity::UnknownStale
                 } else {
-                    AgentActivity::Idle
+                    AgentActivity::Ongoing
                 }
             }
         };
@@ -248,7 +325,7 @@ impl ActivityTracker {
     }
 
     pub fn prune(&mut self, live: &BTreeSet<SessionId>) {
-        self.last_offsets.retain(|k, _| live.contains(k));
+        self.last_fingerprints.retain(|k, _| live.contains(k));
         self.unseen_attention.retain(|k| live.contains(k));
         self.last_states.retain(|k, _| live.contains(k));
         self.since.retain(|k, _| live.contains(k));

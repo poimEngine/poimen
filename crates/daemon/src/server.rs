@@ -94,6 +94,8 @@ pub(crate) struct SessionEntry {
     pub(crate) seen_at_ms: Option<u64>,
     /// How the holder finished reading the terminal after the exit, as last reported.
     pub(crate) drain: Option<poimen_protocol::holder::DrainInfo>,
+    /// Canonical background session activity last reported by the holder (`00 §3`, #642).
+    pub(crate) activity: Option<poimen_protocol::SessionActivity>,
 }
 
 impl SessionEntry {
@@ -106,6 +108,7 @@ impl SessionEntry {
             topology: self.topology.clone(),
             seen_at_ms: self.seen_at_ms,
             drain: self.drain,
+            activity: self.activity,
         }
     }
 }
@@ -234,7 +237,9 @@ fn serve_inner(
     let (refresh, events) = std::sync::mpsc::sync_channel(1);
     let background = Arc::clone(&registry);
     thread::Builder::new().spawn(move || {
-        while let Ok(()) = events.recv() {
+        while let Ok(()) | Err(std::sync::mpsc::RecvTimeoutError::Timeout) =
+            events.recv_timeout(Duration::from_secs(3))
+        {
             let ids: Vec<_> = lock(&background).sessions.keys().copied().collect();
             for id in ids {
                 refresh_entry(&background, id);
@@ -1022,6 +1027,7 @@ fn refresh_entry_with_timeout(registry: &Mutex<Registry>, id: SessionId, timeout
         };
         (entry.dir.clone(), holder, child, entry.attempt)
     };
+    let mut observed_activity = None;
     let event = if holder.gone() {
         crate::cleanup::may_retire(&dir, id, holder.pid, Some(child_pid))
             .then_some((Event::HolderLost, None))
@@ -1030,6 +1036,7 @@ fn refresh_entry_with_timeout(registry: &Mutex<Registry>, id: SessionId, timeout
             Ok((meta, st))
                 if st.child_pid == child_pid && holder.verify(meta.holder_pid).is_ok() =>
             {
+                observed_activity = st.activity;
                 st.exit
                     .filter(|_| !crate::cleanup::pending(&dir, id, holder.pid, child_pid))
                     .map(|e| (Event::ProcessExited(to_domain_exit(e)), st.drain))
@@ -1037,7 +1044,7 @@ fn refresh_entry_with_timeout(registry: &Mutex<Registry>, id: SessionId, timeout
             _ => None,
         }
     };
-    if let Some((event, drain)) = event {
+    if event.is_some() || observed_activity.is_some() {
         let mut reg = lock(registry);
         if let Some(entry) = reg.sessions.get_mut(&id)
             && entry.attempt == attempt
@@ -1045,8 +1052,13 @@ fn refresh_entry_with_timeout(registry: &Mutex<Registry>, id: SessionId, timeout
             && entry.child_pid == Some(child_pid)
             && !entry.session.state().is_final()
         {
-            let _ = entry.session.apply(event);
-            entry.drain = drain;
+            if let Some(act) = observed_activity {
+                entry.activity = Some(act);
+            }
+            if let Some((event, drain)) = event {
+                let _ = entry.session.apply(event);
+                entry.drain = drain;
+            }
         }
     }
 }

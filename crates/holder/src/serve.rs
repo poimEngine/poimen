@@ -55,6 +55,7 @@ struct State {
     exit: Option<ExitInfo>,
     drain: Option<DrainInfo>,
     subscribers: Vec<Arc<Mailbox>>,
+    activity: crate::activity::HolderActivityTracker,
 }
 
 impl State {
@@ -78,6 +79,18 @@ impl State {
         self.history.touch();
         self.screen.feed(data);
         self.keep(data);
+        self.activity.observe_bytes(data);
+        let now = Instant::now();
+        if self.activity.should_sample_screen(now) {
+            let lines: Vec<String> = self
+                .screen
+                .snapshot_at(0)
+                .lines
+                .iter()
+                .map(|r| r.plain_text())
+                .collect();
+            self.activity.observe_screen(&lines, now);
+        }
         for subscriber in &self.subscribers {
             subscriber.push(data);
         }
@@ -352,6 +365,7 @@ fn serve_with_publisher(
             exit: None,
             drain: None,
             subscribers: Vec::new(),
+            activity: crate::activity::HolderActivityTracker::new(),
         }),
         pty: Mutex::new(pty),
         frames,
@@ -663,7 +677,9 @@ fn handle(shared: Arc<Shared>, conn: UnixStream) {
             } => {
                 let result = shared.input.submit(Some(input_seq), data, grant_id);
                 if matches!(result, HolderResponseBody::Done) {
-                    lock(&shared.state).history.touch();
+                    let mut st = lock(&shared.state);
+                    st.history.touch();
+                    st.activity.on_user_input();
                 }
                 result
             }
@@ -907,8 +923,23 @@ fn status(shared: &Shared) -> HolderResponseBody {
         Err(_) if shared.frames.is_some() => Size { rows: 0, cols: 0 },
         Err(e) => return error(ErrorCode::Internal, e.to_string()),
     };
-    let (output_offset, last_input_seq, exit, drain, scrollback_bytes, history) = {
-        let st = lock(&shared.state);
+    let (output_offset, last_input_seq, exit, drain, scrollback_bytes, history, activity) = {
+        let mut st = lock(&shared.state);
+        let now = Instant::now();
+        let activity = if shared.frames.is_none() {
+            let lines: Vec<String> = st
+                .screen
+                .snapshot_at(0)
+                .lines
+                .iter()
+                .map(|r| r.plain_text())
+                .collect();
+            let exit = st.exit;
+            st.activity.evaluate(exit, Some(&lines), now)
+        } else {
+            let exit = st.exit;
+            st.activity.evaluate(exit, None, now)
+        };
         (
             st.next_offset(),
             shared.input.last_seq(),
@@ -918,6 +949,7 @@ fn status(shared: &Shared) -> HolderResponseBody {
                 .estimated_scrollback_bytes()
                 .saturating_add(st.ring.len() as u64),
             st.history.info(&st.screen),
+            Some(activity),
         )
     };
     let tel = shared.scope.telemetry(scrollback_bytes);
@@ -937,6 +969,7 @@ fn status(shared: &Shared) -> HolderResponseBody {
             scrollback_bytes: Some(tel.scrollback_bytes),
             descendant_count: Some(tel.descendant_count),
             cleanup_capability: Some(tel.capability),
+            activity,
         },
     }
 }

@@ -81,7 +81,7 @@ fn sample_state(ascii_only: bool) -> ViewState {
                 agent_provider: None,
                 names: Default::default(),
                 mark: None,
-                activity: AgentActivity::Idle,
+                activity: AgentActivity::Ongoing,
             },
             SessionSummary {
                 id: SessionId::new(2),
@@ -97,7 +97,7 @@ fn sample_state(ascii_only: bool) -> ViewState {
                 agent_provider: None,
                 names: Default::default(),
                 mark: None,
-                activity: AgentActivity::Idle,
+                activity: AgentActivity::Ongoing,
             },
         ],
         selected: 0,
