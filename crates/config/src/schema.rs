@@ -51,6 +51,7 @@ pub struct Config {
     /// Worktree lifecycle scripts (`[worktree]`, P70 / #343). Repository scripts require explicit
     /// operator approval by SHA-256 fingerprint before execution.
     pub worktree: crate::worktree::WorktreeConfig,
+    pub flow: crate::FlowLimits,
 }
 
 /// Link to other machines (ADR-0017). Off by default; user scope only.
@@ -154,6 +155,9 @@ pub struct TuiConfig {
     pub border_style: BorderStyle,
     pub ascii_only: bool,
     pub show_top_bar: bool,
+    /// Optional Main View tab strip (`14 §2`): `None` = auto (hidden below 120 cols for 2-row
+    /// chrome on 80×24, shown at >= 120 cols), `Some(true)` = always show, `Some(false)` = hide.
+    pub show_tab_bar: Option<bool>,
     pub show_footer: bool,
     /// Enable clickable mouse support in the TUI (panes, sidebar sessions, action buttons, and
     /// forwarding to inner apps that request mouse reporting).
@@ -170,6 +174,7 @@ impl Default for TuiConfig {
             border_style: BorderStyle::Rounded,
             ascii_only: false,
             show_top_bar: true,
+            show_tab_bar: None,
             show_footer: true,
             mouse: true,
             attention_notify: true,
@@ -427,6 +432,8 @@ pub(crate) mod raw {
         /// Not in `Patch`, so `init.lua` cannot define worktree scripts.
         #[serde(default)]
         pub worktree: crate::worktree::RawWorktreeConfig,
+        #[serde(default)]
+        pub flow: crate::flow::FlowPatch,
     }
 
     impl From<Root> for Patch {
@@ -561,6 +568,7 @@ pub(crate) mod raw {
         pub border_style: Option<String>,
         pub ascii_only: Option<bool>,
         pub show_top_bar: Option<bool>,
+        pub show_tab_bar: Option<bool>,
         pub show_footer: Option<bool>,
         pub mouse: Option<bool>,
         pub attention_notify: Option<bool>,
@@ -702,6 +710,7 @@ impl Default for Config {
             plugins: BTreeMap::new(),
             autonomy: BTreeMap::new(),
             worktree: crate::worktree::WorktreeConfig::default(),
+            flow: crate::FlowLimits::default(),
         }
     }
 }
@@ -805,6 +814,7 @@ pub(crate) struct PartialTui {
     pub border_style: Option<BorderStyle>,
     pub ascii_only: Option<bool>,
     pub show_top_bar: Option<bool>,
+    pub show_tab_bar: Option<bool>,
     pub show_footer: Option<bool>,
     pub mouse: Option<bool>,
     pub attention_notify: Option<bool>,
@@ -817,6 +827,7 @@ impl PartialTui {
             || self.border_style.is_some()
             || self.ascii_only.is_some()
             || self.show_top_bar.is_some()
+            || self.show_tab_bar.is_some()
             || self.show_footer.is_some()
             || self.mouse.is_some()
             || self.attention_notify.is_some()
@@ -960,6 +971,7 @@ pub(crate) struct Partial {
     pub plugins: BTreeMap<String, bool>,
     pub autonomy: BTreeMap<String, crate::policy::AutonomyPolicy>,
     pub worktree: crate::worktree::PartialWorktreeConfig,
+    pub flow: crate::flow::FlowPatch,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -1047,9 +1059,13 @@ impl Partial {
         let worktree =
             crate::worktree::PartialWorktreeConfig::from_raw(std::mem::take(&mut root.worktree))
                 .map_err(|(k, m)| err(Some(&k), m))?;
+        let flow = std::mem::take(&mut root.flow);
+        flow.validate(None)
+            .map_err(|(key, msg)| err(Some(key), msg))?;
         let mut partial = Self::from_raw_patch(root.into(), file)?;
         partial.plugins = plugins;
         partial.autonomy = autonomy;
+        partial.flow = flow;
         partial.worktree = worktree;
         Ok(partial)
     }
@@ -1189,6 +1205,7 @@ impl Partial {
             border_style,
             ascii_only: root.tui.ascii_only,
             show_top_bar: root.tui.show_top_bar,
+            show_tab_bar: root.tui.show_tab_bar,
             show_footer: root.tui.show_footer,
             mouse: root.tui.mouse,
             attention_notify: root.tui.attention_notify,
@@ -1578,6 +1595,7 @@ impl Partial {
             plugins: BTreeMap::new(),
             autonomy: BTreeMap::new(),
             worktree: crate::worktree::PartialWorktreeConfig::default(),
+            flow: crate::flow::FlowPatch::default(),
         })
     }
 
@@ -1641,6 +1659,9 @@ impl Partial {
         }
         if other.tui.show_top_bar.is_some() {
             self.tui.show_top_bar = other.tui.show_top_bar;
+        }
+        if other.tui.show_tab_bar.is_some() {
+            self.tui.show_tab_bar = other.tui.show_tab_bar;
         }
         if other.tui.attention_notify.is_some() {
             self.tui.attention_notify = other.tui.attention_notify;
@@ -1989,6 +2010,7 @@ impl Partial {
                 border_style: self.tui.border_style.unwrap_or(base.tui.border_style),
                 ascii_only: self.tui.ascii_only.unwrap_or(base.tui.ascii_only),
                 show_top_bar: self.tui.show_top_bar.unwrap_or(base.tui.show_top_bar),
+                show_tab_bar: self.tui.show_tab_bar.or(base.tui.show_tab_bar),
                 show_footer: self.tui.show_footer.unwrap_or(base.tui.show_footer),
                 mouse: self.tui.mouse.unwrap_or(base.tui.mouse),
                 attention_notify: self
@@ -2059,6 +2081,7 @@ impl Partial {
             plugins: base.plugins,
             autonomy: base.autonomy,
             worktree,
+            flow: self.flow.apply(base.flow),
         }
     }
 }

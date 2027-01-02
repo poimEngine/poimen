@@ -7,8 +7,9 @@ use poimen_tui::activity::AgentActivity;
 use poimen_tui::commands::{PaletteCommand, parse_command};
 use poimen_tui::focus::{Action, FocusMode, InputRouter};
 use poimen_tui::git_changes::{
-    ChangeSection, GitChangeItem, WorktreeChangesGroup, change_file, collect_worktree_changes,
-    commit_worktree, flatten_change_items, load_file_diff,
+    ChangeSection, ChangesLoader, ChangesRequest, ChangesUpdate, ChangesView, GitChangeItem,
+    WorktreeChangesGroup, change_file, collect_worktree_changes, collect_worktree_changes_since,
+    commit_worktree, flatten_change_items, load_file_diff, next_hunk_line, prev_hunk_line,
 };
 use poimen_tui::layout::{
     HitAction, LayoutMetrics, OverlayMode, SessionSummary, ViewState, render_with_layout,
@@ -338,6 +339,7 @@ fn renders_changes_and_tasks_modals_with_clickable_regions_at_80x24_and_140x40()
             branch: "main".into(),
             detached_head: false,
             truncated: false,
+            base_rev: None,
             items: vec![poimen_tui::git_changes::GitChangeItem {
                 worktree: Default::default(),
                 worktree_path: PathBuf::from("/tmp/poimen"),
@@ -348,9 +350,11 @@ fn renders_changes_and_tasks_modals_with_clickable_regions_at_80x24_and_140x40()
                 status_letter: 'M',
                 section: ChangeSection::Unstaged,
                 binary: false,
+                base_rev: None,
             }],
         }],
         selected_diff_lines: vec!["@@ -1,1 +1,2 @@".into(), "+let ok = true;".into()],
+        changes: Default::default(),
         fleet: Default::default(),
         pending: Vec::new(),
         pending_confirm: None,
@@ -362,6 +366,10 @@ fn renders_changes_and_tasks_modals_with_clickable_regions_at_80x24_and_140x40()
         catalog_lines: Vec::new(),
         catalog_pending: None,
         history: None,
+        selection: None,
+        attention: Default::default(),
+        sidebar: Default::default(),
+        summary: Default::default(),
         pattern_rows: Vec::new(),
     };
 
@@ -654,4 +662,256 @@ fn long_status_is_marked_partial() {
     assert_eq!(groups[0].items.len(), 4096);
     assert!(groups[0].truncated);
     fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn base_rev_comparison_includes_committed_uncommitted_and_untracked_changes_and_rejects_bad_revs() {
+    let root = temp_dir("base-rev");
+    let repo = root.join("repo");
+    let wt = root.join("attempt-1");
+    fs::create_dir_all(&repo).unwrap();
+    fs::write(repo.join("lib.rs"), "line1\nline2\n").unwrap();
+
+    git(&repo, &["init", "-b", "main"]);
+    git(&repo, &["config", "user.email", "test@example.com"]);
+    git(&repo, &["config", "user.name", "Test User"]);
+    git(&repo, &["add", "lib.rs"]);
+    git(&repo, &["commit", "-m", "base"]);
+
+    let base_rev = String::from_utf8(
+        Command::new("git")
+            .current_dir(&repo)
+            .args(["rev-parse", "HEAD"])
+            .output()
+            .unwrap()
+            .stdout,
+    )
+    .unwrap()
+    .trim()
+    .to_string();
+
+    git(
+        &repo,
+        &[
+            "worktree",
+            "add",
+            "-b",
+            "fanout-1",
+            wt.to_str().unwrap(),
+            "HEAD",
+        ],
+    );
+
+    // Agent modifies lib.rs and commits it — working tree is completely clean!
+    fs::write(wt.join("lib.rs"), "line1\nline2\ncommitted_change\n").unwrap();
+    git(&wt, &["add", "lib.rs"]);
+    git(&wt, &["commit", "-m", "agent commit"]);
+
+    let daemon = Daemon::start();
+    // Normal status shows zero uncommitted changes in attempt-1.
+    let plain = daemon.collect(&wt);
+    assert!(
+        flatten_change_items(&plain)
+            .iter()
+            .all(|i| i.worktree_path != wt),
+        "attempt worktree should have no uncommitted changes"
+    );
+
+    // Comparing against base_rev surfaces the committed change and its diff!
+    let since = collect_worktree_changes_since(&daemon.socket, "w1", &wt, Some(&base_rev)).unwrap();
+    assert_eq!(since.len(), 1);
+    assert_eq!(since[0].base_rev.as_deref(), Some(base_rev.as_str()));
+    let flat = flatten_change_items(&since);
+    assert_eq!(flat.len(), 1);
+    assert_eq!(flat[0].path, "lib.rs");
+    assert_eq!(flat[0].status_letter, 'M');
+    let diff = daemon.load(flat[0]);
+    assert!(
+        diff.iter().any(|l| l.starts_with("+committed_change")),
+        "expected committed change in diff:\n{}",
+        diff.join("\n")
+    );
+
+    // Adding an uncommitted edit + untracked file accumulates on top of base_rev.
+    fs::write(
+        wt.join("lib.rs"),
+        "line1\nline2\ncommitted_change\nuncommitted_change\n",
+    )
+    .unwrap();
+    fs::write(wt.join("extra.rs"), "pub fn extra() {}\n").unwrap();
+    let mixed = collect_worktree_changes_since(&daemon.socket, "w1", &wt, Some(&base_rev)).unwrap();
+    let flat_mixed = flatten_change_items(&mixed);
+    assert!(flat_mixed.iter().any(|i| i.path == "lib.rs"));
+    assert!(
+        flat_mixed
+            .iter()
+            .any(|i| i.path == "extra.rs" && i.section == ChangeSection::Untracked)
+    );
+    let lib_item = flat_mixed.iter().find(|i| i.path == "lib.rs").unwrap();
+    let mixed_diff = daemon.load(lib_item);
+    assert!(
+        mixed_diff
+            .iter()
+            .any(|l| l.starts_with("+committed_change"))
+    );
+    assert!(
+        mixed_diff
+            .iter()
+            .any(|l| l.starts_with("+uncommitted_change"))
+    );
+
+    // Unsafe flag-like revisions are rejected.
+    assert!(collect_worktree_changes_since(&daemon.socket, "w1", &wt, Some("--all")).is_err());
+    assert!(collect_worktree_changes_since(&daemon.socket, "w1", &wt, Some("HEAD..main")).is_err());
+
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn large_diff_exceeds_200_lines_and_supports_scroll_hunk_jumps_and_stale_cancellation() {
+    let root = temp_dir("long-diff");
+    git(&root, &["init", "-b", "main"]);
+    git(&root, &["config", "user.email", "test@example.com"]);
+    git(&root, &["config", "user.name", "Test User"]);
+    let before: String = (1..=320).map(|i| format!("old line {i}\n")).collect();
+    let after: String = (1..=320).map(|i| format!("new line {i}\n")).collect();
+    fs::write(root.join("big.txt"), before).unwrap();
+    git(&root, &["add", "big.txt"]);
+    git(&root, &["commit", "-m", "init"]);
+    fs::write(root.join("big.txt"), after).unwrap();
+
+    let daemon = Daemon::start();
+    let groups = daemon.collect(&root);
+    let item = &groups[0].items[0];
+    let diff = daemon.load(item);
+    assert!(
+        diff.len() > 500,
+        "expected full diff beyond 200-line cap, got {} lines",
+        diff.len()
+    );
+    assert!(diff.iter().any(|l| l.contains("+new line 320")));
+
+    // Verify hunk navigation helper.
+    let sample = vec![
+        "diff --git a/a b/a".into(),
+        "@@ -1,2 +1,2 @@".into(),
+        "+a".into(),
+        "@@ -10,2 +10,2 @@".into(),
+        "+b".into(),
+    ];
+    assert_eq!(next_hunk_line(&sample, 0), Some(1));
+    assert_eq!(next_hunk_line(&sample, 1), Some(3));
+    assert_eq!(next_hunk_line(&sample, 3), None);
+    assert_eq!(prev_hunk_line(&sample, 4), Some(3));
+    assert_eq!(prev_hunk_line(&sample, 3), Some(1));
+    assert_eq!(prev_hunk_line(&sample, 1), None);
+
+    // Verify stale generation cancellation in ChangesLoader.
+    let mut loader = ChangesLoader::new();
+    let mut view = ChangesView::default();
+    let mut out_groups = Vec::new();
+    let mut out_diff = Vec::new();
+    let mut selected = 0;
+    loader.request_list(
+        ChangesRequest {
+            socket: daemon.socket.clone(),
+            workspace: "w1".into(),
+            cwd: root.clone(),
+            base_rev: None,
+            worktree_focus: None,
+            reset_selection: true,
+        },
+        &mut view,
+    );
+    // Cancel before applying a stale generation 1 update.
+    loader.cancel_all();
+    let stale = ChangesUpdate::List {
+        generation: 1,
+        worktree_focus: None,
+        base_rev: None,
+        reset_selection: true,
+        result: Ok(groups.clone()),
+    };
+    let (changed, _, _, _) = loader.apply_update(
+        stale,
+        &mut out_groups,
+        &mut out_diff,
+        &mut selected,
+        &mut view,
+    );
+    assert!(!changed && out_groups.is_empty());
+
+    // Render scrolled diff in 80x24 and verify diff_rect + FocusChangesDiff hit region.
+    let mut state = ViewState {
+        host_label: "apolo".into(),
+        sessions: Vec::new(),
+        selected: 0,
+        panes: PaneLayout::empty(),
+        focus: FocusMode::Nav,
+        prefix_armed: false,
+        sidebar_open: false,
+        screens: BTreeMap::new(),
+        status_message: None,
+        ascii_only: true,
+        tui: TuiConfig::default(),
+        theme: ThemeConfig::default(),
+        keymap: KeymapConfig::default(),
+        active_workspace: None,
+        active_tab: None,
+        directory: Default::default(),
+        agent_offset: None,
+        tree_selected: 0,
+        remote_tree: Default::default(),
+        collapsed_workspaces: BTreeSet::new(),
+        collapsed_tabs: BTreeSet::new(),
+        unseen_attention: BTreeSet::new(),
+        leader_seq: String::new(),
+        command_input: String::new(),
+        filter_input: String::new(),
+        overlay: OverlayMode::Changes,
+        overlay_selected: 0,
+        role_rows: Vec::new(),
+        skill_rows: Vec::new(),
+        read_only_panes: BTreeSet::new(),
+        change_groups: groups,
+        selected_diff_lines: diff,
+        changes: ChangesView {
+            diff_focused: true,
+            diff_scroll: usize::MAX,
+            loading: false,
+            diff_loading: false,
+            base_rev: Some("abcdef123456".into()),
+        },
+        fleet: Default::default(),
+        pending: Vec::new(),
+        pending_confirm: None,
+        network: Default::default(),
+        plugins: Default::default(),
+        remote: Default::default(),
+        machine_rows: Vec::new(),
+        work: Default::default(),
+        catalog_lines: Vec::new(),
+        catalog_pending: None,
+        history: None,
+        selection: None,
+        attention: Default::default(),
+        sidebar: Default::default(),
+        summary: Default::default(),
+        pattern_rows: Vec::new(),
+    };
+    let (metrics, screen) = render_metrics(&state, 80, 24);
+    assert!(metrics.diff_rect.is_some());
+    assert!(
+        metrics
+            .regions
+            .iter()
+            .any(|r| r.action == HitAction::FocusChangesDiff)
+    );
+    assert!(screen.contains("vs abcdef1"), "{screen}");
+    assert!(screen.contains("+new line 320"), "{screen}");
+    state.changes.diff_scroll = 0;
+    let (_, top_screen) = render_metrics(&state, 80, 24);
+    assert!(!top_screen.contains("+new line 320"), "{top_screen}");
+
+    let _ = fs::remove_dir_all(&root);
 }

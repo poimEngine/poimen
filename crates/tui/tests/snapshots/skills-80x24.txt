@@ -1,7 +1,7 @@
- poimen apolo / w1:t1 s1  NAV  [RW] | mem: 12.0 MiB  [SSH] [Hosts] [Network] [?]
- [w1]  1:t1:coder-1* x                                 [Rename tab] [+Tab] [+WS]
-+ + Skills (24) — Space/click toggle global | Esc close ------------------[x]+]+
-|v|[Roles] [Skills] [Diff] [Tasks] [Hosts] [Patterns] [?] [+Role] [+Skill]   | |
+ poimen apolo / coder-1  NAV  [RW]               [SSH] [Hosts] [Network] [i] [?]
++ Workspaces --[v][g]++ @coder-1 - codex -----------------------------------[x]+
+|v+ Skills (24) — Space/click toggle global | Esc close ------------------[x]+ |
+| |[Roles] [Skills] [Diff] [Tasks] [Hosts] [Patterns] [?] [+Role] [+Skill]   | |
 | |                                                               j/k  24/24 | |
 | |  [role]   skill-08             (user    ) Example 08                     | |
 | |  [role]   skill-09             (user    ) Example 09                     | |
@@ -19,6 +19,6 @@
 | |  [role]   skill-21             (user    ) Example 21                     | |
 +-|  [role]   skill-22             (user    ) Example 22                     | |
 + |> [role]   skill-23             (user    ) Example 23                     | |
-|*+--------------------------------------------------------------------------+ |
+|c+--------------------------------------------------------------------------+ |
 +--------------------++--------------------------------------------------------+
- NAV: [F1 Actions] [F2 Rename] [Del Close] [: Cmd] [? Help] [b Side] [d Detach]
+ NAV: [F1 Actions] [: Cmd] [d Detach]         Sessions 1 | PIDs 1 | RAM 12.0 MiB

@@ -8,6 +8,7 @@ import os
 from pathlib import Path
 import re
 import subprocess
+import sys
 import tarfile
 import tempfile
 import tomllib
@@ -38,6 +39,8 @@ def build(directory):
     key = beta_key(version)
     if package["license"] == "LicenseRef-Pending" or not Path("LICENSE").is_file():
         raise ValueError("Choose the distribution license and add LICENSE before packaging")
+    if subprocess.run([sys.executable, "-B", ".github/policy/dependency_exceptions.py"]).returncode:
+        raise ValueError("Renew or remove the dependency exceptions listed above before packaging")
     tags = [v for v in output("git", "tag", "-l", "v*-beta.*").splitlines() if BETA.fullmatch(v[1:])]
     if any(beta_key(tag[1:]) >= key for tag in tags):
         raise ValueError("The candidate must advance the published beta version")

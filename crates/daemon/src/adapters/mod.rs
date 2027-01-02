@@ -1,5 +1,8 @@
 //! Shared role preflight and private launch files for CLI and TUI.
 //! Metadata is descriptive. Only the authenticated daemon can grant permissions.
+pub mod codex_login;
+mod local_rpc;
+pub(crate) mod native_catalog;
 pub mod worktree_scripts;
 use poimen_config::{
     Config, PermissionCeiling, RoleSpec, SkillTier, load_skill_catalog, project_skills_dir,
@@ -427,6 +430,24 @@ pub fn maybe_create_git_worktree(
     base_cwd: &Path,
     agent_name: &str,
 ) -> Result<Option<(PathBuf, String)>, String> {
+    add_git_worktree(base_cwd, agent_name, "HEAD")
+}
+
+/// Like `maybe_create_git_worktree`, but start from `rev` and fail outside Git.
+pub fn create_git_worktree_at(
+    base_cwd: &Path,
+    name: &str,
+    rev: &str,
+) -> Result<(PathBuf, String), String> {
+    add_git_worktree(base_cwd, name, rev)?
+        .ok_or_else(|| format!("{} is not in a Git repository", base_cwd.display()))
+}
+
+fn add_git_worktree(
+    base_cwd: &Path,
+    name: &str,
+    rev: &str,
+) -> Result<Option<(PathBuf, String)>, String> {
     let top_out = Command::new("git")
         .arg("-C")
         .arg(base_cwd)
@@ -453,7 +474,7 @@ pub fn maybe_create_git_worktree(
     let root =
         std::str::from_utf8(&top_out.stdout).map_err(|_| "Git working tree path is not UTF-8")?;
     let repo_root = PathBuf::from(root.strip_suffix('\n').unwrap_or(root));
-    // Let Git verify HEAD during worktree add. An unborn branch is a launch error.
+    // Let Git verify `rev` during worktree add. An unborn HEAD is a launch error.
     let parent = repo_root.parent().unwrap_or_else(|| Path::new("/tmp"));
     let wt_root = parent.join("_worktrees");
     std::fs::create_dir_all(&wt_root)
@@ -462,9 +483,9 @@ pub fn maybe_create_git_worktree(
     let mut suffix = 0usize;
     let (wt_path, branch) = loop {
         let slug = if suffix == 0 {
-            agent_name.to_string()
+            name.to_string()
         } else {
-            format!("{agent_name}-{suffix}")
+            format!("{name}-{suffix}")
         };
         let path = wt_root.join(format!("poimen-{slug}"));
         let branch = format!("poimen/{slug}");
@@ -479,7 +500,7 @@ pub fn maybe_create_git_worktree(
         .arg(&repo_root)
         .args(["worktree", "add", "-b", &branch])
         .arg(&wt_path)
-        .arg("HEAD")
+        .arg(rev)
         .output()
         .map_err(|e| format!("failed to run git worktree add: {e}"))?;
     if !out.status.success() {

@@ -1,7 +1,32 @@
-//! Pure binary split-tree layout engine with pane focus cycling and zoom.
+//! Pure binary split-tree layout engine with pane focus cycling, resize, border drag, and zoom,
+//! generalized over [`PaneTarget`] (PTY sessions, `:chat` threads, and secondary views, #644).
 
 use poimen_domain::session::SessionId;
+use poimen_protocol::v2::Uuid;
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
+use std::collections::BTreeSet;
+
+/// Secondary workspace view hosted inside a split pane (`06` Secondary View).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum SecondaryTarget {
+    Changes,
+    Tasks,
+    Attention,
+}
+
+/// Unified target held by a leaf of a [`PaneLayout`] (#644).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum PaneTarget {
+    Pty(SessionId),
+    Thread(Uuid),
+    Secondary(SecondaryTarget),
+}
+
+impl From<SessionId> for PaneTarget {
+    fn from(sid: SessionId) -> Self {
+        Self::Pty(sid)
+    }
+}
 
 /// Orientation of a split container.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -13,14 +38,14 @@ pub enum SplitAxis {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub enum SplitNode {
-    Leaf(SessionId),
+pub enum SplitNode<T = SessionId> {
+    Leaf(T),
     Split {
         axis: SplitAxis,
         /// Share of the area given to `first`, in percent (`MIN_RATIO..=MAX_RATIO`).
         ratio: u16,
-        first: Box<SplitNode>,
-        second: Box<SplitNode>,
+        first: Box<SplitNode<T>>,
+        second: Box<SplitNode<T>>,
     },
 }
 
@@ -46,8 +71,8 @@ fn chunks(axis: SplitAxis, ratio: u16, area: Rect) -> [Rect; 2] {
     [parts[0], parts[1]]
 }
 
-impl SplitNode {
-    fn collect_leaves(&self, out: &mut Vec<SessionId>) {
+impl<T: Copy + Eq> SplitNode<T> {
+    fn collect_leaves(&self, out: &mut Vec<T>) {
         match self {
             SplitNode::Leaf(id) => out.push(*id),
             SplitNode::Split { first, second, .. } => {
@@ -57,7 +82,7 @@ impl SplitNode {
         }
     }
 
-    fn contains(&self, target: SessionId) -> bool {
+    fn contains(&self, target: T) -> bool {
         match self {
             SplitNode::Leaf(id) => *id == target,
             SplitNode::Split { first, second, .. } => {
@@ -66,7 +91,7 @@ impl SplitNode {
         }
     }
 
-    fn split_leaf(&mut self, target: SessionId, axis: SplitAxis, new_session: SessionId) -> bool {
+    fn split_leaf(&mut self, target: T, axis: SplitAxis, new_target: T) -> bool {
         match self {
             SplitNode::Leaf(id) if *id == target => {
                 let old = *id;
@@ -74,19 +99,19 @@ impl SplitNode {
                     axis,
                     ratio: 50,
                     first: Box::new(SplitNode::Leaf(old)),
-                    second: Box::new(SplitNode::Leaf(new_session)),
+                    second: Box::new(SplitNode::Leaf(new_target)),
                 };
                 true
             }
             SplitNode::Leaf(_) => false,
             SplitNode::Split { first, second, .. } => {
-                first.split_leaf(target, axis, new_session)
-                    || second.split_leaf(target, axis, new_session)
+                first.split_leaf(target, axis, new_target)
+                    || second.split_leaf(target, axis, new_target)
             }
         }
     }
 
-    fn replace_leaf(&mut self, target: SessionId, replacement: SessionId) -> bool {
+    fn replace_leaf(&mut self, target: T, replacement: T) -> bool {
         match self {
             SplitNode::Leaf(id) if *id == target => {
                 *id = replacement;
@@ -99,7 +124,7 @@ impl SplitNode {
         }
     }
 
-    fn remove_leaf(self, target: SessionId) -> (Option<SplitNode>, bool) {
+    fn remove_leaf(self, target: T) -> (Option<SplitNode<T>>, bool) {
         match self {
             SplitNode::Leaf(id) if id == target => (None, true),
             SplitNode::Leaf(id) => (Some(SplitNode::Leaf(id)), false),
@@ -153,7 +178,7 @@ impl SplitNode {
         }
     }
 
-    fn layout_rects(&self, area: Rect, out: &mut Vec<(SessionId, Rect)>) {
+    fn layout_rects(&self, area: Rect, out: &mut Vec<(T, Rect)>) {
         match self {
             SplitNode::Leaf(id) => out.push((*id, area)),
             SplitNode::Split {
@@ -171,7 +196,7 @@ impl SplitNode {
 
     /// Move the separator of the nearest split along `axis` above `target`, so that
     /// `target` grows or shrinks. `None`: target not here. `Some(false)`: no such split yet.
-    fn resize(&mut self, target: SessionId, axis: SplitAxis, grow: bool) -> Option<bool> {
+    fn resize(&mut self, target: T, axis: SplitAxis, grow: bool) -> Option<bool> {
         match self {
             SplitNode::Leaf(id) => (*id == target).then_some(false),
             SplitNode::Split {
@@ -277,35 +302,97 @@ impl SplitNode {
 }
 
 /// Manages visible panes, focused pane, and single-pane zoom state.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct PaneLayout {
-    root: Option<SplitNode>,
-    focused: Option<SessionId>,
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PaneLayout<T = SessionId> {
+    root: Option<SplitNode<T>>,
+    focused: Option<T>,
     zoomed: bool,
 }
 
-impl PaneLayout {
+impl<T> Default for PaneLayout<T> {
+    fn default() -> Self {
+        Self {
+            root: None,
+            focused: None,
+            zoomed: false,
+        }
+    }
+}
+
+impl<T: Copy + Eq> PaneLayout<T> {
     pub fn empty() -> Self {
         Self::default()
     }
 
-    pub fn single(session: SessionId) -> Self {
+    pub fn single(target: T) -> Self {
         Self {
-            root: Some(SplitNode::Leaf(session)),
-            focused: Some(session),
+            root: Some(SplitNode::Leaf(target)),
+            focused: Some(target),
             zoomed: false,
         }
     }
 
-    pub fn focused(&self) -> Option<SessionId> {
+    pub fn focused(&self) -> Option<T> {
         self.focused
+    }
+
+    pub fn root(&self) -> Option<&SplitNode<T>> {
+        self.root.as_ref()
+    }
+
+    /// Reconstruct a `PaneLayout` from persisted parts, clamping split ratios and reconciling
+    /// `focused` and `zoomed` invariants (#646).
+    pub fn from_parts(mut root: Option<SplitNode<T>>, focused: Option<T>, zoomed: bool) -> Self {
+        fn clamp_ratios<U>(node: &mut SplitNode<U>) {
+            if let SplitNode::Split {
+                ratio,
+                first,
+                second,
+                ..
+            } = node
+            {
+                *ratio = (*ratio).clamp(MIN_RATIO, MAX_RATIO);
+                clamp_ratios(first);
+                clamp_ratios(second);
+            }
+        }
+        if let Some(ref mut r) = root {
+            clamp_ratios(r);
+        }
+        let mut layout = Self {
+            root,
+            focused: None,
+            zoomed: false,
+        };
+        let leaves = layout.leaves();
+        layout.focused = focused
+            .filter(|f| leaves.contains(f))
+            .or_else(|| leaves.first().copied());
+        layout.zoomed = zoomed && leaves.len() > 1;
+        layout
+    }
+
+    /// Remove every leaf not present in `live`, collapsing parent splits cleanly without panics
+    /// or orphan leaves.
+    pub fn retain_targets(&mut self, live: &BTreeSet<T>)
+    where
+        T: Ord,
+    {
+        let dead: Vec<T> = self
+            .leaves()
+            .into_iter()
+            .filter(|id| !live.contains(id))
+            .collect();
+        for target in dead {
+            self.remove_target(target);
+        }
     }
 
     pub fn is_zoomed(&self) -> bool {
         self.zoomed && self.pane_count() > 1
     }
 
-    pub fn leaves(&self) -> Vec<SessionId> {
+    pub fn leaves(&self) -> Vec<T> {
         let mut out = Vec::new();
         if let Some(ref root) = self.root {
             root.collect_leaves(&mut out);
@@ -317,47 +404,47 @@ impl PaneLayout {
         self.leaves().len()
     }
 
-    pub fn contains(&self, session: SessionId) -> bool {
-        self.root.as_ref().is_some_and(|r| r.contains(session))
+    pub fn contains(&self, target: T) -> bool {
+        self.root.as_ref().is_some_and(|r| r.contains(target))
     }
 
-    /// Split the currently focused pane along `axis` and move focus to `new_session`.
-    pub fn split_focused(&mut self, axis: SplitAxis, new_session: SessionId) -> bool {
-        if self.contains(new_session) {
+    /// Split the currently focused pane along `axis` and move focus to `new_target`.
+    pub fn split_focused(&mut self, axis: SplitAxis, new_target: T) -> bool {
+        if self.contains(new_target) {
             return false;
         }
         let Some(target) = self.focused else {
-            *self = Self::single(new_session);
+            *self = Self::single(new_target);
             return true;
         };
         if let Some(ref mut root) = self.root
-            && root.split_leaf(target, axis, new_session)
+            && root.split_leaf(target, axis, new_target)
         {
-            self.focused = Some(new_session);
+            self.focused = Some(new_target);
             self.zoomed = false;
             return true;
         }
         false
     }
 
-    /// Focus `session` if it is already visible in the split tree; otherwise swap the focused
-    /// pane to display `session`.
-    pub fn focus_session(&mut self, session: SessionId) {
-        if self.contains(session) {
-            self.focused = Some(session);
+    /// Focus `target` if it is already visible in the split tree; otherwise swap the focused
+    /// pane to display `target`.
+    pub fn focus_target(&mut self, target: T) {
+        if self.contains(target) {
+            self.focused = Some(target);
             return;
         }
-        if let (Some(target), Some(root)) = (self.focused, self.root.as_mut())
-            && root.replace_leaf(target, session)
+        if let (Some(current), Some(root)) = (self.focused, self.root.as_mut())
+            && root.replace_leaf(current, target)
         {
-            self.focused = Some(session);
+            self.focused = Some(target);
             return;
         }
-        *self = Self::single(session);
+        *self = Self::single(target);
     }
 
     /// Cycle focus to the next pane in tree order. Unzooms so the newly focused pane is visible.
-    pub fn focus_next_pane(&mut self) -> Option<SessionId> {
+    pub fn focus_next_pane(&mut self) -> Option<T> {
         let leaves = self.leaves();
         if leaves.is_empty() {
             return None;
@@ -386,11 +473,11 @@ impl PaneLayout {
         self.zoomed
     }
 
-    /// Remove a closed or stopped session from the layout, collapsing its parent split.
-    /// Returns the newly focused session (if any remain in the layout).
-    pub fn remove_session(&mut self, session: SessionId) -> Option<SessionId> {
+    /// Remove a closed or detached target from the layout, collapsing its parent split.
+    /// Returns the newly focused target (if any remain in the layout).
+    pub fn remove_target(&mut self, target: T) -> Option<T> {
         let root = self.root.take()?;
-        let (next_root, removed) = root.remove_leaf(session);
+        let (next_root, removed) = root.remove_leaf(target);
         self.root = next_root;
         if !removed {
             return self.focused;
@@ -399,7 +486,7 @@ impl PaneLayout {
         if leaves.len() <= 1 {
             self.zoomed = false;
         }
-        if self.focused == Some(session) || self.focused.is_none() {
+        if self.focused == Some(target) || self.focused.is_none() {
             self.focused = leaves.first().copied();
         }
         self.focused
@@ -438,7 +525,7 @@ impl PaneLayout {
     }
 
     /// Compute the exact screen `Rect` for each currently visible pane inside `area`.
-    pub fn visible_rects(&self, area: Rect) -> Vec<(SessionId, Rect)> {
+    pub fn visible_rects(&self, area: Rect) -> Vec<(T, Rect)> {
         if self.is_zoomed()
             && let Some(focused) = self.focused
         {
@@ -449,5 +536,47 @@ impl PaneLayout {
             root.layout_rects(area, &mut out);
         }
         out
+    }
+
+    /// Map every leaf target to another type (e.g. shifting indices when removing a slot).
+    pub fn remap<F>(&mut self, mut f: F)
+    where
+        F: FnMut(T) -> T,
+    {
+        fn map_node<U, F: FnMut(U) -> U>(node: &mut SplitNode<U>, f: &mut F)
+        where
+            U: Copy,
+        {
+            match node {
+                SplitNode::Leaf(id) => *id = f(*id),
+                SplitNode::Split { first, second, .. } => {
+                    map_node(first, f);
+                    map_node(second, f);
+                }
+            }
+        }
+        if let Some(ref mut root) = self.root {
+            map_node(root, &mut f);
+        }
+        if let Some(ref mut focused) = self.focused {
+            *focused = f(*focused);
+        }
+    }
+}
+
+impl PaneLayout<SessionId> {
+    /// Remove every session not present in `live`, collapsing parent splits cleanly (#646).
+    pub fn retain_sessions(&mut self, live: &BTreeSet<SessionId>) {
+        self.retain_targets(live);
+    }
+
+    /// Focus `session` if already visible, or swap the focused leaf to display `session`.
+    pub fn focus_session(&mut self, session: SessionId) {
+        self.focus_target(session);
+    }
+
+    /// Remove a closed or stopped session from the layout, collapsing its parent split.
+    pub fn remove_session(&mut self, session: SessionId) -> Option<SessionId> {
+        self.remove_target(session)
     }
 }

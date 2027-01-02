@@ -1,19 +1,29 @@
 //! Conversations with an agent (`:chat`). The daemon owns them; this shows
 //! what the SDK reads and sends what the user decides.
+mod backlink;
+mod dock;
+mod files;
+pub(crate) use dock::{ChatDock, DockEvent};
 mod form;
 mod link;
-mod text;
+mod native;
+mod panel;
+pub(crate) mod text;
 mod view;
 
-use crossterm::event::{Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseEventKind};
+use crossterm::event::{
+    Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
+};
+use files::Attachment;
 use form::{Form, Step};
 use link::{Link, Watch};
+use panel::{Page, Panel};
 use poimen_domain::thread::{ChoiceKind, Ending, ItemKind, ThreadChange, ThreadEvent};
 use poimen_protocol::v2::git::GitPath;
 use poimen_protocol::v2::threads::{
     Ask, HandoffPlan, HandoffSubmit, PermissionMode, QueuedMessage, RequestAnswer, RestoreEdge,
-    RestorePlan, ThreadAccess, ThreadCheckpoints, ThreadInfo, ThreadLimit, ThreadQueue,
-    ThreadRequest, ThreadUsage, TurnCheckpoint, TurnDiff,
+    RestorePlan, ThreadAccess, ThreadAccount, ThreadCheckpoints, ThreadInfo, ThreadLimit,
+    ThreadQueue, ThreadRequest, ThreadUsage, TurnCheckpoint, TurnDiff,
 };
 use poimen_sdk::control::{Operation, Uuid};
 use std::collections::BTreeMap;
@@ -29,15 +39,26 @@ const KEPT: usize = 2 * 1024 * 1024;
 #[derive(Clone, Debug, PartialEq)]
 enum Order {
     Create {
+        source: Option<Uuid>,
         workspace: String,
         id: Uuid,
         cwd: GitPath,
+        account: Option<ThreadAccount>,
+        title: String,
+        role: Option<String>,
+        mode: Option<PermissionMode>,
+    },
+    Rename {
+        thread: Uuid,
+        title: String,
     },
     Send {
+        binding: Option<native::Binding>,
         thread: Uuid,
         id: Uuid,
         vendor: Option<String>,
         text: String,
+        files: Vec<Attachment>,
     },
     Answer {
         thread: Uuid,
@@ -50,6 +71,7 @@ enum Order {
         turn: Uuid,
     },
     Steer {
+        binding: Option<native::Binding>,
         thread: Uuid,
         turn: Uuid,
         id: Uuid,
@@ -109,6 +131,10 @@ enum Order {
         thread: Uuid,
         text: Option<String>,
     },
+    /// Refresh usage for the open conversation on demand (#481).
+    Usage {
+        thread: Uuid,
+    },
     /// Without `submit` it only shows what the other provider would get (P67).
     Handoff {
         thread: Uuid,
@@ -117,22 +143,50 @@ enum Order {
     },
 }
 impl Order {
-    fn operation(self) -> Operation {
-        match self {
-            Self::Create { workspace, id, cwd } => Operation::ThreadCreate {
+    fn operation(
+        self,
+        upload: impl FnOnce(Uuid, &[Attachment]) -> Result<Vec<Uuid>, poimen_sdk::ControlError>,
+    ) -> Result<Operation, poimen_sdk::ControlError> {
+        Ok(match self {
+            Self::Create {
+                workspace,
+                id,
+                cwd,
+                account,
+                title,
+                role,
+                mode,
+                ..
+            } => Operation::ThreadCreate {
                 workspace,
                 request_id: id,
-                title: String::new(),
+                title,
                 cwd,
-                role: None,
-                mode: None,
-                account: None,
+                role,
+                mode,
+                account: account.map(|a| a.id),
+            },
+            Self::Rename { thread, title } => Operation::ThreadRename { thread, title },
+            Self::Send {
+                thread,
+                id,
+                vendor,
+                text,
+                files,
+                ..
+            } if !files.is_empty() => Operation::ThreadSendAttached {
+                thread,
+                request_id: id,
+                vendor,
+                text,
+                attachments: upload(id, &files)?,
             },
             Self::Send {
                 thread,
                 id,
                 vendor,
                 text,
+                ..
             } => Operation::ThreadSend {
                 thread,
                 request_id: id,
@@ -156,6 +210,7 @@ impl Order {
                 turn,
                 id,
                 text,
+                ..
             } => Operation::ThreadSteer {
                 thread,
                 turn,
@@ -200,6 +255,7 @@ impl Order {
             },
             Self::Close { thread } => Operation::ThreadClose { thread },
             Self::Continue { thread, text } => Operation::ThreadContinue { thread, text },
+            Self::Usage { thread } => Operation::ThreadUsage { thread },
             Self::Handoff {
                 thread,
                 vendor,
@@ -209,11 +265,26 @@ impl Order {
                 vendor,
                 submit,
             },
-        }
+        })
     }
 }
 
+/// Clickable regions recorded during `view::draw` for left-click mouse interaction (#645).
+#[derive(Clone, Debug, PartialEq)]
+enum ChatHit {
+    TogglePresentation,
+    SelectThread(Uuid),
+    ClickItem(usize),
+    OpenRequest,
+    SelectAnswer(Choice),
+    FocusComposer,
+}
+
 enum Update {
+    Native(
+        Uuid,
+        Result<poimen_protocol::v2::native::NativeAccount, String>,
+    ),
     Threads(Vec<ThreadInfo>),
     Events {
         /// There is more before the first one.
@@ -226,6 +297,7 @@ enum Update {
         usage: Option<Box<ThreadUsage>>,
     },
     Access(Box<ThreadAccess>),
+    Usage(Box<ThreadUsage>),
     Checkpoints(Box<ThreadCheckpoints>),
     Diff(Box<TurnDiff>),
     /// What a restore would change, or what it changed if it has a backup.
@@ -240,9 +312,12 @@ enum Update {
 }
 
 /// Where the keyboard goes after a key.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum After {
     Stay,
+    Copy(String),
+    Source(Uuid),
+    CancelTransfer(Uuid),
     /// Closed, back to the terminal.
     Terminal,
     /// Closed with `Ctrl-\`, to the navigation.
@@ -326,8 +401,17 @@ enum Choice {
     Reject,
 }
 
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Presentation {
+    Terminal,
+    Chat,
+}
+
 struct Talk {
     thread: Uuid,
+    source: Option<Uuid>,
+    seen: Option<u64>,
+    native: Option<Result<poimen_protocol::v2::native::NativeAccount, String>>,
     info: Option<ThreadInfo>,
     items: Vec<Item>,
     /// Text that was not read or not kept.
@@ -337,9 +421,10 @@ struct Talk {
     vendor: Option<String>,
     /// The item and the row of the cursor. Without it, always the end.
     spot: Option<(usize, usize)>,
+    other_spot: Option<(usize, usize)>,
+    presentation: Presentation,
+    panel: Option<Panel>,
     mode: Mode,
-    /// The message that the daemon did not confirm yet.
-    sending: Option<String>,
     queue: Option<ThreadQueue>,
     /// The waiting message that the user changes, instead of the draft.
     editing: Option<(QueuedMessage, Draft)>,
@@ -358,7 +443,26 @@ struct Talk {
     handoff: Option<Handoff>,
 }
 
+struct Retry {
+    id: Uuid,
+    text: String,
+    correction: bool,
+    files: Vec<Attachment>,
+}
+
+struct Transfer {
+    source: ThreadInfo,
+    account: ThreadAccount,
+    summary: Draft,
+    id: Uuid,
+}
+
 pub(crate) struct Chat {
+    host: String,
+    account: Option<ThreadAccount>,
+    transfer: Option<Transfer>,
+    spots: BTreeMap<Uuid, (usize, usize)>,
+    owners: BTreeMap<Uuid, ThreadAccount>,
     link: Link,
     workspace: String,
     cwd: PathBuf,
@@ -368,9 +472,11 @@ pub(crate) struct Chat {
     selected: Option<Uuid>,
     talk: Option<Talk>,
     drafts: BTreeMap<Uuid, Draft>,
-    /// The UID of a message that may have arrived, its text, and whether it was
-    /// a correction.
-    unsure: BTreeMap<Uuid, (Uuid, String, bool)>,
+    // Survives going back to the list while an upload is in progress.
+    sending: BTreeMap<Uuid, String>,
+    files: BTreeMap<Uuid, Vec<Attachment>>,
+    /// Keep a retry tied to the exact text and file contents.
+    unsure: BTreeMap<Uuid, Retry>,
     /// A conversation that is being created.
     creating: Option<Uuid>,
     note: String,
@@ -379,11 +485,18 @@ pub(crate) struct Chat {
     open: bool,
     /// The columns and rows for the text, from the last time it was drawn.
     size: (usize, usize),
+    /// Clickable regions populated on each draw (`view::draw`).
+    mouse_hits: Vec<(ratatui::layout::Rect, ChatHit)>,
 }
 
 impl Chat {
     pub(crate) fn new(socket: &Path) -> Self {
         Self {
+            host: String::new(),
+            account: None,
+            transfer: None,
+            spots: BTreeMap::new(),
+            owners: BTreeMap::new(),
             link: Link::new(socket.into()),
             workspace: String::new(),
             cwd: PathBuf::new(),
@@ -392,6 +505,8 @@ impl Chat {
             selected: None,
             talk: None,
             drafts: BTreeMap::new(),
+            sending: BTreeMap::new(),
+            files: BTreeMap::new(),
             unsure: BTreeMap::new(),
             creating: None,
             note: String::new(),
@@ -399,6 +514,7 @@ impl Chat {
             help: false,
             open: false,
             size: (78, 20),
+            mouse_hits: Vec::new(),
         }
     }
 
@@ -416,37 +532,46 @@ impl Chat {
         self.list();
     }
 
-    pub(crate) fn is_open(&self) -> bool {
-        self.open
-    }
-
-    /// The agents go on, and so do the orders on their way.
-    pub(crate) fn close(&mut self) {
-        self.open = false;
-        self.selected = self.talk.take().map(|t| t.thread).or(self.selected);
-        self.link.rest();
-    }
-
     fn list(&mut self) {
-        self.selected = self.talk.take().map(|t| t.thread).or(self.selected);
+        if let Some(talk) = self.talk.take() {
+            self.selected = Some(talk.thread);
+            if let Some(spot) = talk.spot {
+                self.spots.insert(talk.thread, spot);
+            } else {
+                self.spots.remove(&talk.thread);
+            }
+        }
         self.threads = None;
         self.help = false;
-        self.link.watch(Watch::Threads(self.workspace.clone()));
+        self.watch();
     }
 
     fn enter(&mut self, thread: Uuid, mode: Mode) {
         self.note.clear();
+        if let Some(account) = self
+            .threads
+            .as_ref()
+            .and_then(|all| all.iter().find(|t| t.thread == thread))
+            .and_then(|info| info.account.as_ref())
+        {
+            self.owners.entry(thread).or_insert_with(|| account.clone());
+        }
         self.talk = Some(Talk {
             thread,
+            source: self.link.source(thread),
+            seen: None,
+            native: None,
             info: None,
             items: vec![],
             cut: false,
             requests: vec![],
             turn: None,
             vendor: None,
-            spot: None,
+            spot: self.spots.get(&thread).copied(),
+            other_spot: None,
+            presentation: Presentation::Terminal,
+            panel: None,
             mode,
-            sending: None,
             queue: None,
             editing: None,
             form: None,
@@ -458,10 +583,208 @@ impl Chat {
             diff: None,
             handoff: None,
         });
-        self.link.watch(Watch::Thread(thread));
+        self.watch();
+    }
+
+    fn watch(&mut self) {
+        if !self.open {
+            return;
+        }
+        self.offline = None;
+        match &self.talk {
+            Some(talk) => self.link.watch(Watch::Thread(talk.thread), talk.seen),
+            None if self.transfer.is_none() => self
+                .link
+                .watch(Watch::Threads(self.workspace.clone()), None),
+            None => {}
+        }
+    }
+
+    /// Lightweight summaries of all known/open `:chat` threads for `Workspaces` and `Agents` (#644).
+    pub(crate) fn thread_summaries(
+        &self,
+        workspace: Option<poimen_domain::topology::WorkspaceId>,
+        is_chat_focused: bool,
+    ) -> Vec<crate::workspace_tree::ChatThreadSummary> {
+        let mut by_id: BTreeMap<Uuid, crate::workspace_tree::ChatThreadSummary> = BTreeMap::new();
+        let ws = workspace.or_else(|| self.workspace.parse().ok());
+        if let Some(all) = &self.threads {
+            for info in all {
+                let pending = info.requests as usize;
+                let title = text::line(&info.title);
+                let title = if title.trim().is_empty() {
+                    format!("chat-{}", view::short(info.thread))
+                } else {
+                    title
+                };
+                by_id.insert(
+                    info.thread,
+                    crate::workspace_tree::ChatThreadSummary {
+                        thread: info.thread,
+                        workspace: info.workspace.parse().ok().or(ws),
+                        title,
+                        provider: info.vendor.clone(),
+                        activity: thread_activity(&info.phase, pending),
+                        pending_requests: pending,
+                        is_focused: false,
+                    },
+                );
+            }
+        }
+        if let Some(talk) = &self.talk {
+            let pending = talk
+                .requests
+                .iter()
+                .filter(|r| r.state == "pending")
+                .count();
+            let phase = talk
+                .info
+                .as_ref()
+                .map(|i| i.phase.as_str())
+                .unwrap_or("idle");
+            let title = talk
+                .info
+                .as_ref()
+                .map(|i| text::line(&i.title))
+                .filter(|t| !t.trim().is_empty())
+                .unwrap_or_else(|| format!("chat-{}", view::short(talk.thread)));
+            let provider = talk
+                .info
+                .as_ref()
+                .and_then(|i| i.vendor.clone())
+                .or_else(|| talk.vendor.clone());
+            by_id.insert(
+                talk.thread,
+                crate::workspace_tree::ChatThreadSummary {
+                    thread: talk.thread,
+                    workspace: talk
+                        .info
+                        .as_ref()
+                        .and_then(|i| i.workspace.parse().ok())
+                        .or(ws),
+                    title,
+                    provider,
+                    activity: thread_activity(phase, pending),
+                    pending_requests: pending,
+                    is_focused: is_chat_focused,
+                },
+            );
+        }
+        by_id.into_values().collect()
     }
 
     /// Whether something changed.
+    pub(crate) fn export_persisted(
+        &self,
+        shell_hidden: bool,
+        focused_chat: bool,
+    ) -> Option<crate::persistence::PersistedChatWorkspace> {
+        let mut spots = self.spots.clone();
+        let (active_thread, presentation) = match &self.talk {
+            Some(talk) => {
+                if let Some(spot) = talk.spot {
+                    spots.insert(talk.thread, spot);
+                }
+                let pres = match talk.presentation {
+                    Presentation::Terminal => "terminal",
+                    Presentation::Chat => "chat",
+                };
+                (Some(talk.thread), pres)
+            }
+            None => (None, "terminal"),
+        };
+        let drafts: BTreeMap<Uuid, crate::persistence::PersistedDraft> = self
+            .drafts
+            .iter()
+            .filter(|(_, d)| !d.text.is_empty())
+            .map(|(&id, d)| {
+                (
+                    id,
+                    crate::persistence::PersistedDraft {
+                        text: d.text.clone(),
+                        at: d.at,
+                    },
+                )
+            })
+            .collect();
+        if active_thread.is_none() && spots.is_empty() && drafts.is_empty() {
+            return None;
+        }
+        Some(crate::persistence::PersistedChatWorkspace {
+            workspace: self.workspace.clone(),
+            active_thread,
+            presentation: presentation.to_string(),
+            shell_hidden,
+            focused_chat,
+            spots,
+            drafts,
+        })
+    }
+
+    pub(crate) fn restore_persisted(
+        &mut self,
+        thread: Option<Uuid>,
+        presentation: &str,
+        spots: BTreeMap<Uuid, (usize, usize)>,
+        drafts: BTreeMap<Uuid, crate::persistence::PersistedDraft>,
+    ) {
+        for (id, spot) in spots {
+            self.spots.insert(id, spot);
+        }
+        for (id, draft) in drafts {
+            if !draft.text.is_empty() {
+                let at = draft.clamped_cursor();
+                self.drafts.insert(
+                    id,
+                    Draft {
+                        text: draft.text,
+                        at,
+                    },
+                );
+            }
+        }
+        if let Some(id) = thread {
+            self.enter(id, Mode::Read);
+            if let Some(talk) = self.talk.as_mut() {
+                talk.presentation = if presentation == "chat" {
+                    Presentation::Chat
+                } else {
+                    Presentation::Terminal
+                };
+            }
+        }
+    }
+
+    pub(crate) fn pending_attention_items(&self) -> Vec<crate::attention::ChatAttentionSignal> {
+        let Some(talk) = &self.talk else {
+            return Vec::new();
+        };
+        let title = talk
+            .info
+            .as_ref()
+            .and_then(|i| (!i.title.trim().is_empty()).then(|| i.title.clone()))
+            .or_else(|| talk.vendor.clone())
+            .unwrap_or_else(|| "Chat thread".to_string());
+        talk.requests
+            .iter()
+            .filter(|r| r.state == "pending")
+            .map(|r| {
+                let (summary, is_permission) = match &r.ask {
+                    Ask::Permission { title, .. } => (title.clone(), true),
+                    Ask::Question { message, .. } => (message.clone(), false),
+                };
+                crate::attention::ChatAttentionSignal {
+                    workspace: self.workspace.clone(),
+                    thread: talk.thread,
+                    request: r.request,
+                    title: title.clone(),
+                    summary,
+                    is_permission,
+                }
+            })
+            .collect()
+    }
+
     pub(crate) fn tick(&mut self) -> bool {
         let mut any = false;
         while let Some(update) = self.link.next() {
@@ -487,8 +810,19 @@ impl Chat {
                 self.threads = Some(vec![]);
                 self.note = format!("Not available: {code}");
             }
+            Update::Native(thread, result) => {
+                if let Some(talk) = self.talk.as_mut().filter(|t| t.thread == thread) {
+                    if let Ok(account) = &result
+                        && let Some(backend) = &account.backend
+                    {
+                        talk.vendor = Some(backend.clone());
+                    }
+                    talk.native = Some(result);
+                }
+            }
             Update::Threads(mut all) => {
                 // Those that wait for the user first. The others stay in order.
+                all.retain(|t| t.workspace == self.workspace && self.accepts(t));
                 all.sort_by_key(|t| t.requests == 0);
                 if !all.iter().any(|t| Some(t.thread) == self.selected) {
                     self.selected = all.first().map(|t| t.thread);
@@ -503,7 +837,24 @@ impl Chat {
                 queue,
                 usage,
             } => {
+                let Some(current) = &self.talk else { return };
+                if info.thread != current.thread {
+                    return;
+                }
+                if info.workspace != self.workspace || !self.accepts(&info) {
+                    self.list();
+                    self.note = "Thread ownership changed. Select it again from Accounts.".into();
+                    return;
+                }
+                if let Some(account) = &info.account {
+                    self.owners
+                        .entry(info.thread)
+                        .or_insert_with(|| account.clone());
+                }
                 if let Some(talk) = &mut self.talk {
+                    if let Some(last) = events.last() {
+                        talk.seen = Some(last.seq);
+                    }
                     if usage.is_some() {
                         talk.usage = usage.map(|u| (*u, std::time::Instant::now()));
                     }
@@ -544,6 +895,11 @@ impl Chat {
                         *at = now.unwrap_or(0);
                     }
                     talk.access = Some(*access);
+                }
+            }
+            Update::Usage(usage) => {
+                if let Some(talk) = self.talk.as_mut().filter(|t| t.thread == usage.thread) {
+                    talk.usage = Some((*usage, std::time::Instant::now()));
                 }
             }
             Update::Checkpoints(points) => {
@@ -600,6 +956,13 @@ impl Chat {
         }
     }
 
+    fn accepts(&self, info: &ThreadInfo) -> bool {
+        self.account
+            .iter()
+            .chain(self.owners.get(&info.thread))
+            .all(|expected| same_account(Some(expected), info.account.as_ref()))
+    }
+
     /// Ask what the agent may do, if `again` or if it can be something else now.
     fn read_access(&mut self, again: bool) {
         let Some(talk) = &mut self.talk else { return };
@@ -616,6 +979,10 @@ impl Chat {
 
     fn answered(&mut self, order: Order, result: Result<(), String>) {
         let correction = matches!(order, Order::Steer { .. });
+        let files = match &order {
+            Order::Send { files, .. } => files.clone(),
+            _ => Vec::new(),
+        };
         match (order, result) {
             (Order::Create { id, .. }, result) => {
                 if self.creating.take() != Some(id) || self.talk.is_some() {
@@ -625,7 +992,12 @@ impl Chat {
                     Err(why) => self.note = format!("Not created: {why}"),
                     Ok(()) => {
                         self.enter(id, Mode::Write);
-                        self.choose_vendor();
+                        if let Some(review) = self.transfer.take() {
+                            self.drafts.insert(id, review.summary);
+                        }
+                        if self.account.is_none() {
+                            self.choose_vendor();
+                        }
                     }
                 }
             }
@@ -638,9 +1010,7 @@ impl Chat {
                 },
                 result,
             ) => {
-                if let Some(talk) = self.talk.as_mut().filter(|t| t.thread == thread) {
-                    talk.sending = None;
-                }
+                self.sending.remove(&thread);
                 let Err(why) = result else {
                     return;
                 };
@@ -648,7 +1018,18 @@ impl Chat {
                 let draft = self.drafts.entry(thread).or_default();
                 draft.text.insert_str(0, &text);
                 draft.at += text.len();
-                self.unsure.insert(thread, (id, text, correction));
+                if !files.is_empty() {
+                    self.files.insert(thread, files.clone());
+                }
+                self.unsure.insert(
+                    thread,
+                    Retry {
+                        id,
+                        text,
+                        correction,
+                        files,
+                    },
+                );
                 self.note = match &*why {
                     "steering_unsupported" => "This agent takes no corrections".into(),
                     why => format!("Not sent: {why}"),
@@ -719,7 +1100,17 @@ impl Chat {
                 }
             }
             (Order::Fork { .. }, Err(why)) => self.note = format!("Not forked: {why}"),
-            (Order::Close { .. }, Ok(())) => {}
+            (Order::Rename { .. }, Ok(())) => self.note = "Conversation renamed".into(),
+            (Order::Rename { .. }, Err(why)) => self.note = format!("Not renamed: {why}"),
+            (Order::Close { thread }, Ok(())) => {
+                if self
+                    .talk
+                    .as_ref()
+                    .is_some_and(|t| t.thread == thread && t.mode == Mode::Read)
+                {
+                    self.note = "Agent close requested. Conversation history kept".into();
+                }
+            }
             (Order::Close { .. }, Err(why)) => {
                 self.note = format!("Its agent did not close: {why}")
             }
@@ -748,6 +1139,7 @@ impl Chat {
                     self.note = format!("{} answers from now on", text::line(&vendor));
                 }
             },
+            (Order::Usage { .. }, _) => {}
             (Order::Access { .. }, Ok(())) => {}
             (Order::Access { thread, .. }, Err(why)) => {
                 if let Some(talk) = self.talk.as_mut().filter(|t| t.thread == thread) {
@@ -766,18 +1158,125 @@ impl Chat {
         match event {
             Event::Key(key) if key.kind != KeyEventKind::Release => return self.key(*key),
             Event::Paste(text) => self.paste(text),
-            Event::Mouse(mouse) => match mouse.kind {
-                MouseEventKind::ScrollDown => self.scroll(true),
-                MouseEventKind::ScrollUp => self.scroll(false),
-                _ => {}
-            },
+            Event::Mouse(mouse) => return self.handle_mouse(*mouse),
             _ => {}
         }
         After::Stay
     }
 
+    fn handle_mouse(&mut self, mouse: MouseEvent) -> After {
+        match mouse.kind {
+            MouseEventKind::ScrollDown => {
+                self.scroll(true);
+                After::Stay
+            }
+            MouseEventKind::ScrollUp => {
+                self.scroll(false);
+                After::Stay
+            }
+            MouseEventKind::Down(MouseButton::Left) => {
+                if self.help {
+                    self.help = false;
+                    return After::Stay;
+                }
+                let hit = self
+                    .mouse_hits
+                    .iter()
+                    .rev()
+                    .find(|(r, _)| {
+                        r.width > 0
+                            && r.height > 0
+                            && mouse.column >= r.x
+                            && mouse.column < r.x.saturating_add(r.width)
+                            && mouse.row >= r.y
+                            && mouse.row < r.y.saturating_add(r.height)
+                    })
+                    .map(|(_, h)| h.clone());
+                let Some(hit) = hit else {
+                    return After::Stay;
+                };
+                match hit {
+                    ChatHit::TogglePresentation => self.key(KeyEvent::from(KeyCode::Tab)),
+                    ChatHit::SelectThread(thread) => {
+                        if self.talk.is_none() {
+                            if self.selected == Some(thread) {
+                                self.enter(thread, Mode::Read);
+                            } else {
+                                self.selected = Some(thread);
+                            }
+                        }
+                        After::Stay
+                    }
+                    ChatHit::ClickItem(idx) => {
+                        if let Some(talk) = self.talk.as_mut()
+                            && idx < talk.items.len()
+                        {
+                            talk.spot = Some((idx, 0));
+                            if talk.items[idx].folds() {
+                                talk.items[idx].open = !talk.items[idx].open;
+                                talk.columns = 0;
+                            }
+                        }
+                        After::Stay
+                    }
+                    ChatHit::OpenRequest => {
+                        if let Some(talk) = self.talk.as_mut()
+                            && let Some(first) = talk.requests.first()
+                        {
+                            talk.mode = Mode::Answer {
+                                request: first.request,
+                                choice: None,
+                                top: 0,
+                            };
+                        }
+                        After::Stay
+                    }
+                    ChatHit::SelectAnswer(chosen) => {
+                        let already = matches!(
+                            self.talk.as_ref().map(|t| &t.mode),
+                            Some(Mode::Answer { choice: Some(c), .. }) if *c == chosen
+                        );
+                        if already {
+                            return self.key(KeyEvent::from(KeyCode::Enter));
+                        }
+                        if let Some(Talk {
+                            mode: Mode::Answer { choice, .. },
+                            ..
+                        }) = self.talk.as_mut()
+                        {
+                            *choice = Some(chosen);
+                        }
+                        After::Stay
+                    }
+                    ChatHit::FocusComposer => {
+                        if let Some(talk) = self.talk.as_mut()
+                            && talk.mode == Mode::Read
+                        {
+                            talk.mode = Mode::Write;
+                        }
+                        After::Stay
+                    }
+                }
+            }
+            _ => After::Stay,
+        }
+    }
+
     /// Text from the clipboard. It never acts as keys.
     fn paste(&mut self, text: &str) {
+        if let Some(review) = &mut self.transfer {
+            if self.creating.is_none() {
+                review.summary.insert(text);
+            }
+            return;
+        }
+        if self.help {
+            return;
+        }
+        if let Some(panel) = self.talk.as_mut().and_then(|talk| talk.panel.as_mut()) {
+            panel.insert(text);
+            return;
+        }
         match &mut self.talk {
             Some(talk) if talk.mode == Mode::Write => {
                 match (&mut talk.editing, &mut talk.handoff) {
@@ -797,7 +1296,14 @@ impl Chat {
     }
 
     fn scroll(&mut self, down: bool) {
+        if self.help {
+            return;
+        }
         let by = if down { 3 } else { -3 };
+        if let Some(panel) = self.talk.as_mut().and_then(|talk| talk.panel.as_mut()) {
+            panel.step(by);
+            return;
+        }
         match &mut self.talk {
             Some(Talk {
                 mode:
@@ -819,6 +1325,9 @@ impl Chat {
         if control && matches!(key.code, KeyCode::Char('\\' | '4')) {
             return After::Navigation;
         }
+        if self.transfer.is_some() {
+            return self.review_key(key);
+        }
         if self.help {
             self.help = false;
             return After::Stay;
@@ -827,9 +1336,36 @@ impl Chat {
         let Some(talk) = &mut self.talk else {
             return self.list_key(key.code, control);
         };
+        if talk.panel.is_some() {
+            return self.panel_key(key);
+        }
+        if matches!(talk.mode, Mode::Read | Mode::Write)
+            && talk.editing.is_none()
+            && talk.handoff.is_none()
+        {
+            if key.code == KeyCode::F(1) && key.modifiers.is_empty() {
+                talk.panel = Some(Panel::new(Page::Actions));
+                return After::Stay;
+            }
+            if key.code == KeyCode::Tab && key.modifiers.is_empty() {
+                talk.switch_view();
+                return After::Stay;
+            }
+            if control && key.code == KeyCode::Char('o') {
+                self.open_files();
+                return After::Stay;
+            }
+        }
         if control && key.code == KeyCode::Char('c') {
             self.stop();
             return After::Stay;
+        }
+        if talk.mode == Mode::Read
+            && (key.modifiers - KeyModifiers::SHIFT).is_empty()
+            && key.code == KeyCode::Char('B')
+            && let Some(id) = talk.source
+        {
+            return After::Source(id);
         }
         match talk.mode {
             Mode::Write => self.write_key(key.code, key.modifiers),
@@ -855,7 +1391,7 @@ impl Chat {
             Mode::Limit => self.limit_key(key.code),
             Mode::Switch(_) => self.switch_key(key.code),
             Mode::Handoff { .. } => self.handoff_key(key.code),
-            Mode::Read if !control => self.read_key(key.code),
+            Mode::Read if !control => return self.read_key(key.code),
             Mode::Read => {}
         }
         After::Stay
@@ -888,7 +1424,7 @@ impl Chat {
     }
 
     fn create(&mut self) {
-        if self.vendors.is_empty() {
+        if self.account.is_none() && self.vendors.is_empty() {
             self.note = "No agent can chat yet: install an ACP adapter".into();
             return;
         }
@@ -896,15 +1432,78 @@ impl Chat {
         self.creating = Some(id);
         self.note = "Creating".into();
         self.order(Order::Create {
+            source: None,
             workspace: self.workspace.clone(),
             id,
             cwd: GitPath::new(self.cwd.as_os_str().as_bytes()),
+            title: String::new(),
+            role: None,
+            mode: None,
+            account: self.account.clone(),
         });
+    }
+
+    fn review_key(&mut self, key: KeyEvent) -> After {
+        let review = self.transfer.as_mut().unwrap();
+        if self.creating.is_some() {
+            return After::Stay;
+        }
+        let draft = &mut review.summary;
+        let control = key.modifiers.contains(KeyModifiers::CONTROL);
+        match key.code {
+            KeyCode::Esc => {
+                let source = review.source.thread;
+                self.transfer = None;
+                return After::CancelTransfer(source);
+            }
+            KeyCode::Char('s') if control => {
+                if draft.text.trim().is_empty() {
+                    self.note = "Write the summary before accepting it.".into();
+                } else {
+                    let order = Order::Create {
+                        source: Some(review.source.thread),
+                        workspace: review.source.workspace.clone(),
+                        id: review.id,
+                        title: format!("{TRANSFER_TITLE}{}", review.source.thread),
+                        cwd: review.source.cwd.clone(),
+                        account: Some(review.account.clone()),
+                        role: review.source.role.clone(),
+                        mode: review.source.mode,
+                    };
+                    self.creating = Some(review.id);
+                    self.note = "Creating linked thread".into();
+                    self.order(order);
+                }
+            }
+            KeyCode::Char(c) if !control && !key.modifiers.contains(KeyModifiers::ALT) => {
+                draft.insert(c.encode_utf8(&mut [0; 4]))
+            }
+            KeyCode::Enter => draft.insert("\n"),
+            KeyCode::Backspace => draft.erase(),
+            KeyCode::Delete => draft.delete(),
+            KeyCode::Left => draft.left(),
+            KeyCode::Right => draft.right(),
+            KeyCode::Up => draft.go(self.size.0, -1, None),
+            KeyCode::Down => draft.go(self.size.0, 1, None),
+            KeyCode::Home => draft.go(self.size.0, 0, Some(0)),
+            KeyCode::End => draft.go(self.size.0, 0, Some(usize::MAX)),
+            _ => {}
+        }
+        After::Stay
     }
 
     /// The only one there is, or let the user pick.
     fn choose_vendor(&mut self) {
         if let Some(talk) = &mut self.talk {
+            if self.account.is_some()
+                || talk
+                    .info
+                    .as_ref()
+                    .and_then(|i| i.account.as_ref())
+                    .is_some_and(|a| matches!(a.provider.as_str(), "claude" | "codex"))
+            {
+                return;
+            }
             match &self.vendors[..] {
                 [] => self.note = "No agent can chat yet: install an ACP adapter".into(),
                 [one] => talk.vendor = Some(one.clone()),
@@ -932,13 +1531,49 @@ impl Chat {
         }
     }
 
-    fn read_key(&mut self, code: KeyCode) {
+    pub(crate) fn clipboard_note(&mut self, message: String) {
+        self.note = message;
+    }
+
+    fn read_key(&mut self, code: KeyCode) -> After {
         let size = self.size;
-        let Some(talk) = &mut self.talk else { return };
+        let Some(talk) = &mut self.talk else {
+            return After::Stay;
+        };
         let page = size.1.max(2) as isize - 1;
         match code {
             KeyCode::Esc | KeyCode::Char('q') => self.list(),
             KeyCode::Char('?') => self.help = true,
+            KeyCode::Char(':') => talk.panel = Some(Panel::new(Page::Actions)),
+            KeyCode::Char('/') => talk.panel = Some(Panel::turns(talk)),
+            KeyCode::Char('A') => self.open_files(),
+            KeyCode::Tab => talk.switch_view(),
+            KeyCode::Char('r') => talk.panel = Some(Panel::new(Page::Rename)),
+            KeyCode::Char('X') => talk.panel = Some(Panel::new(Page::Close)),
+            KeyCode::Char('y' | 'R') => {
+                let item = match talk.spot {
+                    Some((at, _)) => talk.items.get(at),
+                    None => talk.items.iter().rev().find(|i| !i.text.is_empty()),
+                };
+                let Some(item) = item.filter(|i| !i.text.is_empty()) else {
+                    self.note = "Move to a message with j/k or / first".into();
+                    return After::Stay;
+                };
+                if code == KeyCode::Char('y') {
+                    return After::Copy(item.text.clone());
+                }
+                let draft = self.drafts.entry(talk.thread).or_default();
+                let mut quote: String = item.text.chars().take(2048).collect();
+                if quote.len() < item.text.len() {
+                    quote.push_str("...");
+                }
+                let quote = quote.replace('\n', "\n> ");
+                if draft.at > 0 && !draft.text[..draft.at].ends_with('\n') {
+                    draft.insert("\n");
+                }
+                draft.insert(&format!("> {quote}\n"));
+                talk.mode = Mode::Write;
+            }
             KeyCode::Char('i') => talk.mode = Mode::Write,
             KeyCode::Char('Q') if talk.queue.is_some() => {
                 talk.mode = Mode::Queue {
@@ -947,7 +1582,11 @@ impl Chat {
                 }
             }
             KeyCode::Char('Q') => self.note = "Nothing waits in the queue".into(),
-            KeyCode::Char('U') => talk.mode = Mode::Usage { top: 0 },
+            KeyCode::Char('U') => {
+                talk.mode = Mode::Usage { top: 0 };
+                let thread = talk.thread;
+                self.order(Order::Usage { thread });
+            }
             KeyCode::Char('d') => match talk.focused() {
                 Some(turn) => {
                     talk.mode = Mode::Turn { turn, top: 0 };
@@ -1009,17 +1648,18 @@ impl Chat {
             }
             _ => {}
         }
+        After::Stay
     }
 
     fn write_key(&mut self, code: KeyCode, modifiers: KeyModifiers) {
         let Some(talk) = &mut self.talk else { return };
         let handing = talk.handoff.is_some();
+        let most = self.size.0.saturating_sub(talk.prompt().len()).max(1);
         let editing = talk.editing.is_some() || handing;
         let draft = match (&mut talk.editing, &mut talk.handoff) {
             (Some((_, draft)), _) | (None, Some(Handoff { draft, .. })) => draft,
             (None, None) => self.drafts.entry(talk.thread).or_default(),
         };
-        let most = self.size.0;
         let control = modifiers.contains(KeyModifiers::CONTROL);
         let alt = modifiers.contains(KeyModifiers::ALT);
         match code {
@@ -1181,6 +1821,10 @@ impl Chat {
     /// as the screen said before the user chose.
     fn hand_to(&mut self, vendor: String) {
         let Some(talk) = &self.talk else { return };
+        if talk.info.as_ref().is_some_and(|i| i.account.is_some()) {
+            self.note = "Use F9 Accounts, then x to review a linked conversation.".into();
+            return;
+        }
         let thread = talk.thread;
         if talk.info.as_ref().is_some_and(|i| i.agent) {
             self.order(Order::Close { thread });
@@ -1353,6 +1997,29 @@ impl Chat {
     /// Send the draft, or give it to the turn that is going on.
     fn send(&mut self, correction: bool) {
         let Some(talk) = &mut self.talk else { return };
+        if self
+            .files
+            .get(&talk.thread)
+            .is_some_and(|files| !files.is_empty())
+        {
+            if correction {
+                self.note = "Corrections cannot include files. Ctrl-O to remove them".into();
+            } else if self
+                .drafts
+                .get(&talk.thread)
+                .is_none_or(|d| d.text.trim().is_empty())
+            {
+                self.note = "Write a message for these files first".into();
+            } else {
+                talk.panel = Some(Panel::new(Page::Review));
+            }
+            return;
+        }
+        self.submit(correction);
+    }
+
+    fn submit(&mut self, correction: bool) {
+        let Some(talk) = &mut self.talk else { return };
         let draft = self.drafts.entry(talk.thread).or_default();
         if draft.text.trim().is_empty() {
             return;
@@ -1361,7 +2028,7 @@ impl Chat {
             self.note = "Still loading".into();
             return;
         };
-        if talk.sending.is_some() {
+        if self.sending.contains_key(&talk.thread) {
             self.note = "Wait until the message before arrives".into();
             return;
         }
@@ -1370,6 +2037,40 @@ impl Chat {
             self.note = "The agent is not working".into();
             return;
         }
+        let binding = if let Some(owner) = info.account.as_ref()
+            && (self.account.is_some() || matches!(owner.provider.as_str(), "claude" | "codex"))
+        {
+            let account = match &talk.native {
+                Some(Ok(account))
+                    if account.id == owner.id && account.provider == owner.provider =>
+                {
+                    account
+                }
+                Some(Err(error)) => {
+                    self.note = format!("Account unavailable: {error}");
+                    return;
+                }
+                _ => {
+                    self.note = "Loading account capabilities".into();
+                    return;
+                }
+            };
+            let Some(backend) = account.backend.as_deref().filter(|_| account.installed) else {
+                self.note = "Native chat is unavailable for this account.".into();
+                return;
+            };
+            if info.vendor.as_deref().is_some_and(|v| v != backend) {
+                self.note =
+                    "This thread uses another transport. Use F9 to review a transfer.".into();
+                return;
+            }
+            Some(native::Binding {
+                account: account.clone(),
+                workspace: self.workspace.clone(),
+            })
+        } else {
+            None
+        };
         if info.vendor.is_none() && talk.vendor.is_none() {
             self.choose_vendor();
             if self.talk.as_ref().is_none_or(|t| t.vendor.is_none()) {
@@ -1379,26 +2080,31 @@ impl Chat {
         let Some(talk) = &mut self.talk else { return };
         let vendor = talk.info.as_ref().and_then(|i| i.vendor.clone());
         let text = std::mem::take(self.drafts.entry(talk.thread).or_default()).text;
-        // The same text again is the same message, if it arrived after all.
+        let files = self.files.remove(&talk.thread).unwrap_or_default();
         let id = match self.unsure.remove(&talk.thread) {
-            Some((id, before, same)) if before == text && same == correction => id,
+            Some(old) if old.text == text && old.correction == correction && old.files == files => {
+                old.id
+            }
             _ => Uuid::now_v7(),
         };
-        talk.sending = Some(text.clone());
+        self.sending.insert(talk.thread, text.clone());
         talk.spot = None;
         let thread = talk.thread;
         let order = match turn.filter(|_| correction) {
             Some(turn) => Order::Steer {
+                binding,
                 thread,
                 turn,
                 id,
                 text,
             },
             None => Order::Send {
+                binding,
                 thread,
                 id,
                 vendor: vendor.or(talk.vendor.clone()),
                 text,
+                files,
             },
         };
         self.order(order);
@@ -1517,7 +2223,25 @@ fn now_ms() -> i64 {
     since.map_or(0, |d| d.as_millis() as i64)
 }
 
+const TRANSFER_TITLE: &str = "Continued from ";
+
 impl Talk {
+    fn switch_view(&mut self) {
+        self.presentation = match self.presentation {
+            Presentation::Terminal => Presentation::Chat,
+            Presentation::Chat => Presentation::Terminal,
+        };
+        std::mem::swap(&mut self.spot, &mut self.other_spot);
+        self.columns = 0;
+    }
+
+    fn prompt(&self) -> &'static str {
+        match self.presentation {
+            Presentation::Terminal => "> ",
+            Presentation::Chat => "",
+        }
+    }
+
     /// The turn of the cursor, or the last one.
     fn focused(&self) -> Option<Uuid> {
         let at = self
@@ -1605,10 +2329,12 @@ impl Talk {
         }
         if gone > 0 {
             self.items.drain(..gone);
-            self.spot = self.spot.map(|(item, row)| match item.checked_sub(gone) {
-                Some(item) => (item, row),
-                None => (0, 0),
-            });
+            for spot in [&mut self.spot, &mut self.other_spot] {
+                *spot = spot.map(|(item, row)| match item.checked_sub(gone) {
+                    Some(item) => (item, row),
+                    None => (0, 0),
+                });
+            }
             self.cut = true;
         }
         if let [only] = &mut self.items[..]
@@ -1629,7 +2355,7 @@ impl Talk {
         let same = std::mem::replace(&mut self.columns, columns) == columns;
         for item in &mut self.items {
             if item.rows.is_empty() || !same {
-                item.rows = view::item(item, columns);
+                item.rows = view::item(item, columns, self.presentation);
             }
         }
         if let Some((item, row)) = &mut self.spot {
@@ -1684,3 +2410,24 @@ impl Item {
 
 #[cfg(test)]
 mod tests;
+
+fn thread_activity(phase: &str, pending_requests: usize) -> crate::activity::AgentActivity {
+    use crate::activity::AgentActivity;
+    if pending_requests > 0 {
+        return AgentActivity::Waiting;
+    }
+    match phase.to_ascii_lowercase().as_str() {
+        "waiting" | "blocked" | "needs_input" => AgentActivity::Waiting,
+        "working" | "running" | "streaming" | "thinking" => AgentActivity::Working,
+        "queued" | "pending" => AgentActivity::Queued,
+        "error" | "failed" => AgentActivity::Error,
+        "done" | "completed" => AgentActivity::Done,
+        "settled" => AgentActivity::Settled,
+        _ => AgentActivity::Ongoing,
+    }
+}
+
+fn same_account(a: Option<&ThreadAccount>, b: Option<&ThreadAccount>) -> bool {
+    a.zip(b)
+        .is_some_and(|(a, b)| a.id == b.id && a.provider == b.provider)
+}

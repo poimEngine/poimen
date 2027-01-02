@@ -135,7 +135,7 @@ fn multi_pane_layout_and_zoom_render_cleanly_at_80x24_and_140x40() {
                 agent_provider: None,
                 names: Default::default(),
                 mark: None,
-                activity: AgentActivity::Idle,
+                activity: AgentActivity::Ongoing,
             },
             SessionSummary {
                 id: s2,
@@ -151,7 +151,7 @@ fn multi_pane_layout_and_zoom_render_cleanly_at_80x24_and_140x40() {
                 agent_provider: None,
                 names: Default::default(),
                 mark: None,
-                activity: AgentActivity::Idle,
+                activity: AgentActivity::Ongoing,
             },
         ],
         selected: 1,
@@ -184,6 +184,7 @@ fn multi_pane_layout_and_zoom_render_cleanly_at_80x24_and_140x40() {
         read_only_panes: Default::default(),
         change_groups: Vec::new(),
         selected_diff_lines: Vec::new(),
+        changes: Default::default(),
         fleet: Default::default(),
         pending: Vec::new(),
         pending_confirm: None,
@@ -195,6 +196,10 @@ fn multi_pane_layout_and_zoom_render_cleanly_at_80x24_and_140x40() {
         catalog_lines: Vec::new(),
         catalog_pending: None,
         history: None,
+        selection: None,
+        attention: Default::default(),
+        sidebar: Default::default(),
+        summary: Default::default(),
         pattern_rows: Vec::new(),
     };
 
@@ -332,4 +337,44 @@ fn panes_resize_by_keyboard_and_drag_within_limits() {
     // Closing a pane keeps the other split's ratio.
     panes.remove_session(s2);
     assert_eq!(width(&panes, s1), 30);
+}
+
+#[test]
+fn pane_layout_generalizes_over_pty_thread_and_secondary_targets() {
+    use poimen_protocol::v2::Uuid;
+    use poimen_tui::split::{PaneTarget, SecondaryTarget};
+    use ratatui::layout::Rect;
+
+    let s1 = SessionId::new(1);
+    let t1 = Uuid::now_v7();
+    let pty = PaneTarget::Pty(s1);
+    let chat = PaneTarget::Thread(t1);
+    let diff = PaneTarget::Secondary(SecondaryTarget::Changes);
+
+    let mut panes: PaneLayout<PaneTarget> = PaneLayout::single(pty);
+    assert!(panes.split_focused(SplitAxis::Vertical, chat));
+    assert!(panes.split_focused(SplitAxis::Horizontal, diff));
+    assert_eq!(panes.pane_count(), 3);
+    assert_eq!(panes.focused(), Some(diff));
+
+    let area = Rect::new(0, 0, 100, 40);
+    assert!(panes.resize_focused(SplitAxis::Vertical, true));
+    let rects = panes.visible_rects(area);
+    let pty_w = rects.iter().find(|(t, _)| *t == pty).unwrap().1.width;
+    let diff_w = rects.iter().find(|(t, _)| *t == diff).unwrap().1.width;
+    assert!(
+        diff_w > pty_w,
+        "chat/diff column should grow ({diff_w} > {pty_w})"
+    );
+
+    // Zoom collapses visible_rects to only the focused target; next_pane unzooms and cycles.
+    assert!(panes.toggle_zoom());
+    assert_eq!(panes.visible_rects(area), vec![(diff, area)]);
+    assert_eq!(panes.focus_next_pane(), Some(pty));
+    assert!(!panes.is_zoomed());
+    assert_eq!(panes.focus_next_pane(), Some(chat));
+
+    // Removing the chat target collapses its split cleanly and retains PTY + Secondary.
+    panes.remove_target(chat);
+    assert_eq!(panes.leaves(), vec![pty, diff]);
 }

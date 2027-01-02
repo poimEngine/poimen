@@ -87,6 +87,8 @@ poimen thread mode "$T" edit                         # cambiarlo
 
 ## Conversar en la TUI
 
+[Thread actions, turn search and attachments in the TUI (English)](tui-threads.md)
+
 En `poimen tui`, pulsa `Ctrl+\` y luego `C`, o escribe `:chat w1`. La lista muestra primero las conversaciones que esperan tu respuesta (`[asks you]`). Pulsa `n` para empezar una en el directorio de la terminal activa.
 
 | Dónde | Teclas |
@@ -103,7 +105,7 @@ En `poimen tui`, pulsa `Ctrl+\` y luego `C`, o escribe `:chat w1`. La lista mues
 | Restaurar | `y` restaurar, `n`, `q` o `Esc` no, `j`/`k` leer la lista |
 | Límite de uso | `c` seguir solo cuando termine, `p` seguir con otro proveedor, `Esc`, `q` o `L` volver |
 | Otro proveedor | `y` enviar, `e` editar lo que recibe, `j`/`k` leer, `Esc` quedarse con el actual |
-| Siempre | `Ctrl+C` detener el turno, `Ctrl+\` salir a la navegación |
+| Outside pickers | `Ctrl+C` stops the turn. `Ctrl+\` returns to navigation. |
 
 - Un permiso muestra el comando o los cambios completos. Ninguna opción viene elegida, y las teclas que escribes en un mensaje nunca responden.
 - Pegar varias líneas las añade al mensaje sin enviarlo.

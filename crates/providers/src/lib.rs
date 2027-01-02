@@ -1,5 +1,6 @@
 //! Provider contract v1. The holder owns the process. Terminal bytes are opaque.
 pub mod acp;
+pub mod capabilities;
 
 use serde::{Deserialize, Serialize};
 

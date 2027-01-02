@@ -655,6 +655,11 @@ impl RolesSkillsStudio {
         RolesSkillsEffect::Stay
     }
 
+    /// Whether top-level overlay switch shortcuts (`M`, `P`, `T`, `G`, `?`) can jump away cleanly.
+    pub fn accepts_nav_switch(&self) -> bool {
+        self.dialog.is_none() && !(self.tab == StudioTab::Spawn && self.spawn_focus == 2)
+    }
+
     pub fn handle_key(&mut self, key: KeyEvent) -> RolesSkillsEffect {
         if key.kind == KeyEventKind::Release {
             return RolesSkillsEffect::Stay;
@@ -667,17 +672,17 @@ impl RolesSkillsStudio {
 
         match key.code {
             KeyCode::Esc | KeyCode::Char('q') => return RolesSkillsEffect::Close,
-            KeyCode::Char('1') => {
+            KeyCode::Char('1') | KeyCode::Char('R') if self.accepts_nav_switch() => {
                 self.tab = StudioTab::Roles;
                 self.scroll_y = 0;
                 return RolesSkillsEffect::Stay;
             }
-            KeyCode::Char('2') => {
+            KeyCode::Char('2') | KeyCode::Char('S') if self.accepts_nav_switch() => {
                 self.tab = StudioTab::Skills;
                 self.scroll_y = 0;
                 return RolesSkillsEffect::Stay;
             }
-            KeyCode::Char('3') => {
+            KeyCode::Char('3') if self.accepts_nav_switch() => {
                 self.tab = StudioTab::Spawn;
                 self.sync_spawn_skills_for_current_role();
                 return RolesSkillsEffect::Stay;
