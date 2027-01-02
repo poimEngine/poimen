@@ -426,6 +426,7 @@ pub(super) fn reserve(
                 topology: Some(session_topo),
                 seen_at_ms: None,
                 drain: None,
+                activity: None,
             },
         );
         (id, dir, ctx)

@@ -135,7 +135,7 @@ fn multi_pane_layout_and_zoom_render_cleanly_at_80x24_and_140x40() {
                 agent_provider: None,
                 names: Default::default(),
                 mark: None,
-                activity: AgentActivity::Idle,
+                activity: AgentActivity::Ongoing,
             },
             SessionSummary {
                 id: s2,
@@ -151,7 +151,7 @@ fn multi_pane_layout_and_zoom_render_cleanly_at_80x24_and_140x40() {
                 agent_provider: None,
                 names: Default::default(),
                 mark: None,
-                activity: AgentActivity::Idle,
+                activity: AgentActivity::Ongoing,
             },
         ],
         selected: 1,

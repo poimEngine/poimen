@@ -134,7 +134,7 @@ fn hosts() -> ViewState {
             agent_provider: None,
             names: Default::default(),
             mark: None,
-            activity: AgentActivity::Idle,
+            activity: AgentActivity::Ongoing,
         }],
         selected: 0,
         panes: PaneLayout::single(s1),

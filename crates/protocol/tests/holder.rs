@@ -124,6 +124,7 @@ fn responses() -> Vec<(&'static str, HolderResponse)> {
         scrollback_bytes: None,
         descendant_count: None,
         cleanup_capability: None,
+        activity: None,
     };
     vec![
         (
@@ -430,6 +431,7 @@ fn holder_status_telemetry_fields_round_trip() {
         cleanup_capability: Some(HolderCleanupCapability::ProcessGroupLimited {
             reason: "cgroup v2 unavailable".to_string(),
         }),
+        activity: None,
     };
     let msg = HolderResponse {
         id: 7,

@@ -1416,7 +1416,12 @@ fn render_agents_panel(
     );
     let active_count = entries
         .iter()
-        .filter(|e| matches!(e.activity, AgentActivity::Working | AgentActivity::Blocked))
+        .filter(|e| {
+            matches!(
+                e.activity,
+                AgentActivity::Working | AgentActivity::Queued | AgentActivity::Waiting
+            )
+        })
         .count();
     let title = format!(" Agents ({active_count}/{}) ", entries.len());
     let border_style = if ascii {
@@ -1511,19 +1516,23 @@ fn render_agents_panel(
 fn activity_style(activity: AgentActivity, ascii: bool, palette: &Palette) -> Style {
     if ascii {
         return match activity {
-            AgentActivity::Blocked => Style::default().add_modifier(Modifier::BOLD),
+            AgentActivity::Waiting | AgentActivity::Error => {
+                Style::default().add_modifier(Modifier::BOLD)
+            }
             _ => Style::default(),
         };
     }
     match activity {
-        AgentActivity::Blocked => Style::default()
+        AgentActivity::Waiting => Style::default()
             .fg(palette.accent_prefix)
             .add_modifier(Modifier::BOLD),
+        AgentActivity::Error => Style::default().fg(Color::Red).add_modifier(Modifier::BOLD),
         AgentActivity::Working => Style::default()
             .fg(palette.accent_pty)
             .add_modifier(Modifier::BOLD),
+        AgentActivity::Queued => Style::default().fg(palette.accent_pty),
         AgentActivity::Done => Style::default().fg(palette.accent_nav),
-        AgentActivity::Idle | AgentActivity::Exited | AgentActivity::Unknown => {
+        AgentActivity::Ongoing | AgentActivity::Settled | AgentActivity::UnknownStale => {
             Style::default().fg(palette.border_inactive)
         }
     }
