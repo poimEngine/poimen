@@ -474,6 +474,7 @@ pub struct ChangesLoader {
     last_cwd: PathBuf,
     last_base_rev: Option<String>,
     diff_cache: BTreeMap<DiffCacheKey, Vec<String>>,
+    wakeup: Option<crate::event_loop::WakeupSender>,
 }
 
 impl Default for ChangesLoader {
@@ -494,7 +495,12 @@ impl ChangesLoader {
             last_cwd: PathBuf::from("."),
             last_base_rev: None,
             diff_cache: BTreeMap::new(),
+            wakeup: None,
         }
+    }
+
+    pub fn set_wakeup(&mut self, wakeup: crate::event_loop::WakeupSender) {
+        self.wakeup = Some(wakeup);
     }
 
     pub fn last_cwd(&self) -> &Path {
@@ -532,6 +538,7 @@ impl ChangesLoader {
         }
         let generation = self.list_gen;
         let tx = self.tx.clone();
+        let wakeup = self.wakeup.clone();
         thread::spawn(move || {
             let result =
                 collect_worktree_changes_since(&socket, &workspace, &cwd, base_rev.as_deref());
@@ -542,6 +549,9 @@ impl ChangesLoader {
                 reset_selection,
                 result,
             });
+            if let Some(w) = wakeup {
+                w.wake();
+            }
         });
     }
 
@@ -578,6 +588,7 @@ impl ChangesLoader {
         let generation = self.diff_gen;
         let item = item.clone();
         let tx = self.tx.clone();
+        let wakeup = self.wakeup.clone();
         thread::spawn(move || {
             let lines = load_file_diff(&socket, &workspace, &item);
             let _ = tx.send(ChangesUpdate::Diff {
@@ -585,6 +596,9 @@ impl ChangesLoader {
                 cache_key,
                 lines,
             });
+            if let Some(w) = wakeup {
+                w.wake();
+            }
         });
     }
 
@@ -604,6 +618,7 @@ impl ChangesLoader {
         let cwd = self.last_cwd.clone();
         let label = item.display_path();
         let tx = self.tx.clone();
+        let wakeup = self.wakeup.clone();
         thread::spawn(move || {
             let done = change_file(&socket, &workspace, &groups, &item, stage);
             let message = match done {
@@ -620,6 +635,9 @@ impl ChangesLoader {
                 message,
                 list_result,
             });
+            if let Some(w) = wakeup {
+                w.wake();
+            }
         });
     }
 
