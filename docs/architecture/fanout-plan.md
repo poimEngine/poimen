@@ -20,7 +20,7 @@
 - The attempt syntax is `VENDOR[:ACCOUNT][@ROLE]`.
 - Worktrees are named `fanout-<last 8 hex of uid>-<index>`, under the existing `<repo_parent>/_worktrees/`. Branches are `poimen/fanout-<last 8 hex of uid>-<index>`.
 - The winner's commit message is `fanout <last 8 hex of uid>: attempt <n> (<vendor>)`.
-- Every `Fanout*` operation goes through `thread_operator()`. A managed agent pane gets `forbidden`.
+- Every `Fanout*` operation goes through `thread_operator()`. A managed agent pane gets `unsupported_capability`: its session does not offer the `fanout_*` capabilities.
 - Error codes:
   - `fanout_attempts`
   - `fanout_base_dirty`
