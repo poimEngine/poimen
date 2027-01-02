@@ -7,6 +7,7 @@ mod capacity;
 mod client;
 mod clients;
 mod commands;
+mod fanout;
 mod issue;
 pub mod json_cli;
 mod library;
@@ -117,6 +118,8 @@ COMMANDS:
                                Push this branch and open its pull request, after you confirm
   pr propose --title TEXT [--description-file FILE|-]   Suggest its text (agents can do this)
   pr link [URL | --remove URL] [--json]   Link pull requests and issues to this branch
+  fanout start W --attempt VENDOR[:ACCOUNT][@ROLE]... -- TASK...   Give one task to several agents
+  fanout list [W] | show/cancel ID | pick ID N | discard ID [N...]   Compare, publish or remove attempts
   work submit FILE|@NAME --workspace W --revision REV [--request-id UUIDv7] -- GOAL...
   work list W | show/cancel/resume W RUN | wait W RUN [--timeout-ms N]
   work ask [--request-id UUIDv7] -- QUESTION... | question W UID [--wait-ms N]
@@ -379,6 +382,11 @@ where
             let (runtime, rest) =
                 extract_runtime_dir(runtime_override, rest).map_err(CliError::Message)?;
             pr::run(&runtime, &rest)
+        }
+        "fanout" => {
+            let (runtime, rest) =
+                extract_runtime_dir(runtime_override, rest).map_err(CliError::Message)?;
+            fanout::run(&runtime, &rest)
         }
         "work" => {
             let (runtime, rest) =

@@ -24,6 +24,7 @@ use std::{
 };
 use uuid::Uuid;
 
+mod fanout;
 mod files;
 mod library;
 mod native;
@@ -1223,6 +1224,43 @@ impl Session<'_> {
             Operation::ArtifactManifest { .. } | Operation::ArtifactChunk { .. } => {
                 Err("unsupported_capability")
             }
+            Operation::FanoutDiscard {
+                fanout,
+                attempts,
+                confirm,
+            } => self.fanout_discard(deadline, fanout, &attempts, confirm.as_deref()),
+            Operation::FanoutPick {
+                fanout,
+                attempt,
+                confirm,
+                title,
+                description,
+                draft,
+                env,
+            } => self.fanout_pick(
+                conn,
+                deadline,
+                fanout,
+                attempt,
+                confirm.as_deref(),
+                title,
+                description,
+                draft,
+                env,
+            ),
+            Operation::FanoutStart {
+                workspace,
+                request_id,
+                cwd,
+                task,
+                attempts,
+                checks,
+            } => self.fanout_start(
+                deadline, &workspace, request_id, &cwd, &task, attempts, checks,
+            ),
+            Operation::FanoutGet { fanout } => self.fanout_get(fanout),
+            Operation::FanoutList { workspace } => self.fanout_list(workspace.as_deref()),
+            Operation::FanoutCancel { fanout } => self.fanout_cancel(deadline, fanout),
             Operation::PullPrepare {
                 workspace,
                 worktree,
@@ -1241,6 +1279,7 @@ impl Session<'_> {
                     title,
                     description,
                     env,
+                    pending: false,
                 },
             ),
             Operation::PullPublish {
@@ -1265,6 +1304,7 @@ impl Session<'_> {
                     title: Some(title),
                     description: Some(description),
                     env,
+                    pending: false,
                 },
             ),
             Operation::PullPublishStatus {
@@ -1573,6 +1613,11 @@ fn reason(code: &str) -> &str {
         "gh_signed_out" => "`gh` has no valid session for this host, run `gh auth login`",
         "gh_forbidden" => "your GitHub account cannot see this repository",
         "gh_failed" => "GitHub did not give a usable answer, try again later",
+        "fanout_attempts" => "a fan-out takes 2 to 8 attempts",
+        "fanout_base_dirty" => "commit or stash the changes of the repository first",
+        "fanout_base_detached" => "HEAD is not on a branch, check one out first",
+        "fanout_base_unborn" => "the repository has no commit yet",
+        "not_a_repository" => "this folder is not in a Git repository",
         _ => code,
     }
 }
@@ -1602,6 +1647,7 @@ pub(super) fn serve(shared: &Arc<Shared>, conn: &mut UnixStream, lineage: &[u32]
                 || !m.starts_with("thread_")
                     && !m.starts_with("attachment_")
                     && !m.starts_with("attention_")
+                    && !m.starts_with("fanout_")
                     && !matches!(
                         *m,
                         "apply"

@@ -139,7 +139,7 @@ fn operator_only(place: &Place) -> Result<(), CliError> {
     ))
 }
 
-fn show(draft: &pulls::PullDraft) -> String {
+pub(crate) fn show(draft: &pulls::PullDraft) -> String {
     let mut out = format!(
         "Repository   {}/{}  (remote {})\nBranch       {} -> {}\nCommit       {}\n",
         draft.host, draft.repository, draft.remote, draft.branch, draft.base, draft.head
@@ -173,7 +173,7 @@ fn show(draft: &pulls::PullDraft) -> String {
     out
 }
 
-fn description(file: Option<&str>) -> Result<String, CliError> {
+pub(crate) fn description(file: Option<&str>) -> Result<String, CliError> {
     // One byte over the limit is enough for the daemon to refuse it.
     let limit = pulls::MAX_PULL_DESCRIPTION as u64 + 1;
     let mut text = String::new();
@@ -208,17 +208,22 @@ fn confirmed(draft: &pulls::PullDraft, accept: Option<&str>) -> Result<bool, Cli
         println!("  --accept {}", draft.version);
         return Ok(false);
     }
-    print!("Publish this branch? [y/N] ");
+    let yes = ask("Publish this branch?")?;
+    if !yes {
+        println!("Nothing was published.");
+    }
+    Ok(yes)
+}
+
+/// A yes or no question, where no is the default.
+pub(crate) fn ask(question: &str) -> Result<bool, CliError> {
+    print!("{question} [y/N] ");
     let mut answer = String::new();
     std::io::stdout()
         .flush()
         .and_then(|()| std::io::stdin().read_line(&mut answer))
         .map_err(|e| failed(format!("cannot read the answer: {e}")))?;
-    let yes = matches!(answer.trim(), "y" | "Y" | "yes");
-    if !yes {
-        println!("Nothing was published.");
-    }
-    Ok(yes)
+    Ok(matches!(answer.trim(), "y" | "Y" | "yes"))
 }
 
 fn create(runtime: &Path, o: Options) -> Result<(), CliError> {

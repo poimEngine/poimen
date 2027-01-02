@@ -5,7 +5,7 @@ use poimen_domain::resource::{Spec, Status};
 use poimen_protocol::{
     v2::{
         self, Node, Operation, Plan, Reply, Request, Resource, Response, Selector, Uuid, artifacts,
-        files, git, history, pulls, quota, threads,
+        fanout, files, git, history, pulls, quota, threads,
     },
     watch::{Change, Frame, Next, Page},
 };
@@ -51,6 +51,46 @@ fn examples() -> Vec<(Operation, Reply)> {
         uid: run.uid,
         generation: 1,
         resource_version: version,
+    };
+    let spec = |vendor: &str| fanout::AttemptSpec {
+        vendor: vendor.into(),
+        account: None,
+        role: None,
+        mode: None,
+    };
+    let fanout = fanout::FanoutInfo {
+        fanout: uid(40),
+        workspace: "w1".into(),
+        base_rev: "a".repeat(40),
+        base_branch: "main".into(),
+        task: "add retry to fetch".into(),
+        checks: vec!["cargo".into(), "test".into()],
+        state: fanout::FanoutState::Running,
+        winner: None,
+        pull_request: None,
+        created_ms: 1_800_000_000_000,
+        attempts: vec![fanout::AttemptInfo {
+            index: 1,
+            spec: spec("claude"),
+            thread: Some(uid(41)),
+            worktree: Some("/repo-worktrees/fanout-1".into()),
+            branch: Some("fanout-1".into()),
+            state: fanout::AttemptState::Running,
+            reason: String::new(),
+            checks: fanout::ChecksState::None,
+            checks_exit: None,
+            checks_ms: None,
+            started_ms: Some(1_800_000_000_000),
+            finished_ms: None,
+            files: Some(0),
+            added: Some(0),
+            removed: Some(0),
+            tokens: None,
+            cost_micros: None,
+        }],
+    };
+    let one = || Reply::Fanout {
+        fanout: Box::new(fanout.clone()),
     };
     vec![
         (
@@ -1173,6 +1213,77 @@ fn examples() -> Vec<(Operation, Reply)> {
         (
             Operation::NativeModels { account: "work".into() },
             Reply::NativeModels { account: "work".into(), models: vec!["example".into()] },
+        ),
+        (
+            Operation::FanoutStart {
+                workspace: "w1".into(),
+                request_id: uid(40),
+                cwd: git::GitPath::new(b"/work/repo"),
+                task: "add retry to fetch".into(),
+                attempts: vec![spec("claude"), spec("codex")],
+                checks: vec!["cargo".into(), "test".into()],
+            },
+            one(),
+        ),
+        (Operation::FanoutGet { fanout: uid(40) }, one()),
+        (
+            Operation::FanoutList {
+                workspace: Some("w1".into()),
+            },
+            Reply::Fanouts {
+                fanouts: vec![fanout.clone()],
+            },
+        ),
+        (Operation::FanoutCancel { fanout: uid(40) }, one()),
+        (
+            Operation::FanoutPick {
+                fanout: uid(40),
+                attempt: 1,
+                confirm: None,
+                title: None,
+                description: None,
+                draft: false,
+                env: Default::default(),
+            },
+            Reply::FanoutPickPreview {
+                draft: Box::new(pulls::PullDraft {
+                    worktree: uid(42),
+                    version: "a".repeat(64),
+                    remote: "origin".into(),
+                    host: "github.com".into(),
+                    repository: "o/r".into(),
+                    branch: "fanout-1".into(),
+                    base: "main".into(),
+                    head: "b".repeat(40),
+                    commits: vec![],
+                    commits_total: 0,
+                    title: "add retry to fetch".into(),
+                    description: "add retry to fetch".into(),
+                    proposed_by: None,
+                    existing: None,
+                    uncommitted: true,
+                    links: vec![],
+                }),
+                confirm: "c".repeat(64),
+            },
+        ),
+        (
+            Operation::FanoutDiscard {
+                fanout: uid(40),
+                attempts: vec![],
+                confirm: None,
+            },
+            Reply::FanoutDiscardPreview {
+                items: vec![fanout::DiscardItem {
+                    index: 2,
+                    worktree: "/repo-worktrees/fanout-2".into(),
+                    branch: "fanout-2".into(),
+                    dirty: true,
+                    unmerged: true,
+                    missing: false,
+                }],
+                confirm: "d".repeat(64),
+            },
         ),
     ]
 }

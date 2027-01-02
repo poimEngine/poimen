@@ -6,7 +6,7 @@ use poimen_protocol::v2::pulls::{PullDraft, PullPublication, PullPublicationPhas
 use sha2::Digest;
 
 impl Session<'_> {
-    fn draft(
+    pub(super) fn draft(
         &self,
         wait: (&UnixStream, u64),
         workspace: &str,

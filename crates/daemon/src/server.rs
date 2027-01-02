@@ -19,6 +19,7 @@ mod control;
 mod conversation;
 mod delegation;
 mod event_runs;
+mod fanout;
 mod issue_threads;
 mod page;
 mod patterns;
@@ -298,6 +299,7 @@ fn serve_inner(
     delegation::context::start(Arc::downgrade(&shared))?;
     let _clients = clients::start(&shared);
     capacity_tasks::start(Arc::downgrade(&shared), capacity_events)?;
+    fanout::start(Arc::downgrade(&shared))?;
     let mut next_reap = std::time::Instant::now();
     while !shutdown.load(Ordering::SeqCst) {
         // Keep ownership of our child handles. Never wait for external holders

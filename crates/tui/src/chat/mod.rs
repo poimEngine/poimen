@@ -8,7 +8,7 @@ mod form;
 mod link;
 mod native;
 mod panel;
-mod text;
+pub(crate) mod text;
 mod view;
 
 use crossterm::event::{Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseEventKind};

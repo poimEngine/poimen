@@ -137,6 +137,21 @@ fn account_ref(provider: String, id: String) -> threads::ThreadAccount {
     }
 }
 
+/// An account chosen by alias or id, as (provider, id). Chosen explicitly:
+/// only the user file says which accounts exist.
+pub(super) fn resolve_account(sel: &str) -> Outcome<(String, String)> {
+    let all = conversation::accounts()?;
+    let a = all
+        .iter()
+        .find(|a| a.active() && a.alias == sel)
+        .or_else(|| all.iter().find(|a| a.id == sel))
+        .ok_or("account_not_found")?;
+    if !a.active() {
+        return Err("account_unavailable");
+    }
+    Ok((a.provider.clone(), a.id.clone()))
+}
+
 impl Session<'_> {
     pub(super) fn thread_operator(&self) -> Outcome<()> {
         if self.pane.is_some() || !self.client && peer_pane(self.shared, self.lineage) != Ok(None) {
@@ -174,22 +189,7 @@ impl Session<'_> {
                 return Err("mode_above_ceiling");
             }
         }
-        // Chosen explicitly: only the user file says which accounts exist.
-        let account = match account {
-            Some(sel) => {
-                let all = conversation::accounts()?;
-                let a = all
-                    .iter()
-                    .find(|a| a.active() && a.alias == sel)
-                    .or_else(|| all.iter().find(|a| a.id == sel))
-                    .ok_or("account_not_found")?;
-                if !a.active() {
-                    return Err("account_unavailable");
-                }
-                Some((a.provider.clone(), a.id.clone()))
-            }
-            None => None,
-        };
+        let account = account.map(resolve_account).transpose()?;
         let mut store = self.threads()?;
         check(deadline)?;
         let thread = store
