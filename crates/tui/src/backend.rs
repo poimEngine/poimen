@@ -4,7 +4,8 @@ use crate::activity::{ActivityTracker, AgentActivity, pane_has_pending_wait};
 use crate::commands::{PaletteCommand, RenameLevel, parse_command};
 use crate::focus::{Action, FocusMode, InputRouter};
 use crate::git_changes::{
-    change_file, collect_worktree_changes, commit_worktree, flatten_change_items, load_file_diff,
+    ChangesLoader, ChangesRequest, collect_worktree_changes, commit_worktree, flatten_change_items,
+    next_hunk_line, prev_hunk_line,
 };
 use crate::layout::close::ClosePrompt;
 use crate::layout::dialog;
@@ -1624,6 +1625,7 @@ pub fn run_tui(runtime_dir: &Path, poimen_exe: &Path, ascii_only: bool) -> Resul
         read_only_panes: BTreeSet::new(),
         change_groups: Vec::new(),
         selected_diff_lines: Vec::new(),
+        changes: Default::default(),
         fleet: Default::default(),
         pending: Vec::new(),
         pending_confirm: None,
@@ -1662,6 +1664,7 @@ pub fn run_tui(runtime_dir: &Path, poimen_exe: &Path, ascii_only: bool) -> Resul
     let mut fanout: Option<crate::fanout::FanoutStudio> = None;
     let (fanout_tx, fanout_rx) = mpsc::channel::<crate::fanout::FanoutUpdate>();
     let mut fanout_refreshed = Instant::now();
+    let mut changes_loader = ChangesLoader::new();
     // It stays when it is closed, with the messages that were not sent.
     let mut chat_docks: BTreeMap<Option<WorkspaceId>, crate::chat::ChatDock> = BTreeMap::new();
     // The workspace, the account, and a thread to open at once.
@@ -1774,12 +1777,41 @@ pub fn run_tui(runtime_dir: &Path, poimen_exe: &Path, ascii_only: bool) -> Resul
         let committed = committing.as_ref().and_then(|end| end.try_recv().ok());
         if let Some(end) = committed {
             committing = None;
-            refresh_changes_modal(&runtime_dir, &mut state, false);
+            refresh_changes_modal(&runtime_dir, &mut state, &mut changes_loader, false);
             state.status_message = Some(match end {
                 Ok(summary) => format!("git commit: {summary}"),
                 Err(e) => format!("commit failed: {e}"),
             });
             needs_draw = true;
+        }
+        while let Some(update) = changes_loader.try_recv() {
+            let (changed, want_diff, want_list, msg) = changes_loader.apply_update(
+                update,
+                &mut state.change_groups,
+                &mut state.selected_diff_lines,
+                &mut state.overlay_selected,
+                &mut state.changes,
+            );
+            if let Some(msg) = msg {
+                state.status_message = Some(msg);
+            }
+            if want_diff {
+                refresh_selected_diff(&runtime_dir, &mut state, &mut changes_loader);
+            }
+            if want_list {
+                let cwd = changes_loader.last_cwd().to_path_buf();
+                let base = changes_loader.last_base_rev().map(str::to_owned);
+                refresh_changes_in(
+                    &runtime_dir,
+                    &mut state,
+                    &mut changes_loader,
+                    false,
+                    &cwd,
+                    base,
+                    None,
+                );
+            }
+            needs_draw |= changed;
         }
 
         // Drain holder dirty/exit signals across ALL visible panes so unfocused splits stay live.
@@ -2328,13 +2360,23 @@ pub fn run_tui(runtime_dir: &Path, poimen_exe: &Path, ascii_only: bool) -> Resul
                         router.focus = FocusMode::Pty;
                     }
                     E::ShowDiff(n) => {
-                        let path = studio
-                            .shown()
-                            .and_then(|f| f.attempts.iter().find(|a| a.index == n))
-                            .and_then(|a| a.worktree.clone());
-                        if let Some(path) = path {
+                        let found = studio.shown().and_then(|f| {
+                            let path = f
+                                .attempts
+                                .iter()
+                                .find(|a| a.index == n)
+                                .and_then(|a| a.worktree.clone())?;
+                            Some((path, f.base_rev.clone()))
+                        });
+                        if let Some((path, base_rev)) = found {
                             fanout = None;
-                            show_worktree_changes(&runtime_dir, &mut state, Path::new(&path));
+                            show_worktree_changes(
+                                &runtime_dir,
+                                &mut state,
+                                &mut changes_loader,
+                                Path::new(&path),
+                                Some(base_rev),
+                            );
                         }
                     }
                     E::PreviewPick(n) => spawn(
@@ -3124,8 +3166,21 @@ pub fn run_tui(runtime_dir: &Path, poimen_exe: &Path, ascii_only: bool) -> Resul
                                 );
                                 None
                             }
+                            KeyCode::Char('G')
+                                if state.overlay == OverlayMode::Changes
+                                    && state.changes.diff_focused =>
+                            {
+                                state.changes.diff_scroll =
+                                    state.selected_diff_lines.len().saturating_sub(1);
+                                None
+                            }
                             KeyCode::Char('G') => {
-                                refresh_changes_modal(&runtime_dir, &mut state, true);
+                                refresh_changes_modal(
+                                    &runtime_dir,
+                                    &mut state,
+                                    &mut changes_loader,
+                                    true,
+                                );
                                 state.overlay = OverlayMode::Changes;
                                 None
                             }
@@ -3153,34 +3208,140 @@ pub fn run_tui(runtime_dir: &Path, poimen_exe: &Path, ascii_only: bool) -> Resul
                                 };
                                 None
                             }
+                            KeyCode::Tab if state.overlay == OverlayMode::Changes => {
+                                state.changes.diff_focused = !state.changes.diff_focused;
+                                None
+                            }
+                            KeyCode::PageDown if state.overlay == OverlayMode::Changes => {
+                                scroll_changes_diff(&mut state, 10);
+                                None
+                            }
+                            KeyCode::PageUp if state.overlay == OverlayMode::Changes => {
+                                scroll_changes_diff(&mut state, -10);
+                                None
+                            }
+                            KeyCode::Char('d')
+                                if state.overlay == OverlayMode::Changes
+                                    && key
+                                        .modifiers
+                                        .contains(crossterm::event::KeyModifiers::CONTROL) =>
+                            {
+                                scroll_changes_diff(&mut state, 10);
+                                None
+                            }
+                            KeyCode::Char('u')
+                                if state.overlay == OverlayMode::Changes
+                                    && key
+                                        .modifiers
+                                        .contains(crossterm::event::KeyModifiers::CONTROL) =>
+                            {
+                                scroll_changes_diff(&mut state, -10);
+                                None
+                            }
+                            KeyCode::Home
+                                if state.overlay == OverlayMode::Changes
+                                    && state.changes.diff_focused =>
+                            {
+                                state.changes.diff_scroll = 0;
+                                None
+                            }
+                            KeyCode::Char('g')
+                                if state.overlay == OverlayMode::Changes
+                                    && state.changes.diff_focused =>
+                            {
+                                state.changes.diff_scroll = 0;
+                                None
+                            }
+                            KeyCode::End
+                                if state.overlay == OverlayMode::Changes
+                                    && state.changes.diff_focused =>
+                            {
+                                state.changes.diff_scroll =
+                                    state.selected_diff_lines.len().saturating_sub(1);
+                                None
+                            }
+                            KeyCode::Char(']') if state.overlay == OverlayMode::Changes => {
+                                if let Some(next) = next_hunk_line(
+                                    &state.selected_diff_lines,
+                                    state.changes.diff_scroll,
+                                ) {
+                                    state.changes.diff_scroll = next;
+                                }
+                                None
+                            }
+                            KeyCode::Char('[') if state.overlay == OverlayMode::Changes => {
+                                if let Some(prev) = prev_hunk_line(
+                                    &state.selected_diff_lines,
+                                    state.changes.diff_scroll,
+                                ) {
+                                    state.changes.diff_scroll = prev;
+                                }
+                                None
+                            }
                             KeyCode::Char('j')
                             | KeyCode::Down
                             | KeyCode::Char('k')
                             | KeyCode::Up => {
-                                move_overlay(
-                                    &runtime_dir,
-                                    &mut state,
-                                    matches!(key.code, KeyCode::Down | KeyCode::Char('j')),
-                                    true,
-                                );
+                                let down = matches!(key.code, KeyCode::Down | KeyCode::Char('j'));
+                                if state.overlay == OverlayMode::Changes
+                                    && state.changes.diff_focused
+                                {
+                                    scroll_changes_diff(&mut state, if down { 1 } else { -1 });
+                                } else {
+                                    move_overlay(
+                                        &runtime_dir,
+                                        &mut state,
+                                        &mut changes_loader,
+                                        down,
+                                        true,
+                                    );
+                                }
                                 None
                             }
                             KeyCode::Char(key @ ('s' | 'u'))
                                 if state.overlay == OverlayMode::Changes =>
                             {
-                                change_selected_file(&runtime_dir, &mut state, key == 's');
+                                if state.changes.base_rev.is_some() {
+                                    state.status_message = Some(
+                                        "comparing against base revision; press G for working-tree changes to stage or commit".into(),
+                                    );
+                                } else {
+                                    change_selected_file(
+                                        &runtime_dir,
+                                        &mut state,
+                                        &mut changes_loader,
+                                        key == 's',
+                                    );
+                                }
                                 None
                             }
                             KeyCode::Char('r') if state.overlay == OverlayMode::Changes => {
-                                refresh_changes_modal(&runtime_dir, &mut state, false);
-                                state.status_message = Some("refreshed git changes".into());
+                                let cwd = changes_loader.last_cwd().to_path_buf();
+                                let base = changes_loader.last_base_rev().map(str::to_owned);
+                                refresh_changes_in(
+                                    &runtime_dir,
+                                    &mut state,
+                                    &mut changes_loader,
+                                    false,
+                                    &cwd,
+                                    base,
+                                    None,
+                                );
+                                state.status_message = Some("refreshing git changes...".into());
                                 None
                             }
                             KeyCode::Char('c') if state.overlay == OverlayMode::Changes => {
-                                state.overlay = OverlayMode::None;
-                                router.command_input = "commit ".to_string();
-                                router.focus = FocusMode::Command;
-                                Some(Action::OpenCommandPalette)
+                                if state.changes.base_rev.is_some() {
+                                    state.status_message = Some(
+                                        "comparing against base revision; press G for working-tree changes to commit".into(),
+                                    );
+                                    None
+                                } else {
+                                    state.overlay = OverlayMode::None;
+                                    router.command_input = "commit ".to_string();
+                                    router.focus = FocusMode::Command;
+                                    Some(Action::OpenCommandPalette)
+                                }
                             }
                             KeyCode::Char('r') if state.overlay == OverlayMode::Tasks => {
                                 refresh_all_sessions_memory(&runtime_dir, &mut state, &mut holders);
@@ -3766,8 +3927,18 @@ pub fn run_tui(runtime_dir: &Path, poimen_exe: &Path, ascii_only: bool) -> Resul
                                     None
                                 }
                                 Some(HitAction::SelectChangeIndex(idx)) => {
+                                    state.changes.diff_focused = false;
                                     state.overlay_selected = idx;
-                                    refresh_selected_diff(&runtime_dir, &mut state);
+                                    refresh_selected_diff(
+                                        &runtime_dir,
+                                        &mut state,
+                                        &mut changes_loader,
+                                    );
+                                    needs_draw = true;
+                                    None
+                                }
+                                Some(HitAction::FocusChangesDiff) => {
+                                    state.changes.diff_focused = true;
                                     needs_draw = true;
                                     None
                                 }
@@ -3873,12 +4044,22 @@ pub fn run_tui(runtime_dir: &Path, poimen_exe: &Path, ascii_only: bool) -> Resul
                         MouseEventKind::ScrollUp | MouseEventKind::ScrollDown
                             if state.overlay != OverlayMode::None =>
                         {
-                            move_overlay(
-                                &runtime_dir,
-                                &mut state,
-                                mouse.kind == MouseEventKind::ScrollDown,
-                                false,
-                            );
+                            let down = mouse.kind == MouseEventKind::ScrollDown;
+                            if state.overlay == OverlayMode::Changes
+                                && last_layout.diff_rect.is_some_and(|r| {
+                                    r.contains(ratatui::layout::Position::new(col, row))
+                                })
+                            {
+                                scroll_changes_diff(&mut state, if down { 3 } else { -3 });
+                            } else {
+                                move_overlay(
+                                    &runtime_dir,
+                                    &mut state,
+                                    &mut changes_loader,
+                                    down,
+                                    false,
+                                );
+                            }
                             needs_draw = true;
                             None
                         }
@@ -4903,9 +5084,15 @@ pub fn run_tui(runtime_dir: &Path, poimen_exe: &Path, ascii_only: bool) -> Resul
                     }
                     Action::OpenChangesOverlay => {
                         if state.overlay == OverlayMode::Changes {
+                            changes_loader.cancel_all();
                             state.overlay = OverlayMode::None;
                         } else {
-                            refresh_changes_modal(&runtime_dir, &mut state, true);
+                            refresh_changes_modal(
+                                &runtime_dir,
+                                &mut state,
+                                &mut changes_loader,
+                                true,
+                            );
                             state.overlay = OverlayMode::Changes;
                         }
                     }
@@ -5978,69 +6165,109 @@ fn git_workspace(state: &ViewState) -> String {
         .unwrap_or_default()
 }
 
-fn refresh_changes_modal(runtime_dir: &Path, state: &mut ViewState, reset_selection: bool) {
+fn refresh_changes_modal(
+    runtime_dir: &Path,
+    state: &mut ViewState,
+    loader: &mut ChangesLoader,
+    reset_selection: bool,
+) {
     let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
-    refresh_changes_in(runtime_dir, state, reset_selection, &cwd);
+    refresh_changes_in(
+        runtime_dir,
+        state,
+        loader,
+        reset_selection,
+        &cwd,
+        None,
+        None,
+    );
 }
 
 /// The Changes view of the repository around `worktree`, on its first file.
-fn show_worktree_changes(runtime_dir: &Path, state: &mut ViewState, worktree: &Path) {
-    refresh_changes_in(runtime_dir, state, true, worktree);
-    let items = flatten_change_items(&state.change_groups);
-    match items.iter().position(|i| i.worktree_path == worktree) {
-        Some(at) => {
-            state.overlay_selected = at;
-            refresh_selected_diff(runtime_dir, state);
-        }
-        None => {
-            state.status_message = Some(format!("no uncommitted changes in {}", worktree.display()))
-        }
-    }
+/// When `base_rev` is `Some`, compares `worktree` against that base revision (read-only).
+fn show_worktree_changes(
+    runtime_dir: &Path,
+    state: &mut ViewState,
+    loader: &mut ChangesLoader,
+    worktree: &Path,
+    base_rev: Option<String>,
+) {
+    state.change_groups.clear();
+    state.selected_diff_lines.clear();
+    state.overlay_selected = 0;
+    refresh_changes_in(
+        runtime_dir,
+        state,
+        loader,
+        true,
+        worktree,
+        base_rev,
+        Some(worktree.to_path_buf()),
+    );
     state.overlay = OverlayMode::Changes;
 }
 
 fn refresh_changes_in(
     runtime_dir: &Path,
     state: &mut ViewState,
+    loader: &mut ChangesLoader,
     reset_selection: bool,
     cwd: &Path,
+    base_rev: Option<String>,
+    worktree_focus: Option<PathBuf>,
 ) {
-    let found = collect_worktree_changes(&socket_path(runtime_dir), &git_workspace(state), cwd);
-    let error = found.as_ref().err().cloned();
-    state.change_groups = found.unwrap_or_default();
-    let total = flatten_change_items(&state.change_groups).len();
-    if reset_selection || total == 0 {
-        state.overlay_selected = 0;
-    } else if state.overlay_selected >= total {
-        state.overlay_selected = total - 1;
-    }
-    refresh_selected_diff(runtime_dir, state);
-    if let Some(error) = error {
-        state.selected_diff_lines = vec![error];
-    }
+    loader.request_list(
+        ChangesRequest {
+            socket: socket_path(runtime_dir),
+            workspace: git_workspace(state),
+            cwd: cwd.to_path_buf(),
+            base_rev,
+            worktree_focus,
+            reset_selection,
+        },
+        &mut state.changes,
+    );
 }
 
-fn change_selected_file(runtime_dir: &Path, state: &mut ViewState, stage: bool) {
+fn change_selected_file(
+    runtime_dir: &Path,
+    state: &mut ViewState,
+    loader: &mut ChangesLoader,
+    stage: bool,
+) {
     let items = flatten_change_items(&state.change_groups);
-    let Some(item) = items.get(state.overlay_selected) else {
+    let Some(item) = items.get(state.overlay_selected).copied().cloned() else {
         return;
     };
     let label = item.display_path();
-    let socket = socket_path(runtime_dir);
-    let done = change_file(
-        &socket,
-        &git_workspace(state),
-        &state.change_groups,
+    state.status_message = Some(if stage {
+        format!("staging {label}...")
+    } else {
+        format!("unstaging {label}...")
+    });
+    loader.request_change(
+        socket_path(runtime_dir),
+        git_workspace(state),
+        state.change_groups.clone(),
         item,
         stage,
     );
-    // After a refusal too: the list on screen may be the outdated part.
-    refresh_changes_modal(runtime_dir, state, false);
-    state.status_message = Some(match done {
-        Ok(()) if stage => format!("staged {label}"),
-        Ok(()) => format!("unstaged {label}"),
-        Err(e) => e,
-    });
+}
+
+fn scroll_changes_diff(state: &mut ViewState, delta: isize) {
+    let max = state.selected_diff_lines.len().saturating_sub(1);
+    if delta >= 0 {
+        state.changes.diff_scroll = state
+            .changes
+            .diff_scroll
+            .saturating_add(delta as usize)
+            .min(max);
+    } else {
+        state.changes.diff_scroll = state
+            .changes
+            .diff_scroll
+            .saturating_sub(delta.unsigned_abs());
+    }
 }
 
 /// Hooks can take minutes, so the commit runs beside the UI loop.
@@ -6053,32 +6280,42 @@ fn start_commit(
     let shown = flatten_change_items(&state.change_groups)
         .get(state.overlay_selected)
         .map(|i| i.worktree);
-    let group = if state.change_groups.is_empty() {
-        // `:commit` without opening the view: use the worktree we are in.
-        refresh_changes_modal(runtime_dir, state, true);
-        let around = state.change_groups.iter();
-        around
-            .filter(|g| cwd.starts_with(&g.worktree_path))
-            .max_by_key(|g| g.worktree_path.as_os_str().len())
+    let existing_group = if state.changes.base_rev.is_some() {
+        None
     } else {
-        let mut groups = state.change_groups.iter();
-        groups.find(|g| shown.is_none_or(|id| g.worktree == id))
-    };
-    let Some(group) = group.cloned() else {
-        let error = state.selected_diff_lines.first().cloned();
-        state.status_message = Some(error.unwrap_or_else(|| "no git worktree found".into()));
-        return None;
+        state
+            .change_groups
+            .iter()
+            .find(|g| shown.is_none_or(|id| g.worktree == id))
+            .cloned()
     };
     let (socket, workspace) = (socket_path(runtime_dir), git_workspace(state));
     let (tx, rx) = mpsc::sync_channel(1);
     thread::spawn(move || {
-        let _ = tx.send(commit_worktree(&socket, &workspace, &group, &message));
+        let group = match existing_group {
+            Some(group) => Ok(group),
+            None => collect_worktree_changes(&socket, &workspace, &cwd).and_then(|groups| {
+                groups
+                    .into_iter()
+                    .filter(|g| cwd.starts_with(&g.worktree_path))
+                    .max_by_key(|g| g.worktree_path.as_os_str().len())
+                    .ok_or_else(|| "no git worktree found".to_string())
+            }),
+        };
+        let result = group.and_then(|g| commit_worktree(&socket, &workspace, &g, &message));
+        let _ = tx.send(result);
     });
     state.status_message = Some("committing...".into());
     Some(rx)
 }
 
-fn move_overlay(runtime_dir: &Path, state: &mut ViewState, down: bool, wrap: bool) {
+fn move_overlay(
+    runtime_dir: &Path,
+    state: &mut ViewState,
+    loader: &mut ChangesLoader,
+    down: bool,
+    wrap: bool,
+) {
     let len = state.overlay_len();
     if len == 0 {
         return;
@@ -6095,17 +6332,25 @@ fn move_overlay(runtime_dir: &Path, state: &mut ViewState, down: bool, wrap: boo
         state.network.note.clear();
     }
     if old != state.overlay_selected && state.overlay == OverlayMode::Changes {
-        refresh_selected_diff(runtime_dir, state);
+        refresh_selected_diff(runtime_dir, state, loader);
     }
 }
 
-fn refresh_selected_diff(runtime_dir: &Path, state: &mut ViewState) {
+fn refresh_selected_diff(runtime_dir: &Path, state: &mut ViewState, loader: &mut ChangesLoader) {
     let items = flatten_change_items(&state.change_groups);
-    if let Some(item) = items.get(state.overlay_selected) {
-        state.selected_diff_lines =
-            load_file_diff(&socket_path(runtime_dir), &git_workspace(state), item);
+    if let Some(item) = items.get(state.overlay_selected).copied().cloned() {
+        loader.request_diff(
+            socket_path(runtime_dir),
+            git_workspace(state),
+            &state.change_groups,
+            &item,
+            &mut state.changes,
+            &mut state.selected_diff_lines,
+        );
     } else {
         state.selected_diff_lines.clear();
+        state.changes.diff_loading = false;
+        state.changes.diff_scroll = 0;
     }
 }
 

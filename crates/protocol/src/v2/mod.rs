@@ -246,6 +246,8 @@ pub enum Operation {
         workspace: String,
         worktree: Uuid,
         #[serde(default, skip_serializing_if = "Option::is_none")]
+        base_rev: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
         page: Option<GitPage>,
     },
     /// `max_bytes` bounds the work, not only the reply.
@@ -256,6 +258,8 @@ pub enum Operation {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         renamed_from: Option<GitPath>,
         section: GitSection,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        base_rev: Option<String>,
         max_bytes: u32,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         page: Option<GitPage>,
