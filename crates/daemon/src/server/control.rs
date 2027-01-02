@@ -168,7 +168,13 @@ enum KeptBody {
     Diff(Box<DiffKey>, crate::git::Diff),
     Files(files::Files),
 }
-type DiffKey = (git::GitPath, Option<git::GitPath>, git::GitSection, u32);
+type DiffKey = (
+    git::GitPath,
+    Option<git::GitPath>,
+    git::GitSection,
+    Option<String>,
+    u32,
+);
 
 impl Session<'_> {
     fn authorize(&self, workspace: &str) -> Outcome<()> {
@@ -240,6 +246,7 @@ impl Session<'_> {
         deadline: u64,
         workspace: &str,
         worktree: Uuid,
+        base_rev: Option<String>,
         page: Option<git::GitPage>,
     ) -> Outcome<Reply> {
         self.authorize(workspace)?;
@@ -251,7 +258,9 @@ impl Session<'_> {
             Some(page) => page,
             None => {
                 self.git = None;
-                let status = self.git_call(conn, deadline)?.status(&root)?;
+                let status = self
+                    .git_call(conn, deadline)?
+                    .status_since(&root, base_rev.as_deref())?;
                 self.keep(worktree, KeptBody::Status(status))
             }
         };
@@ -312,7 +321,7 @@ impl Session<'_> {
             Some(page) => page,
             None => {
                 self.git = None;
-                let (path, old, section, max) = &key;
+                let (path, old, section, base_rev, max) = &key;
                 let path = crate::git::relative(path)?;
                 let old = old.as_ref().map(crate::git::relative).transpose()?;
                 let limit = (*max).clamp(1, git::MAX_DIFF_BYTES) as usize;
@@ -321,6 +330,7 @@ impl Session<'_> {
                     &path,
                     old.as_deref(),
                     *section,
+                    base_rev.as_deref(),
                     limit,
                 )?;
                 self.keep(worktree, KeptBody::Diff(Box::new(key.clone()), diff))
@@ -1098,14 +1108,16 @@ impl Session<'_> {
             Operation::GitStatus {
                 workspace,
                 worktree,
+                base_rev,
                 page,
-            } => self.git_status(conn, deadline, &workspace, worktree, page),
+            } => self.git_status(conn, deadline, &workspace, worktree, base_rev, page),
             Operation::GitDiff {
                 workspace,
                 worktree,
                 path,
                 renamed_from,
                 section,
+                base_rev,
                 max_bytes,
                 page,
             } => self.git_diff(
@@ -1113,7 +1125,7 @@ impl Session<'_> {
                 deadline,
                 &workspace,
                 worktree,
-                (path, renamed_from, section, max_bytes),
+                (path, renamed_from, section, base_rev, max_bytes),
                 page,
             ),
             Operation::GitStage {

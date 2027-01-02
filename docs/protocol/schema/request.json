@@ -1595,6 +1595,12 @@
         {
           "additionalProperties": false,
           "properties": {
+            "base_rev": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
             "method": {
               "const": "git_status",
               "type": "string"
@@ -1628,6 +1634,12 @@
           "additionalProperties": false,
           "description": "`max_bytes` bounds the work, not only the reply.",
           "properties": {
+            "base_rev": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
             "max_bytes": {
               "format": "uint32",
               "minimum": 0,
